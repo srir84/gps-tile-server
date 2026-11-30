@@ -1,6 +1,8 @@
 # gpstiles
 
 [![Linux tests](https://github.com/srir84/gps-tile-server/actions/workflows/linux.yml/badge.svg)](https://github.com/srir84/gps-tile-server/actions/workflows/linux.yml)
+[![release](https://img.shields.io/github/v/release/srir84/gps-tile-server)](https://github.com/srir84/gps-tile-server/releases)
+[![license: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 **Billions of GPS points → a zoomable heat map in your browser. One small C program, one file per dataset, on a laptop.**
 
@@ -83,16 +85,17 @@ Cold (file not yet in the disk cache): up to about 0.5 s a tile until the parts 
 
 Needs macOS or Linux with `cc`, `make`, zlib and Python 3 (macOS: `xcode-select --install`; Debian/Ubuntu: `apt install build-essential zlib1g-dev`). Google Chrome, if installed, runs a few browser tests too (on Linux: `export GPSTILES_CHROME=/usr/bin/google-chrome`).
 
-### 1. Build and test (no data, 2 minutes)
+### 1. Build, test, and run a 5-second local demo (no data download)
 
 ```bash
 git clone https://github.com/srir84/gps-tile-server.git
 cd gps-tile-server
 make
 make check
+make demo    # generates 330k sample points, builds .gpt, serves http://127.0.0.1:8080
 ```
 
-`make` builds `build/gpstiles`; `make check` ends with `ALL PASSED (build)`.
+`make` builds `build/gpstiles`; `make check` ends with `ALL PASSED (build)`. `make demo` opens an interactive heat map immediately without downloading external datasets.
 
 ### 2. A real map (2 minutes)
 
@@ -227,9 +230,9 @@ It listens on 127.0.0.1:8080. Another port: `make undeploy`, then `GPSTILES_PORT
 | `make verify` | All of the above plus every step's validation script, with screenshots in `build/validate/` (40–90 minutes with every dataset, depending on what is cached) | yes |
 </details>
 
-## How it was built
+## Engineering & verification process
 
-Written with AI coding agents (Claude building, Codex and a second Claude reviewing) in 22 steps, from 10 million Beijing taxi points to 2.7 billion worldwide; the developer chose the datasets and the scope, and approved the design and every step. Every count is checked against a separate tool, never against gpstiles itself (`awk`, DuckDB, Python, or the publisher's own totals), and each step planted bugs on purpose to show its tests catch them.
+Built incrementally in 22 verified milestones, scaling from 10 million Beijing taxi points to 2.7 billion worldwide OpenStreetMap traces. Every architectural decision, dataset scope, and verification gate was defined up front and reviewed step-by-step (using AI coding agents for implementation under strict automated review). Every point count is differentially checked against an independent tool (`awk`, DuckDB, Python, or publisher totals), and each milestone planted deliberate bugs to prove the test suite catches regressions.
 
 Step reports, with real output, planted bugs and review findings: [`docs/steps/`](docs/steps/README.md). Design, with pictures: [`docs/DESIGN.md`](docs/DESIGN.md). Test strategy: [`docs/TESTING.md`](docs/TESTING.md).
 

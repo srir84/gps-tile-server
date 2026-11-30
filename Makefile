@@ -133,6 +133,14 @@ hooks:
 clean:
 	rm -rf build
 
+# Zero-download 5-second demo: generates 330k synthetic GPS points, builds a .gpt file, and serves it.
+demo: $(BIN)
+	@$(PYTHON) -I -B tools/demo_sample.py $(B)/demo-sample.csv
+	@$(BIN) import --lon-col 1 --lat-col 2 --skip 1 -o $(B)/demo.pts $(B)/demo-sample.csv
+	@$(BIN) build -o $(B)/demo.gpt $(B)/demo.pts
+	@echo "Opening sample heat map at http://127.0.0.1:8080 (Ctrl-C to stop)"
+	@$(BIN) serve $(B)/demo.gpt
+
 -include $(patsubst %.c,$(B)/obj/%.d,$(SRC) $(UNIT_SRC) tests/selftest/always_fails.c)
 
-.PHONY: all check sanitize check-data verify hooks clean deploy-test deploy rollback undeploy status release-test release
+.PHONY: all check sanitize check-data verify hooks clean demo deploy-test deploy rollback undeploy status release-test release
