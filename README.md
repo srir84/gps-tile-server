@@ -46,6 +46,12 @@ Number the map's squares in a "Z" pattern. In binary, a square's number is its p
 
 One sort serves every zoom: the world is the whole file, each zoom-1 quarter a slice, and so on down to street level.
 
+**Start reading the C code at:**
+- [`geo_code()` in `src/geo.c`](src/geo.c#L74) — 64-bit Morton Z-order bit-interleaving (`spread()`)
+- [`sift_down()` in `src/build.c`](src/build.c#L176) — bounded-memory k-way external merge sort into one `.gpt` file
+- [`tilefile_tile()` in `src/tilefile.c`](src/tilefile.c#L152) — `mmap` + two binary searches finding any zoom's contiguous slice
+- [`count_cell()` in `src/render.c`](src/render.c#L38) — 30-line implicit quadtree subdivision (164 ms → 0.6 ms on Porto's world tile)
+
 ## Design choices, measured
 
 | Idea | What it buys | Measured |
