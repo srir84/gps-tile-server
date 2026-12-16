@@ -225,7 +225,7 @@ sequenceDiagram
 
 ### 7.2 Area count
 
-![Sequence diagram](diagrams/DESIGN-d4-28389e13.png)
+![Sequence diagram](diagrams/DESIGN-d4-6bd07eab.png)
 
 <details><summary>Diagram source (mermaid — sequence diagram)</summary>
 
@@ -235,14 +235,13 @@ sequenceDiagram
   participant S as Server
   participant F as Tile file
   B->>S: GET /api/datasets/tdrive/count?bbox=west,south,east,north
-  S->>S: validate dataset id and bbox (numbers, ranges, west < east, south < north)
-  S->>S: cover the box with squares
-  loop each square
-    S->>F: 2 binary searches for its slice
+  S->>S: validate dataset id and bbox (numbers, ranges, west <= east, south <= north)
+  S->>S: start with whole-file slice [0, count) at world root
+  loop each overlapping square
     alt square fully inside box
       S->>S: add slice length
     else edge square, more than 64 points
-      S->>S: cut it into 4 quarters, each tried again
+      S->>F: split into quarters that overlap the box (0-3 bounded searches)
     else edge square, 64 points or fewer
       S->>F: check each point in the slice
     end
@@ -351,6 +350,15 @@ flowchart TD
 | `gpstiles count file.gpt Z X Y` | Points in one tile | 3b |
 | `gpstiles render file.gpt Z X Y -o tile.png` | Draw one tile to a file | 4 |
 | `gpstiles bench file.gpt` | Tile speed per zoom (p50/p99) | 9 |
+
+**Output file writes** (`import`, `build`, `render`, updated step 19)
+
+| Rule | Value |
+|---|---|
+| Temp file & parent folder | Open the output's parent folder upfront before input work (`O_RDONLY \| O_DIRECTORY`, refusing folders, symlinks to folders, `.`, `..`, and trailing `/`), create `OUT.tmp-XXXXXX` inside that folder fd (`openat` + `O_EXCL`), check input/output aliases against that fd, and keep it through `renameat` / `unlinkat`, default build run files, and directory `fsync`. Existing target permissions are read through the pinned folder (`fstatat(..., 0)`), so replacing a symlink to a `0600` file preserves `0600` |
+| Sync order | `fflush` → POSIX `fsync(2)` on the temp file → `fclose` → `renameat` (with fatal signals blocked around publish/cleanup and caller's signal mask restored) → POSIX `fsync(2)` on the parent folder fd |
+| Error policy | Any file `fsync` error aborts before `renameat`, removes the temp file, and leaves any existing output untouched. On the parent folder fd, `EINVAL` / `ENOTSUP` / `EOPNOTSUPP` (filesystems without directory `fsync`) are tolerated; `EIO` / `EROFS` / `EBADF` / other errors exit 1 (`written, but directory sync failed`) after `renameat` |
+| macOS scope | Uses portable POSIX `fsync(2)` rather than Darwin-only `F_FULLFSYNC`: survives process kills, and on Linux flushes drive caches where the filesystem does; on macOS, an OS crash or sudden power loss can still lose or reorder writes handed to the drive |
 
 ### 9.2 HTTP endpoints
 
@@ -586,7 +594,7 @@ After every step: stop, show what was built and checked and how you can check it
 
 ### 12.3 Stages after stage 1
 
-![Flowchart](diagrams/DESIGN-d10-5d2179fc.png)
+![Flowchart](diagrams/DESIGN-d10-542d0833.png)
 
 <details><summary>Diagram source (mermaid — flowchart)</summary>
 
@@ -594,9 +602,10 @@ After every step: stop, show what was built and checked and how you can check it
 flowchart LR
   T1["Stage 1<br/>T-Drive<br/>~10M points"] --> T2["Stage 2<br/>GeoLife + USGS<br/>new formats, worldwide"]
   T2 --> T3["Stage 3<br/>Porto Taxi<br/>~80M, polylines"]
-  T3 --> DEC{"Time per point: not stored<br/>(12.6; confirmed by<br/>the developer)"}
+  T3 --> DEC{"v1: places only<br/>(§12.6, 2026-11-02)"}
   DEC --> T4["Stage 4<br/>fast tiles, NYC 2009-2010<br/>+ NOAA AIS: over 1B"]
-  T4 --> T5["Stage 5<br/>GPX (OSM traces), more<br/>world datasets"]
+  T4 --> T5["Stage 5<br/>GPX (OSM traces),<br/>OpenSky, GBIF"]
+  T5 --> T6["Stage 6 (v2, §12.8)<br/>out-of-RAM .gpt2 + optional<br/>Wavelet Matrix time index"]
 ```
 
 </details>
@@ -665,6 +674,30 @@ The goal (the project's original plan): "GPX reader; multi-billion-point worldwi
 | 17 | `tools/fetch-opensky.py`, `tests/data/check_opensky.py` | per hour `tar -xOf … \| gunzip \| gpstiles import --lat-col 3 --lon-col 4 --skip 1` · `build` · `bench` · the page | counts = `awk` over the whole day · airports' tiles = Python |
 | 18 | `tools/fetch-gbif.py`, `tests/data/check_gbif.py`, the stage 5 report | `unzip -p … \| gpstiles import --delim tab` (columns from the header) · `build` · `bench` · the page | rows = GBIF's `totalRecords` · counts = `awk` |
 
+### 12.8 Stage 6 steps (gpstiles v2: out-of-RAM + time filtering)
+
+The goal (approved by the developer 2026-12-16): serve multi-billion-point datasets smoothly when the file is bigger than RAM, add optional time-range filtering (`?t0=&t1=`), speed up tile encoding and HTTP serving, and benchmark v2 head-to-head against ClickHouse, PostGIS, `datamaps` and v1 under tight memory caps. Every v1 `.gpt` file stays readable.
+
+**In plain English**
+
+| Step | What we build | How we check it |
+|---|---|---|
+| 19 v1 cleanup + v2 foundation | Prior-art rows (`datamaps`, `adsb.exposed`) in `README.md`; bounded binary search (`tilefile_lower_bound` / `_counted`) + parent-interval narrowing in `src/area.c` (and shared by `src/render.c`); directory-fd atomic writes (`openat`/`renameat`/`unlinkat`) with POSIX `fsync(2)` of temp output files and parent directories in `src/main.c` (§9.1); Stage 6 plan in `DESIGN.md` and `TESTING.md` | Box counts and exports match slow counts and pre-step-19 (`2a15d22`) with far fewer actual binary-search probes · `fsync` flushes temp file before `renameat` and syncs the pinned parent folder fd afterwards, handling `EIO`/`EROFS`/`EBADF`/`EINVAL` cleanly · `tools/review.sh` parses steps 19–23 |
+| 20 `.gpt2` out-of-RAM format | Unified `.gpt2` file: superblocked `FOR-64` compression with per-block CRC32, sparse dense-tile pyramid, pure `pread()` reads (no `mmap`), and parallel radix sort; v1 `.gpt` stays readable | `.gpt2` counts, tiles and exports match v1 count for count / pixel for pixel · corrupted blocks caught by CRC32 · build matches Python sort · cold / low-RAM tile reads stay fast |
+| 21 Time index (Wavelet Matrix) | Optional `import --time-col` + cache-line-aligned inline-rank Wavelet Matrix in `.gpt2`, level-synchronous shared-prefix BFS, 4-quadrant parallelism, early pruning, `?t0=&t1=` API and browser Time Slider | Filtered tile pixels, box counts and CSV exports match a brute-force Python filter on `(x, y, t)` · unfiltered queries match non-time `.gpt2` · slider updates map and counts in Chrome |
+| 22 Fast server + indexed PNG | 8-bit indexed palette PNG (`PLTE` + `tRNS` + LUT) when a tile has ≤ 255 distinct non-empty colors, with automatic RGBA fallback above 255 colors; fixed worker thread pool, HTTP/1.1 keep-alive, `ETag` / `Cache-Control`, and export concurrency isolation | Decoded PNG pixels match v1 RGBA colors (including > 255-color fallback tiles) · keep-alive reuses sockets and handles `If-None-Match` → 304 · slow CSV exports do not stall tile requests |
+| 23 Benchmarks + v1.0.0 release | Reproducible Dockerized 2 GiB / 4 GiB benchmark suite (`bench/`) vs ClickHouse, PostGIS, `datamaps` and v1; updated `README.md` with honest trade-off tables; `v1.0.0` release | Docker harness reproduces cold/warm latency and RSS numbers · `make release-test` passes · after approval: `make release VERSION=1.0.0` |
+
+**Exact checks (commands and expected output)**
+
+| Step | Builds | You validate by | Expected result |
+|---|---|---|---|
+| 19 | `tilefile_lower_bound` / `_counted`, narrowed `area.c` (+ `render.c` sharing it), `dir_fd` + POSIX `fsync(2)` in `main.c`, `README.md` prior art, Stage 6 plan in `DESIGN.md`/`TESTING.md`, `tests/validate/step-19.sh` | `tests/validate/step-19.sh` · `make check` · `make sanitize` | Area counts/exports and rendered PNGs match `2a15d22` and Python oracle with measured probe reduction · temp `fsync` → `renameat` → parent-dir `fsync` order and `EIO`/`EROFS`/`EBADF`/`EINVAL` verified for absolute and relative paths · `tools/review.sh` accepts steps 19–23 |
+| 20 | `.gpt2` encoder/decoder (`FOR-64`, CRC32, sparse pyramid, `pread()`), parallel radix sort, v1 compatibility, `tests/validate/step-20.sh` | Build `.gpt2` and v1 `.gpt` from the same `.pts` · compare `info`, `count`, `render`, `/count`, `/export.csv` · flip one byte of a block · `bench` | Counts and PNGs match v1 · corrupted block returns an error, never garbage · `.gpt2` is smaller than v1 and runs without `mmap` |
+| 21 | `import --time-col`, Wavelet Matrix build + query (`?t0=&t1=`), browser Time Slider, `tests/validate/step-21.sh` | Import timestamped data · query tiles, box counts and CSV exports with `?t0=&t1=` vs Python brute-force · move the Time Slider in headless Chrome | Every filtered count, pixel and CSV row equals Python · Chrome screenshot shows filtered map with no console errors |
+| 22 | Indexed PNG (`PLTE`+`tRNS`, RGBA fallback > 255 colors), worker thread pool, HTTP/1.1 keep-alive, `ETag`/`Cache-Control`, export isolation, `tests/validate/step-22.sh` | Decode PNGs vs oracle (incl. > 255 distinct colors) · send keep-alive and `If-None-Match` requests · run slow exports alongside tile requests | Every pixel matches `tile_rules.py` · 304 on matching `ETag` · tiles stay fast while exports saturate export slots |
+| 23 | `bench/` Dockerized 2 GiB / 4 GiB suite, updated `README.md`, `v1.0.0` release, `tests/validate/step-23.sh` | Run `bench/` smoke/comparison · `make release-test` · after approval: `make release VERSION=1.0.0` | Reproducible benchmark table in `README.md` · unpacked `v1.0.0` passes smoke test · `dist/` tarball + `.sha256` + tag `v1.0.0` |
+
 ---
 
 ## 13. Validation facts (known answers)
@@ -693,6 +726,7 @@ The goal (the project's original plan): "GPX reader; multi-billion-point worldwi
 | OpenStreetMap GPS traces 2013 | `gpx-planet-2013-04-09.tar.xz` from planet.openstreetmap.org/gps/: 22,261,751,900 bytes, MD5 `ef0ac17afbaccd3a8f0bce6776a6e675` (= its `.md5`); 848,059 `.gpx` files and `metadata.xml` | Downloaded 2026-11-01, `md5` |
 | OSM track points | 2,676,451,044 in the dump · `metadata.xml` lists 2,674,972,244: its count matches the file for 847,960 files; 99 early uploads (ids 105,565–123,773) hold 1,478,800 more, their points repeated (Python's XML parser on the 15 biggest: the same count as the file, only 25–50% of (lat, lon, time) distinct) | `tests/data/osm_count.py` (Python's `tarfile` and a regular expression, file by file) · `xml.etree` |
 | OSM import | `rows=2676451044 imported=2675901374 skipped_zero=546151 skipped_out_of_range=3519 skipped_malformed=0` | rows = `osm_count.py`; the other numbers from gpstiles only (checked on sample files) |
+| OSM Berlin box (`13.2,52.4,13.6,52.6`) | `3,629,351` points | `tests/data/osm_berlin.py` (`box_rules.py` linear scan of all 167,652,619 points in enclosing tile `5/17/10` of `data/build/osm-gps.gpt`; independent of `area.c`, reads the `.gpt` built by `gpstiles`) and independent Codex replay, 2026-12-16 |
 | OpenSky aircraft positions, Monday 2022-06-27 | 24 hourly `states_2022-06-27-HH.csv.tar` from s3.opensky-network.org/data-samples (OpenSky's public samples, no account), 3,860,377,600 bytes; each = the bucket's listing in size and ETag (MD5, or for hours 14–17 the multipart ETag of 42 parts of 5 MiB) | `tools/fetch-opensky.py`, 2026-11-02 |
 | OpenSky rows and points | `rows=61296085 imported=56869562 skipped_zero=0 skipped_out_of_range=0 skipped_malformed=4426523`: the malformed rows are exactly the 4,426,523 with no position (empty `lat` and `lon`) | `awk` over every hour (`row_counts.awk`, LON=4 LAT=3 SKIP=1; `data/raw/opensky/awk-hours.txt`) · `awk -F,` count of empty positions |
 | GBIF occurrences of 2024 with coordinates | Download `0023351-261023074918325` (DOI 10.15468/dl.rb4bz5, 4,617 datasets), made 2026-11-02 with the developer's login: a 34,921,376,760-byte zip (= GBIF's size, every CRC checked) holding one 161,182,389,797-byte tab-separated CSV; latitude column 22, longitude 23 | `tools/fetch-gbif.py` · GBIF's `download.json` |
@@ -706,7 +740,7 @@ The goal (the project's original plan): "GPX reader; multi-billion-point worldwi
 
 | Feature | When |
 |---|---|
-| Time filter / time animation | Not stored (decided 2026-11-01, confirmed by the developer 2026-11-02, §12.6): would change the file format |
+| Time filter / time animation | Not in v1 `.gpt` (originally deferred 2026-11-01, §12.6); planned for Stage 6 (step 21: optional `--time-col` + Wavelet Matrix in `.gpt2`, `?t0=&t1=`) |
 | Compare two datasets | Not built |
 | Filter by other columns (fare, vehicle) | Later; needs a new index design |
 | Linux-only speedups (io_uring, O_DIRECT) | Not built (see Linux) |

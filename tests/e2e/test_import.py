@@ -429,7 +429,7 @@ def test_a_failed_import_leaves_an_existing_output_unchanged():
 
 
 def test_replacing_an_output_keeps_its_permissions():
-    """catches: re-importing over a private 0600 dataset makes it readable by other users (Codex step 2 round 2)"""
+    """catches: re-importing over a private 0600 dataset (directly or through a symlink) makes it readable by other users (Codex step 2 round 2, step 19 round 2)"""
     good = str(FIXTURES / "tdrive_small.txt")
     with tempfile.TemporaryDirectory() as tmp:
         new = pathlib.Path(tmp) / "new.pts"
@@ -441,6 +441,15 @@ def test_replacing_an_output_keeps_its_permissions():
         assert gpstiles_import(private, good).returncode == 0
         assert len(read_codes(private)) == 44
         assert private.stat().st_mode & 0o777 == 0o600, oct(private.stat().st_mode)
+        # Replacing a symlink pointing to a private 0600 file must also keep 0600 (not widen to umask).
+        target = pathlib.Path(tmp) / "target.pts"
+        target.write_bytes(b"secret")
+        target.chmod(0o600)
+        link = pathlib.Path(tmp) / "link.pts"
+        link.symlink_to(target)
+        assert gpstiles_import(link, good).returncode == 0
+        assert not link.is_symlink() and len(read_codes(link)) == 44
+        assert link.stat().st_mode & 0o777 == 0o600, oct(link.stat().st_mode)
 
 
 def current_umask():

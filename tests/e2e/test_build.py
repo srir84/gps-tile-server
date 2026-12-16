@@ -349,3 +349,120 @@ def test_a_file_size_limit_is_a_clean_error():
             assert result.stderr == f"gpstiles build: {failing}: File too large\n", (limit, result.stderr)
             assert os.listdir(out) == ["x.gpt"] and os.listdir(runs) == [], (os.listdir(out), os.listdir(runs))
             assert (out / "x.gpt").read_bytes() == b"previous dataset"
+
+
+def test_parent_dir_sync_error_is_reported_cleanly():
+    """catches: parent directory not opened for fsync before rename, or a parent-dir open error leaving temp files, printing a bogus 'left behind' line, or overwriting the previous output"""
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        return "SKIPPED: running as root bypasses 0o300 directory read-permission denial"
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = pathlib.Path(tmp)
+        pts = tmp / "in.pts"
+        pts.write_bytes(gpt.to_le_bytes([1, 2, 3]))
+        gpt_in = tmp / "in.gpt"
+        gpt_in.write_bytes(gpt.gpt_bytes([1, 2, 3]))
+        out = tmp / "out"
+        out.mkdir()
+        targets = [
+            (out / "x.pts", ["import", "--lon-col", "3", "--lat-col", "4", "-o", out / "x.pts", FIXTURES / "tdrive_small.txt"]),
+            (out / "x.gpt", ["build", "--tmp", tmp, "-o", out / "x.gpt", pts]),
+            (out / "x.png", ["render", gpt_in, "0", "0", "0", "-o", out / "x.png"]),
+        ]
+        for path, _ in targets:
+            path.write_bytes(b"previous output")
+        out.chmod(0o300)  # write + search allowed (mkstemp/write/unlink work), read denied (open parent dir fails EACCES)
+        try:
+            results = [gpstiles(*cmd) for _, cmd in targets]
+        finally:
+            out.chmod(0o755)
+        for (path, cmd), result in zip(targets, results):
+            lines = result.stderr.splitlines()
+            assert result.returncode == 1 and result.stdout == "", (cmd[0], result)
+            assert len(lines) == 1 and path.name in lines[0] and "Permission denied" in lines[0] and "left behind" not in lines[0], (cmd[0], lines)
+            assert path.read_bytes() == b"previous output", (cmd[0], "existing output changed despite parent-dir open failure")
+        assert sorted(os.listdir(out)) == ["x.gpt", "x.png", "x.pts"], os.listdir(out)
+
+
+def test_folder_output_paths_are_refused_upfront():
+    """catches: -o naming a folder, symlink to folder, '.', '..', or trailing-slash path doing input work before failing at rename"""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = pathlib.Path(tmp)
+        pts = tmp / "in.pts"
+        pts.write_bytes(gpt.to_le_bytes([1, 2, 3]))
+        gpt_in = tmp / "in.gpt"
+        gpt_in.write_bytes(gpt.gpt_bytes([1, 2, 3]))
+        folder = tmp / "dir"
+        folder.mkdir()
+        dir_link = tmp / "dir-link"
+        dir_link.symlink_to(folder)
+        for bad_out in (str(folder), f"{folder}/", str(dir_link), ".", ".."):
+            for cmd in (
+                ["import", "--lon-col", "3", "--lat-col", "4", "-o", bad_out, str(FIXTURES / "tdrive_small.txt")],
+                ["build", "-o", bad_out, str(pts)],
+                ["render", str(gpt_in), "0", "0", "0", "-o", bad_out],
+            ):
+                res = subprocess.run([os.path.abspath(os.environ["GPSTILES_BIN"]), *cmd],
+                                     cwd=folder, capture_output=True, text=True, timeout=30)
+                assert res.returncode == 1 and res.stdout == "", (bad_out, cmd[0], res)
+                assert len(res.stderr.splitlines()) == 1 and "is a folder" in res.stderr, (bad_out, cmd[0], res.stderr)
+        assert dir_link.is_symlink(), "symlink to folder was replaced"
+        assert os.listdir(folder) == [], os.listdir(folder)
+        # Destination validation runs BEFORE input work: bad input + folder output reports the folder first.
+        for cmd in (
+            ["render", "/dev/null", "0", "0", "0", "-o", "."],
+            ["build", "-o", ".", "/dev/null"],
+            ["import", "--lon-col", "3", "--lat-col", "4", "-o", ".", str(tmp / "missing.txt")],
+        ):
+            res = subprocess.run([os.path.abspath(os.environ["GPSTILES_BIN"]), *cmd],
+                                 cwd=folder, capture_output=True, text=True, timeout=30)
+            assert res.returncode == 1 and "is a folder" in res.stderr, (cmd[0], res)
+
+
+def test_parent_dir_rotation_publishes_to_pinned_dir():
+    """catches: pathname-based rename/unlink publishing into a newly rotated directory instead of the pinned parent directory fd"""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = pathlib.Path(tmp)
+        fifo = tmp / "in.fifo"
+        os.mkfifo(fifo)
+        rot = tmp / "rot"
+        moved = tmp / "rot_moved"
+        rot.mkdir()
+        proc = subprocess.Popen(
+            [os.environ["GPSTILES_BIN"], "import", "--lon-col", "3", "--lat-col", "4", "-o", str(rot / "out.pts"), str(fifo)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            wait_for_temp(rot, proc)
+            rot.rename(moved)
+            rot.mkdir()  # fresh empty directory now sits at the original pathname
+            with open(fifo, "wb") as w:
+                w.write(b"1,t,116.51172,39.92123\n2,t,116.51173,39.92124\n")
+            out_s, err_s = proc.communicate(timeout=15)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        assert proc.returncode == 0 and err_s == "" and "imported=2 " in out_s, (proc.returncode, out_s, err_s)
+        assert sorted(os.listdir(rot)) == [], f"replacement dir touched: {os.listdir(rot)}"
+        assert sorted(os.listdir(moved)) == ["out.pts"] and (moved / "out.pts").stat().st_size == 16, os.listdir(moved)
+
+
+def test_relative_output_paths_sync_current_directory():
+    """catches: folder_of() mishandling a bare relative output filename (no slash) when opening '.' for parent-dir fsync"""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = pathlib.Path(tmp)
+        bin_path = os.path.abspath(os.environ["GPSTILES_BIN"])
+        r1 = subprocess.run([bin_path, "import", "--lon-col", "3", "--lat-col", "4", "-o", "out.pts",
+                             str(FIXTURES / "tdrive_small.txt")], cwd=tmp, capture_output=True, text=True, timeout=30)
+        assert r1.returncode == 0 and r1.stderr == "", r1
+        r2 = subprocess.run([bin_path, "build", "-o", "out.gpt", "out.pts"],
+                            cwd=tmp, capture_output=True, text=True, timeout=30)
+        assert r2.returncode == 0 and r2.stderr == "", r2
+        r3 = subprocess.run([bin_path, "build", "-o", "./sub.gpt", "out.pts"],
+                            cwd=tmp, capture_output=True, text=True, timeout=30)
+        assert r3.returncode == 0 and r3.stderr == "", r3
+        assert (tmp / "out.gpt").read_bytes() == (tmp / "sub.gpt").read_bytes()
+        r4 = subprocess.run([bin_path, "render", "out.gpt", "0", "0", "0", "-o", "out.png"],
+                            cwd=tmp, capture_output=True, text=True, timeout=30)
+        assert r4.returncode == 0 and r4.stderr == "", r4
+        assert sorted(os.listdir(tmp)) == ["out.gpt", "out.png", "out.pts", "sub.gpt"], os.listdir(tmp)

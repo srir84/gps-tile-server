@@ -32,7 +32,8 @@ enum tilefile_status {
 /* Checks that the `size` bytes at `data` are a .gpt and, if so, fills *tf (map NULL). Pure: no files.
  * Header stats must be possible: all 0 with no points; else min ≤ max for the bounds and the view box,
  * and 1 ≤ densest pixel ≤ count, never growing with the zoom. The points are trusted to be sorted (build
- * writes them so): an unsorted file gives wrong counts, never a read outside the data. */
+ * writes them so): an unsorted file gives wrong counts (and area_points may emit out-of-box points from a
+ * square treated as fully inside), never a read outside the data. */
 enum tilefile_status tilefile_check(const unsigned char *data, size_t size, struct tilefile *tf);
 
 /* Opens, maps and checks the .gpt at `path`. Only on TILEFILE_OK is *tf filled and the file left
@@ -42,6 +43,15 @@ void tilefile_close(struct tilefile *tf);
 
 /* The i-th code, i < header.count. */
 uint64_t tilefile_code(const struct tilefile *tf, uint64_t i);
+
+/* The first index in [lo, hi) whose code is at least `value`, or hi if there is none. Callers pass
+ * lo ≤ hi ≤ header.count (out-of-range bounds are clamped as a safety backstop). */
+uint64_t tilefile_lower_bound(const struct tilefile *tf, uint64_t lo, uint64_t hi, uint64_t value);
+
+/* Like tilefile_lower_bound, also adding the actual number of tilefile_code() comparisons performed
+ * to *comparisons when non-NULL. */
+uint64_t tilefile_lower_bound_counted(const struct tilefile *tf, uint64_t lo, uint64_t hi, uint64_t value,
+                                      uint64_t *comparisons);
 
 /* Codes from `low` to `high` (both included) are codes *first .. *end - 1. */
 void tilefile_range(const struct tilefile *tf, uint64_t low, uint64_t high, uint64_t *first, uint64_t *end);

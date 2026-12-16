@@ -236,6 +236,43 @@ done:
     free(walked);
 }
 
+static void unsorted_file_never_reads_past_its_end(void)
+{
+    /* Exact-sized heap allocation with 300,000 unsorted codes (> 256*256*4 = 262,144 split threshold):
+     * forces count_cell() into its quadrant-splitting tilefile_lower_bound() path at zoom 0 so ASan
+     * catches any out-of-bounds read at points[n]. */
+    const size_t n = 300000;
+    unsigned char *buf = malloc(BUILD_HEADER_SIZE + 8 * n);
+    CHECK(buf != NULL);
+    if (buf == NULL)
+        return;
+    struct build_header h;
+    memset(&h, 0, sizeof h);
+    h.count = n;
+    h.max_x = h.max_y = h.view_max_x = h.view_max_y = UINT32_MAX;
+    for (unsigned z = 0; z <= GEO_MAX_ZOOM; z++)
+        h.max_pixel_count[z] = 1;
+    build_encode_header(&h, buf);
+    for (size_t i = 0; i < n; i++) {
+        uint64_t c = check_rand();
+        for (int k = 0; k < 8; k++)
+            buf[BUILD_HEADER_SIZE + 8 * i + (size_t)k] = (unsigned char)(c >> (8 * k));
+    }
+    struct tilefile tf;
+    CHECK(tilefile_check(buf, BUILD_HEADER_SIZE + 8 * n, &tf) == TILEFILE_OK);
+    static const unsigned zooms[] = {0, 4, 12, 24};
+    for (size_t zi = 0; zi < sizeof zooms / sizeof zooms[0]; zi++) {
+        unsigned z = zooms[zi];
+        unsigned char *png = NULL;
+        size_t size = 0;
+        uint64_t pts = 0;
+        CHECK(render_tile(&tf, z, 0, 0, &png, &size, &pts) == 0);
+        CHECK(png != NULL && size > 0 && pts <= n);
+        free(png);
+    }
+    free(buf);
+}
+
 const struct check_case render_cases[] = {
     {"pixel_counts_of_a_hand_made_tile",
      "x/y swapped, a pixel off by one, the bottom row drawn at the top, or a point of the next tile drawn in this one",
@@ -249,5 +286,8 @@ const struct check_case render_cases[] = {
     {"dense_tiles_count_the_same_as_walking_every_point",
      "a dense tile's quarters cut at the wrong code (points in the wrong pixel), a pixel counted twice or lost, or a cell's slice found past its end (step 13)",
      dense_tiles_count_the_same_as_walking_every_point},
+    {"unsorted_file_never_reads_past_its_end",
+     "render_tile reading past points[count - 1] via tilefile_lower_bound on an unsorted .gpt under ASan",
+     unsorted_file_never_reads_past_its_end},
 };
 const size_t render_cases_count = sizeof render_cases / sizeof render_cases[0];

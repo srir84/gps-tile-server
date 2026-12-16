@@ -159,6 +159,14 @@ static int same_file(const char *a, const char *b)
     return stat(a, &sa) == 0 && stat(b, &sb) == 0 && sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
 }
 
+/* 1 if input `a` and `out_name` inside pinned directory `dir_fd` name the same existing file. */
+static int same_file_at(const char *a, int dir_fd, const char *out_name)
+{
+    struct stat sa, sb;
+    return stat(a, &sa) == 0 && fstatat(dir_fd, out_name, &sb, 0) == 0 && sa.st_dev == sb.st_dev &&
+           sa.st_ino == sb.st_ino;
+}
+
 /* Imports every file into `out`. Returns 0, or 1 after printing which file failed. */
 static int import_files(char **files, int count, const char *out_path, FILE *out,
                         const struct import_options *options, struct import_counts *counts)
@@ -178,17 +186,20 @@ static int import_files(char **files, int count, const char *out_path, FILE *out
     return 0;
 }
 
-/* The temp output being written, if any. If the program is killed (Ctrl-C, kill, closing the terminal)
- * the signal handler removes it, so a half-written file never stays behind to be mistaken for data. */
-static const char *volatile temp_to_remove;
+/* The temp output being written, if any, pinned to its opened parent directory fd so renaming or
+ * removing it stays in that directory even if a parent path component changes. If the program is
+ * killed (Ctrl-C, kill, closing the terminal) the signal handler removes it with unlinkat. */
+static volatile int temp_dir_fd = -1;
+static const char *volatile temp_name;
 
 static void on_fatal_signal(int sig)
 {
-    const char *path = temp_to_remove;
-    if (path != NULL)
-        unlink(path);       /* unlink, signal and raise are safe to call in a signal handler */
+    int dfd = temp_dir_fd;
+    const char *name = temp_name;
+    if (dfd >= 0 && name != NULL)
+        unlinkat(dfd, name, 0); /* unlinkat, signal and raise are async-signal-safe (POSIX.1-2008) */
     signal(sig, SIG_DFL);
-    raise(sig);             /* delivered once this handler returns: die as the signal intended */
+    raise(sig);                 /* delivered once this handler returns: die as the signal intended */
 }
 
 static const int fatal_signals[] = {SIGINT, SIGTERM, SIGHUP, SIGQUIT};
@@ -212,57 +223,35 @@ static void install_signal_handlers(void)
     installed = 1;
 }
 
-/* Blocks (or unblocks) the fatal signals, so none lands between creating a temp file and recording it. */
-static void block_fatal_signals(int block)
+/* Blocks the fatal signals, saving the previous mask into *saved so signals already blocked by the
+ * caller stay blocked after restore_signals(). */
+static void block_fatal_signals(sigset_t *saved)
 {
     sigset_t set;
     sigemptyset(&set);
     for (size_t i = 0; i < sizeof fatal_signals / sizeof fatal_signals[0]; i++)
         sigaddset(&set, fatal_signals[i]);
-    sigprocmask(block ? SIG_BLOCK : SIG_UNBLOCK, &set, NULL);
+    sigprocmask(SIG_BLOCK, &set, saved);
 }
 
-/* Opens a new temp file next to `path` (PATH.tmp-XXXXXX) with the permissions of the file it will
- * replace, or the usual ones for a new file. Returns the stream and sets *tmp_path (to free), or
- * returns NULL with *tmp_path NULL after printing why. */
-static FILE *open_temp_beside(const char *command, const char *path, char **tmp_path)
+static void restore_signals(const sigset_t *saved)
 {
-    static const char suffix[] = ".tmp-XXXXXX";
-    size_t length = strlen(path);
-    *tmp_path = malloc(length + sizeof suffix);
-    if (*tmp_path == NULL) {
-        file_error(command, path, strerror(ENOMEM));
-        return NULL;
+    sigprocmask(SIG_SETMASK, saved, NULL);
+}
+
+/* The folder part of a path ("." if it has none), to free. NULL if out of memory. */
+static char *folder_of(const char *path)
+{
+    const char *slash = strrchr(path, '/');
+    if (slash == NULL)
+        return strdup(".");
+    size_t length = slash == path ? 1 : (size_t)(slash - path);
+    char *folder = malloc(length + 1);
+    if (folder != NULL) {
+        memcpy(folder, path, length);
+        folder[length] = '\0';
     }
-    memcpy(*tmp_path, path, length);
-    memcpy(*tmp_path + length, suffix, sizeof suffix);
-    install_signal_handlers();
-    block_fatal_signals(1);
-    int fd = mkstemp(*tmp_path);
-    if (fd >= 0)
-        temp_to_remove = *tmp_path;
-    block_fatal_signals(0); /* a signal that came meanwhile is handled now, and removes the file */
-    FILE *f = NULL;
-    if (fd >= 0) {
-        mode_t mask = umask(0);
-        umask(mask);
-        struct stat old;
-        mode_t mode = stat(path, &old) == 0 ? old.st_mode & 07777 : 0666 & ~mask; /* never widen access */
-        if (fchmod(fd, mode) == 0) /* mkstemp makes it 0600 */
-            f = fdopen(fd, "wb");
-    }
-    if (f == NULL) {
-        int error = errno;
-        if (fd >= 0) {
-            close(fd);
-            remove(*tmp_path);
-        }
-        temp_to_remove = NULL;
-        free(*tmp_path);
-        *tmp_path = NULL;
-        file_error(command, path, strerror(error));
-    }
-    return f;
+    return folder;
 }
 
 /* Prints that a temp file couldn't be removed and must be deleted by hand. */
@@ -273,21 +262,253 @@ static void left_behind(const char *command, const char *path, int error)
     file_error(command, path, reason);
 }
 
-/* Renames the temp output into place if status is 0, else removes it. Either way it is no longer a
- * temp file to remove on a signal. Returns the final status. */
-static int finish_temp(const char *command, const char *tmp_path, const char *out_path, int status)
+/* Syncs fd to storage with POSIX fsync(2), retrying only on EINTR (never on a real I/O error:
+ * Linux clears write-back errors after reporting them once). */
+static int sync_fd(int fd)
 {
-    if (status == 0 && rename(tmp_path, out_path) != 0)
-        status = file_error(command, out_path, strerror(errno));
-    if (status != 0 && remove(tmp_path) != 0) /* never leave a half-written file behind */
-        left_behind(command, tmp_path, errno);
-    temp_to_remove = NULL;
+    int status;
+    while ((status = fsync(fd)) != 0 && errno == EINTR)
+        ;
+    return status;
+}
+
+/* 1 if errno from fsync on a directory means the filesystem doesn't support syncing directories.
+ * EROFS (forced read-only remount on journal abort) and EBADF are treated as real errors. */
+static int dir_sync_unsupported(int error)
+{
+#if defined(EOPNOTSUPP) && EOPNOTSUPP != ENOTSUP
+    return error == EINVAL || error == ENOTSUP || error == EOPNOTSUPP;
+#else
+    return error == EINVAL || error == ENOTSUP;
+#endif
+}
+
+struct temp_output {
+    FILE *fp;
+    int dir_fd;
+    char *tmp_path;       /* full PATH.tmp-XXXXXX, owned (to free), used in left_behind() diagnostics */
+    const char *tmp_name; /* basename inside dir_fd (points into tmp_path) */
+    const char *out_name; /* basename of out_path inside dir_fd (points into out_path) */
+};
+
+/* Creates a new unique file inside `dir_fd` by filling the 6-char suffix at `xs` with random base-62
+ * characters and calling openat(O_CREAT|O_EXCL). When `record_signal` is non-zero, pins the created
+ * entry in temp_dir_fd/temp_name while fatal signals are blocked. Returns fd, or -1 with *out_err set. */
+static int create_unique_in(int dir_fd, const char *name_in_dir, char *xs, int record_signal, int *out_err)
+{
+    static const char alphabet[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    static uint64_t counter;
+    struct timespec ts_rt = {0, 0}, ts_mono = {0, 0};
+    clock_gettime(CLOCK_REALTIME, &ts_rt);
+    clock_gettime(CLOCK_MONOTONIC, &ts_mono);
+    uint64_t rng = (uint64_t)ts_rt.tv_sec ^ ((uint64_t)ts_rt.tv_nsec << 17) ^
+                   ((uint64_t)ts_mono.tv_nsec << 31) ^ ((uint64_t)getpid() * UINT64_C(0x9E3779B97F4A7C15)) ^
+                   (++counter * UINT64_C(0xBF58476D1CE4E5B9));
+
+    int fd = -1, open_err = EEXIST;
+    for (int attempt = 0; attempt < 128; attempt++) {
+        for (int k = 0; k < 6; k++) {
+            rng += UINT64_C(0x9E3779B97F4A7C15);
+            uint64_t z = rng;
+            z = (z ^ (z >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
+            z = (z ^ (z >> 27)) * UINT64_C(0x94D049BB133111EB);
+            z ^= z >> 31;
+            xs[k] = alphabet[z % 62];
+        }
+        sigset_t saved;
+        if (record_signal)
+            block_fatal_signals(&saved);
+        fd = openat(dir_fd, name_in_dir, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            if (record_signal) {
+                temp_dir_fd = dir_fd;
+                temp_name = name_in_dir;
+            }
+        } else {
+            open_err = errno;
+        }
+        if (record_signal)
+            restore_signals(&saved);
+        if (fd >= 0 || open_err != EEXIST)
+            break;
+    }
+    *out_err = open_err;
+    return fd;
+}
+
+/* Opens the parent directory of `path` upfront and creates a new temp file inside it via openat
+ * (PATH.tmp-XXXXXX) with the permissions of the existing file it will replace (following symlinks
+ * through the pinned parent so replacing a symlink to a private file preserves its mode), or the
+ * usual permissions for a new file. Refuses folders (including symlinks to folders) upfront before
+ * any work starts. Returns 0 and fills *out, or returns -1 after printing why. */
+static int open_temp_beside(const char *command, const char *path, struct temp_output *out)
+{
+    static const char suffix[] = ".tmp-XXXXXX";
+    memset(out, 0, sizeof *out);
+    out->dir_fd = -1;
+
+    size_t length = strlen(path);
+    const char *slash = strrchr(path, '/');
+    const char *base = slash != NULL ? slash + 1 : path;
+    if (length == 0 || path[length - 1] == '/' || strcmp(base, ".") == 0 || strcmp(base, "..") == 0) {
+        file_error(command, path, "is a folder (-o wants a file name)");
+        return -1;
+    }
+    char *dir = folder_of(path);
+    if (dir == NULL) {
+        file_error(command, path, strerror(ENOMEM));
+        return -1;
+    }
+    int dir_fd;
+    while ((dir_fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0 && errno == EINTR)
+        ;
+    if (dir_fd < 0) {
+        char reason[160];
+        snprintf(reason, sizeof reason, "can't open output folder (%s)", strerror(errno));
+        free(dir);
+        file_error(command, path, reason);
+        return -1;
+    }
+    free(dir);
+
+    struct stat old;
+    int have_old = 0;
+    if (fstatat(dir_fd, base, &old, 0) == 0) {
+        if (S_ISDIR(old.st_mode)) {
+            close(dir_fd);
+            file_error(command, path, "is a folder (-o wants a file name)");
+            return -1;
+        }
+        have_old = 1;
+    } else if (errno != ENOENT) {
+        int err = errno;
+        close(dir_fd);
+        file_error(command, path, strerror(err));
+        return -1;
+    }
+    mode_t mask = umask(0);
+    umask(mask);
+    mode_t mode = have_old ? old.st_mode & 07777 : 0666 & ~mask; /* never widen access */
+
+    char *tmp_path = malloc(length + sizeof suffix);
+    if (tmp_path == NULL) {
+        close(dir_fd);
+        file_error(command, path, strerror(ENOMEM));
+        return -1;
+    }
+    memcpy(tmp_path, path, length);
+    memcpy(tmp_path + length, suffix, sizeof suffix);
+    const char *tmp_name = tmp_path + (size_t)(base - path);
+    char *xs = tmp_path + length + 5; /* points at "XXXXXX" */
+
+    install_signal_handlers();
+    int open_err = 0;
+    int fd = create_unique_in(dir_fd, tmp_name, xs, 1, &open_err);
+
+    FILE *f = NULL;
+    int error = open_err;
+    if (fd >= 0) {
+        if (fchmod(fd, mode) == 0)
+            f = fdopen(fd, "wb");
+        if (f == NULL)
+            error = errno;
+    }
+    if (f == NULL) {
+        int unlink_err = 0;
+        if (fd >= 0) {
+            close(fd);
+            sigset_t saved;
+            block_fatal_signals(&saved);
+            if (unlinkat(dir_fd, tmp_name, 0) != 0)
+                unlink_err = errno;
+            temp_dir_fd = -1;
+            temp_name = NULL;
+            restore_signals(&saved);
+        }
+        close(dir_fd);
+        file_error(command, path, strerror(error));
+        if (unlink_err != 0)
+            left_behind(command, tmp_path, unlink_err);
+        free(tmp_path);
+        return -1;
+    }
+    out->fp = f;
+    out->dir_fd = dir_fd;
+    out->tmp_path = tmp_path;
+    out->tmp_name = tmp_name;
+    out->out_name = base;
+    return 0;
+}
+
+/* Flushes, fsyncs and closes the temp output `tmp->fp`. On a prior error (status != 0), skips
+ * flush/sync and only closes `tmp->fp`. Always closes `tmp->fp` exactly once. Returns the status. */
+static int close_temp(const char *command, struct temp_output *tmp, const char *out_path, int status)
+{
+    if (status == 0) {
+        errno = 0;
+        if (fflush(tmp->fp) != 0 || sync_fd(fileno(tmp->fp)) != 0)
+            status = file_error(command, out_path, strerror(errno != 0 ? errno : EIO));
+    }
+    errno = 0;
+    if (fclose(tmp->fp) != 0 && status == 0)
+        status = file_error(command, out_path, strerror(errno != 0 ? errno : EIO));
+    tmp->fp = NULL;
+    return status;
+}
+
+/* Atomically renames the temp output into place via renameat if status is 0 and syncs its parent
+ * directory fd, else removes it via unlinkat. Fatal signals are blocked around renameat/unlinkat and
+ * clearing temp_dir_fd/temp_name so the handler never touches a path after publish or cleanup. Always
+ * closes tmp->dir_fd and frees tmp->tmp_path. Returns the final status. */
+static int finish_temp(const char *command, struct temp_output *tmp, const char *out_path, int status)
+{
+    int renamed = 0, rename_err = 0, remove_err = 0;
+    sigset_t saved;
+    block_fatal_signals(&saved);
+    if (status == 0) {
+        if (renameat(tmp->dir_fd, tmp->tmp_name, tmp->dir_fd, tmp->out_name) == 0) {
+            renamed = 1;
+            temp_dir_fd = -1;
+            temp_name = NULL;
+        } else {
+            rename_err = errno;
+            status = 1;
+        }
+    }
+    if (!renamed) {
+        if (unlinkat(tmp->dir_fd, tmp->tmp_name, 0) != 0)
+            remove_err = errno;
+        temp_dir_fd = -1;
+        temp_name = NULL;
+    }
+    restore_signals(&saved);
+    if (rename_err != 0)
+        file_error(command, out_path, strerror(rename_err));
+    if (remove_err != 0)
+        left_behind(command, tmp->tmp_path, remove_err);
+    if (renamed) {
+        errno = 0;
+        if (sync_fd(tmp->dir_fd) != 0) {
+            int error = errno != 0 ? errno : EIO;
+            if (!dir_sync_unsupported(error)) {
+                char reason[160];
+                snprintf(reason, sizeof reason, "written, but directory sync failed (%s)", strerror(error));
+                status = file_error(command, out_path, reason);
+            }
+        }
+    }
+    close(tmp->dir_fd);
+    tmp->dir_fd = -1;
+    free(tmp->tmp_path);
+    tmp->tmp_path = NULL;
+    tmp->tmp_name = NULL;
+    tmp->out_name = NULL;
     return status;
 }
 
 /* gpstiles import ...: text rows → .pts, then one line of counts (DESIGN §8, §9.1). The .pts is
- * written to a temp file and renamed into place only on success, so a failed import never
- * changes an existing output file. */
+ * written to a temp file, fsynced and renamed into place via renameat only on success (so a pre-rename
+ * error leaves an existing output unchanged; a post-rename directory fsync failure still exits 1). */
 static int cmd_import(int argc, char **argv)
 {
     struct import_options options = {0, 0, ',', 0, 0, 0};
@@ -355,17 +576,20 @@ static int cmd_import(int argc, char **argv)
             return import_error("-o", out_path, "it is also an input file");
     }
 
-    char *tmp_path;
-    FILE *out = open_temp_beside("import", out_path, &tmp_path);
-    if (out == NULL)
+    struct temp_output tmp;
+    if (open_temp_beside("import", out_path, &tmp) != 0)
         return 1;
+    for (int f = 0; f < file_count; f++) {
+        if (same_file_at(files[f], tmp.dir_fd, tmp.out_name)) {
+            int st = close_temp("import", &tmp, out_path, 2);
+            finish_temp("import", &tmp, out_path, st);
+            return import_error("-o", out_path, "it is also an input file");
+        }
+    }
     struct import_counts counts = {0, 0, 0, 0, 0, 0};
-    int status = import_files(files, file_count, out_path, out, &options, &counts);
-    errno = 0;
-    if (fclose(out) != 0 && status == 0)
-        status = file_error("import", out_path, strerror(errno != 0 ? errno : EIO));
-    status = finish_temp("import", tmp_path, out_path, status);
-    free(tmp_path);
+    int status = import_files(files, file_count, out_path, tmp.fp, &options, &counts);
+    status = close_temp("import", &tmp, out_path, status);
+    status = finish_temp("import", &tmp, out_path, status);
     if (status != 0)
         return status;
     if (options.polyline_col != 0) /* a row is a list of points: how many points the lists held */
@@ -407,25 +631,11 @@ static int parse_mem(const char *text, uint64_t *bytes)
     return 0;
 }
 
-/* The folder part of a path ("." if it has none), to free. NULL if out of memory. */
-static char *folder_of(const char *path)
-{
-    const char *slash = strrchr(path, '/');
-    if (slash == NULL)
-        return strdup(".");
-    size_t length = slash == path ? 1 : (size_t)(slash - path);
-    char *folder = malloc(length + 1);
-    if (folder != NULL) {
-        memcpy(folder, path, length);
-        folder[length] = '\0';
-    }
-    return folder;
-}
-
-/* Opens an empty run file in `folder` and removes its name at once, so it is never left behind,
- * even if the program is killed. Returns NULL after printing why. If the name can't be removed,
- * nothing is written to it and the error names the file to delete by hand. */
-static FILE *open_run_file(const char *folder)
+/* Opens an empty run file inside pinned `dir_fd` (when dir_fd >= 0) or `folder` (when dir_fd < 0)
+ * and removes its name at once, so it is never left behind, even if the program is killed. Returns
+ * NULL after printing why. If the name can't be removed, nothing is written to it and the error names
+ * the file to delete by hand. */
+static FILE *open_run_file(int dir_fd, const char *folder)
 {
     static const char name[] = "/gpstiles-runs-XXXXXX";
     size_t length = strlen(folder);
@@ -437,13 +647,26 @@ static FILE *open_run_file(const char *folder)
     memcpy(path, folder, length);
     memcpy(path + length, name, sizeof name);
     FILE *f = NULL;
-    int fd = mkstemp(path);
-    int error = errno;
-    if (fd >= 0 && unlink(path) != 0) {
-        left_behind("build", path, errno);
-        close(fd);
-        free(path);
-        return NULL;
+    int fd, error;
+    if (dir_fd >= 0) {
+        const char *rel = path + length + 1; /* "gpstiles-runs-XXXXXX" */
+        char *xs = path + length + sizeof name - 7;
+        fd = create_unique_in(dir_fd, rel, xs, 0, &error);
+        if (fd >= 0 && unlinkat(dir_fd, rel, 0) != 0) {
+            left_behind("build", path, errno);
+            close(fd);
+            free(path);
+            return NULL;
+        }
+    } else {
+        fd = mkstemp(path);
+        error = errno;
+        if (fd >= 0 && unlink(path) != 0) {
+            left_behind("build", path, errno);
+            close(fd);
+            free(path);
+            return NULL;
+        }
     }
     if (fd >= 0) {
         f = fdopen(fd, "w+b");
@@ -534,7 +757,8 @@ static int check_build_files(char **files, int count, const char *out_path, uint
 }
 
 /* gpstiles build ...: .pts files → one sorted .gpt (DESIGN §5.3, §9.1). Like import, the output is
- * written to a temp file and renamed into place only on success. Prints the point and run counts. */
+ * written to a temp file, fsynced and renamed into place via renameat only on success. Prints the point
+ * and run counts. */
 static int cmd_build(int argc, char **argv)
 {
     uint64_t mem = 1024 * MIB;
@@ -573,27 +797,37 @@ static int cmd_build(int argc, char **argv)
             return build_error("-o", out_path, "it is also an input file");
     }
     uint64_t input_bytes;
-    int status = check_build_files(files, file_count, out_path, mem, &input_bytes);
-    if (status != 0)
-        return status;
-
-    status = 1;
-    char *default_tmp = NULL, *tmp_path = NULL;
+    int status = 1;
+    char *default_tmp = NULL;
     FILE *runs = NULL;
     struct build *b = NULL;
     struct build_header header;
     size_t runs_used = 0;
-    FILE *out = open_temp_beside("build", out_path, &tmp_path);
-    if (out == NULL)
+    struct temp_output tmp = {0};
+    tmp.dir_fd = -1;
+    /* Pin and validate the output directory before reading regular inputs, and check aliases against it. */
+    if (open_temp_beside("build", out_path, &tmp) != 0)
         goto done;
+    for (int f = 0; f < file_count; f++) {
+        if (same_file_at(files[f], tmp.dir_fd, tmp.out_name)) {
+            status = build_error("-o", out_path, "it is also an input file");
+            goto done;
+        }
+    }
+    status = check_build_files(files, file_count, out_path, mem, &input_bytes);
+    if (status != 0)
+        goto done;
+    status = 1;
+    int run_dir_fd = -1;
     if (tmp_folder == NULL) {
         tmp_folder = default_tmp = folder_of(out_path);
         if (default_tmp == NULL) {
             status = build_failed(BUILD_NO_MEMORY, 0, NULL, out_path, NULL);
             goto done;
         }
+        run_dir_fd = tmp.dir_fd; /* keep default sort scratch pinned to the same directory as the output */
     }
-    runs = open_run_file(tmp_folder);
+    runs = open_run_file(run_dir_fd, tmp_folder);
     if (runs == NULL)
         goto done;
     /* No bigger than the input: Linux refuses to reserve a --mem beyond the memory it has, even if unused. */
@@ -619,19 +853,16 @@ static int cmd_build(int argc, char **argv)
         }
     }
     errno = 0;
-    enum build_status result = build_finish(b, out, &header, &runs_used);
+    enum build_status result = build_finish(b, tmp.fp, &header, &runs_used);
     status = result == BUILD_OK ? 0 : build_failed(result, errno, NULL, out_path, tmp_folder);
 done:
     build_free(b);
     if (runs != NULL)
         fclose(runs);
-    if (out != NULL) {
-        errno = 0;
-        if (fclose(out) != 0 && status == 0)
-            status = file_error("build", out_path, strerror(errno != 0 ? errno : EIO));
-        status = finish_temp("build", tmp_path, out_path, status);
+    if (tmp.fp != NULL) {
+        status = close_temp("build", &tmp, out_path, status);
+        status = finish_temp("build", &tmp, out_path, status);
     }
-    free(tmp_path);
     free(default_tmp);
     if (status == 0)
         printf("points=%" PRIu64 " runs=%zu\n", header.count, runs_used);
@@ -785,28 +1016,32 @@ static int cmd_render(int argc, char **argv)
         return 2;
     if (same_file(args[0], out_path)) /* the rename would replace the dataset with a picture */
         return bad_argument("render", "-o", out_path, "it is also the input file");
+    /* Pin and validate the output destination before opening or drawing the input dataset. */
+    struct temp_output tmp;
+    if (open_temp_beside("render", out_path, &tmp) != 0)
+        return 1;
+    int status = 1;
+    unsigned char *png = NULL;
+    size_t size = 0;
+    uint64_t points = 0;
+    if (same_file_at(args[0], tmp.dir_fd, tmp.out_name)) {
+        status = bad_argument("render", "-o", out_path, "it is also the input file");
+        goto render_done;
+    }
     struct tilefile tf;
     if (open_gpt("render", args[0], &tf) != 0)
-        return 1;
-    unsigned char *png;
-    size_t size;
-    uint64_t points;
+        goto render_done;
     int failed = render_tile(&tf, zoom, x, y, &png, &size, &points);
     tilefile_close(&tf);
     if (failed) {
         fputs("gpstiles render: out of memory\n", stderr);
-        return 1;
+        goto render_done;
     }
-    char *tmp_path;
-    FILE *out = open_temp_beside("render", out_path, &tmp_path);
-    int status = 1;
-    if (out != NULL) {
-        errno = 0;
-        int written = fwrite(png, 1, size, out) == size;
-        status = fclose(out) == 0 && written ? 0 : file_error("render", out_path, strerror(errno != 0 ? errno : EIO));
-        status = finish_temp("render", tmp_path, out_path, status);
-        free(tmp_path);
-    }
+    errno = 0;
+    status = fwrite(png, 1, size, tmp.fp) == size ? 0 : file_error("render", out_path, strerror(errno != 0 ? errno : EIO));
+render_done:
+    status = close_temp("render", &tmp, out_path, status);
+    status = finish_temp("render", &tmp, out_path, status);
     free(png);
     if (status == 0)
         printf("points=%" PRIu64 " bytes=%zu\n", points, size);

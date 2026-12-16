@@ -13,7 +13,7 @@
 - **What it's not:** a database, a GIS or a cloud service. One 300 KB program: C11 + zlib.
 - **Scale:** 10 real datasets, 4.5 million to **2.7 billion** points. 2.7 billion points sort in 4 min 43 s using 1 GiB of memory.
 - **The trick:** each point becomes a 64-bit [Z-order (Morton) code](#the-key-idea-z-order), sorted once. Every map tile, at every zoom, is then one contiguous slice of the file, found by two binary searches. No tiles are pre-rendered.
-- **Start reading the code at** [`count_cell()` in `src/render.c`](src/render.c#L38): about 30 lines that turned an 83-million-point world tile from 164 ms into 0.6 ms.
+- **Start reading the code at** [`count_cell()` in `src/render.c`](src/render.c#L25): about 30 lines that turned an 83-million-point world tile from 164 ms into 0.6 ms.
 - **Data included?** No. You [download datasets](#datasets-none-included) yourself.
 
 <table>
@@ -54,12 +54,14 @@ One sort serves every zoom: the world is the whole file, each zoom-1 quarter a s
 | Counting dense squares by quarters (an implicit quadtree over the sorted file) | Zoomed-out tiles don't walk every point | Porto's world tile: 164 ms point by point → 0.6 ms |
 | Streaming import | Archives read through pipes, never unpacked | 848,059 GPX files in a 22 GB `tar.xz`: 27 min |
 | Exact counts | Every point is counted, none sampled; positions are stored to about 1 cm | box counts match independent tools |
-| Small and strict | C11, zlib only, `-Wall -Wextra -Wconversion -Werror`, ASan + UBSan | 3,500 lines of C, 300 KB binary |
+| Small and strict | C11, zlib only, `-Wall -Wextra -Wconversion -Werror`, ASan + UBSan | 3,700 lines of C, 300 KB binary |
 
 ### Compared with tools you may know
 
 | Tool | Approach | gpstiles differs by |
 |---|---|---|
+| [datamaps](https://github.com/e-n-f/datamaps) (Erica Fischer) | Prior-art C renderer: sorts points by Z-order (quadkey) into an `mmap`-ed file and renders dot-density PNG tiles on demand | Builds on the same sorted-Z-order idea; adds exact box and hover counts, streamed CSV export, GPX/polyline import, and a built-in Leaflet page in one binary |
+| [adsb.exposed](https://github.com/ClickHouse/adsb.exposed) (ClickHouse) | Columnar database ordered by Web-Mercator Morton code, rendering map tiles over billions of aircraft positions with SQL/time filters and companion sample tables | No database server or query engine: one 300 KB C binary and one flat file per dataset, trading SQL and attribute/time filters for zero setup and < 4 ms startup |
 | tippecanoe | Pre-builds vector tiles for each zoom, usually dropping points at low zooms to fit tile size limits | Pre-builds nothing: each tile is drawn on request from every point |
 | datashader | Rasterizes every point on request, in a Python (NumPy, Numba, Dask) stack | The same aggregate-every-point idea, as a 300 KB C server over a pre-sorted file |
 | PostGIS | A spatial database: indexes, arbitrary queries | No database: one sort; answers only points-in-tile and points-in-box, fast |
@@ -229,7 +231,7 @@ It listens on 127.0.0.1:8080. Another port: `make undeploy`, then `GPSTILES_PORT
 
 ## How it was built
 
-Written with AI coding agents (Claude building, Codex and a second Claude reviewing) in 22 steps, from 10 million Beijing taxi points to 2.7 billion worldwide; the developer chose the datasets and the scope, and approved the design and every step. Every count is checked against a separate tool, never against gpstiles itself (`awk`, DuckDB, Python, or the publisher's own totals), and each step planted bugs on purpose to show its tests catch them.
+Written with AI coding agents in small, reviewed steps, from 10 million Beijing taxi points to 2.7 billion worldwide; the developer chose the datasets and the scope, and approved the design and every step. Every count is checked against a separate tool, never against gpstiles itself (`awk`, DuckDB, Python, or the publisher's own totals), and each step planted bugs on purpose to show its tests catch them.
 
 Step reports, with real output, planted bugs and review findings: [`docs/steps/`](docs/steps/README.md). Design, with pictures: [`docs/DESIGN.md`](docs/DESIGN.md). Test strategy: [`docs/TESTING.md`](docs/TESTING.md).
 

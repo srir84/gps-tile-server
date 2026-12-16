@@ -32,7 +32,7 @@ Use only these to build, test, review and deploy. Build and test commands exist 
 ## Workflow (every step)
 1. Work only on the step the newest step file's "Next" names (or the developer asks for).
 2. Start `docs/steps/step-N.md` from `docs/steps/TEMPLATE.md`, status `in progress`.
-3. Build the step as `docs/DESIGN.md` section 12 describes for it (§12.2–§12.7, stages 1–5). Nothing from later steps.
+3. Build the step as `docs/DESIGN.md` section 12 describes for it (§12.2–§12.8, stages 1–6). Nothing from later steps.
 4. Verify: `make verify` green (step 0a: `make check` + `make sanitize`), plus the bug-catching proof (see "Definition of done").
 5. Review: `tools/review.sh N` (in step 0a, before the script exists: `codex exec -s read-only` by hand). Fix each finding or write why not. At most 2 rounds.
 6. Validate: run the step's validation for real (CLI output, headless Chrome screenshot for steps 4 and 6) and look at the result.

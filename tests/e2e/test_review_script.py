@@ -189,13 +189,17 @@ def test_the_real_docs_give_each_step_only_its_step_table_rows():
     with tempfile.TemporaryDirectory() as tmp:
         repo = Repo(tmp, docs={"docs/DESIGN.md": (real / "DESIGN.md").read_text(),
                                "docs/TESTING.md": (real / "TESTING.md").read_text()})
-        for step in ["21", "24", "40"]:  # rows of the .gpt header's table and §8's, not steps (12 and 16 are steps now)
+        for step in ["24", "40"]:  # rows of the .gpt header's table and §8's, not steps (12, 16 and 21 are steps now)
             assert repo.review(step).returncode == 2, step
-        for step, words in [("8", "Export"), ("10", "GeoLife")]:
+        for step, words in [("8", "Export"), ("10", "GeoLife"), ("19", "v1 cleanup"), ("20", ".gpt2"),
+                            ("21", "Time index"), ("22", "Fast server"), ("23", "Benchmarks")]:
             assert repo.review(step).returncode == 0, step
             prompt = (repo.fake / "prompt.txt").read_text()
-            rows = prompt.split("(DESIGN §12.2, or §12.4 for stage 2):\n")[1].split("\n\nTests this step")[0].splitlines()
-            assert len(rows) == 2 and words in rows[0] and "uint32" not in prompt, (step, rows)
+            design_rows = prompt.split("(DESIGN §12):\n")[1].split("\n\nTests this step")[0].splitlines()
+            testing_rows = prompt.split("(TESTING §9):\n")[1].split("\n\nLook for:")[0].splitlines()
+            assert len(design_rows) == 2 and words in design_rows[0], (step, design_rows)
+            assert len(testing_rows) == 1 and testing_rows[0].startswith(f"| {step} |"), (step, testing_rows)
+            assert "uint32" not in prompt and "21 empty files" not in prompt, (step, prompt)
 
 
 def test_reply_without_summary_does_not_use_up_a_round():

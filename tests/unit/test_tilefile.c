@@ -135,6 +135,102 @@ static void a_code_range_includes_both_ends_and_every_equal_code(void)
     CHECK_EQ_U64(99000, tilefile_code(&tf, n - 1));
 }
 
+static uint64_t linear_lower_bound(const struct tilefile *tf, uint64_t lo, uint64_t hi, uint64_t value)
+{
+    for (uint64_t i = lo; i < hi; i++) {
+        if (tilefile_code(tf, i) >= value)
+            return i;
+    }
+    return hi;
+}
+
+static void lower_bound_searches_only_the_given_subrange(void)
+{
+    /* Exact-sized heap buffer (1,001 points) so ASan catches any read at points[n]. */
+    size_t n = 1001;
+    unsigned char *exact = malloc(BUILD_HEADER_SIZE + 8 * n);
+    CHECK(exact != NULL);
+    if (exact == NULL)
+        return;
+    for (size_t i = 0; i < 1000; i++)
+        codes[i] = (uint64_t)(i % 100) * 1000;
+    codes[1000] = UINT64_MAX;
+    qsort(codes, n, sizeof codes[0], compare_u64);
+    struct build_header h;
+    possible_stats(&h, n);
+    build_encode_header(&h, exact);
+    for (size_t i = 0; i < n; i++)
+        store_le64(exact + BUILD_HEADER_SIZE + 8 * i, codes[i]);
+    struct tilefile tf;
+    CHECK(tilefile_check(exact, BUILD_HEADER_SIZE + 8 * n, &tf) == TILEFILE_OK);
+
+    /* Empty subranges, including [n, n) (under ASan, proves no read at points[n]) and clamped bad bounds. */
+    uint64_t probes = 0;
+    CHECK_EQ_U64(0, tilefile_lower_bound_counted(&tf, 0, 0, 0, &probes));
+    CHECK_EQ_U64(500, tilefile_lower_bound_counted(&tf, 500, 500, 5000, &probes));
+    CHECK_EQ_U64(n, tilefile_lower_bound_counted(&tf, n, n, UINT64_MAX, &probes));
+    CHECK_EQ_U64(0, probes); /* empty slices never read any code */
+    CHECK_EQ_U64(n, tilefile_lower_bound(&tf, n + 50, n + 100, 0));
+    CHECK_EQ_U64(200, tilefile_lower_bound(&tf, 300, 200, 0));
+
+    /* Single-element subrange [i, i + 1) at edges and UINT64_MAX. */
+    CHECK_EQ_U64(50, tilefile_lower_bound(&tf, 50, 51, 4999));
+    CHECK_EQ_U64(50, tilefile_lower_bound(&tf, 50, 51, 5000));
+    CHECK_EQ_U64(51, tilefile_lower_bound(&tf, 50, 51, 5001));
+    CHECK_EQ_U64(1000, tilefile_lower_bound(&tf, 1000, 1001, UINT64_MAX));
+    CHECK_EQ_U64(1000, tilefile_lower_bound(&tf, 1000, 1001, 0));
+
+    /* Duplicate run 50..59 (all 5000) straddling lo=53 and hi=57: must never step outside [53, 57). */
+    CHECK_EQ_U64(53, tilefile_lower_bound(&tf, 53, 57, 5000));
+    CHECK_EQ_U64(53, tilefile_lower_bound(&tf, 53, 57, 0));
+    CHECK_EQ_U64(57, tilefile_lower_bound(&tf, 53, 57, 5001));
+
+    /* Actual probe count stays O(log n) — catches replacing binary search with a linear scan. */
+    probes = 0;
+    CHECK_EQ_U64(500, tilefile_lower_bound_counted(&tf, 0, n, 50000, &probes));
+    CHECK(probes > 0 && probes <= 11);
+
+    /* 500 random subranges checked against linear scan over [lo, hi). */
+    for (int round = 0; round < 500; round++) {
+        uint64_t a = check_rand() % (n + 1);
+        uint64_t b = check_rand() % (n + 1);
+        uint64_t lo = a < b ? a : b, hi = a < b ? b : a;
+        uint64_t q;
+        if (round % 4 == 0) {
+            q = codes[check_rand() % n];
+        } else if (round % 4 == 1) {
+            uint64_t c = codes[check_rand() % n];
+            q = c < UINT64_MAX ? c + 1u : c;
+        } else if (round % 4 == 2) {
+            q = check_rand() % 2 ? 0 : UINT64_MAX;
+        } else {
+            q = check_rand() % 105000;
+        }
+        CHECK_EQ_U64(linear_lower_bound(&tf, lo, hi, q), tilefile_lower_bound(&tf, lo, hi, q));
+    }
+    free(exact);
+
+    /* Poisoned-outside sentinel test in its own exact-sized 300-point allocation: [100, 200) is sorted,
+     * <100 holds UINT64_MAX, >=200 holds 0. Searching outside [100, 200) hits inverted sentinels. */
+    unsigned char *poison = malloc(BUILD_HEADER_SIZE + 8 * 300);
+    CHECK(poison != NULL);
+    if (poison == NULL)
+        return;
+    possible_stats(&h, 300);
+    build_encode_header(&h, poison);
+    for (size_t i = 0; i < 300; i++) {
+        uint64_t v = i < 100 ? UINT64_MAX : i < 200 ? (uint64_t)(i - 100) * 10 + 1000 : 0;
+        store_le64(poison + BUILD_HEADER_SIZE + 8 * i, v);
+    }
+    CHECK(tilefile_check(poison, BUILD_HEADER_SIZE + 8 * 300, &tf) == TILEFILE_OK);
+    CHECK_EQ_U64(100, tilefile_lower_bound(&tf, 100, 200, 1000));
+    CHECK_EQ_U64(150, tilefile_lower_bound(&tf, 100, 200, 1500));
+    CHECK_EQ_U64(151, tilefile_lower_bound(&tf, 100, 200, 1501));
+    CHECK_EQ_U64(200, tilefile_lower_bound(&tf, 100, 200, 5000));
+    CHECK_EQ_U64(100, tilefile_lower_bound(&tf, 100, 200, 500));
+    free(poison);
+}
+
 static void broken_files_are_refused_and_a_good_header_reads_back(void)
 {
     struct build_header h = {3, 11, 12, 13, 14, {0}, 21, 22, 23, 24};
@@ -194,6 +290,9 @@ const struct check_case tilefile_cases[] = {
     {"a_code_range_includes_both_ends_and_every_equal_code",
      "the binary search stops inside a run of equal codes, drops the last code, or wraps at UINT64_MAX",
      a_code_range_includes_both_ends_and_every_equal_code},
+    {"lower_bound_searches_only_the_given_subrange",
+     "tilefile_lower_bound reading outside [lo, hi), stopping inside equal codes, failing on empty/single/out-of-range bounds, or wrapping at UINT64_MAX",
+     lower_bound_searches_only_the_given_subrange},
     {"broken_files_are_refused_and_a_good_header_reads_back",
      "a wrong label, version, header size, point count or impossible stats accepted (reads past the file, divides by a 0 max), or fields read from the wrong offset",
      broken_files_are_refused_and_a_good_header_reads_back},

@@ -1,6 +1,7 @@
 /* area.h: exact point counts in a box, and the points themselves for export (DESIGN §5.6, §9.2 box rule).
- * The box is covered with Z-order squares: a square fully inside adds its slice length (2 binary
- * searches), a square on the edge is split in 4 until its slice is small, then checked point by point. */
+ * The box is covered with Z-order squares: a square fully inside adds its slice length, a square on the
+ * edge splits its parent slice into quarters that overlap the box (via bounded binary searches) until small,
+ * then checks points one by one. */
 #ifndef AREA_H
 #define AREA_H
 
@@ -19,8 +20,17 @@ struct area_box {
  * range (§9.4), w ≤ e and s ≤ n. Returns 0, or -1 with *why saying what is wrong. */
 int area_parse_bbox(const char *text, struct area_box *box, const char **why);
 
+/* Work counters filled by area_count_stats (for tests verifying parent-interval narrowing). */
+struct area_stats {
+    uint64_t searches;    /* calls to tilefile_lower_bound_counted */
+    uint64_t comparisons; /* actual tilefile_code() comparisons performed across those calls */
+};
+
 /* The number of points inside the box. */
 uint64_t area_count(const struct tilefile *tf, const struct area_box *box);
+
+/* Like area_count, also filling *stats if non-NULL. */
+uint64_t area_count_stats(const struct tilefile *tf, const struct area_box *box, struct area_stats *stats);
 
 /* Calls `emit` for the points inside the box in file order (sorted by code), at most `limit` of them,
  * until `emit` returns non-zero. Returns the points emitted. */

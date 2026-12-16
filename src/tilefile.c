@@ -127,26 +127,41 @@ uint64_t tilefile_code(const struct tilefile *tf, uint64_t i)
     return load_le64(tf->points + 8 * i);
 }
 
-/* The index of the first code ≥ value, or count if there is none. */
-static uint64_t lower_bound(const struct tilefile *tf, uint64_t value)
+uint64_t tilefile_lower_bound_counted(const struct tilefile *tf, uint64_t lo, uint64_t hi, uint64_t value,
+                                      uint64_t *comparisons)
 {
-    uint64_t low = 0, high = tf->header.count;
-    while (low < high) {
-        uint64_t middle = low + (high - low) / 2;
+    if (hi > tf->header.count)
+        hi = tf->header.count;
+    if (lo > hi)
+        lo = hi;
+    uint64_t probes = 0;
+    while (lo < hi) {
+        uint64_t middle = lo + (hi - lo) / 2;
+        probes++;
         if (tilefile_code(tf, middle) < value)
-            low = middle + 1;
+            lo = middle + 1;
         else
-            high = middle;
+            hi = middle;
     }
-    return low;
+    if (comparisons != NULL)
+        *comparisons += probes;
+    return lo;
+}
+
+uint64_t tilefile_lower_bound(const struct tilefile *tf, uint64_t lo, uint64_t hi, uint64_t value)
+{
+    return tilefile_lower_bound_counted(tf, lo, hi, value, NULL);
 }
 
 void tilefile_range(const struct tilefile *tf, uint64_t low, uint64_t high, uint64_t *first, uint64_t *end)
 {
-    *first = lower_bound(tf, low);
-    *end = high == UINT64_MAX ? tf->header.count : lower_bound(tf, high + 1);
-    if (*end < *first) /* low > high */
+    uint64_t count = tf->header.count;
+    *first = tilefile_lower_bound(tf, 0, count, low);
+    if (low > high) {
         *end = *first;
+        return;
+    }
+    *end = high == UINT64_MAX ? count : tilefile_lower_bound(tf, *first, count, high + 1);
 }
 
 void tilefile_tile(const struct tilefile *tf, unsigned zoom, uint32_t x, uint32_t y, uint64_t *first,

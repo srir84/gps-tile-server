@@ -9,7 +9,7 @@ step=${1:-}
 case $step in
     [0-9] | [0-9][a-z] | [1-9][0-9]) ;;
     *)
-        echo "usage: tools/review.sh N   (a step from DESIGN §12.2 or §12.4, e.g. 1, 3a or 10)" >&2
+        echo "usage: tools/review.sh N   (a step from DESIGN §12, e.g. 1, 3a or 19)" >&2
         exit 2
         ;;
 esac
@@ -18,7 +18,7 @@ esac
 design_rows=$(sed -n '/^## 12\. /,/^## 13\. /p' docs/DESIGN.md | grep -E "^\| $step[ |]")
 testing_row=$(sed -n '/^## 9\. /,/^## 10\. /p' docs/TESTING.md | grep -E "^\| $step \|")
 if [ -z "$design_rows" ] || [ -z "$testing_row" ]; then
-    echo "review.sh: step $step has no rows in DESIGN §12.2/§12.4 or TESTING §9" >&2
+    echo "review.sh: step $step has no rows in DESIGN §12 or TESTING §9" >&2
     exit 2
 fi
 
@@ -73,7 +73,7 @@ Don't run make (the sandbox can't write build/). Reading files and git commands 
 The rules are in AGENTS.md. The design is docs/DESIGN.md, the test plan docs/TESTING.md.
 The full change for this step, new files included, is in $diff_file (base $base).
 
-What this step must build (DESIGN §12.2, or §12.4 for stage 2):
+What this step must build (DESIGN §12):
 $design_rows
 
 Tests this step must add (TESTING §9):

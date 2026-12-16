@@ -17,19 +17,6 @@ static const unsigned char STOPS[5][3] = {
 /* A cell with more points than this per pixel is cut into quarters; a sparser one is walked point by point. */
 #define SPLIT_POINTS_PER_PIXEL 4
 
-/* The first index in [lo, hi) whose code is at least `value` (the codes are sorted). */
-static uint64_t first_at_least(const struct tilefile *tf, uint64_t lo, uint64_t hi, uint64_t value)
-{
-    while (lo < hi) {
-        uint64_t mid = lo + (hi - lo) / 2;
-        if (tilefile_code(tf, mid) < value)
-            lo = mid + 1;
-        else
-            hi = mid;
-    }
-    return lo;
-}
-
 /* Counts the points [first, end) of one square cell of the tile into counts: `depth` levels below the tile (its side
  * 256 >> depth pixels), (px, py) its top-left pixel, `start` its first code (its points' codes are the 4^(32 - zoom -
  * depth) codes from start on). A one-pixel cell's count is its slice's length. A dense cell is cut into its 4
@@ -58,7 +45,7 @@ static void count_cell(const struct tilefile *tf, unsigned zoom, uint64_t first,
     uint64_t quarter = 1ull << (2 * (31 - zoom - depth)); /* side > 1, so zoom + depth ≤ 31 */
     uint64_t cut[5] = {first, 0, 0, 0, end};
     for (unsigned k = 1; k < 4; k++)
-        cut[k] = first_at_least(tf, cut[k - 1], end, start + k * quarter);
+        cut[k] = tilefile_lower_bound(tf, cut[k - 1], end, start + k * quarter);
     unsigned half = side / 2;
     for (unsigned k = 0; k < 4; k++)
         count_cell(tf, zoom, cut[k], cut[k + 1], depth + 1, px + (k & 1) * half, py + (k >> 1) * half,
