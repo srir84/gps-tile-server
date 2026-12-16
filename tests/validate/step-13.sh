@@ -36,9 +36,12 @@ before, now, gpts = sys.argv[1], sys.argv[2], sys.argv[3:]
 compared = 0
 with tempfile.TemporaryDirectory() as tmp:
     for path in gpts:
-        with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
-            n = (len(m) - 256) // 8
-            codes = [struct.unpack_from("<Q", m, 256 + 8 * (i * n // 16))[0] for i in range(16)] if n else []
+        with open(path, "rb") as f:
+            if f.read(8) != b"GPSTILE\0":
+                continue  # skip v2 .gpt2 files saved with a .gpt suffix
+            with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
+                n = (len(m) - 256) // 8
+                codes = [struct.unpack_from("<Q", m, 256 + 8 * (i * n // 16))[0] for i in range(16)] if n else []
         tiles = set()
         for code in codes:
             for zoom in range(25):

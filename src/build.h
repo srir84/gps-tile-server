@@ -17,6 +17,11 @@
 #define BUILD_MERGE_CODES 8192 /* the merge reads each run through a window of at most 64 KiB, */
 #define BUILD_MERGE_MIN 512     /* shrunk to chunk / runs (at least 4 KiB) to stay within --mem */
 
+enum build_format {
+    BUILD_FORMAT_V1 = 1, /* flat .gpt (256-byte header + sorted uint64 array) */
+    BUILD_FORMAT_V2 = 2  /* compressed out-of-RAM .gpt2 (512-byte header + FOR-64 + sparse pyramid) */
+};
+
 /* Stats are 0 when count is 0. A pixel at zoom z is 1/256 of a tile's side: the top 2(z+8) bits
  * of a code. The view box is the middle 90% of points on each axis (5% cut from each end), widened
  * to 65,536-unit histogram buckets. */
@@ -47,14 +52,19 @@ struct build *build_start(size_t chunk_codes, FILE *runs);
 /* Adds every code of one .pts stream (little-endian uint64s). */
 enum build_status build_add(struct build *b, FILE *in);
 
-/* Merges the runs into `out` (a new, seekable file): 256-byte header, then the sorted codes.
- * Fills *header and *runs_used. */
+/* Merges the runs into `out` (a new, seekable read-write file): v1 256-byte header + sorted codes,
+ * or v2 .gpt2 (512-byte header + FOR-64 superblocks + sparse pyramid + directory). For v2,
+ * `pyr_thresh` = 0 selects the default threshold (131,072). Fills *header and *runs_used. */
+enum build_status build_finish_format(struct build *b, FILE *out, enum build_format format, uint64_t pyr_thresh,
+                                      struct build_header *header, size_t *runs_used);
+
+/* Convenience wrapper for v1 .gpt (BUILD_FORMAT_V1). */
 enum build_status build_finish(struct build *b, FILE *out, struct build_header *header, size_t *runs_used);
 
 void build_free(struct build *b);
 
-/* 1 if 16 bytes start a .gpt, finished or not: the label, version 1 (or 0 while a build is still
- * writing it, so a killed build's leftover is recognized too) and header size 256. */
+/* 1 if 16 bytes start a v1 .gpt or v2 .gpt2, finished or not (version 0 while a build is still
+ * writing it, so a killed build's leftover is recognized too). */
 int build_is_gpt(const unsigned char head[16]);
 
 /* The 256-byte little-endian header (DESIGN §9.3): magic 0, version 8, header size 12, count 16,

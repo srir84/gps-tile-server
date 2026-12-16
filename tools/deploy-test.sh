@@ -54,10 +54,11 @@ deploy() { # release name, program
     GPSTILES_RELEASE=$1 GPSTILES_BINARY=$2 tools/deploy.sh deploy > "$work/deploy.out" 2>&1
 }
 
-# A tiny dataset (3 points) and the test programs.
+# Two tiny datasets (v1 .gpt and v2 .gpt2, 3 points) and the test programs.
 python3 -I -c 'import struct, sys; sys.stdout.buffer.write(struct.pack("<3Q", 1, 2**40, 2**63))' > "$work/tiny.pts" &&
-    build/gpstiles build -o "$work/tiny.gpt" "$work/tiny.pts" > /dev/null || fail "can't build the test dataset"
-echo "$work/tiny.gpt" > "$GPSTILES_HOME/datasets.conf"
+    build/gpstiles build -o "$work/tiny.gpt" "$work/tiny.pts" > /dev/null &&
+    build/gpstiles build -o "$work/tiny-v2.gpt2" "$work/tiny.pts" > /dev/null || fail "can't build the test datasets"
+printf '%s\n%s\n' "$work/tiny.gpt" "$work/tiny-v2.gpt2" > "$GPSTILES_HOME/datasets.conf"
 printf '#!/bin/sh\nexit 1\n' > "$work/bin/exits"
 printf '#!/bin/sh\n# Works when run by hand, fails when launchd starts it (in /).\n[ "$(pwd)" = / ] && exit 1\nexec %q "$@"\n' \
     "$ROOT/build/gpstiles" > "$work/bin/fails-as-service"
@@ -68,7 +69,9 @@ cat > "$work/bin/bad-tiles" <<'PY'
 # 200), no-page (nothing at /), wrong-page (an answer at /, but not the map page). The smoke test must refuse each.
 import http.server, json, os, sys
 mode, args = os.path.basename(sys.argv[0]), sys.argv[1:]
-port, ids = int(args[args.index("--port") + 1]), [os.path.basename(a)[:-4] for a in args if a.endswith(".gpt")]
+port = int(args[args.index("--port") + 1])
+ids = [os.path.basename(a)[:-5] if a.endswith(".gpt2") else os.path.basename(a)[:-4]
+       for a in args if a.endswith((".gpt", ".gpt2"))]
 tile = open(sys.argv[0] + ".png", "rb").read()  # a real tile, for the modes that get tiles right
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -106,13 +109,18 @@ for mode in bad-tiles corrupt-png missing-id no-404 no-page wrong-page; do
     [ "$mode" = bad-tiles ] || cp "$work/bin/bad-tiles" "$work/bin/$mode"
     build/gpstiles render "$work/tiny.gpt" 0 0 0 -o "$work/bin/$mode.png" > /dev/null || fail "can't draw a tile"
 done
-# A release from before the map page (step 5b): the dataset list, tiles, 404 for everything else, and no
+# A v1-only release from before the map page (step 5b) and before .gpt2 (step 20): refuses any .gpt2
+# file (just like real v1 gpstiles), serves v1 datasets and tiles, 404 for everything else, and no
 # page in the program. Its tile is read from a fixed path, as a deploy copies only the program.
 cat > "$work/bin/old-release" <<'PY'
 #!/usr/bin/env python3
 import http.server, json, os, sys
 args = sys.argv[1:]
-port, ids = int(args[args.index("--port") + 1]), [os.path.basename(a)[:-4] for a in args if a.endswith(".gpt")]
+port = int(args[args.index("--port") + 1])
+if any(a.endswith(".gpt2") for a in args):
+    print("gpstiles serve: unsupported .gpt2 format in v1 release", file=sys.stderr)
+    sys.exit(1)
+ids = [os.path.basename(a)[:-4] for a in args if a.endswith(".gpt")]
 tile = open("@TILE@", "rb").read()
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -277,16 +285,25 @@ cp "$work/good-2.saved" "$GPSTILES_HOME/releases/test-good-2/gpstiles"
 tools/deploy.sh smoke > /dev/null || fail "the service doesn't answer after the failed rollback"
 ok "a rollback to a broken release swaps back to test-good-1, which answers"
 
-# 11c. A release from before the map page (step 5b) deploys, and a rollback to it works: the smoke test
-# looks for the page only in a program that has it.
-deploy test-old-release "$work/bin/old-release" || fail "a release without the page was refused: $(tail -2 "$work/deploy.out")"
+# 11c. A v1-only release from before the map page (step 5b) and before .gpt2 (step 20) deploys on v1
+# datasets; a failed upgrade adding .gpt2 automatically rolls back BOTH binary and datasets.conf so
+# the v1-only service stays online; a good v2 upgrade succeeds, and manual rollback to v1-only works.
+printf '%s\n' "$work/tiny.gpt" > "$GPSTILES_HOME/datasets.conf"
+deploy test-old-release "$work/bin/old-release" || fail "a v1-only release without the page was refused: $(tail -2 "$work/deploy.out")"
 grep -q "no map page (a release from before step 6)" "$work/deploy.out" || fail "no word of the missing page: $(tail -1 "$work/deploy.out")"
+printf '%s\n%s\n' "$work/tiny.gpt" "$work/tiny-v2.gpt2" > "$GPSTILES_HOME/datasets.conf"
+deploy test-v2-upgrade-fails "$work/bin/fails-as-service" && fail "failed v2 upgrade was accepted"
+[ "$(current)" = releases/test-old-release ] || fail "failed v2 upgrade did not roll back to v1-only release: $(current)"
+! grep -q "tiny-v2.gpt2" "$GPSTILES_HOME/datasets.conf" || fail "automatic rollback left .gpt2 in datasets.conf for v1-only release"
+tools/deploy.sh smoke > /dev/null || fail "v1-only service does not answer after automatic rollback"
+printf '%s\n%s\n' "$work/tiny.gpt" "$work/tiny-v2.gpt2" > "$GPSTILES_HOME/datasets.conf"
 deploy test-good-3 build/gpstiles || fail "test-good-3 didn't deploy: $(tail -3 "$work/deploy.out")"
-tools/deploy.sh rollback > "$work/deploy.out" 2>&1 || fail "the rollback to the release without the page failed: $(tail -2 "$work/deploy.out")"
+tools/deploy.sh rollback > "$work/deploy.out" 2>&1 || fail "the rollback to the v1-only release failed: $(tail -2 "$work/deploy.out")"
 [ "$(current)" = releases/test-old-release ] || fail "rolled back to $(current), not test-old-release"
 tools/deploy.sh rollback > "$work/deploy.out" 2>&1 || fail "the rollback to test-good-3 failed: $(tail -2 "$work/deploy.out")"
 [ "$(current)" = releases/test-good-3 ] && grep -q "the map page" "$work/deploy.out" || fail "test-good-3 isn't back with its page"
-ok "a release from before the map page deploys, is rolled back to, and forward again"
+printf '%s\n%s\n' "$work/tiny.gpt" "$work/tiny-v2.gpt2" > "$GPSTILES_HOME/datasets.conf"
+ok "v1-only release deploys, recovers from failed .gpt2 upgrade rollback, rolls back manually, and forward again"
 
 # 11d. A bootstrap that fails once (as launchd's did in 2 of 3 real deploys of step 6) is tried again.
 PATH="$work/flaky:$PATH" deploy test-good-4 build/gpstiles || fail "a bootstrap that failed once wasn't tried again: $(tail -3 "$work/deploy.out")"

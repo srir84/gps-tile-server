@@ -127,8 +127,8 @@ flowchart LR
 | Rule | Value |
 |---|---|
 | Why | One code path for any size: T-Drive's 80 MB in 1 run, OpenStreetMap's 21 GB in 20 runs, with the default 1 GiB |
-| Memory | `--mem` (default 1 GiB, minimum 1 MiB) sizes the sort buffer: `--mem / 8` codes per chunk. On top of it, fixed extras: 2 histograms (1 MiB) and a 64 KiB read buffer per run during the merge. Never the whole file |
-| Sort inside a chunk | `qsort` with a safe compare: `(a > b) - (a < b)`, never `a - b` |
+| Memory | `--mem` (default 1 GiB, minimum 1 MiB) sizes the sort buffer: `--mem / 8` codes per chunk. On top of it, small extras: 2 histograms (1 MiB), a 64 KiB read buffer per run during the merge, and for `.gpt2` the compact superblock directory (~20 B per 4,096 points) and streaming pyramid buffers (~0.75 MiB). Never the whole file |
+| Sort inside a chunk | Parallel in-place adaptive radix sort (`src/radix.c`, American Flag Sort with constant-byte skip and heavy-bucket peeling; 0 bytes of O(n) temp array, up to 8 threads, deterministic across thread counts) |
 | Run files | Temp files in `--tmp` (default: next to the output). Deleted at the end, even on error |
 | Merge | One pass, with a min-heap over the run fronts. More than 256 runs → stop with a clear message (raise `--mem`) |
 | Disk needed | About 2 × the `.pts` size while building (runs + output) |
@@ -159,19 +159,24 @@ flowchart LR
 
 ## 6. Components (source modules)
 
-![Flowchart](diagrams/DESIGN-d2-79923d05.png)
+![Flowchart](diagrams/DESIGN-d2-dd10eedf.png)
 
 <details><summary>Diagram source (mermaid — flowchart)</summary>
 
 ```mermaid
 flowchart TB
-  MAIN["main.c<br/>command dispatch"] --> IMP["import.c<br/>CSV/TSV reader, junk counting"]
-  MAIN --> BLD["build.c<br/>external merge sort, header stats, write .gpt"]
+  MAIN["main.c<br/>command dispatch"] --> IMP["import.c<br/>CSV/TSV/GPX reader, junk counting"]
+  MAIN --> BLD["build.c<br/>external merge sort, header stats, write .gpt/.gpt2"]
   MAIN --> SRV["server.c<br/>HTTP, routes, validation"]
   MAIN --> TOOLS["inspect commands<br/>where · info · count · render · bench"]
   IMP --> GEO["geo.c<br/>lon/lat ↔ x/y, Z-order codes"]
   BLD --> GEO
-  BLD --> TF["tilefile.c<br/>open .gpt, find slices"]
+  BLD --> RADIX["radix.c<br/>parallel in-place radix sort"]
+  BLD --> GPT2["gpt2.c<br/>.gpt2 writer + pread() reader + pyramid"]
+  TF["tilefile.c<br/>open .gpt (mmap) / .gpt2 (pread), slices"] --> GPT2
+  GPT2 --> FOR64["for64.c<br/>superblocked FOR-64 codec"]
+  GPT2 --> GEO
+  GPT2 --> ZLIB[("zlib")]
   SRV --> TF
   SRV --> REN["render.c<br/>counts → PNG"]
   SRV --> AREA["area.c<br/>box count, export"]
@@ -180,7 +185,7 @@ flowchart TB
   TOOLS --> REN
   AREA --> TF
   TF --> GEO
-  REN --> ZLIB[("zlib")]
+  REN --> ZLIB
 ```
 
 </details>
@@ -189,12 +194,15 @@ flowchart TB
 |---|---|---|---|
 | `geo` | Map math | lon/lat ↔ world x/y ↔ Z-order code | 1 |
 | `import` | Read datasets | text rows → `.pts` + skip counts | 2 |
-| `build` | External merge sort + write | `.pts` → temp runs → `.gpt` | 3a |
-| `tilefile` | Read `.gpt`, find slices | z/x/y or box → index range | 3b |
+| `build` | External merge sort + write | `.pts` → temp runs → `.gpt` or `.gpt2` | 3a, 20 |
+| `tilefile` | Read `.gpt` (mmap) or `.gpt2` (pread), find slices | z/x/y or box → index range / counts | 3b, 20 |
 | `render` | Draw tile | pixel counts → PNG bytes | 4 |
 | `server` | HTTP | request → tile / JSON / CSV | 5a |
 | `www/index.html` | Map page | browser UI | 6 |
 | `area` | Box count + export | bbox → count / rows | 7–8 |
+| `for64` | Superblocked FOR-64 bitpack codec | 4,096 sorted codes ↔ compressed superblock | 20 |
+| `radix` | Parallel in-place adaptive radix sort | unsorted `uint64_t` chunk → sorted chunk | 20 |
+| `gpt2` | `.gpt2` out-of-RAM format & sparse pyramid | sorted stream → `.gpt2`; `pread()` + CRC32 queries | 20 |
 
 ---
 
@@ -343,13 +351,13 @@ flowchart TD
 | Command | Does | Step |
 |---|---|---|
 | `gpstiles import (--lon-col C --lat-col C \| --polyline C \| --gpx) [--delim D] [--skip N] -o out.pts FILE...` | Text → `.pts`, prints counts. `--polyline C`: column C holds a list of `[lon,lat]` pairs; `--gpx`: GPX track points (§8) | 2, 12, 16 |
-| `gpstiles build [--mem 1G] [--tmp DIR] -o out.gpt in.pts...` | External merge sort → `.gpt`. `--mem` sizes the sort buffer, plus small fixed extras (§5.3) | 3a |
-| `gpstiles serve [--host 127.0.0.1] [--port 8080] [--timeout 10] FILE.gpt...` | Web server for up to 32 datasets; `--port 0` picks a free port; `--timeout`: seconds a client has to send its request | 5a |
+| `gpstiles build [--mem 1G] [--tmp DIR] [--format v1\|v2] -o out.gpt\|out.gpt2 in.pts...` | External merge sort → `.gpt` (v1) or `.gpt2` (v2). `--format` defaults to `v2` when `-o` ends with `.gpt2`, else `v1`. `--mem` sizes the sort buffer, plus small fixed extras (§5.3) | 3a, 20 |
+| `gpstiles serve [--host 127.0.0.1] [--port 8080] [--timeout 10] FILE.gpt\|.gpt2...` | Web server for up to 32 datasets (v1 `.gpt` and v2 `.gpt2` side by side); `--port 0` picks a free port; `--timeout`: seconds a client has to send its request | 5a, 20 |
 | `gpstiles where LON LAT --zoom Z` | Print the tile for a location | 1 |
-| `gpstiles info file.gpt` | Print header: count, bounds, size | 3b |
-| `gpstiles count file.gpt Z X Y` | Points in one tile | 3b |
-| `gpstiles render file.gpt Z X Y -o tile.png` | Draw one tile to a file | 4 |
-| `gpstiles bench file.gpt` | Tile speed per zoom (p50/p99) | 9 |
+| `gpstiles info file.gpt\|.gpt2` | Print header: count, bounds, size (plus `format`, `superblocks`, `pyramid_tiles` for `.gpt2`) | 3b, 20 |
+| `gpstiles count file.gpt\|.gpt2 Z X Y` | Points in one tile | 3b, 20 |
+| `gpstiles render file.gpt\|.gpt2 Z X Y -o tile.png` | Draw one tile to a file | 4, 20 |
+| `gpstiles bench file.gpt\|.gpt2` | Tile speed per zoom (p50/p99) | 9, 20 |
 
 **Output file writes** (`import`, `build`, `render`, updated step 19)
 
@@ -386,10 +394,10 @@ flowchart TD
 
 | Rule | Value |
 |---|---|
-| Id | The file name without `.gpt`: `data/build/tdrive.gpt` → `tdrive` |
+| Id | The file name without `.gpt` or `.gpt2`: `data/build/tdrive.gpt` or `data/build/tdrive.gpt2` → `tdrive` |
 | Allowed characters | `a–z 0–9 - _`, 1 to 32 long. Anything else → `serve` refuses to start and says which file |
-| Duplicates | Two files with the same id → `serve` refuses to start |
-| How many | Up to 32 files. Each one is memory-mapped, so adding a file costs almost no RAM up front |
+| Duplicates | Two files with the same id (including `foo.gpt` and `foo.gpt2`) → `serve` refuses to start |
+| How many | Up to 32 files. v1 `.gpt` files are memory-mapped; v2 `.gpt2` files pin only their compact directory and read blocks on demand via `pread()` (never `mmap`) |
 | Default on the page | The first file on the command line |
 
 ### 9.3 File formats
@@ -414,6 +422,43 @@ flowchart TD
 | 256 | points | count × uint64 | Z-order codes, sorted ascending |
 
 With 0 points every stat is 0. A file whose size isn't 256 + 8 × count, whose label, version or header size differ, or whose stats no build could write (min > max, a densest pixel of 0 or above count, or growing with the zoom) is refused. Replace a `.gpt` that may be open only by renaming a new file over it, as `build` does: rewriting it in place can crash a program that has it mapped.
+
+**`.gpt2`** (v2 out-of-RAM compressed format, added step 20; all numbers little-endian, read via `pread()`, zero `mmap`)
+
+Section order (exact adjacency, zero gaps or padding):
+`header (0..512)` → `superblocks (512..pyr_off)` → `pyramid blobs z=24..0 (pyr_off..dir_off)` → `directory (dir_off..pidx_off)` → `pyramid index (pidx_off..pidx_off+32P)` → `(optional Wavelet Matrix in step 21)` → `EOF`.
+
+| Offset | Field | Type | Meaning |
+|---|---|---|---|
+| 0 | magic | 8 bytes | `GPSTILE2` (distinct from v1 `GPSTILE\0`) |
+| 8 | version | uint32 | Format version: `2` (`0` = unfinished build placeholder) |
+| 12 | header_size | uint32 | `512` |
+| 16 | header_crc32 | uint32 | zlib CRC-32 of all 512 header bytes with bytes 16..19 zeroed |
+| 20 | flags | uint32 | `0` in step 20 (any non-zero bit rejected until step 21 adds Wavelet Matrix validation) |
+| 24 | count | uint64 | Number of points `N` |
+| 32 | bounds | 4 × uint32 | Min x, min y, max x, max y (same rules as v1) |
+| 48 | view box | 4 × uint32 | Opening view box (same 5% histogram rule as v1) |
+| 64 | max_pixel_count | 25 × uint64 | Densest pixel at each zoom 0–24 (same rules as v1) |
+| 264 | sb_keys | uint32 | Superblock capacity: `4096` |
+| 268 | sub_keys | uint32 | FOR sub-block capacity: `64` |
+| 272 | pyr_thresh | uint64 | Dense-tile pyramid threshold (default `131072`; reader accepts `4096..131072`) |
+| 280 | block_count | uint64 | Number of superblocks `B = N / 4096 + (N % 4096 != 0)` |
+| 288 | pidx_count | uint64 | Number of dense pyramid tiles `P` (`0` iff `N < pyr_thresh`) |
+| 296 | sb_off | uint64 | `512` |
+| 304 | pyr_off | uint64 | End of superblocks (`== block_offs[B]`), start of pyramid blobs |
+| 312 | dir_off | uint64 | End of pyramid blobs, start of directory |
+| 320 | pidx_off | uint64 | `dir_off + 20 × B + 8`, start of pyramid index |
+| 328 | file_size | uint64 | Total file size (must equal `fstat` size, `≤ INT64_MAX`) |
+| 336 | dir_crc32 | uint32 | zlib CRC-32 of directory `[dir_off, pidx_off)` |
+| 340 | pidx_crc32 | uint32 | zlib CRC-32 of pyramid index `[pidx_off, pidx_off + 32 × P)` |
+| 344 | wm_off … wm_bits | 36 bytes | Step 21 reserved WM fields (`wm_off` u64, `wm_bytes` u64, `t_epoch` i64, `t_step` u32, `wm_crc32` u32, `wm_bits` u32; all `0` when flag bit 0 clear) |
+| 380 | reserved | 132 bytes | All `0` |
+
+- **Superblock `b`** (`n = min(4096, N - 4096b)` points, `nsb = ceil(n / 64)` sub-blocks): `nsb × uint16` little-endian `rel_offs` (offset from superblock start, `rel_offs[0] = 2 × nsb`), followed by `nsb` canonical FOR-64 sub-blocks (`uint64 base` + `uint8 bw ∈ [0,64]` + `ceil((m-1) × bw / 8)` LSB-first packed deltas, unused trailing bits `0`). Every superblock's CRC-32 is verified on `pread()`, along with canonical bounds, monotonic keys, and `first_keys[b]` agreement.
+- **Directory** (`20 × B + 8` wire bytes, explicit little-endian): `first_keys[B]` (`uint64`), `block_offs[B+1]` (`uint64`, `block_offs[0] = 512`, `block_offs[B] = pyr_off`), `block_crcs[B]` (`uint32`). For `N = 0`, `B = 0` and only the single `block_offs[0] = 512` sentinel is written.
+- **Sparse dense-tile pyramid**: Every tile at zoom `0..24` with `≥ pyr_thresh` points stores its 65,536 pixel counts in **Morton (Z) cell order** encoded as canonical LEB128 tokens (`even t = count << 1` for a non-zero cell, `odd t = (zero_run << 1) | 1` for a maximal zero run; `comp_len ∈ [1, 655360]`). Built bottom-up (`z = 24 → 0`) by 2×2 downsampling dense child blobs (`parent_cell = (quad << 14) | (child_cell >> 2)`) and binning each non-dense point once through a 1-slot superblock memo, with zero 512 KiB builder grid. At open, `pidx` is stream-validated (root, ordering, extents, CRC-32) before allocation and each entry's `tile_points` is bounded against `first_keys[]` (`min_guaranteed ≤ tile_points ≤ max_possible`, rejecting empty-sibling entries given a valid directory). On first use, each dense tile's exact count and any boundary superblock used to conclude emptiness are verified against the CRC-checked superblocks and cached in lock-free atomic bitsets, keeping steady-state dense renders to a single `pread()`.
+- **Pyramid index** (`32 × P` wire bytes, explicit little-endian, sorted by `tile_key` ascending): `tile_key` (`uint64 = (z << 48) | prefix`), `file_off` (`uint64`), `tile_points` (`uint64`), `comp_len` (`uint32`), `crc32` (`uint32`).
+- **Corruption & I/O errors**: Any CRC-32 mismatch, non-canonical encoding, truncated read, or missing dense pyramid tile returns a hard error (CLI exit 1 with diagnostic; HTTP 500 before headers; mid-stream HTTP/1.1 chunked CSV aborts without emitting the terminating `0\r\n\r\n` chunk; HTTP/1.0 streams cannot signal mid-body truncation beyond closing the connection).
 
 ### 9.4 Point encoding
 

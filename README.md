@@ -13,7 +13,7 @@
 - **What it's not:** a database, a GIS or a cloud service. One 300 KB program: C11 + zlib.
 - **Scale:** 10 real datasets, 4.5 million to **2.7 billion** points. 2.7 billion points sort in 4 min 43 s using 1 GiB of memory.
 - **The trick:** each point becomes a 64-bit [Z-order (Morton) code](#the-key-idea-z-order), sorted once. Every map tile, at every zoom, is then one contiguous slice of the file, found by two binary searches. No tiles are pre-rendered.
-- **Start reading the code at** [`count_cell()` in `src/render.c`](src/render.c#L25): about 30 lines that turned an 83-million-point world tile from 164 ms into 0.6 ms.
+- **Start reading the code at** [`count_cell()` in `src/render.c`](src/render.c#L26): about 30 lines that turned an 83-million-point world tile from 164 ms into 0.6 ms.
 - **Data included?** No. You [download datasets](#datasets-none-included) yourself.
 
 <table>
@@ -175,17 +175,17 @@ Too many files for one command line: run from inside their folder, or import in 
 |---|---|
 | `gpstiles import (--lon-col C --lat-col C \| --polyline C) [--delim D] [--skip N] -o OUT.pts FILE...` | Text rows → `.pts`; prints kept and skipped counts. `--polyline C`: column C holds a list of `[lon,lat]` pairs |
 | `gpstiles import --gpx -o OUT.pts FILE...` | GPX track points → `.pts` (no `--delim` or `--skip`) |
-| `gpstiles build [--mem 1G] [--tmp DIR] -o OUT.gpt IN.pts...` | Sorts the points into one `.gpt` file; `--mem` sets the sort buffer (at most 256 runs) |
-| `gpstiles serve [--host 127.0.0.1] [--port 8080] [--timeout 10] FILE.gpt...` | The map and the API for up to 32 datasets; `--port 0` picks a free port; `--timeout`: seconds a client has to send its request |
-| `gpstiles info FILE.gpt` | Point count, file size, bounds, start view, densest pixel per zoom |
-| `gpstiles count FILE.gpt Z X Y` | Points in one map tile |
-| `gpstiles render FILE.gpt Z X Y -o tile.png` | Draws one tile to a PNG |
+| `gpstiles build [--mem 1G] [--tmp DIR] [--format v1\|v2] -o OUT.gpt\|OUT.gpt2 IN.pts...` | Sorts the points into one `.gpt` (v1) or compressed out-of-RAM `.gpt2` (v2) file (`--format` defaults to `v2` when `-o` ends with `.gpt2`, else `v1`; `--mem` sets the sort buffer, at most 256 runs) |
+| `gpstiles serve [--host 127.0.0.1] [--port 8080] [--timeout 10] FILE.gpt\|.gpt2...` | The map and the API for up to 32 datasets (v1 `.gpt` and v2 `.gpt2` side by side); `--port 0` picks a free port; `--timeout`: seconds a client has to send its request |
+| `gpstiles info FILE.gpt\|.gpt2` | Point count, file size, bounds, start view, densest pixel per zoom (plus `format`, `superblocks`, `pyramid_tiles` for `.gpt2`) |
+| `gpstiles count FILE.gpt\|.gpt2 Z X Y` | Points in one map tile |
+| `gpstiles render FILE.gpt\|.gpt2 Z X Y -o tile.png` | Draws one tile to a PNG |
 | `gpstiles where LON LAT --zoom Z` | The tile `Z/X/Y` containing a place |
-| `gpstiles bench FILE.gpt` | Tile drawing speed at each zoom (p50/p99 in ms) |
+| `gpstiles bench FILE.gpt\|.gpt2` | Tile drawing speed at each zoom (p50/p99 in ms) |
 
 ### HTTP API
 
-Read-only. A dataset's id is its file name without `.gpt` (1 to 32 of `a-z 0-9 - _`). A box is `bbox=west,south,east,north` in degrees, edges included; it can't cross the 180° line (the map page splits such a box in two).
+Read-only. A dataset's id is its file name without `.gpt` or `.gpt2` (1 to 32 of `a-z 0-9 - _`). A box is `bbox=west,south,east,north` in degrees, edges included; it can't cross the 180° line (the map page splits such a box in two).
 
 | Request | Returns |
 |---|---|

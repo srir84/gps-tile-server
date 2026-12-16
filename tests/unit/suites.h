@@ -18,5 +18,11 @@ extern const struct check_case render_cases[];
 extern const size_t render_cases_count;
 extern const struct check_case area_cases[];
 extern const size_t area_cases_count;
+extern const struct check_case for64_cases[];
+extern const size_t for64_cases_count;
+extern const struct check_case radix_cases[];
+extern const size_t radix_cases_count;
+extern const struct check_case gpt2_cases[];
+extern const size_t gpt2_cases_count;
 
 #endif

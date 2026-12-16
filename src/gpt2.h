@@ -1,0 +1,111 @@
+/* gpt2.h: v2 out-of-RAM compressed tile file (.gpt2) builder, pure-pread() reader, and per-query
+ * cursor (DESIGN §9.3, step 20). Uses superblocked FOR-64 with per-superblock CRC-32 and a sparse
+ * dense-tile pyramid stored in Morton cell order. Zero mmap; immutable after open for thread safety. */
+#ifndef GPT2_H
+#define GPT2_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+
+#include "build.h"
+#include "for64.h"
+#include "tilefile.h"
+
+#define GPT2_MAGIC "GPSTILE2"           /* 8 exact bytes (no NUL) */
+#define GPT2_VERSION 2u
+#define GPT2_HEADER_SIZE 512u
+#define GPT2_DEFAULT_PYR_THRESH 131072u /* 32 * 4096 points */
+#define GPT2_MIN_PYR_THRESH 4096u       /* >= 4096 rejects empty-sibling pidx entries against first_keys[] */
+#define GPT2_MAX_PYR_THRESH 131072u     /* caps sparse tile scans to at most 33 superblocks */
+#define GPT2_TILE_PIXELS 65536u
+#define GPT2_MAX_PYR_BLOB 655360u    /* 65,536 * 10 bytes worst-case LEB128 */
+#define GPT2_PENTRY_WIRE_SIZE 32u
+
+struct gpt2_file;
+struct gpt2_writer;
+struct gpt2_cursor;
+
+enum gpt2_err_code {
+    GPT2_OK = 0,
+    GPT2_E_ARG,
+    GPT2_E_IO,
+    GPT2_E_CORRUPT,
+    GPT2_E_NOMEM
+};
+
+struct gpt2_error {
+    enum gpt2_err_code code;
+    int sys_errno;
+    const char *what;
+    uint64_t where; /* superblock index or tile_key */
+};
+
+/* ---- Streaming Out-of-Core Writer ---- */
+
+/* Starts a streaming .gpt2 write to seekable read-write `out` (such as open_temp_beside's w+b FILE*).
+ * Writes a 512-byte unfinished placeholder (version 0). `pyr_thresh` == 0 uses GPT2_DEFAULT_PYR_THRESH.
+ * Returns BUILD_OK with *w_out allocated, or BUILD_NO_MEMORY / BUILD_WRITE_ERROR. */
+enum build_status gpt2_writer_start(FILE *out, uint64_t total_points, uint64_t pyr_thresh,
+                                    struct gpt2_writer **w_out);
+
+/* Pushes one sorted Z-order code (must be nondecreasing). Buffers 4,096 codes per FOR-64 superblock. */
+enum build_status gpt2_writer_push(struct gpt2_writer *w, uint64_t code);
+
+/* Flushes final superblock, builds the sparse dense-tile pyramid bottom-up (z=24..0) via pread()
+ * without a 512 KiB grid, writes directory + pyramid index, and backpatches the finalized 512-byte
+ * header with CRC-32s. Caller frees `w` via gpt2_writer_free(). */
+enum build_status gpt2_writer_finish(struct gpt2_writer *w, const struct build_header *stats);
+
+void gpt2_writer_free(struct gpt2_writer *w);
+
+/* Approximate heap bytes held by the writer's directory + metadata for total_points, so build.c
+ * can keep merge windows within --mem. */
+uint64_t gpt2_writer_meta_bytes(uint64_t total_points, uint64_t pyr_thresh);
+
+/* ---- Immutable Pure-pread() / Buffer Reader ---- */
+
+/* Opens and validates a .gpt2 from an already-open regular-file descriptor (size = st.st_size).
+ * On TILEFILE_OK, *out takes ownership of `fd` (never calls mmap) and fills *header_out. On error,
+ * *out is NULL and the caller still owns (and must close) `fd`. */
+enum tilefile_status gpt2_open_fd(int fd, uint64_t file_size, struct gpt2_file **out,
+                                  struct build_header *header_out);
+
+/* Opens and validates a .gpt2 from an immutable in-memory buffer `data[0..size)` (for tilefile_check).
+ * `data` must stay alive until gpt2_close(). */
+enum tilefile_status gpt2_open_buf(const unsigned char *data, size_t size, struct gpt2_file **out,
+                                   struct build_header *header_out);
+
+void gpt2_close(struct gpt2_file *g);
+
+uint64_t gpt2_block_count(const struct gpt2_file *g);
+uint64_t gpt2_pyr_count(const struct gpt2_file *g);
+uint64_t gpt2_pyr_thresh(const struct gpt2_file *g);
+
+/* ---- Per-Query Heap Cursor (thread-safe: one per query/thread, never shared) ---- */
+
+struct gpt2_cursor *gpt2_cursor_new(const struct gpt2_file *g);
+void gpt2_cursor_free(struct gpt2_cursor *c);
+const struct gpt2_error *gpt2_cursor_error(const struct gpt2_cursor *c);
+
+/* Reads keys[i] (i < count) into *code_out, checking superblock CRC-32 and canonical encoding. */
+int gpt2_read_code(struct gpt2_cursor *c, uint64_t i, uint64_t *code_out);
+
+/* First index in [lo, hi) with key >= value into *out_idx. If `comparisons` != NULL, adds the
+ * number of superblock directory + key comparisons performed. Returns 0 or -1 on I/O/CRC error. */
+int gpt2_lower_bound(struct gpt2_cursor *c, uint64_t lo, uint64_t hi, uint64_t value,
+                     uint64_t *out_idx, uint64_t *comparisons);
+
+/* Populates row-major pixel counts[65536] for tile z/x/y (zoom <= GEO_MAX_ZOOM, x,y < 2^z) and
+ * writes total tile points to *points_out. Uses sparse pyramid on dense hit or bounded coalesced
+ * pread() on sparse miss. Returns 0 or -1 on argument/I/O/CRC/missing-pyramid error. */
+int gpt2_tile_counts(struct gpt2_cursor *c, unsigned zoom, uint32_t x, uint32_t y,
+                     uint64_t counts[GPT2_TILE_PIXELS], uint64_t *points_out);
+
+/* Scans sorted keys in [first, end) superblock-by-superblock, verifying each block's CRC-32 once
+ * and invoking `fn(keys, n, ctx)` per contiguous slice. Stops early and returns 1 if `fn` returns
+ * non-zero, 0 when the full range completes, or -1 on I/O/CRC error. */
+int gpt2_scan(struct gpt2_cursor *c, uint64_t first, uint64_t end,
+              int (*fn)(const uint64_t *keys, size_t n, void *ctx), void *ctx);
+
+#endif

@@ -292,7 +292,10 @@ static void respond_error(struct client *c, int status, const char *message)
     char body[160];
     int n = snprintf(body, sizeof body, "%d %s\n", status, message);
     size_t length = n < 0 ? 0 : (size_t)n < sizeof body ? (size_t)n : sizeof body - 1; /* never past the buffer */
-    respond(c, status, reason, "text/plain; charset=utf-8", status == 405 ? "Allow: GET, HEAD\r\n" : "", body, length);
+    const char *extra = status == 405 ? "Allow: GET, HEAD\r\n"
+                        : status == 500 ? "Cache-Control: no-store\r\n"
+                                        : "";
+    respond(c, status, reason, "text/plain; charset=utf-8", extra, body, length);
 }
 
 /* A growing text buffer for JSON. On out of memory it stops growing and remembers the failure. */
@@ -431,7 +434,16 @@ static void export_csv(struct client *client, const struct route *r, int timeout
         respond_error(client, 500, "out of memory");
         return;
     }
-    uint64_t total = area_count(&r->dataset->file, &r->box);
+    uint64_t total = 0;
+    int area_rc = area_count_checked(&r->dataset->file, &r->box, &total, NULL);
+    if (area_rc != AREA_OK) {
+        free(c);
+        respond_error(client, 500,
+                      area_rc == AREA_NO_MEMORY  ? "out of memory"
+                      : area_rc == AREA_IO_ERROR ? "read error"
+                                                 : "corrupt dataset");
+        return;
+    }
     uint64_t rows = total < r->limit ? total : r->limit;
     /* A client that keeps reading may take its time; one that stops for 3 × timeout seconds is let go. (On
      * macOS a write goes through only after the client has read about one socket buffer, 0.5–0.7 MB, so
@@ -449,8 +461,8 @@ static void export_csv(struct client *client, const struct route *r, int timeout
     if (n > 0 && (size_t)n < sizeof head && send_all(client, head, (size_t)n) == 0 && client->body) {
         memcpy(c->data, "lon,lat\n", 8);
         c->used = 8;
-        area_points(&r->dataset->file, &r->box, rows, add_row, c);
-        if (flush_csv(c) == 0 && c->chunked)
+        enum area_points_status st = area_points_checked(&r->dataset->file, &r->box, rows, add_row, c, NULL);
+        if (st >= 0 && flush_csv(c) == 0 && c->chunked)
             send_all(client, "0\r\n\r\n", 5);
     }
     free(c);
@@ -569,7 +581,7 @@ static const char *parse_head(char *head, struct request *r)
 static void handle(struct client *c, const struct server *s, char *head)
 {
     c->body = strncmp(head, "HEAD ", 5) != 0; /* known before any check, so even a refused HEAD has no body */
-    struct request req;
+    struct request req = {0};
     const char *bad = parse_head(head, &req);
     if (bad != NULL) {
         respond_error(c, 400, bad);
@@ -614,8 +626,13 @@ static void handle(struct client *c, const struct server *s, char *head)
         unsigned char *png;
         size_t size;
         uint64_t points;
-        if (render_tile(&r.dataset->file, r.zoom, r.x, r.y, &png, &size, &points) != 0) {
-            respond_error(c, 500, "out of memory");
+        int rc = render_tile(&r.dataset->file, r.zoom, r.x, r.y, &png, &size, &points);
+        if (rc != RENDER_OK) {
+            respond_error(c, rc == RENDER_BAD_TILE ? 404 : 500,
+                          rc == RENDER_BAD_TILE     ? "no such tile"
+                          : rc == RENDER_NO_MEMORY  ? "out of memory"
+                          : rc == RENDER_IO_ERROR   ? "read error"
+                                                    : "corrupt dataset");
             return;
         }
         char extra[64];
@@ -625,8 +642,17 @@ static void handle(struct client *c, const struct server *s, char *head)
         return;
     }
     case ROUTE_COUNT: {
+        uint64_t found = 0;
+        int area_rc = area_count_checked(&r.dataset->file, &r.box, &found, NULL);
+        if (area_rc != AREA_OK) {
+            respond_error(c, 500,
+                          area_rc == AREA_NO_MEMORY  ? "out of memory"
+                          : area_rc == AREA_IO_ERROR ? "read error"
+                                                     : "corrupt dataset");
+            return;
+        }
         struct text t = {NULL, 0, 0, 0};
-        add(&t, "{\"id\":\"%s\",\"count\":%" PRIu64 "}\n", r.dataset->id, area_count(&r.dataset->file, &r.box));
+        add(&t, "{\"id\":\"%s\",\"count\":%" PRIu64 "}\n", r.dataset->id, found);
         respond_json(c, &t);
         return;
     }

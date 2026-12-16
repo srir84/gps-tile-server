@@ -1,5 +1,6 @@
-/* tilefile.c: reading a .gpt and finding slices, declared in tilefile.h (DESIGN §5.4, §9.3). */
-#define _POSIX_C_SOURCE 200809L /* open, fstat, mmap with -std=c11 */
+/* tilefile.c: reading v1 .gpt (mmap) or v2 .gpt2 (pure pread(), zero mmap) and finding slices,
+ * declared in tilefile.h (DESIGN §5.4, §9.3). */
+#define _POSIX_C_SOURCE 200809L /* open, fstat, pread, mmap with -std=c11 */
 
 #include "tilefile.h"
 
@@ -9,6 +10,8 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#include "gpt2.h"
 
 static uint32_t load_le32(const unsigned char *p)
 {
@@ -20,8 +23,7 @@ static uint64_t load_le64(const unsigned char *p)
     return (uint64_t)load_le32(p) | (uint64_t)load_le32(p + 4) << 32;
 }
 
-/* 1 if the stats could have been written by build (tilefile.h). */
-static int stats_possible(const struct build_header *h)
+int tilefile_stats_possible(const struct build_header *h)
 {
     if (h->count == 0) {
         uint64_t any = (uint64_t)h->min_x | h->min_y | h->max_x | h->max_y | h->view_min_x | h->view_min_y |
@@ -42,6 +44,20 @@ static int stats_possible(const struct build_header *h)
 
 enum tilefile_status tilefile_check(const unsigned char *data, size_t size, struct tilefile *tf)
 {
+    if (size >= 8 && memcmp(data, GPT2_MAGIC, 8) == 0) {
+        struct gpt2_file *v2 = NULL;
+        struct build_header hdr;
+        enum tilefile_status status = gpt2_open_buf(data, size, &v2, &hdr);
+        if (status != TILEFILE_OK)
+            return status;
+        memset(tf, 0, sizeof *tf);
+        tf->header = hdr;
+        tf->format = TILEFILE_FORMAT_V2;
+        tf->size = size;
+        tf->v2 = v2;
+        return TILEFILE_OK;
+    }
+
     if (size < 8 || memcmp(data, BUILD_MAGIC, 8) != 0)
         return TILEFILE_NOT_GPT;
     if (size < BUILD_HEADER_SIZE)
@@ -53,23 +69,27 @@ enum tilefile_status tilefile_check(const unsigned char *data, size_t size, stru
     uint64_t count = load_le64(data + 16);
     if (count > (size - BUILD_HEADER_SIZE) / 8 || size - BUILD_HEADER_SIZE != count * 8)
         return TILEFILE_SIZE_MISMATCH; /* the first test keeps count * 8 from overflowing */
-    struct build_header *h = &tf->header;
-    h->count = count;
-    h->min_x = load_le32(data + 24);
-    h->min_y = load_le32(data + 28);
-    h->max_x = load_le32(data + 32);
-    h->max_y = load_le32(data + 36);
+    struct build_header h;
+    h.count = count;
+    h.min_x = load_le32(data + 24);
+    h.min_y = load_le32(data + 28);
+    h.max_x = load_le32(data + 32);
+    h.max_y = load_le32(data + 36);
     for (unsigned z = 0; z <= GEO_MAX_ZOOM; z++)
-        h->max_pixel_count[z] = load_le64(data + 40 + 8 * z);
-    h->view_min_x = load_le32(data + 240);
-    h->view_min_y = load_le32(data + 244);
-    h->view_max_x = load_le32(data + 248);
-    h->view_max_y = load_le32(data + 252);
-    if (!stats_possible(h))
+        h.max_pixel_count[z] = load_le64(data + 40 + 8 * z);
+    h.view_min_x = load_le32(data + 240);
+    h.view_min_y = load_le32(data + 244);
+    h.view_max_x = load_le32(data + 248);
+    h.view_max_y = load_le32(data + 252);
+    if (!tilefile_stats_possible(&h))
         return TILEFILE_BAD_STATS;
+    memset(tf, 0, sizeof *tf);
+    tf->header = h;
+    tf->format = TILEFILE_FORMAT_V1;
     tf->points = data + BUILD_HEADER_SIZE;
     tf->map = NULL;
     tf->size = size;
+    tf->v2 = NULL;
     return TILEFILE_OK;
 }
 
@@ -85,7 +105,7 @@ static enum tilefile_status close_with(int fd, enum tilefile_status status)
 enum tilefile_status tilefile_open(const char *path, struct tilefile *tf)
 {
     /* O_NONBLOCK: opening a named pipe must not wait for a writer. It doesn't affect regular files. */
-    int fd = open(path, O_RDONLY | O_NONBLOCK);
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0)
         return TILEFILE_OPEN_ERROR;
     struct stat st;
@@ -93,22 +113,68 @@ enum tilefile_status tilefile_open(const char *path, struct tilefile *tf)
         return close_with(fd, TILEFILE_OPEN_ERROR);
     if (!S_ISREG(st.st_mode))
         return close_with(fd, TILEFILE_NOT_REGULAR);
-    size_t size = (size_t)st.st_size;
+    if (st.st_size < 0)
+        return close_with(fd, TILEFILE_SIZE_MISMATCH);
+    uint64_t size = (uint64_t)st.st_size;
+
+    /* Probe magic before ever calling mmap so .gpt2 files use pure pread() and are never mapped.
+     * A short read relative to st_size means the file shrank concurrently: fail instead of mapping. */
+    unsigned char probe[8];
+    size_t want_probe = size < sizeof probe ? (size_t)size : sizeof probe;
+    size_t got_probe = 0;
+    while (got_probe < want_probe) {
+        ssize_t r = pread(fd, probe + got_probe, want_probe - got_probe, (off_t)got_probe);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r < 0)
+            return close_with(fd, TILEFILE_OPEN_ERROR);
+        if (r == 0)
+            return close_with(fd, TILEFILE_CORRUPT);
+        got_probe += (size_t)r;
+    }
+    if (got_probe == 8u && memcmp(probe, GPT2_MAGIC, 8) == 0) {
+        struct gpt2_file *v2 = NULL;
+        struct build_header hdr;
+        enum tilefile_status status = gpt2_open_fd(fd, size, &v2, &hdr);
+        if (status != TILEFILE_OK)
+            return close_with(fd, status);
+        memset(tf, 0, sizeof *tf);
+        tf->header = hdr;
+        tf->format = TILEFILE_FORMAT_V2;
+        tf->points = NULL;
+        tf->map = NULL;
+        tf->size = size;
+        tf->v2 = v2; /* owns fd */
+        return TILEFILE_OK;
+    }
+
+    if (got_probe < 8u || memcmp(probe, BUILD_MAGIC, 8) != 0)
+        return close_with(fd, TILEFILE_NOT_GPT);
     if (size < BUILD_HEADER_SIZE) { /* too small to be worth mapping: read it to say what is wrong */
         unsigned char head[BUILD_HEADER_SIZE];
-        ssize_t got = read(fd, head, sizeof head);
-        if (got < 0)
-            return close_with(fd, TILEFILE_OPEN_ERROR);
+        size_t got = 0;
+        while (got < (size_t)size) {
+            ssize_t r = pread(fd, head + got, (size_t)size - got, (off_t)got);
+            if (r < 0 && errno == EINTR)
+                continue;
+            if (r < 0)
+                return close_with(fd, TILEFILE_OPEN_ERROR);
+            if (r == 0)
+                return close_with(fd, TILEFILE_CORRUPT);
+            got += (size_t)r;
+        }
         close(fd);
-        return tilefile_check(head, (size_t)got, tf);
+        return tilefile_check(head, got, tf);
     }
-    void *map = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (size > SIZE_MAX)
+        return close_with(fd, TILEFILE_SIZE_MISMATCH);
+    void *map = mmap(NULL, (size_t)size, PROT_READ, MAP_PRIVATE, fd, 0);
     if (map == MAP_FAILED)
         return close_with(fd, TILEFILE_OPEN_ERROR);
     close(fd); /* the mapping stays valid */
-    enum tilefile_status status = tilefile_check(map, size, tf);
+    enum tilefile_status status = tilefile_check(map, (size_t)size, tf);
     if (status != TILEFILE_OK) {
-        munmap(map, size);
+        munmap(map, (size_t)size);
         return status;
     }
     tf->map = map;
@@ -117,35 +183,127 @@ enum tilefile_status tilefile_open(const char *path, struct tilefile *tf)
 
 void tilefile_close(struct tilefile *tf)
 {
+    if (tf == NULL)
+        return;
     if (tf->map != NULL)
-        munmap(tf->map, tf->size);
+        munmap(tf->map, (size_t)tf->size);
+    if (tf->v2 != NULL)
+        gpt2_close(tf->v2);
     tf->map = NULL;
+    tf->points = NULL;
+    tf->v2 = NULL;
 }
 
-uint64_t tilefile_code(const struct tilefile *tf, uint64_t i)
+uint64_t tilefile_superblocks(const struct tilefile *tf)
 {
-    return load_le64(tf->points + 8 * i);
+    return tf != NULL && tf->format == TILEFILE_FORMAT_V2 ? gpt2_block_count(tf->v2) : 0u;
 }
 
-uint64_t tilefile_lower_bound_counted(const struct tilefile *tf, uint64_t lo, uint64_t hi, uint64_t value,
-                                      uint64_t *comparisons)
+uint64_t tilefile_pyramid_tiles(const struct tilefile *tf)
 {
+    return tf != NULL && tf->format == TILEFILE_FORMAT_V2 ? gpt2_pyr_count(tf->v2) : 0u;
+}
+
+int tilefile_read_code(const struct tilefile *tf, uint64_t i, uint64_t *code_out)
+{
+    if (tf == NULL || code_out == NULL || i >= tf->header.count)
+        return -1;
+    if (tf->format == TILEFILE_FORMAT_V2) {
+        struct gpt2_cursor *c = gpt2_cursor_new(tf->v2);
+        if (c == NULL)
+            return -2;
+        int rc = gpt2_read_code(c, i, code_out);
+        gpt2_cursor_free(c);
+        return rc;
+    }
+    *code_out = load_le64(tf->points + 8 * i);
+    return 0;
+}
+
+int tilefile_find_lower_bound(const struct tilefile *tf, uint64_t lo, uint64_t hi, uint64_t value,
+                              uint64_t *out_idx, uint64_t *comparisons)
+{
+    if (tf == NULL || out_idx == NULL)
+        return -1;
     if (hi > tf->header.count)
         hi = tf->header.count;
     if (lo > hi)
         lo = hi;
+    if (tf->format == TILEFILE_FORMAT_V2) {
+        struct gpt2_cursor *c = gpt2_cursor_new(tf->v2);
+        if (c == NULL)
+            return -2;
+        int rc = gpt2_lower_bound(c, lo, hi, value, out_idx, comparisons);
+        gpt2_cursor_free(c);
+        return rc;
+    }
     uint64_t probes = 0;
     while (lo < hi) {
         uint64_t middle = lo + (hi - lo) / 2;
         probes++;
-        if (tilefile_code(tf, middle) < value)
+        if (load_le64(tf->points + 8 * middle) < value)
             lo = middle + 1;
         else
             hi = middle;
     }
     if (comparisons != NULL)
         *comparisons += probes;
-    return lo;
+    *out_idx = lo;
+    return 0;
+}
+
+int tilefile_find_tile(const struct tilefile *tf, unsigned zoom, uint32_t x, uint32_t y,
+                       uint64_t *first, uint64_t *end)
+{
+    if (tf == NULL || first == NULL || end == NULL || zoom > GEO_MAX_ZOOM ||
+        ((uint64_t)x >> zoom) != 0u || ((uint64_t)y >> zoom) != 0u)
+        return -1;
+    uint64_t count = tf->header.count;
+    if (zoom == 0u) {
+        *first = 0u;
+        *end = count;
+        return 0;
+    }
+    uint64_t low = geo_code((uint32_t)((uint64_t)x << (32u - zoom)), (uint32_t)((uint64_t)y << (32u - zoom)));
+    uint64_t high = low | (UINT64_MAX >> (2u * zoom));
+    if (tf->format == TILEFILE_FORMAT_V2) {
+        struct gpt2_cursor *c = gpt2_cursor_new(tf->v2);
+        if (c == NULL)
+            return -2;
+        int rc = gpt2_lower_bound(c, 0, count, low, first, NULL);
+        if (rc == 0) {
+            if (high == UINT64_MAX)
+                *end = count;
+            else
+                rc = gpt2_lower_bound(c, *first, count, high + 1u, end, NULL);
+        }
+        gpt2_cursor_free(c);
+        return rc;
+    }
+    if (tilefile_find_lower_bound(tf, 0, count, low, first, NULL) != 0)
+        return -1;
+    *end = high == UINT64_MAX ? count : 0u;
+    if (high < UINT64_MAX && tilefile_find_lower_bound(tf, *first, count, high + 1u, end, NULL) != 0)
+        return -1;
+    return 0;
+}
+
+uint64_t tilefile_code(const struct tilefile *tf, uint64_t i)
+{
+    uint64_t code = 0;
+    if (tf->format == TILEFILE_FORMAT_V2) {
+        (void)tilefile_read_code(tf, i, &code);
+        return code;
+    }
+    return load_le64(tf->points + 8 * i);
+}
+
+uint64_t tilefile_lower_bound_counted(const struct tilefile *tf, uint64_t lo, uint64_t hi, uint64_t value,
+                                      uint64_t *comparisons)
+{
+    uint64_t idx = hi > tf->header.count ? tf->header.count : hi;
+    (void)tilefile_find_lower_bound(tf, lo, hi, value, &idx, comparisons);
+    return idx;
 }
 
 uint64_t tilefile_lower_bound(const struct tilefile *tf, uint64_t lo, uint64_t hi, uint64_t value)
@@ -168,6 +326,11 @@ void tilefile_tile(const struct tilefile *tf, unsigned zoom, uint32_t x, uint32_
                    uint64_t *end)
 {
     /* The tile's codes share their top 2 × zoom bits: the tile's corner, with every lower bit 0 to 1. */
+    if (zoom == 0u) {
+        *first = 0u;
+        *end = tf->header.count;
+        return;
+    }
     uint64_t low = geo_code((uint32_t)((uint64_t)x << (32 - zoom)), (uint32_t)((uint64_t)y << (32 - zoom)));
     tilefile_range(tf, low, low | (UINT64_MAX >> (2 * zoom)), first, end);
 }

@@ -7,6 +7,7 @@
 #include <zlib.h>
 
 #include "geo.h"
+#include "gpt2.h"
 
 /* Magenta → pink → red → orange → pale yellow, evenly spaced from t = 0 to t = 1 (the bright half of the
  * "magma" scale: even a single point stays visible on a dark base map). */
@@ -52,14 +53,44 @@ static void count_cell(const struct tilefile *tf, unsigned zoom, uint64_t first,
                    start + k * quarter, counts);
 }
 
-uint64_t render_count(const struct tilefile *tf, unsigned zoom, uint32_t x, uint32_t y, uint64_t counts[RENDER_PIXELS])
+int render_count_checked(const struct tilefile *tf, unsigned zoom, uint32_t x, uint32_t y,
+                         uint64_t counts[RENDER_PIXELS], uint64_t *points_out)
 {
+    if (tf == NULL || counts == NULL || points_out == NULL || zoom > GEO_MAX_ZOOM ||
+        (uint64_t)x >> zoom != 0 || (uint64_t)y >> zoom != 0)
+        return RENDER_BAD_TILE;
+    if (tf->format == TILEFILE_FORMAT_V2) {
+        struct gpt2_cursor *cur = gpt2_cursor_new(tf->v2);
+        if (cur == NULL)
+            return RENDER_NO_MEMORY;
+        int rc = gpt2_tile_counts(cur, zoom, x, y, counts, points_out);
+        enum gpt2_err_code err = gpt2_cursor_error(cur)->code;
+        gpt2_cursor_free(cur);
+        if (rc != 0)
+            return err == GPT2_E_NOMEM ? RENDER_NO_MEMORY
+                   : err == GPT2_E_ARG ? RENDER_BAD_TILE
+                   : err == GPT2_E_IO  ? RENDER_IO_ERROR
+                                       : RENDER_DATA_ERROR;
+        return RENDER_OK;
+    }
     memset(counts, 0, RENDER_PIXELS * sizeof counts[0]);
     uint64_t first, end;
     tilefile_tile(tf, zoom, x, y, &first, &end);
-    uint64_t start = geo_code((uint32_t)((uint64_t)x << (32 - zoom)), (uint32_t)((uint64_t)y << (32 - zoom)));
+    uint64_t start = zoom == 0 ? 0 : geo_code((uint32_t)((uint64_t)x << (32 - zoom)),
+                                              (uint32_t)((uint64_t)y << (32 - zoom)));
     count_cell(tf, zoom, first, end, 0, 0, 0, start, counts);
-    return end - first;
+    *points_out = end - first;
+    return RENDER_OK;
+}
+
+uint64_t render_count(const struct tilefile *tf, unsigned zoom, uint32_t x, uint32_t y, uint64_t counts[RENDER_PIXELS])
+{
+    uint64_t points = 0;
+    if (render_count_checked(tf, zoom, x, y, counts, &points) != RENDER_OK) {
+        memset(counts, 0, RENDER_PIXELS * sizeof counts[0]);
+        return 0;
+    }
+    return points;
 }
 
 void render_color(uint64_t count, uint64_t max, unsigned char rgba[4])
@@ -140,12 +171,13 @@ int render_tile(const struct tilefile *tf, unsigned zoom, uint32_t x, uint32_t y
                 uint64_t *points)
 {
     if (zoom > GEO_MAX_ZOOM || (uint64_t)x >> zoom != 0 || (uint64_t)y >> zoom != 0)
-        return -1; /* callers check first; this keeps a bad tile from reading past max_pixel_count */
+        return RENDER_BAD_TILE; /* callers check first; this keeps a bad tile from reading past max_pixel_count */
     uint64_t *counts = malloc(RENDER_PIXELS * sizeof *counts); /* 512 KB: too big for a thread's stack */
     if (counts == NULL)
-        return -1;
-    *points = render_count(tf, zoom, x, y, counts);
-    int status = render_png(counts, tf->header.max_pixel_count[zoom], png, size);
+        return RENDER_NO_MEMORY;
+    int status = render_count_checked(tf, zoom, x, y, counts, points);
+    if (status == RENDER_OK && render_png(counts, tf->header.max_pixel_count[zoom], png, size) != 0)
+        status = RENDER_NO_MEMORY;
     free(counts);
     return status;
 }

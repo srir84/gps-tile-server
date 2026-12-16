@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,15 +45,16 @@ static void print_usage(void)
           "  import (--lon-col C --lat-col C | --polyline C | --gpx) [--delim D] [--skip N] -o OUT.pts FILE...\n"
           "                           read CSV/TSV rows, polylines or GPX track points into a .pts file\n"
           "                           and print what was kept and skipped\n"
-          "  build [--mem SIZE] [--tmp DIR] -o OUT.gpt IN.pts...\n"
-          "                           sort the points into a .gpt tile file\n"
-          "  info FILE.gpt            print the point count, file size, bounds and start view\n"
+          "  build [--mem SIZE] [--tmp DIR] [--format v1|v2] -o OUT.gpt|.gpt2 IN.pts...\n"
+          "                           sort the points into a .gpt (v1) or compressed .gpt2 (v2) file\n"
+          "  info FILE.gpt|.gpt2      print the point count, file size, bounds and start view\n"
           "                           (west,south,east,north) and the densest pixel per zoom\n"
-          "  count FILE.gpt Z X Y     print the number of points in map tile Z/X/Y\n"
-          "  render FILE.gpt Z X Y -o OUT.png\n"
+          "  count FILE.gpt|.gpt2 Z X Y\n"
+          "                           print the number of points in map tile Z/X/Y\n"
+          "  render FILE.gpt|.gpt2 Z X Y -o OUT.png\n"
           "                           draw map tile Z/X/Y as a 256 x 256 heat-map PNG\n"
-          "  bench FILE.gpt           time drawing tiles at each zoom: render only, no HTTP (p50/p99 in ms)\n"
-          "  serve [--host 127.0.0.1] [--port 8080] [--timeout 10] FILE.gpt...\n"
+          "  bench FILE.gpt|.gpt2     time drawing tiles at each zoom: render only, no HTTP (p50/p99 in ms)\n"
+          "  serve [--host 127.0.0.1] [--port 8080] [--timeout 10] FILE.gpt|.gpt2...\n"
           "                           serve the datasets' tiles and info over HTTP (--port 0: any free port)\n",
           stdout);
 }
@@ -231,12 +233,12 @@ static void block_fatal_signals(sigset_t *saved)
     sigemptyset(&set);
     for (size_t i = 0; i < sizeof fatal_signals / sizeof fatal_signals[0]; i++)
         sigaddset(&set, fatal_signals[i]);
-    sigprocmask(SIG_BLOCK, &set, saved);
+    pthread_sigmask(SIG_BLOCK, &set, saved);
 }
 
 static void restore_signals(const sigset_t *saved)
 {
-    sigprocmask(SIG_SETMASK, saved, NULL);
+    pthread_sigmask(SIG_SETMASK, saved, NULL);
 }
 
 /* The folder part of a path ("." if it has none), to free. NULL if out of memory. */
@@ -409,7 +411,7 @@ static int open_temp_beside(const char *command, const char *path, struct temp_o
     int error = open_err;
     if (fd >= 0) {
         if (fchmod(fd, mode) == 0)
-            f = fdopen(fd, "wb");
+            f = fdopen(fd, "w+b");
         if (f == NULL)
             error = errno;
     }
@@ -601,7 +603,7 @@ static int cmd_import(int argc, char **argv)
     return 0;
 }
 
-#define BUILD_USAGE "usage: gpstiles build [--mem SIZE] [--tmp DIR] -o OUT.gpt IN.pts..."
+#define BUILD_USAGE "usage: gpstiles build [--mem SIZE] [--tmp DIR] [--format v1|v2] -o OUT.gpt|.gpt2 IN.pts..."
 #define MIB (1024ull * 1024ull)
 
 static int build_error(const char *what, const char *arg, const char *want)
@@ -763,6 +765,8 @@ static int cmd_build(int argc, char **argv)
 {
     uint64_t mem = 1024 * MIB;
     const char *tmp_folder = NULL, *out_path = NULL;
+    enum build_format format = BUILD_FORMAT_V1;
+    int format_explicit = 0;
     int i = 1;
     for (; i < argc && argv[i][0] == '-'; i++) {
         const char *option = argv[i];
@@ -776,6 +780,14 @@ static int cmd_build(int argc, char **argv)
             if (value[0] == '\0') /* "" + "/gpstiles-runs-..." would be the root folder */
                 return build_error("--tmp", value, "want a folder");
             tmp_folder = value;
+        } else if (strcmp(option, "--format") == 0) {
+            if (strcmp(value, "v1") == 0)
+                format = BUILD_FORMAT_V1;
+            else if (strcmp(value, "v2") == 0)
+                format = BUILD_FORMAT_V2;
+            else
+                return build_error("--format", value, "want v1 or v2");
+            format_explicit = 1;
         } else if (strcmp(option, "-o") == 0) {
             if (value[0] == '\0')
                 return build_error("-o", value, "want a file name");
@@ -789,6 +801,11 @@ static int cmd_build(int argc, char **argv)
     if (out_path == NULL || file_count == 0) {
         fputs("gpstiles build: missing arguments (" BUILD_USAGE ")\n", stderr);
         return 2;
+    }
+    if (!format_explicit) {
+        size_t out_len = strlen(out_path);
+        if (out_len >= 5 && strcmp(out_path + out_len - 5, ".gpt2") == 0)
+            format = BUILD_FORMAT_V2;
     }
     for (int f = 0; f < file_count; f++) {
         if (files[f][0] == '-')
@@ -853,7 +870,7 @@ static int cmd_build(int argc, char **argv)
         }
     }
     errno = 0;
-    enum build_status result = build_finish(b, tmp.fp, &header, &runs_used);
+    enum build_status result = build_finish_format(b, tmp.fp, format, 0, &header, &runs_used);
     status = result == BUILD_OK ? 0 : build_failed(result, errno, NULL, out_path, tmp_folder);
 done:
     build_free(b);
@@ -880,19 +897,23 @@ static int open_gpt(const char *command, const char *path, struct tilefile *tf)
     case TILEFILE_NOT_REGULAR:
         return file_error(command, path, "not a regular file");
     case TILEFILE_NOT_GPT:
-        return file_error(command, path, "not a .gpt file (it doesn't start with the GPSTILE label)");
+        return file_error(command, path, "not a .gpt file (it doesn't start with the GPSTILE or GPSTILE2 label)");
     case TILEFILE_UNFINISHED:
         return file_error(command, path, "an unfinished .gpt (its build was stopped before the end): build it again");
     case TILEFILE_BAD_VERSION:
-        return file_error(command, path, "a .gpt version this gpstiles can't read (it reads version 1)");
+        return file_error(command, path, "a .gpt version this gpstiles can't read (it reads v1 .gpt and v2 .gpt2)");
     case TILEFILE_BAD_HEADER:
-        return file_error(command, path, "broken .gpt: the header size isn't 256");
+        return file_error(command, path, "broken .gpt: invalid header size, flags or reserved bytes");
     case TILEFILE_CUT_SHORT:
-        return file_error(command, path, "broken .gpt: cut short inside the 256-byte header");
+        return file_error(command, path, "broken .gpt: cut short inside the header");
     case TILEFILE_SIZE_MISMATCH:
-        return file_error(command, path, "broken .gpt: the file size doesn't match the header's point count");
+        return file_error(command, path, "broken .gpt: the file size doesn't match the header's point count or layout");
     case TILEFILE_BAD_STATS:
         return file_error(command, path, "broken .gpt: impossible header stats (bounds, view box or densest pixels)");
+    case TILEFILE_CORRUPT:
+        return file_error(command, path, "broken .gpt: checksum mismatch or corrupt structure");
+    case TILEFILE_NO_MEMORY:
+        return file_error(command, path, "out of memory");
     }
     return file_error(command, path, "can't be read");
 }
@@ -933,12 +954,16 @@ static int cmd_info(int argc, char **argv)
     if (open_gpt("info", argv[1], &tf) != 0)
         return 1;
     const struct build_header *h = &tf.header;
-    printf("points=%" PRIu64 "\nbytes=%zu\n", h->count, tf.size);
+    printf("points=%" PRIu64 "\nbytes=%" PRIu64 "\n", h->count, tf.size);
     print_box("bounds", h->count, h->min_x, h->min_y, h->max_x, h->max_y);
     print_box("view", h->count, h->view_min_x, h->view_min_y, h->view_max_x, h->view_max_y);
     fputs("max_pixel=", stdout);
     for (unsigned z = 0; z <= GEO_MAX_ZOOM; z++)
         printf("%" PRIu64 "%s", h->max_pixel_count[z], z < GEO_MAX_ZOOM ? "," : "\n");
+    if (tf.format == TILEFILE_FORMAT_V2) {
+        printf("format=2\nsuperblocks=%" PRIu64 "\npyramid_tiles=%" PRIu64 "\n",
+               tilefile_superblocks(&tf), tilefile_pyramid_tiles(&tf));
+    }
     tilefile_close(&tf);
     return 0;
 }
@@ -980,9 +1005,12 @@ static int cmd_count(int argc, char **argv)
     if (open_gpt("count", argv[1], &tf) != 0)
         return 1;
     uint64_t first, end;
-    tilefile_tile(&tf, zoom, x, y, &first, &end);
-    printf("points=%" PRIu64 "\n", end - first);
+    int rc = tilefile_find_tile(&tf, zoom, x, y, &first, &end);
     tilefile_close(&tf);
+    if (rc != 0)
+        return rc == -2 ? file_error("count", argv[1], "out of memory")
+                        : file_error("count", argv[1], "broken .gpt: checksum mismatch or read error");
+    printf("points=%" PRIu64 "\n", end - first);
     return 0;
 }
 
@@ -1031,10 +1059,13 @@ static int cmd_render(int argc, char **argv)
     struct tilefile tf;
     if (open_gpt("render", args[0], &tf) != 0)
         goto render_done;
-    int failed = render_tile(&tf, zoom, x, y, &png, &size, &points);
+    int rc = render_tile(&tf, zoom, x, y, &png, &size, &points);
     tilefile_close(&tf);
-    if (failed) {
-        fputs("gpstiles render: out of memory\n", stderr);
+    if (rc != RENDER_OK) {
+        if (rc == RENDER_DATA_ERROR || rc == RENDER_IO_ERROR)
+            file_error("render", args[0], "broken .gpt: checksum mismatch or read error");
+        else
+            fputs("gpstiles render: out of memory\n", stderr);
         goto render_done;
     }
     errno = 0;
@@ -1084,7 +1115,16 @@ static int cmd_bench(int argc, char **argv)
         uint64_t points_total = 0;
         int distinct = 0;
         for (int k = 0; k < BENCH_TILES; k++) {
-            struct geo_tile tile = geo_tile_of(tilefile_code(&tf, tf.header.count * (uint64_t)k / BENCH_TILES), zoom);
+            uint64_t idx = (tf.header.count / BENCH_TILES) * (uint64_t)k +
+                           ((tf.header.count % BENCH_TILES) * (uint64_t)k) / BENCH_TILES;
+            uint64_t code = 0;
+            int read_rc = tilefile_read_code(&tf, idx, &code);
+            if (read_rc != 0) {
+                tilefile_close(&tf);
+                return read_rc == -2 ? file_error("bench", argv[1], "out of memory")
+                                     : file_error("bench", argv[1], "broken .gpt: checksum mismatch or read error");
+            }
+            struct geo_tile tile = geo_tile_of(code, zoom);
             int seen = 0;
             for (int j = 0; j < k && !seen; j++)
                 seen = timed[j].x == tile.x && timed[j].y == tile.y;
@@ -1095,10 +1135,12 @@ static int cmd_bench(int argc, char **argv)
             size_t size;
             uint64_t points;
             clock_gettime(CLOCK_MONOTONIC, &start);
-            int failed = render_tile(&tf, zoom, tile.x, tile.y, &png, &size, &points);
+            int rc = render_tile(&tf, zoom, tile.x, tile.y, &png, &size, &points);
             clock_gettime(CLOCK_MONOTONIC, &end);
-            if (failed) {
+            if (rc != RENDER_OK) {
                 tilefile_close(&tf);
+                if (rc == RENDER_DATA_ERROR || rc == RENDER_IO_ERROR)
+                    return file_error("bench", argv[1], "broken .gpt: checksum mismatch or read error");
                 fputs("gpstiles bench: out of memory\n", stderr);
                 return 1;
             }
@@ -1114,7 +1156,7 @@ static int cmd_bench(int argc, char **argv)
     return 0;
 }
 
-#define SERVE_USAGE "usage: gpstiles serve [--host 127.0.0.1] [--port 8080] [--timeout 10] FILE.gpt..."
+#define SERVE_USAGE "usage: gpstiles serve [--host 127.0.0.1] [--port 8080] [--timeout 10] FILE.gpt|.gpt2..."
 
 static int serve_error(const char *what, const char *arg, const char *want)
 {
@@ -1160,21 +1202,32 @@ static int cmd_serve(int argc, char **argv)
         const char *path = argv[i + d], *slash = strrchr(path, '/');
         const char *name = slash != NULL ? slash + 1 : path;
         size_t length = strlen(name);
-        if (length < 5 || strcmp(name + length - 4, ".gpt") != 0 || length - 4 > SERVER_MAX_ID) {
-            return serve_error("file name", path, "want NAME.gpt: its NAME, 1 to 32 of a-z 0-9 - _, is the dataset id");
+        size_t ext = 0;
+        if (length >= 6 && strcmp(name + length - 5, ".gpt2") == 0)
+            ext = 5;
+        else if (length >= 5 && strcmp(name + length - 4, ".gpt") == 0)
+            ext = 4;
+        if (ext == 0 || length - ext > SERVER_MAX_ID) {
+            return serve_error("file name", path,
+                               "want NAME.gpt or NAME.gpt2: its NAME, 1 to 32 of a-z 0-9 - _, is the dataset id");
         }
-        memcpy(datasets[d].id, name, length - 4);
-        datasets[d].id[length - 4] = '\0';
-        if (!server_valid_id(datasets[d].id))
-            return serve_error("file name", path, "want NAME.gpt: its NAME, 1 to 32 of a-z 0-9 - _, is the dataset id");
+        memcpy(datasets[d].id, name, length - ext);
+        datasets[d].id[length - ext] = '\0';
+        if (!server_valid_id(datasets[d].id)) {
+            return serve_error("file name", path,
+                               "want NAME.gpt or NAME.gpt2: its NAME, 1 to 32 of a-z 0-9 - _, is the dataset id");
+        }
         for (int e = 0; e < d; e++) {
             if (strcmp(datasets[e].id, datasets[d].id) == 0)
                 return serve_error("file name", path, "two files have the same dataset id");
         }
     }
     for (int d = 0; d < count; d++) {
-        if (open_gpt("serve", argv[i + d], &datasets[d].file) != 0)
+        if (open_gpt("serve", argv[i + d], &datasets[d].file) != 0) {
+            for (int e = 0; e < d; e++)
+                tilefile_close(&datasets[e].file);
             return 1;
+        }
     }
     return server_run(host, (unsigned)port, (unsigned)timeout, datasets, (size_t)count);
 }

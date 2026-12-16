@@ -11,7 +11,7 @@ SANITIZE_FLAGS := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all 
 # `make sanitize` re-runs this Makefile with B=build/san and MODE_FLAGS=$(SANITIZE_FLAGS).
 B          ?= build
 MODE_FLAGS ?= $(CFLAGS)
-ALL_CFLAGS  = $(WARN) $(MODE_FLAGS) -MMD -MP -Isrc -Itests
+ALL_CFLAGS  = $(WARN) $(MODE_FLAGS) -D_FILE_OFFSET_BITS=64 -pthread -MMD -MP -Isrc -Itests
 
 SRC      := $(wildcard src/*.c)
 LIB_SRC  := $(filter-out src/main.c,$(SRC))

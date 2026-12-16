@@ -7,6 +7,9 @@
 #include <string.h>
 #include <sys/types.h>
 
+#include "gpt2.h"
+#include "radix.h"
+
 #define HISTOGRAM_BUCKETS 65536 /* top 16 bits of x or y: ~600 m at the equator */
 #define OUT_CODES 8192
 
@@ -65,20 +68,14 @@ void build_free(struct build *b)
     free(b);
 }
 
-static int compare_codes(const void *a, const void *b)
-{
-    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
-    return (x > y) - (x < y); /* never x - y: it overflows and the sign is wrong */
-}
-
-/* Sorts the codes in the chunk and appends them to the run file as one run. */
+/* Sorts the codes in the chunk with parallel in-place radix sort and appends them as one run. */
 static enum build_status flush_run(struct build *b)
 {
     if (b->filled == 0)
         return BUILD_OK;
     if (b->run_count == BUILD_MAX_RUNS)
         return BUILD_TOO_MANY_RUNS;
-    qsort(b->chunk, b->filled, sizeof *b->chunk, compare_codes);
+    radix_sort_u64(b->chunk, b->filled, 0);
     if (fwrite(b->chunk, sizeof *b->chunk, b->filled, b->runs) != b->filled)
         return BUILD_TEMP_ERROR;
     b->run_start[b->run_count] = b->total;
@@ -92,8 +89,14 @@ static enum build_status flush_run(struct build *b)
 int build_is_gpt(const unsigned char head[16])
 {
     uint64_t version_and_size = load_le64(head + 8); /* version in the low 32 bits */
-    return memcmp(head, BUILD_MAGIC, 8) == 0 && version_and_size >> 32 == BUILD_HEADER_SIZE &&
-           (uint32_t)version_and_size <= BUILD_VERSION;
+    uint32_t version = (uint32_t)version_and_size;
+    uint32_t header_size = (uint32_t)(version_and_size >> 32);
+    if (memcmp(head, BUILD_MAGIC, 8) == 0 && header_size == BUILD_HEADER_SIZE && version <= BUILD_VERSION)
+        return 1;
+    if (memcmp(head, GPT2_MAGIC, 8) == 0 && header_size == GPT2_HEADER_SIZE &&
+        (version == 0u || version == GPT2_VERSION))
+        return 1;
+    return 0;
 }
 
 /* Adds one code to the chunk, writing a run first if the chunk is full. */
@@ -249,18 +252,24 @@ static void set_view_box(struct build_header *h, const uint64_t *hist_x, const u
     h->view_max_y = bucket_of_rank(hist_y, h->count - 1 - cut) << 16 | 0xFFFF;
 }
 
-/* Merges every run into `out` (after the header's space), counting stats on the way. */
-static enum build_status merge(struct build *b, FILE *out, struct stats *s)
+/* Merges every run into `out` (v1 flat codes) or `v2` (streaming .gpt2 superblocks), counting stats. */
+static enum build_status merge(struct build *b, FILE *out, struct gpt2_writer *v2, uint64_t pyr_thresh,
+                               struct stats *s)
 {
     enum build_status status = BUILD_NO_MEMORY;
     size_t n = b->run_count;
     struct run *runs = calloc(n, sizeof *runs);
     size_t *heap = calloc(n, sizeof *heap);
-    unsigned char *out_buf = malloc(OUT_CODES * sizeof(uint64_t));
-    if (runs == NULL || heap == NULL || out_buf == NULL)
+    unsigned char *out_buf = v2 == NULL ? malloc(OUT_CODES * sizeof(uint64_t)) : NULL;
+    if (runs == NULL || heap == NULL || (v2 == NULL && out_buf == NULL))
         goto done;
-    /* The sort buffer is freed by now: the windows share its size, so memory stays near --mem. */
-    size_t window = b->chunk_codes / n;
+    /* The sort buffer is freed by now: windows share its size (minus v2 directory metadata) to stay near --mem. */
+    size_t budget_codes = b->chunk_codes;
+    if (v2 != NULL) {
+        uint64_t meta_codes = gpt2_writer_meta_bytes(b->total, pyr_thresh) / sizeof(uint64_t);
+        budget_codes = meta_codes < budget_codes ? (size_t)(budget_codes - meta_codes) : 0u;
+    }
+    size_t window = budget_codes / n;
     window = window < BUILD_MERGE_MIN ? BUILD_MERGE_MIN : window > BUILD_MERGE_CODES ? BUILD_MERGE_CODES : window;
     for (size_t i = 0; i < n; i++) {
         runs[i].window = window;
@@ -283,13 +292,19 @@ static enum build_status merge(struct build *b, FILE *out, struct stats *s)
         struct run *r = &runs[heap[0]];
         uint64_t code = r->buf[r->next];
         count_point(s, code);
-        store_le64(out_buf + sizeof(uint64_t) * used++, code);
-        if (used == OUT_CODES) {
-            if (fwrite(out_buf, sizeof(uint64_t), used, out) != used) {
-                status = BUILD_WRITE_ERROR;
+        if (v2 != NULL) {
+            status = gpt2_writer_push(v2, code);
+            if (status != BUILD_OK)
                 goto done;
+        } else {
+            store_le64(out_buf + sizeof(uint64_t) * used++, code);
+            if (used == OUT_CODES) {
+                if (fwrite(out_buf, sizeof(uint64_t), used, out) != used) {
+                    status = BUILD_WRITE_ERROR;
+                    goto done;
+                }
+                used = 0;
             }
-            used = 0;
         }
         if (++r->next == r->have) {
             if (run_load(r, b->runs) != 0) {
@@ -301,7 +316,10 @@ static enum build_status merge(struct build *b, FILE *out, struct stats *s)
         }
         sift_down(heap, n, runs, 0);
     }
-    status = fwrite(out_buf, sizeof(uint64_t), used, out) == used ? BUILD_OK : BUILD_WRITE_ERROR;
+    if (v2 != NULL)
+        status = BUILD_OK;
+    else
+        status = fwrite(out_buf, sizeof(uint64_t), used, out) == used ? BUILD_OK : BUILD_WRITE_ERROR;
 done:
     if (runs != NULL) {
         for (size_t i = 0; i < b->run_count; i++)
@@ -313,7 +331,8 @@ done:
     return status;
 }
 
-enum build_status build_finish(struct build *b, FILE *out, struct build_header *header, size_t *runs_used)
+enum build_status build_finish_format(struct build *b, FILE *out, enum build_format format, uint64_t pyr_thresh,
+                                      struct build_header *header, size_t *runs_used)
 {
     enum build_status status = flush_run(b);
     if (status != BUILD_OK)
@@ -325,8 +344,28 @@ enum build_status build_finish(struct build *b, FILE *out, struct build_header *
     if (fflush(b->runs) != 0)
         return BUILD_TEMP_ERROR;
 
-    /* Space for the header, written last. Until then it is an "unfinished" header (version 0), so a
-     * killed build's leftover is never taken for points (build_is_gpt) or for a finished .gpt. */
+    if (format == BUILD_FORMAT_V2) {
+        struct gpt2_writer *v2 = NULL;
+        status = gpt2_writer_start(out, b->total, pyr_thresh, &v2);
+        if (status != BUILD_OK)
+            return status;
+        if (b->run_count > 0) {
+            struct stats s = {header, {0}, {0}, calloc(HISTOGRAM_BUCKETS, sizeof(uint64_t)),
+                              calloc(HISTOGRAM_BUCKETS, sizeof(uint64_t))};
+            status = s.hist_x != NULL && s.hist_y != NULL ? merge(b, out, v2, pyr_thresh, &s) : BUILD_NO_MEMORY;
+            if (status == BUILD_OK)
+                set_view_box(header, s.hist_x, s.hist_y);
+            free(s.hist_x);
+            free(s.hist_y);
+        }
+        if (status == BUILD_OK)
+            status = gpt2_writer_finish(v2, header);
+        gpt2_writer_free(v2);
+        return status;
+    }
+
+    /* v1: space for the 256-byte header, written last. Until then it is an "unfinished" header
+     * (version 0), so a killed build's leftover is never taken for points or for a finished .gpt. */
     unsigned char bytes[BUILD_HEADER_SIZE] = {0};
     build_encode_header(header, bytes);
     memset(bytes + 8, 0, 4);
@@ -335,7 +374,7 @@ enum build_status build_finish(struct build *b, FILE *out, struct build_header *
     if (b->run_count > 0) {
         struct stats s = {header, {0}, {0}, calloc(HISTOGRAM_BUCKETS, sizeof(uint64_t)),
                           calloc(HISTOGRAM_BUCKETS, sizeof(uint64_t))};
-        status = s.hist_x != NULL && s.hist_y != NULL ? merge(b, out, &s) : BUILD_NO_MEMORY;
+        status = s.hist_x != NULL && s.hist_y != NULL ? merge(b, out, NULL, 0, &s) : BUILD_NO_MEMORY;
         if (status == BUILD_OK)
             set_view_box(header, s.hist_x, s.hist_y);
         free(s.hist_x);
@@ -347,6 +386,11 @@ enum build_status build_finish(struct build *b, FILE *out, struct build_header *
     if (fseeko(out, 0, SEEK_SET) != 0 || fwrite(bytes, 1, sizeof bytes, out) != sizeof bytes || fflush(out) != 0)
         return BUILD_WRITE_ERROR;
     return BUILD_OK;
+}
+
+enum build_status build_finish(struct build *b, FILE *out, struct build_header *header, size_t *runs_used)
+{
+    return build_finish_format(b, out, BUILD_FORMAT_V1, 0, header, runs_used);
 }
 
 void build_encode_header(const struct build_header *h, unsigned char out[BUILD_HEADER_SIZE])

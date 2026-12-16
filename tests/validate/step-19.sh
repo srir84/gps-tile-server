@@ -213,7 +213,7 @@ int main(int argc, char **argv)
     return 0;
 }
 EOF
-    cc -std=c11 -O2 -Isrc "$work/osm_new.c" src/area.c src/tilefile.c src/geo.c src/import.c -lm -o "$work/osm_new" ||
+    cc -std=c11 -O2 -Isrc "$work/osm_new.c" src/area.c src/tilefile.c src/gpt2.c src/for64.c src/geo.c src/import.c -lm -lz -o "$work/osm_new" ||
         fail "failed to build osm_new"
     # Instrument 2a15d22's tilefile.c to count actual lower_bound probes on the exact same query (after #include "tilefile.h").
     python3 -I -B - "$work/base/src/tilefile.c" "$work/base_tilefile_counted.c" <<'PY' || fail "can't instrument baseline tilefile.c"

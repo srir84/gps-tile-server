@@ -20,20 +20,42 @@ struct area_box {
  * range (§9.4), w ≤ e and s ≤ n. Returns 0, or -1 with *why saying what is wrong. */
 int area_parse_bbox(const char *text, struct area_box *box, const char **why);
 
-/* Work counters filled by area_count_stats (for tests verifying parent-interval narrowing). */
+/* Work counters filled by area_count_stats / area_count_checked. */
 struct area_stats {
-    uint64_t searches;    /* calls to tilefile_lower_bound_counted */
-    uint64_t comparisons; /* actual tilefile_code() comparisons performed across those calls */
+    uint64_t searches;    /* calls to lower_bound */
+    uint64_t comparisons; /* actual comparisons performed across those calls */
 };
 
-/* The number of points inside the box. */
+enum area_status {
+    AREA_OK = 0,
+    AREA_NO_MEMORY = -1,
+    AREA_IO_ERROR = -2,
+    AREA_DATA_ERROR = -3
+};
+
+enum area_points_status {
+    AREA_POINTS_OK = 0,          /* finished all matching points or reached limit */
+    AREA_POINTS_STOPPED = 1,     /* emit callback returned non-zero */
+    AREA_POINTS_NO_MEMORY = -1,  /* out of memory */
+    AREA_POINTS_IO_ERROR = -2,   /* pread I/O error */
+    AREA_POINTS_DATA_ERROR = -3  /* corrupt .gpt2 superblock */
+};
+
+/* Checked box count: writes exact count to *count_out (and *stats if non-NULL). Returns AREA_OK (0),
+ * or a negative enum area_status on OOM, I/O, or corrupt .gpt2 error. */
+int area_count_checked(const struct tilefile *tf, const struct area_box *box, uint64_t *count_out,
+                       struct area_stats *stats);
+
+/* Checked box export: calls `emit` for points inside `box` in file order (up to `limit`). Writes
+ * emitted count to *emitted_out if non-NULL. Distinguishes normal completion/limit from callback
+ * stop and dataset OOM/I/O/corruption errors. */
+enum area_points_status area_points_checked(const struct tilefile *tf, const struct area_box *box, uint64_t limit,
+                                            int (*emit)(uint32_t x, uint32_t y, void *context), void *context,
+                                            uint64_t *emitted_out);
+
+/* Unchecked v1-compatible wrappers. */
 uint64_t area_count(const struct tilefile *tf, const struct area_box *box);
-
-/* Like area_count, also filling *stats if non-NULL. */
 uint64_t area_count_stats(const struct tilefile *tf, const struct area_box *box, struct area_stats *stats);
-
-/* Calls `emit` for the points inside the box in file order (sorted by code), at most `limit` of them,
- * until `emit` returns non-zero. Returns the points emitted. */
 uint64_t area_points(const struct tilefile *tf, const struct area_box *box, uint64_t limit,
                      int (*emit)(uint32_t x, uint32_t y, void *context), void *context);
 

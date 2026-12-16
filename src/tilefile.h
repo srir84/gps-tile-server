@@ -1,6 +1,6 @@
-/* tilefile.h: reads a .gpt file (DESIGN §5.4, §9.3) and finds the slice of sorted points inside a
- * tile. The file is memory-mapped read-only, so opening even a huge file costs almost no RAM. Replace an
- * open .gpt only by renaming a new file over it (build does): rewriting it in place can crash a reader. */
+/* tilefile.h: reads a v1 .gpt (mmap) or v2 .gpt2 (pure pread(), zero mmap) file (DESIGN §5.4,
+ * §9.3) and finds the slice of sorted points inside a tile. Replace an open dataset only by
+ * renaming a new file over it (build does): rewriting it in place can crash or corrupt a reader. */
 #ifndef TILEFILE_H
 #define TILEFILE_H
 
@@ -9,55 +9,75 @@
 
 #include "build.h"
 
+struct gpt2_file; /* defined in gpt2.h (only for TILEFILE_FORMAT_V2) */
+
+enum tilefile_format {
+    TILEFILE_FORMAT_V1 = 1,
+    TILEFILE_FORMAT_V2 = 2
+};
+
 struct tilefile {
     struct build_header header;
-    const unsigned char *points; /* header.count little-endian uint64 codes, sorted ascending */
-    void *map;                   /* the mapping to unmap, or NULL (tilefile_check) */
-    size_t size;                 /* bytes in the whole file */
+    enum tilefile_format format;
+    const unsigned char *points; /* v1 only: header.count little-endian uint64 codes (NULL for v2) */
+    void *map;                   /* v1 mmap base, or NULL (tilefile_check / v2) */
+    uint64_t size;               /* bytes in the whole file (64-bit safe on 32-bit platforms) */
+    struct gpt2_file *v2;        /* v2 handle (NULL for v1); owns fd or borrows check buffer */
 };
 
 enum tilefile_status {
     TILEFILE_OK,
-    TILEFILE_OPEN_ERROR,   /* can't open or map it: errno says why */
-    TILEFILE_NOT_REGULAR,  /* a folder, pipe or device */
-    TILEFILE_NOT_GPT,      /* wrong label */
-    TILEFILE_UNFINISHED,   /* version 0: written by a build that was stopped before the end */
-    TILEFILE_BAD_VERSION,  /* a version this program can't read */
-    TILEFILE_BAD_HEADER,   /* header size isn't 256 */
-    TILEFILE_CUT_SHORT,    /* smaller than the header */
-    TILEFILE_SIZE_MISMATCH, /* the size isn't 256 + 8 × count */
-    TILEFILE_BAD_STATS      /* header stats that no build writes (tilefile_check) */
+    TILEFILE_OPEN_ERROR,    /* can't open or map it: errno says why */
+    TILEFILE_NOT_REGULAR,   /* a folder, pipe or device */
+    TILEFILE_NOT_GPT,       /* wrong label */
+    TILEFILE_UNFINISHED,    /* version 0: written by a build that was stopped before the end */
+    TILEFILE_BAD_VERSION,   /* a version this program can't read */
+    TILEFILE_BAD_HEADER,    /* header size/flags/reserved fields invalid */
+    TILEFILE_CUT_SHORT,     /* smaller than the header */
+    TILEFILE_SIZE_MISMATCH, /* file size doesn't match header counts/section layout */
+    TILEFILE_BAD_STATS,     /* header stats that no build writes */
+    TILEFILE_CORRUPT,       /* CRC-32 mismatch or structurally inconsistent directory/pyramid */
+    TILEFILE_NO_MEMORY      /* out of memory while loading metadata */
 };
 
-/* Checks that the `size` bytes at `data` are a .gpt and, if so, fills *tf (map NULL). Pure: no files.
- * Header stats must be possible: all 0 with no points; else min ≤ max for the bounds and the view box,
- * and 1 ≤ densest pixel ≤ count, never growing with the zoom. The points are trusted to be sorted (build
- * writes them so): an unsorted file gives wrong counts (and area_points may emit out-of-box points from a
- * square treated as fully inside), never a read outside the data. */
+/* 1 if header stats could have been written by build (shared by v1 and v2 validation). */
+int tilefile_stats_possible(const struct build_header *h);
+
+/* Checks that the `size` bytes at `data` are a v1 .gpt or v2 .gpt2 and, if so, fills *tf (map NULL).
+ * Pure: no files. For v2 buffers, callers must call tilefile_close(tf) when done (v1 has no
+ * allocation when opened via tilefile_check). */
 enum tilefile_status tilefile_check(const unsigned char *data, size_t size, struct tilefile *tf);
 
-/* Opens, maps and checks the .gpt at `path`. Only on TILEFILE_OK is *tf filled and the file left
- * mapped until tilefile_close. */
+/* Opens and checks the .gpt (mmap) or .gpt2 (pure pread(), never mmap) at `path`. Only on
+ * TILEFILE_OK is *tf filled and resources kept open until tilefile_close. */
 enum tilefile_status tilefile_open(const char *path, struct tilefile *tf);
 void tilefile_close(struct tilefile *tf);
 
-/* The i-th code, i < header.count. */
+/* v2 metadata helpers (return 0 for v1). */
+uint64_t tilefile_superblocks(const struct tilefile *tf);
+uint64_t tilefile_pyramid_tiles(const struct tilefile *tf);
+
+/* Checked read of the i-th code (i < header.count). Returns 0 with *code_out set, -2 on OOM,
+ * or -1 on I/O, CRC, or out-of-range error. */
+int tilefile_read_code(const struct tilefile *tf, uint64_t i, uint64_t *code_out);
+
+/* Checked lower bound in [lo, hi) whose code >= value. Returns 0 with *out_idx set (adding actual
+ * comparisons to *comparisons when non-NULL), -2 on OOM, or -1 on I/O or CRC error. */
+int tilefile_find_lower_bound(const struct tilefile *tf, uint64_t lo, uint64_t hi, uint64_t value,
+                              uint64_t *out_idx, uint64_t *comparisons);
+
+/* Checked slice of tile zoom/x/y (zoom <= GEO_MAX_ZOOM, x and y < 2^zoom). Returns 0, -2 on OOM,
+ * or -1 on I/O or CRC error. */
+int tilefile_find_tile(const struct tilefile *tf, unsigned zoom, uint32_t x, uint32_t y,
+                       uint64_t *first, uint64_t *end);
+
+/* Unchecked v1-only helpers (callers handling .gpt2 must use the checked variants above so
+ * CRC/I/O/OOM errors are never hidden). */
 uint64_t tilefile_code(const struct tilefile *tf, uint64_t i);
-
-/* The first index in [lo, hi) whose code is at least `value`, or hi if there is none. Callers pass
- * lo ≤ hi ≤ header.count (out-of-range bounds are clamped as a safety backstop). */
 uint64_t tilefile_lower_bound(const struct tilefile *tf, uint64_t lo, uint64_t hi, uint64_t value);
-
-/* Like tilefile_lower_bound, also adding the actual number of tilefile_code() comparisons performed
- * to *comparisons when non-NULL. */
 uint64_t tilefile_lower_bound_counted(const struct tilefile *tf, uint64_t lo, uint64_t hi, uint64_t value,
                                       uint64_t *comparisons);
-
-/* Codes from `low` to `high` (both included) are codes *first .. *end - 1. */
 void tilefile_range(const struct tilefile *tf, uint64_t low, uint64_t high, uint64_t *first, uint64_t *end);
-
-/* The slice of tile zoom/x/y (zoom ≤ GEO_MAX_ZOOM, x and y < 2^zoom): the codes whose top 2 × zoom
- * bits are the tile's. */
 void tilefile_tile(const struct tilefile *tf, unsigned zoom, uint32_t x, uint32_t y, uint64_t *first,
                    uint64_t *end);
 
