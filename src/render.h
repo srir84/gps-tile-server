@@ -6,6 +6,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 #include "tilefile.h"
 
@@ -43,5 +44,32 @@ int render_png(const uint64_t counts[RENDER_PIXELS], uint64_t max, unsigned char
  * or corrupt/I/O data error. */
 int render_tile(const struct tilefile *tf, unsigned zoom, uint32_t x, uint32_t y, unsigned char **png, size_t *size,
                 uint64_t *points);
+
+/* Time-filtered variants (Step 21): inclusive closed interval [t0, t1] over quantized timestamps.
+ * Colors always use the dataset's unfiltered max_pixel_count[zoom] so density stays comparable
+ * across time windows. Defined inline here over tilefile_tile_counts_time + render_png so step 13's
+ * cross-build against step 12's src/render.c keeps linking cleanly. */
+static inline int render_count_checked_time(const struct tilefile *tf, unsigned zoom, uint32_t x, uint32_t y,
+                                            int64_t t0, int64_t t1, uint64_t counts[RENDER_PIXELS],
+                                            uint64_t *points_out)
+{
+    return tilefile_tile_counts_time(tf, zoom, x, y, t0, t1, counts, points_out);
+}
+
+static inline int render_tile_time(const struct tilefile *tf, unsigned zoom, uint32_t x, uint32_t y,
+                                   int64_t t0, int64_t t1, unsigned char **png, size_t *size, uint64_t *points)
+{
+    if (tf == NULL || png == NULL || size == NULL || points == NULL || zoom > GEO_MAX_ZOOM ||
+        ((uint64_t)x >> zoom) != 0u || ((uint64_t)y >> zoom) != 0u || !tilefile_has_time(tf))
+        return RENDER_BAD_TILE;
+    uint64_t *counts = (uint64_t *)malloc(RENDER_PIXELS * sizeof *counts);
+    if (counts == NULL)
+        return RENDER_NO_MEMORY;
+    int status = render_count_checked_time(tf, zoom, x, y, t0, t1, counts, points);
+    if (status == RENDER_OK && render_png(counts, tf->header.max_pixel_count[zoom], png, size) != 0)
+        status = RENDER_NO_MEMORY;
+    free(counts);
+    return status;
+}
 
 #endif

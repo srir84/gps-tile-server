@@ -57,6 +57,21 @@ void tilefile_close(struct tilefile *tf);
 uint64_t tilefile_superblocks(const struct tilefile *tf);
 uint64_t tilefile_pyramid_tiles(const struct tilefile *tf);
 
+/* Optional Step 21 Wavelet-Matrix time index helpers (return 0 / NULL for v1 or untimed v2). */
+struct wm_index;
+int tilefile_has_time(const struct tilefile *tf);
+const struct wm_index *tilefile_wm(const struct tilefile *tf);
+int tilefile_time_info(const struct tilefile *tf, int64_t *time_min, int64_t *time_max,
+                       uint32_t *time_step, uint32_t *time_bits);
+/* Counts points of tile zoom/x/y within inclusive quantized [t0, t1] into *count_out.
+ * Returns 0 on success, -1 on invalid tile/no-time/t0>t1, -2 on OOM, -3 on corrupt data, or -4 on I/O error. */
+int tilefile_count_tile_time(const struct tilefile *tf, unsigned zoom, uint32_t x, uint32_t y,
+                             int64_t t0, int64_t t1, uint64_t *count_out);
+/* Counts pixels (256 * 256) of tile zoom/x/y within [t0, t1]. Returns 0 on success, -1 on invalid
+ * tile/no-time/t0>t1, -2 on OOM, -3 on corrupt .gpt2/WM data, or -4 on pread I/O error. */
+int tilefile_tile_counts_time(const struct tilefile *tf, unsigned zoom, uint32_t x, uint32_t y,
+                              int64_t t0, int64_t t1, uint64_t counts[256 * 256], uint64_t *points_out);
+
 /* Checked read of the i-th code (i < header.count). Returns 0 with *code_out set, -2 on OOM,
  * or -1 on I/O, CRC, or out-of-range error. */
 int tilefile_read_code(const struct tilefile *tf, uint64_t i, uint64_t *code_out);

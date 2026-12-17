@@ -159,7 +159,7 @@ flowchart LR
 
 ## 6. Components (source modules)
 
-![Flowchart](diagrams/DESIGN-d2-dd10eedf.png)
+![Flowchart](diagrams/DESIGN-d2-ce8e24d3.png)
 
 <details><summary>Diagram source (mermaid — flowchart)</summary>
 
@@ -175,8 +175,10 @@ flowchart TB
   BLD --> GPT2["gpt2.c<br/>.gpt2 writer + pread() reader + pyramid"]
   TF["tilefile.c<br/>open .gpt (mmap) / .gpt2 (pread), slices"] --> GPT2
   GPT2 --> FOR64["for64.c<br/>superblocked FOR-64 codec"]
+  GPT2 --> WM["wm.c<br/>Wavelet-Matrix time index"]
   GPT2 --> GEO
   GPT2 --> ZLIB[("zlib")]
+  WM --> ZLIB
   SRV --> TF
   SRV --> REN["render.c<br/>counts → PNG"]
   SRV --> AREA["area.c<br/>box count, export"]
@@ -184,6 +186,8 @@ flowchart TB
   TOOLS --> TF
   TOOLS --> REN
   AREA --> TF
+  AREA --> WM
+  TF --> WM
   TF --> GEO
   REN --> ZLIB
 ```
@@ -201,8 +205,9 @@ flowchart TB
 | `www/index.html` | Map page | browser UI | 6 |
 | `area` | Box count + export | bbox → count / rows | 7–8 |
 | `for64` | Superblocked FOR-64 bitpack codec | 4,096 sorted codes ↔ compressed superblock | 20 |
-| `radix` | Parallel in-place adaptive radix sort | unsorted `uint64_t` chunk → sorted chunk | 20 |
-| `gpt2` | `.gpt2` out-of-RAM format & sparse pyramid | sorted stream → `.gpt2`; `pread()` + CRC32 queries | 20 |
+| `radix` | Parallel in-place adaptive radix sort | unsorted `uint64_t` or `(code, ts)` chunk → sorted chunk | 20, 21 |
+| `gpt2` | `.gpt2` out-of-RAM format & sparse pyramid | sorted stream → `.gpt2`; `pread()` + CRC32 queries | 20, 21 |
+| `wm` | Optional Wavelet-Matrix time index | quantized timestamps → `GPSTWM1\0` section; `pread()` BFS range counts & extracts | 21 |
 
 ---
 
@@ -350,14 +355,14 @@ flowchart TD
 
 | Command | Does | Step |
 |---|---|---|
-| `gpstiles import (--lon-col C --lat-col C \| --polyline C \| --gpx) [--delim D] [--skip N] -o out.pts FILE...` | Text → `.pts`, prints counts. `--polyline C`: column C holds a list of `[lon,lat]` pairs; `--gpx`: GPX track points (§8) | 2, 12, 16 |
-| `gpstiles build [--mem 1G] [--tmp DIR] [--format v1\|v2] -o out.gpt\|out.gpt2 in.pts...` | External merge sort → `.gpt` (v1) or `.gpt2` (v2). `--format` defaults to `v2` when `-o` ends with `.gpt2`, else `v1`. `--mem` sizes the sort buffer, plus small fixed extras (§5.3) | 3a, 20 |
-| `gpstiles serve [--host 127.0.0.1] [--port 8080] [--timeout 10] FILE.gpt\|.gpt2...` | Web server for up to 32 datasets (v1 `.gpt` and v2 `.gpt2` side by side); `--port 0` picks a free port; `--timeout`: seconds a client has to send its request | 5a, 20 |
+| `gpstiles import (--lon-col C --lat-col C \| --polyline C \| --gpx) [--time-col C] [--delim D] [--skip N] -o out.pts FILE...` | Text → `.pts`, prints counts. `--time-col C` parses UTC ISO-8601 or signed Unix seconds into a timed `.pts` (incompatible with `--gpx`) | 2, 12, 16, 21 |
+| `gpstiles build [--mem 1G] [--tmp DIR] [--format v1\|v2] [--time-step S] -o out.gpt\|out.gpt2 in.pts...` | External merge sort → `.gpt` (v1) or `.gpt2` (v2). Timed `.pts` require `.gpt2` (`--format v2`) and append an optional Wavelet-Matrix time index (`--time-step` defaults to the smallest clean step keeping `≤ 65,536` buckets) | 3a, 20, 21 |
+| `gpstiles serve [--host 127.0.0.1] [--port 8080] [--timeout 10] FILE.gpt\|.gpt2...` | Web server for up to 32 datasets (v1 `.gpt` and v2 `.gpt2` side by side); `--port 0` picks a free port; `--timeout`: seconds a client has to send its request | 5a, 20, 21 |
 | `gpstiles where LON LAT --zoom Z` | Print the tile for a location | 1 |
-| `gpstiles info file.gpt\|.gpt2` | Print header: count, bounds, size (plus `format`, `superblocks`, `pyramid_tiles` for `.gpt2`) | 3b, 20 |
-| `gpstiles count file.gpt\|.gpt2 Z X Y` | Points in one tile | 3b, 20 |
-| `gpstiles render file.gpt\|.gpt2 Z X Y -o tile.png` | Draw one tile to a file | 4, 20 |
-| `gpstiles bench file.gpt\|.gpt2` | Tile speed per zoom (p50/p99) | 9, 20 |
+| `gpstiles info file.gpt\|.gpt2` | Print header: count, bounds, size (plus `format`, `superblocks`, `pyramid_tiles` for `.gpt2`, and `time_min`, `time_max`, `time_step`, `time_bits` when timed) | 3b, 20, 21 |
+| `gpstiles count file.gpt\|.gpt2 Z X Y [--t0 SEC --t1 SEC]` | Points in one tile (optionally within inclusive `[t0, t1]`) | 3b, 20, 21 |
+| `gpstiles render file.gpt\|.gpt2 Z X Y [--t0 SEC --t1 SEC] -o tile.png` | Draw one tile to a file (optionally within `[t0, t1]`, colored on the unfiltered zoom scale) | 4, 20, 21 |
+| `gpstiles bench file.gpt\|.gpt2 [--t0 SEC --t1 SEC]` | Tile speed per zoom (p50/p99), unfiltered or time-filtered | 9, 20, 21 |
 
 **Output file writes** (`import`, `build`, `render`, updated step 19)
 
@@ -373,11 +378,11 @@ flowchart TD
 | Endpoint | Returns | Step |
 |---|---|---|
 | `GET /` | Map page | 6 |
-| `GET /api/datasets` | JSON: every served dataset with id, count, bounds and start view | 5a |
-| `GET /api/datasets/{id}` | JSON: one dataset: count, bounds, start view, max zoom | 5a |
-| `GET /tiles/{id}/{z}/{x}/{y}.png` | 256×256 heat-map tile of dataset `{id}`; header `X-Points` | 5a |
-| `GET /api/datasets/{id}/count?bbox=w,s,e,n` | JSON: exact count in box | 7 |
-| `GET /api/datasets/{id}/export.csv?bbox=w,s,e,n&limit=N` | CSV `lon,lat` rows in the box, at most `limit` (1 to 1,000,000, default 1,000,000); headers `X-Total-Points`, `X-Rows` | 8 |
+| `GET /api/datasets` | JSON: every served dataset with id, count, bounds, start view, and optional `"time":{"min","max","step","bits"}` (omitted when untimed) | 5a, 21 |
+| `GET /api/datasets/{id}` | JSON: one dataset: count, bounds, start view, max zoom, and optional `"time"` | 5a, 21 |
+| `GET /tiles/{id}/{z}/{x}/{y}.png[?t0=S&t1=S]` | 256×256 heat-map tile of dataset `{id}`; header `X-Points` | 5a, 21 |
+| `GET /api/datasets/{id}/count?bbox=w,s,e,n[&t0=S&t1=S]` | JSON: exact count in box (optionally time-filtered) | 7, 21 |
+| `GET /api/datasets/{id}/export.csv?bbox=w,s,e,n[&limit=N][&t0=S&t1=S]` | CSV `lon,lat` rows in the box, at most `limit` (1 to 1,000,000, default 1,000,000); headers `X-Total-Points`, `X-Rows` | 8, 21 |
 | Unknown `{id}` | 404 with a short message | 5a |
 | Anything else | 404 / 405 / 400 with a short message | 5a |
 
@@ -389,6 +394,15 @@ flowchart TD
 | Inside | A stored point (x, y) is inside if `x0 ≤ x ≤ x1` and `y0 ≤ y ≤ y1`. Edges included |
 | Shared edges | A point exactly on the edge two boxes share counts in both |
 | Rejected (400) | `w > e` (no boxes across the ±180 line), `s > n`, values outside the valid input range, NaN |
+
+**Time rule** (step 21: CLI `--t0`/`--t1`, HTTP `?t0=&t1=`, and browser Time Slider)
+
+| Rule | Value |
+|---|---|
+| Quantization | Each imported timestamp `ts` (signed UTC Unix seconds in `[-62135596800, 253402300799]`) is bucketed at build time to `b = floor((ts - t_epoch) / t_step)` (`t_epoch = min(ts)`, `b ∈ [0, 65535]`, `wm_bits ∈ [1, 16]`), representing quantized instant `q(b) = t_epoch + b × t_step` |
+| Match predicate | A query `[t0, t1]` (`t0 ≤ t1`) is an **inclusive closed interval over quantized instants `q(b)`**: `lo = (t0 ≤ t_epoch) ? 0 : ceil((t0 - t_epoch) / t_step)`, `hi = min(floor((t1 - t_epoch) / t_step), max_bucket)`. Guarantees exact partition additivity `count([a, m]) + count([m+1, b]) = count([a, b])` for every integer cut `m`, exact-to-the-second matching when `t_step = 1`, and unfiltered fast-path bypass when `lo = 0` and `hi = max_bucket` |
+| Tile color scale | Time-filtered tiles always color against the dataset's unfiltered `max_pixel_count[zoom]` so brightness stays comparable as you scrub time |
+| Rejected (400 / CLI exit 2) | Only one of `t0`/`t1` supplied, `t0 > t1`, non-integer / out-of-`int64` values, bare keys, duplicate keys, or any `t0`/`t1` on a dataset without a time index |
 
 **Dataset ids**
 
@@ -404,9 +418,10 @@ flowchart TD
 
 **`.pts`** (output of `import`)
 
-| Offset | Content |
+| Variant | Layout |
 |---|---|
-| 0 … | `uint64` Z-order codes, little-endian, unsorted, no header |
+| Untimed (default) | Raw stream of little-endian `uint64` Z-order codes, unsorted, no header (`size = 8 × N ≡ 0 mod 8`) |
+| Timed (`--time-col C`, step 21) | 36-byte header (`magic = "GPSTPTT\0"`, `version = 1` u32, `rec_size = 16` u32, `count` u64, `crc32` u32 of bytes `0..23`, 8 zero reserved bytes), followed by `count` little-endian 16-byte `(uint64 code, int64 ts)` records (`size = 36 + 16 × N ≡ 4 mod 8`, disjoint from untimed `.pts`). A 0-row timed `.pts` builds a valid empty untimed `.gpt2` (`flags = 0`, no WM section) |
 
 **`.gpt`** (output of `build`, header finalized in step 3a; all numbers little-endian)
 
@@ -425,8 +440,8 @@ With 0 points every stat is 0. A file whose size isn't 256 + 8 × count, whose l
 
 **`.gpt2`** (v2 out-of-RAM compressed format, added step 20; all numbers little-endian, read via `pread()`, zero `mmap`)
 
-Section order (exact adjacency, zero gaps or padding):
-`header (0..512)` → `superblocks (512..pyr_off)` → `pyramid blobs z=24..0 (pyr_off..dir_off)` → `directory (dir_off..pidx_off)` → `pyramid index (pidx_off..pidx_off+32P)` → `(optional Wavelet Matrix in step 21)` → `EOF`.
+Section order (exact adjacency, with 0..63 zero alignment pad bytes only before an optional 64-byte-aligned Wavelet Matrix):
+`header (0..512)` → `superblocks (512..pyr_off)` → `pyramid blobs z=24..0 (pyr_off..dir_off)` → `directory (dir_off..pidx_off)` → `pyramid index (pidx_off..pidx_end)` → `[0..63 zero pad → Wavelet Matrix (wm_off..EOF)]`.
 
 | Offset | Field | Type | Meaning |
 |---|---|---|---|
@@ -434,7 +449,7 @@ Section order (exact adjacency, zero gaps or padding):
 | 8 | version | uint32 | Format version: `2` (`0` = unfinished build placeholder) |
 | 12 | header_size | uint32 | `512` |
 | 16 | header_crc32 | uint32 | zlib CRC-32 of all 512 header bytes with bytes 16..19 zeroed |
-| 20 | flags | uint32 | `0` in step 20 (any non-zero bit rejected until step 21 adds Wavelet Matrix validation) |
+| 20 | flags | uint32 | Bit 0 (`GPT2_FLAG_WM_TIME = 1`): optional Wavelet-Matrix time index appended at `wm_off` (requires `N > 0`, `wm_bits ∈ [1,16]`, `t_step ≥ 1`); all other bits must be `0` |
 | 24 | count | uint64 | Number of points `N` |
 | 32 | bounds | 4 × uint32 | Min x, min y, max x, max y (same rules as v1) |
 | 48 | view box | 4 × uint32 | Opening view box (same 5% histogram rule as v1) |
@@ -451,13 +466,14 @@ Section order (exact adjacency, zero gaps or padding):
 | 328 | file_size | uint64 | Total file size (must equal `fstat` size, `≤ INT64_MAX`) |
 | 336 | dir_crc32 | uint32 | zlib CRC-32 of directory `[dir_off, pidx_off)` |
 | 340 | pidx_crc32 | uint32 | zlib CRC-32 of pyramid index `[pidx_off, pidx_off + 32 × P)` |
-| 344 | wm_off … wm_bits | 36 bytes | Step 21 reserved WM fields (`wm_off` u64, `wm_bytes` u64, `t_epoch` i64, `t_step` u32, `wm_crc32` u32, `wm_bits` u32; all `0` when flag bit 0 clear) |
+| 344 | wm_off … wm_bits | 36 bytes | Wavelet-Matrix fields (step 21): `wm_off` u64 (`== align64(pidx_off + 32 × P)`), `wm_bytes` u64, `t_epoch` i64 (`== t_min`), `t_step` u32, `wm_crc32` u32 (`crc32(wm_hdr192 \|\| chunk_crcs \|\| chunk_ones)`), `wm_bits` u32 (`1..16`); all `0` when flag bit 0 is clear |
 | 380 | reserved | 132 bytes | All `0` |
 
 - **Superblock `b`** (`n = min(4096, N - 4096b)` points, `nsb = ceil(n / 64)` sub-blocks): `nsb × uint16` little-endian `rel_offs` (offset from superblock start, `rel_offs[0] = 2 × nsb`), followed by `nsb` canonical FOR-64 sub-blocks (`uint64 base` + `uint8 bw ∈ [0,64]` + `ceil((m-1) × bw / 8)` LSB-first packed deltas, unused trailing bits `0`). Every superblock's CRC-32 is verified on `pread()`, along with canonical bounds, monotonic keys, and `first_keys[b]` agreement.
 - **Directory** (`20 × B + 8` wire bytes, explicit little-endian): `first_keys[B]` (`uint64`), `block_offs[B+1]` (`uint64`, `block_offs[0] = 512`, `block_offs[B] = pyr_off`), `block_crcs[B]` (`uint32`). For `N = 0`, `B = 0` and only the single `block_offs[0] = 512` sentinel is written.
 - **Sparse dense-tile pyramid**: Every tile at zoom `0..24` with `≥ pyr_thresh` points stores its 65,536 pixel counts in **Morton (Z) cell order** encoded as canonical LEB128 tokens (`even t = count << 1` for a non-zero cell, `odd t = (zero_run << 1) | 1` for a maximal zero run; `comp_len ∈ [1, 655360]`). Built bottom-up (`z = 24 → 0`) by 2×2 downsampling dense child blobs (`parent_cell = (quad << 14) | (child_cell >> 2)`) and binning each non-dense point once through a 1-slot superblock memo, with zero 512 KiB builder grid. At open, `pidx` is stream-validated (root, ordering, extents, CRC-32) before allocation and each entry's `tile_points` is bounded against `first_keys[]` (`min_guaranteed ≤ tile_points ≤ max_possible`, rejecting empty-sibling entries given a valid directory). On first use, each dense tile's exact count and any boundary superblock used to conclude emptiness are verified against the CRC-checked superblocks and cached in lock-free atomic bitsets, keeping steady-state dense renders to a single `pread()`.
 - **Pyramid index** (`32 × P` wire bytes, explicit little-endian, sorted by `tile_key` ascending): `tile_key` (`uint64 = (z << 48) | prefix`), `file_off` (`uint64`), `tile_points` (`uint64`), `comp_len` (`uint32`), `crc32` (`uint32`).
+- **Optional Wavelet Matrix** (step 21, when `flags & 1` and `N > 0`): appended at `wm_off = (pidx_off + 32 × P + 63) & ~63` (preceded by 0..63 verified zero pad bytes so every 64-byte `wm_line` is cache-line aligned on disk) to EOF. Layout: 192-byte header (`0..7` magic `"GPSTWM1\0"`, `8..11` `line_bits = 448` u32, `12..15` `chunk_lines = 64` u32, `16..23` `n` u64, `24..31` `lines_per_level = floor(N / 448) + 1` u64, `32..39` `t_min` i64 `== t_epoch` in `[IMPORT_TIME_MIN, IMPORT_TIME_MAX]`, `40..47` `t_max` i64, `48..51` `max_bucket` u32, `52..63` zero reserved, `64..191` `zeros[16]` u64), followed by `wm_bits × lines_per_level` 64-byte little-endian `wm_line`s (`uint64 prefix1` + `uint64 w[7]`, 448 bits per cache line), followed by `wm_bits × ceil(lines_per_level / 64)` per-4 KiB chunk `uint32` CRC-32s (`chunk_crcs`), followed by `wm_bits × ceil(lines_per_level / 64)` per-chunk `uint16` 1-bit popcount anchors (`chunk_ones`, covered with `hdr192` and `chunk_crcs` by `wm_crc32`). Built via fast in-RAM ping-pong when `4 × N` fits in the remaining budget of `min(--mem, input_bytes)` after `.gpt2` metadata, or a 4-handle O(1)-RAM streaming partitioner otherwise (both produce byte-identical output). Queried via pure `pread()` into 64-byte-aligned cursor buffers (zero `mmap`), ALWAYS verifying every freshly read 4 KiB chunk's CRC-32 and exact line-by-line `prefix1` continuity against `chunk_ones`, using true level-synchronous shared-prefix BFS range counting (`wm_range_count_many`), `wm_select` (`O(wm_bits)` disk reads + `O(wm_bits × log(cpl))` in-RAM chunk binary search), batched `0/1 → 4 → 7 → 8` tile refinement, and 4-quadrant parallelism for large tiles (`≥ 2^20` points).
 - **Corruption & I/O errors**: Any CRC-32 mismatch, non-canonical encoding, truncated read, or missing dense pyramid tile returns a hard error (CLI exit 1 with diagnostic; HTTP 500 before headers; mid-stream HTTP/1.1 chunked CSV aborts without emitting the terminating `0\r\n\r\n` chunk; HTTP/1.0 streams cannot signal mid-body truncation beyond closing the connection).
 
 ### 9.4 Point encoding
@@ -729,7 +745,7 @@ The goal (approved by the developer 2026-12-16): serve multi-billion-point datas
 |---|---|---|
 | 19 v1 cleanup + v2 foundation | Prior-art rows (`datamaps`, `adsb.exposed`) in `README.md`; bounded binary search (`tilefile_lower_bound` / `_counted`) + parent-interval narrowing in `src/area.c` (and shared by `src/render.c`); directory-fd atomic writes (`openat`/`renameat`/`unlinkat`) with POSIX `fsync(2)` of temp output files and parent directories in `src/main.c` (§9.1); Stage 6 plan in `DESIGN.md` and `TESTING.md` | Box counts and exports match slow counts and pre-step-19 (`2a15d22`) with far fewer actual binary-search probes · `fsync` flushes temp file before `renameat` and syncs the pinned parent folder fd afterwards, handling `EIO`/`EROFS`/`EBADF`/`EINVAL` cleanly · `tools/review.sh` parses steps 19–23 |
 | 20 `.gpt2` out-of-RAM format | Unified `.gpt2` file: superblocked `FOR-64` compression with per-block CRC32, sparse dense-tile pyramid, pure `pread()` reads (no `mmap`), and parallel radix sort; v1 `.gpt` stays readable | `.gpt2` counts, tiles and exports match v1 count for count / pixel for pixel · corrupted blocks caught by CRC32 · build matches Python sort · cold / low-RAM tile reads stay fast |
-| 21 Time index (Wavelet Matrix) | Optional `import --time-col` + cache-line-aligned inline-rank Wavelet Matrix in `.gpt2`, level-synchronous shared-prefix BFS, 4-quadrant parallelism, early pruning, `?t0=&t1=` API and browser Time Slider | Filtered tile pixels, box counts and CSV exports match a brute-force Python filter on `(x, y, t)` · unfiltered queries match non-time `.gpt2` · slider updates map and counts in Chrome |
+| 21 Time index (Wavelet Matrix) | Optional `import --time-col` + cache-line-aligned inline-rank Wavelet Matrix in `.gpt2`, level-synchronous shared-prefix BFS, 4-quadrant parallelism, early pruning, `?t0=&t1=` API and browser Time Slider | Filtered tile pixels, box counts and CSV exports match a brute-force Python filter on quantized `(x, y, bucket(t))` (`q(b) = time_min + b × time_step ∈ [t0, t1]`, exact 1s resolution via `--time-step 1` for spans ≤ 65,535 s) · unfiltered queries match non-time `.gpt2` · slider updates map and counts in Chrome |
 | 22 Fast server + indexed PNG | 8-bit indexed palette PNG (`PLTE` + `tRNS` + LUT) when a tile has ≤ 255 distinct non-empty colors, with automatic RGBA fallback above 255 colors; fixed worker thread pool, HTTP/1.1 keep-alive, `ETag` / `Cache-Control`, and export concurrency isolation | Decoded PNG pixels match v1 RGBA colors (including > 255-color fallback tiles) · keep-alive reuses sockets and handles `If-None-Match` → 304 · slow CSV exports do not stall tile requests |
 | 23 Benchmarks + v1.0.0 release | Reproducible Dockerized 2 GiB / 4 GiB benchmark suite (`bench/`) vs ClickHouse, PostGIS, `datamaps` and v1; updated `README.md` with honest trade-off tables; `v1.0.0` release | Docker harness reproduces cold/warm latency and RSS numbers · `make release-test` passes · after approval: `make release VERSION=1.0.0` |
 
@@ -739,7 +755,7 @@ The goal (approved by the developer 2026-12-16): serve multi-billion-point datas
 |---|---|---|---|
 | 19 | `tilefile_lower_bound` / `_counted`, narrowed `area.c` (+ `render.c` sharing it), `dir_fd` + POSIX `fsync(2)` in `main.c`, `README.md` prior art, Stage 6 plan in `DESIGN.md`/`TESTING.md`, `tests/validate/step-19.sh` | `tests/validate/step-19.sh` · `make check` · `make sanitize` | Area counts/exports and rendered PNGs match `2a15d22` and Python oracle with measured probe reduction · temp `fsync` → `renameat` → parent-dir `fsync` order and `EIO`/`EROFS`/`EBADF`/`EINVAL` verified for absolute and relative paths · `tools/review.sh` accepts steps 19–23 |
 | 20 | `.gpt2` encoder/decoder (`FOR-64`, CRC32, sparse pyramid, `pread()`), parallel radix sort, v1 compatibility, `tests/validate/step-20.sh` | Build `.gpt2` and v1 `.gpt` from the same `.pts` · compare `info`, `count`, `render`, `/count`, `/export.csv` · flip one byte of a block · `bench` | Counts and PNGs match v1 · corrupted block returns an error, never garbage · `.gpt2` is smaller than v1 and runs without `mmap` |
-| 21 | `import --time-col`, Wavelet Matrix build + query (`?t0=&t1=`), browser Time Slider, `tests/validate/step-21.sh` | Import timestamped data · query tiles, box counts and CSV exports with `?t0=&t1=` vs Python brute-force · move the Time Slider in headless Chrome | Every filtered count, pixel and CSV row equals Python · Chrome screenshot shows filtered map with no console errors |
+| 21 | `import --time-col`, Wavelet Matrix build + query (`?t0=&t1=`), browser Time Slider, `tests/validate/step-21.sh` | Import timestamped data · query tiles, box counts and CSV exports with `?t0=&t1=` vs Python brute-force on quantized bucket starts · move the Time Slider in headless Chrome | Every filtered count, pixel and CSV row equals Python · Chrome screenshot shows filtered map with no console errors |
 | 22 | Indexed PNG (`PLTE`+`tRNS`, RGBA fallback > 255 colors), worker thread pool, HTTP/1.1 keep-alive, `ETag`/`Cache-Control`, export isolation, `tests/validate/step-22.sh` | Decode PNGs vs oracle (incl. > 255 distinct colors) · send keep-alive and `If-None-Match` requests · run slow exports alongside tile requests | Every pixel matches `tile_rules.py` · 304 on matching `ETag` · tiles stay fast while exports saturate export slots |
 | 23 | `bench/` Dockerized 2 GiB / 4 GiB suite, updated `README.md`, `v1.0.0` release, `tests/validate/step-23.sh` | Run `bench/` smoke/comparison · `make release-test` · after approval: `make release VERSION=1.0.0` | Reproducible benchmark table in `README.md` · unpacked `v1.0.0` passes smoke test · `dist/` tarball + `.sha256` + tag `v1.0.0` |
 
@@ -785,7 +801,7 @@ The goal (approved by the developer 2026-12-16): serve multi-billion-point datas
 
 | Feature | When |
 |---|---|
-| Time filter / time animation | Not in v1 `.gpt` (originally deferred 2026-11-01, §12.6); planned for Stage 6 (step 21: optional `--time-col` + Wavelet Matrix in `.gpt2`, `?t0=&t1=`) |
+| Time filter / time animation | Optional in `.gpt2` via Wavelet-Matrix time index (step 21: `--time-col`, `--time-step`, `--t0`/`--t1`, `?t0=&t1=`, browser Time Slider); not in v1 `.gpt` |
 | Compare two datasets | Not built |
 | Filter by other columns (fare, vehicle) | Later; needs a new index design |
 | Linux-only speedups (io_uring, O_DIRECT) | Not built (see Linux) |

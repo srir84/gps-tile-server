@@ -11,10 +11,12 @@
 #include "build.h"
 #include "for64.h"
 #include "tilefile.h"
+#include "wm.h"
 
 #define GPT2_MAGIC "GPSTILE2"           /* 8 exact bytes (no NUL) */
 #define GPT2_VERSION 2u
 #define GPT2_HEADER_SIZE 512u
+#define GPT2_FLAG_WM_TIME 1u            /* header flags bit 0: Wavelet Matrix time index present */
 #define GPT2_DEFAULT_PYR_THRESH 131072u /* 32 * 4096 points */
 #define GPT2_MIN_PYR_THRESH 4096u       /* >= 4096 rejects empty-sibling pidx entries against first_keys[] */
 #define GPT2_MAX_PYR_THRESH 131072u     /* caps sparse tile scans to at most 33 superblocks */
@@ -49,12 +51,19 @@ struct gpt2_error {
 enum build_status gpt2_writer_start(FILE *out, uint64_t total_points, uint64_t pyr_thresh,
                                     struct gpt2_writer **w_out);
 
+/* Timed variant: when wm_p != NULL and total_points > 0, spools quantized uint16 buckets during
+ * Phase 1 and appends a Wavelet Matrix section after pidx before backpatching the header. */
+enum build_status gpt2_writer_start_timed(FILE *out, uint64_t total_points, uint64_t pyr_thresh,
+                                          const struct wm_params *wm_p, const struct wm_tmp_factory *tmp,
+                                          uint64_t mem_budget, struct gpt2_writer **w_out);
+
 /* Pushes one sorted Z-order code (must be nondecreasing). Buffers 4,096 codes per FOR-64 superblock. */
 enum build_status gpt2_writer_push(struct gpt2_writer *w, uint64_t code);
+enum build_status gpt2_writer_push_timed(struct gpt2_writer *w, uint64_t code, uint16_t bucket);
 
 /* Flushes final superblock, builds the sparse dense-tile pyramid bottom-up (z=24..0) via pread()
- * without a 512 KiB grid, writes directory + pyramid index, and backpatches the finalized 512-byte
- * header with CRC-32s. Caller frees `w` via gpt2_writer_free(). */
+ * without a 512 KiB grid, writes directory + pyramid index (+ optional WM section), and backpatches
+ * the finalized 512-byte header with CRC-32s. Caller frees `w` via gpt2_writer_free(). */
 enum build_status gpt2_writer_finish(struct gpt2_writer *w, const struct build_header *stats);
 
 void gpt2_writer_free(struct gpt2_writer *w);
@@ -62,6 +71,7 @@ void gpt2_writer_free(struct gpt2_writer *w);
 /* Approximate heap bytes held by the writer's directory + metadata for total_points, so build.c
  * can keep merge windows within --mem. */
 uint64_t gpt2_writer_meta_bytes(uint64_t total_points, uint64_t pyr_thresh);
+uint64_t gpt2_writer_meta_bytes_timed(uint64_t total_points, uint64_t pyr_thresh, uint32_t wm_bits);
 
 /* ---- Immutable Pure-pread() / Buffer Reader ---- */
 
@@ -81,6 +91,7 @@ void gpt2_close(struct gpt2_file *g);
 uint64_t gpt2_block_count(const struct gpt2_file *g);
 uint64_t gpt2_pyr_count(const struct gpt2_file *g);
 uint64_t gpt2_pyr_thresh(const struct gpt2_file *g);
+const struct wm_index *gpt2_wm(const struct gpt2_file *g);
 
 /* ---- Per-Query Heap Cursor (thread-safe: one per query/thread, never shared) ---- */
 
@@ -101,6 +112,13 @@ int gpt2_lower_bound(struct gpt2_cursor *c, uint64_t lo, uint64_t hi, uint64_t v
  * pread() on sparse miss. Returns 0 or -1 on argument/I/O/CRC/missing-pyramid error. */
 int gpt2_tile_counts(struct gpt2_cursor *c, unsigned zoom, uint32_t x, uint32_t y,
                      uint64_t counts[GPT2_TILE_PIXELS], uint64_t *points_out);
+
+/* Time-filtered tile pixel counts using the embedded Wavelet Matrix (depth-step refinement +
+ * subtree pruning + optional 4-quadrant parallelism for >= 1M-point tiles). When !flt->active,
+ * delegates to gpt2_tile_counts(). Returns 0 or -1 with *err_out set. */
+int gpt2_tile_counts_time(const struct gpt2_file *g, unsigned zoom, uint32_t x, uint32_t y,
+                          const struct wm_time_filter *flt, uint64_t counts[GPT2_TILE_PIXELS],
+                          uint64_t *points_out, enum gpt2_err_code *err_out);
 
 /* Scans sorted keys in [first, end) superblock-by-superblock, verifying each block's CRC-32 once
  * and invoking `fn(keys, n, ctx)` per contiguous slice. Stops early and returns 1 if `fn` returns

@@ -42,18 +42,19 @@ static void print_usage(void)
           "commands:\n"
           "  help                     show this message\n"
           "  where LON LAT --zoom Z   print the map tile zoom/x/y for a place\n"
-          "  import (--lon-col C --lat-col C | --polyline C | --gpx) [--delim D] [--skip N] -o OUT.pts FILE...\n"
+          "  import (--lon-col C --lat-col C | --polyline C | --gpx) [--time-col C] [--delim D] [--skip N] -o OUT.pts FILE...\n"
           "                           read CSV/TSV rows, polylines or GPX track points into a .pts file\n"
           "                           and print what was kept and skipped\n"
-          "  build [--mem SIZE] [--tmp DIR] [--format v1|v2] -o OUT.gpt|.gpt2 IN.pts...\n"
+          "  build [--mem SIZE] [--tmp DIR] [--format v1|v2] [--time-step S] -o OUT.gpt|.gpt2 IN.pts...\n"
           "                           sort the points into a .gpt (v1) or compressed .gpt2 (v2) file\n"
           "  info FILE.gpt|.gpt2      print the point count, file size, bounds and start view\n"
           "                           (west,south,east,north) and the densest pixel per zoom\n"
-          "  count FILE.gpt|.gpt2 Z X Y\n"
+          "  count FILE.gpt|.gpt2 Z X Y [--t0 SEC --t1 SEC]\n"
           "                           print the number of points in map tile Z/X/Y\n"
-          "  render FILE.gpt|.gpt2 Z X Y -o OUT.png\n"
+          "  render FILE.gpt|.gpt2 Z X Y [--t0 SEC --t1 SEC] -o OUT.png\n"
           "                           draw map tile Z/X/Y as a 256 x 256 heat-map PNG\n"
-          "  bench FILE.gpt|.gpt2     time drawing tiles at each zoom: render only, no HTTP (p50/p99 in ms)\n"
+          "  bench FILE.gpt|.gpt2 [--t0 SEC --t1 SEC]\n"
+          "                           time drawing tiles at each zoom: render only, no HTTP (p50/p99 in ms)\n"
           "  serve [--host 127.0.0.1] [--port 8080] [--timeout 10] FILE.gpt|.gpt2...\n"
           "                           serve the datasets' tiles and info over HTTP (--port 0: any free port)\n",
           stdout);
@@ -71,6 +72,51 @@ static int parse_whole(const char *text, unsigned long max, unsigned long *out)
     if (value > max)
         return -1;
     *out = value;
+    return 0;
+}
+
+/* Parses an unsigned 32-bit integer in [1, UINT32_MAX]. Returns 0 if ok. */
+static int parse_u32_pos(const char *text, uint32_t *out)
+{
+    size_t length = strlen(text);
+    if (length == 0 || length > 10 || strspn(text, "0123456789") != length)
+        return -1;
+    uint64_t value = 0;
+    for (size_t i = 0; i < length; i++)
+        value = value * 10u + (uint64_t)(text[i] - '0');
+    if (value == 0u || value > UINT32_MAX)
+        return -1;
+    *out = (uint32_t)value;
+    return 0;
+}
+
+/* Strict signed 64-bit integer parser (^-?[0-9]+$, full INT64_MIN..INT64_MAX). */
+static int parse_i64_cli(const char *s, int64_t *out)
+{
+    if (s == NULL || *s == '\0')
+        return -1;
+    int neg = 0;
+    size_t i = 0;
+    if (s[0] == '-') {
+        neg = 1;
+        i = 1;
+    }
+    if (s[i] == '\0')
+        return -1;
+    uint64_t lim = neg ? ((uint64_t)INT64_MAX + 1u) : (uint64_t)INT64_MAX;
+    uint64_t mag = 0;
+    for (; s[i] != '\0'; i++) {
+        if (s[i] < '0' || s[i] > '9')
+            return -1;
+        unsigned d = (unsigned)(s[i] - '0');
+        if (mag > (lim - d) / 10u)
+            return -1;
+        mag = mag * 10u + d;
+    }
+    if (neg)
+        *out = mag == ((uint64_t)INT64_MAX + 1u) ? INT64_MIN : -(int64_t)mag;
+    else
+        *out = (int64_t)mag;
     return 0;
 }
 
@@ -124,7 +170,7 @@ static int cmd_where(int argc, char **argv)
     return 0;
 }
 
-#define IMPORT_USAGE "usage: gpstiles import (--lon-col C --lat-col C | --polyline C | --gpx) [--delim D] [--skip N] -o OUT.pts FILE..."
+#define IMPORT_USAGE "usage: gpstiles import (--lon-col C --lat-col C | --polyline C | --gpx) [--time-col C] [--delim D] [--skip N] -o OUT.pts FILE..."
 #define MAX_COLUMN 10000
 
 static int import_error(const char *what, const char *arg, const char *want)
@@ -513,7 +559,7 @@ static int finish_temp(const char *command, struct temp_output *tmp, const char 
  * error leaves an existing output unchanged; a post-rename directory fsync failure still exits 1). */
 static int cmd_import(int argc, char **argv)
 {
-    struct import_options options = {0, 0, ',', 0, 0, 0};
+    struct import_options options = {0, 0, ',', 0, 0, 0, 0};
     const char *out_path = NULL;
     int i = 1, delim_given = 0, skip_given = 0;
     for (; i < argc && argv[i][0] == '-'; i++) {
@@ -534,6 +580,9 @@ static int cmd_import(int argc, char **argv)
         } else if (strcmp(option, "--polyline") == 0) {
             if (parse_column(option, value, &options.polyline_col) != 0)
                 return 2;
+        } else if (strcmp(option, "--time-col") == 0) {
+            if (parse_column(option, value, &options.time_col) != 0)
+                return 2;
         } else if (strcmp(option, "--delim") == 0) {
             delim_given = 1;
             options.delim = strcmp(value, "tab") == 0 ? '\t' : value[0];
@@ -553,8 +602,9 @@ static int cmd_import(int argc, char **argv)
     }
     char **files = argv + i; /* everything after the options */
     int file_count = argc - i;
-    if (options.gpx && (options.lon_col != 0 || options.lat_col != 0 || options.polyline_col != 0 || delim_given || skip_given)) {
-        fputs("gpstiles import: --gpx reads <trkpt> tags: not with column, --delim or --skip options\n", stderr);
+    if (options.gpx && (options.lon_col != 0 || options.lat_col != 0 || options.polyline_col != 0 ||
+                        options.time_col != 0 || delim_given || skip_given)) {
+        fputs("gpstiles import: --gpx reads <trkpt> tags: not with column, --time-col, --delim or --skip options\n", stderr);
         return 2;
     }
     if (options.polyline_col != 0 && (options.lon_col != 0 || options.lat_col != 0)) {
@@ -573,6 +623,12 @@ static int cmd_import(int argc, char **argv)
         fputs("gpstiles import: --lon-col and --lat-col are the same column\n", stderr);
         return 2;
     }
+    if (options.time_col != 0 &&
+        (options.time_col == options.lon_col || options.time_col == options.lat_col ||
+         options.time_col == options.polyline_col)) {
+        fputs("gpstiles import: --time-col must differ from coordinate columns\n", stderr);
+        return 2;
+    }
     for (int f = 0; f < file_count; f++) {
         if (same_file(files[f], out_path))
             return import_error("-o", out_path, "it is also an input file");
@@ -589,7 +645,24 @@ static int cmd_import(int argc, char **argv)
         }
     }
     struct import_counts counts = {0, 0, 0, 0, 0, 0};
-    int status = import_files(files, file_count, out_path, tmp.fp, &options, &counts);
+    int status = 0;
+    if (options.time_col != 0) {
+        unsigned char thdr[IMPORT_TIMED_HEADER_SIZE];
+        import_encode_timed_header(thdr, 0u);
+        errno = 0;
+        if (fwrite(thdr, 1, sizeof thdr, tmp.fp) != sizeof thdr)
+            status = file_error("import", out_path, strerror(errno != 0 ? errno : EIO));
+    }
+    if (status == 0)
+        status = import_files(files, file_count, out_path, tmp.fp, &options, &counts);
+    if (status == 0 && options.time_col != 0) {
+        unsigned char thdr[IMPORT_TIMED_HEADER_SIZE];
+        import_encode_timed_header(thdr, counts.imported);
+        errno = 0;
+        if (fflush(tmp.fp) != 0 || fseeko(tmp.fp, 0, SEEK_SET) != 0 ||
+            fwrite(thdr, 1, sizeof thdr, tmp.fp) != sizeof thdr)
+            status = file_error("import", out_path, strerror(errno != 0 ? errno : EIO));
+    }
     status = close_temp("import", &tmp, out_path, status);
     status = finish_temp("import", &tmp, out_path, status);
     if (status != 0)
@@ -603,7 +676,7 @@ static int cmd_import(int argc, char **argv)
     return 0;
 }
 
-#define BUILD_USAGE "usage: gpstiles build [--mem SIZE] [--tmp DIR] [--format v1|v2] -o OUT.gpt|.gpt2 IN.pts..."
+#define BUILD_USAGE "usage: gpstiles build [--mem SIZE] [--tmp DIR] [--format v1|v2] [--time-step S] -o OUT.gpt|.gpt2 IN.pts..."
 #define MIB (1024ull * 1024ull)
 
 static int build_error(const char *what, const char *arg, const char *want)
@@ -633,17 +706,19 @@ static int parse_mem(const char *text, uint64_t *bytes)
     return 0;
 }
 
-/* Opens an empty run file inside pinned `dir_fd` (when dir_fd >= 0) or `folder` (when dir_fd < 0)
- * and removes its name at once, so it is never left behind, even if the program is killed. Returns
- * NULL after printing why. If the name can't be removed, nothing is written to it and the error names
- * the file to delete by hand. */
-static FILE *open_run_file(int dir_fd, const char *folder)
+/* Opens an empty temp file inside pinned `dir_fd` (when dir_fd >= 0) or `folder` (when dir_fd < 0)
+ * and removes its name at once, so it is never left behind, even if the program is killed. When
+ * `quiet` is 0, prints an error on failure; when `quiet` is 1, preserves errno for the caller to
+ * print once. If unlink fails, nothing is written and the leftover file is named on stderr. */
+static FILE *open_run_file_mode(int dir_fd, const char *folder, int quiet)
 {
     static const char name[] = "/gpstiles-runs-XXXXXX";
     size_t length = strlen(folder);
     char *path = malloc(length + sizeof name);
     if (path == NULL) {
-        file_error("build", folder, strerror(ENOMEM));
+        if (!quiet)
+            file_error("build", folder, strerror(ENOMEM));
+        errno = ENOMEM;
         return NULL;
     }
     memcpy(path, folder, length);
@@ -655,18 +730,22 @@ static FILE *open_run_file(int dir_fd, const char *folder)
         char *xs = path + length + sizeof name - 7;
         fd = create_unique_in(dir_fd, rel, xs, 0, &error);
         if (fd >= 0 && unlinkat(dir_fd, rel, 0) != 0) {
-            left_behind("build", path, errno);
+            error = errno;
+            left_behind("build", path, error);
             close(fd);
             free(path);
+            errno = error;
             return NULL;
         }
     } else {
         fd = mkstemp(path);
         error = errno;
         if (fd >= 0 && unlink(path) != 0) {
-            left_behind("build", path, errno);
+            error = errno;
+            left_behind("build", path, error);
             close(fd);
             free(path);
+            errno = error;
             return NULL;
         }
     }
@@ -676,32 +755,57 @@ static FILE *open_run_file(int dir_fd, const char *folder)
         if (f == NULL)
             close(fd);
     }
-    if (f == NULL)
-        file_error("build", folder, strerror(error));
+    if (f == NULL) {
+        if (!quiet)
+            file_error("build", folder, strerror(error));
+        free(path);
+        errno = error != 0 ? error : EIO;
+        return NULL;
+    }
     free(path);
     return f;
 }
 
+static FILE *open_run_file(int dir_fd, const char *folder)
+{
+    return open_run_file_mode(dir_fd, folder, 0);
+}
+
 /* Prints why a build failed. `file` is the input being read, if any. Returns the exit code. */
 static int build_failed(enum build_status status, int error, const char *file, const char *out_path,
-                        const char *tmp_folder)
+                        const char *tmp_folder, uint32_t min_time_step)
 {
     const char *reason = strerror(error != 0 ? error : EIO);
+    const char *in_name = file != NULL ? file : (tmp_folder != NULL ? tmp_folder : (out_path != NULL ? out_path : "input"));
+    const char *tmp_name = tmp_folder != NULL ? tmp_folder : (out_path != NULL ? out_path : "tmp");
+    const char *out_name = out_path != NULL ? out_path : "output";
     switch (status) {
     case BUILD_READ_ERROR:
-        return file_error("build", file, reason);
+        return file_error("build", in_name, reason);
     case BUILD_BAD_INPUT:
-        return file_error("build", file, "not a .pts file (its size is not a multiple of 8 bytes)");
+        return file_error("build", in_name, "not a .pts file (its size is not a multiple of 8 bytes)");
     case BUILD_GPT_INPUT:
-        return file_error("build", file, "is a .gpt file (or a killed build's leftover), not a .pts (build reads the output of import)");
+        return file_error("build", in_name, "is a .gpt file (or a killed build's leftover), not a .pts (build reads the output of import)");
     case BUILD_TOO_MANY_RUNS:
         fputs("gpstiles build: --mem is too small for this input (more than 256 sorted runs); raise --mem\n",
               stderr);
         return 2;
     case BUILD_TEMP_ERROR:
-        return file_error("build", tmp_folder, reason);
+        return file_error("build", tmp_name, reason);
     case BUILD_WRITE_ERROR:
-        return file_error("build", out_path, reason);
+        return file_error("build", out_name, reason);
+    case BUILD_MIXED_INPUT:
+        return file_error("build", in_name, "cannot mix timed and untimed .pts inputs in one build");
+    case BUILD_BAD_TIME:
+        return file_error("build", in_name, "broken timed .pts (bad header, count mismatch, or timestamp out of range)");
+    case BUILD_TIME_NEEDS_V2:
+        fputs("gpstiles build: timed .pts inputs require v2 .gpt2 format (use -o OUT.gpt2 or --format v2)\n",
+              stderr);
+        return 2;
+    case BUILD_TIME_STEP_TOO_SMALL:
+        fprintf(stderr, "gpstiles build: --time-step is too small for this time span (need at least %" PRIu32 " s)\n",
+                min_time_step);
+        return 2;
     case BUILD_NO_MEMORY:
     case BUILD_OK:
         break;
@@ -711,18 +815,17 @@ static int build_failed(enum build_status status, int error, const char *file, c
 }
 
 /* Checks what can be checked before any work, so a long sort never ends in an error that was there
- * from the start: -o isn't a folder, every input exists and isn't a folder, a regular input's size is
- * a multiple of 8, and --mem is big enough for the inputs in at most 256 runs. Pipes are checked as
- * they are read. Returns 0, or the exit code after printing why. */
-/* Also sets *input_bytes to the inputs' total size, or UINT64_MAX if one is a pipe (its size unknown). */
-static int check_build_files(char **files, int count, const char *out_path, uint64_t mem, uint64_t *input_bytes)
+ * from the start. Sets *input_bytes to payload bytes (excluding 36-byte timed headers), or
+ * UINT64_MAX if one input is a pipe. */
+static int check_build_files(char **files, int count, const char *out_path, enum build_format format,
+                             uint32_t time_step, uint64_t mem, uint64_t *input_bytes)
 {
     struct stat st;
     *input_bytes = UINT64_MAX;
     if (stat(out_path, &st) == 0 && S_ISDIR(st.st_mode))
         return file_error("build", out_path, "is a folder (-o wants the .gpt file to write)");
     uint64_t total = 0;
-    int sized = 1;
+    int sized = 1, seen_untimed = 0, seen_timed = 0;
     for (int f = 0; f < count; f++) {
         if (stat(files[f], &st) != 0)
             return file_error("build", files[f], strerror(errno));
@@ -732,22 +835,46 @@ static int check_build_files(char **files, int count, const char *out_path, uint
             sized = 0;
             continue; /* a pipe can be read only once: build_add checks it */
         }
-        if (st.st_size % 8 != 0)
-            return file_error("build", files[f], "not a .pts file (its size is not a multiple of 8 bytes)");
-        /* pread, not fread: /dev/stdin redirected from a file shares its offset (macOS), so a read would
-         * move the start of the real read below by 16 bytes. */
+        /* pread, not fread: /dev/stdin redirected from a file shares its offset (macOS). */
         int fd = open(files[f], O_RDONLY);
-        unsigned char head[16];
+        unsigned char head[IMPORT_TIMED_HEADER_SIZE];
         if (fd < 0)
             return file_error("build", files[f], strerror(errno));
         ssize_t got = pread(fd, head, sizeof head, 0);
         close(fd);
-        if (got == (ssize_t)sizeof head && build_is_gpt(head))
-            return build_failed(BUILD_GPT_INPUT, 0, files[f], NULL, NULL);
-        total += (uint64_t)st.st_size;
+        if (got >= 16 && build_is_gpt(head))
+            return build_failed(BUILD_GPT_INPUT, 0, files[f], NULL, NULL, 0);
+        if (st.st_size % 8 == 4) {
+            /* Length ≡ 4 (mod 8) is uniquely reserved for 36-byte-framed timed .pts inputs. */
+            uint64_t expected_count = 0;
+            if (got < (ssize_t)IMPORT_TIMED_HEADER_SIZE || import_decode_timed_header(head, &expected_count) != 0 ||
+                expected_count > (UINT64_MAX - IMPORT_TIMED_HEADER_SIZE) / IMPORT_TIMED_RECORD_SIZE ||
+                (uint64_t)st.st_size != IMPORT_TIMED_HEADER_SIZE + expected_count * IMPORT_TIMED_RECORD_SIZE)
+                return build_failed(BUILD_BAD_TIME, 0, files[f], NULL, NULL, 0);
+            if (seen_untimed)
+                return build_failed(BUILD_MIXED_INPUT, 0, files[f], NULL, NULL, 0);
+            seen_timed = 1;
+            if (format != BUILD_FORMAT_V2)
+                return build_failed(BUILD_TIME_NEEDS_V2, 0, files[f], NULL, NULL, 0);
+            total += expected_count * IMPORT_TIMED_RECORD_SIZE;
+        } else if (st.st_size % 8 == 0) {
+            if (st.st_size > 0) {
+                if (seen_timed)
+                    return build_failed(BUILD_MIXED_INPUT, 0, files[f], NULL, NULL, 0);
+                seen_untimed = 1;
+            }
+            total += (uint64_t)st.st_size;
+        } else {
+            return file_error("build", files[f], "not a .pts file (its size is not a multiple of 8 bytes)");
+        }
     }
-    uint64_t chunk = mem / sizeof(uint64_t) * sizeof(uint64_t); /* bytes sorted per run */
-    if ((total + chunk - 1) / chunk > BUILD_MAX_RUNS) {
+    if (time_step != 0u && sized && !seen_timed) {
+        fputs("gpstiles build: --time-step requires timed .pts input from import --time-col\n", stderr);
+        return 2;
+    }
+    uint64_t rec_size = seen_timed ? IMPORT_TIMED_RECORD_SIZE : sizeof(uint64_t);
+    uint64_t chunk = (mem / rec_size) * rec_size; /* bytes sorted per run */
+    if (chunk == 0 || (total + chunk - 1) / chunk > BUILD_MAX_RUNS) {
         uint64_t least = (total + BUILD_MAX_RUNS * MIB - 1) / (BUILD_MAX_RUNS * MIB); /* in MiB */
         fprintf(stderr, "gpstiles build: --mem is too small for %" PRIu64 " bytes of input (more than 256 sorted runs); "
                         "use --mem %" PRIu64 "M or more\n", total, least);
@@ -758,15 +885,25 @@ static int check_build_files(char **files, int count, const char *out_path, uint
     return 0;
 }
 
-/* gpstiles build ...: .pts files → one sorted .gpt (DESIGN §5.3, §9.1). Like import, the output is
- * written to a temp file, fsynced and renamed into place via renameat only on success. Prints the point
- * and run counts. */
+struct build_tmp_ctx {
+    int dir_fd;
+    const char *folder;
+};
+
+static FILE *open_build_tmp(void *uctx)
+{
+    struct build_tmp_ctx *ctx = uctx;
+    return open_run_file_mode(ctx->dir_fd, ctx->folder, 1);
+}
+
+/* gpstiles build ...: .pts files → one sorted .gpt or .gpt2 (DESIGN §5.3, §9.1). */
 static int cmd_build(int argc, char **argv)
 {
     uint64_t mem = 1024 * MIB;
     const char *tmp_folder = NULL, *out_path = NULL;
     enum build_format format = BUILD_FORMAT_V1;
     int format_explicit = 0;
+    uint32_t time_step = 0u;
     int i = 1;
     for (; i < argc && argv[i][0] == '-'; i++) {
         const char *option = argv[i];
@@ -788,6 +925,9 @@ static int cmd_build(int argc, char **argv)
             else
                 return build_error("--format", value, "want v1 or v2");
             format_explicit = 1;
+        } else if (strcmp(option, "--time-step") == 0) {
+            if (parse_u32_pos(value, &time_step) != 0)
+                return build_error("--time-step", value, "want a whole number of seconds from 1 to 4294967295");
         } else if (strcmp(option, "-o") == 0) {
             if (value[0] == '\0')
                 return build_error("-o", value, "want a file name");
@@ -831,7 +971,7 @@ static int cmd_build(int argc, char **argv)
             goto done;
         }
     }
-    status = check_build_files(files, file_count, out_path, mem, &input_bytes);
+    status = check_build_files(files, file_count, out_path, format, time_step, mem, &input_bytes);
     if (status != 0)
         goto done;
     status = 1;
@@ -839,7 +979,7 @@ static int cmd_build(int argc, char **argv)
     if (tmp_folder == NULL) {
         tmp_folder = default_tmp = folder_of(out_path);
         if (default_tmp == NULL) {
-            status = build_failed(BUILD_NO_MEMORY, 0, NULL, out_path, NULL);
+            status = build_failed(BUILD_NO_MEMORY, 0, NULL, out_path, NULL, 0);
             goto done;
         }
         run_dir_fd = tmp.dir_fd; /* keep default sort scratch pinned to the same directory as the output */
@@ -848,10 +988,10 @@ static int cmd_build(int argc, char **argv)
     if (runs == NULL)
         goto done;
     /* No bigger than the input: Linux refuses to reserve a --mem beyond the memory it has, even if unused. */
-    uint64_t sort_bytes = input_bytes < mem ? (input_bytes < 8 ? 8 : input_bytes) : mem;
+    uint64_t sort_bytes = input_bytes < mem ? (input_bytes < 16 ? 16 : input_bytes) : mem;
     b = build_start((size_t)(sort_bytes / sizeof(uint64_t)), runs);
     if (b == NULL) {
-        status = build_failed(BUILD_NO_MEMORY, 0, NULL, out_path, tmp_folder);
+        status = build_failed(BUILD_NO_MEMORY, 0, NULL, out_path, tmp_folder, 0);
         goto done;
     }
     for (int f = 0; f < file_count; f++) {
@@ -860,18 +1000,37 @@ static int cmd_build(int argc, char **argv)
             status = file_error("build", files[f], strerror(errno));
             goto done;
         }
+        int add_mode = 0;
+        struct stat ist;
+        if (fstat(fileno(in), &ist) == 0 && S_ISREG(ist.st_mode))
+            add_mode = (ist.st_size % 8 == 4) ? 2 : 1;
         errno = 0;
-        enum build_status result = build_add(b, in);
+        enum build_status result = build_add_mode(b, in, add_mode);
         int error = errno;
         fclose(in);
         if (result != BUILD_OK) {
-            status = build_failed(result, error, files[f], out_path, tmp_folder);
+            status = build_failed(result, error, files[f], out_path, tmp_folder, 0);
             goto done;
         }
     }
+    if (time_step != 0u && !build_is_timed(b)) {
+        fputs("gpstiles build: --time-step requires timed .pts input from import --time-col\n", stderr);
+        status = 2;
+        goto done;
+    }
     errno = 0;
-    enum build_status result = build_finish_format(b, tmp.fp, format, 0, &header, &runs_used);
-    status = result == BUILD_OK ? 0 : build_failed(result, errno, NULL, out_path, tmp_folder);
+    uint32_t min_step = 0u;
+    struct build_tmp_ctx tctx = {.dir_fd = run_dir_fd, .folder = tmp_folder};
+    struct build_finish_opts fopts = {
+        .format = format,
+        .pyr_thresh = 0,
+        .time_step = time_step,
+        .min_time_step_out = &min_step,
+        .open_tmp = open_build_tmp,
+        .tmp_ctx = &tctx,
+    };
+    enum build_status result = build_finish_opts(b, tmp.fp, &fopts, &header, &runs_used);
+    status = result == BUILD_OK ? 0 : build_failed(result, errno, NULL, out_path, tmp_folder, min_step);
 done:
     build_free(b);
     if (runs != NULL)
@@ -963,6 +1122,12 @@ static int cmd_info(int argc, char **argv)
     if (tf.format == TILEFILE_FORMAT_V2) {
         printf("format=2\nsuperblocks=%" PRIu64 "\npyramid_tiles=%" PRIu64 "\n",
                tilefile_superblocks(&tf), tilefile_pyramid_tiles(&tf));
+        int64_t tmin = 0, tmax = 0;
+        uint32_t tstep = 0, tbits = 0;
+        if (tilefile_time_info(&tf, &tmin, &tmax, &tstep, &tbits) == 0) {
+            printf("time_min=%" PRId64 "\ntime_max=%" PRId64 "\ntime_step=%" PRIu32 "\ntime_bits=%" PRIu32 "\n",
+                   tmin, tmax, tstep, tbits);
+        }
     }
     tilefile_close(&tf);
     return 0;
@@ -986,49 +1151,105 @@ static int parse_tile(const char *command, char **text, unsigned *zoom, uint32_t
     return 0;
 }
 
-#define COUNT_USAGE "usage: gpstiles count FILE.gpt Z X Y"
+#define COUNT_USAGE "usage: gpstiles count FILE.gpt|.gpt2 Z X Y [--t0 SEC --t1 SEC]"
 
-/* gpstiles count FILE.gpt Z X Y: prints the number of points in one tile (DESIGN §9.1). */
+/* gpstiles count FILE.gpt Z X Y [--t0 SEC --t1 SEC]: prints the number of points in one tile. */
 static int cmd_count(int argc, char **argv)
 {
-    if (argc < 5) {
+    char *args[4];
+    int n = 0, has_t0 = 0, has_t1 = 0;
+    int64_t t0 = 0, t1 = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--t0") == 0 && !has_t0) {
+            if (i + 1 >= argc || parse_i64_cli(argv[i + 1], &t0) != 0)
+                return bad_argument("count", "--t0", i + 1 < argc ? argv[i + 1] : argv[i],
+                                    "want a whole signed integer (Unix seconds)");
+            has_t0 = 1;
+            i++;
+        } else if (strcmp(argv[i], "--t1") == 0 && !has_t1) {
+            if (i + 1 >= argc || parse_i64_cli(argv[i + 1], &t1) != 0)
+                return bad_argument("count", "--t1", i + 1 < argc ? argv[i + 1] : argv[i],
+                                    "want a whole signed integer (Unix seconds)");
+            has_t1 = 1;
+            i++;
+        } else if (argv[i][0] == '-' && (n == 0 || argv[i][1] < '0' || argv[i][1] > '9')) {
+            return bad_argument("count", "argument", argv[i], COUNT_USAGE);
+        } else if (n < 4) {
+            args[n++] = argv[i];
+        } else {
+            return bad_argument("count", "argument", argv[i], COUNT_USAGE);
+        }
+    }
+    if (n < 4) {
         fputs("gpstiles count: missing arguments (" COUNT_USAGE ")\n", stderr);
         return 2;
     }
-    if (argv[1][0] == '-' || argc > 5) /* no options yet: a dash is a typo, not a file name */
-        return bad_argument("count", "argument", first_option(argc, argv, 5), COUNT_USAGE);
+    if (has_t0 != has_t1) {
+        fputs("gpstiles count: --t0 and --t1 must both be given\n", stderr);
+        return 2;
+    }
+    if (has_t0 && t0 > t1) {
+        fputs("gpstiles count: --t0 must be <= --t1\n", stderr);
+        return 2;
+    }
     unsigned zoom;
     uint32_t x, y;
-    if (parse_tile("count", argv + 2, &zoom, &x, &y) != 0)
+    if (parse_tile("count", args + 1, &zoom, &x, &y) != 0)
         return 2;
     struct tilefile tf;
-    if (open_gpt("count", argv[1], &tf) != 0)
+    if (open_gpt("count", args[0], &tf) != 0)
         return 1;
-    uint64_t first, end;
-    int rc = tilefile_find_tile(&tf, zoom, x, y, &first, &end);
+    if (has_t0 && !tilefile_has_time(&tf)) {
+        tilefile_close(&tf);
+        file_error("count", args[0], "has no time index");
+        return 2;
+    }
+    uint64_t pts = 0;
+    int rc = 0;
+    if (has_t0) {
+        rc = tilefile_count_tile_time(&tf, zoom, x, y, t0, t1, &pts);
+    } else {
+        uint64_t first = 0, end = 0;
+        rc = tilefile_find_tile(&tf, zoom, x, y, &first, &end);
+        pts = end - first;
+    }
     tilefile_close(&tf);
     if (rc != 0)
-        return rc == -2 ? file_error("count", argv[1], "out of memory")
-                        : file_error("count", argv[1], "broken .gpt: checksum mismatch or read error");
-    printf("points=%" PRIu64 "\n", end - first);
+        return rc == -2 ? file_error("count", args[0], "out of memory")
+                        : file_error("count", args[0], "broken .gpt: checksum mismatch or read error");
+    printf("points=%" PRIu64 "\n", pts);
     return 0;
 }
 
-#define RENDER_USAGE "usage: gpstiles render FILE.gpt Z X Y -o OUT.png"
+#define RENDER_USAGE "usage: gpstiles render FILE.gpt|.gpt2 Z X Y [--t0 SEC --t1 SEC] -o OUT.png"
 
-/* gpstiles render FILE.gpt Z X Y -o OUT.png: draws one tile to a PNG file (DESIGN §5.5, §9.1), the same
- * picture the server sends. The PNG is written to a temp file and renamed into place. */
+/* gpstiles render FILE.gpt Z X Y [--t0 SEC --t1 SEC] -o OUT.png: draws one tile to a PNG file. */
 static int cmd_render(int argc, char **argv)
 {
     const char *out_path = NULL;
     char *args[4];
-    int n = 0;
+    int n = 0, has_t0 = 0, has_t1 = 0;
+    int64_t t0 = 0, t1 = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-o") == 0 && out_path == NULL) {
             if (i + 1 >= argc || argv[i + 1][0] == '\0')
                 return bad_argument("render", "-o", i + 1 < argc ? argv[i + 1] : argv[i], RENDER_USAGE);
             out_path = argv[++i];
-        } else if (n < 4 && (n > 0 || argv[i][0] != '-')) { /* a dash is a typo only in the file name */
+        } else if (strcmp(argv[i], "--t0") == 0 && !has_t0) {
+            if (i + 1 >= argc || parse_i64_cli(argv[i + 1], &t0) != 0)
+                return bad_argument("render", "--t0", i + 1 < argc ? argv[i + 1] : argv[i],
+                                    "want a whole signed integer (Unix seconds)");
+            has_t0 = 1;
+            i++;
+        } else if (strcmp(argv[i], "--t1") == 0 && !has_t1) {
+            if (i + 1 >= argc || parse_i64_cli(argv[i + 1], &t1) != 0)
+                return bad_argument("render", "--t1", i + 1 < argc ? argv[i + 1] : argv[i],
+                                    "want a whole signed integer (Unix seconds)");
+            has_t1 = 1;
+            i++;
+        } else if (argv[i][0] == '-' && (n == 0 || argv[i][1] < '0' || argv[i][1] > '9')) {
+            return bad_argument("render", "argument", argv[i], RENDER_USAGE);
+        } else if (n < 4) {
             args[n++] = argv[i];
         } else {
             return bad_argument("render", "argument", argv[i], RENDER_USAGE);
@@ -1036,6 +1257,14 @@ static int cmd_render(int argc, char **argv)
     }
     if (n < 4 || out_path == NULL) {
         fputs("gpstiles render: missing arguments (" RENDER_USAGE ")\n", stderr);
+        return 2;
+    }
+    if (has_t0 != has_t1) {
+        fputs("gpstiles render: --t0 and --t1 must both be given\n", stderr);
+        return 2;
+    }
+    if (has_t0 && t0 > t1) {
+        fputs("gpstiles render: --t0 must be <= --t1\n", stderr);
         return 2;
     }
     unsigned zoom;
@@ -1059,7 +1288,14 @@ static int cmd_render(int argc, char **argv)
     struct tilefile tf;
     if (open_gpt("render", args[0], &tf) != 0)
         goto render_done;
-    int rc = render_tile(&tf, zoom, x, y, &png, &size, &points);
+    if (has_t0 && !tilefile_has_time(&tf)) {
+        tilefile_close(&tf);
+        file_error("render", args[0], "has no time index");
+        status = 2;
+        goto render_done;
+    }
+    int rc = has_t0 ? render_tile_time(&tf, zoom, x, y, t0, t1, &png, &size, &points)
+                    : render_tile(&tf, zoom, x, y, &png, &size, &points);
     tilefile_close(&tf);
     if (rc != RENDER_OK) {
         if (rc == RENDER_DATA_ERROR || rc == RENDER_IO_ERROR)
@@ -1079,7 +1315,7 @@ render_done:
     return status;
 }
 
-#define BENCH_USAGE "usage: gpstiles bench FILE.gpt"
+#define BENCH_USAGE "usage: gpstiles bench FILE.gpt|.gpt2 [--t0 SEC --t1 SEC]"
 #define BENCH_TILES 100 /* renders timed per zoom */
 
 static int compare_double(const void *a, const void *b)
@@ -1088,25 +1324,53 @@ static int compare_double(const void *a, const void *b)
     return (x > y) - (x < y);
 }
 
-/* gpstiles bench FILE.gpt: how fast tiles are drawn at each zoom (DESIGN §9.1), the way the server
- * draws them (count + color + PNG), without HTTP, one at a time, with the file already in memory. At each
- * zoom it renders the tiles of 100 points spread evenly through the file, so busy places are timed more
- * often, as a map user would ask for them; at low zooms that is the same 1 or 2 tiles again and again
- * (the `tiles` column says how many). Speed only, never pass/fail. */
 static int cmd_bench(int argc, char **argv)
 {
-    if (argc < 2) {
+    const char *path = NULL;
+    int has_t0 = 0, has_t1 = 0;
+    int64_t t0 = 0, t1 = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--t0") == 0 && !has_t0) {
+            if (i + 1 >= argc || parse_i64_cli(argv[i + 1], &t0) != 0)
+                return bad_argument("bench", "--t0", i + 1 < argc ? argv[i + 1] : argv[i],
+                                    "want a whole signed integer (Unix seconds)");
+            has_t0 = 1;
+            i++;
+        } else if (strcmp(argv[i], "--t1") == 0 && !has_t1) {
+            if (i + 1 >= argc || parse_i64_cli(argv[i + 1], &t1) != 0)
+                return bad_argument("bench", "--t1", i + 1 < argc ? argv[i + 1] : argv[i],
+                                    "want a whole signed integer (Unix seconds)");
+            has_t1 = 1;
+            i++;
+        } else if (path == NULL && argv[i][0] != '-') {
+            path = argv[i];
+        } else {
+            return bad_argument("bench", "argument", argv[i], BENCH_USAGE);
+        }
+    }
+    if (path == NULL) {
         fputs("gpstiles bench: missing arguments (" BENCH_USAGE ")\n", stderr);
         return 2;
     }
-    if (argv[1][0] == '-' || argc > 2)
-        return bad_argument("bench", "argument", first_option(argc, argv, 2), BENCH_USAGE);
+    if (has_t0 != has_t1) {
+        fputs("gpstiles bench: --t0 and --t1 must both be given\n", stderr);
+        return 2;
+    }
+    if (has_t0 && t0 > t1) {
+        fputs("gpstiles bench: --t0 must be <= --t1\n", stderr);
+        return 2;
+    }
     struct tilefile tf;
-    if (open_gpt("bench", argv[1], &tf) != 0)
+    if (open_gpt("bench", path, &tf) != 0)
         return 1;
+    if (has_t0 && !tilefile_has_time(&tf)) {
+        tilefile_close(&tf);
+        file_error("bench", path, "has no time index");
+        return 2;
+    }
     if (tf.header.count == 0) {
         tilefile_close(&tf);
-        return file_error("bench", argv[1], "has no points to time");
+        return file_error("bench", path, "has no points to time");
     }
     printf("zoom renders tiles p50_ms p99_ms max_ms points_per_render\n");
     for (unsigned zoom = 0; zoom <= GEO_MAX_ZOOM; zoom++) {
@@ -1121,8 +1385,8 @@ static int cmd_bench(int argc, char **argv)
             int read_rc = tilefile_read_code(&tf, idx, &code);
             if (read_rc != 0) {
                 tilefile_close(&tf);
-                return read_rc == -2 ? file_error("bench", argv[1], "out of memory")
-                                     : file_error("bench", argv[1], "broken .gpt: checksum mismatch or read error");
+                return read_rc == -2 ? file_error("bench", path, "out of memory")
+                                     : file_error("bench", path, "broken .gpt: checksum mismatch or read error");
             }
             struct geo_tile tile = geo_tile_of(code, zoom);
             int seen = 0;
@@ -1135,12 +1399,13 @@ static int cmd_bench(int argc, char **argv)
             size_t size;
             uint64_t points;
             clock_gettime(CLOCK_MONOTONIC, &start);
-            int rc = render_tile(&tf, zoom, tile.x, tile.y, &png, &size, &points);
+            int rc = has_t0 ? render_tile_time(&tf, zoom, tile.x, tile.y, t0, t1, &png, &size, &points)
+                            : render_tile(&tf, zoom, tile.x, tile.y, &png, &size, &points);
             clock_gettime(CLOCK_MONOTONIC, &end);
             if (rc != RENDER_OK) {
                 tilefile_close(&tf);
                 if (rc == RENDER_DATA_ERROR || rc == RENDER_IO_ERROR)
-                    return file_error("bench", argv[1], "broken .gpt: checksum mismatch or read error");
+                    return file_error("bench", path, "broken .gpt: checksum mismatch or read error");
                 fputs("gpstiles bench: out of memory\n", stderr);
                 return 1;
             }

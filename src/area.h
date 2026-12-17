@@ -53,6 +53,14 @@ enum area_points_status area_points_checked(const struct tilefile *tf, const str
                                             int (*emit)(uint32_t x, uint32_t y, void *context), void *context,
                                             uint64_t *emitted_out);
 
+/* Time-filtered variants (Step 21): inclusive closed interval [t0, t1] over quantized timestamps. */
+int area_count_checked_time(const struct tilefile *tf, const struct area_box *box, int64_t t0, int64_t t1,
+                            uint64_t *count_out, struct area_stats *stats);
+enum area_points_status area_points_checked_time(const struct tilefile *tf, const struct area_box *box,
+                                                 int64_t t0, int64_t t1, uint64_t limit,
+                                                 int (*emit)(uint32_t x, uint32_t y, void *context), void *context,
+                                                 uint64_t *emitted_out);
+
 /* Unchecked v1-compatible wrappers. */
 uint64_t area_count(const struct tilefile *tf, const struct area_box *box);
 uint64_t area_count_stats(const struct tilefile *tf, const struct area_box *box, struct area_stats *stats);

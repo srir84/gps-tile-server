@@ -99,11 +99,15 @@ static int query_value(const char *query, const char *name, char *out, size_t si
     return found;
 }
 
-/* 1 if every parameter in the query is one of the `allowed` names (a NULL-terminated list). */
+/* 1 if every parameter in the query is one of the `allowed` names (a NULL-terminated list) and
+ * carries '=' (rejects bare parameter names like ?t0 without '=value' and empty '&' segments). */
 static int known_parameters(const char *query, const char *const *allowed)
 {
     for (const char *p = query; p != NULL && *p != '\0'; p = strchr(p, '&'), p = p != NULL ? p + 1 : NULL) {
+        size_t seg_len = strcspn(p, "&");
         size_t length = strcspn(p, "=&");
+        if (seg_len == 0 || length == 0 || length >= seg_len || p[length] != '=')
+            return 0;
         int known = 0;
         for (const char *const *a = allowed; *a != NULL; a++)
             known |= strlen(*a) == length && memcmp(*a, p, length) == 0;
@@ -113,13 +117,112 @@ static int known_parameters(const char *query, const char *const *allowed)
     return 1;
 }
 
-/* /api/datasets/{id}/count and /export.csv: the box (DESIGN §9.2), and for an export the row limit. */
+/* Strict signed 64-bit integer parser (^-?[0-9]+$, full INT64_MIN..INT64_MAX range). */
+static int parse_i64(const char *s, int64_t *out)
+{
+    if (s == NULL || *s == '\0')
+        return -1;
+    int neg = 0;
+    size_t i = 0;
+    if (s[0] == '-') {
+        neg = 1;
+        i = 1;
+    }
+    if (s[i] == '\0')
+        return -1;
+    uint64_t lim = neg ? ((uint64_t)INT64_MAX + 1u) : (uint64_t)INT64_MAX;
+    uint64_t mag = 0;
+    for (; s[i] != '\0'; i++) {
+        if (s[i] < '0' || s[i] > '9')
+            return -1;
+        unsigned d = (unsigned)(s[i] - '0');
+        if (mag > (lim - d) / 10u)
+            return -1;
+        mag = mag * 10u + d;
+    }
+    if (neg)
+        *out = mag == ((uint64_t)INT64_MAX + 1u) ? INT64_MIN : -(int64_t)mag;
+    else
+        *out = (int64_t)mag;
+    return 0;
+}
+
+/* Counts occurrences of parameter `name` in `query` (including bare occurrences without '='). */
+static int query_mentions_name(const char *query, const char *name, int *bare_out)
+{
+    size_t nlen = strlen(name);
+    int hits = 0;
+    *bare_out = 0;
+    for (const char *p = query; p != NULL && *p != '\0'; p = strchr(p, '&'), p = p != NULL ? p + 1 : NULL) {
+        size_t seg = strcspn(p, "&");
+        size_t klen = strcspn(p, "=&");
+        if (klen == nlen && memcmp(p, name, nlen) == 0) {
+            hits++;
+            if (klen >= seg || p[klen] != '=')
+                *bare_out = 1;
+        }
+    }
+    return hits;
+}
+
+/* Parses optional paired ?t0=SEC&t1=SEC parameters. Returns 0 if ok (*has_time set), -1 on 400 error. */
+static int parse_time_query(const char *query, const struct dataset *d, int *has_time, int64_t *t0_out,
+                            int64_t *t1_out, const char **why)
+{
+    *has_time = 0;
+    int bare0 = 0, bare1 = 0;
+    int m0 = query_mentions_name(query, "t0", &bare0);
+    int m1 = query_mentions_name(query, "t1", &bare1);
+    if (m0 == 0 && m1 == 0)
+        return 0;
+    if (m0 > 1 || m1 > 1) {
+        *why = "t0 or t1 is given more than once";
+        return -1;
+    }
+    if (m0 == 0 || m1 == 0) {
+        *why = "t0 and t1 must both be set";
+        return -1;
+    }
+    if (bare0 || bare1) {
+        *why = "t0 and t1 must be whole signed integers";
+        return -1;
+    }
+    char s0[32], s1[32];
+    int f0 = query_value(query, "t0", s0, sizeof s0);
+    int f1 = query_value(query, "t1", s1, sizeof s1);
+    if (f0 <= 0 || f1 <= 0) {
+        *why = f0 == QUERY_BAD_ESCAPE || f1 == QUERY_BAD_ESCAPE ? "t0 or t1 has a bad %-escape"
+                                                                : "t0 and t1 must be whole signed integers";
+        return -1;
+    }
+    int64_t t0 = 0, t1 = 0;
+    if (parse_i64(s0, &t0) != 0 || parse_i64(s1, &t1) != 0) {
+        *why = "t0 and t1 must be whole signed integers";
+        return -1;
+    }
+    if (t0 > t1) {
+        *why = "t0 must be <= t1";
+        return -1;
+    }
+    if (!tilefile_has_time(&d->file)) {
+        *why = "dataset has no time index";
+        return -1;
+    }
+    *has_time = 1;
+    *t0_out = t0;
+    *t1_out = t1;
+    return 0;
+}
+
+/* /api/datasets/{id}/count and /export.csv: the box (DESIGN §9.2), optional time filter, and for export limit. */
 static struct route box_route(enum route_kind kind, const struct dataset *d, const char *query)
 {
-    static const char *const count_names[] = {"bbox", NULL}, *const export_names[] = {"bbox", "limit", NULL};
+    static const char *const count_names[] = {"bbox", "t0", "t1", NULL};
+    static const char *const export_names[] = {"bbox", "limit", "t0", "t1", NULL};
     if (!known_parameters(query, kind == ROUTE_COUNT ? count_names : export_names))
-        return error_route(ROUTE_BAD_REQUEST, kind == ROUTE_COUNT ? "unknown parameter: count takes bbox"
-                                                                  : "unknown parameter: export takes bbox and limit");
+        return error_route(ROUTE_BAD_REQUEST,
+                           kind == ROUTE_COUNT ? "unknown parameter: count takes bbox and optional t0, t1"
+                                               : "unknown parameter: export takes bbox, optional limit, t0, t1");
     char text[128];
     const char *why = "bbox=west,south,east,north is required";
     struct route r = {.kind = kind, .dataset = d, .limit = SERVER_MAX_EXPORT};
@@ -139,6 +242,8 @@ static struct route box_route(enum route_kind kind, const struct dataset *d, con
         return error_route(ROUTE_BAD_REQUEST, "limit must be a whole number from 1 to 1000000");
     if (has_limit > 0)
         r.limit = limit;
+    if (parse_time_query(query, d, &r.has_time, &r.t0, &r.t1, &why) != 0)
+        return error_route(ROUTE_BAD_REQUEST, why);
     return r;
 }
 
@@ -195,7 +300,11 @@ struct route server_route(const char *method, const char *target, const struct d
             return error_route(ROUTE_BAD_REQUEST, "bad tile address: zoom, x and y must be whole numbers");
         if (zoom > GEO_MAX_ZOOM || x >> zoom != 0 || y >> zoom != 0)
             return error_route(ROUTE_NOT_FOUND, "no such tile");
-        return (struct route){.kind = ROUTE_TILE, .dataset = d, .zoom = zoom, .x = x, .y = y};
+        struct route r = {.kind = ROUTE_TILE, .dataset = d, .zoom = zoom, .x = x, .y = y};
+        const char *why = NULL;
+        if (parse_time_query(query, d, &r.has_time, &r.t0, &r.t1, &why) != 0)
+            return error_route(ROUTE_BAD_REQUEST, why);
+        return r;
     }
     return error_route(ROUTE_NOT_FOUND, "not found");
 }
@@ -350,7 +459,14 @@ static void add_dataset(struct text *t, const struct dataset *d)
     add_box(t, "view", h->count, h->view_min_x, h->view_min_y, h->view_max_x, h->view_max_y);
     add(t, ",\"max_zoom\":%d,\"max_pixel\":[", GEO_MAX_ZOOM);
     for (unsigned z = 0; z <= GEO_MAX_ZOOM; z++)
-        add(t, "%" PRIu64 "%s", h->max_pixel_count[z], z < GEO_MAX_ZOOM ? "," : "]}");
+        add(t, "%" PRIu64 "%s", h->max_pixel_count[z], z < GEO_MAX_ZOOM ? "," : "]");
+    int64_t tmin = 0, tmax = 0;
+    uint32_t tstep = 0, tbits = 0;
+    if (tilefile_time_info(&d->file, &tmin, &tmax, &tstep, &tbits) == 0) {
+        add(t, ",\"time\":{\"min\":%" PRId64 ",\"max\":%" PRId64 ",\"step\":%" PRIu32 ",\"bits\":%" PRIu32 "}",
+            tmin, tmax, tstep, tbits);
+    }
+    add(t, "}");
 }
 
 static void respond_json(struct client *c, struct text *t)
@@ -435,7 +551,8 @@ static void export_csv(struct client *client, const struct route *r, int timeout
         return;
     }
     uint64_t total = 0;
-    int area_rc = area_count_checked(&r->dataset->file, &r->box, &total, NULL);
+    int area_rc = r->has_time ? area_count_checked_time(&r->dataset->file, &r->box, r->t0, r->t1, &total, NULL)
+                              : area_count_checked(&r->dataset->file, &r->box, &total, NULL);
     if (area_rc != AREA_OK) {
         free(c);
         respond_error(client, 500,
@@ -461,7 +578,9 @@ static void export_csv(struct client *client, const struct route *r, int timeout
     if (n > 0 && (size_t)n < sizeof head && send_all(client, head, (size_t)n) == 0 && client->body) {
         memcpy(c->data, "lon,lat\n", 8);
         c->used = 8;
-        enum area_points_status st = area_points_checked(&r->dataset->file, &r->box, rows, add_row, c, NULL);
+        enum area_points_status st =
+            r->has_time ? area_points_checked_time(&r->dataset->file, &r->box, r->t0, r->t1, rows, add_row, c, NULL)
+                        : area_points_checked(&r->dataset->file, &r->box, rows, add_row, c, NULL);
         if (st >= 0 && flush_csv(c) == 0 && c->chunked)
             send_all(client, "0\r\n\r\n", 5);
     }
@@ -626,7 +745,8 @@ static void handle(struct client *c, const struct server *s, char *head)
         unsigned char *png;
         size_t size;
         uint64_t points;
-        int rc = render_tile(&r.dataset->file, r.zoom, r.x, r.y, &png, &size, &points);
+        int rc = r.has_time ? render_tile_time(&r.dataset->file, r.zoom, r.x, r.y, r.t0, r.t1, &png, &size, &points)
+                            : render_tile(&r.dataset->file, r.zoom, r.x, r.y, &png, &size, &points);
         if (rc != RENDER_OK) {
             respond_error(c, rc == RENDER_BAD_TILE ? 404 : 500,
                           rc == RENDER_BAD_TILE     ? "no such tile"
@@ -643,7 +763,8 @@ static void handle(struct client *c, const struct server *s, char *head)
     }
     case ROUTE_COUNT: {
         uint64_t found = 0;
-        int area_rc = area_count_checked(&r.dataset->file, &r.box, &found, NULL);
+        int area_rc = r.has_time ? area_count_checked_time(&r.dataset->file, &r.box, r.t0, r.t1, &found, NULL)
+                                 : area_count_checked(&r.dataset->file, &r.box, &found, NULL);
         if (area_rc != AREA_OK) {
             respond_error(c, 500,
                           area_rc == AREA_NO_MEMORY  ? "out of memory"

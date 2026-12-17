@@ -41,6 +41,16 @@
   .tool { background: transparent; color: var(--accent); border: 1px solid var(--accent); border-radius: 6px;
     padding: 4px 10px; cursor: pointer; font: inherit; text-decoration: none; }
   .tool.on { background: var(--accent); color: var(--bg); }
+  .tool-sm { padding: 2px 7px; font-size: 11px; }
+  .tool:disabled { opacity: 0.4; cursor: default; }
+  #time-section[hidden] { display: none; }
+  .section-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+  .section-head h2 { margin: 0; }
+  .time-row { display: flex; justify-content: space-between; align-items: center; margin: 4px 0 2px; font-size: 12px; }
+  .time-row b { font: 11px var(--mono); font-variant-numeric: tabular-nums; }
+  .time-slider { width: 100%; margin: 2px 0 6px; accent-color: var(--accent); cursor: pointer; }
+  #time-presets { display: flex; gap: 4px; margin-top: 4px; }
+  #time-presets button { flex: 1; text-align: center; }
   #export { display: inline-block; margin-top: 6px; }
   #export[hidden] { display: none; }
   .drawing, .drawing .leaflet-interactive { cursor: crosshair !important; }
@@ -53,4 +63,9 @@
   .leaflet-control-attribution { background: rgba(14, 17, 23, 0.7) !important; color: var(--muted); }
   .leaflet-control-attribution a { color: var(--accent); }
   .leaflet-bar a { background: var(--panel); color: var(--text); border-color: var(--line); }
-  @media (max-width: 700px) { #side { display: none; } #title { width: auto; right: 14px; } }
+  @media (max-width: 700px) {
+    #side { top: auto; bottom: 14px; left: 14px; right: 14px; width: auto; max-height: 45%; }
+    #side > section:not(#time-section) { display: none; }
+    #side:has(> #time-section[hidden]) { display: none; }
+    #title { width: auto; right: 14px; }
+  }

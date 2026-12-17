@@ -9,8 +9,8 @@
 #include "geo.h"
 #include "import.h"
 
-static const struct import_options TDRIVE = {3, 4, ',', 0, 0, 0};
-static const struct import_options PORTO = {0, 0, ',', 1, 9, 0};
+static const struct import_options TDRIVE = {3, 4, ',', 0, 0, 0, 0};
+static const struct import_options PORTO = {0, 0, ',', 1, 9, 0, 0};
 
 static int parses(const char *text, double expected)
 {
@@ -73,12 +73,12 @@ static void rows_are_sorted_into_the_right_bucket(void)
     CHECK(row("1,t,abc,39.9", &code) == IMPORT_MALFORMED && row(" ", &code) == IMPORT_MALFORMED);
     CHECK(row("1,t,116.5,39.9,extra,columns", &code) == IMPORT_POINT);
 
-    struct import_options x_delim = {1, 2, 'x', 0, 0, 0};
+    struct import_options x_delim = {1, 2, 'x', 0, 0, 0, 0};
     char hex_looking[] = "0x10"; /* lon 0, lat 10: strtod must not read "0x10" as one hex number */
     CHECK(import_row(hex_looking, strlen(hex_looking), &x_delim, &code) == IMPORT_POINT);
     CHECK_EQ_U64(geo_code(geo_world_x(0.0), geo_world_y(10.0)), code);
 
-    struct import_options lat_first = {2, 1, '\t', 0, 0, 0};
+    struct import_options lat_first = {2, 1, '\t', 0, 0, 0, 0};
     char line[] = "39.907\t116.391";
     CHECK(import_row(line, strlen(line), &lat_first, &code) == IMPORT_POINT);
     CHECK_EQ_U64(843, geo_tile_of(code, 10).x);
@@ -356,6 +356,122 @@ static void gpx_tags_need_one_good_lat_and_lon(void)
         CHECK(gpx(bad[i]) == IMPORT_MALFORMED);
 }
 
+static int parse_ts_ok(const char *s, int64_t expected)
+{
+    int64_t ts = 0;
+    return import_parse_timestamp(s, strlen(s), &ts) == 0 && ts == expected;
+}
+
+static int parse_ts_bad(const char *s)
+{
+    int64_t ts = 0;
+    return import_parse_timestamp(s, strlen(s), &ts) != 0;
+}
+
+static void timestamps_parse_iso8601_and_signed_unix_strictly(void)
+{
+    /* Known UTC dates checked against Python datetime/calendar.timegm. */
+    CHECK(parse_ts_ok("2008-02-02 15:36:08", INT64_C(1201966568)));
+    CHECK(parse_ts_ok("1900-01-05T19:00:00.000Z", INT64_C(-2208574800)));
+    CHECK(parse_ts_ok("1970-01-01T00:00:00Z", INT64_C(0)));
+    CHECK(parse_ts_ok("1969-12-31T23:59:59Z", INT64_C(-1)));
+    CHECK(parse_ts_ok("2000-02-29T12:00:00Z", INT64_C(951825600)));
+    CHECK(parse_ts_ok("2024-02-29 00:00:00", INT64_C(1709164800)));
+    CHECK(parse_ts_ok("2020-01-01T00:00:00.999999Z", INT64_C(1577836800)));
+    CHECK(parse_ts_ok("0001-01-01T00:00:00Z", IMPORT_TIME_MIN));
+    CHECK(parse_ts_ok("9999-12-31T23:59:59Z", IMPORT_TIME_MAX));
+    /* Signed Unix seconds with exact floor on negative fractional seconds. */
+    CHECK(parse_ts_ok("0", INT64_C(0)));
+    CHECK(parse_ts_ok("+100", INT64_C(100)));
+    CHECK(parse_ts_ok("-0", INT64_C(0)));
+    CHECK(parse_ts_ok("-0.0", INT64_C(0)));
+    CHECK(parse_ts_ok("-0.000", INT64_C(0)));
+    CHECK(parse_ts_ok("-0.001", INT64_C(-1)));
+    CHECK(parse_ts_ok("-1", INT64_C(-1)));
+    CHECK(parse_ts_ok("-1.0", INT64_C(-1)));
+    CHECK(parse_ts_ok("-1.000000", INT64_C(-1)));
+    CHECK(parse_ts_ok("-1.5", INT64_C(-2)));
+    CHECK(parse_ts_ok("1700000000.999", INT64_C(1700000000)));
+    CHECK(parse_ts_ok("-62135596800", IMPORT_TIME_MIN));
+    CHECK(parse_ts_ok("-62135596800.000", IMPORT_TIME_MIN));
+    CHECK(parse_ts_ok("253402300799", IMPORT_TIME_MAX));
+    CHECK(parse_ts_ok("253402300799.999", IMPORT_TIME_MAX));
+    /* Invalid dates, timezone offsets, leap seconds, out-of-range Unix, junk, NUL. */
+    const char *bad[] = {
+        "", " ", "abc", "1e9", "NaN", "100.", ".5", "100.5.5",
+        "2020-01-01t00:00:00z", "2020-01-01T00:00:00z",
+        "1900-02-29T00:00:00Z", "2023-02-29T00:00:00Z", "2020-04-31T00:00:00Z",
+        "0000-01-01T00:00:00Z", "2020-00-01T00:00:00Z", "2020-13-01T00:00:00Z",
+        "2020-01-01T24:00:00Z", "2020-01-01T00:60:00Z", "2020-01-01T00:00:60Z",
+        "2020-01-01T00:00:00+02:00", "2020-01-01T00:00:00-05:00", "2020-01-01T00:00:00.Z",
+        " 2020-01-01T00:00:00Z", "2020-01-01T00:00:00Z ", "2020-01-01",
+        "-62135596801", "-62135596800.1", "253402300800", "99999999999999999999999"
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++)
+        CHECK(parse_ts_bad(bad[i]));
+    int64_t ts = 0;
+    CHECK(import_parse_timestamp("1201966568\0junk", 15, &ts) != 0);
+}
+
+static void timed_rows_polylines_and_pts_header_follow_strict_rules(void)
+{
+    /* Header round-trip + CRC / magic / version / reserved validation. */
+    unsigned char hdr[IMPORT_TIMED_HEADER_SIZE];
+    import_encode_timed_header(hdr, UINT64_C(123456789));
+    uint64_t decoded = 0;
+    CHECK(import_decode_timed_header(hdr, &decoded) == 0);
+    CHECK_EQ_U64(UINT64_C(123456789), decoded);
+    hdr[20] ^= 1u; /* flip count bit without updating CRC */
+    CHECK(import_decode_timed_header(hdr, &decoded) != 0);
+    hdr[20] ^= 1u;
+    hdr[31] = 1u; /* non-zero reserved byte */
+    CHECK(import_decode_timed_header(hdr, &decoded) != 0);
+
+    /* Plain timed rows: malformed time precedes (0,0) and out-of-range. */
+    struct import_options opt = {3, 4, ',', 0, 0, 0, 2};
+    uint64_t code = 0;
+    int64_t ts = 0;
+    char r1[] = "1,bad-time,0,0";
+    CHECK(import_row_timed(r1, strlen(r1), &opt, &code, &ts) == IMPORT_MALFORMED);
+    char r2[] = "1,bad-time,200,95";
+    CHECK(import_row_timed(r2, strlen(r2), &opt, &code, &ts) == IMPORT_MALFORMED);
+    char r3[] = "1,1900-01-05T19:00:00.000Z,0,0";
+    CHECK(import_row_timed(r3, strlen(r3), &opt, &code, &ts) == IMPORT_ZERO);
+    char r4[] = "1,1900-01-05T19:00:00.000Z,116.391,39.907\r";
+    CHECK(import_row_timed(r4, strlen(r4), &opt, &code, &ts) == IMPORT_POINT);
+    CHECK_EQ_U64(geo_code(geo_world_x(116.391), geo_world_y(39.907)), code);
+    CHECK(ts == INT64_C(-2208574800));
+
+    /* Timed stream writes 16-byte LE (code, ts) records; polyline applies row timestamp to all pairs. */
+    const char csv[] =
+        "id,ts,poly\n"
+        "1,2008-02-02 15:36:08,\"[[116.391,39.907],[-74.006,40.7128]]\"\n"
+        "2,not-a-time,\"[[116.391,39.907]]\"\n"
+        "3,-1.5,\"[[0,0],[116.391,39.907]]\"\n";
+    struct import_options popt = {0, 0, ',', 1, 3, 0, 2};
+    struct import_counts counts;
+    FILE *out = NULL;
+    CHECK(import_with(&popt, csv, sizeof csv - 1, 1, &counts, &out) == 0);
+    CHECK_EQ_U64(3, counts.rows);
+    CHECK_EQ_U64(4, counts.points);
+    CHECK_EQ_U64(3, counts.imported);
+    CHECK_EQ_U64(1, counts.skipped_zero);
+    CHECK_EQ_U64(1, counts.skipped_malformed);
+    uint64_t expected_codes[3] = {
+        geo_code(geo_world_x(116.391), geo_world_y(39.907)),
+        geo_code(geo_world_x(-74.006), geo_world_y(40.7128)),
+        geo_code(geo_world_x(116.391), geo_world_y(39.907)),
+    };
+    int64_t expected_ts[3] = {INT64_C(1201966568), INT64_C(1201966568), INT64_C(-2)};
+    for (int i = 0; i < 3; i++) {
+        CHECK_EQ_U64(expected_codes[i], read_code(out));
+        uint64_t raw_ts = read_code(out);
+        CHECK((int64_t)raw_ts == expected_ts[i]);
+    }
+    CHECK(fgetc(out) == EOF);
+    fclose(out);
+}
+
 const struct check_case import_cases[] = {
     {"plain_decimals_parse_and_nothing_else_does",
      "nan, inf, hex, spaces or trailing junk accepted as a coordinate, or a NUL byte hiding junk",
@@ -389,5 +505,11 @@ const struct check_case import_cases[] = {
     {"gpx_tags_need_one_good_lat_and_lon",
      "a GPX place read from the wrong attribute (plat, ele), a doubled or missing lat kept, a broken tag taken, or a number with spaces or hex taken (step 16)",
      gpx_tags_need_one_good_lat_and_lon},
+    {"timestamps_parse_iso8601_and_signed_unix_strictly",
+     "broken UTC calendar math (pre-1970, leap years), truncation instead of floor on negative fractional Unix seconds, timezone offsets or leap seconds accepted, or NUL/out-of-range timestamps accepted (step 21)",
+     timestamps_parse_iso8601_and_signed_unix_strictly},
+    {"timed_rows_polylines_and_pts_header_follow_strict_rules",
+     "corrupt GPSTPTT header accepted, bad timestamp misclassified as skipped_zero/out_of_range instead of malformed, or timed polyline records dropping/shifting timestamps (step 21)",
+     timed_rows_polylines_and_pts_header_follow_strict_rules},
 };
 const size_t import_cases_count = sizeof import_cases / sizeof import_cases[0];

@@ -7,6 +7,8 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -221,8 +223,8 @@ static enum tilefile_status decode_gpt2_header(const unsigned char in[GPT2_HEADE
         return TILEFILE_CORRUPT;
 
     uint32_t flags = load_le32(in + 20);
-    if (flags != 0u)
-        return TILEFILE_BAD_HEADER; /* all flag bits must be 0 in step 20 */
+    if ((flags & ~GPT2_FLAG_WM_TIME) != 0u)
+        return TILEFILE_BAD_HEADER; /* only bit 0 (WM time index) is defined */
     for (size_t i = 380u; i < GPT2_HEADER_SIZE; i++) {
         if (in[i] != 0u)
             return TILEFILE_BAD_HEADER;
@@ -321,11 +323,25 @@ static enum tilefile_status decode_gpt2_header(const unsigned char in[GPT2_HEADE
         return TILEFILE_CORRUPT;
     uint64_t end_pidx = m->pidx_off + pidx_bytes;
 
-    if (m->wm_off != 0u || m->wm_bytes != 0u || m->t_epoch_bits != 0u || m->t_step != 0u ||
-        m->wm_crc32 != 0u || m->wm_bits != 0u)
-        return TILEFILE_BAD_HEADER;
-    if (end_pidx != m->file_size)
-        return TILEFILE_SIZE_MISMATCH;
+    if ((flags & GPT2_FLAG_WM_TIME) == 0u) {
+        if (m->wm_off != 0u || m->wm_bytes != 0u || m->t_epoch_bits != 0u || m->t_step != 0u ||
+            m->wm_crc32 != 0u || m->wm_bits != 0u)
+            return TILEFILE_BAD_HEADER;
+        if (end_pidx != m->file_size)
+            return TILEFILE_SIZE_MISMATCH;
+    } else {
+        if (m->wm_bits == 0u || m->wm_bits > WM_MAX_BITS || m->t_step == 0u)
+            return TILEFILE_BAD_HEADER;
+        if (h->count == 0u)
+            return TILEFILE_CORRUPT;
+        if (end_pidx > UINT64_MAX - 63u)
+            return TILEFILE_CORRUPT;
+        uint64_t want_wm_off = (end_pidx + 63u) & ~UINT64_C(63);
+        uint64_t want_wm = wm_section_bytes(h->count, m->wm_bits);
+        if (want_wm == 0u || m->wm_off != want_wm_off || m->wm_bytes != want_wm ||
+            m->wm_off > m->file_size || m->wm_bytes != m->file_size - m->wm_off)
+            return TILEFILE_CORRUPT;
+    }
 
     return TILEFILE_OK;
 }
@@ -374,6 +390,15 @@ struct gpt2_writer {
     uint64_t cur_cnt[GEO_MAX_ZOOM + 1];
     int have_tile[GEO_MAX_ZOOM + 1];
     struct dense_list dense[GEO_MAX_ZOOM + 1];
+
+    /* Optional Step 21 Wavelet Matrix time index spool & params. */
+    int has_wm;
+    struct wm_params wm_params;
+    struct wm_tmp_factory wm_tmp;
+    uint64_t wm_mem_budget;
+    FILE *wm_spool;
+    unsigned char *wm_spool_buf;
+    size_t wm_spool_used;
 };
 
 static int dense_push(struct dense_list *list, uint64_t prefix, uint64_t first, uint64_t count)
@@ -401,6 +426,44 @@ uint64_t gpt2_writer_meta_bytes(uint64_t total_points, uint64_t pyr_thresh)
     uint64_t dir = b * 20u + 8u;
     uint64_t max_dense = (total_points / pyr_thresh) * (GEO_MAX_ZOOM + 1u);
     return dir + max_dense * sizeof(struct dense_rec) + 128u * 1024u;
+}
+
+uint64_t gpt2_writer_meta_bytes_timed(uint64_t total_points, uint64_t pyr_thresh, uint32_t wm_bits)
+{
+    return gpt2_writer_meta_bytes(total_points, pyr_thresh) + wm_meta_bytes(total_points, wm_bits) + GPT2_STAGE_SIZE;
+}
+
+enum build_status gpt2_writer_start_timed(FILE *out, uint64_t total_points, uint64_t pyr_thresh,
+                                          const struct wm_params *wm_p, const struct wm_tmp_factory *tmp,
+                                          uint64_t mem_budget, struct gpt2_writer **w_out)
+{
+    enum build_status st = gpt2_writer_start(out, total_points, pyr_thresh, w_out);
+    if (st != BUILD_OK || wm_p == NULL || total_points == 0u)
+        return st;
+    struct gpt2_writer *w = *w_out;
+    if (tmp == NULL || tmp->open == NULL) {
+        gpt2_writer_free(w);
+        *w_out = NULL;
+        errno = EIO;
+        return BUILD_TEMP_ERROR;
+    }
+    errno = 0;
+    w->wm_spool = tmp->open(tmp->ctx);
+    int open_err = errno;
+    w->wm_spool_buf = malloc(GPT2_STAGE_SIZE);
+    if (w->wm_spool == NULL || w->wm_spool_buf == NULL) {
+        enum build_status err = w->wm_spool_buf == NULL ? BUILD_NO_MEMORY : BUILD_TEMP_ERROR;
+        gpt2_writer_free(w);
+        *w_out = NULL;
+        if (err == BUILD_TEMP_ERROR && open_err != 0)
+            errno = open_err;
+        return err;
+    }
+    w->has_wm = 1;
+    w->wm_params = *wm_p;
+    w->wm_tmp = *tmp;
+    w->wm_mem_budget = mem_budget;
+    return BUILD_OK;
 }
 
 enum build_status gpt2_writer_start(FILE *out, uint64_t total_points, uint64_t pyr_thresh,
@@ -506,6 +569,23 @@ enum build_status gpt2_writer_push(struct gpt2_writer *w, uint64_t code)
     w->pushed++;
     if (w->sb_len == FOR64_SUPER)
         return writer_flush_sb(w);
+    return BUILD_OK;
+}
+
+enum build_status gpt2_writer_push_timed(struct gpt2_writer *w, uint64_t code, uint16_t bucket)
+{
+    if (w != NULL && w->has_wm && bucket > w->wm_params.max_bucket)
+        return BUILD_BAD_TIME;
+    enum build_status st = gpt2_writer_push(w, code);
+    if (st != BUILD_OK || !w->has_wm)
+        return st;
+    if (w->wm_spool_used + 2u > GPT2_STAGE_SIZE) {
+        if (fwrite(w->wm_spool_buf, 1, w->wm_spool_used, w->wm_spool) != w->wm_spool_used)
+            return BUILD_TEMP_ERROR;
+        w->wm_spool_used = 0;
+    }
+    w->wm_spool_buf[w->wm_spool_used++] = (unsigned char)bucket;
+    w->wm_spool_buf[w->wm_spool_used++] = (unsigned char)(bucket >> 8);
     return BUILD_OK;
 }
 
@@ -893,10 +973,59 @@ enum build_status gpt2_writer_finish(struct gpt2_writer *w, const struct build_h
     }
     w->out_pos += pidx_out.written;
 
+    /* Phase 4 (optional Step 21): append Wavelet Matrix time index after pidx. */
+    uint32_t hdr_flags = 0u;
+    uint64_t wm_off = 0u, wm_bytes = 0u, t_epoch_bits = 0u;
+    uint32_t t_step = 0u, wm_crc32 = 0u, wm_bits = 0u;
+    if (w->has_wm && w->total_points > 0u) {
+        if (w->wm_spool_used > 0u) {
+            if (fwrite(w->wm_spool_buf, 1, w->wm_spool_used, w->wm_spool) != w->wm_spool_used) {
+                status = BUILD_TEMP_ERROR;
+                goto done;
+            }
+            w->wm_spool_used = 0;
+        }
+        free(w->wm_spool_buf);
+        w->wm_spool_buf = NULL;
+        free(blob_buf);
+        blob_buf = NULL;
+        free(stage_buf);
+        stage_buf = NULL;
+
+        /* Align WM section start to a 64-byte cache-line boundary with zero padding. */
+        size_t pad = (size_t)((64u - (w->out_pos & 63u)) & 63u);
+        if (pad > 0u) {
+            unsigned char zeros_pad[64];
+            memset(zeros_pad, 0, pad);
+            if (fwrite(zeros_pad, 1, pad, w->out) != pad) {
+                status = BUILD_WRITE_ERROR;
+                goto done;
+            }
+            w->out_pos += (uint64_t)pad;
+        }
+        wm_off = w->out_pos;
+        uint64_t meta_used = gpt2_writer_meta_bytes_timed(w->total_points, w->pyr_thresh, w->wm_params.wm_bits);
+        uint64_t wm_budget = w->wm_mem_budget > meta_used ? w->wm_mem_budget - meta_used : 0u;
+        status = wm_write_section(w->out, w->wm_spool, w->total_points, &w->wm_params, &w->wm_tmp, wm_budget,
+                                  &wm_bytes, &wm_crc32);
+        int wm_errno = errno;
+        fclose(w->wm_spool);
+        w->wm_spool = NULL;
+        if (status != BUILD_OK) {
+            errno = wm_errno;
+            goto done;
+        }
+        w->out_pos += wm_bytes;
+        hdr_flags = GPT2_FLAG_WM_TIME;
+        t_epoch_bits = (uint64_t)w->wm_params.t_epoch;
+        t_step = w->wm_params.t_step;
+        wm_bits = w->wm_params.wm_bits;
+    }
+
     /* Phase 3c: seek to 0 and write finalized 512-byte header with header_crc32. */
     struct gpt2_hdr_meta meta = {
         .version = GPT2_VERSION,
-        .flags = 0u,
+        .flags = hdr_flags,
         .pyr_thresh = w->pyr_thresh,
         .block_count = w->block_count,
         .pidx_count = pidx_count,
@@ -907,6 +1036,12 @@ enum build_status gpt2_writer_finish(struct gpt2_writer *w, const struct build_h
         .file_size = w->out_pos,
         .dir_crc32 = dir_out.crc,
         .pidx_crc32 = pidx_out.crc,
+        .wm_off = wm_off,
+        .wm_bytes = wm_bytes,
+        .t_epoch_bits = t_epoch_bits,
+        .t_step = t_step,
+        .wm_crc32 = wm_crc32,
+        .wm_bits = wm_bits,
     };
     unsigned char hbuf[GPT2_HEADER_SIZE];
     encode_gpt2_header(stats, &meta, hbuf);
@@ -932,6 +1067,9 @@ void gpt2_writer_free(struct gpt2_writer *w)
     free(w->block_crcs);
     free(w->sb_keys);
     free(w->sb_buf);
+    if (w->wm_spool != NULL)
+        fclose(w->wm_spool);
+    free(w->wm_spool_buf);
     for (unsigned z = 0; z <= GEO_MAX_ZOOM; z++)
         free(w->dense[z].items);
     free(w);
@@ -967,6 +1105,7 @@ struct gpt2_file {
     struct gpt2_pentry *pidx;    /* [pidx_count], sorted ascending by tile_key */
     _Atomic uint32_t *sb_verified;   /* 1 bit per superblock: verified keys[0] and cross-block order */
     _Atomic uint32_t *pidx_verified; /* 1 bit per pidx entry: verified exact tile_points vs superblocks */
+    struct wm_index *wm;             /* non-NULL when GPT2_FLAG_WM_TIME is set */
 };
 
 static int bitset_test(const _Atomic uint32_t *bits, uint64_t idx)
@@ -1446,6 +1585,29 @@ static enum tilefile_status gpt2_open_common(int fd, const unsigned char *buf, u
         st = load_and_validate_pidx(g, &meta, chunk_buf);
     free(chunk_buf);
 
+    if (st == TILEFILE_OK && (meta.flags & GPT2_FLAG_WM_TIME) != 0u) {
+        uint64_t end_pidx = meta.pidx_off + meta.pidx_count * GPT2_PENTRY_WIRE_SIZE;
+        size_t pad = (size_t)(meta.wm_off - end_pidx);
+        if (pad > 0u) {
+            unsigned char pbuf[64];
+            struct gpt2_error io_err = {0};
+            if (gpt2_read_source(g, pbuf, pad, end_pidx, &io_err, 0, "wm padding read failed") != 0) {
+                st = open_read_status(&io_err);
+            } else {
+                for (size_t pi = 0; pi < pad; pi++) {
+                    if (pbuf[pi] != 0u) {
+                        st = TILEFILE_CORRUPT;
+                        break;
+                    }
+                }
+            }
+        }
+        if (st == TILEFILE_OK) {
+            st = wm_open(fd, buf, file_size, hdr.count, meta.wm_off, meta.wm_bytes, (int64_t)meta.t_epoch_bits,
+                         meta.t_step, meta.wm_bits, meta.wm_crc32, &g->wm);
+        }
+    }
+
     if (st == TILEFILE_OK && g->block_count > 0u) {
         size_t words = (size_t)((g->block_count + 31u) / 32u);
         g->sb_verified = calloc(words, sizeof *g->sb_verified);
@@ -1486,6 +1648,7 @@ void gpt2_close(struct gpt2_file *g)
 {
     if (g == NULL)
         return;
+    wm_close(g->wm);
     if (g->fd >= 0)
         close(g->fd);
     free(g->first_keys);
@@ -1510,6 +1673,11 @@ uint64_t gpt2_pyr_count(const struct gpt2_file *g)
 uint64_t gpt2_pyr_thresh(const struct gpt2_file *g)
 {
     return g != NULL ? g->pyr_thresh : 0u;
+}
+
+const struct wm_index *gpt2_wm(const struct gpt2_file *g)
+{
+    return g != NULL ? g->wm : NULL;
 }
 
 /* ============================================================================
@@ -1985,4 +2153,537 @@ int gpt2_tile_counts(struct gpt2_cursor *c, unsigned zoom, uint32_t x, uint32_t 
     }
     *points_out = total;
     return 0;
+}
+
+/* ============================================================================
+ * Step 21: Time-Filtered Tile Rendering (Depth-Step Pruning + 4-Quad Parallel)
+ * ============================================================================ */
+
+#define TIME_LEAF_MAX_N 16u
+#define TIME_PAR_MIN_PTS (UINT64_C(1) << 20)
+#define TIME_MAX_EXTRA_THREADS 8u
+
+static _Atomic unsigned g_time_extra_threads = 0;
+
+struct time_tile_scratch {
+    struct wm_interval iv[256];
+    uint64_t cnts[256];
+    uint64_t c_start[256];
+    uint32_t c_px[256];
+    uint32_t c_py[256];
+    uint16_t bkts[WM_EXTRACT_MAX];
+};
+
+struct time_leaf_ctx {
+    const uint16_t *bkts;
+    uint64_t base_pos;
+    uint64_t cur_pos;
+    uint32_t lo;
+    uint32_t hi;
+    unsigned shift;
+    uint64_t *counts;
+    uint64_t matched;
+};
+
+static int time_leaf_scan_cb(const uint64_t *keys, size_t n, void *uctx)
+{
+    struct time_leaf_ctx *ctx = uctx;
+    for (size_t i = 0; i < n; i++) {
+        uint16_t bkt = ctx->bkts[ctx->cur_pos - ctx->base_pos];
+        ctx->cur_pos++;
+        if (bkt < ctx->lo || bkt > ctx->hi)
+            continue;
+        uint32_t wx = 0, wy = 0;
+        geo_split(keys[i], &wx, &wy);
+        ctx->counts[(((wy >> ctx->shift) & 0xFFu) << 8) | ((wx >> ctx->shift) & 0xFFu)]++;
+        ctx->matched++;
+    }
+    return 0;
+}
+
+static enum gpt2_err_code map_wm_err(enum wm_err we)
+{
+    return we == WM_E_NOMEM ? GPT2_E_NOMEM : we == WM_E_IO ? GPT2_E_IO : we == WM_E_ARG ? GPT2_E_ARG : GPT2_E_CORRUPT;
+}
+
+static int scan_time_leaf(struct gpt2_cursor *cur, struct wm_cursor *wcur, unsigned zoom,
+                          const struct wm_time_filter *flt, uint64_t first, uint64_t end,
+                          uint16_t bkts[WM_EXTRACT_MAX], uint64_t counts[GPT2_TILE_PIXELS],
+                          uint64_t *matched_out, enum gpt2_err_code *err_out)
+{
+    unsigned shift = 24u - zoom;
+    uint64_t total_matched = 0;
+    uint64_t pos = first;
+    while (pos < end) {
+        uint64_t rem = end - pos;
+        uint64_t chunk = rem > WM_EXTRACT_MAX ? WM_EXTRACT_MAX : rem;
+        if (wm_extract(wcur, pos, pos + chunk, bkts) != 0) {
+            *err_out = map_wm_err(wm_cursor_error(wcur));
+            return -1;
+        }
+        struct time_leaf_ctx lctx = {
+            .bkts = bkts,
+            .base_pos = pos,
+            .cur_pos = pos,
+            .lo = flt->lo,
+            .hi = flt->hi,
+            .shift = shift,
+            .counts = counts,
+            .matched = 0,
+        };
+        if (gpt2_scan(cur, pos, pos + chunk, time_leaf_scan_cb, &lctx) < 0) {
+            *err_out = gpt2_cursor_error(cur)->code;
+            return -1;
+        }
+        total_matched += lctx.matched;
+        pos += chunk;
+    }
+    *matched_out += total_matched;
+    return 0;
+}
+
+/* Depth-step tile refinement:
+ * - Stage 0 (depth < 4): splits into <=256 16x16 blocks (depth 4) via one wm_range_count_many().
+ * - Stage 1 (depth == 4): splits each surviving 16x16 block into <=64 2x2 sub-blocks (depth 7)
+ *   to prune empty areas, then batches ALL surviving 2x2 sub-blocks' individual pixels (<=256,
+ *   still sorted & non-overlapping in Z-order) into ONE single wm_range_count_many() call!
+ * Only tiny cells (n <= TIME_LEAF_MAX_N = 16) call wm_extract(), avoiding scattered pread()s at
+ * deep Wavelet Matrix levels while keeping stack frames tiny (< 512 bytes). */
+static int refine_time_cell(struct gpt2_cursor *cur, struct wm_cursor *wcur, unsigned zoom,
+                            const struct wm_time_filter *flt, unsigned depth, uint32_t px, uint32_t py,
+                            uint64_t start_code, uint64_t first, uint64_t end, uint64_t expected_cnt,
+                            struct time_tile_scratch *sc_stack, uint64_t counts[GPT2_TILE_PIXELS],
+                            uint64_t *sum_out, enum gpt2_err_code *err_out)
+{
+    uint64_t n = end - first;
+    if (n == 0u || expected_cnt == 0u)
+        return 0;
+    unsigned side = 256u >> depth;
+    if (side == 1u) {
+        counts[(py << 8) | px] += expected_cnt;
+        *sum_out += expected_cnt;
+        return 0;
+    }
+    if (n <= TIME_LEAF_MAX_N) {
+        uint64_t got = 0;
+        if (scan_time_leaf(cur, wcur, zoom, flt, first, end, sc_stack[0].bkts, counts, &got, err_out) != 0)
+            return -1;
+        if (got != expected_cnt) {
+            *err_out = GPT2_E_CORRUPT;
+            return -1;
+        }
+        *sum_out += got;
+        return 0;
+    }
+
+    if (depth < 4u) {
+        unsigned step = 4u - depth; /* 3 or 4 -> 64 or 256 16x16 blocks */
+        unsigned k_total = 1u << (2u * step);
+        uint64_t child_span = UINT64_C(1) << (2u * (32u - zoom - 4u));
+        struct time_tile_scratch *sc = &sc_stack[0];
+        size_t ne = 0;
+        uint64_t prev = first;
+        for (unsigned ci = 0; ci < k_total && prev < end; ci++) {
+            uint64_t cs = start_code + (uint64_t)ci * child_span;
+            uint64_t c_lo = prev;
+            uint64_t c_hi = end;
+            if (ci + 1u < k_total) {
+                if (gpt2_lower_bound(cur, c_lo, end, cs + child_span, &c_hi, NULL) != 0) {
+                    *err_out = gpt2_cursor_error(cur)->code;
+                    return -1;
+                }
+            }
+            prev = c_hi;
+            if (c_lo < c_hi) {
+                uint32_t ox = 0, oy = 0;
+                geo_split((uint64_t)ci, &ox, &oy);
+                sc->iv[ne] = (struct wm_interval){c_lo, c_hi};
+                sc->c_start[ne] = cs;
+                sc->c_px[ne] = px + ox * 16u;
+                sc->c_py[ne] = py + oy * 16u;
+                ne++;
+            }
+        }
+        if (ne == 0u)
+            return 0;
+        if (wm_range_count_many(wcur, sc->iv, ne, flt->lo, flt->hi, sc->cnts) != 0) {
+            *err_out = map_wm_err(wm_cursor_error(wcur));
+            return -1;
+        }
+        uint64_t child_sum = 0;
+        for (size_t i = 0; i < ne; i++) {
+            uint64_t cnt = sc->cnts[i];
+            if (cnt == 0u)
+                continue;
+            uint64_t before = *sum_out;
+            if (refine_time_cell(cur, wcur, zoom, flt, 4u, sc->c_px[i], sc->c_py[i], sc->c_start[i],
+                                 sc->iv[i].a, sc->iv[i].b, cnt, sc_stack, counts, sum_out, err_out) != 0)
+                return -1;
+            child_sum += (*sum_out - before);
+        }
+        if (child_sum != expected_cnt) {
+            *err_out = GPT2_E_CORRUPT;
+            return -1;
+        }
+        return 0;
+    }
+
+    /* depth == 4 (16x16 block): step 1 = prune into <=64 2x2 sub-blocks (depth 7). */
+    uint64_t sub_span = UINT64_C(1) << (2u * (32u - zoom - 7u));
+    struct time_tile_scratch *sc7 = &sc_stack[1];
+    size_t ne7 = 0;
+    uint64_t prev = first;
+    for (unsigned ci = 0; ci < 64u && prev < end; ci++) {
+        uint64_t cs = start_code + (uint64_t)ci * sub_span;
+        uint64_t c_lo = prev;
+        uint64_t c_hi = end;
+        if (ci + 1u < 64u) {
+            if (gpt2_lower_bound(cur, c_lo, end, cs + sub_span, &c_hi, NULL) != 0) {
+                *err_out = gpt2_cursor_error(cur)->code;
+                return -1;
+            }
+        }
+        prev = c_hi;
+        if (c_lo < c_hi) {
+            uint32_t ox = 0, oy = 0;
+            geo_split((uint64_t)ci, &ox, &oy);
+            sc7->iv[ne7] = (struct wm_interval){c_lo, c_hi};
+            sc7->c_start[ne7] = cs;
+            sc7->c_px[ne7] = px + ox * 2u;
+            sc7->c_py[ne7] = py + oy * 2u;
+            ne7++;
+        }
+    }
+    if (ne7 == 0u)
+        return 0;
+    if (wm_range_count_many(wcur, sc7->iv, ne7, flt->lo, flt->hi, sc7->cnts) != 0) {
+        *err_out = map_wm_err(wm_cursor_error(wcur));
+        return -1;
+    }
+
+    /* Step 2: collect all non-empty 1x1 pixels of all surviving 2x2 sub-blocks into one sorted batch. */
+    uint64_t pix_span = UINT64_C(1) << (2u * (32u - zoom - 8u));
+    struct time_tile_scratch *sc8 = &sc_stack[2];
+    size_t ne8 = 0;
+    uint64_t leaf_sum = 0;
+    uint64_t batch_expected = 0;
+    for (size_t i = 0; i < ne7; i++) {
+        uint64_t cnt7 = sc7->cnts[i];
+        if (cnt7 == 0u)
+            continue;
+        uint64_t s_lo = sc7->iv[i].a, s_hi = sc7->iv[i].b;
+        uint64_t s_start = sc7->c_start[i];
+        /* Single-point shortcut: if this 2x2 sub-block holds 1 point, no WM call needed. */
+        uint64_t first_code = 0;
+        if (s_hi - s_lo == 1u) {
+            if (gpt2_read_code(cur, s_lo, &first_code) != 0) {
+                *err_out = gpt2_cursor_error(cur)->code;
+                return -1;
+            }
+            uint32_t wx = 0, wy = 0;
+            geo_split(first_code, &wx, &wy);
+            unsigned shift = 24u - zoom;
+            counts[(((wy >> shift) & 0xFFu) << 8) | ((wx >> shift) & 0xFFu)] += cnt7;
+            *sum_out += cnt7;
+            leaf_sum += cnt7;
+            continue;
+        }
+        batch_expected += cnt7;
+        uint64_t p_prev = s_lo;
+        for (unsigned pi = 0; pi < 4u && p_prev < s_hi; pi++) {
+            uint64_t ps = s_start + (uint64_t)pi * pix_span;
+            uint64_t p_lo = p_prev;
+            uint64_t p_hi = s_hi;
+            if (pi + 1u < 4u) {
+                if (gpt2_lower_bound(cur, p_lo, s_hi, ps + pix_span, &p_hi, NULL) != 0) {
+                    *err_out = gpt2_cursor_error(cur)->code;
+                    return -1;
+                }
+            }
+            p_prev = p_hi;
+            if (p_lo < p_hi) {
+                sc8->iv[ne8] = (struct wm_interval){p_lo, p_hi};
+                sc8->c_px[ne8] = sc7->c_px[i] + (pi & 1u);
+                sc8->c_py[ne8] = sc7->c_py[i] + (pi >> 1);
+                ne8++;
+            }
+        }
+    }
+
+    uint64_t pix_sum = 0;
+    if (ne8 > 0u) {
+        if (wm_range_count_many(wcur, sc8->iv, ne8, flt->lo, flt->hi, sc8->cnts) != 0) {
+            *err_out = map_wm_err(wm_cursor_error(wcur));
+            return -1;
+        }
+        for (size_t i = 0; i < ne8; i++) {
+            uint64_t c8 = sc8->cnts[i];
+            if (c8 > 0u) {
+                counts[(sc8->c_py[i] << 8) | sc8->c_px[i]] += c8;
+                *sum_out += c8;
+                pix_sum += c8;
+            }
+        }
+    }
+    if (pix_sum != batch_expected || leaf_sum + pix_sum != expected_cnt) {
+        *err_out = GPT2_E_CORRUPT;
+        return -1;
+    }
+    return 0;
+}
+
+struct quad_job {
+    const struct gpt2_file *g;
+    unsigned zoom;
+    const struct wm_time_filter *flt;
+    uint32_t px, py;
+    uint64_t start_code, first, end, expected_cnt;
+    uint64_t *counts;
+    uint64_t sum;
+    enum gpt2_err_code err;
+    int rc;
+};
+
+static void run_quad_job(struct quad_job *j)
+{
+    struct gpt2_cursor *cur = gpt2_cursor_new(j->g);
+    struct wm_cursor *wcur = wm_cursor_new(j->g->wm);
+    struct time_tile_scratch *sc = malloc(3u * sizeof *sc);
+    if (cur == NULL || wcur == NULL || sc == NULL) {
+        j->err = GPT2_E_NOMEM;
+        j->rc = -1;
+    } else {
+        j->rc = refine_time_cell(cur, wcur, j->zoom, j->flt, 1u, j->px, j->py, j->start_code, j->first, j->end,
+                                 j->expected_cnt, sc, j->counts, &j->sum, &j->err);
+    }
+    free(sc);
+    wm_cursor_free(wcur);
+    gpt2_cursor_free(cur);
+}
+
+static void *quad_worker_fn(void *arg)
+{
+    run_quad_job((struct quad_job *)arg);
+    return NULL;
+}
+
+static unsigned claim_extra_threads(unsigned want)
+{
+    unsigned cur = atomic_load_explicit(&g_time_extra_threads, memory_order_relaxed);
+    for (;;) {
+        unsigned avail = cur < TIME_MAX_EXTRA_THREADS ? TIME_MAX_EXTRA_THREADS - cur : 0u;
+        unsigned take = want < avail ? want : avail;
+        if (take == 0u)
+            return 0u;
+        if (atomic_compare_exchange_weak_explicit(&g_time_extra_threads, &cur, cur + take,
+                                                  memory_order_acq_rel, memory_order_relaxed))
+            return take;
+    }
+}
+
+static void release_extra_threads(unsigned n)
+{
+    if (n > 0u)
+        atomic_fetch_sub_explicit(&g_time_extra_threads, n, memory_order_release);
+}
+
+int gpt2_tile_counts_time(const struct gpt2_file *g, unsigned zoom, uint32_t x, uint32_t y,
+                          const struct wm_time_filter *flt, uint64_t counts[GPT2_TILE_PIXELS],
+                          uint64_t *points_out, enum gpt2_err_code *err_out)
+{
+    enum gpt2_err_code local_err = GPT2_OK;
+    if (err_out == NULL)
+        err_out = &local_err;
+    *err_out = GPT2_OK;
+
+    if (g == NULL || flt == NULL || counts == NULL || points_out == NULL || zoom > GEO_MAX_ZOOM ||
+        ((uint64_t)x >> zoom) != 0u || ((uint64_t)y >> zoom) != 0u) {
+        *err_out = GPT2_E_ARG;
+        return -1;
+    }
+    memset(counts, 0, GPT2_TILE_PIXELS * sizeof counts[0]);
+    *points_out = 0;
+
+    if (g->header.count == 0u)
+        return 0;
+    if (!flt->active) {
+        struct gpt2_cursor *cur = gpt2_cursor_new(g);
+        if (cur == NULL) {
+            *err_out = GPT2_E_NOMEM;
+            return -1;
+        }
+        int rc = gpt2_tile_counts(cur, zoom, x, y, counts, points_out);
+        if (rc != 0)
+            *err_out = gpt2_cursor_error(cur)->code;
+        gpt2_cursor_free(cur);
+        return rc;
+    }
+    if (g->wm == NULL) {
+        *err_out = GPT2_E_ARG;
+        return -1;
+    }
+    if (flt->empty)
+        return 0;
+
+    struct gpt2_cursor *cur = gpt2_cursor_new(g);
+    struct wm_cursor *wcur = wm_cursor_new(g->wm);
+    struct time_tile_scratch *sc = malloc(3u * sizeof *sc);
+    if (cur == NULL || wcur == NULL || sc == NULL) {
+        free(sc);
+        wm_cursor_free(wcur);
+        gpt2_cursor_free(cur);
+        *err_out = GPT2_E_NOMEM;
+        return -1;
+    }
+
+    uint64_t low = zoom == 0u ? 0u : geo_code((uint32_t)((uint64_t)x << (32u - zoom)),
+                                              (uint32_t)((uint64_t)y << (32u - zoom)));
+    uint64_t high = zoom == 0u ? UINT64_MAX : (low | (UINT64_MAX >> (2u * zoom)));
+    uint64_t tile_lo = 0u, tile_hi = g->header.count;
+    int rc = 0;
+    if (zoom > 0u) {
+        if (gpt2_lower_bound(cur, 0u, g->header.count, low, &tile_lo, NULL) != 0 ||
+            (high < UINT64_MAX && gpt2_lower_bound(cur, tile_lo, g->header.count, high + 1u, &tile_hi, NULL) != 0)) {
+            *err_out = gpt2_cursor_error(cur)->code;
+            rc = -1;
+            goto cleanup;
+        }
+    }
+    if (tile_lo == tile_hi)
+        goto cleanup;
+
+    uint64_t tile_total = 0;
+    if (wm_range_count(wcur, tile_lo, tile_hi, flt->lo, flt->hi, &tile_total) != 0) {
+        *err_out = map_wm_err(wm_cursor_error(wcur));
+        rc = -1;
+        goto cleanup;
+    }
+    if (tile_total == 0u)
+        goto cleanup;
+
+    /* 4-quadrant parallelism for large tiles (>= 1M raw points) with >= 2 non-empty quadrants. */
+    if (tile_hi - tile_lo >= TIME_PAR_MIN_PTS) {
+        uint64_t qspan = UINT64_C(1) << (2u * (31u - zoom));
+        uint64_t qcut[5] = {tile_lo, 0, 0, 0, tile_hi};
+        for (unsigned q = 1u; q < 4u; q++) {
+            if (gpt2_lower_bound(cur, qcut[q - 1u], tile_hi, low + (uint64_t)q * qspan, &qcut[q], NULL) != 0) {
+                *err_out = gpt2_cursor_error(cur)->code;
+                rc = -1;
+                goto cleanup;
+            }
+        }
+        struct wm_interval qiv[4];
+        uint64_t qcnt[4] = {0, 0, 0, 0};
+        for (unsigned q = 0u; q < 4u; q++)
+            qiv[q] = (struct wm_interval){qcut[q], qcut[q + 1u]};
+        if (wm_range_count_many(wcur, qiv, 4u, flt->lo, flt->hi, qcnt) != 0) {
+            *err_out = map_wm_err(wm_cursor_error(wcur));
+            rc = -1;
+            goto cleanup;
+        }
+        if (qcnt[0] + qcnt[1] + qcnt[2] + qcnt[3] != tile_total) {
+            *err_out = GPT2_E_CORRUPT;
+            rc = -1;
+            goto cleanup;
+        }
+
+        struct quad_job jobs[4];
+        unsigned njobs = 0;
+        for (unsigned q = 0u; q < 4u; q++) {
+            if (qcnt[q] == 0u)
+                continue;
+            jobs[njobs++] = (struct quad_job){
+                .g = g,
+                .zoom = zoom,
+                .flt = flt,
+                .px = (q & 1u) * 128u,
+                .py = (q >> 1) * 128u,
+                .start_code = low + (uint64_t)q * qspan,
+                .first = qcut[q],
+                .end = qcut[q + 1u],
+                .expected_cnt = qcnt[q],
+                .counts = counts,
+                .sum = 0,
+                .err = GPT2_OK,
+                .rc = 0,
+            };
+        }
+
+        unsigned claimed = njobs > 1u ? claim_extra_threads(njobs - 1u) : 0u;
+        pthread_t tids[3];
+        unsigned spawned = 0;
+        if (claimed > 0u) {
+            pthread_attr_t attr;
+            if (pthread_attr_init(&attr) == 0) {
+                (void)pthread_attr_setstacksize(&attr, 512u * 1024u);
+                sigset_t block_set, saved_set;
+                sigemptyset(&block_set);
+                sigaddset(&block_set, SIGINT);
+                sigaddset(&block_set, SIGTERM);
+                sigaddset(&block_set, SIGHUP);
+                sigaddset(&block_set, SIGQUIT);
+                sigaddset(&block_set, SIGPIPE);
+                if (pthread_sigmask(SIG_BLOCK, &block_set, &saved_set) == 0) {
+                    for (unsigned i = 0; i < claimed; i++) {
+                        if (pthread_create(&tids[spawned], &attr, quad_worker_fn, &jobs[1u + i]) == 0)
+                            spawned++;
+                        else
+                            break;
+                    }
+                    pthread_sigmask(SIG_SETMASK, &saved_set, NULL);
+                }
+                pthread_attr_destroy(&attr);
+            }
+        }
+
+        /* Caller handles job 0 plus any jobs not spawned onto worker threads. */
+        if (njobs > 0u) {
+            jobs[0].rc = refine_time_cell(cur, wcur, zoom, flt, 1u, jobs[0].px, jobs[0].py, jobs[0].start_code,
+                                          jobs[0].first, jobs[0].end, jobs[0].expected_cnt, sc, counts, &jobs[0].sum,
+                                          &jobs[0].err);
+        }
+        for (unsigned i = 1u + spawned; i < njobs; i++) {
+            jobs[i].rc = refine_time_cell(cur, wcur, zoom, flt, 1u, jobs[i].px, jobs[i].py, jobs[i].start_code,
+                                          jobs[i].first, jobs[i].end, jobs[i].expected_cnt, sc, counts, &jobs[i].sum,
+                                          &jobs[i].err);
+        }
+        for (unsigned i = 0; i < spawned; i++)
+            pthread_join(tids[i], NULL);
+        release_extra_threads(claimed);
+
+        uint64_t sum = 0;
+        for (unsigned i = 0; i < njobs; i++) {
+            if (jobs[i].rc != 0) {
+                *err_out = jobs[i].err;
+                rc = -1;
+                goto cleanup;
+            }
+            sum += jobs[i].sum;
+        }
+        if (sum != tile_total) {
+            *err_out = GPT2_E_CORRUPT;
+            rc = -1;
+            goto cleanup;
+        }
+        *points_out = sum;
+        goto cleanup;
+    }
+
+    uint64_t sum = 0;
+    rc = refine_time_cell(cur, wcur, zoom, flt, 0u, 0u, 0u, low, tile_lo, tile_hi, tile_total, sc, counts, &sum,
+                          err_out);
+    if (rc == 0 && sum != tile_total) {
+        *err_out = GPT2_E_CORRUPT;
+        rc = -1;
+    } else if (rc == 0) {
+        *points_out = sum;
+    }
+
+cleanup:
+    if (rc != 0)
+        memset(counts, 0, GPT2_TILE_PIXELS * sizeof counts[0]);
+    free(sc);
+    wm_cursor_free(wcur);
+    gpt2_cursor_free(cur);
+    return rc;
 }

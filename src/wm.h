@@ -1,0 +1,149 @@
+/* wm.h: optional Wavelet-Matrix time index inside .gpt2 (DESIGN §9.3, step 21).
+ * Provides deterministic quantization, dual-path in-RAM/out-of-core builder, and pure-pread()
+ * level-synchronous shared-prefix BFS queries with per-4 KiB chunk CRC-32 verification (zero mmap). */
+#ifndef WM_H
+#define WM_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+
+#include "build.h"
+#include "tilefile.h"
+
+#define WM_MAGIC "GPSTWM1\0"      /* 8-byte WM section magic */
+#define WM_HEADER_SIZE 192u       /* 64-byte fixed fields + 16 * 8-byte zeros[] table */
+#define WM_LINE_BITS 448u         /* 7 * 64-bit words + 8-byte prefix1 = 64 bytes (1 cache line) */
+#define WM_LINE_BYTES 64u
+#define WM_CHUNK_LINES 64u        /* 64 lines = 4 KiB per independent CRC-32 chunk */
+#define WM_MAX_BITS 16u
+#define WM_IO_MAX (256u * 1024u)  /* max coalesced pread() size */
+#define WM_GAP_LINES 8u           /* merge reads separated by <= 8 lines (512 B) */
+#define WM_EXTRACT_MAX 4096u      /* max points extracted in one wm_extract() batch */
+
+enum wm_err {
+    WM_OK = 0,
+    WM_E_ARG = -1,
+    WM_E_IO = -2,
+    WM_E_CORRUPT = -3,
+    WM_E_NOMEM = -4
+};
+
+struct wm_params {
+    int64_t t_min;       /* exact minimum raw input timestamp */
+    int64_t t_max;       /* exact maximum raw input timestamp */
+    int64_t t_epoch;     /* bucket 0 timestamp (== t_min) */
+    uint32_t t_step;     /* seconds per bucket (>= 1) */
+    uint32_t wm_bits;    /* 1..16 */
+    uint32_t max_bucket; /* (t_max - t_epoch) / t_step (< 2^wm_bits) */
+};
+
+/* Inclusive closed interval [lo, hi] over bucket indices; active=0 bypasses WM (full range). */
+struct wm_time_filter {
+    int active;
+    int empty;
+    uint32_t lo;
+    uint32_t hi;
+};
+
+struct wm_interval {
+    uint64_t a;
+    uint64_t b; /* [a, b), sorted & non-overlapping in batches */
+};
+
+struct wm_tmp_factory {
+    FILE *(*open)(void *ctx);
+    void *ctx;
+};
+
+struct wm_index;
+struct wm_cursor;
+
+/* Chooses deterministic (t_epoch, t_step, wm_bits, max_bucket) from [t_min, t_max].
+ * If user_step == 0, picks the smallest clean step keeping max_bucket <= 65535.
+ * If user_step > 0 and span / user_step > 65535, sets *min_step_out (if non-NULL) and returns -1. */
+int wm_choose_params(int64_t t_min, int64_t t_max, uint32_t user_step, struct wm_params *out,
+                     uint32_t *min_step_out);
+
+/* Maps raw timestamp ts in [p->t_min, p->t_max] to its 0..65535 bucket index. */
+static inline uint16_t wm_bucket_of(const struct wm_params *p, int64_t ts)
+{
+    return (uint16_t)(((uint64_t)ts - (uint64_t)p->t_epoch) / p->t_step);
+}
+
+/* Quantized domain endpoints: time_min = t_epoch, time_max = t_epoch + max_bucket * t_step. */
+static inline int64_t wm_time_min(const struct wm_params *p)
+{
+    return p->t_epoch;
+}
+
+static inline int64_t wm_time_max(const struct wm_params *p)
+{
+    return (int64_t)((uint64_t)p->t_epoch + (uint64_t)p->max_bucket * (uint64_t)p->t_step);
+}
+
+/* Maps inclusive closed query [t0, t1] (Unix seconds) to bucket range [lo, hi] over quantized
+ * instants q_i = t_epoch + bucket_i * t_step. Returns -1 if t0 > t1, else 0. */
+int wm_make_filter(const struct wm_params *p, int64_t t0, int64_t t1, struct wm_time_filter *out);
+
+/* Exact on-disk WM section byte length for n points and wm_bits (0 on invalid args or overflow). */
+uint64_t wm_section_bytes(uint64_t n, uint32_t wm_bits);
+
+/* Heap bytes held by the WM chunk-CRC table for n points and wm_bits. */
+uint64_t wm_meta_bytes(uint64_t n, uint32_t wm_bits);
+
+/* Writes the complete WM section to `out` starting at its current offset (`wm_off`).
+ * `spool` is a readable, seekable file containing `n` little-endian uint16_t buckets in sorted
+ * point order. Uses in-RAM ping-pong when 4*n fits in mem_budget, else 4-handle streaming with
+ * O(1) RAM (both paths produce byte-identical output). Returns BUILD_OK or BUILD_* error. */
+enum build_status wm_write_section(FILE *out, FILE *spool, uint64_t n, const struct wm_params *p,
+                                   const struct wm_tmp_factory *tmp, uint64_t mem_budget,
+                                   uint64_t *wm_bytes_out, uint32_t *wm_crc32_out);
+
+/* Opens and validates the WM section of an already-open .gpt2 (fd >= 0 for pread, or buf != NULL).
+ * Never calls mmap; borrows fd/buf (caller keeps ownership and closes fd after wm_close()). */
+enum tilefile_status wm_open(int fd, const unsigned char *buf, uint64_t file_size, uint64_t n,
+                             uint64_t wm_off, uint64_t wm_bytes, int64_t hdr_t_epoch, uint32_t hdr_t_step,
+                             uint32_t hdr_wm_bits, uint32_t hdr_wm_crc32, struct wm_index **out);
+
+void wm_close(struct wm_index *wm);
+const struct wm_params *wm_get_params(const struct wm_index *wm);
+
+/* Per-query heap cursor (one per query/thread, never shared). */
+struct wm_cursor *wm_cursor_new(const struct wm_index *wm);
+void wm_cursor_free(struct wm_cursor *c);
+enum wm_err wm_cursor_error(const struct wm_cursor *c);
+int wm_cursor_errno(const struct wm_cursor *c);
+/* 1 if the cursor's pread I/O buffer is 64-byte cache-line aligned. */
+int wm_cursor_is_aligned(const struct wm_cursor *c);
+/* Query-order & I/O-coalescing diagnostics on a cursor (zero overhead on production paths). */
+void wm_cursor_reset_stats(struct wm_cursor *c);
+uint64_t wm_cursor_io_reads(const struct wm_cursor *c);
+uint64_t wm_cursor_level_regressions(const struct wm_cursor *c);
+
+/* Exact count of positions j in [a, b) with lo <= bucket[j] <= hi. Returns 0 or -1 on error. */
+int wm_range_count(struct wm_cursor *c, uint64_t a, uint64_t b, uint32_t lo, uint32_t hi, uint64_t *out);
+
+/* Batched level-synchronous shared-prefix monotone BFS for k sorted, non-overlapping intervals
+ * iv[0..k) (0 <= iv[0].a <= iv[0].b <= iv[1].a <= ... <= n). Writes counts[0..k). Returns 0 or -1. */
+int wm_range_count_many(struct wm_cursor *c, const struct wm_interval *iv, size_t k,
+                        uint32_t lo, uint32_t hi, uint64_t *counts);
+
+/* Recovers bucket[pos] for a single position pos < n. Returns 0 or -1 on error. */
+int wm_access(struct wm_cursor *c, uint64_t pos, uint16_t *bucket_out);
+
+/* Finds the 0-based position of the `kth` (0-indexed) occurrence of `bucket` in [0, n).
+ * Sets *found_out = 1 and *pos_out = pos if found, or *found_out = 0 if kth >= freq(bucket).
+ * Returns 0 on success, or -1 on error. */
+int wm_select(struct wm_cursor *c, uint16_t bucket, uint64_t kth, int *found_out, uint64_t *pos_out);
+
+/* Extracts bucket[a..b) into out[0..b-a) in ascending position order (b - a <= WM_EXTRACT_MAX).
+ * Returns 0 or -1 on error. */
+int wm_extract(struct wm_cursor *c, uint64_t a, uint64_t b, uint16_t *out);
+
+/* Invokes fn(pos, bucket, ctx) for every pos in [a, b) with lo <= bucket <= hi in ascending pos
+ * order. Stops early and returns 1 if fn returns non-zero, 0 on completion, or -1 on error. */
+int wm_range_positions(struct wm_cursor *c, uint64_t a, uint64_t b, uint32_t lo, uint32_t hi,
+                       int (*fn)(uint64_t pos, uint16_t bucket, void *ctx), void *ctx);
+
+#endif

@@ -61,7 +61,7 @@ One sort serves every zoom: the world is the whole file, each zoom-1 quarter a s
 | Tool | Approach | gpstiles differs by |
 |---|---|---|
 | [datamaps](https://github.com/e-n-f/datamaps) (Erica Fischer) | Prior-art C renderer: sorts points by Z-order (quadkey) into an `mmap`-ed file and renders dot-density PNG tiles on demand | Builds on the same sorted-Z-order idea; adds exact box and hover counts, streamed CSV export, GPX/polyline import, and a built-in Leaflet page in one binary |
-| [adsb.exposed](https://github.com/ClickHouse/adsb.exposed) (ClickHouse) | Columnar database ordered by Web-Mercator Morton code, rendering map tiles over billions of aircraft positions with SQL/time filters and companion sample tables | No database server or query engine: one 300 KB C binary and one flat file per dataset, trading SQL and attribute/time filters for zero setup and < 4 ms startup |
+| [adsb.exposed](https://github.com/ClickHouse/adsb.exposed) (ClickHouse) | Columnar database ordered by Web-Mercator Morton code, rendering map tiles over billions of aircraft positions with SQL/time filters and companion sample tables | No database server or query engine: one 300 KB C binary and one flat file per dataset, trading SQL and arbitrary attribute filters for zero setup and < 4 ms startup (`.gpt2` adds optional bucketed time filtering via a Wavelet Matrix) |
 | tippecanoe | Pre-builds vector tiles for each zoom, usually dropping points at low zooms to fit tile size limits | Pre-builds nothing: each tile is drawn on request from every point |
 | datashader | Rasterizes every point on request, in a Python (NumPy, Numba, Dask) stack | The same aggregate-every-point idea, as a 300 KB C server over a pre-sorted file |
 | PostGIS | A spatial database: indexes, arbitrary queries | No database: one sort; answers only points-in-tile and points-in-box, fast |
@@ -173,27 +173,27 @@ Too many files for one command line: run from inside their folder, or import in 
 
 | Command | Does |
 |---|---|
-| `gpstiles import (--lon-col C --lat-col C \| --polyline C) [--delim D] [--skip N] -o OUT.pts FILE...` | Text rows → `.pts`; prints kept and skipped counts. `--polyline C`: column C holds a list of `[lon,lat]` pairs |
-| `gpstiles import --gpx -o OUT.pts FILE...` | GPX track points → `.pts` (no `--delim` or `--skip`) |
-| `gpstiles build [--mem 1G] [--tmp DIR] [--format v1\|v2] -o OUT.gpt\|OUT.gpt2 IN.pts...` | Sorts the points into one `.gpt` (v1) or compressed out-of-RAM `.gpt2` (v2) file (`--format` defaults to `v2` when `-o` ends with `.gpt2`, else `v1`; `--mem` sets the sort buffer, at most 256 runs) |
+| `gpstiles import (--lon-col C --lat-col C \| --polyline C) [--time-col C] [--delim D] [--skip N] -o OUT.pts FILE...` | Text rows → `.pts`; prints kept and skipped counts. `--polyline C`: list of `[lon,lat]` pairs; `--time-col C`: UTC ISO-8601 or signed Unix seconds → timed `.pts` |
+| `gpstiles import --gpx -o OUT.pts FILE...` | GPX track points → `.pts` (no `--delim`, `--skip`, or `--time-col`) |
+| `gpstiles build [--mem 1G] [--tmp DIR] [--format v1\|v2] [--time-step S] -o OUT.gpt\|OUT.gpt2 IN.pts...` | Sorts the points into one `.gpt` (v1) or compressed out-of-RAM `.gpt2` (v2) file (`--format` defaults to `v2` when `-o` ends with `.gpt2`, else `v1`; timed `.pts` build `.gpt2` with an embedded Wavelet-Matrix time index) |
 | `gpstiles serve [--host 127.0.0.1] [--port 8080] [--timeout 10] FILE.gpt\|.gpt2...` | The map and the API for up to 32 datasets (v1 `.gpt` and v2 `.gpt2` side by side); `--port 0` picks a free port; `--timeout`: seconds a client has to send its request |
-| `gpstiles info FILE.gpt\|.gpt2` | Point count, file size, bounds, start view, densest pixel per zoom (plus `format`, `superblocks`, `pyramid_tiles` for `.gpt2`) |
-| `gpstiles count FILE.gpt\|.gpt2 Z X Y` | Points in one map tile |
-| `gpstiles render FILE.gpt\|.gpt2 Z X Y -o tile.png` | Draws one tile to a PNG |
+| `gpstiles info FILE.gpt\|.gpt2` | Point count, file size, bounds, start view, densest pixel per zoom (plus `format`, `superblocks`, `pyramid_tiles` for `.gpt2`, and `time_min`, `time_max`, `time_step`, `time_bits` when timed) |
+| `gpstiles count FILE.gpt\|.gpt2 Z X Y [--t0 SEC --t1 SEC]` | Points in one map tile (optionally matching quantized bucket start times in `[t0, t1]`) |
+| `gpstiles render FILE.gpt\|.gpt2 Z X Y [--t0 SEC --t1 SEC] -o tile.png` | Draws one tile to a PNG (optionally matching quantized bucket start times in `[t0, t1]`) |
 | `gpstiles where LON LAT --zoom Z` | The tile `Z/X/Y` containing a place |
-| `gpstiles bench FILE.gpt\|.gpt2` | Tile drawing speed at each zoom (p50/p99 in ms) |
+| `gpstiles bench FILE.gpt\|.gpt2 [--t0 SEC --t1 SEC]` | Tile drawing speed at each zoom (p50/p99 in ms), unfiltered or time-filtered |
 
 ### HTTP API
 
-Read-only. A dataset's id is its file name without `.gpt` or `.gpt2` (1 to 32 of `a-z 0-9 - _`). A box is `bbox=west,south,east,north` in degrees, edges included; it can't cross the 180° line (the map page splits such a box in two).
+Read-only. A dataset's id is its file name without `.gpt` or `.gpt2` (1 to 32 of `a-z 0-9 - _`). A box is `bbox=west,south,east,north` in degrees, edges included; it can't cross the 180° line (the map page splits such a box in two). For timed `.gpt2` datasets, timestamps are quantized down to `time_step`-second buckets from `time_min` (≤ 65,536 buckets; pass `--time-step 1` for exact seconds on spans up to 65,535 s), and `t0`/`t1` matches closed intervals over bucket start times `time_min + b × time_step ∈ [t0, t1]`.
 
 | Request | Returns |
 |---|---|
-| `GET /api/datasets` | JSON: every dataset's id, points, bounds, start view, densest pixel per zoom |
+| `GET /api/datasets` | JSON: every dataset's id, points, bounds, start view, densest pixel per zoom, and optional `"time"` metadata |
 | `GET /api/datasets/{id}` | JSON: one dataset |
-| `GET /api/datasets/{id}/count?bbox=w,s,e,n` | JSON `{"id": ..., "count": N}`: the points in the box |
-| `GET /api/datasets/{id}/export.csv?bbox=w,s,e,n[&limit=N]` | CSV `lon,lat` of the points in the box, at most `limit` rows (1 to 1,000,000, the default); headers `X-Total-Points`, `X-Rows` |
-| `GET /tiles/{id}/{z}/{x}/{y}.png` | A 256 × 256 heat-map tile; header `X-Points` |
+| `GET /api/datasets/{id}/count?bbox=w,s,e,n[&t0=S&t1=S]` | JSON `{"id": ..., "count": N}`: points in the box (optionally whose bucket start time `time_min + b × time_step` is in `[t0, t1]`) |
+| `GET /api/datasets/{id}/export.csv?bbox=w,s,e,n[&limit=N][&t0=S&t1=S]` | CSV `lon,lat` of the points in the box, at most `limit` rows (1 to 1,000,000, the default); headers `X-Total-Points`, `X-Rows` |
+| `GET /tiles/{id}/{z}/{x}/{y}.png[?t0=S&t1=S]` | A 256 × 256 heat-map tile; header `X-Points` |
 
 ```bash
 curl 'http://127.0.0.1:8080/api/datasets/uber/count?bbox=-73.83,40.62,-73.74,40.67'
@@ -248,7 +248,7 @@ AGENTS.md   instructions for the coding agents (CLAUDE.md and .claude/ point Cla
 
 - **Scripts need macOS.** The program builds and passes `make check` and `make sanitize` on Linux too (gcc and clang, [CI](.github/workflows/linux.yml)); the deploy, data and validation scripts use macOS tools.
 - **Speed assumes the file fits in memory.** The timings above have the file in the OS cache of a 128 GB Mac. Not measured on a machine with less memory than the file: tiles then read their part from disk (cold: up to about 0.5 s a tile).
-- **No time dimension.** Points are places only (adding time would change the file format).
+- **Optional quantized time index in `.gpt2` only.** v1 `.gpt` files hold places only; timed `.gpt2` files embed a ≤ 16-bit Wavelet-Matrix time index (`--time-col`, `?t0=&t1=`, browser Time Slider) matching quantized bucket start times `time_min + b × time_step ∈ [t0, t1]` (exact to the second when `time_step = 1`, spans up to 65,535 s).
 - **Only (0, 0) is skipped.** Points at exactly latitude 0 or longitude 0 are kept, so a source's junk zeros show as faint lines along the equator and the Greenwich meridian (visible in the world image).
 - **Local by default.** It listens on 127.0.0.1, read-only, no logins: not built for the open internet.
 - **IPv4 only, no keep-alive.** One IPv4 address; every answer closes its connection (`Connection: close`).

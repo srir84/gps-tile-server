@@ -28,6 +28,7 @@ gpstiles is being built in small, reviewed steps across six stages (v1 in stages
 | | [18](step-18.md) | GBIF species sightings of 2024, 287,450,825 points, against GBIF's own record count |
 | 6 · v2: out-of-RAM + time | [19](step-19.md) | v1 cleanup + v2 foundation: prior-art citations, narrowed area search, POSIX `fsync` on outputs and parent dirs |
 | | [20](step-20.md) | `.gpt2` out-of-RAM format: superblocked `FOR-64` + CRC32, sparse pyramid, pure `pread()`, parallel in-place radix sort |
+| | [21](step-21.md) | Optional Wavelet-Matrix time index: `--time-col`, `GPSTWM1\0` pure-`pread()` BFS queries, `?t0=&t1=`, browser Time Slider |
 
 ## Where the evidence is
 

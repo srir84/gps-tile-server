@@ -204,6 +204,97 @@ uint64_t tilefile_pyramid_tiles(const struct tilefile *tf)
     return tf != NULL && tf->format == TILEFILE_FORMAT_V2 ? gpt2_pyr_count(tf->v2) : 0u;
 }
 
+int tilefile_has_time(const struct tilefile *tf)
+{
+    return tf != NULL && tf->format == TILEFILE_FORMAT_V2 && gpt2_wm(tf->v2) != NULL;
+}
+
+const struct wm_index *tilefile_wm(const struct tilefile *tf)
+{
+    return tf != NULL && tf->format == TILEFILE_FORMAT_V2 ? gpt2_wm(tf->v2) : NULL;
+}
+
+int tilefile_time_info(const struct tilefile *tf, int64_t *time_min, int64_t *time_max,
+                       uint32_t *time_step, uint32_t *time_bits)
+{
+    const struct wm_index *wm = tilefile_wm(tf);
+    if (wm == NULL)
+        return -1;
+    const struct wm_params *p = wm_get_params(wm);
+    if (time_min != NULL)
+        *time_min = wm_time_min(p);
+    if (time_max != NULL)
+        *time_max = wm_time_max(p);
+    if (time_step != NULL)
+        *time_step = p->t_step;
+    if (time_bits != NULL)
+        *time_bits = p->wm_bits;
+    return 0;
+}
+
+int tilefile_count_tile_time(const struct tilefile *tf, unsigned zoom, uint32_t x, uint32_t y,
+                             int64_t t0, int64_t t1, uint64_t *count_out)
+{
+    if (tf == NULL || count_out == NULL || zoom > GEO_MAX_ZOOM ||
+        ((uint64_t)x >> zoom) != 0u || ((uint64_t)y >> zoom) != 0u || !tilefile_has_time(tf))
+        return -1;
+    const struct wm_index *wm = tilefile_wm(tf);
+    struct wm_time_filter flt;
+    if (wm_make_filter(wm_get_params(wm), t0, t1, &flt) != 0)
+        return -1;
+    uint64_t first = 0, end = tf->header.count;
+    if (zoom > 0u) {
+        uint64_t low = geo_code((uint32_t)((uint64_t)x << (32u - zoom)), (uint32_t)((uint64_t)y << (32u - zoom)));
+        uint64_t high = low | (UINT64_MAX >> (2u * zoom));
+        struct gpt2_cursor *gc = gpt2_cursor_new(tf->v2);
+        if (gc == NULL)
+            return -2;
+        int grc = gpt2_lower_bound(gc, 0u, tf->header.count, low, &first, NULL);
+        if (grc == 0 && high < UINT64_MAX)
+            grc = gpt2_lower_bound(gc, first, tf->header.count, high + 1u, &end, NULL);
+        enum gpt2_err_code gerr = gpt2_cursor_error(gc)->code;
+        gpt2_cursor_free(gc);
+        if (grc != 0)
+            return gerr == GPT2_E_NOMEM ? -2 : gerr == GPT2_E_ARG ? -1 : gerr == GPT2_E_IO ? -4 : -3;
+    }
+    if (flt.empty || first == end) {
+        *count_out = 0;
+        return 0;
+    }
+    if (!flt.active) {
+        *count_out = end - first;
+        return 0;
+    }
+    struct wm_cursor *wc = wm_cursor_new(wm);
+    if (wc == NULL)
+        return -2;
+    int rc = wm_range_count(wc, first, end, flt.lo, flt.hi, count_out);
+    enum wm_err we = wm_cursor_error(wc);
+    wm_cursor_free(wc);
+    if (rc != 0)
+        return we == WM_E_NOMEM ? -2 : we == WM_E_ARG ? -1 : we == WM_E_IO ? -4 : -3;
+    return 0;
+}
+
+int tilefile_tile_counts_time(const struct tilefile *tf, unsigned zoom, uint32_t x, uint32_t y,
+                              int64_t t0, int64_t t1, uint64_t counts[256 * 256], uint64_t *points_out)
+{
+    if (tf == NULL || counts == NULL || points_out == NULL || zoom > GEO_MAX_ZOOM ||
+        ((uint64_t)x >> zoom) != 0u || ((uint64_t)y >> zoom) != 0u || !tilefile_has_time(tf))
+        return -1;
+    const struct wm_index *wm = tilefile_wm(tf);
+    struct wm_time_filter flt;
+    if (wm_make_filter(wm_get_params(wm), t0, t1, &flt) != 0)
+        return -1;
+    enum gpt2_err_code err = GPT2_OK;
+    if (gpt2_tile_counts_time(tf->v2, zoom, x, y, &flt, counts, points_out, &err) != 0)
+        return err == GPT2_E_NOMEM ? -2
+               : err == GPT2_E_ARG ? -1
+               : err == GPT2_E_IO  ? -4
+                                   : -3;
+    return 0;
+}
+
 int tilefile_read_code(const struct tilefile *tf, uint64_t i, uint64_t *code_out)
 {
     if (tf == NULL || code_out == NULL || i >= tf->header.count)

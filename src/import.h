@@ -12,6 +12,12 @@
 #define IMPORT_MAX_POLYLINE_LINE 1000000   /* the same for a polyline row (one trip): Porto's longest is 84,640 */
 #define IMPORT_MAX_PAIRS (IMPORT_MAX_POLYLINE_LINE / 5 + 1) /* "[0,0]" is the shortest pair */
 #define IMPORT_MAX_GPX_TAG 4096 /* a <trkpt ...> start tag longer than this is malformed (bounded memory) */
+#define IMPORT_TIME_MIN (-INT64_C(62135596800)) /* 0001-01-01T00:00:00Z */
+#define IMPORT_TIME_MAX INT64_C(253402300799)   /* 9999-12-31T23:59:59Z */
+#define IMPORT_TIMED_MAGIC "GPSTPTT\0"          /* 8-byte magic for timed intermediate .pts */
+#define IMPORT_TIMED_VERSION 1u
+#define IMPORT_TIMED_HEADER_SIZE 36u            /* 36 + 16*N ≡ 4 (mod 8): disjoint from untimed 8*N */
+#define IMPORT_TIMED_RECORD_SIZE 16u
 
 struct import_options {
     unsigned lon_col, lat_col; /* 1-based column numbers (0 with polyline_col) */
@@ -19,6 +25,7 @@ struct import_options {
     unsigned long skip;        /* header lines to skip at the start of each file */
     unsigned polyline_col;     /* 0, or the 1-based column (CSV, maybe quoted) holding [[lon,lat],...] */
     int gpx;                   /* 1: the input is GPX (XML), not rows of columns */
+    unsigned time_col;         /* 0, or 1-based timestamp column (Unix seconds or ISO-8601 UTC) */
 };
 
 struct import_counts {
@@ -59,12 +66,27 @@ long import_parse_polyline(const char *text, size_t length, double *lonlat, size
  * numbers as import_parse_number, at most 63 characters, each name once); else its place's class and *code. */
 enum import_result import_gpx_point(const char *text, size_t n, uint64_t *code);
 
+/* Parses a timestamp in Unix epoch seconds (signed int/decimal, negative fractional floored) or
+ * ISO-8601 UTC (YYYY-MM-DD[T ]HH:MM:SS[.frac][Z]) into *out in [IMPORT_TIME_MIN, IMPORT_TIME_MAX].
+ * Locale/TZ-independent. Returns 0 if ok, -1 otherwise. */
+int import_parse_timestamp(const char *text, size_t length, int64_t *out);
+
+/* Encodes/decodes the 36-byte timed .pts header (magic "GPSTPTT\0", version 1, record_size 16,
+ * count, header CRC-32, 8 zero reserved bytes; total size ≡ 4 mod 8, disjoint from untimed 8*N).
+ * Decode returns 0 on valid timed header, -1 otherwise. */
+void import_encode_timed_header(unsigned char out[IMPORT_TIMED_HEADER_SIZE], uint64_t count);
+int import_decode_timed_header(const unsigned char in[IMPORT_TIMED_HEADER_SIZE], uint64_t *count_out);
+
 /* Classifies one line (without its '\n'; a trailing '\r' is ignored) and, for IMPORT_POINT,
- * sets *code. line[length] must be '\0'. The line may be changed. */
+ * sets *code (and *ts when options->time_col != 0 and ts != NULL). line[length] must be '\0'.
+ * The line may be changed. */
+enum import_result import_row_timed(char *line, size_t length, const struct import_options *options, uint64_t *code,
+                                    int64_t *ts);
 enum import_result import_row(char *line, size_t length, const struct import_options *options, uint64_t *code);
 
-/* Reads every line of `in`, adds to *counts, and appends each point's code to `out` as
- * 8 little-endian bytes. Returns 0, or -1 on a read or write error (check ferror on each). */
+/* Reads every line of `in`, adds to *counts, and appends each point to `out` as 8 little-endian bytes
+ * (untimed) or 16 little-endian bytes {code, ts} (when options->time_col != 0; caller writes and
+ * backpatches the 36-byte timed header). Returns 0, or -1 on a read or write error. */
 int import_stream(FILE *in, FILE *out, const struct import_options *options, struct import_counts *counts);
 
 #endif

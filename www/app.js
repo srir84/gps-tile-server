@@ -1,8 +1,8 @@
-// app.js: the map page (www/index.html): datasets, heat tiles, the side panel, hover counts, the box tool and
-// its CSV export.
+// app.js: the map page (www/index.html): datasets, heat tiles, the side panel, optional time slider,
+// hover counts, the box tool and its CSV export.
 "use strict";
-// State: the datasets the server lists and the one shown.
-const state = { datasets: [], current: null };
+// State: the datasets the server lists, the one shown, and its optional time-filter window.
+const state = { datasets: [], current: null, time: null };
 const MAX_LAT = 85.05112877980659; // Web Mercator's edge (DESIGN §9.4)
 const $ = (id) => document.getElementById(id);
 const format = (n) => n.toLocaleString("en-US");
@@ -26,7 +26,7 @@ const Heat = L.GridLayer.extend({
     image.alt = "";
     tile.append(image);
     const id = state.current.id, key = `${coords.z}/${coords.x}/${coords.y}`;
-    const path = `/tiles/${id}/${key}.png`;
+    const path = `/tiles/${id}/${key}.png${timeQuery("?")}`;
     tile.dataset.tile = key;
     if ($("show-borders").checked) tile.classList.add("tile-border");
     tile.abort = new AbortController(); // a tile Leaflet removes (pan, zoom) stops its request
@@ -149,10 +149,148 @@ function boxesOf(bounds) {
   return [bboxText(w, s, 180, n), bboxText(-180, s, e - 360, n)];
 }
 
+// Optional time slider (step 21): shown only when the dataset carries a Wavelet-Matrix time index.
+// Indices 0..maxBucket map exactly to quantized timestamps min + idx * step.
+let timeTimer = null, boxDirty = false;
+function formatUtc(sec) {
+  if (!Number.isFinite(sec)) return "–";
+  try {
+    const d = new Date(sec * 1000);
+    if (Number.isNaN(d.getTime())) return `${sec}s`;
+    return d.toISOString().replace("T", " ").replace(".000Z", "Z");
+  } catch {
+    return `${sec}s`;
+  }
+}
+function formatStep(step) {
+  if (step % 86400 === 0) return `${step / 86400}d`;
+  if (step % 3600 === 0) return `${step / 3600}h`;
+  if (step % 60 === 0) return `${step / 60}m`;
+  return `${step}s`;
+}
+function timeFilter() {
+  const t = state.time;
+  if (!t || (t.fromIdx === 0 && t.toIdx === t.maxBucket)) return null;
+  return { t0: t.min + t.fromIdx * t.step, t1: t.min + t.toIdx * t.step };
+}
+function timeQuery(prefix) {
+  const f = timeFilter();
+  return f ? `${prefix}t0=${f.t0}&t1=${f.t1}` : "";
+}
+function syncTimeUI() {
+  const t = state.time;
+  if (!t) return;
+  $("time-from").value = String(t.fromIdx);
+  $("time-to").value = String(t.toIdx);
+  $("time-from-label").textContent = formatUtc(t.min + t.fromIdx * t.step);
+  $("time-to-label").textContent = formatUtc(t.min + t.toIdx * t.step);
+  const filtered = t.fromIdx > 0 || t.toIdx < t.maxBucket;
+  $("time-reset").disabled = !filtered || t.maxBucket === 0;
+  const f25 = Math.floor(t.maxBucket / 4), l25 = Math.ceil((t.maxBucket * 3) / 4);
+  for (const btn of $("time-presets").children) {
+    const p = btn.dataset.preset;
+    btn.classList.toggle("on", t.maxBucket > 0 && (
+      (p === "all" && !filtered) ||
+      (p === "first25" && t.fromIdx === 0 && t.toIdx === f25 && filtered) ||
+      (p === "last25" && t.fromIdx === l25 && t.toIdx === t.maxBucket && filtered)));
+  }
+}
+function applyTimeFilter() {
+  clearTimeout(timeTimer);
+  timeTimer = null;
+  if (!state.current || !state.time) return;
+  syncTimeUI();
+  if (state.time.fromIdx === state.time.appliedFrom && state.time.toIdx === state.time.appliedTo) {
+    if (boxDirty && box && boxBounds) countBox(boxBounds);
+    return;
+  }
+  state.time.appliedFrom = state.time.fromIdx;
+  state.time.appliedTo = state.time.toIdx;
+  if (heat && map.hasLayer(heat)) heat.redraw();
+  countView();
+  askHover();
+  if (box && boxBounds) countBox(boxBounds);
+}
+function scheduleTimeFilter() {
+  syncTimeUI();
+  if (box && boxBounds) {
+    boxDirty = true;
+    boxAsked++;
+    $("export").hidden = true;
+    $("box-count").textContent = "…";
+  }
+  clearTimeout(timeTimer);
+  timeTimer = setTimeout(applyTimeFilter, 150);
+}
+function initTime(dataset) {
+  clearTimeout(timeTimer);
+  timeTimer = null;
+  if (!dataset.time) {
+    state.time = null;
+    $("time-section").hidden = true;
+    return;
+  }
+  const { min, max, step, bits } = dataset.time;
+  const maxBucket = step > 0 ? Math.max(0, Math.round((max - min) / step)) : 0;
+  state.time = { min, max, step, bits, maxBucket, fromIdx: 0, toIdx: maxBucket, appliedFrom: 0, appliedTo: maxBucket };
+  $("time-from").max = String(maxBucket);
+  $("time-to").max = String(maxBucket);
+  $("time-from").disabled = maxBucket === 0;
+  $("time-to").disabled = maxBucket === 0;
+  for (const btn of $("time-presets").children) btn.disabled = maxBucket === 0;
+  $("time-meta").textContent = `${format(maxBucket + 1)} bucket${maxBucket === 0 ? "" : "s"} · ${formatStep(step)} step`;
+  $("time-section").hidden = false;
+  syncTimeUI();
+}
+function clampBucket(value) {
+  const n = Math.round(Number(value));
+  if (!Number.isFinite(n) || !state.time) return 0;
+  return Math.min(Math.max(n, 0), state.time.maxBucket);
+}
+$("time-from").addEventListener("input", (e) => {
+  if (!state.time) return;
+  state.time.fromIdx = clampBucket(e.target.value);
+  if (state.time.fromIdx > state.time.toIdx) state.time.toIdx = state.time.fromIdx;
+  scheduleTimeFilter();
+});
+$("time-to").addEventListener("input", (e) => {
+  if (!state.time) return;
+  state.time.toIdx = clampBucket(e.target.value);
+  if (state.time.toIdx < state.time.fromIdx) state.time.fromIdx = state.time.toIdx;
+  scheduleTimeFilter();
+});
+$("time-from").addEventListener("change", (e) => {
+  if (!state.time) return;
+  state.time.fromIdx = clampBucket(e.target.value);
+  if (state.time.fromIdx > state.time.toIdx) state.time.toIdx = state.time.fromIdx;
+  applyTimeFilter();
+});
+$("time-to").addEventListener("change", (e) => {
+  if (!state.time) return;
+  state.time.toIdx = clampBucket(e.target.value);
+  if (state.time.toIdx < state.time.fromIdx) state.time.fromIdx = state.time.toIdx;
+  applyTimeFilter();
+});
+$("time-reset").addEventListener("click", () => {
+  if (!state.time) return;
+  state.time.fromIdx = 0;
+  state.time.toIdx = state.time.maxBucket;
+  applyTimeFilter();
+});
+$("time-presets").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-preset]");
+  if (!btn || !state.time || state.time.maxBucket === 0) return;
+  const max = state.time.maxBucket, preset = btn.dataset.preset;
+  if (preset === "all") { state.time.fromIdx = 0; state.time.toIdx = max; }
+  else if (preset === "first25") { state.time.fromIdx = 0; state.time.toIdx = Math.floor(max / 4); }
+  else if (preset === "last25") { state.time.fromIdx = Math.ceil((max * 3) / 4); state.time.toIdx = max; }
+  applyTimeFilter();
+});
+
 // The points in some boxes of the shown dataset, added up; rejects with the HTTP status.
-function countBoxes(boxes) {
+function countBoxes(boxes, tq = timeQuery("&")) {
   const id = state.current.id;
-  return Promise.all(boxes.map((bbox) => fetch(`/api/datasets/${id}/count?bbox=${bbox}`)
+  return Promise.all(boxes.map((bbox) => fetch(`/api/datasets/${id}/count?bbox=${bbox}${tq}`)
     .then((r) => (r.ok ? r.json() : Promise.reject(r.status))).then((answer) => answer.count)))
     .then((counts) => counts.reduce((a, b) => a + b, 0));
 }
@@ -205,7 +343,7 @@ map.on("moveend", askHover);
 // Box tool: press "Draw a box", drag on the map, get the exact count of the points inside. The drag ends
 // wherever the button is let go (also over the side panel or outside the window); Escape or leaving the
 // window stops it, and a half-drawn box goes.
-let drawing = false, corner = null, box = null, pressedAt = null; // corner, pressedAt: where the drag began
+let drawing = false, corner = null, box = null, boxBounds = null, pressedAt = null; // corner, pressedAt: where the drag began
 function setDrawing(on) {
   drawing = on;
   corner = null;
@@ -215,8 +353,10 @@ function setDrawing(on) {
 }
 function clearBox() {
   boxAsked++; // an answer still on its way is for this box: not shown
+  boxDirty = false;
   if (box) map.removeLayer(box);
   box = null;
+  boxBounds = null;
   $("box-count").textContent = "";
   $("export").hidden = true;
   $("box-text").textContent = "Drag on the map to count the points inside.";
@@ -247,32 +387,40 @@ window.addEventListener("mouseup", (e) => {
   const bounds = L.latLngBounds(corner, map.mouseEventToLatLng(e));
   setDrawing(false);
   box.setBounds(bounds);
+  boxBounds = bounds;
   countBox(bounds);
 });
 let boxAsked = 0;
 function countBox(bounds) {
-  const boxes = boxesOf(bounds), ask = ++boxAsked, id = state.current.id;
+  const boxes = boxesOf(bounds), ask = ++boxAsked, id = state.current.id, tq = timeQuery("&");
+  boxDirty = false;
+  $("export").hidden = true;
   $("box-text").textContent = boxes.length === 0 ? "The box is outside the map."
     : boxes.map((b) => `Box ${b.split(",").map((v) => Number(v).toFixed(4)).join(", ")}`).join(" + ");
   $("box-count").textContent = "…";
-  countBoxes(boxes)
+  countBoxes(boxes, tq)
     .then((n) => {
       if (ask !== boxAsked) return;
       $("box-count").textContent = `${format(n)} point${n === 1 ? "" : "s"}`;
-      exportLink(id, boxes, n);
+      exportLink(id, boxes, n, tq);
     })
-    .catch((status) => { if (ask === boxAsked) $("box-count").textContent = `error ${status}`; });
+    .catch((status) => {
+      if (ask === boxAsked) {
+        $("export").hidden = true;
+        $("box-count").textContent = `error ${status}`;
+      }
+    });
 }
 
 // Export (step 8): a link to the CSV of the box's points, at most 1,000,000 rows (the server's limit). A box
 // across the 180° line is two boxes and can't be one file: no link, and the note says why.
 const MAX_EXPORT = 1000000;
-function exportLink(id, boxes, n) {
+function exportLink(id, boxes, n, tq) {
   const link = $("export"), rows = Math.min(n, MAX_EXPORT);
   link.hidden = n === 0 || boxes.length !== 1;
   if (boxes.length === 2) $("box-text").textContent += " · across the 180° line: draw one box on each side to export";
   if (link.hidden) return;
-  link.href = `/api/datasets/${id}/export.csv?bbox=${boxes[0]}&limit=${rows}`;
+  link.href = `/api/datasets/${id}/export.csv?bbox=${boxes[0]}&limit=${rows}${tq}`;
   link.textContent = n > rows ? `Export CSV (the first ${format(rows)} of ${format(n)} points, in file order)`
     : `Export CSV (${format(n)} row${n === 1 ? "" : "s"})`;
   link.title = n > rows ? "At most 1,000,000 rows, in the file's order: the box's north-west part comes first. Draw smaller boxes for the rest." : "";
@@ -282,6 +430,7 @@ function exportLink(id, boxes, n) {
 // without animation, and only then gets the new heat layer: it asks only for the tiles it will show.
 function show(dataset, view) {
   state.current = dataset;
+  initTime(dataset);
   clearBox();
   setDrawing(false);
   forgetHover();

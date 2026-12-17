@@ -3,6 +3,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <zlib.h>
 
 #include "geo.h"
 
@@ -229,25 +230,213 @@ enum import_result import_gpx_point(const char *text, size_t n, uint64_t *code)
     return import_point(lon, lat, code);
 }
 
-enum import_result import_row(char *line, size_t length, const struct import_options *options, uint64_t *code)
+static int parse_fixed_u(const char *s, size_t n, unsigned *out)
+{
+    unsigned v = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] < '0' || s[i] > '9')
+            return -1;
+        v = v * 10u + (unsigned)(s[i] - '0');
+    }
+    *out = v;
+    return 0;
+}
+
+static unsigned days_in_month(unsigned year, unsigned month)
+{
+    static const unsigned dim[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (month == 2u && ((year % 4u == 0u && year % 100u != 0u) || year % 400u == 0u))
+        return 29u;
+    return dim[month - 1u];
+}
+
+int import_parse_timestamp(const char *text, size_t length, int64_t *out)
+{
+    if (text == NULL || out == NULL || length == 0 || length > 63u)
+        return -1;
+    for (size_t i = 0; i < length; i++) {
+        if (text[i] == '\0')
+            return -1;
+    }
+
+    /* Format B: ISO-8601 UTC YYYY-MM-DD('T'|' ')HH:MM:SS['.'<1..9 digits>]['Z'] */
+    if (length >= 19u && text[4] == '-') {
+        if (text[7] != '-' || (text[10] != 'T' && text[10] != ' ') || text[13] != ':' || text[16] != ':')
+            return -1;
+        unsigned year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
+        if (parse_fixed_u(text + 0, 4, &year) != 0 || parse_fixed_u(text + 5, 2, &month) != 0 ||
+            parse_fixed_u(text + 8, 2, &day) != 0 || parse_fixed_u(text + 11, 2, &hour) != 0 ||
+            parse_fixed_u(text + 14, 2, &minute) != 0 || parse_fixed_u(text + 17, 2, &second) != 0)
+            return -1;
+        if (year < 1u || year > 9999u || month < 1u || month > 12u || day < 1u || day > days_in_month(year, month) ||
+            hour > 23u || minute > 59u || second > 59u)
+            return -1;
+        size_t i = 19u;
+        if (i < length && text[i] == '.') {
+            i++;
+            size_t fstart = i;
+            while (i < length && text[i] >= '0' && text[i] <= '9')
+                i++;
+            size_t flen = i - fstart;
+            if (flen == 0 || flen > 9u)
+                return -1;
+        }
+        if (i < length && text[i] == 'Z')
+            i++;
+        if (i != length)
+            return -1;
+
+        /* Hinnant days_from_civil(year, month, day): exact proleptic Gregorian days since 1970-01-01. */
+        int64_t y = (int64_t)year - (month <= 2u ? 1 : 0);
+        int64_t era = y / 400;
+        unsigned yoe = (unsigned)(y - era * 400);
+        unsigned mp = month > 2u ? month - 3u : month + 9u;
+        unsigned doy = (153u * mp + 2u) / 5u + day - 1u;
+        unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+        int64_t days = era * 146097 + (int64_t)doe - 719468;
+        int64_t sec = days * 86400 + (int64_t)hour * 3600 + (int64_t)minute * 60 + (int64_t)second;
+        if (sec < IMPORT_TIME_MIN || sec > IMPORT_TIME_MAX)
+            return -1;
+        *out = sec;
+        return 0;
+    }
+
+    /* Format A: signed Unix epoch seconds ['+'|'-']<1..19 digits>['.'<1..9 digits>]. */
+    size_t i = 0;
+    int neg = 0;
+    if (text[i] == '-') {
+        neg = 1;
+        i++;
+    } else if (text[i] == '+') {
+        i++;
+    }
+    size_t dstart = i;
+    uint64_t mag = 0;
+    while (i < length && text[i] >= '0' && text[i] <= '9') {
+        unsigned digit = (unsigned)(text[i] - '0');
+        if (mag > (UINT64_C(253402300800) - digit) / 10u)
+            return -1;
+        mag = mag * 10u + digit;
+        i++;
+    }
+    size_t dlen = i - dstart;
+    if (dlen == 0 || dlen > 19u)
+        return -1;
+    int frac_nonzero = 0;
+    if (i < length) {
+        if (text[i] != '.')
+            return -1;
+        i++;
+        size_t fstart = i;
+        while (i < length && text[i] >= '0' && text[i] <= '9') {
+            if (text[i] != '0')
+                frac_nonzero = 1;
+            i++;
+        }
+        size_t flen = i - fstart;
+        if (flen == 0 || flen > 9u || i != length)
+            return -1;
+    }
+    int64_t sec;
+    if (neg) {
+        if (frac_nonzero)
+            mag++; /* floor toward -infinity so -1.5 == 1969-12-31T23:59:58.500Z == -2 */
+        sec = -(int64_t)mag;
+    } else {
+        sec = (int64_t)mag;
+    }
+    if (sec < IMPORT_TIME_MIN || sec > IMPORT_TIME_MAX)
+        return -1;
+    *out = sec;
+    return 0;
+}
+
+static void put_le32(unsigned char *p, uint32_t v)
+{
+    p[0] = (unsigned char)v;
+    p[1] = (unsigned char)(v >> 8);
+    p[2] = (unsigned char)(v >> 16);
+    p[3] = (unsigned char)(v >> 24);
+}
+
+static void put_le64(unsigned char *p, uint64_t v)
+{
+    put_le32(p, (uint32_t)v);
+    put_le32(p + 4, (uint32_t)(v >> 32));
+}
+
+static uint32_t get_le32(const unsigned char *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t get_le64(const unsigned char *p)
+{
+    return (uint64_t)get_le32(p) | ((uint64_t)get_le32(p + 4) << 32);
+}
+
+void import_encode_timed_header(unsigned char out[IMPORT_TIMED_HEADER_SIZE], uint64_t count)
+{
+    memset(out, 0, IMPORT_TIMED_HEADER_SIZE);
+    memcpy(out, IMPORT_TIMED_MAGIC, 8);
+    put_le32(out + 8, IMPORT_TIMED_VERSION);
+    put_le32(out + 12, IMPORT_TIMED_RECORD_SIZE);
+    put_le64(out + 16, count);
+    put_le32(out + 24, (uint32_t)crc32(0, out, 24u));
+    /* bytes 28..35 stay zero (36-byte header makes 36 + 16*N ≡ 4 mod 8) */
+}
+
+int import_decode_timed_header(const unsigned char in[IMPORT_TIMED_HEADER_SIZE], uint64_t *count_out)
+{
+    if (memcmp(in, IMPORT_TIMED_MAGIC, 8) != 0)
+        return -1;
+    if (get_le32(in + 8) != IMPORT_TIMED_VERSION || get_le32(in + 12) != IMPORT_TIMED_RECORD_SIZE ||
+        get_le64(in + 28) != 0u)
+        return -1;
+    if (get_le32(in + 24) != (uint32_t)crc32(0, in, 24u))
+        return -1;
+    if (count_out != NULL)
+        *count_out = get_le64(in + 16);
+    return 0;
+}
+
+enum import_result import_row_timed(char *line, size_t length, const struct import_options *options, uint64_t *code,
+                                    int64_t *ts)
 {
     if (length > 0 && line[length - 1] == '\r')
         line[--length] = '\0';
     if (length == 0)
         return IMPORT_BLANK;
 
-    char *lon_text, *lat_text;
-    size_t lon_length, lat_length;
+    char *lon_text, *lat_text, *time_text = NULL;
+    size_t lon_length, lat_length, time_length = 0;
     double lon, lat;
+    int64_t parsed_ts = 0;
+    /* Locate all column spans BEFORE writing any NUL delimiters into `line`. */
     if (find_column(line, length, options->delim, options->lon_col, &lon_text, &lon_length) != 0 ||
         find_column(line, length, options->delim, options->lat_col, &lat_text, &lat_length) != 0)
         return IMPORT_MALFORMED;
-    /* End each field so strtod can't read on into the delimiter (with --delim x, "0x10" is hex). */
+    if (options->time_col != 0 &&
+        find_column(line, length, options->delim, options->time_col, &time_text, &time_length) != 0)
+        return IMPORT_MALFORMED;
+
+    /* End each numeric field so strtod can't read on into the delimiter (with --delim x, "0x10" is hex). */
     lon_text[lon_length] = '\0';
     lat_text[lat_length] = '\0';
     if (import_parse_number(lon_text, lon_length, &lon) != 0 || import_parse_number(lat_text, lat_length, &lat) != 0)
         return IMPORT_MALFORMED;
-    return import_point(lon, lat, code);
+    if (options->time_col != 0 && import_parse_timestamp(time_text, time_length, &parsed_ts) != 0)
+        return IMPORT_MALFORMED;
+
+    enum import_result res = import_point(lon, lat, code);
+    if (res == IMPORT_POINT && ts != NULL)
+        *ts = parsed_ts;
+    return res;
+}
+
+enum import_result import_row(char *line, size_t length, const struct import_options *options, uint64_t *code)
+{
+    return import_row_timed(line, length, options, code, NULL);
 }
 
 struct line_reader {
@@ -302,17 +491,25 @@ static int next_line(struct line_reader *r, char **line, size_t *length)
 static int write_code(FILE *out, uint64_t code)
 {
     unsigned char bytes[8];
-    for (int i = 0; i < 8; i++)
-        bytes[i] = (unsigned char)(code >> (8 * i));
+    put_le64(bytes, code);
+    return fwrite(bytes, 1, sizeof bytes, out) == sizeof bytes ? 0 : -1;
+}
+
+static int write_timed_record(FILE *out, uint64_t code, int64_t ts)
+{
+    unsigned char bytes[16];
+    put_le64(bytes, code);
+    put_le64(bytes + 8, (uint64_t)ts);
     return fwrite(bytes, 1, sizeof bytes, out) == sizeof bytes ? 0 : -1;
 }
 
 /* Counts one classified row or point, and writes a kept point. Returns 0, or -1 on a write error. */
-static int take(enum import_result result, uint64_t code, FILE *out, struct import_counts *counts)
+static int take(enum import_result result, uint64_t code, int has_time, int64_t ts, FILE *out,
+                struct import_counts *counts)
 {
     switch (result) {
     case IMPORT_POINT:
-        if (write_code(out, code) != 0)
+        if (has_time ? write_timed_record(out, code, ts) != 0 : write_code(out, code) != 0)
             return -1;
         counts->imported++;
         break;
@@ -331,23 +528,32 @@ static int take(enum import_result result, uint64_t code, FILE *out, struct impo
     return 0;
 }
 
-/* A polyline row (not blank): malformed unless its column is a whole pair list; then every pair is a point.
- * lonlat has room for IMPORT_MAX_PAIRS pairs. Returns 0, or -1 on a write error. */
+/* A polyline row (not blank): malformed unless its column is a whole pair list (and time_col valid
+ * when configured); then every pair is a point. lonlat has room for IMPORT_MAX_PAIRS pairs. */
 static int polyline_row(const char *line, size_t length, const struct import_options *options, double *lonlat,
                         FILE *out, struct import_counts *counts)
 {
     const char *field;
     size_t field_length;
     long pairs = -1;
+    int64_t ts = 0;
+    int has_time = options->time_col != 0;
+    if (has_time) {
+        const char *tfield = NULL;
+        size_t tlen = 0;
+        if (import_csv_column(line, length, options->delim, options->time_col, &tfield, &tlen) != 0 ||
+            import_parse_timestamp(tfield, tlen, &ts) != 0)
+            return take(IMPORT_MALFORMED, 0, has_time, 0, out, counts);
+    }
     if (import_csv_column(line, length, options->delim, options->polyline_col, &field, &field_length) == 0)
         pairs = import_parse_polyline(field, field_length, lonlat, IMPORT_MAX_PAIRS);
     if (pairs < 0)
-        return take(IMPORT_MALFORMED, 0, out, counts);
+        return take(IMPORT_MALFORMED, 0, has_time, 0, out, counts);
     for (long k = 0; k < pairs; k++) {
         uint64_t code = 0;
         counts->points++;
         enum import_result result = import_point(lonlat[2 * k], lonlat[2 * k + 1], &code); /* sets code first */
-        if (take(result, code, out, counts) != 0)
+        if (take(result, code, has_time, ts, out, counts) != 0)
             return -1;
     }
     return 0;
@@ -409,7 +615,7 @@ static int gpx_stream(FILE *in, FILE *out, struct import_counts *counts)
                 if (gt != NULL && *gt == '>')
                     result = import_gpx_point(buf + at + GPX_TAG_LENGTH, (size_t)(gt - buf) - at - GPX_TAG_LENGTH, &code);
                 counts->rows++;
-                if (take(result, code, out, counts) != 0) {
+                if (take(result, code, 0, 0, out, counts) != 0) {
                     status = -1;
                     break;
                 }
@@ -468,7 +674,7 @@ int import_stream(FILE *in, FILE *out, const struct import_options *options, str
 
         if (got == LINE_TOO_LONG) {
             counts->rows++;
-            status = take(IMPORT_MALFORMED, 0, out, counts);
+            status = take(IMPORT_MALFORMED, 0, options->time_col != 0, 0, out, counts);
         } else if (polyline) {
             if (length > 0 && line[length - 1] == '\r') /* one '\r', as import_row */
                 line[--length] = '\0';
@@ -478,11 +684,12 @@ int import_stream(FILE *in, FILE *out, const struct import_options *options, str
             status = polyline_row(line, length, options, lonlat, out, counts);
         } else {
             uint64_t code = 0;
-            enum import_result result = import_row(line, length, options, &code);
+            int64_t ts = 0;
+            enum import_result result = import_row_timed(line, length, options, &code, &ts);
             if (result == IMPORT_BLANK)
                 continue;
             counts->rows++;
-            status = take(result, code, out, counts);
+            status = take(result, code, options->time_col != 0, ts, out, counts);
         }
         if (status != 0)
             break;

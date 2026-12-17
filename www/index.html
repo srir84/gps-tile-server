@@ -28,6 +28,22 @@
     <label class="row">Base map <input type="checkbox" id="show-base" checked></label>
     <label class="row">Tile borders <input type="checkbox" id="show-borders"></label>
   </section>
+  <section id="time-section" hidden>
+    <div class="section-head">
+      <h2>TIME</h2>
+      <button id="time-reset" class="tool tool-sm" type="button" disabled>Reset</button>
+    </div>
+    <div class="time-row"><span>From</span><b id="time-from-label">–</b></div>
+    <input id="time-from" class="time-slider" type="range" min="0" max="0" step="1" value="0" aria-label="Start time">
+    <div class="time-row"><span>To</span><b id="time-to-label">–</b></div>
+    <input id="time-to" class="time-slider" type="range" min="0" max="0" step="1" value="0" aria-label="End time">
+    <div id="time-presets">
+      <button class="tool tool-sm" type="button" data-preset="all">All</button>
+      <button class="tool tool-sm" type="button" data-preset="first25">First 25%</button>
+      <button class="tool tool-sm" type="button" data-preset="last25">Last 25%</button>
+    </div>
+    <div id="time-meta" class="note"></div>
+  </section>
   <section>
     <h2>POINTS PER PIXEL</h2>
     <div id="legend-bar"></div>

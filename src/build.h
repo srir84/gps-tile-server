@@ -35,12 +35,25 @@ struct build_header {
 enum build_status {
     BUILD_OK,
     BUILD_NO_MEMORY,
-    BUILD_READ_ERROR,    /* reading an input failed */
-    BUILD_BAD_INPUT,     /* an input's size is not a multiple of 8 bytes */
-    BUILD_GPT_INPUT,     /* an input starts with a .gpt header (build_is_gpt): a .gpt given as a .pts */
-    BUILD_TOO_MANY_RUNS, /* more than BUILD_MAX_RUNS chunks */
-    BUILD_TEMP_ERROR,    /* writing or reading the run file failed */
-    BUILD_WRITE_ERROR    /* writing the output failed */
+    BUILD_READ_ERROR,          /* reading an input failed */
+    BUILD_BAD_INPUT,           /* an input's size is not a multiple of 8 bytes */
+    BUILD_GPT_INPUT,           /* an input starts with a .gpt header (build_is_gpt): a .gpt given as a .pts */
+    BUILD_TOO_MANY_RUNS,       /* more than BUILD_MAX_RUNS chunks */
+    BUILD_TEMP_ERROR,          /* writing or reading the run file failed */
+    BUILD_WRITE_ERROR,         /* writing the output failed */
+    BUILD_MIXED_INPUT,         /* timed and untimed .pts inputs mixed in one build */
+    BUILD_BAD_TIME,            /* corrupt timed .pts header, wrong count, or out-of-range timestamp */
+    BUILD_TIME_NEEDS_V2,       /* timed input given with --format v1 */
+    BUILD_TIME_STEP_TOO_SMALL  /* explicit --time-step cannot fit [t_min, t_max] in 16 bits */
+};
+
+struct build_finish_opts {
+    enum build_format format;
+    uint64_t pyr_thresh;           /* 0 selects GPT2_DEFAULT_PYR_THRESH */
+    uint32_t time_step;            /* 0 auto-selects a clean step; > 0 fixes seconds per bucket */
+    uint32_t *min_time_step_out;   /* if non-NULL, receives minimum valid step on BUILD_TIME_STEP_TOO_SMALL */
+    FILE *(*open_tmp)(void *ctx);  /* temp file factory for WM spool & streaming partition */
+    void *tmp_ctx;
 };
 
 struct build;
@@ -49,8 +62,18 @@ struct build;
  * empty file open for reading and writing (the caller closes it). Returns NULL if out of memory. */
 struct build *build_start(size_t chunk_codes, FILE *runs);
 
-/* Adds every code of one .pts stream (little-endian uint64s). */
+/* Adds every code (or timed {code, ts} pair) of one .pts stream.
+ * `mode`: 0 = auto-detect (for pipes), 1 = force untimed legacy 8*N (regular file size % 8 == 0),
+ * 2 = force timed 36 + 16*N (regular file size % 8 == 4). build_add() uses mode 0. */
+enum build_status build_add_mode(struct build *b, FILE *in, int mode);
 enum build_status build_add(struct build *b, FILE *in);
+
+/* 1 if any timed .pts input (empty or non-empty) has been added to `b`, 0 otherwise. */
+int build_is_timed(const struct build *b);
+
+/* Merges the runs into `out` (a new, seekable read-write file) with full v1/v2/time options. */
+enum build_status build_finish_opts(struct build *b, FILE *out, const struct build_finish_opts *opts,
+                                    struct build_header *header, size_t *runs_used);
 
 /* Merges the runs into `out` (a new, seekable read-write file): v1 256-byte header + sorted codes,
  * or v2 .gpt2 (512-byte header + FOR-64 superblocks + sparse pyramid + directory). For v2,

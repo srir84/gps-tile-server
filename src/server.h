@@ -48,6 +48,8 @@ struct route {
     const struct www_file *file; /* ROUTE_FILE */
     struct area_box box;         /* ROUTE_COUNT, ROUTE_EXPORT */
     uint64_t limit;              /* ROUTE_EXPORT: at most this many rows */
+    int has_time;                /* 1 when ?t0=...&t1=... is set on TILE, COUNT or EXPORT */
+    int64_t t0, t1;              /* inclusive closed Unix-second interval [t0, t1] */
 };
 
 struct route server_route(const char *method, const char *target, const struct dataset *datasets, size_t count);
