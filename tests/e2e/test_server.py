@@ -274,12 +274,13 @@ def test_other_ways_to_ask_get_the_same_answer():
 
 
 def test_a_slow_client_cannot_hold_a_connection_slot():
-    """catches: a timeout that restarts with every byte, so 64 clients sending a byte now and then hold every slot and the map stops answering"""
+    """catches: a timeout that restarts with every byte, so 128 clients sending a byte now and then hold every slot and the map stops answering"""
     with tempfile.TemporaryDirectory() as tmp:
         path, _ = datasets_folder(pathlib.Path(tmp))["big"]
         with Server(path, extra=("--timeout", "1")) as server:
-            # 70 clients dripping one byte every 0.3 s: more than the 64 slots, each well inside a per-byte timeout.
-            drips = [socket.create_connection(("127.0.0.1", server.port)) for _ in range(70)]
+            # 136 clients dripping one byte every 0.3 s: more than the 128 slots, each well inside a per-byte timeout.
+            t_connect = time.monotonic()
+            drips = [socket.create_connection(("127.0.0.1", server.port)) for _ in range(136)]
             answered = {}
 
             def normal_request():
@@ -287,10 +288,18 @@ def test_a_slow_client_cannot_hold_a_connection_slot():
                 start = time.monotonic()
                 answered["status"] = server.get("/api/datasets")[0]
                 answered["seconds"] = time.monotonic() - start
-            with concurrent.futures.ThreadPoolExecutor(1) as pool:
+
+            def wait_first_408():
+                drips[0].settimeout(5.0)
+                data = drips[0].recv(4096)
+                return data, time.monotonic() - t_connect
+
+            with concurrent.futures.ThreadPoolExecutor(2) as pool:
                 future = pool.submit(normal_request)
+                f408 = pool.submit(wait_first_408)
                 end = time.monotonic() + 4
-                while time.monotonic() < end and not future.done():
+                # Keep dripping until BOTH the normal request finishes AND drips[0] gets its 408!
+                while time.monotonic() < end and not (future.done() and f408.done()):
                     for d in drips:
                         try:
                             d.send(b"G")
@@ -298,11 +307,12 @@ def test_a_slow_client_cannot_hold_a_connection_slot():
                             pass  # the server closed it: its deadline passed
                     time.sleep(0.3)
                 future.result(timeout=20)
-            first = drips[0].recv(4096)
+                first, first_elapsed = f408.result(timeout=10)
             for d in drips:
                 d.close()
             assert answered["status"] == 200 and answered["seconds"] < 4, answered
             assert first.startswith(b"HTTP/1.1 408 "), first[:80]
+            assert first_elapsed < 2.5, f"408 arrived too late ({first_elapsed:.2f}s): deadline may be resetting"
 
 
 def test_the_server_does_not_grow_with_each_request():
@@ -333,7 +343,7 @@ def test_the_server_does_not_grow_with_each_request():
 
 
 def test_many_requests_in_a_row_are_all_answered():
-    """catches: a connection slot not given back when a connection ends, so the server stops answering after 64 requests (one map session asks for hundreds of tiles)"""
+    """catches: a connection slot not given back when a connection ends, so the server stops answering after 128 requests (one map session asks for hundreds of tiles)"""
     with tempfile.TemporaryDirectory() as tmp:
         sets = datasets_folder(pathlib.Path(tmp))
         path, codes = sets["big"]

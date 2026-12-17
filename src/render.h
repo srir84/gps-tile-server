@@ -1,6 +1,6 @@
 /* render.h: draws one map tile (DESIGN §5.5): counts the points in each of its 256 × 256 pixels, colors
  * each count on a log scale fixed per zoom (the densest pixel in the header = the top color), and
- * encodes the picture as a PNG with zlib. An empty pixel is transparent. */
+ * encodes the picture as an 8-bit indexed PNG (PLTE+tRNS, RGBA fallback above 255 colors). Empty pixels are transparent. */
 #ifndef RENDER_H
 #define RENDER_H
 
@@ -35,8 +35,9 @@ uint64_t render_count(const struct tilefile *tf, unsigned zoom, uint32_t x, uint
  * transparent. */
 void render_color(uint64_t count, uint64_t max, unsigned char rgba[4]);
 
-/* Colors `counts` with render_color and encodes them as an RGBA PNG. Returns 0 with *png (to free) and
- * *size, or -1 if out of memory. */
+/* Colors `counts` with render_color and encodes them as an 8-bit indexed PNG (PLTE + tRNS, automatic
+ * 32-bit RGBA fallback above 255 distinct non-empty colors). Returns 0 with *png (to free) and *size,
+ * or -1 if out of memory. */
 int render_png(const uint64_t counts[RENDER_PIXELS], uint64_t max, unsigned char **png, size_t *size);
 
 /* render_count_checked then render_png with the header's densest pixel at `zoom`. *points = the

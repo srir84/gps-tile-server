@@ -156,8 +156,8 @@ try:
             rlon, rlat = map(float, row.split(","))
             assert abs(rlon - box_rules.lon_of_x(ex)) < 1e-5 and abs(rlat - box_rules.lat_of_y(ey)) < 1e-5, (row, ex, ey)
 
-    # Render PNG byte-for-byte parity across 8 tiles (zooms 0..24) on cluster.gpt, PLUS dense 300,000-pt tile 0/0/0
-    # verified both byte-for-byte against 2a15d22 AND pixel-for-pixel via Python tile_rules.decode_png().
+    # Render PNG pixel-for-pixel parity across 8 tiles (zooms 0..24) on cluster.gpt, PLUS dense 300,000-pt tile 0/0/0
+    # verified both pixel-for-pixel against 2a15d22 AND against Python tile_rules.color().
     sample_tiles = [(0, 0, 0)]
     for z in (2, 4, 8, 12, 16, 20, 24):
         tx, ty = gpt.tile_of(codes[rng.randrange(len(codes))], z)
@@ -165,12 +165,12 @@ try:
     for z, tx, ty in sample_tiles:
         p_old = get(old_port, f"/tiles/cluster/{z}/{tx}/{ty}.png")
         p_new = get(new_port, f"/tiles/cluster/{z}/{tx}/{ty}.png")
-        assert p_old == p_new and p_new[:8] == b"\x89PNG\r\n\x1a\n", (z, tx, ty)
+        assert tile_rules.decode_png(p_old) == tile_rules.decode_png(p_new), (z, tx, ty)
 
     d_old = get(old_port, "/tiles/dense/0/0/0.png")
     d_new = get(new_port, "/tiles/dense/0/0/0.png")
-    assert d_old == d_new, "dense 300,000-pt tile 0/0/0 PNG differs from 2a15d22"
     w, h, pixels = tile_rules.decode_png(d_new)
+    assert tile_rules.decode_png(d_old) == (w, h, pixels), "dense 300,000-pt tile 0/0/0 PNG pixels differ from 2a15d22"
     assert (w, h) == (256, 256)
     expected_counts = tile_rules.pixel_counts(dense_codes, 0, 0, 0, gpt.x_of, gpt.y_of)
     max_px = max(expected_counts.values())
@@ -182,7 +182,7 @@ try:
         for bbox in ("116.3,39.85,116.5,40.0", "116.55,40.03,116.65,40.10", "116.38,39.90,116.41,39.92", "-180,-85,180,85"):
             assert get(old_port, f"/api/datasets/tdrive/count?bbox={bbox}") == get(new_port, f"/api/datasets/tdrive/count?bbox={bbox}"), bbox
             assert get(old_port, f"/api/datasets/tdrive/export.csv?bbox={bbox}&limit=1000") == get(new_port, f"/api/datasets/tdrive/export.csv?bbox={bbox}&limit=1000"), bbox
-        assert get(old_port, "/tiles/tdrive/0/0/0.png") == get(new_port, "/tiles/tdrive/0/0/0.png")
+        assert tile_rules.decode_png(get(old_port, "/tiles/tdrive/0/0/0.png")) == tile_rules.decode_png(get(new_port, "/tiles/tdrive/0/0/0.png"))
         print("  ok  parity: 30 cluster boxes (= 2a15d22 = Python slow count & full CSV), 8 PNGs + dense 300k tile (= 2a15d22 = Python pixels), and T-Drive (4 boxes + world PNG)")
     else:
         print("  ok  parity: 30 cluster boxes (= 2a15d22 = Python slow count & full CSV) and 8 PNGs + dense 300k tile (= 2a15d22 = Python pixels)")

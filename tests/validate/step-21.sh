@@ -124,19 +124,14 @@ browser = importlib.util.module_from_spec(spec_br)
 spec_br.loader.exec_module(browser)
 
 def decode_png_raw(png_bytes):
-    assert png_bytes[:8] == b"\x89PNG\r\n\x1a\n"
-    pos = 8
-    idat = bytearray()
-    while pos < len(png_bytes):
-        length = struct.unpack_from(">I", png_bytes, pos)[0]
-        ctype = png_bytes[pos + 4:pos + 8]
-        data = png_bytes[pos + 8:pos + 8 + length]
-        crc = struct.unpack_from(">I", png_bytes, pos + 8 + length)[0]
-        assert (zlib.crc32(ctype + data) & 0xFFFFFFFF) == crc
-        if ctype == b"IDAT":
-            idat.extend(data)
-        pos += 12 + length
-    return zlib.decompress(bytes(idat))
+    w, h, rows = tile_rules.decode_png(png_bytes)
+    assert (w, h) == (256, 256), (w, h)
+    out = bytearray()
+    for row in rows:
+        out.append(0)
+        for rgba in row:
+            out.extend(rgba)
+    return bytes(out)
 
 def oracle_rgba(pixel_counts, max_pixel_z):
     out = bytearray()

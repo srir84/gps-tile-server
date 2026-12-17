@@ -26,5 +26,7 @@ extern const struct check_case gpt2_cases[];
 extern const size_t gpt2_cases_count;
 extern const struct check_case wm_cases[];
 extern const size_t wm_cases_count;
+extern const struct check_case server_cases[];
+extern const size_t server_cases_count;
 
 #endif

@@ -2,7 +2,7 @@
 # step-13.sh: validates step 13 (DESIGN §12.6): tiles drawn by cutting dense cells are the tiles drawn point by point.
 # The program as it was before this step (the last commit's src/render.c, built apart) and the current one render the
 # same tiles of every .gpt in build/validate/ and data/build/ (at each zoom, the tiles under 16 points spread through
-# the file): every PNG must be the same, byte for byte. Then `gpstiles bench` on Porto (83 million points): p99 under
+# the file): every PNG must match pixel for pixel. Then `gpstiles bench` on Porto (83 million points): p99 under
 # 5 ms at zooms 0–5 (walking every point: 164 ms) and under 50 ms at zooms 0–13. Each dataset is built when its raw
 # files are here, and named when they aren't; SKIPPED without any.
 set -u
@@ -30,9 +30,12 @@ step12=$(git log --format=%H -n 1 --grep='^step 12: ' --extended-regexp) && [ -n
 git show "$step12:src/render.c" > "$old/src/render.c" || fail "can't read step 12's render.c"
 env -u MAKEFLAGS -u MFLAGS make -C "$old" -s all B="$old/build" > /dev/null 2>&1 || fail "the step-12 drawing doesn't build"
 
-python3 -I -B - "$old/build/gpstiles" "$ROOT/build/gpstiles" $gpts <<'PY' || fail "a tile differs (see above)"
-import mmap, os, struct, subprocess, sys, tempfile
-before, now, gpts = sys.argv[1], sys.argv[2], sys.argv[3:]
+python3 -I -B - "$old/build/gpstiles" "$ROOT/build/gpstiles" "$ROOT/tests/oracle/tile_rules.py" $gpts <<'PY' || fail "a tile differs (see above)"
+import importlib.util, mmap, os, struct, subprocess, sys, tempfile
+before, now, tile_rules_path, gpts = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+spec = importlib.util.spec_from_file_location("tile_rules", tile_rules_path)
+tile_rules = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tile_rules)
 compared = 0
 with tempfile.TemporaryDirectory() as tmp:
     for path in gpts:
@@ -51,15 +54,15 @@ with tempfile.TemporaryDirectory() as tmp:
                     x, y = x << 1 | pair & 1, y << 1 | pair >> 1
                 tiles.add((zoom, x, y))
         for zoom, x, y in sorted(tiles):
-            pngs = []
+            decoded = []
             for program in (before, now):
                 out = os.path.join(tmp, "tile.png")
                 r = subprocess.run([program, "render", path, str(zoom), str(x), str(y), "-o", out], capture_output=True)
                 assert r.returncode == 0, (program, r.stderr)
-                pngs.append(open(out, "rb").read())
-            assert pngs[0] == pngs[1], f"{os.path.basename(path)} tile {zoom}/{x}/{y} differs"
+                decoded.append(tile_rules.decode_png(open(out, "rb").read()))
+            assert decoded[0] == decoded[1], f"{os.path.basename(path)} tile {zoom}/{x}/{y} pixels differ"
             compared += 1
-        print(f"  ok  {path.split('/')[-3]}/{os.path.basename(path)}: {len(tiles)} tiles (zoom 0–24) = step 12's point-by-point drawing, byte for byte")
+        print(f"  ok  {path.split('/')[-3]}/{os.path.basename(path)}: {len(tiles)} tiles (zoom 0–24) = step 12's point-by-point drawing, pixel for pixel")
 assert compared > 0
 PY
 

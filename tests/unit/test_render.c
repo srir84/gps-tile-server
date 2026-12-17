@@ -2,6 +2,7 @@
  * points of the log scale, and a PNG taken apart chunk by chunk (CRCs, size, every pixel). */
 #include "suites.h"
 
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <zlib.h>
@@ -108,50 +109,287 @@ static uint32_t be32(const unsigned char *p)
     return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
 }
 
+/* Validates every PNG chunk, CRC, IHDR/PLTE/tRNS/IDAT/IEND ordering, and every decoded RGBA pixel
+ * against render_color(counts[i], max). Checks exact color_type (3 or 6) and, when color_type == 3 and
+ * want_entries > 0, the exact PLTE entry count. */
+static void verify_png_pixels(const unsigned char *png, size_t size, const uint64_t *tile_counts, uint64_t max,
+                              unsigned char want_color_type, unsigned want_entries)
+{
+    static const unsigned char signature[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
+    CHECK(size > 8u + 25u + 12u + 12u && memcmp(png, signature, 8) == 0);
+    if (size <= 8u + 25u + 12u + 12u || memcmp(png, signature, 8) != 0)
+        return;
+
+    size_t at = 8, chunks = 0;
+    unsigned char color_type = 0;
+    int ihdr_ok = 0, plte_ok = 0, trns_ok = 0, idat_ok = 0, iend_ok = 0;
+    unsigned plte_entries = 0;
+    unsigned char plte[3 * 256];
+    unsigned char alpha[256];
+    memset(alpha, 255, sizeof alpha);
+
+    size_t raw_cap = 256u * 1025u;
+    unsigned char *raw = malloc(raw_cap);
+    CHECK(raw != NULL);
+    if (raw == NULL)
+        return;
+    uLongf raw_size = (uLongf)raw_cap;
+
+    int ok = 1;
+    while (ok && at + 12u <= size) {
+        uint32_t length = be32(png + at);
+        const unsigned char *type = png + at + 4, *data = png + at + 8;
+        if (at + 12u + length > size || be32(data + length) != (uint32_t)crc32(0, type, length + 4)) {
+            ok = 0;
+            break;
+        }
+        if (chunks == 0 && memcmp(type, "IHDR", 4) == 0 && length == 13) {
+            color_type = data[9];
+            ihdr_ok = be32(data) == 256 && be32(data + 4) == 256 && data[8] == 8 &&
+                      (color_type == 3 || color_type == 6) && data[10] == 0 && data[11] == 0 && data[12] == 0;
+        } else if (memcmp(type, "PLTE", 4) == 0 && color_type == 3 && chunks == 1 &&
+                   length >= 3 && length <= 768 && (length % 3u) == 0u) {
+            plte_entries = length / 3u;
+            memcpy(plte, data, length);
+            plte_ok = 1;
+        } else if (memcmp(type, "tRNS", 4) == 0 && color_type == 3 && chunks == 2 &&
+                   length >= 1 && length <= plte_entries) {
+            memcpy(alpha, data, length);
+            trns_ok = 1;
+        } else if (memcmp(type, "IDAT", 4) == 0) {
+            uLongf expect_raw = color_type == 3 ? (uLongf)(256u * 257u) : (uLongf)(256u * 1025u);
+            idat_ok = uncompress(raw, &raw_size, data, length) == Z_OK && raw_size == expect_raw;
+        } else if (memcmp(type, "IEND", 4) == 0) {
+            iend_ok = length == 0 && at + 12u == size;
+        } else {
+            ok = 0;
+        }
+        at += 12u + length;
+        chunks++;
+    }
+    CHECK(ok && ihdr_ok && idat_ok && iend_ok);
+    CHECK_EQ_U64(want_color_type, color_type);
+    if (want_color_type == 3) {
+        CHECK(plte_ok && trns_ok && chunks == 5u);
+        if (want_entries > 0)
+            CHECK_EQ_U64(want_entries, plte_entries);
+        CHECK_EQ_U64(0, alpha[0]);
+        for (size_t py = 0; py < 256u; py++) {
+            CHECK_EQ_U64(0, raw[py * 257u]);
+            for (size_t px = 0; px < 256u; px++) {
+                unsigned idx = raw[py * 257u + 1u + px];
+                CHECK(idx < plte_entries);
+                unsigned char got[4] = {plte[3u * idx], plte[3u * idx + 1u], plte[3u * idx + 2u], alpha[idx]};
+                unsigned char want[4];
+                render_color(tile_counts[py * 256u + px], max, want);
+                CHECK(memcmp(got, want, 4) == 0);
+            }
+        }
+    } else {
+        CHECK(chunks == 3u);
+        for (size_t py = 0; py < 256u; py++) {
+            CHECK_EQ_U64(0, raw[py * 1025u]);
+            for (size_t px = 0; px < 256u; px++) {
+                unsigned char want[4];
+                render_color(tile_counts[py * 256u + px], max, want);
+                CHECK(memcmp(raw + py * 1025u + 1u + 4u * px, want, 4) == 0);
+            }
+        }
+    }
+    free(raw);
+}
+
 static void a_png_has_valid_chunks_and_every_pixel(void)
 {
     memset(counts, 0, sizeof counts);
     counts[0] = 1;
     counts[256 + 7] = 50;
     counts[RENDER_PIXELS - 1] = 2500;
+    unsigned char *png = NULL;
+    size_t size = 0;
+    CHECK(render_png(counts, 2500, &png, &size) == 0);
+    verify_png_pixels(png, size, counts, 2500, 3, 4);
+    free(png);
+}
+
+static void indexed_png_covers_empty_single_255_cutoff_and_rgba_fallback(void)
+{
+    unsigned char *png = NULL, *png2 = NULL;
+    size_t size = 0, size2 = 0;
+
+    /* 1. Empty tile -> color_type 3, PLTE 1 entry (0,0,0), tRNS=[0], every pixel transparent. */
+    memset(counts, 0, sizeof counts);
+    CHECK(render_png(counts, 1000, &png, &size) == 0);
+    verify_png_pixels(png, size, counts, 1000, 3, 1);
+    free(png);
+
+    /* 2. Single non-empty color across all 65,536 pixels (no empty pixels) -> index 0 still reserved. */
+    for (size_t i = 0; i < RENDER_PIXELS; i++)
+        counts[i] = 7;
+    CHECK(render_png(counts, 100, &png, &size) == 0);
+    verify_png_pixels(png, size, counts, 100, 3, 2);
+    free(png);
+
+    /* 3. Exact 255 / 256 color cutoff at max=1000: collect first count producing each distinct RGB. */
+    uint64_t distinct_counts[260];
+    uint32_t seen_rgb[260];
+    unsigned found = 0;
+    for (uint64_t v = 1; v <= 1000 && found < 256u; v++) {
+        unsigned char c[4];
+        render_color(v, 1000, c);
+        uint32_t rgb = ((uint32_t)c[0] << 16) | ((uint32_t)c[1] << 8) | (uint32_t)c[2];
+        int dup = 0;
+        for (unsigned k = 0; k < found; k++) {
+            if (seen_rgb[k] == rgb) {
+                dup = 1;
+                break;
+            }
+        }
+        if (!dup) {
+            seen_rgb[found] = rgb;
+            distinct_counts[found++] = v;
+        }
+    }
+    CHECK_EQ_U64(256, found);
+
+    /* 3a. Exactly 255 distinct non-empty colors + empty pixels -> indexed (PLTE length 768 = 256 entries). */
+    memset(counts, 0, sizeof counts);
+    for (unsigned i = 0; i < 255u; i++)
+        counts[i] = distinct_counts[i];
+    CHECK(render_png(counts, 1000, &png, &size) == 0);
+    CHECK(render_png(counts, 1000, &png2, &size2) == 0);
+    CHECK(size == size2 && memcmp(png, png2, size) == 0); /* deterministic raster-order palette */
+    verify_png_pixels(png, size, counts, 1000, 3, 256);
+    free(png);
+    free(png2);
+
+    /* 3b. Exactly 255 distinct non-empty colors with NO empty pixels -> still indexed (256 entries). */
+    for (size_t i = 0; i < RENDER_PIXELS; i++)
+        counts[i] = distinct_counts[i % 255u];
+    CHECK(render_png(counts, 1000, &png, &size) == 0);
+    verify_png_pixels(png, size, counts, 1000, 3, 256);
+    free(png);
+
+    /* 3c. Adding the 256th distinct non-empty color -> automatic 32-bit RGBA fallback (color_type 6). */
+    memset(counts, 0, sizeof counts);
+    for (unsigned i = 0; i < 256u; i++)
+        counts[i] = distinct_counts[i];
+    CHECK(render_png(counts, 1000, &png, &size) == 0);
+    verify_png_pixels(png, size, counts, 1000, 6, 0);
+    free(png);
+
+    /* 4. Counts 1..1000 (TESTING §9): > 255 distinct colors -> automatic RGBA fallback, exact pixels. */
+    memset(counts, 0, sizeof counts);
+    for (size_t i = 0; i < 1000u; i++)
+        counts[i * 17u] = i + 1u;
+    CHECK(render_png(counts, 1000, &png, &size) == 0);
+    verify_png_pixels(png, size, counts, 1000, 6, 0);
+    free(png);
+}
+
+struct mt_render_arg {
+    uint64_t *tile_counts;
+    uint64_t max;
     unsigned char *png;
     size_t size;
-    CHECK(render_png(counts, 2500, &png, &size) == 0);
-    static const unsigned char signature[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
-    int ok = size > 8 + 25 + 12 + 12 && memcmp(png, signature, 8) == 0;
-    /* Chunks: IHDR (13 bytes), IDAT, IEND (0 bytes), each with a CRC over its type and data. */
-    size_t at = 8, chunks = 0;
-    unsigned char *pixels = malloc(256 * 1025);
-    uLongf pixels_size = 256 * 1025;
-    int ihdr_ok = 0, idat_ok = 0, iend_ok = 0;
-    while (ok && pixels != NULL && at + 12 <= size) {
-        uint32_t length = be32(png + at);
-        const unsigned char *type = png + at + 4, *data = png + at + 8;
-        if (at + 12 + length > size || be32(data + length) != (uint32_t)crc32(0, type, length + 4)) {
-            ok = 0;
+    int rc;
+};
+
+static void *mt_render_worker(void *arg)
+{
+    struct mt_render_arg *a = arg;
+    a->rc = render_png(a->tile_counts, a->max, &a->png, &a->size);
+    return NULL;
+}
+
+static void indexed_png_memo_handles_collisions_64bit_counts_extremes_and_threads(void)
+{
+    unsigned char *png = NULL;
+    size_t size = 0;
+
+    /* 1. 65,536 distinct counts (1..65,536) force 64 collisions per 1,024-slot memo bucket. */
+    for (size_t i = 0; i < RENDER_PIXELS; i++)
+        counts[i] = (uint64_t)i + 1u;
+    CHECK(render_png(counts, RENDER_PIXELS, &png, &size) == 0);
+    verify_png_pixels(png, size, counts, RENDER_PIXELS, 6, 0);
+    free(png);
+
+    /* 2. 64-bit counts that share low 32 bits (1 vs (1<<32)+1) must never alias in memo. */
+    memset(counts, 0, sizeof counts);
+    counts[0] = 1u;
+    counts[1] = (UINT64_C(1) << 32) + 1u;
+    counts[2] = UINT64_C(1) << 40;
+    CHECK(render_png(counts, UINT64_C(1) << 40, &png, &size) == 0);
+    verify_png_pixels(png, size, counts, UINT64_C(1) << 40, 3, 4);
+    free(png);
+
+    /* 3. UINT64_MAX, max=0, max=1, and count > max clamping. */
+    memset(counts, 0, sizeof counts);
+    counts[10] = UINT64_MAX;
+    CHECK(render_png(counts, UINT64_MAX, &png, &size) == 0);
+    verify_png_pixels(png, size, counts, UINT64_MAX, 3, 2);
+    free(png);
+
+    memset(counts, 0, sizeof counts);
+    counts[0] = 1;
+    counts[1] = 5;
+    counts[2] = UINT64_C(1) << 40;
+    CHECK(render_png(counts, 0, &png, &size) == 0);
+    verify_png_pixels(png, size, counts, 0, 3, 2);
+    free(png);
+    CHECK(render_png(counts, 1, &png, &size) == 0);
+    verify_png_pixels(png, size, counts, 1, 3, 2);
+    free(png);
+    CHECK(render_png(counts, 10, &png, &size) == 0);
+    verify_png_pixels(png, size, counts, 10, 3, 4);
+    free(png);
+
+    /* 4. Reentrancy: 8 concurrent pthreads rendering mixed indexed + RGBA tiles match single-threaded bytes. */
+    struct mt_render_arg args[8];
+    pthread_t threads[8];
+    memset(args, 0, sizeof args);
+    int alloc_ok = 1;
+    for (int t = 0; t < 8; t++) {
+        args[t].tile_counts = calloc(RENDER_PIXELS, sizeof(uint64_t));
+        if (args[t].tile_counts == NULL) {
+            alloc_ok = 0;
             break;
         }
-        if (chunks == 0 && memcmp(type, "IHDR", 4) == 0 && length == 13)
-            ihdr_ok = be32(data) == 256 && be32(data + 4) == 256 && data[8] == 8 && data[9] == 6 && data[10] == 0 &&
-                      data[11] == 0 && data[12] == 0;
-        if (memcmp(type, "IDAT", 4) == 0)
-            idat_ok = uncompress(pixels, &pixels_size, data, length) == Z_OK && pixels_size == 256 * 1025;
-        if (memcmp(type, "IEND", 4) == 0)
-            iend_ok = length == 0 && at + 12 == size;
-        at += 12 + length;
-        chunks++;
-    }
-    free(png);
-    CHECK(ok && ihdr_ok && idat_ok && iend_ok && chunks == 3);
-    for (size_t py = 0; py < 256; py++) {
-        CHECK_EQ_U64(0, pixels[py * 1025]); /* row filter: none */
-        for (size_t px = 0; px < 256; px++) {
-            unsigned char want[4];
-            render_color(counts[py * 256 + px], 2500, want);
-            CHECK(memcmp(pixels + py * 1025 + 1 + 4 * px, want, 4) == 0);
+        args[t].max = t % 2 == 0 ? 500u : 1000u;
+        args[t].rc = -1;
+        if (t % 2 == 0) {
+            for (size_t i = 0; i < 200u; i++)
+                args[t].tile_counts[i * 100u + (size_t)t] = (i % 50u) + 1u;
+        } else {
+            for (size_t i = 0; i < 1000u; i++)
+                args[t].tile_counts[i * 19u + (size_t)t] = i + 1u;
         }
     }
-    free(pixels);
+    int started = 0;
+    if (alloc_ok) {
+        for (; started < 8; started++) {
+            if (pthread_create(&threads[started], NULL, mt_render_worker, &args[started]) != 0)
+                break;
+        }
+    }
+    for (int t = 0; t < started; t++)
+        pthread_join(threads[t], NULL);
+    int all_started = alloc_ok && started == 8;
+    for (int t = 0; t < 8; t++) {
+        if (all_started) {
+            CHECK(args[t].rc == 0 && args[t].png != NULL);
+            if (args[t].rc == 0 && args[t].png != NULL) {
+                unsigned char *ref = NULL;
+                size_t ref_sz = 0;
+                CHECK(render_png(args[t].tile_counts, args[t].max, &ref, &ref_sz) == 0);
+                CHECK(args[t].size == ref_sz && memcmp(args[t].png, ref, ref_sz) == 0);
+                free(ref);
+            }
+        }
+        free(args[t].png);
+        free(args[t].tile_counts);
+    }
+    CHECK(all_started);
 }
 
 /* The pixel counts by walking every point of the tile: what render_count gave before step 13. */
@@ -281,8 +519,14 @@ const struct check_case render_cases[] = {
      "a linear scale, stops out of order, halves rounded to even, an empty pixel drawn opaque, log(0) for a max of 0 or 1, counts cut to 32 bits, or a tile outside the world drawn",
      colors_follow_the_log_scale},
     {"a_png_has_valid_chunks_and_every_pixel",
-     "a wrong CRC, chunk length or IHDR field (browsers reject the tile), or pixels shifted by the row filter byte",
+     "a wrong CRC, chunk length or IHDR/PLTE/tRNS field (browsers reject the tile), or pixels shifted by the row filter byte",
      a_png_has_valid_chunks_and_every_pixel},
+    {"indexed_png_covers_empty_single_255_cutoff_and_rgba_fallback",
+     "missing tRNS transparency on empty tiles, index-0 reservation bug, off-by-one at the 255/256 color cutoff, broken RGBA fallback above 255 colors, or non-deterministic palette order (step 22)",
+     indexed_png_covers_empty_single_255_cutoff_and_rgba_fallback},
+    {"indexed_png_memo_handles_collisions_64bit_counts_extremes_and_threads",
+     "stale memo hit on hash collision, 64-bit count truncated to 32 bits in memo key, max=0/1 or overflow clamping bug, or static-state race across worker threads (step 22)",
+     indexed_png_memo_handles_collisions_64bit_counts_extremes_and_threads},
     {"dense_tiles_count_the_same_as_walking_every_point",
      "a dense tile's quarters cut at the wrong code (points in the wrong pixel), a pixel counted twice or lost, or a cell's slice found past its end (step 13)",
      dense_tiles_count_the_same_as_walking_every_point},

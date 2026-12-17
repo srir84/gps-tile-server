@@ -54,7 +54,7 @@ One sort serves every zoom: the world is the whole file, each zoom-1 quarter a s
 | Counting dense squares by quarters (an implicit quadtree over the sorted file) | Zoomed-out tiles don't walk every point | Porto's world tile: 164 ms point by point → 0.6 ms |
 | Streaming import | Archives read through pipes, never unpacked | 848,059 GPX files in a 22 GB `tar.xz`: 27 min |
 | Exact counts | Every point is counted, none sampled; positions are stored to about 1 cm | box counts match independent tools |
-| Small and strict | C11, zlib only, `-Wall -Wextra -Wconversion -Werror`, ASan + UBSan | 3,700 lines of C, 300 KB binary |
+| Small and strict | C11, zlib only, `-Wall -Wextra -Wconversion -Werror`, ASan + UBSan | ~13,100 lines of C (v1 + v2 `.gpt2` + WM + server), single binary |
 
 ### Compared with tools you may know
 
@@ -185,7 +185,7 @@ Too many files for one command line: run from inside their folder, or import in 
 
 ### HTTP API
 
-Read-only. A dataset's id is its file name without `.gpt` or `.gpt2` (1 to 32 of `a-z 0-9 - _`). A box is `bbox=west,south,east,north` in degrees, edges included; it can't cross the 180° line (the map page splits such a box in two). For timed `.gpt2` datasets, timestamps are quantized down to `time_step`-second buckets from `time_min` (≤ 65,536 buckets; pass `--time-step 1` for exact seconds on spans up to 65,535 s), and `t0`/`t1` matches closed intervals over bucket start times `time_min + b × time_step ∈ [t0, t1]`.
+Read-only over HTTP/1.1 with persistent keep-alive connections, fixed tile/API and isolated CSV export worker pools (`503` with `Retry-After: 1` if exports saturate), and strong `ETag` / `Cache-Control: private, no-cache` (`If-None-Match` → `304`). A dataset's id is its file name without `.gpt` or `.gpt2` (1 to 32 of `a-z 0-9 - _`). A box is `bbox=west,south,east,north` in degrees, edges included; it can't cross the 180° line (the map page splits such a box in two). For timed `.gpt2` datasets, timestamps are quantized down to `time_step`-second buckets from `time_min` (≤ 65,536 buckets; pass `--time-step 1` for exact seconds on spans up to 65,535 s), and `t0`/`t1` matches closed intervals over bucket start times `time_min + b × time_step ∈ [t0, t1]`.
 
 | Request | Returns |
 |---|---|
@@ -251,7 +251,7 @@ AGENTS.md   instructions for the coding agents (CLAUDE.md and .claude/ point Cla
 - **Optional quantized time index in `.gpt2` only.** v1 `.gpt` files hold places only; timed `.gpt2` files embed a ≤ 16-bit Wavelet-Matrix time index (`--time-col`, `?t0=&t1=`, browser Time Slider) matching quantized bucket start times `time_min + b × time_step ∈ [t0, t1]` (exact to the second when `time_step = 1`, spans up to 65,535 s).
 - **Only (0, 0) is skipped.** Points at exactly latitude 0 or longitude 0 are kept, so a source's junk zeros show as faint lines along the equator and the Greenwich meridian (visible in the world image).
 - **Local by default.** It listens on 127.0.0.1, read-only, no logins: not built for the open internet.
-- **IPv4 only, no keep-alive.** One IPv4 address; every answer closes its connection (`Connection: close`).
+- **IPv4 only.** Listens on one IPv4 address (no IPv6 bind or TLS).
 - **The `.gpt` file is trusted.** Opening one checks its header, version, size and stats, not that the points are sorted: a foreign or hand-edited file can give wrong counts (never a read outside the file).
 - **Don't overwrite a served `.gpt` in place.** The server memory-maps it, and a file shrunk under it can crash the server (SIGBUS on Linux; macOS kept serving in a test). Write the new file beside it, `mv` it over, restart.
 - **GPX comments aren't skipped.** A `<trkpt>` inside an XML comment or CDATA counts as a point (GPS loggers and OpenStreetMap write neither).

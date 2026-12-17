@@ -92,7 +92,7 @@ flowchart LR
 | Raw dataset | Text (CSV/TSV/GPX) | Varies |
 | `.pts` | Flat array of 8-byte Z-order codes, unsorted | 8 bytes × points |
 | `.gpt` | 256-byte header + sorted 8-byte codes | 8 bytes × points + 256 |
-| Tile | PNG, 256 × 256 RGBA | Small (mostly empty pixels compress well) |
+| Tile | PNG, 256 × 256 indexed (`PLTE`+`tRNS`, RGBA fallback > 255 colors) | Small (mostly empty pixels compress well) |
 
 ---
 
@@ -146,6 +146,7 @@ flowchart LR
 - Color scale fixed per zoom level (stored in the header) → same density = same color on every tile
 - Counting: a pixel is itself a slice of the sorted file, and so is every square of pixels. A dense square is cut into its 4 quarters by binary search, down to single pixels, whose count is their slice's length; a sparse one (at most 4 points a pixel) is walked point by point. So a tile's time grows with the pixels its points fill, not with the points: Porto's zoom-0 tile (83 million points in a few pixels) takes 0.6 ms, not 164 ms; a tile with every one of its 65,536 pixels dense, the worst case, about 20 ms (22 ms measured for 40 million evenly spread points, against 81 ms point by point). The pictures are the same as point by point
 - Empty pixel = transparent
+- PNG encoding (step 22): 8-bit indexed palette (`PLTE` + 1-byte `tRNS=[0]` for transparent index 0, raster-order palette, per-thread 1,024-entry 64-bit count memo directly caching `render_color` plus reusable zlib `deflateReset` stream) when a tile has ≤ 255 distinct non-empty colors; automatic 32-bit RGBA (`color_type=6`) fallback above 255 distinct non-empty colors. Decoded RGBA pixels are bit-identical to `render_color()` on both paths
 
 ### 5.6 Counting an area
 
@@ -380,11 +381,13 @@ flowchart TD
 | `GET /` | Map page | 6 |
 | `GET /api/datasets` | JSON: every served dataset with id, count, bounds, start view, and optional `"time":{"min","max","step","bits"}` (omitted when untimed) | 5a, 21 |
 | `GET /api/datasets/{id}` | JSON: one dataset: count, bounds, start view, max zoom, and optional `"time"` | 5a, 21 |
-| `GET /tiles/{id}/{z}/{x}/{y}.png[?t0=S&t1=S]` | 256×256 heat-map tile of dataset `{id}`; header `X-Points` | 5a, 21 |
-| `GET /api/datasets/{id}/count?bbox=w,s,e,n[&t0=S&t1=S]` | JSON: exact count in box (optionally time-filtered) | 7, 21 |
-| `GET /api/datasets/{id}/export.csv?bbox=w,s,e,n[&limit=N][&t0=S&t1=S]` | CSV `lon,lat` rows in the box, at most `limit` (1 to 1,000,000, default 1,000,000); headers `X-Total-Points`, `X-Rows` | 8, 21 |
+| `GET /tiles/{id}/{z}/{x}/{y}.png[?t0=S&t1=S]` | 256×256 heat-map tile of dataset `{id}`; headers `X-Points`, `ETag`, `Cache-Control: private, no-cache` (`304 Not Modified` on matching `If-None-Match`) | 5a, 21, 22 |
+| `GET /api/datasets/{id}/count?bbox=w,s,e,n[&t0=S&t1=S]` | JSON: exact count in box (optionally time-filtered); `ETag`, `Cache-Control: private, no-cache` | 7, 21, 22 |
+| `GET /api/datasets/{id}/export.csv?bbox=w,s,e,n[&limit=N][&t0=S&t1=S]` | CSV `lon,lat` rows in the box, at most `limit` (1 to 1,000,000, default 1,000,000); headers `X-Total-Points`, `X-Rows`, `Cache-Control: no-store`; runs on an isolated 4-worker export pool (+ 4 queued slots; excess returns `503 Service Unavailable` with `Retry-After: 1` so exports never starve tiles) | 8, 21, 22 |
 | Unknown `{id}` | 404 with a short message | 5a |
-| Anything else | 404 / 405 / 400 with a short message | 5a |
+| Anything else | 404 / 405 / 400 / 503 with a short message (`Cache-Control: no-store`) | 5a, 22 |
+
+**HTTP/1.1 connections & caching** (step 22): a single `poll()` reactor manages up to 128 concurrent sockets, reading headers incrementally, writing non-export responses non-blockingly via `writev()` + `TCP_NODELAY`, and dispatching parsed requests to a fixed 8-thread API/tile worker pool and an isolated 4-thread export pool (4 reactor-polled waiting slots with hang-up/timeout detection). Persistent HTTP/1.1 keep-alive connections handle up to 100 requests per socket (except `/export.csv`, which always closes with `Connection: close` and does not pipeline) with a `min(timeout, 2)` s idle close, one optional leading CRLF (RFC 9112 §2.2), pipelined-byte preservation, and strict request-smuggling rejection (`Transfer-Encoding` or duplicate/non-zero `Content-Length` on `GET`/`HEAD` → `400` + close; well-formed unsupported methods like `POST` with body → `405` + `Allow: GET, HEAD` + close). All responses carry `Date`. Cacheable routes (`/`, `www/*`, `/api/datasets*`, `/tiles/*`, `/count`) emit strong 128-bit content-hash `ETag`s and `Cache-Control: private, no-cache`, honoring strict RFC 9110 weak `If-None-Match` (`"*" / #entity-tag`) → `304 Not Modified` only after verifying data integrity (corrupt `.gpt2` / WM reads still return `500` with `Cache-Control: no-store`); `/export.csv` also honors standalone `If-None-Match: *` → `304` (`Cache-Control: no-store`) after box validation.
 
 **Box rule** (count, export, hover and the Python checks all use it)
 
