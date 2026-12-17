@@ -1,0 +1,2095 @@
+{
+  "schema_version": 1,
+  "meta": {
+    "git_sha": "80cb200baf7da06ba3f33d6d69a0c1881b93b29a",
+    "dirty": true,
+    "src_dirty": false,
+    "src_fingerprint": "80cb200baf7d+a5256d8c9e115333",
+    "bench_sha": "bc53670442b4a98b",
+    "host": "Darwin 27.2.0",
+    "arch": "arm64",
+    "docker_version": "29.2.1",
+    "timestamp_utc": "2026-12-17T16:45:43Z",
+    "mode": "time-compare",
+    "caps": [
+      "4g"
+    ],
+    "cpus": 4,
+    "image_digests": {
+      "gpstiles_v2": "sha256:a135329f4f3dac16fbcf8686601fc4d81ca0d874e378a1082cccdadead68fc31",
+      "postgis": "sha256:91a77a232981ed310eaa906a763afd0ab0cd1b02cf02e76e512320216df967b5",
+      "clickhouse_morton": "sha256:666c801aabe54c2a19be800cd569cc30f5d879fc367e11c2be16e684dbe440a9",
+      "clickhouse_time": "sha256:666c801aabe54c2a19be800cd569cc30f5d879fc367e11c2be16e684dbe440a9"
+    },
+    "cold_cache_note": "VM-cold: dataset/DB stored on container-local Linux ext4 Docker volume; before every cold query, DB servers stop cleanly (freeing internal buffers) and evict_check calls posix_fadvise(POSIX_FADV_DONTNEED) + mincore() asserting total_pages > 0 and 0.0% Linux-VM resident. On macOS Docker Desktop, the macOS host may still cache the VM disk image.",
+    "engine_versions": {
+      "clickhouse": "26.11.20.21",
+      "postgresql": "16.16 (Debian 16.16-1.pgdg13+1)",
+      "postgis": "3.7.0"
+    },
+    "reproduce_cmd": "python3 -I -B bench/run.py --mode time-compare --timed-pts data/build/tdrive-timed.pts --gpt2 data/build/tdrive-timed.gpt2 --dataset 'T-Drive 10.1M' --preset tdrive --caps 4g --cpus 4 --warm-repeats 20 --out bench/results/time_tdrive.json --md build/bench/time_tdrive.md",
+    "preset": "tdrive",
+    "warm_repeats": 20,
+    "time_min": 1201959045,
+    "time_max": 1202492355,
+    "time_step": 10,
+    "granule_pruning": {
+      "4g": {
+        "World \u00b7 Full span": {
+          "selected_granules": 1229,
+          "total_granules": 1229
+        },
+        "World \u00b7 1 Day": {
+          "selected_granules": 1229,
+          "total_granules": 1229
+        },
+        "World \u00b7 1 Hour": {
+          "selected_granules": 1229,
+          "total_granules": 1229
+        },
+        "Beijing Ring \u00b7 Full span": {
+          "selected_granules": 950,
+          "total_granules": 1229
+        },
+        "Beijing Ring \u00b7 1 Day": {
+          "selected_granules": 950,
+          "total_granules": 1229
+        },
+        "Beijing Ring \u00b7 1 Hour": {
+          "selected_granules": 950,
+          "total_granules": 1229
+        },
+        "Central Grid \u00b7 Full span": {
+          "selected_granules": 234,
+          "total_granules": 1229
+        },
+        "Central Grid \u00b7 1 Day": {
+          "selected_granules": 234,
+          "total_granules": 1229
+        },
+        "Central Grid \u00b7 1 Hour": {
+          "selected_granules": 234,
+          "total_granules": 1229
+        }
+      }
+    }
+  },
+  "runs": [
+    {
+      "suite": "time_compare",
+      "engine": "gpstiles_v2",
+      "transport": "linux_internal_tcp",
+      "image_digest": "sha256:a135329f4f3dac16fbcf8686601fc4d81ca0d874e378a1082cccdadead68fc31",
+      "dataset": "T-Drive 10.1M (10,064,891 pts)",
+      "query_label": "World \u00b7 Full span",
+      "cap_bytes": 4294967296,
+      "swap_bytes": 0,
+      "disk_bytes": 57598720,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 14063,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 1,
+        "min": 1.3774,
+        "p50": 1.3774,
+        "p95": 1.3774,
+        "p99": 1.3774,
+        "max": 1.3774,
+        "mean": 1.3774,
+        "p99_ci": [
+          1.3774,
+          1.3774
+        ]
+      },
+      "warm_ms": {
+        "n": 20,
+        "min": 0.1225,
+        "p50": 0.1386,
+        "p95": 0.2468,
+        "p99": 0.277,
+        "max": 0.277,
+        "mean": 0.1635,
+        "p99_ci": [
+          0.2375,
+          0.277
+        ]
+      },
+      "memory_peak_bytes": 10870784,
+      "vm_hwm_bytes": 9863168,
+      "rss_anon_bytes": 7790592,
+      "rss_file_bytes": 2072576,
+      "rss_scope": "gpstiles serve PID 1 /proc/1/status",
+      "parity": {
+        "kind": "count",
+        "ok": true,
+        "value": 10064891
+      },
+      "tile_warm_ms": {
+        "n": 20,
+        "min": 0.2925,
+        "p50": 0.377,
+        "p95": 0.6046,
+        "p99": 0.6107,
+        "max": 0.6107,
+        "mean": 0.4056,
+        "p99_ci": [
+          0.5119,
+          0.6107
+        ]
+      }
+    },
+    {
+      "suite": "time_compare",
+      "engine": "gpstiles_v2",
+      "transport": "linux_internal_tcp",
+      "image_digest": "sha256:a135329f4f3dac16fbcf8686601fc4d81ca0d874e378a1082cccdadead68fc31",
+      "dataset": "T-Drive 10.1M (10,064,891 pts)",
+      "query_label": "World \u00b7 1 Day",
+      "cap_bytes": 4294967296,
+      "swap_bytes": 0,
+      "disk_bytes": 57598720,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 14063,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 1,
+        "min": 22.9987,
+        "p50": 22.9987,
+        "p95": 22.9987,
+        "p99": 22.9987,
+        "max": 22.9987,
+        "mean": 22.9987,
+        "p99_ci": [
+          22.9987,
+          22.9987
+        ]
+      },
+      "warm_ms": {
+        "n": 20,
+        "min": 1.892,
+        "p50": 2.1209,
+        "p95": 2.3784,
+        "p99": 2.4394,
+        "max": 2.4394,
+        "mean": 2.1652,
+        "p99_ci": [
+          2.3622,
+          2.4394
+        ]
+      },
+      "memory_peak_bytes": 28135424,
+      "vm_hwm_bytes": 16453632,
+      "rss_anon_bytes": 14249984,
+      "rss_file_bytes": 2203648,
+      "rss_scope": "gpstiles serve PID 1 /proc/1/status",
+      "parity": {
+        "kind": "count",
+        "ok": true,
+        "value": 1603706
+      },
+      "tile_warm_ms": {
+        "n": 20,
+        "min": 5.1362,
+        "p50": 5.8225,
+        "p95": 6.7049,
+        "p99": 7.5792,
+        "max": 7.5792,
+        "mean": 5.8885,
+        "p99_ci": [
+          6.6278,
+          7.5792
+        ]
+      }
+    },
+    {
+      "suite": "time_compare",
+      "engine": "gpstiles_v2",
+      "transport": "linux_internal_tcp",
+      "image_digest": "sha256:a135329f4f3dac16fbcf8686601fc4d81ca0d874e378a1082cccdadead68fc31",
+      "dataset": "T-Drive 10.1M (10,064,891 pts)",
+      "query_label": "World \u00b7 1 Hour",
+      "cap_bytes": 4294967296,
+      "swap_bytes": 0,
+      "disk_bytes": 57598720,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 14063,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 1,
+        "min": 47.1835,
+        "p50": 47.1835,
+        "p95": 47.1835,
+        "p99": 47.1835,
+        "max": 47.1835,
+        "mean": 47.1835,
+        "p99_ci": [
+          47.1835,
+          47.1835
+        ]
+      },
+      "warm_ms": {
+        "n": 20,
+        "min": 2.0948,
+        "p50": 2.2408,
+        "p95": 2.729,
+        "p99": 2.9593,
+        "max": 2.9593,
+        "mean": 2.3178,
+        "p99_ci": [
+          2.4611,
+          2.9593
+        ]
+      },
+      "memory_peak_bytes": 28381184,
+      "vm_hwm_bytes": 19017728,
+      "rss_anon_bytes": 16814080,
+      "rss_file_bytes": 2203648,
+      "rss_scope": "gpstiles serve PID 1 /proc/1/status",
+      "parity": {
+        "kind": "count",
+        "ok": true,
+        "value": 89843
+      },
+      "tile_warm_ms": {
+        "n": 20,
+        "min": 1.7487,
+        "p50": 1.9402,
+        "p95": 2.7985,
+        "p99": 3.3164,
+        "max": 3.3164,
+        "mean": 2.0796,
+        "p99_ci": [
+          2.2924,
+          3.3164
+        ]
+      }
+    },
+    {
+      "suite": "time_compare",
+      "engine": "gpstiles_v2",
+      "transport": "linux_internal_tcp",
+      "image_digest": "sha256:a135329f4f3dac16fbcf8686601fc4d81ca0d874e378a1082cccdadead68fc31",
+      "dataset": "T-Drive 10.1M (10,064,891 pts)",
+      "query_label": "Beijing Ring \u00b7 Full span",
+      "cap_bytes": 4294967296,
+      "swap_bytes": 0,
+      "disk_bytes": 57598720,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 14063,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 1,
+        "min": 11.6473,
+        "p50": 11.6473,
+        "p95": 11.6473,
+        "p99": 11.6473,
+        "max": 11.6473,
+        "mean": 11.6473,
+        "p99_ci": [
+          11.6473,
+          11.6473
+        ]
+      },
+      "warm_ms": {
+        "n": 20,
+        "min": 2.3099,
+        "p50": 2.4019,
+        "p95": 2.5155,
+        "p99": 2.5425,
+        "max": 2.5425,
+        "mean": 2.4106,
+        "p99_ci": [
+          2.5029,
+          2.5425
+        ]
+      },
+      "memory_peak_bytes": 28381184,
+      "vm_hwm_bytes": 20561920,
+      "rss_anon_bytes": 18358272,
+      "rss_file_bytes": 2203648,
+      "rss_scope": "gpstiles serve PID 1 /proc/1/status",
+      "parity": {
+        "kind": "count",
+        "ok": true,
+        "value": 7388907
+      },
+      "tile_warm_ms": {
+        "n": 20,
+        "min": 3.2568,
+        "p50": 3.4077,
+        "p95": 3.5811,
+        "p99": 3.9757,
+        "max": 3.9757,
+        "mean": 3.4368,
+        "p99_ci": [
+          3.5137,
+          3.9757
+        ]
+      }
+    },
+    {
+      "suite": "time_compare",
+      "engine": "gpstiles_v2",
+      "transport": "linux_internal_tcp",
+      "image_digest": "sha256:a135329f4f3dac16fbcf8686601fc4d81ca0d874e378a1082cccdadead68fc31",
+      "dataset": "T-Drive 10.1M (10,064,891 pts)",
+      "query_label": "Beijing Ring \u00b7 1 Day",
+      "cap_bytes": 4294967296,
+      "swap_bytes": 0,
+      "disk_bytes": 57598720,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 14063,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 1,
+        "min": 374.7345,
+        "p50": 374.7345,
+        "p95": 374.7345,
+        "p99": 374.7345,
+        "max": 374.7345,
+        "mean": 374.7345,
+        "p99_ci": [
+          374.7345,
+          374.7345
+        ]
+      },
+      "warm_ms": {
+        "n": 20,
+        "min": 228.9894,
+        "p50": 256.0205,
+        "p95": 273.3585,
+        "p99": 290.921,
+        "max": 290.921,
+        "mean": 255.2279,
+        "p99_ci": [
+          270.1573,
+          290.921
+        ]
+      },
+      "memory_peak_bytes": 54898688,
+      "vm_hwm_bytes": 21413888,
+      "rss_anon_bytes": 19210240,
+      "rss_file_bytes": 2203648,
+      "rss_scope": "gpstiles serve PID 1 /proc/1/status",
+      "parity": {
+        "kind": "count",
+        "ok": true,
+        "value": 1132149
+      },
+      "tile_warm_ms": {
+        "n": 20,
+        "min": 26.8139,
+        "p50": 27.444,
+        "p95": 28.366,
+        "p99": 28.498,
+        "max": 28.498,
+        "mean": 27.5806,
+        "p99_ci": [
+          28.3477,
+          28.498
+        ]
+      }
+    },
+    {
+      "suite": "time_compare",
+      "engine": "gpstiles_v2",
+      "transport": "linux_internal_tcp",
+      "image_digest": "sha256:a135329f4f3dac16fbcf8686601fc4d81ca0d874e378a1082cccdadead68fc31",
+      "dataset": "T-Drive 10.1M (10,064,891 pts)",
+      "query_label": "Beijing Ring \u00b7 1 Hour",
+      "cap_bytes": 4294967296,
+      "swap_bytes": 0,
+      "disk_bytes": 57598720,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 14063,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 1,
+        "min": 301.8903,
+        "p50": 301.8903,
+        "p95": 301.8903,
+        "p99": 301.8903,
+        "max": 301.8903,
+        "mean": 301.8903,
+        "p99_ci": [
+          301.8903,
+          301.8903
+        ]
+      },
+      "warm_ms": {
+        "n": 20,
+        "min": 204.6923,
+        "p50": 217.0616,
+        "p95": 260.6656,
+        "p99": 290.7685,
+        "max": 290.7685,
+        "mean": 225.0753,
+        "p99_ci": [
+          254.5872,
+          290.7685
+        ]
+      },
+      "memory_peak_bytes": 56393728,
+      "vm_hwm_bytes": 23359488,
+      "rss_anon_bytes": 21155840,
+      "rss_file_bytes": 2203648,
+      "rss_scope": "gpstiles serve PID 1 /proc/1/status",
+      "parity": {
+        "kind": "count",
+        "ok": true,
+        "value": 78253
+      },
+      "tile_warm_ms": {
+        "n": 20,
+        "min": 19.9939,
+        "p50": 20.1903,
+        "p95": 20.388,
+        "p99": 20.468,
+        "max": 20.468,
+        "mean": 20.1933,
+        "p99_ci": [
+          20.3427,
+          20.468
+        ]
+      }
+    },
+    {
+      "suite": "time_compare",
+      "engine": "gpstiles_v2",
+      "transport": "linux_internal_tcp",
+      "image_digest": "sha256:a135329f4f3dac16fbcf8686601fc4d81ca0d874e378a1082cccdadead68fc31",
+      "dataset": "T-Drive 10.1M (10,064,891 pts)",
+      "query_label": "Central Grid \u00b7 Full span",
+      "cap_bytes": 4294967296,
+      "swap_bytes": 0,
+      "disk_bytes": 57598720,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 14063,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 1,
+        "min": 11.4552,
+        "p50": 11.4552,
+        "p95": 11.4552,
+        "p99": 11.4552,
+        "max": 11.4552,
+        "mean": 11.4552,
+        "p99_ci": [
+          11.4552,
+          11.4552
+        ]
+      },
+      "warm_ms": {
+        "n": 20,
+        "min": 2.5736,
+        "p50": 2.6649,
+        "p95": 2.7932,
+        "p99": 2.8085,
+        "max": 2.8085,
+        "mean": 2.6727,
+        "p99_ci": [
+          2.7587,
+          2.8085
+        ]
+      },
+      "memory_peak_bytes": 56393728,
+      "vm_hwm_bytes": 23216128,
+      "rss_anon_bytes": 21012480,
+      "rss_file_bytes": 2203648,
+      "rss_scope": "gpstiles serve PID 1 /proc/1/status",
+      "parity": {
+        "kind": "count",
+        "ok": true,
+        "value": 1529625
+      },
+      "tile_warm_ms": {
+        "n": 20,
+        "min": 3.6093,
+        "p50": 3.7577,
+        "p95": 3.891,
+        "p99": 3.9232,
+        "max": 3.9232,
+        "mean": 3.7528,
+        "p99_ci": [
+          3.8647,
+          3.9232
+        ]
+      }
+    },
+    {
+      "suite": "time_compare",
+      "engine": "gpstiles_v2",
+      "transport": "linux_internal_tcp",
+      "image_digest": "sha256:a135329f4f3dac16fbcf8686601fc4d81ca0d874e378a1082cccdadead68fc31",
+      "dataset": "T-Drive 10.1M (10,064,891 pts)",
+      "query_label": "Central Grid \u00b7 1 Day",
+      "cap_bytes": 4294967296,
+      "swap_bytes": 0,
+      "disk_bytes": 57598720,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 14063,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 1,
+        "min": 614.8894,
+        "p50": 614.8894,
+        "p95": 614.8894,
+        "p99": 614.8894,
+        "max": 614.8894,
+        "mean": 614.8894,
+        "p99_ci": [
+          614.8894,
+          614.8894
+        ]
+      },
+      "warm_ms": {
+        "n": 20,
+        "min": 515.6599,
+        "p50": 609.6148,
+        "p95": 614.5964,
+        "p99": 615.1142,
+        "max": 615.1142,
+        "mean": 599.5985,
+        "p99_ci": [
+          614.236,
+          615.1142
+        ]
+      },
+      "memory_peak_bytes": 60096512,
+      "vm_hwm_bytes": 29945856,
+      "rss_anon_bytes": 27258880,
+      "rss_file_bytes": 2203648,
+      "rss_scope": "gpstiles serve PID 1 /proc/1/status",
+      "parity": {
+        "kind": "count",
+        "ok": true,
+        "value": 221696
+      },
+      "tile_warm_ms": {
+        "n": 20,
+        "min": 17.9453,
+        "p50": 18.3091,
+        "p95": 19.0745,
+        "p99": 19.2024,
+        "max": 19.2024,
+        "mean": 18.4322,
+        "p99_ci": [
+          18.9308,
+          19.2024
+        ]
+      }
+    },
+    {
+      "suite": "time_compare",
+      "engine": "gpstiles_v2",
+      "transport": "linux_internal_tcp",
+      "image_digest": "sha256:a135329f4f3dac16fbcf8686601fc4d81ca0d874e378a1082cccdadead68fc31",
+      "dataset": "T-Drive 10.1M (10,064,891 pts)",
+      "query_label": "Central Grid \u00b7 1 Hour",
+      "cap_bytes": 4294967296,
+      "swap_bytes": 0,
+      "disk_bytes": 57598720,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 14063,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 1,
+        "min": 674.5981,
+        "p50": 674.5981,
+        "p95": 674.5981,
+        "p99": 674.5981,
+        "max": 674.5981,
+        "mean": 674.5981,
+        "p99_ci": [
+          674.5981,
+          674.5981
+        ]
+      },
+      "warm_ms": {
+        "n": 20,
+        "min": 486.7998,
+        "p50": 492.1517,
+        "p95": 545.2215,
+        "p99": 571.3024,
+        "max": 571.3024,
+        "mean": 505.5839,
+        "p99_ci": [
+          544.0355,
+          571.3024
+        ]
+      },
+      "memory_peak_bytes": 60096512,
+      "vm_hwm_bytes": 29945856,
+      "rss_anon_bytes": 27381760,
+      "rss_file_bytes": 2203648,
+      "rss_scope": "gpstiles serve PID 1 /proc/1/status",
+      "parity": {
+        "kind": "count",
+        "ok": true,
+        "value": 16861
+      },
+      "tile_warm_ms": {
+        "n": 20,
+        "min": 12.1245,
+        "p50": 12.2593,
+        "p95": 12.9208,
+        "p99": 12.9855,
+        "max": 12.9855,
+        "mean": 12.3581,
+        "p99_ci": [
+          12.8912,
+          12.9855
+        ]
+      }
+    },
+    {
+      "suite": "time_compare",
+      "engine": "clickhouse_morton",
+      "transport": "linux_internal_tcp",
+      "image_digest": "sha256:666c801aabe54c2a19be800cd569cc30f5d879fc367e11c2be16e684dbe440a9",
+      "dataset": "T-Drive 10.1M (10,064,891 pts)",
+      "query_label": "World \u00b7 Full span",
+      "cap_bytes": 4294967296,
+      "swap_bytes": 0,
+      "disk_bytes": 78276803,
+      "ingest_sec": 2.997,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 76446,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 1,
+        "min": 52.7681,
+        "p50": 52.7681,
+        "p95": 52.7681,
+        "p99": 52.7681,
+        "max": 52.7681,
+        "mean": 52.7681,
+        "p99_ci": [
+          52.7681,
+          52.7681
+        ]
+      },
+      "warm_ms": {
+        "n": 20,
+        "min": 44.899,
+        "p50": 45.2334,
+        "p95": 45.643,
+        "p99": 46.0091,
+        "max": 46.0091,
+        "mean": 45.2571,
+        "p99_ci": [
+          45.4129,
+          46.0091
+        ]
+      },
+      "memory_peak_bytes": 549371904,
+      "vm_hwm_bytes": 983482368,
+      "rss_anon_bytes": 487555072,
+      "rss_file_bytes": 495927296,
+      "rss_scope": "all clickhouse processes (1 procs, query-only container)",
+      "parity": {
+        "kind": "count",
+        "ok": true,
+        "value": 10064891
+      },
+      "granule_pruning": {
+        "selected_granules": 1229,
+        "total_granules": 1229
+      }
+    },
+    {
+      "suite": "time_compare",
+      "engine": "clickhouse_morton",
+      "transport": "linux_internal_tcp",
+      "image_digest": "sha256:666c801aabe54c2a19be800cd569cc30f5d879fc367e11c2be16e684dbe440a9",
+      "dataset": "T-Drive 10.1M (10,064,891 pts)",
+      "query_label": "World \u00b7 1 Day",
+      "cap_bytes": 4294967296,
+      "swap_bytes": 0,
+      "disk_bytes": 78276803,
+      "ingest_sec": 2.997,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 76600,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 1,
+        "min": 57.2825,
+        "p50": 57.2825,
+        "p95": 57.2825,
+        "p99": 57.2825,
+        "max": 57.2825,
+        "mean": 57.2825,
+        "p99_ci": [
+          57.2825,
+          57.2825
+        ]
+      },
+      "warm_ms": {
+        "n": 20,
+        "min": 45.8953,
+        "p50": 46.3766,
+        "p95": 48.2657,
+        "p99": 51.209,
+        "max": 51.209,
+        "mean": 46.7437,
+        "p99_ci": [
+          47.2163,
+          51.209
+        ]
+      },
+      "memory_peak_bytes": 560545792,
+      "vm_hwm_bytes": 994324480,
+      "rss_anon_bytes": 498196480,
+      "rss_file_bytes": 496128000,
+      "rss_scope": "all clickhouse processes (1 procs, query-only container)",
+      "parity": {
+        "kind": "count",
+        "ok": true,
+        "value": 1603706
+      },
+      "granule_pruning": {
+        "selected_granules": 1229,
+        "total_granules": 1229
+      }
+    },
+    {
+      "suite": "time_compare",
+      "engine": "clickhouse_morton",
+      "transport": "linux_internal_tcp",
+      "image_digest": "sha256:666c801aabe54c2a19be800cd569cc30f5d879fc367e11c2be16e684dbe440a9",
+      "dataset": "T-Drive 10.1M (10,064,891 pts)",
+      "query_label": "World \u00b7 1 Hour",
+      "cap_bytes": 4294967296,
+      "swap_bytes": 0,
+      "disk_bytes": 78276803,
+      "ingest_sec": 2.997,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 76753,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 1,
+        "min": 53.368,
+        "p50": 53.368,
+        "p95": 53.368,
+        "p99": 53.368,
+        "max": 53.368,
+        "mean": 53.368,
+        "p99_ci": [
+          53.368,
+          53.368
+        ]
+      },
+      "warm_ms": {
+        "n": 20,
+        "min": 44.7467,
+        "p50": 44.9542,
+        "p95": 46.7828,
+        "p99": 46.8917,
+        "max": 46.8917,
+        "mean": 45.2586,
+        "p99_ci": [
+          46.0795,
+          46.8917
+        ]
+      },
+      "memory_peak_bytes": 592809984,
+      "vm_hwm_bytes": 1026908160,
+      "rss_anon_bytes": 528101376,
+      "rss_file_bytes": 498806784,
+      "rss_scope": "all clickhouse processes (1 procs, query-only container)",
+      "parity": {
+        "kind": "count",
+        "ok": true,
+        "value": 89843
+      },
+      "granule_pruning": {
+        "selected_granules": 1229,
+        "total_granules": 1229
+      }
+    },
+    {
+      "suite": "time_compare",
+      "engine": "clickhouse_morton",
+      "transport": "linux_internal_tcp",
+      "image_digest": "sha256:666c801aabe54c2a19be800cd569cc30f5d879fc367e11c2be16e684dbe440a9",
+      "dataset": "T-Drive 10.1M (10,064,891 pts)",
+      "query_label": "Beijing Ring \u00b7 Full span",
+      "cap_bytes": 4294967296,
+      "swap_bytes": 0,
+      "disk_bytes": 78276803,
+      "ingest_sec": 2.997,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 77094,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 1,
+        "min": 108.0009,
+        "p50": 108.0009,
+        "p95": 108.0009,
+        "p99": 108.0009,
+        "max": 108.0009,
+        "mean": 108.0009,
+        "p99_ci": [
+          108.0009,
+          108.0009
+        ]
+      },
+      "warm_ms": {
+        "n": 20,
+        "min": 86.4358,
+        "p50": 86.9751,
+        "p95": 89.1381,
+        "p99": 89.3504,
+        "max": 89.3504,
+        "mean": 87.5498,
+        "p99_ci": [
+          88.975,
+          89.3504
+        ]
+      },
+      "memory_peak_bytes": 660295680,
+      "vm_hwm_bytes": 1065562112,
+      "rss_anon_bytes": 568922112,
+      "rss_file_bytes": 496640000,
+      "rss_scope": "all clickhouse processes (1 procs, query-only container)",
+      "parity": {
+        "kind": "count",
+        "ok": true,
+        "value": 7388907
+      },
+      "granule_pruning": {
+        "selected_granules": 950,
+        "total_granules": 1229
+      }
+    },
+    {
+      "suite": "time_compare",
+      "engine": "clickhouse_morton",
+      "transport": "linux_internal_tcp",
+      "image_digest": "sha256:666c801aabe54c2a19be800cd569cc30f5d879fc367e11c2be16e684dbe440a9",
+      "dataset": "T-Drive 10.1M (10,064,891 pts)",
+      "query_label": "Beijing Ring \u00b7 1 Day",
+      "cap_bytes": 4294967296,
+      "swap_bytes": 0,
+      "disk_bytes": 78276803,
+      "ingest_sec": 2.997,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 77276,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 1,
+        "min": 105.6895,
+        "p50": 105.6895,
+        "p95": 105.6895,
+        "p99": 105.6895,
+        "max": 105.6895,
+        "mean": 105.6895,
+        "p99_ci": [
+          105.6895,
+          105.6895
+        ]
+      },
+      "warm_ms": {
+        "n": 20,
+        "min": 85.9794,
+        "p50": 86.6843,
+        "p95": 89.371,
+        "p99": 92.5614,
+        "max": 92.5614,
+        "mean": 87.4582,
+        "p99_ci": [
+          88.6515,
+          92.5614
+        ]
+      },
+      "memory_peak_bytes": 667836416,
+      "vm_hwm_bytes": 1071583232,
+      "rss_anon_bytes": 575193088,
+      "rss_file_bytes": 496390144,
+      "rss_scope": "all clickhouse processes (1 procs, query-only container)",
+      "parity": {
+        "kind": "count",
+        "ok": true,
+        "value": 1132149
+      },
+      "granule_pruning": {
+        "selected_granules": 950,
+        "total_granules": 1229
+      }
+    },
+    {
+      "suite": "time_compare",
+      "engine": "clickhouse_morton",
+      "transport": "linux_internal_tcp",
+      "image_digest": "sha256:666c801aabe54c2a19be800cd569cc30f5d879fc367e11c2be16e684dbe440a9",
+      "dataset": "T-Drive 10.1M (10,064,891 pts)",
+      "query_label": "Beijing Ring \u00b7 1 Hour",
+      "cap_bytes": 4294967296,
+      "swap_bytes": 0,
+      "disk_bytes": 78276803,
+      "ingest_sec": 2.997,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 77452,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 1,
+        "min": 108.0008,
+        "p50": 108.0008,
+        "p95": 108.0008,
+        "p99": 108.0008,
+        "max": 108.0008,
+        "mean": 108.0008,
+        "p99_ci": [
+          108.0008,
+          108.0008
+        ]
+      },
+      "warm_ms": {
+        "n": 20,
+        "min": 85.7396,
+        "p50": 86.8427,
+        "p95": 89.4141,
+        "p99": 90.337,
+        "max": 90.337,
+        "mean": 87.405,
+        "p99_ci": [
+          89.0281,
+          90.337
+        ]
+      },
+      "memory_peak_bytes": 677933056,
+      "vm_hwm_bytes": 1082368000,
+      "rss_anon_bytes": 585658368,
+      "rss_file_bytes": 496709632,
+      "rss_scope": "all clickhouse processes (1 procs, query-only container)",
+      "parity": {
+        "kind": "count",
+        "ok": true,
+        "value": 78253
+      },
+      "granule_pruning": {
+        "selected_granules": 950,
+        "total_granules": 1229
+      }
+    },
+    {
+      "suite": "time_compare",
+      "engine": "clickhouse_morton",
+      "transport": "linux_internal_tcp",
+      "image_digest": "sha256:666c801aabe54c2a19be800cd569cc30f5d879fc367e11c2be16e684dbe440a9",
+      "dataset": "T-Drive 10.1M (10,064,891 pts)",
+      "query_label": "Central Grid \u00b7 Full span",
+      "cap_bytes": 4294967296,
+      "swap_bytes": 0,
+      "disk_bytes": 78276803,
+      "ingest_sec": 2.997,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 77613,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 1,
+        "min": 31.4941,
+        "p50": 31.4941,
+        "p95": 31.4941,
+        "p99": 31.4941,
+        "max": 31.4941,
+        "mean": 31.4941,
+        "p99_ci": [
+          31.4941,
+          31.4941
+        ]
+      },
+      "warm_ms": {
+        "n": 20,
+        "min": 21.4993,
+        "p50": 22.1822,
+        "p95": 22.668,
+        "p99": 23.2422,
+        "max": 23.2422,
+        "mean": 22.206,
+        "p99_ci": [
+          22.6168,
+          23.2422
+        ]
+      },
+      "memory_peak_bytes": 582733824,
+      "vm_hwm_bytes": 1035173888,
+      "rss_anon_bytes": 538853376,
+      "rss_file_bytes": 496320512,
+      "rss_scope": "all clickhouse processes (1 procs, query-only container)",
+      "parity": {
+        "kind": "count",
+        "ok": true,
+        "value": 1529625
+      },
+      "granule_pruning": {
+        "selected_granules": 234,
+        "total_granules": 1229
+      }
+    },
+    {
+      "suite": "time_compare",
+      "engine": "clickhouse_morton",
+      "transport": "linux_internal_tcp",
+      "image_digest": "sha256:666c801aabe54c2a19be800cd569cc30f5d879fc367e11c2be16e684dbe440a9",
+      "dataset": "T-Drive 10.1M (10,064,891 pts)",
+      "query_label": "Central Grid \u00b7 1 Day",
+      "cap_bytes": 4294967296,
+      "swap_bytes": 0,
+      "disk_bytes": 78276803,
+      "ingest_sec": 2.997,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 77770,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 1,
+        "min": 31.1441,
+        "p50": 31.1441,
+        "p95": 31.1441,
+        "p99": 31.1441,
+        "max": 31.1441,
+        "mean": 31.1441,
+        "p99_ci": [
+          31.1441,
+          31.1441
+        ]
+      },
+      "warm_ms": {
+        "n": 20,
+        "min": 21.3407,
+        "p50": 21.6761,
+        "p95": 21.8773,
+        "p99": 22.1133,
+        "max": 22.1133,
+        "mean": 21.6577,
+        "p99_ci": [
+          21.8222,
+          22.1133
+        ]
+      },
+      "memory_peak_bytes": 649146368,
+      "vm_hwm_bytes": 1100492800,
+      "rss_anon_bytes": 601702400,
+      "rss_file_bytes": 498790400,
+      "rss_scope": "all clickhouse processes (1 procs, query-only container)",
+      "parity": {
+        "kind": "count",
+        "ok": true,
+        "value": 221696
+      },
+      "granule_pruning": {
+        "selected_granules": 234,
+        "total_granules": 1229
+      }
+    },
+    {
+      "suite": "time_compare",
+      "engine": "clickhouse_morton",
+      "transport": "linux_internal_tcp",
+      "image_digest": "sha256:666c801aabe54c2a19be800cd569cc30f5d879fc367e11c2be16e684dbe440a9",
+      "dataset": "T-Drive 10.1M (10,064,891 pts)",
+      "query_label": "Central Grid \u00b7 1 Hour",
+      "cap_bytes": 4294967296,
+      "swap_bytes": 0,
+      "disk_bytes": 78276803,
+      "ingest_sec": 2.997,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 78233,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 1,
+        "min": 31.9677,
+        "p50": 31.9677,
+        "p95": 31.9677,
+        "p99": 31.9677,
+        "max": 31.9677,
+        "mean": 31.9677,
+        "p99_ci": [
+          31.9677,
+          31.9677
+        ]
+      },
+      "warm_ms": {
+        "n": 20,
+        "min": 20.9934,
+        "p50": 21.2204,
+        "p95": 21.4903,
+        "p99": 21.5639,
+        "max": 21.5639,
+        "mean": 21.2446,
+        "p99_ci": [
+          21.4742,
+          21.5639
+        ]
+      },
+      "memory_peak_bytes": 594137088,
+      "vm_hwm_bytes": 1044484096,
+      "rss_anon_bytes": 548335616,
+      "rss_file_bytes": 496148480,
+      "rss_scope": "all clickhouse processes (1 procs, query-only container)",
+      "parity": {
+        "kind": "count",
+        "ok": true,
+        "value": 16861
+      },
+      "granule_pruning": {
+        "selected_granules": 234,
+        "total_granules": 1229
+      }
+    },
+    {
+      "suite": "time_compare",
+      "engine": "clickhouse_time",
+      "transport": "linux_internal_tcp",
+      "image_digest": "sha256:666c801aabe54c2a19be800cd569cc30f5d879fc367e11c2be16e684dbe440a9",
+      "dataset": "T-Drive 10.1M (10,064,891 pts)",
+      "query_label": "World \u00b7 Full span",
+      "cap_bytes": 4294967296,
+      "swap_bytes": 0,
+      "disk_bytes": 124889207,
+      "ingest_sec": 3.071,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 91029,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 1,
+        "min": 27.0489,
+        "p50": 27.0489,
+        "p95": 27.0489,
+        "p99": 27.0489,
+        "max": 27.0489,
+        "mean": 27.0489,
+        "p99_ci": [
+          27.0489,
+          27.0489
+        ]
+      },
+      "warm_ms": {
+        "n": 20,
+        "min": 20.9582,
+        "p50": 21.6036,
+        "p95": 22.4212,
+        "p99": 22.4367,
+        "max": 22.4367,
+        "mean": 21.7143,
+        "p99_ci": [
+          22.3851,
+          22.4367
+        ]
+      },
+      "memory_peak_bytes": 534769664,
+      "vm_hwm_bytes": 977899520,
+      "rss_anon_bytes": 482496512,
+      "rss_file_bytes": 495403008,
+      "rss_scope": "all clickhouse processes (1 procs, query-only container)",
+      "parity": {
+        "kind": "count",
+        "ok": true,
+        "value": 10064891
+      }
+    },
+    {
+      "suite": "time_compare",
+      "engine": "clickhouse_time",
+      "transport": "linux_internal_tcp",
+      "image_digest": "sha256:666c801aabe54c2a19be800cd569cc30f5d879fc367e11c2be16e684dbe440a9",
+      "dataset": "T-Drive 10.1M (10,064,891 pts)",
+      "query_label": "World \u00b7 1 Day",
+      "cap_bytes": 4294967296,
+      "swap_bytes": 0,
+      "disk_bytes": 124889207,
+      "ingest_sec": 3.071,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 91182,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 1,
+        "min": 9.373,
+        "p50": 9.373,
+        "p95": 9.373,
+        "p99": 9.373,
+        "max": 9.373,
+        "mean": 9.373,
+        "p99_ci": [
+          9.373,
+          9.373
+        ]
+      },
+      "warm_ms": {
+        "n": 20,
+        "min": 4.8994,
+        "p50": 5.1359,
+        "p95": 5.6089,
+        "p99": 5.7457,
+        "max": 5.7457,
+        "mean": 5.2054,
+        "p99_ci": [
+          5.4503,
+          5.7457
+        ]
+      },
+      "memory_peak_bytes": 516251648,
+      "vm_hwm_bytes": 985628672,
+      "rss_anon_bytes": 489361408,
+      "rss_file_bytes": 496267264,
+      "rss_scope": "all clickhouse processes (1 procs, query-only container)",
+      "parity": {
+        "kind": "count",
+        "ok": true,
+        "value": 1603706
+      }
+    },
+    {
+      "suite": "time_compare",
+      "engine": "clickhouse_time",
+      "transport": "linux_internal_tcp",
+      "image_digest": "sha256:666c801aabe54c2a19be800cd569cc30f5d879fc367e11c2be16e684dbe440a9",
+      "dataset": "T-Drive 10.1M (10,064,891 pts)",
+      "query_label": "World \u00b7 1 Hour",
+      "cap_bytes": 4294967296,
+      "swap_bytes": 0,
+      "disk_bytes": 124889207,
+      "ingest_sec": 3.071,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 91322,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 1,
+        "min": 5.2952,
+        "p50": 5.2952,
+        "p95": 5.2952,
+        "p99": 5.2952,
+        "max": 5.2952,
+        "mean": 5.2952,
+        "p99_ci": [
+          5.2952,
+          5.2952
+        ]
+      },
+      "warm_ms": {
+        "n": 20,
+        "min": 1.7813,
+        "p50": 1.9523,
+        "p95": 2.1634,
+        "p99": 2.1775,
+        "max": 2.1775,
+        "mean": 1.9771,
+        "p99_ci": [
+          2.1137,
+          2.1775
+        ]
+      },
+      "memory_peak_bytes": 540319744,
+      "vm_hwm_bytes": 1014652928,
+      "rss_anon_bytes": 516587520,
+      "rss_file_bytes": 498065408,
+      "rss_scope": "all clickhouse processes (1 procs, query-only container)",
+      "parity": {
+        "kind": "count",
+        "ok": true,
+        "value": 89843
+      }
+    },
+    {
+      "suite": "time_compare",
+      "engine": "clickhouse_time",
+      "transport": "linux_internal_tcp",
+      "image_digest": "sha256:666c801aabe54c2a19be800cd569cc30f5d879fc367e11c2be16e684dbe440a9",
+      "dataset": "T-Drive 10.1M (10,064,891 pts)",
+      "query_label": "Beijing Ring \u00b7 Full span",
+      "cap_bytes": 4294967296,
+      "swap_bytes": 0,
+      "disk_bytes": 124889207,
+      "ingest_sec": 3.071,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 91631,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 1,
+        "min": 46.6388,
+        "p50": 46.6388,
+        "p95": 46.6388,
+        "p99": 46.6388,
+        "max": 46.6388,
+        "mean": 46.6388,
+        "p99_ci": [
+          46.6388,
+          46.6388
+        ]
+      },
+      "warm_ms": {
+        "n": 20,
+        "min": 37.3913,
+        "p50": 37.7905,
+        "p95": 39.2311,
+        "p99": 39.7715,
+        "max": 39.7715,
+        "mean": 38.3012,
+        "p99_ci": [
+          39.2311,
+          39.7715
+        ]
+      },
+      "memory_peak_bytes": 580386816,
+      "vm_hwm_bytes": 992059392,
+      "rss_anon_bytes": 495419392,
+      "rss_file_bytes": 496640000,
+      "rss_scope": "all clickhouse processes (1 procs, query-only container)",
+      "parity": {
+        "kind": "count",
+        "ok": true,
+        "value": 7388907
+      }
+    },
+    {
+      "suite": "time_compare",
+      "engine": "clickhouse_time",
+      "transport": "linux_internal_tcp",
+      "image_digest": "sha256:666c801aabe54c2a19be800cd569cc30f5d879fc367e11c2be16e684dbe440a9",
+      "dataset": "T-Drive 10.1M (10,064,891 pts)",
+      "query_label": "Beijing Ring \u00b7 1 Day",
+      "cap_bytes": 4294967296,
+      "swap_bytes": 0,
+      "disk_bytes": 124889207,
+      "ingest_sec": 3.071,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 91811,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 1,
+        "min": 13.3433,
+        "p50": 13.3433,
+        "p95": 13.3433,
+        "p99": 13.3433,
+        "max": 13.3433,
+        "mean": 13.3433,
+        "p99_ci": [
+          13.3433,
+          13.3433
+        ]
+      },
+      "warm_ms": {
+        "n": 20,
+        "min": 7.2645,
+        "p50": 7.4707,
+        "p95": 7.8477,
+        "p99": 7.849,
+        "max": 7.849,
+        "mean": 7.5109,
+        "p99_ci": [
+          7.7505,
+          7.849
+        ]
+      },
+      "memory_peak_bytes": 550797312,
+      "vm_hwm_bytes": 1011875840,
+      "rss_anon_bytes": 516218880,
+      "rss_file_bytes": 495656960,
+      "rss_scope": "all clickhouse processes (1 procs, query-only container)",
+      "parity": {
+        "kind": "count",
+        "ok": true,
+        "value": 1132149
+      }
+    },
+    {
+      "suite": "time_compare",
+      "engine": "clickhouse_time",
+      "transport": "linux_internal_tcp",
+      "image_digest": "sha256:666c801aabe54c2a19be800cd569cc30f5d879fc367e11c2be16e684dbe440a9",
+      "dataset": "T-Drive 10.1M (10,064,891 pts)",
+      "query_label": "Beijing Ring \u00b7 1 Hour",
+      "cap_bytes": 4294967296,
+      "swap_bytes": 0,
+      "disk_bytes": 124889207,
+      "ingest_sec": 3.071,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 91974,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 1,
+        "min": 5.6585,
+        "p50": 5.6585,
+        "p95": 5.6585,
+        "p99": 5.6585,
+        "max": 5.6585,
+        "mean": 5.6585,
+        "p99_ci": [
+          5.6585,
+          5.6585
+        ]
+      },
+      "warm_ms": {
+        "n": 20,
+        "min": 2.1348,
+        "p50": 2.3255,
+        "p95": 2.633,
+        "p99": 2.7167,
+        "max": 2.7167,
+        "mean": 2.3734,
+        "p99_ci": [
+          2.6107,
+          2.7167
+        ]
+      },
+      "memory_peak_bytes": 508174336,
+      "vm_hwm_bytes": 978743296,
+      "rss_anon_bytes": 484216832,
+      "rss_file_bytes": 494526464,
+      "rss_scope": "all clickhouse processes (1 procs, query-only container)",
+      "parity": {
+        "kind": "count",
+        "ok": true,
+        "value": 78253
+      }
+    },
+    {
+      "suite": "time_compare",
+      "engine": "clickhouse_time",
+      "transport": "linux_internal_tcp",
+      "image_digest": "sha256:666c801aabe54c2a19be800cd569cc30f5d879fc367e11c2be16e684dbe440a9",
+      "dataset": "T-Drive 10.1M (10,064,891 pts)",
+      "query_label": "Central Grid \u00b7 Full span",
+      "cap_bytes": 4294967296,
+      "swap_bytes": 0,
+      "disk_bytes": 124889207,
+      "ingest_sec": 3.071,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 92125,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 1,
+        "min": 51.4898,
+        "p50": 51.4898,
+        "p95": 51.4898,
+        "p99": 51.4898,
+        "max": 51.4898,
+        "mean": 51.4898,
+        "p99_ci": [
+          51.4898,
+          51.4898
+        ]
+      },
+      "warm_ms": {
+        "n": 20,
+        "min": 37.855,
+        "p50": 38.1752,
+        "p95": 38.502,
+        "p99": 38.6399,
+        "max": 38.6399,
+        "mean": 38.1769,
+        "p99_ci": [
+          38.3641,
+          38.6399
+        ]
+      },
+      "memory_peak_bytes": 610897920,
+      "vm_hwm_bytes": 1021014016,
+      "rss_anon_bytes": 524750848,
+      "rss_file_bytes": 496263168,
+      "rss_scope": "all clickhouse processes (1 procs, query-only container)",
+      "parity": {
+        "kind": "count",
+        "ok": true,
+        "value": 1529625
+      }
+    },
+    {
+      "suite": "time_compare",
+      "engine": "clickhouse_time",
+      "transport": "linux_internal_tcp",
+      "image_digest": "sha256:666c801aabe54c2a19be800cd569cc30f5d879fc367e11c2be16e684dbe440a9",
+      "dataset": "T-Drive 10.1M (10,064,891 pts)",
+      "query_label": "Central Grid \u00b7 1 Day",
+      "cap_bytes": 4294967296,
+      "swap_bytes": 0,
+      "disk_bytes": 124889207,
+      "ingest_sec": 3.071,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 92295,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 1,
+        "min": 14.1915,
+        "p50": 14.1915,
+        "p95": 14.1915,
+        "p99": 14.1915,
+        "max": 14.1915,
+        "mean": 14.1915,
+        "p99_ci": [
+          14.1915,
+          14.1915
+        ]
+      },
+      "warm_ms": {
+        "n": 20,
+        "min": 7.3396,
+        "p50": 7.5343,
+        "p95": 8.2728,
+        "p99": 8.4333,
+        "max": 8.4333,
+        "mean": 7.6723,
+        "p99_ci": [
+          7.9318,
+          8.4333
+        ]
+      },
+      "memory_peak_bytes": 590041088,
+      "vm_hwm_bytes": 1051791360,
+      "rss_anon_bytes": 552841216,
+      "rss_file_bytes": 498950144,
+      "rss_scope": "all clickhouse processes (1 procs, query-only container)",
+      "parity": {
+        "kind": "count",
+        "ok": true,
+        "value": 221696
+      }
+    },
+    {
+      "suite": "time_compare",
+      "engine": "clickhouse_time",
+      "transport": "linux_internal_tcp",
+      "image_digest": "sha256:666c801aabe54c2a19be800cd569cc30f5d879fc367e11c2be16e684dbe440a9",
+      "dataset": "T-Drive 10.1M (10,064,891 pts)",
+      "query_label": "Central Grid \u00b7 1 Hour",
+      "cap_bytes": 4294967296,
+      "swap_bytes": 0,
+      "disk_bytes": 124889207,
+      "ingest_sec": 3.071,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 92697,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 1,
+        "min": 6.1834,
+        "p50": 6.1834,
+        "p95": 6.1834,
+        "p99": 6.1834,
+        "max": 6.1834,
+        "mean": 6.1834,
+        "p99_ci": [
+          6.1834,
+          6.1834
+        ]
+      },
+      "warm_ms": {
+        "n": 20,
+        "min": 2.2019,
+        "p50": 2.394,
+        "p95": 2.7225,
+        "p99": 2.7333,
+        "max": 2.7333,
+        "mean": 2.4332,
+        "p99_ci": [
+          2.685,
+          2.7333
+        ]
+      },
+      "memory_peak_bytes": 541503488,
+      "vm_hwm_bytes": 1010155520,
+      "rss_anon_bytes": 514580480,
+      "rss_file_bytes": 495575040,
+      "rss_scope": "all clickhouse processes (1 procs, query-only container)",
+      "parity": {
+        "kind": "count",
+        "ok": true,
+        "value": 16861
+      }
+    },
+    {
+      "suite": "time_compare",
+      "engine": "postgis",
+      "transport": "unix_socket",
+      "image_digest": "sha256:91a77a232981ed310eaa906a763afd0ab0cd1b02cf02e76e512320216df967b5",
+      "dataset": "T-Drive 10.1M (10,064,891 pts)",
+      "query_label": "World \u00b7 Full span",
+      "cap_bytes": 4294967296,
+      "swap_bytes": 0,
+      "disk_bytes": 1657618432,
+      "ingest_sec": 20.915,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 414172,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 1,
+        "min": 414.8614,
+        "p50": 414.8614,
+        "p95": 414.8614,
+        "p99": 414.8614,
+        "max": 414.8614,
+        "mean": 414.8614,
+        "p99_ci": [
+          414.8614,
+          414.8614
+        ]
+      },
+      "warm_ms": {
+        "n": 20,
+        "min": 316.8731,
+        "p50": 320.1728,
+        "p95": 340.7575,
+        "p99": 341.8201,
+        "max": 341.8201,
+        "mean": 324.2451,
+        "p99_ci": [
+          337.9916,
+          341.8201
+        ]
+      },
+      "memory_peak_bytes": 957317120,
+      "vm_hwm_bytes": 163897344,
+      "rss_anon_bytes": 15839232,
+      "rss_file_bytes": 51478528,
+      "rss_scope": "sum of 6 live postgres processes (postmaster + bg + query backend; includes shared_buffers overlap)",
+      "parity": {
+        "kind": "count",
+        "ok": true,
+        "value": 10064891
+      }
+    },
+    {
+      "suite": "time_compare",
+      "engine": "postgis",
+      "transport": "unix_socket",
+      "image_digest": "sha256:91a77a232981ed310eaa906a763afd0ab0cd1b02cf02e76e512320216df967b5",
+      "dataset": "T-Drive 10.1M (10,064,891 pts)",
+      "query_label": "World \u00b7 1 Day",
+      "cap_bytes": 4294967296,
+      "swap_bytes": 0,
+      "disk_bytes": 1657618432,
+      "ingest_sec": 20.915,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 414172,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 1,
+        "min": 397.336,
+        "p50": 397.336,
+        "p95": 397.336,
+        "p99": 397.336,
+        "max": 397.336,
+        "mean": 397.336,
+        "p99_ci": [
+          397.336,
+          397.336
+        ]
+      },
+      "warm_ms": {
+        "n": 20,
+        "min": 275.6352,
+        "p50": 293.9855,
+        "p95": 298.5011,
+        "p99": 299.0692,
+        "max": 299.0692,
+        "mean": 293.3765,
+        "p99_ci": [
+          297.4455,
+          299.0692
+        ]
+      },
+      "memory_peak_bytes": 957374464,
+      "vm_hwm_bytes": 147021824,
+      "rss_anon_bytes": 15839232,
+      "rss_file_bytes": 51171328,
+      "rss_scope": "sum of 6 live postgres processes (postmaster + bg + query backend; includes shared_buffers overlap)",
+      "parity": {
+        "kind": "count",
+        "ok": true,
+        "value": 1603706
+      }
+    },
+    {
+      "suite": "time_compare",
+      "engine": "postgis",
+      "transport": "unix_socket",
+      "image_digest": "sha256:91a77a232981ed310eaa906a763afd0ab0cd1b02cf02e76e512320216df967b5",
+      "dataset": "T-Drive 10.1M (10,064,891 pts)",
+      "query_label": "World \u00b7 1 Hour",
+      "cap_bytes": 4294967296,
+      "swap_bytes": 0,
+      "disk_bytes": 1657618432,
+      "ingest_sec": 20.915,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 414172,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 1,
+        "min": 350.3929,
+        "p50": 350.3929,
+        "p95": 350.3929,
+        "p99": 350.3929,
+        "max": 350.3929,
+        "mean": 350.3929,
+        "p99_ci": [
+          350.3929,
+          350.3929
+        ]
+      },
+      "warm_ms": {
+        "n": 20,
+        "min": 14.5815,
+        "p50": 15.0415,
+        "p95": 16.1264,
+        "p99": 16.2857,
+        "max": 16.2857,
+        "mean": 15.2323,
+        "p99_ci": [
+          16.023,
+          16.2857
+        ]
+      },
+      "memory_peak_bytes": 204849152,
+      "vm_hwm_bytes": 191094784,
+      "rss_anon_bytes": 15880192,
+      "rss_file_bytes": 51122176,
+      "rss_scope": "sum of 6 live postgres processes (postmaster + bg + query backend; includes shared_buffers overlap)",
+      "parity": {
+        "kind": "count",
+        "ok": true,
+        "value": 89843
+      }
+    },
+    {
+      "suite": "time_compare",
+      "engine": "postgis",
+      "transport": "unix_socket",
+      "image_digest": "sha256:91a77a232981ed310eaa906a763afd0ab0cd1b02cf02e76e512320216df967b5",
+      "dataset": "T-Drive 10.1M (10,064,891 pts)",
+      "query_label": "Beijing Ring \u00b7 Full span",
+      "cap_bytes": 4294967296,
+      "swap_bytes": 0,
+      "disk_bytes": 1657618432,
+      "ingest_sec": 20.915,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 414172,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 1,
+        "min": 398.1011,
+        "p50": 398.1011,
+        "p95": 398.1011,
+        "p99": 398.1011,
+        "max": 398.1011,
+        "mean": 398.1011,
+        "p99_ci": [
+          398.1011,
+          398.1011
+        ]
+      },
+      "warm_ms": {
+        "n": 20,
+        "min": 303.3813,
+        "p50": 305.1001,
+        "p95": 312.7496,
+        "p99": 324.5986,
+        "max": 324.5986,
+        "mean": 307.3405,
+        "p99_ci": [
+          312.1338,
+          324.5986
+        ]
+      },
+      "memory_peak_bytes": 957480960,
+      "vm_hwm_bytes": 146321408,
+      "rss_anon_bytes": 15859712,
+      "rss_file_bytes": 51187712,
+      "rss_scope": "sum of 6 live postgres processes (postmaster + bg + query backend; includes shared_buffers overlap)",
+      "parity": {
+        "kind": "count",
+        "ok": true,
+        "value": 7388907
+      }
+    },
+    {
+      "suite": "time_compare",
+      "engine": "postgis",
+      "transport": "unix_socket",
+      "image_digest": "sha256:91a77a232981ed310eaa906a763afd0ab0cd1b02cf02e76e512320216df967b5",
+      "dataset": "T-Drive 10.1M (10,064,891 pts)",
+      "query_label": "Beijing Ring \u00b7 1 Day",
+      "cap_bytes": 4294967296,
+      "swap_bytes": 0,
+      "disk_bytes": 1657618432,
+      "ingest_sec": 20.915,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 414172,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 1,
+        "min": 377.8962,
+        "p50": 377.8962,
+        "p95": 377.8962,
+        "p99": 377.8962,
+        "max": 377.8962,
+        "mean": 377.8962,
+        "p99_ci": [
+          377.8962,
+          377.8962
+        ]
+      },
+      "warm_ms": {
+        "n": 20,
+        "min": 262.5761,
+        "p50": 282.3241,
+        "p95": 290.4443,
+        "p99": 291.1484,
+        "max": 291.1484,
+        "mean": 281.3032,
+        "p99_ci": [
+          288.8873,
+          291.1484
+        ]
+      },
+      "memory_peak_bytes": 957349888,
+      "vm_hwm_bytes": 147161088,
+      "rss_anon_bytes": 15839232,
+      "rss_file_bytes": 51187712,
+      "rss_scope": "sum of 6 live postgres processes (postmaster + bg + query backend; includes shared_buffers overlap)",
+      "parity": {
+        "kind": "count",
+        "ok": true,
+        "value": 1132149
+      }
+    },
+    {
+      "suite": "time_compare",
+      "engine": "postgis",
+      "transport": "unix_socket",
+      "image_digest": "sha256:91a77a232981ed310eaa906a763afd0ab0cd1b02cf02e76e512320216df967b5",
+      "dataset": "T-Drive 10.1M (10,064,891 pts)",
+      "query_label": "Beijing Ring \u00b7 1 Hour",
+      "cap_bytes": 4294967296,
+      "swap_bytes": 0,
+      "disk_bytes": 1657618432,
+      "ingest_sec": 20.915,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 414172,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 1,
+        "min": 263.256,
+        "p50": 263.256,
+        "p95": 263.256,
+        "p99": 263.256,
+        "max": 263.256,
+        "mean": 263.256,
+        "p99_ci": [
+          263.256,
+          263.256
+        ]
+      },
+      "warm_ms": {
+        "n": 20,
+        "min": 14.0348,
+        "p50": 14.5153,
+        "p95": 15.48,
+        "p99": 15.6298,
+        "max": 15.6298,
+        "mean": 14.6116,
+        "p99_ci": [
+          15.2984,
+          15.6298
+        ]
+      },
+      "memory_peak_bytes": 190603264,
+      "vm_hwm_bytes": 183799808,
+      "rss_anon_bytes": 15876096,
+      "rss_file_bytes": 51056640,
+      "rss_scope": "sum of 6 live postgres processes (postmaster + bg + query backend; includes shared_buffers overlap)",
+      "parity": {
+        "kind": "count",
+        "ok": true,
+        "value": 78253
+      }
+    },
+    {
+      "suite": "time_compare",
+      "engine": "postgis",
+      "transport": "unix_socket",
+      "image_digest": "sha256:91a77a232981ed310eaa906a763afd0ab0cd1b02cf02e76e512320216df967b5",
+      "dataset": "T-Drive 10.1M (10,064,891 pts)",
+      "query_label": "Central Grid \u00b7 Full span",
+      "cap_bytes": 4294967296,
+      "swap_bytes": 0,
+      "disk_bytes": 1657618432,
+      "ingest_sec": 20.915,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 414172,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 1,
+        "min": 1163.4365,
+        "p50": 1163.4365,
+        "p95": 1163.4365,
+        "p99": 1163.4365,
+        "max": 1163.4365,
+        "mean": 1163.4365,
+        "p99_ci": [
+          1163.4365,
+          1163.4365
+        ]
+      },
+      "warm_ms": {
+        "n": 20,
+        "min": 132.5379,
+        "p50": 147.7191,
+        "p95": 155.8278,
+        "p99": 157.2713,
+        "max": 157.2713,
+        "mean": 147.6054,
+        "p99_ci": [
+          152.5814,
+          157.2713
+        ]
+      },
+      "memory_peak_bytes": 1482956800,
+      "vm_hwm_bytes": 791937024,
+      "rss_anon_bytes": 16039936,
+      "rss_file_bytes": 51187712,
+      "rss_scope": "sum of 6 live postgres processes (postmaster + bg + query backend; includes shared_buffers overlap)",
+      "parity": {
+        "kind": "count",
+        "ok": true,
+        "value": 1529625
+      }
+    },
+    {
+      "suite": "time_compare",
+      "engine": "postgis",
+      "transport": "unix_socket",
+      "image_digest": "sha256:91a77a232981ed310eaa906a763afd0ab0cd1b02cf02e76e512320216df967b5",
+      "dataset": "T-Drive 10.1M (10,064,891 pts)",
+      "query_label": "Central Grid \u00b7 1 Day",
+      "cap_bytes": 4294967296,
+      "swap_bytes": 0,
+      "disk_bytes": 1657618432,
+      "ingest_sec": 20.915,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 414172,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 1,
+        "min": 957.4215,
+        "p50": 957.4215,
+        "p95": 957.4215,
+        "p99": 957.4215,
+        "max": 957.4215,
+        "mean": 957.4215,
+        "p99_ci": [
+          957.4215,
+          957.4215
+        ]
+      },
+      "warm_ms": {
+        "n": 20,
+        "min": 109.393,
+        "p50": 116.5555,
+        "p95": 138.5688,
+        "p99": 140.9879,
+        "max": 140.9879,
+        "mean": 120.5094,
+        "p99_ci": [
+          132.7065,
+          140.9879
+        ]
+      },
+      "memory_peak_bytes": 556318720,
+      "vm_hwm_bytes": 376840192,
+      "rss_anon_bytes": 16228352,
+      "rss_file_bytes": 51056640,
+      "rss_scope": "sum of 6 live postgres processes (postmaster + bg + query backend; includes shared_buffers overlap)",
+      "parity": {
+        "kind": "count",
+        "ok": true,
+        "value": 221696
+      }
+    },
+    {
+      "suite": "time_compare",
+      "engine": "postgis",
+      "transport": "unix_socket",
+      "image_digest": "sha256:91a77a232981ed310eaa906a763afd0ab0cd1b02cf02e76e512320216df967b5",
+      "dataset": "T-Drive 10.1M (10,064,891 pts)",
+      "query_label": "Central Grid \u00b7 1 Hour",
+      "cap_bytes": 4294967296,
+      "swap_bytes": 0,
+      "disk_bytes": 1657618432,
+      "ingest_sec": 20.915,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 414172,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 1,
+        "min": 513.7183,
+        "p50": 513.7183,
+        "p95": 513.7183,
+        "p99": 513.7183,
+        "max": 513.7183,
+        "mean": 513.7183,
+        "p99_ci": [
+          513.7183,
+          513.7183
+        ]
+      },
+      "warm_ms": {
+        "n": 20,
+        "min": 5.186,
+        "p50": 5.4643,
+        "p95": 5.6598,
+        "p99": 5.7971,
+        "max": 5.7971,
+        "mean": 5.4551,
+        "p99_ci": [
+          5.638,
+          5.7971
+        ]
+      },
+      "memory_peak_bytes": 117731328,
+      "vm_hwm_bytes": 145862656,
+      "rss_anon_bytes": 15863808,
+      "rss_file_bytes": 51105792,
+      "rss_scope": "sum of 6 live postgres processes (postmaster + bg + query backend; includes shared_buffers overlap)",
+      "parity": {
+        "kind": "count",
+        "ok": true,
+        "value": 16861
+      }
+    }
+  ]
+}

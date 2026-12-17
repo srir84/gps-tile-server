@@ -1,0 +1,16 @@
+# Dockerfile.postgis: builds native ARM64/AMD64 PostgreSQL 16.16 + pinned PostGIS 3.7.0 on
+# digest-pinned postgres:16.16 so spatial + time benchmarks run with zero cross-arch emulation.
+FROM postgres@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a
+
+ARG POSTGIS_PKG_VER=3.7.0+dfsg-3.pgdg13+1
+ARG DF_SHA="unknown"
+
+LABEL gpstiles.postgis_pkg="${POSTGIS_PKG_VER}"
+LABEL gpstiles.df_sha="${DF_SHA}"
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        "postgresql-16-postgis-3=${POSTGIS_PKG_VER}" \
+        "postgresql-16-postgis-3-scripts=${POSTGIS_PKG_VER}" \
+        python3 && \
+    rm -rf /var/lib/apt/lists/*

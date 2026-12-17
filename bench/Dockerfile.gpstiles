@@ -1,0 +1,29 @@
+# Dockerfile.gpstiles: builds gpstiles (current v2 or archived historical commit) and evict_check
+# on pinned Debian 12 Bookworm Slim for reproducible 2 GiB / 4 GiB Linux cgroup v2 benchmarks.
+FROM debian@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends gcc make libc6-dev zlib1g-dev python3 && \
+    rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY Makefile ./
+COPY src/ ./src/
+COPY www/ ./www/
+COPY tools/embed.sh ./tools/embed.sh
+COPY bench/evict_check.c /tmp/evict_check.c
+
+ARG EXTRA_CFLAGS=""
+ARG GPSTILES_SRC_FP="unknown"
+ARG DF_SHA="unknown"
+
+LABEL gpstiles.src="${GPSTILES_SRC_FP}"
+LABEL gpstiles.df_sha="${DF_SHA}"
+
+RUN make --no-print-directory MODE_FLAGS="-O2 ${EXTRA_CFLAGS}" build/gpstiles && \
+    cp build/gpstiles /usr/local/bin/gpstiles && \
+    gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror /tmp/evict_check.c -o /usr/local/bin/evict_check && \
+    rm -rf /src /tmp/evict_check.c
+
+WORKDIR /work
+ENTRYPOINT ["/usr/local/bin/gpstiles"]

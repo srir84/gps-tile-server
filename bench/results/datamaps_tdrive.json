@@ -1,0 +1,339 @@
+{
+  "schema_version": 1,
+  "meta": {
+    "git_sha": "80cb200baf7da06ba3f33d6d69a0c1881b93b29a",
+    "dirty": true,
+    "src_dirty": false,
+    "src_fingerprint": "80cb200baf7d+a5256d8c9e115333",
+    "bench_sha": "bc53670442b4a98b",
+    "host": "Darwin 27.2.0",
+    "arch": "arm64",
+    "docker_version": "29.2.1",
+    "timestamp_utc": "2026-12-17T16:42:47Z",
+    "mode": "out-of-ram",
+    "caps": [
+      "2g"
+    ],
+    "cpus": 4,
+    "image_digests": {
+      "gpstiles_v2": "sha256:a135329f4f3dac16fbcf8686601fc4d81ca0d874e378a1082cccdadead68fc31",
+      "gpstiles_v1": "sha256:20e3a4cd643fc7831193c5130c9a136023acee5883e5d5429e0385b77dc908c2",
+      "datamaps": "sha256:2ca2acbfac201dace80336925bb5fc2c6b4d08a786635f392c4afd72dbbe42e7"
+    },
+    "cold_cache_note": "VM-cold: dataset/DB stored on container-local Linux ext4 Docker volume; before every cold query, DB servers stop cleanly (freeing internal buffers) and evict_check calls posix_fadvise(POSIX_FADV_DONTNEED) + mincore() asserting total_pages > 0 and 0.0% Linux-VM resident. On macOS Docker Desktop, the macOS host may still cache the VM disk image.",
+    "manifest": {
+      "seed": 23,
+      "tiles": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          6,
+          52,
+          24
+        ],
+        [
+          8,
+          210,
+          97
+        ],
+        [
+          10,
+          843,
+          388
+        ],
+        [
+          11,
+          1686,
+          776
+        ],
+        [
+          12,
+          3372,
+          1552
+        ],
+        [
+          14,
+          13490,
+          6210
+        ],
+        [
+          16,
+          53960,
+          24840
+        ]
+      ],
+      "sha256": "5d2c5f3b4931add6a575552f75970cac4f47f2fa482c71f100431eb14a4f152e"
+    },
+    "reproduce_cmd": "python3 -I -B bench/run.py --mode out-of-ram --gpt1 data/build/tdrive.gpt --gpt2 data/build/tdrive.gpt2 --oracle-pts data/build/tdrive-timed.pts --datamaps-txt build/bench/tdrive_dm.txt --dataset 'T-Drive 10.1M' --tiles 0/0/0,6/52/24,8/210/97,10/843/388,11/1686/776,12/3372/1552,14/13490/6210,16/53960/24840 --caps 2g --cpus 4 --warm-repeats 3 --http-warm-repeats 5 --allow-fits-ram --out bench/results/datamaps_tdrive.json --md build/bench/datamaps_tdrive.md",
+    "warm_repeats": 3,
+    "http_warm_repeats": 5,
+    "oracle": "pts_file"
+  },
+  "runs": [
+    {
+      "suite": "out_of_ram",
+      "engine": "gpstiles_v2",
+      "transport": "cli",
+      "image_digest": "sha256:a135329f4f3dac16fbcf8686601fc4d81ca0d874e378a1082cccdadead68fc31",
+      "dataset": "T-Drive 10.1M",
+      "cap_bytes": 2147483648,
+      "swap_bytes": 0,
+      "disk_bytes": 34558503,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 8438,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 8,
+        "min": 2.7979,
+        "p50": 5.0174,
+        "p95": 8.4331,
+        "p99": 8.4331,
+        "max": 8.4331,
+        "mean": 5.5085,
+        "p99_ci": [
+          5.182,
+          8.4331
+        ]
+      },
+      "warm_ms": {
+        "n": 24,
+        "min": 2.0512,
+        "p50": 4.7238,
+        "p95": 6.3883,
+        "p99": 6.8065,
+        "max": 6.8065,
+        "mean": 4.6581,
+        "p99_ci": [
+          6.3071,
+          6.8065
+        ]
+      },
+      "memory_peak_bytes": 9256960,
+      "io_rbytes": 2084864,
+      "vm_hwm_bytes": 10035200,
+      "rss_anon_bytes": null,
+      "rss_file_bytes": null,
+      "rss_scope": "gpstiles render CLI child ru_maxrss",
+      "parity": {
+        "kind": "pixels",
+        "ok": true,
+        "value": 29437776,
+        "tiles_checked": 8
+      }
+    },
+    {
+      "suite": "out_of_ram",
+      "engine": "gpstiles_v1",
+      "transport": "cli",
+      "image_digest": "sha256:20e3a4cd643fc7831193c5130c9a136023acee5883e5d5429e0385b77dc908c2",
+      "dataset": "T-Drive 10.1M",
+      "cap_bytes": 2147483648,
+      "swap_bytes": 0,
+      "disk_bytes": 80519384,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 19659,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 8,
+        "min": 3.97,
+        "p50": 17.3871,
+        "p95": 52.4876,
+        "p99": 52.4876,
+        "max": 52.4876,
+        "mean": 20.8741,
+        "p99_ci": [
+          17.813,
+          52.4876
+        ]
+      },
+      "warm_ms": {
+        "n": 24,
+        "min": 1.5452,
+        "p50": 5.6086,
+        "p95": 10.3904,
+        "p99": 10.6399,
+        "max": 10.6399,
+        "mean": 6.2808,
+        "p99_ci": [
+          10.3212,
+          10.6399
+        ]
+      },
+      "memory_peak_bytes": 84619264,
+      "io_rbytes": 232943616,
+      "vm_hwm_bytes": 63791104,
+      "rss_anon_bytes": null,
+      "rss_file_bytes": null,
+      "rss_scope": "gpstiles render CLI child ru_maxrss",
+      "parity": {
+        "kind": "count",
+        "ok": true,
+        "value": 29437776,
+        "tiles_checked": 8
+      }
+    },
+    {
+      "suite": "out_of_ram",
+      "engine": "datamaps",
+      "transport": "cli",
+      "image_digest": "sha256:2ca2acbfac201dace80336925bb5fc2c6b4d08a786635f392c4afd72dbbe42e7",
+      "dataset": "T-Drive 10.1M",
+      "cap_bytes": 2147483648,
+      "swap_bytes": 0,
+      "disk_bytes": 80523233,
+      "ingest_sec": 4.948,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 19659,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 8,
+        "min": 14.7419,
+        "p50": 37.718,
+        "p95": 132.5454,
+        "p99": 132.5454,
+        "max": 132.5454,
+        "mean": 46.306,
+        "p99_ci": [
+          38.5035,
+          132.5454
+        ]
+      },
+      "warm_ms": {
+        "n": 24,
+        "min": 9.1814,
+        "p50": 14.1155,
+        "p95": 41.4448,
+        "p99": 41.806,
+        "max": 41.806,
+        "mean": 23.6599,
+        "p99_ci": [
+          40.973,
+          41.806
+        ]
+      },
+      "memory_peak_bytes": 89317376,
+      "io_rbytes": 325701632,
+      "vm_hwm_bytes": 82509824,
+      "rss_anon_bytes": null,
+      "rss_file_bytes": null,
+      "rss_scope": "datamaps-render CLI child ru_maxrss (separate from encode & -d verify)",
+      "parity": {
+        "kind": "count",
+        "ok": true,
+        "value": 29437776,
+        "tiles_checked": 8,
+        "pixel_parity": "na (datamaps uses its own dot-density gamma/alpha)"
+      }
+    },
+    {
+      "suite": "out_of_ram_http",
+      "engine": "gpstiles_v2",
+      "transport": "http_keepalive",
+      "image_digest": "sha256:a135329f4f3dac16fbcf8686601fc4d81ca0d874e378a1082cccdadead68fc31",
+      "dataset": "T-Drive 10.1M",
+      "cap_bytes": 2147483648,
+      "swap_bytes": 0,
+      "disk_bytes": 34558503,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 8438,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 8,
+        "min": 1.5348,
+        "p50": 4.0525,
+        "p95": 6.2993,
+        "p99": 6.2993,
+        "max": 6.2993,
+        "mean": 4.3346,
+        "p99_ci": [
+          4.9711,
+          6.2993
+        ]
+      },
+      "warm_ms": {
+        "n": 40,
+        "min": 0.4049,
+        "p50": 3.0193,
+        "p95": 4.327,
+        "p99": 4.5596,
+        "max": 4.5596,
+        "mean": 2.7508,
+        "p99_ci": [
+          4.2477,
+          4.5596
+        ]
+      },
+      "memory_peak_bytes": 13152256,
+      "io_rbytes": 1122304,
+      "vm_hwm_bytes": 11771904,
+      "rss_anon_bytes": 9691136,
+      "rss_file_bytes": 2080768,
+      "rss_scope": "gpstiles serve PID 1 /proc/1/status",
+      "parity": {
+        "kind": "pixels",
+        "ok": true,
+        "value": 29437776,
+        "tiles_checked": 8
+      }
+    },
+    {
+      "suite": "out_of_ram_http",
+      "engine": "gpstiles_v1",
+      "transport": "http_close",
+      "image_digest": "sha256:20e3a4cd643fc7831193c5130c9a136023acee5883e5d5429e0385b77dc908c2",
+      "dataset": "T-Drive 10.1M",
+      "cap_bytes": 2147483648,
+      "swap_bytes": 0,
+      "disk_bytes": 80519384,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 19659,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 8,
+        "min": 5.6268,
+        "p50": 17.8554,
+        "p95": 36.9732,
+        "p99": 36.9732,
+        "max": 36.9732,
+        "mean": 19.3521,
+        "p99_ci": [
+          20.3032,
+          36.9732
+        ]
+      },
+      "warm_ms": {
+        "n": 40,
+        "min": 1.0163,
+        "p50": 3.7968,
+        "p95": 8.8479,
+        "p99": 9.2506,
+        "max": 9.2506,
+        "mean": 4.7675,
+        "p99_ci": [
+          8.8169,
+          9.2506
+        ]
+      },
+      "memory_peak_bytes": 78696448,
+      "io_rbytes": 232943616,
+      "vm_hwm_bytes": 71487488,
+      "rss_anon_bytes": 274432,
+      "rss_file_bytes": 70746112,
+      "rss_scope": "gpstiles serve PID 1 /proc/1/status",
+      "parity": {
+        "kind": "count",
+        "ok": true,
+        "value": 29437776,
+        "tiles_checked": 8
+      }
+    }
+  ]
+}

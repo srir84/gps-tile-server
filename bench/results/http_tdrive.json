@@ -1,0 +1,354 @@
+{
+  "schema_version": 1,
+  "meta": {
+    "git_sha": "80cb200baf7da06ba3f33d6d69a0c1881b93b29a",
+    "dirty": true,
+    "src_dirty": false,
+    "src_fingerprint": "80cb200baf7d+a5256d8c9e115333",
+    "bench_sha": "bc53670442b4a98b",
+    "host": "Darwin 27.2.0",
+    "arch": "arm64",
+    "docker_version": "29.2.1",
+    "timestamp_utc": "2026-12-17T16:40:35Z",
+    "mode": "http",
+    "caps": [
+      "2g"
+    ],
+    "cpus": 4,
+    "image_digests": {
+      "gpstiles_v2": "sha256:a135329f4f3dac16fbcf8686601fc4d81ca0d874e378a1082cccdadead68fc31",
+      "gpstiles_v1": "sha256:20e3a4cd643fc7831193c5130c9a136023acee5883e5d5429e0385b77dc908c2",
+      "gpstiles_s21": "sha256:0cb7ea43546229279bf5b4d35c80d3241ff42bd4e6354f5f0433b46097bfa7c7"
+    },
+    "cold_cache_note": "VM-cold: dataset/DB stored on container-local Linux ext4 Docker volume; before every cold query, DB servers stop cleanly (freeing internal buffers) and evict_check calls posix_fadvise(POSIX_FADV_DONTNEED) + mincore() asserting total_pages > 0 and 0.0% Linux-VM resident. On macOS Docker Desktop, the macOS host may still cache the VM disk image.",
+    "manifest": {
+      "seed": 23,
+      "tiles": [
+        [
+          11,
+          1686,
+          776
+        ]
+      ],
+      "sha256": "7cacb944bac6a120eaa06004ee64db5f83f921de1d9b513dc4086c54630c40bf"
+    },
+    "reproduce_cmd": "python3 -I -B bench/run.py --mode http --gpt1 data/build/tdrive.gpt --gpt2 data/build/tdrive.gpt2 --dataset 'T-Drive 10.1M' --tiles 11/1686/776 --caps 2g --cpus 4 --n-reqs 200 --out bench/results/http_tdrive.json --md build/bench/http_tdrive.md",
+    "n_reqs": 200
+  },
+  "runs": [
+    {
+      "suite": "http",
+      "engine": "gpstiles_v2",
+      "transport": "linux_internal_tcp",
+      "image_digest": "sha256:a135329f4f3dac16fbcf8686601fc4d81ca0d874e378a1082cccdadead68fc31",
+      "dataset": "T-Drive 10.1M",
+      "query_label": "tile 11/1686/776 (keep-alive)",
+      "cap_bytes": 2147483648,
+      "swap_bytes": 0,
+      "status": "ok",
+      "png_bytes": 34118,
+      "warm_ms": {
+        "n": 200,
+        "min": 2.9374,
+        "p50": 3.0997,
+        "p95": 3.3472,
+        "p99": 3.5554,
+        "max": 3.6651,
+        "mean": 3.1294,
+        "p99_ci": [
+          3.4417,
+          3.6651
+        ]
+      },
+      "qps": 319.2,
+      "memory_peak_bytes": 13066240,
+      "vm_hwm_bytes": 12128256,
+      "rss_anon_bytes": 10047488
+    },
+    {
+      "suite": "http",
+      "engine": "gpstiles_v2",
+      "transport": "linux_internal_tcp",
+      "image_digest": "sha256:a135329f4f3dac16fbcf8686601fc4d81ca0d874e378a1082cccdadead68fc31",
+      "dataset": "T-Drive 10.1M",
+      "query_label": "tile 11/1686/776 If-None-Match -> 304",
+      "cap_bytes": 2147483648,
+      "swap_bytes": 0,
+      "status": "ok",
+      "png_bytes": 0,
+      "warm_ms": {
+        "n": 200,
+        "min": 2.9048,
+        "p50": 3.0692,
+        "p95": 3.255,
+        "p99": 3.3646,
+        "max": 3.425,
+        "mean": 3.0833,
+        "p99_ci": [
+          3.2851,
+          3.425
+        ]
+      },
+      "qps": 324.0,
+      "memory_peak_bytes": 13066240,
+      "vm_hwm_bytes": 12128256
+    },
+    {
+      "suite": "http",
+      "engine": "gpstiles_v2",
+      "transport": "linux_internal_tcp",
+      "image_digest": "sha256:a135329f4f3dac16fbcf8686601fc4d81ca0d874e378a1082cccdadead68fc31",
+      "dataset": "T-Drive 10.1M",
+      "query_label": "64 tiles (8 in flight) idle (0 exports)",
+      "cap_bytes": 2147483648,
+      "swap_bytes": 0,
+      "status": "ok",
+      "png_bytes": 34118,
+      "warm_ms": {
+        "n": 64,
+        "min": 3.2611,
+        "p50": 3.8518,
+        "p95": 6.702,
+        "p99": 7.1318,
+        "max": 7.1318,
+        "mean": 4.3014,
+        "p99_ci": [
+          6.702,
+          7.1318
+        ]
+      },
+      "qps": 1634.2,
+      "memory_peak_bytes": 13066240,
+      "vm_hwm_bytes": 12128256
+    },
+    {
+      "suite": "http",
+      "engine": "gpstiles_v2",
+      "transport": "linux_internal_tcp",
+      "image_digest": "sha256:a135329f4f3dac16fbcf8686601fc4d81ca0d874e378a1082cccdadead68fc31",
+      "dataset": "T-Drive 10.1M",
+      "query_label": "64 tiles (8 in flight) under 4 pinned exports",
+      "cap_bytes": 2147483648,
+      "swap_bytes": 0,
+      "status": "ok",
+      "png_bytes": 34118,
+      "warm_ms": {
+        "n": 64,
+        "min": 3.6121,
+        "p50": 5.6406,
+        "p95": 12.2601,
+        "p99": 15.7199,
+        "max": 15.7199,
+        "mean": 6.4512,
+        "p99_ci": [
+          12.2601,
+          15.7199
+        ]
+      },
+      "qps": 1146.3,
+      "isolation_ratio": 1.83,
+      "exports_verified_active": 4,
+      "fifth_export_status": 200,
+      "memory_peak_bytes": 13066240,
+      "vm_hwm_bytes": 12128256
+    },
+    {
+      "suite": "http",
+      "engine": "gpstiles_s21",
+      "transport": "linux_internal_tcp",
+      "image_digest": "sha256:0cb7ea43546229279bf5b4d35c80d3241ff42bd4e6354f5f0433b46097bfa7c7",
+      "dataset": "T-Drive 10.1M",
+      "query_label": "tile 11/1686/776 (close)",
+      "cap_bytes": 2147483648,
+      "swap_bytes": 0,
+      "status": "ok",
+      "png_bytes": 52467,
+      "warm_ms": {
+        "n": 200,
+        "min": 6.3352,
+        "p50": 6.8351,
+        "p95": 7.429,
+        "p99": 7.58,
+        "max": 7.9493,
+        "mean": 6.8688,
+        "p99_ci": [
+          7.4891,
+          7.9493
+        ]
+      },
+      "qps": 145.4,
+      "memory_peak_bytes": 12922880,
+      "vm_hwm_bytes": 11689984,
+      "rss_anon_bytes": 2142208
+    },
+    {
+      "suite": "http",
+      "engine": "gpstiles_s21",
+      "transport": "linux_internal_tcp",
+      "image_digest": "sha256:0cb7ea43546229279bf5b4d35c80d3241ff42bd4e6354f5f0433b46097bfa7c7",
+      "dataset": "T-Drive 10.1M",
+      "query_label": "tile 11/1686/776 If-None-Match -> 304",
+      "cap_bytes": 2147483648,
+      "swap_bytes": 0,
+      "status": "unsupported_query"
+    },
+    {
+      "suite": "http",
+      "engine": "gpstiles_s21",
+      "transport": "linux_internal_tcp",
+      "image_digest": "sha256:0cb7ea43546229279bf5b4d35c80d3241ff42bd4e6354f5f0433b46097bfa7c7",
+      "dataset": "T-Drive 10.1M",
+      "query_label": "64 tiles (8 in flight) idle (0 exports)",
+      "cap_bytes": 2147483648,
+      "swap_bytes": 0,
+      "status": "ok",
+      "png_bytes": 52467,
+      "warm_ms": {
+        "n": 64,
+        "min": 6.9053,
+        "p50": 8.1549,
+        "p95": 13.6173,
+        "p99": 14.4489,
+        "max": 14.4489,
+        "mean": 8.9175,
+        "p99_ci": [
+          13.6173,
+          14.4489
+        ]
+      },
+      "qps": 841.4,
+      "memory_peak_bytes": 12922880,
+      "vm_hwm_bytes": 11689984
+    },
+    {
+      "suite": "http",
+      "engine": "gpstiles_s21",
+      "transport": "linux_internal_tcp",
+      "image_digest": "sha256:0cb7ea43546229279bf5b4d35c80d3241ff42bd4e6354f5f0433b46097bfa7c7",
+      "dataset": "T-Drive 10.1M",
+      "query_label": "64 tiles (8 in flight) under 4 pinned exports",
+      "cap_bytes": 2147483648,
+      "swap_bytes": 0,
+      "status": "ok",
+      "png_bytes": 52467,
+      "warm_ms": {
+        "n": 64,
+        "min": 6.8521,
+        "p50": 7.8705,
+        "p95": 38.0307,
+        "p99": 43.7031,
+        "max": 43.7031,
+        "mean": 12.784,
+        "p99_ci": [
+          38.0307,
+          43.7031
+        ]
+      },
+      "qps": 597.1,
+      "isolation_ratio": 2.79,
+      "exports_verified_active": 4,
+      "fifth_export_status": null,
+      "memory_peak_bytes": 12922880,
+      "vm_hwm_bytes": 11689984
+    },
+    {
+      "suite": "http",
+      "engine": "gpstiles_v1",
+      "transport": "linux_internal_tcp",
+      "image_digest": "sha256:20e3a4cd643fc7831193c5130c9a136023acee5883e5d5429e0385b77dc908c2",
+      "dataset": "T-Drive 10.1M",
+      "query_label": "tile 11/1686/776 (close)",
+      "cap_bytes": 2147483648,
+      "swap_bytes": 0,
+      "status": "ok",
+      "png_bytes": 52467,
+      "warm_ms": {
+        "n": 200,
+        "min": 7.7525,
+        "p50": 8.17,
+        "p95": 8.6515,
+        "p99": 9.2703,
+        "max": 11.3272,
+        "mean": 8.221,
+        "p99_ci": [
+          8.7627,
+          11.3272
+        ]
+      },
+      "qps": 121.5,
+      "memory_peak_bytes": 12296192,
+      "vm_hwm_bytes": 27049984,
+      "rss_anon_bytes": 1945600
+    },
+    {
+      "suite": "http",
+      "engine": "gpstiles_v1",
+      "transport": "linux_internal_tcp",
+      "image_digest": "sha256:20e3a4cd643fc7831193c5130c9a136023acee5883e5d5429e0385b77dc908c2",
+      "dataset": "T-Drive 10.1M",
+      "query_label": "tile 11/1686/776 If-None-Match -> 304",
+      "cap_bytes": 2147483648,
+      "swap_bytes": 0,
+      "status": "unsupported_query"
+    },
+    {
+      "suite": "http",
+      "engine": "gpstiles_v1",
+      "transport": "linux_internal_tcp",
+      "image_digest": "sha256:20e3a4cd643fc7831193c5130c9a136023acee5883e5d5429e0385b77dc908c2",
+      "dataset": "T-Drive 10.1M",
+      "query_label": "64 tiles (8 in flight) idle (0 exports)",
+      "cap_bytes": 2147483648,
+      "swap_bytes": 0,
+      "status": "ok",
+      "png_bytes": 52467,
+      "warm_ms": {
+        "n": 64,
+        "min": 7.9775,
+        "p50": 9.3392,
+        "p95": 45.1204,
+        "p99": 47.0177,
+        "max": 47.0177,
+        "mean": 14.7391,
+        "p99_ci": [
+          45.1204,
+          47.0177
+        ]
+      },
+      "qps": 508.5,
+      "memory_peak_bytes": 12296192,
+      "vm_hwm_bytes": 27049984
+    },
+    {
+      "suite": "http",
+      "engine": "gpstiles_v1",
+      "transport": "linux_internal_tcp",
+      "image_digest": "sha256:20e3a4cd643fc7831193c5130c9a136023acee5883e5d5429e0385b77dc908c2",
+      "dataset": "T-Drive 10.1M",
+      "query_label": "64 tiles (8 in flight) under 4 pinned exports",
+      "cap_bytes": 2147483648,
+      "swap_bytes": 0,
+      "status": "ok",
+      "png_bytes": 52467,
+      "warm_ms": {
+        "n": 64,
+        "min": 8.0896,
+        "p50": 9.4024,
+        "p95": 37.3395,
+        "p99": 42.0906,
+        "max": 42.0906,
+        "mean": 13.8091,
+        "p99_ci": [
+          37.3395,
+          42.0906
+        ]
+      },
+      "qps": 544.2,
+      "isolation_ratio": 0.83,
+      "exports_verified_active": 4,
+      "fifth_export_status": null,
+      "memory_peak_bytes": 12296192,
+      "vm_hwm_bytes": 27049984
+    }
+  ]
+}

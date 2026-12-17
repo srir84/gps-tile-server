@@ -1,0 +1,29 @@
+# Dockerfile.datamaps: builds Erica Fischer's e-n-f/datamaps pinned to an exact commit SHA
+# alongside evict_check on pinned Debian 12 Bookworm Slim for head-to-head out-of-RAM benchmarks.
+FROM debian@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+
+ARG DATAMAPS_COMMIT=76e620adabbedabd6866b23b30c145b53bae751e
+ARG DF_SHA="unknown"
+
+LABEL gpstiles.datamaps_commit="${DATAMAPS_COMMIT}"
+LABEL gpstiles.df_sha="${DF_SHA}"
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends gcc make libc6-dev libpng-dev zlib1g-dev pkg-config git ca-certificates python3 && \
+    rm -rf /var/lib/apt/lists/*
+
+RUN git clone https://github.com/e-n-f/datamaps.git /tmp/datamaps && \
+    cd /tmp/datamaps && \
+    git checkout --detach "${DATAMAPS_COMMIT}" && \
+    make encode render enumerate merge && \
+    install -m 0755 encode /usr/local/bin/datamaps-encode && \
+    install -m 0755 render /usr/local/bin/datamaps-render && \
+    install -m 0755 enumerate /usr/local/bin/datamaps-enumerate && \
+    install -m 0755 merge /usr/local/bin/datamaps-merge && \
+    rm -rf /tmp/datamaps
+
+COPY bench/evict_check.c /tmp/evict_check.c
+RUN gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror /tmp/evict_check.c -o /usr/local/bin/evict_check && \
+    rm -f /tmp/evict_check.c
+
+WORKDIR /work

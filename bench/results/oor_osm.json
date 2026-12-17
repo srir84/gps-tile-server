@@ -1,0 +1,517 @@
+{
+  "schema_version": 1,
+  "meta": {
+    "git_sha": "80cb200baf7da06ba3f33d6d69a0c1881b93b29a",
+    "dirty": true,
+    "src_dirty": false,
+    "src_fingerprint": "80cb200baf7d+a5256d8c9e115333",
+    "bench_sha": "bc53670442b4a98b",
+    "host": "Darwin 27.2.0",
+    "arch": "arm64",
+    "docker_version": "29.2.1",
+    "timestamp_utc": "2026-12-17T16:55:05Z",
+    "mode": "out-of-ram",
+    "caps": [
+      "2g",
+      "4g"
+    ],
+    "cpus": 4,
+    "image_digests": {
+      "gpstiles_v2": "sha256:a135329f4f3dac16fbcf8686601fc4d81ca0d874e378a1082cccdadead68fc31",
+      "gpstiles_v1": "sha256:20e3a4cd643fc7831193c5130c9a136023acee5883e5d5429e0385b77dc908c2"
+    },
+    "cold_cache_note": "VM-cold: dataset/DB stored on container-local Linux ext4 Docker volume; before every cold query, DB servers stop cleanly (freeing internal buffers) and evict_check calls posix_fadvise(POSIX_FADV_DONTNEED) + mincore() asserting total_pages > 0 and 0.0% Linux-VM resident. On macOS Docker Desktop, the macOS host may still cache the VM disk image.",
+    "manifest": {
+      "seed": 23,
+      "tiles": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          2,
+          2,
+          1
+        ],
+        [
+          5,
+          16,
+          10
+        ],
+        [
+          8,
+          134,
+          85
+        ],
+        [
+          10,
+          511,
+          340
+        ],
+        [
+          11,
+          1059,
+          679
+        ],
+        [
+          12,
+          2047,
+          1362
+        ],
+        [
+          14,
+          8191,
+          5448
+        ],
+        [
+          16,
+          32766,
+          21794
+        ],
+        [
+          18,
+          131066,
+          87179
+        ],
+        [
+          10,
+          301,
+          384
+        ],
+        [
+          12,
+          3635,
+          1612
+        ]
+      ],
+      "sha256": "c1ca77750f7788dc882f5f6f6eb96ebbd42cf3e835ba451896f8f1261ff37ab5"
+    },
+    "reproduce_cmd": "python3 -I -B bench/run.py --mode out-of-ram --gpt1 data/build/osm-gps.gpt --gpt2 data/build/osm-gps.gpt2 --expected-world-count 2675901374 --dataset 'OSM 2.68B' --tiles 0/0/0,2/2/1,5/16/10,8/134/85,10/511/340,11/1059/679,12/2047/1362,14/8191/5448,16/32766/21794,18/131066/87179,10/301/384,12/3635/1612 --caps 2g,4g --cpus 4 --warm-repeats 2 --http-warm-repeats 3 --out bench/results/oor_osm.json --md build/bench/oor_osm.md",
+    "warm_repeats": 2,
+    "http_warm_repeats": 3,
+    "oracle": "world_total_design13"
+  },
+  "runs": [
+    {
+      "suite": "out_of_ram",
+      "engine": "gpstiles_v2",
+      "transport": "cli",
+      "image_digest": "sha256:a135329f4f3dac16fbcf8686601fc4d81ca0d874e378a1082cccdadead68fc31",
+      "dataset": "OSM 2.68B",
+      "cap_bytes": 2147483648,
+      "swap_bytes": 0,
+      "disk_bytes": 9310401552,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 2273048,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 12,
+        "min": 17.881,
+        "p50": 22.3493,
+        "p95": 28.2541,
+        "p99": 28.2541,
+        "max": 28.2541,
+        "mean": 22.2873,
+        "p99_ci": [
+          24.1692,
+          28.2541
+        ]
+      },
+      "warm_ms": {
+        "n": 24,
+        "min": 13.0145,
+        "p50": 16.4018,
+        "p95": 21.1806,
+        "p99": 22.4694,
+        "max": 22.4694,
+        "mean": 16.6988,
+        "p99_ci": [
+          20.5576,
+          22.4694
+        ]
+      },
+      "memory_peak_bytes": 36982784,
+      "io_rbytes": 166658048,
+      "vm_hwm_bytes": 16781312,
+      "rss_anon_bytes": null,
+      "rss_file_bytes": null,
+      "rss_scope": "gpstiles render CLI child ru_maxrss",
+      "parity": {
+        "kind": "pixels",
+        "ok": true,
+        "value": 4949418372,
+        "tiles_checked": 12
+      }
+    },
+    {
+      "suite": "out_of_ram",
+      "engine": "gpstiles_v1",
+      "transport": "cli",
+      "image_digest": "sha256:20e3a4cd643fc7831193c5130c9a136023acee5883e5d5429e0385b77dc908c2",
+      "dataset": "OSM 2.68B",
+      "cap_bytes": 2147483648,
+      "swap_bytes": 0,
+      "disk_bytes": 21407211248,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 5226370,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 12,
+        "min": 2.733,
+        "p50": 9.4948,
+        "p95": 6731.6322,
+        "p99": 6731.6322,
+        "max": 6731.6322,
+        "mean": 1131.0051,
+        "p99_ci": [
+          95.7912,
+          6731.6322
+        ]
+      },
+      "warm_ms": {
+        "n": 24,
+        "min": 1.0792,
+        "p50": 8.9128,
+        "p95": 2779.9878,
+        "p99": 3065.8892,
+        "max": 3065.8892,
+        "mean": 514.4171,
+        "p99_ci": [
+          1716.2835,
+          3065.8892
+        ]
+      },
+      "memory_peak_bytes": 2147483648,
+      "io_rbytes": 43005005824,
+      "vm_hwm_bytes": 2041192448,
+      "rss_anon_bytes": null,
+      "rss_file_bytes": null,
+      "rss_scope": "gpstiles render CLI child ru_maxrss",
+      "parity": {
+        "kind": "reference",
+        "ok": true,
+        "value": 4949418372,
+        "tiles_checked": 12,
+        "world_oracle_checked": true
+      }
+    },
+    {
+      "suite": "out_of_ram_http",
+      "engine": "gpstiles_v2",
+      "transport": "http_keepalive",
+      "image_digest": "sha256:a135329f4f3dac16fbcf8686601fc4d81ca0d874e378a1082cccdadead68fc31",
+      "dataset": "OSM 2.68B",
+      "cap_bytes": 2147483648,
+      "swap_bytes": 0,
+      "disk_bytes": 9310401552,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 2273048,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 12,
+        "min": 1.3421,
+        "p50": 3.8088,
+        "p95": 9.7888,
+        "p99": 9.7888,
+        "max": 9.7888,
+        "mean": 4.2072,
+        "p99_ci": [
+          4.5839,
+          9.7888
+        ]
+      },
+      "warm_ms": {
+        "n": 36,
+        "min": 0.2852,
+        "p50": 2.5132,
+        "p95": 7.9657,
+        "p99": 7.9973,
+        "max": 7.9973,
+        "mean": 2.7561,
+        "p99_ci": [
+          5.6423,
+          7.9973
+        ]
+      },
+      "memory_peak_bytes": 28991488,
+      "io_rbytes": 1462272,
+      "vm_hwm_bytes": 27181056,
+      "rss_anon_bytes": 25100288,
+      "rss_file_bytes": 2080768,
+      "rss_scope": "gpstiles serve PID 1 /proc/1/status",
+      "parity": {
+        "kind": "pixels",
+        "ok": true,
+        "value": 4949418372,
+        "tiles_checked": 12
+      }
+    },
+    {
+      "suite": "out_of_ram_http",
+      "engine": "gpstiles_v1",
+      "transport": "http_close",
+      "image_digest": "sha256:20e3a4cd643fc7831193c5130c9a136023acee5883e5d5429e0385b77dc908c2",
+      "dataset": "OSM 2.68B",
+      "cap_bytes": 2147483648,
+      "swap_bytes": 0,
+      "disk_bytes": 21407211248,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 5226370,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 12,
+        "min": 3.4775,
+        "p50": 9.655,
+        "p95": 3568.4903,
+        "p99": 3568.4903,
+        "max": 3568.4903,
+        "mean": 597.6092,
+        "p99_ci": [
+          52.921,
+          3568.4903
+        ]
+      },
+      "warm_ms": {
+        "n": 36,
+        "min": 0.9454,
+        "p50": 8.5252,
+        "p95": 3102.4668,
+        "p99": 3136.7304,
+        "max": 3136.7304,
+        "mean": 542.3798,
+        "p99_ci": [
+          1751.624,
+          3136.7304
+        ]
+      },
+      "memory_peak_bytes": 2147483648,
+      "io_rbytes": 53805592576,
+      "vm_hwm_bytes": 2046169088,
+      "rss_anon_bytes": 274432,
+      "rss_file_bytes": 2033795072,
+      "rss_scope": "gpstiles serve PID 1 /proc/1/status",
+      "parity": {
+        "kind": "reference",
+        "ok": true,
+        "value": 4949418372,
+        "tiles_checked": 12,
+        "world_oracle_checked": true
+      }
+    },
+    {
+      "suite": "out_of_ram",
+      "engine": "gpstiles_v2",
+      "transport": "cli",
+      "image_digest": "sha256:a135329f4f3dac16fbcf8686601fc4d81ca0d874e378a1082cccdadead68fc31",
+      "dataset": "OSM 2.68B",
+      "cap_bytes": 4294967296,
+      "swap_bytes": 0,
+      "disk_bytes": 9310401552,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 2273048,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 12,
+        "min": 16.6191,
+        "p50": 19.122,
+        "p95": 25.6701,
+        "p99": 25.6701,
+        "max": 25.6701,
+        "mean": 19.5352,
+        "p99_ci": [
+          19.9808,
+          25.6701
+        ]
+      },
+      "warm_ms": {
+        "n": 24,
+        "min": 13.4298,
+        "p50": 16.4263,
+        "p95": 21.6557,
+        "p99": 21.989,
+        "max": 21.989,
+        "mean": 16.6267,
+        "p99_ci": [
+          21.6293,
+          21.989
+        ]
+      },
+      "memory_peak_bytes": 36884480,
+      "io_rbytes": 166637568,
+      "vm_hwm_bytes": 16785408,
+      "rss_anon_bytes": null,
+      "rss_file_bytes": null,
+      "rss_scope": "gpstiles render CLI child ru_maxrss",
+      "parity": {
+        "kind": "pixels",
+        "ok": true,
+        "value": 4949418372,
+        "tiles_checked": 12
+      }
+    },
+    {
+      "suite": "out_of_ram",
+      "engine": "gpstiles_v1",
+      "transport": "cli",
+      "image_digest": "sha256:20e3a4cd643fc7831193c5130c9a136023acee5883e5d5429e0385b77dc908c2",
+      "dataset": "OSM 2.68B",
+      "cap_bytes": 4294967296,
+      "swap_bytes": 0,
+      "disk_bytes": 21407211248,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 5226370,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 12,
+        "min": 2.7748,
+        "p50": 9.6364,
+        "p95": 2619.4583,
+        "p99": 2619.4583,
+        "max": 2619.4583,
+        "mean": 471.9558,
+        "p99_ci": [
+          51.3185,
+          2619.4583
+        ]
+      },
+      "warm_ms": {
+        "n": 24,
+        "min": 1.1045,
+        "p50": 8.2992,
+        "p95": 2531.8622,
+        "p99": 2614.7553,
+        "max": 2614.7553,
+        "mean": 461.6305,
+        "p99_ci": [
+          1559.6518,
+          2614.7553
+        ]
+      },
+      "memory_peak_bytes": 4294967296,
+      "io_rbytes": 39708180480,
+      "vm_hwm_bytes": 3496534016,
+      "rss_anon_bytes": null,
+      "rss_file_bytes": null,
+      "rss_scope": "gpstiles render CLI child ru_maxrss",
+      "parity": {
+        "kind": "reference",
+        "ok": true,
+        "value": 4949418372,
+        "tiles_checked": 12,
+        "world_oracle_checked": true
+      }
+    },
+    {
+      "suite": "out_of_ram_http",
+      "engine": "gpstiles_v2",
+      "transport": "http_keepalive",
+      "image_digest": "sha256:a135329f4f3dac16fbcf8686601fc4d81ca0d874e378a1082cccdadead68fc31",
+      "dataset": "OSM 2.68B",
+      "cap_bytes": 4294967296,
+      "swap_bytes": 0,
+      "disk_bytes": 9310401552,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 2273048,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 12,
+        "min": 1.4454,
+        "p50": 4.0,
+        "p95": 10.0283,
+        "p99": 10.0283,
+        "max": 10.0283,
+        "mean": 4.7833,
+        "p99_ci": [
+          5.2628,
+          10.0283
+        ]
+      },
+      "warm_ms": {
+        "n": 36,
+        "min": 0.2741,
+        "p50": 2.7333,
+        "p95": 8.9777,
+        "p99": 9.0472,
+        "max": 9.0472,
+        "mean": 3.087,
+        "p99_ci": [
+          6.7485,
+          9.0472
+        ]
+      },
+      "memory_peak_bytes": 28999680,
+      "io_rbytes": 1462272,
+      "vm_hwm_bytes": 27181056,
+      "rss_anon_bytes": 25100288,
+      "rss_file_bytes": 2080768,
+      "rss_scope": "gpstiles serve PID 1 /proc/1/status",
+      "parity": {
+        "kind": "pixels",
+        "ok": true,
+        "value": 4949418372,
+        "tiles_checked": 12
+      }
+    },
+    {
+      "suite": "out_of_ram_http",
+      "engine": "gpstiles_v1",
+      "transport": "http_close",
+      "image_digest": "sha256:20e3a4cd643fc7831193c5130c9a136023acee5883e5d5429e0385b77dc908c2",
+      "dataset": "OSM 2.68B",
+      "cap_bytes": 4294967296,
+      "swap_bytes": 0,
+      "disk_bytes": 21407211248,
+      "status": "ok",
+      "cold_resident_pct": 0.0,
+      "cold_total_pages": 5226370,
+      "cold_resident_pages": 0,
+      "cold_ms": {
+        "n": 12,
+        "min": 3.7265,
+        "p50": 9.9738,
+        "p95": 2605.7202,
+        "p99": 2605.7202,
+        "max": 2605.7202,
+        "mean": 437.918,
+        "p99_ci": [
+          54.2329,
+          2605.7202
+        ]
+      },
+      "warm_ms": {
+        "n": 36,
+        "min": 0.9762,
+        "p50": 8.6091,
+        "p95": 2640.7516,
+        "p99": 4068.1814,
+        "max": 4068.1814,
+        "mean": 548.8422,
+        "p99_ci": [
+          1965.1535,
+          4068.1814
+        ]
+      },
+      "memory_peak_bytes": 4294967296,
+      "io_rbytes": 48735420416,
+      "vm_hwm_bytes": 3758997504,
+      "rss_anon_bytes": 274432,
+      "rss_file_bytes": 3738185728,
+      "rss_scope": "gpstiles serve PID 1 /proc/1/status",
+      "parity": {
+        "kind": "reference",
+        "ok": true,
+        "value": 4949418372,
+        "tiles_checked": 12,
+        "world_oracle_checked": true
+      }
+    }
+  ]
+}
