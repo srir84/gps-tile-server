@@ -24,6 +24,7 @@
 #define GPT2_MAX_PYR_BLOB 655360u    /* 65,536 * 10 bytes worst-case LEB128 */
 #define GPT2_PENTRY_WIRE_SIZE 32u
 
+struct blkcache;
 struct gpt2_file;
 struct gpt2_writer;
 struct gpt2_cursor;
@@ -91,12 +92,18 @@ void gpt2_close(struct gpt2_file *g);
 uint64_t gpt2_block_count(const struct gpt2_file *g);
 uint64_t gpt2_pyr_count(const struct gpt2_file *g);
 uint64_t gpt2_pyr_thresh(const struct gpt2_file *g);
+uint64_t gpt2_dataset_id(const struct gpt2_file *g);
 const struct wm_index *gpt2_wm(const struct gpt2_file *g);
+void gpt2_set_cache(struct gpt2_file *g, struct blkcache *cache);
 
 /* ---- Per-Query Heap Cursor (thread-safe: one per query/thread, never shared) ---- */
 
 struct gpt2_cursor *gpt2_cursor_new(const struct gpt2_file *g);
 void gpt2_cursor_free(struct gpt2_cursor *c);
+/* Persistent thread-local cursor pool (freed via pthread_key_t destructor on worker exit, and
+ * atexit() on the main thread). Always resets sticky errors and private slots on acquire. */
+struct gpt2_cursor *gpt2_cursor_acquire(const struct gpt2_file *g);
+void gpt2_cursor_release(struct gpt2_cursor *c);
 const struct gpt2_error *gpt2_cursor_error(const struct gpt2_cursor *c);
 
 /* Reads keys[i] (i < count) into *code_out, checking superblock CRC-32 and canonical encoding. */

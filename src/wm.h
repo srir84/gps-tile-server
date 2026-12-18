@@ -56,6 +56,7 @@ struct wm_tmp_factory {
     void *ctx;
 };
 
+struct blkcache;
 struct wm_index;
 struct wm_cursor;
 
@@ -107,11 +108,16 @@ enum tilefile_status wm_open(int fd, const unsigned char *buf, uint64_t file_siz
                              uint32_t hdr_wm_bits, uint32_t hdr_wm_crc32, struct wm_index **out);
 
 void wm_close(struct wm_index *wm);
+void wm_set_cache(struct wm_index *wm, struct blkcache *cache, uint64_t dataset_id);
 const struct wm_params *wm_get_params(const struct wm_index *wm);
 
-/* Per-query heap cursor (one per query/thread, never shared). */
+/* Per-query heap cursor (one per query/thread, never shared).
+ * wm_cursor_acquire / wm_cursor_release reuse one persistent thread-local cursor per worker thread
+ * (freed via pthread_key_t destructor on thread exit, and atexit() on the main thread). */
 struct wm_cursor *wm_cursor_new(const struct wm_index *wm);
 void wm_cursor_free(struct wm_cursor *c);
+struct wm_cursor *wm_cursor_acquire(const struct wm_index *wm);
+void wm_cursor_release(struct wm_cursor *c);
 enum wm_err wm_cursor_error(const struct wm_cursor *c);
 int wm_cursor_errno(const struct wm_cursor *c);
 /* 1 if the cursor's pread I/O buffer is 64-byte cache-line aligned. */

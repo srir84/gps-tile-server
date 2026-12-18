@@ -63,13 +63,14 @@ static inline int render_tile_time(const struct tilefile *tf, unsigned zoom, uin
     if (tf == NULL || png == NULL || size == NULL || points == NULL || zoom > GEO_MAX_ZOOM ||
         ((uint64_t)x >> zoom) != 0u || ((uint64_t)y >> zoom) != 0u || !tilefile_has_time(tf))
         return RENDER_BAD_TILE;
-    uint64_t *counts = (uint64_t *)malloc(RENDER_PIXELS * sizeof *counts);
+    int owned = 0;
+    uint64_t *counts = tilefile_counts_acquire(&owned);
     if (counts == NULL)
         return RENDER_NO_MEMORY;
     int status = render_count_checked_time(tf, zoom, x, y, t0, t1, counts, points);
     if (status == RENDER_OK && render_png(counts, tf->header.max_pixel_count[zoom], png, size) != 0)
         status = RENDER_NO_MEMORY;
-    free(counts);
+    tilefile_counts_release(counts, owned);
     return status;
 }
 

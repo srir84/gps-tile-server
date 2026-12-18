@@ -933,7 +933,9 @@ def bench_gpstiles_http_out_of_ram(
         if cg["memory_max_bytes"] != cap_bytes or cg["swap_max_bytes"] != 0:
             raise RuntimeError(f"{engine} HTTP server cgroup mismatch: {cg}")
 
-        needs_stop_to_evict = filename.endswith(".gpt")
+        # Always restart the server around volume eviction so both OS page cache and the userspace
+        # checked-data CLOCK cache (step 25) are 100% cold before every cold sample.
+        needs_stop_to_evict = True
         peak_bytes_max = 0
         vm_hwm_max = 0
         rss_anon_max = 0
@@ -946,6 +948,8 @@ def bench_gpstiles_http_out_of_ram(
                 ev_r = evict_volume_paths(vol_name, [filename], run_id, v2_image, max_resident_pct=0.0)
                 run_cmd(["docker", "start", cname], timeout=30)
                 _wait_http_in_net(client_cname, cname, 8080, path="/api/datasets", timeout_s=30.0)
+                if filename.endswith(".gpt2"):
+                    ev_r = evict_volume_paths(vol_name, [filename], run_id, v2_image, max_resident_pct=0.0)
                 return ev_r
             return evict_volume_paths(vol_name, [filename], run_id, v2_image, max_resident_pct=0.0)
 
@@ -1883,6 +1887,11 @@ def bench_gpstiles_time_queries(
                 })
                 continue
 
+            run_cmd(["docker", "stop", "-t", "10", cname], timeout=30)
+            ev = evict_volume_paths(vol_name, [gpt2_name], run_id, v2_image, max_resident_pct=0.0)
+            run_cmd(["docker", "start", cname], timeout=30)
+            _wait_http_in_net(client_cname, cname, 8080, path="/api/datasets", timeout_s=30.0)
+            # Evict any directory/header pages loaded during serve startup so cold_ms starts at 0% OS cache too.
             ev = evict_volume_paths(vol_name, [gpt2_name], run_id, v2_image, max_resident_pct=0.0)
             bbox = f"{q['west']!r},{q['south']!r},{q['east']!r},{q['north']!r}"
             url = f"/api/datasets/{ds_id}/count?bbox={bbox}"

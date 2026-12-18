@@ -17,6 +17,7 @@
 
 #include "area.h"
 #include "build.h"
+#include "cache.h"
 #include "geo.h"
 #include "gpt2.h"
 #include "import.h"
@@ -1686,6 +1687,397 @@ static void concurrent_shared_gpt2_and_wm_readers_are_race_free(void)
         CHECK(args[i].failed == 0);
 }
 
+static void cached_gpt2_wm_parity_explain_corrupt_and_1mib_stress(void)
+{
+    /* Build a multi-superblock timed .gpt2 with pyramid + WM (enough points to span multiple
+     * superblocks, pyramid tiles, and WM chunks). */
+    const size_t n = 40000u;
+    uint64_t *codes = malloc(n * sizeof *codes);
+    int64_t *ts = malloc(n * sizeof *ts);
+    CHECK(codes != NULL && ts != NULL);
+
+    struct area_box box;
+    const char *why = NULL;
+    CHECK(area_parse_bbox("-90,-45,90,45", &box, &why) == 0);
+    const int64_t t0 = 1700000200, t1 = 1700000700;
+    uint64_t want_z1[4] = {0, 0, 0, 0};
+    uint64_t want_world_time = 0, want_box_all = 0, want_box_time = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t wx = (uint32_t)(((uint64_t)i * UINT64_C(2654435761)) & UINT32_MAX);
+        uint32_t wy = (uint32_t)(((uint64_t)i * UINT64_C(2246822519) + 17u) & UINT32_MAX);
+        codes[i] = geo_code(wx, wy);
+        want_z1[((wy >> 31) << 1) | (wx >> 31)]++;
+        int64_t t = 1700000000 + (int64_t)((i * 37u) % 1000u);
+        ts[i] = t;
+        int in_t = (t >= t0 && t <= t1);
+        int in_b = (wx >= box.x0 && wx <= box.x1 && wy >= box.y0 && wy <= box.y1);
+        if (in_t)
+            want_world_time++;
+        if (in_b)
+            want_box_all++;
+        if (in_b && in_t)
+            want_box_time++;
+    }
+    size_t sz = 0;
+    unsigned char *buf = build_timed_gpt2_buf_ex(codes, ts, n, 8u << 20, 4096u, 1u, &sz, NULL);
+    CHECK(buf != NULL);
+    free(codes);
+    free(ts);
+
+    /* 1. Warm repeat explain counters (bytes_crc == 0 && chunk_reads == 0 && cache_hits > 0) and
+     *    exact cached vs uncached parity across tiles, counts, wm_access, wm_select, wm_extract. */
+    struct tilefile tf_unc, tf_c;
+    CHECK(tilefile_check(buf, sz, &tf_unc) == TILEFILE_OK);
+    CHECK(tilefile_check(buf, sz, &tf_c) == TILEFILE_OK);
+    struct blkcache *cache64 = blkcache_new(64u);
+    CHECK(cache64 != NULL);
+    tilefile_set_cache(&tf_c, cache64);
+
+    uint64_t *px_u = malloc(RENDER_PIXELS * sizeof *px_u);
+    uint64_t *px_c = malloc(RENDER_PIXELS * sizeof *px_c);
+    CHECK(px_u != NULL && px_c != NULL);
+    uint64_t pts_u = 0, pts_c = 0;
+
+    /* Untimed dense tile 0/0/0: cold then warm repeat -> 0 chunk_reads, 0 bytes_crc, >= 1 cache_hits. */
+    CHECK(render_count_checked(&tf_unc, 0u, 0u, 0u, px_u, &pts_u) == RENDER_OK);
+    tilefile_explain_reset();
+    CHECK(render_count_checked(&tf_c, 0u, 0u, 0u, px_c, &pts_c) == RENDER_OK);
+    struct tilefile_explain ex_cold = {0}, ex_warm = {0};
+    tilefile_explain_get(&ex_cold);
+    CHECK(ex_cold.chunk_reads > 0u && ex_cold.bytes_crc > 0u);
+    CHECK_EQ_U64(pts_u, pts_c);
+    CHECK(memcmp(px_u, px_c, RENDER_PIXELS * sizeof *px_u) == 0);
+
+    tilefile_explain_reset();
+    CHECK(render_count_checked(&tf_c, 0u, 0u, 0u, px_c, &pts_c) == RENDER_OK);
+    tilefile_explain_get(&ex_warm);
+    CHECK_EQ_U64(ex_warm.chunk_reads, 0u);
+    CHECK_EQ_U64(ex_warm.bytes_crc, 0u);
+    CHECK(ex_warm.cache_hits > 0u);
+    CHECK(memcmp(px_u, px_c, RENDER_PIXELS * sizeof *px_u) == 0);
+
+    /* Timed tile 0/0/0: cold then warm repeat -> 0 chunk_reads, 0 bytes_crc, cache_hits > 0. */
+    CHECK(render_count_checked_time(&tf_unc, 0u, 0u, 0u, t0, t1, px_u, &pts_u) == RENDER_OK);
+    tilefile_explain_reset();
+    CHECK(render_count_checked_time(&tf_c, 0u, 0u, 0u, t0, t1, px_c, &pts_c) == RENDER_OK);
+    CHECK_EQ_U64(pts_u, pts_c);
+    CHECK_EQ_U64(pts_c, want_world_time);
+    CHECK(memcmp(px_u, px_c, RENDER_PIXELS * sizeof *px_u) == 0);
+
+    tilefile_explain_reset();
+    CHECK(render_count_checked_time(&tf_c, 0u, 0u, 0u, t0, t1, px_c, &pts_c) == RENDER_OK);
+    tilefile_explain_get(&ex_warm);
+    CHECK_EQ_U64(ex_warm.chunk_reads, 0u);
+    CHECK_EQ_U64(ex_warm.bytes_crc, 0u);
+    CHECK(ex_warm.cache_hits > 0u);
+    CHECK(ex_warm.intervals > 0u);
+    CHECK(ex_warm.ranks > 0u);
+    CHECK(memcmp(px_u, px_c, RENDER_PIXELS * sizeof *px_u) == 0);
+
+    /* Timed bbox count: cold then warm repeat -> exact parity + 0 chunk_reads/bytes_crc on repeat. */
+    uint64_t bc_u = 0, bc_c = 0;
+    CHECK(area_count_checked_time(&tf_unc, &box, t0, t1, &bc_u, NULL) == AREA_OK);
+    CHECK(area_count_checked_time(&tf_c, &box, t0, t1, &bc_c, NULL) == AREA_OK);
+    CHECK_EQ_U64(bc_u, want_box_time);
+    CHECK_EQ_U64(bc_c, want_box_time);
+
+    tilefile_explain_reset();
+    CHECK(area_count_checked_time(&tf_c, &box, t0, t1, &bc_c, NULL) == AREA_OK);
+    tilefile_explain_get(&ex_warm);
+    CHECK_EQ_U64(ex_warm.chunk_reads, 0u);
+    CHECK_EQ_U64(ex_warm.bytes_crc, 0u);
+    CHECK(ex_warm.cache_hits > 0u);
+    CHECK(ex_warm.edges > 0u);
+
+    /* Cached wm_access, wm_select, wm_extract parity vs uncached. */
+    struct wm_cursor *wu = wm_cursor_acquire(tilefile_wm(&tf_unc));
+    struct wm_cursor *wc = wm_cursor_acquire(tilefile_wm(&tf_c));
+    CHECK(wu != NULL && wc != NULL);
+    for (uint64_t p = 0; p < n; p += 1337u) {
+        uint16_t bu = 0, bc = 0;
+        CHECK(wm_access(wu, p, &bu) == 0);
+        CHECK(wm_access(wc, p, &bc) == 0);
+        CHECK_EQ_U64(bu, bc);
+    }
+    for (uint16_t bkt = 0; bkt < 20u; bkt++) {
+        int fu = 0, fc = 0;
+        uint64_t pu = 0, pc = 0;
+        CHECK(wm_select(wu, bkt, 5u, &fu, &pu) == 0);
+        CHECK(wm_select(wc, bkt, 5u, &fc, &pc) == 0);
+        CHECK(fu == fc && pu == pc);
+    }
+    uint16_t ex_u[128], ex_c[128];
+    CHECK(wm_extract(wu, 1000u, 1128u, ex_u) == 0);
+    CHECK(wm_extract(wc, 1000u, 1128u, ex_c) == 0);
+    CHECK(memcmp(ex_u, ex_c, sizeof ex_u) == 0);
+    wm_cursor_release(wu);
+    wm_cursor_release(wc);
+
+    free(px_u);
+    free(px_c);
+    tilefile_close(&tf_unc);
+    tilefile_close(&tf_c);
+    blkcache_free(cache64);
+
+    /* 2. Cold-cache bit-flips AND CRC-valid malformed blocks in superblock, pyramid blob, AND WM chunk
+     *    MUST fail cleanly and NEVER be admitted into the cache (a repeat query must STILL fail!). */
+    uint64_t wm_off = load_le64(buf + 344u);
+    unsigned char *bad = malloc(sz);
+    CHECK(bad != NULL);
+    struct blkcache *chk_cache = blkcache_new(16u);
+    CHECK(chk_cache != NULL);
+
+    /* 2a. Superblock 0 bit-flip. */
+    memcpy(bad, buf, sz);
+    bad[GPT2_HEADER_SIZE + 10u] ^= 0x01u;
+    struct tilefile btf;
+    CHECK(tilefile_check(bad, sz, &btf) == TILEFILE_OK);
+    tilefile_set_cache(&btf, chk_cache);
+    uint64_t tmp_code = 0;
+    CHECK(tilefile_read_code(&btf, 0u, &tmp_code) != 0);
+    CHECK(tilefile_read_code(&btf, 0u, &tmp_code) != 0); /* still fails: not admitted! */
+    tilefile_close(&btf);
+
+    /* 2b. Pyramid blob bit-flip (root tile 0/0/0 at pidx[0].file_off). */
+    unsigned char *png = NULL;
+    size_t png_sz = 0;
+    uint64_t rpts = 0;
+    uint64_t pidx_off = load_le64(buf + 320u);
+    uint64_t root_foff = load_le64(buf + pidx_off + 8u);
+    memcpy(bad, buf, sz);
+    bad[root_foff] ^= 0x01u;
+    CHECK(tilefile_check(bad, sz, &btf) == TILEFILE_OK);
+    tilefile_set_cache(&btf, chk_cache);
+    CHECK(render_tile(&btf, 0u, 0u, 0u, &png, &png_sz, &rpts) == RENDER_DATA_ERROR);
+    CHECK(render_tile(&btf, 0u, 0u, 0u, &png, &png_sz, &rpts) == RENDER_DATA_ERROR);
+    tilefile_close(&btf);
+
+    /* 2c. WM chunk 0 bit-flip on cold-cache fd (corrupted after open, before first cached read). */
+    {
+        char wpath[] = "/tmp/gpstiles-s25-wbad-XXXXXX";
+        int wfd = mkstemp(wpath);
+        CHECK(wfd >= 0);
+        size_t ww = 0;
+        while (ww < sz) {
+            ssize_t w = write(wfd, buf + ww, sz - ww);
+            if (w <= 0)
+                break;
+            ww += (size_t)w;
+        }
+        CHECK(ww == sz);
+        CHECK(tilefile_open(wpath, &btf) == TILEFILE_OK);
+        tilefile_set_cache(&btf, chk_cache);
+        unsigned char wb_byte = 0;
+        CHECK(pread(wfd, &wb_byte, 1u, (off_t)(wm_off + WM_HEADER_SIZE + WM_LINE_BYTES + 12u)) == 1);
+        wb_byte ^= 0x01u;
+        CHECK(pwrite(wfd, &wb_byte, 1u, (off_t)(wm_off + WM_HEADER_SIZE + WM_LINE_BYTES + 12u)) == 1);
+        close(wfd);
+        uint64_t tcnt = 0;
+        CHECK(tilefile_count_tile_time(&btf, 0u, 0u, 0u, t0, t1, &tcnt) == -3);
+        CHECK(tilefile_count_tile_time(&btf, 0u, 0u, 0u, t0, t1, &tcnt) == -3);
+        tilefile_close(&btf);
+        unlink(wpath);
+    }
+
+    /* 2d. CRC-VALID malformed FOR-64 superblock with cache attached (Codex R1 #9):
+     *     Corrupt subblock 1's bw to 65 while keeping subblock 0 intact and recomputing block_crcs[0],
+     *     dir_crc32, and header_crc32. Requesting index 0 (valid subblock 0) MUST fail on BOTH first
+     *     and repeat queries (proves full for64_validate_super runs on admission and blocks caching). */
+    {
+        memcpy(bad, buf, sz);
+        uint64_t b_cnt = load_le64(bad + 280u);
+        uint64_t d_off = load_le64(bad + 312u);
+        uint64_t p_off = load_le64(bad + 320u);
+        uint64_t sb0_off = GPT2_HEADER_SIZE;
+        uint64_t sb0_end = load_le64(bad + d_off + b_cnt * 8u + 8u);
+        uint16_t rel1 = (uint16_t)((uint16_t)bad[sb0_off + 2u] | ((uint16_t)bad[sb0_off + 3u] << 8));
+        bad[sb0_off + rel1 + 8u] = 65u; /* invalid bw in subblock 1; subblock 0 stays valid */
+        uint32_t sb0_crc = crc32_all(bad + sb0_off, (size_t)(sb0_end - sb0_off));
+        store_le32(bad + d_off + (2u * b_cnt + 1u) * 8u, sb0_crc);
+        uint32_t dir_crc = crc32_all(bad + d_off, (size_t)(p_off - d_off));
+        store_le32(bad + 336u, dir_crc);
+        recompute_gpt2_header_crc(bad);
+
+        CHECK(tilefile_check(bad, sz, &btf) == TILEFILE_OK);
+        tilefile_set_cache(&btf, chk_cache);
+        CHECK(tilefile_read_code(&btf, 0u, &tmp_code) != 0);
+        CHECK(tilefile_read_code(&btf, 0u, &tmp_code) != 0); /* still fails: never admitted! */
+        tilefile_close(&btf);
+    }
+
+    /* 2e. CRC-VALID malformed WM chunk with cache attached (Codex R1 #9):
+     *     Build a timed .gpt2 with max_bucket == domain_max (255, wm_bits == 8) so wm_open checks
+     *     first/last lines cleanly; corrupt interior line 1's prefix1 in chunk 0 AND forge valid
+     *     chunk_crcs + wm_crc32 + header_crc32. Reading valid line 0 in chunk 0 MUST fail TWICE! */
+    {
+        const size_t mn = 5000u;
+        uint64_t *mc = malloc(mn * sizeof *mc);
+        int64_t *mt = malloc(mn * sizeof *mt);
+        CHECK(mc != NULL && mt != NULL);
+        for (size_t i = 0; i < mn; i++) {
+            mc[i] = geo_code((uint32_t)(i * 100000u), (uint32_t)(i * 100000u));
+            mt[i] = 1700000000 + (int64_t)(i & 255u);
+        }
+        size_t msz = 0;
+        unsigned char *mbuf = build_timed_gpt2_buf_ex(mc, mt, mn, 4u << 20, 4096u, 1u, &msz, NULL);
+        CHECK(mbuf != NULL);
+        free(mc);
+        free(mt);
+        uint64_t m_wmoff = load_le64(mbuf + 344u);
+        /* Corrupt interior line 1 prefix1 on level 0 (line 0 and last line stay intact) + forge CRCs. */
+        store_le64(mbuf + m_wmoff + WM_HEADER_SIZE + WM_LINE_BYTES, UINT64_C(4999));
+        forge_wm_crcs(mbuf, msz);
+
+        CHECK(tilefile_check(mbuf, msz, &btf) == TILEFILE_OK);
+        tilefile_set_cache(&btf, chk_cache);
+        uint64_t mcnt = 0;
+        CHECK(tilefile_count_tile_time(&btf, 0u, 0u, 0u, 1700000010, 1700000100, &mcnt) == -3);
+        CHECK(tilefile_count_tile_time(&btf, 0u, 0u, 0u, 1700000010, 1700000100, &mcnt) == -3);
+        tilefile_close(&btf);
+        free(mbuf);
+    }
+
+    /* 2f. Structurally-valid CRC-ONLY superblock mismatch (proves sb_fetch_verified checks CRC-32,
+     *     not just FOR-64 syntax): flip block_crcs[0] ^= 1 and recompute dir_crc32 + header_crc32. */
+    {
+        memcpy(bad, buf, sz);
+        uint64_t b_cnt = load_le64(bad + 280u);
+        uint64_t d_off = load_le64(bad + 312u);
+        uint64_t p_off = load_le64(bad + 320u);
+        size_t crc0_pos = (size_t)(d_off + (2u * b_cnt + 1u) * 8u);
+        store_le32(bad + crc0_pos, load_le32(bad + crc0_pos) ^ 1u);
+        store_le32(bad + 336u, crc32_all(bad + d_off, (size_t)(p_off - d_off)));
+        recompute_gpt2_header_crc(bad);
+        CHECK(tilefile_check(bad, sz, &btf) == TILEFILE_OK);
+        tilefile_set_cache(&btf, chk_cache);
+        CHECK(tilefile_read_code(&btf, 0u, &tmp_code) != 0);
+        CHECK(tilefile_read_code(&btf, 0u, &tmp_code) != 0); /* never admitted! */
+        tilefile_close(&btf);
+    }
+
+    /* 2g. Structurally-valid CRC-ONLY WM corruption (cancelling 0->1 and 1->0 bit swap inside chunk 0
+     *     line 1 preserves exact line popcount & prefix1 continuity -> ONLY admission CRC-32 catches it!). */
+    {
+        char cpath[] = "/tmp/gpstiles-s25-wcrc-XXXXXX";
+        int cfd = mkstemp(cpath);
+        CHECK(cfd >= 0);
+        size_t cw = 0;
+        while (cw < sz) {
+            ssize_t w = write(cfd, buf + cw, sz - cw);
+            if (w <= 0)
+                break;
+            cw += (size_t)w;
+        }
+        CHECK(cw == sz);
+        CHECK(tilefile_open(cpath, &btf) == TILEFILE_OK);
+        tilefile_set_cache(&btf, chk_cache);
+        off_t woff = (off_t)(wm_off + WM_HEADER_SIZE + WM_LINE_BYTES + 8u);
+        unsigned char raw8[8];
+        CHECK(pread(cfd, raw8, 8u, woff) == 8);
+        uint64_t word = load_le64(raw8);
+        CHECK(word != 0u && word != UINT64_MAX);
+        unsigned b0 = 0u, b1 = 0u;
+        while (((word >> b0) & 1u) != 0u)
+            b0++;
+        while (((word >> b1) & 1u) == 0u)
+            b1++;
+        word ^= (UINT64_C(1) << b0) | (UINT64_C(1) << b1); /* popcount identical! */
+        store_le64(raw8, word);
+        CHECK(pwrite(cfd, raw8, 8u, woff) == 8);
+        close(cfd);
+        uint64_t tcnt = 0;
+        CHECK(tilefile_count_tile_time(&btf, 0u, 0u, 0u, t0, t1, &tcnt) == -3);
+        CHECK(tilefile_count_tile_time(&btf, 0u, 0u, 0u, t0, t1, &tcnt) == -3);
+        tilefile_close(&btf);
+        unlink(cpath);
+    }
+    blkcache_free(chk_cache);
+    free(bad);
+
+    /* 3. 8-worker shared cache concurrency stress across 1 MiB (eviction pressure), 2 MiB (superblock
+     *    pin_ent[2] boundary), and 16 MiB (both pin_ent[2] AND WM lvl_pin[16][2] active under TSan!). */
+    char good_path[] = "/tmp/gpstiles-s25-good-XXXXXX";
+    char bad_path[] = "/tmp/gpstiles-s25-bad-XXXXXX";
+    int gfd = mkstemp(good_path);
+    int bfd = mkstemp(bad_path);
+    CHECK(gfd >= 0 && bfd >= 0);
+    size_t wg = 0, wb = 0;
+    while (wg < sz) {
+        ssize_t w = write(gfd, buf + wg, sz - wg);
+        if (w <= 0)
+            break;
+        wg += (size_t)w;
+    }
+    while (wb < sz) {
+        ssize_t w = write(bfd, buf + wb, sz - wb);
+        if (w <= 0)
+            break;
+        wb += (size_t)w;
+    }
+    close(gfd);
+    free(buf);
+    CHECK(wg == sz && wb == sz);
+
+    struct tilefile tf_s, bad_s;
+    enum tilefile_status st_g = tilefile_open(good_path, &tf_s);
+    enum tilefile_status st_b = tilefile_open(bad_path, &bad_s);
+    unsigned char flip_b = 0;
+    ssize_t pr = pread(bfd, &flip_b, 1u, (off_t)(wm_off + WM_HEADER_SIZE + WM_LINE_BYTES + 12u));
+    flip_b ^= 0xFFu;
+    ssize_t pw = pwrite(bfd, &flip_b, 1u, (off_t)(wm_off + WM_HEADER_SIZE + WM_LINE_BYTES + 12u));
+    close(bfd);
+    CHECK(st_g == TILEFILE_OK && st_b == TILEFILE_OK && pr == 1 && pw == 1);
+
+    static const unsigned stress_mibs[3] = {1u, 2u, 16u};
+    for (size_t mi = 0; mi < 3u; mi++) {
+        struct blkcache *scache = blkcache_new(stress_mibs[mi]);
+        CHECK(scache != NULL);
+        tilefile_set_cache(&tf_s, scache);
+        tilefile_set_cache(&bad_s, scache);
+
+        _Atomic int go = 0;
+        pthread_t tids[8];
+        struct conc_reader_arg args[8];
+        int started = 0;
+        for (int i = 0; i < 8; i++) {
+            args[i] = (struct conc_reader_arg){
+                .tf = &tf_s,
+                .bad_tf = &bad_s,
+                .box = &box,
+                .t0 = t0,
+                .t1 = t1,
+                .want_world_all = n,
+                .want_z1 = {want_z1[0], want_z1[1], want_z1[2], want_z1[3]},
+                .want_world_time = want_world_time,
+                .want_box_all = want_box_all,
+                .want_box_time = want_box_time,
+                .go = &go,
+                .tid = i,
+                .failed = 0,
+            };
+            if (pthread_create(&tids[i], NULL, conc_reader_worker, &args[i]) != 0)
+                break;
+            started++;
+        }
+        atomic_store_explicit(&go, 1, memory_order_release);
+        for (int i = 0; i < started; i++)
+            CHECK(pthread_join(tids[i], NULL) == 0);
+        CHECK(started == 8);
+        for (int i = 0; i < 8; i++)
+            CHECK(args[i].failed == 0);
+        CHECK(blkcache_used_bytes(scache) <= blkcache_capacity_bytes(scache));
+
+        tilefile_set_cache(&tf_s, NULL);
+        tilefile_set_cache(&bad_s, NULL);
+        blkcache_free(scache);
+    }
+
+    tilefile_close(&tf_s);
+    tilefile_close(&bad_s);
+    unlink(good_path);
+    unlink(bad_path);
+}
+
 const struct check_case wm_cases[] = {
     {"wm_popcount_dispatch_matches_scalar_swar",
      "broken x86-64 popcnt dispatch, wrong SWAR bitmask, untested software fallback, unsafe error sanitization, or first-use pthread_once data race across threads (step 24)",
@@ -1714,5 +2106,8 @@ const struct check_case wm_cases[] = {
     {"concurrent_shared_gpt2_and_wm_readers_are_race_free",
      "data races on sb_verified/pidx_verified atomic bitsets over shared pread fds, zoom-1 count mismatch, cursor aliasing, or thread-local error races across concurrent .gpt2/WM readers under ThreadSanitizer (step 24)",
      concurrent_shared_gpt2_and_wm_readers_are_race_free},
+    {"cached_gpt2_wm_parity_explain_corrupt_and_1mib_stress",
+     "checked-data cache diverging from uncached results, failing to hit bytes_crc==0/chunk_reads==0 on warm repeats, admitting corrupt blocks on cold bit-flips, or racing under 8-worker 1 MiB shared cache contention (step 25)",
+     cached_gpt2_wm_parity_explain_corrupt_and_1mib_stress},
 };
 const size_t wm_cases_count = sizeof wm_cases / sizeof wm_cases[0];

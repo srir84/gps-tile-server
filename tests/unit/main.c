@@ -16,6 +16,7 @@ int main(void)
     check_suite(render_cases, render_cases_count);
     check_suite(area_cases, area_cases_count);
     check_suite(for64_cases, for64_cases_count);
+    check_suite(cache_cases, cache_cases_count);
     check_suite(radix_cases, radix_cases_count);
     check_suite(gpt2_cases, gpt2_cases_count);
     check_suite(wm_cases, wm_cases_count);

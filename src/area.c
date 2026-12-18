@@ -164,6 +164,8 @@ static void walk(struct walk *w, unsigned level, uint32_t sx, uint32_t sy, uint6
         }
         return;
     }
+    if (!inside)
+        tilefile_explain_inc_edges(1u);
     if (w->cur != NULL) {
         struct scan_ctx sc = {w, inside};
         if (gpt2_scan(w->cur, first, end, scan_leaf_cb, &sc) < 0) {
@@ -210,7 +212,7 @@ int area_count_checked(const struct tilefile *tf, const struct area_box *box, ui
 
     struct gpt2_cursor *cur = NULL;
     if (tf->format == TILEFILE_FORMAT_V2) {
-        cur = gpt2_cursor_new(tf->v2);
+        cur = gpt2_cursor_acquire(tf->v2);
         if (cur == NULL) {
             tilefile_record_error("area", "out of memory allocating gpt2 cursor", 0, 0, ENOMEM);
             return AREA_NO_MEMORY;
@@ -219,7 +221,7 @@ int area_count_checked(const struct tilefile *tf, const struct area_box *box, ui
     struct walk w = {tf, cur, box, 0, 0, NULL, NULL, stats, 0, 0, 0};
     walk(&w, 0, 0, 0, 0, 0, tf->header.count);
     enum gpt2_err_code err = cur != NULL ? gpt2_cursor_error(cur)->code : GPT2_OK;
-    gpt2_cursor_free(cur);
+    gpt2_cursor_release(cur);
     if (w.failed)
         return err == GPT2_E_NOMEM ? AREA_NO_MEMORY : err == GPT2_E_IO ? AREA_IO_ERROR : AREA_DATA_ERROR;
     if (count_out != NULL)
@@ -240,7 +242,7 @@ enum area_points_status area_points_checked(const struct tilefile *tf, const str
 
     struct gpt2_cursor *cur = NULL;
     if (tf->format == TILEFILE_FORMAT_V2) {
-        cur = gpt2_cursor_new(tf->v2);
+        cur = gpt2_cursor_acquire(tf->v2);
         if (cur == NULL) {
             tilefile_record_error("area", "out of memory allocating gpt2 cursor", 0, 0, ENOMEM);
             return AREA_POINTS_NO_MEMORY;
@@ -249,7 +251,7 @@ enum area_points_status area_points_checked(const struct tilefile *tf, const str
     struct walk w = {tf, cur, box, 0, limit, emit, context, NULL, 0, 0, 0};
     walk(&w, 0, 0, 0, 0, 0, tf->header.count);
     enum gpt2_err_code err = cur != NULL ? gpt2_cursor_error(cur)->code : GPT2_OK;
-    gpt2_cursor_free(cur);
+    gpt2_cursor_release(cur);
     if (emitted_out != NULL)
         *emitted_out = w.found;
     if (w.failed)
@@ -482,6 +484,8 @@ static void walk_timed(struct time_walk *w, unsigned level, uint32_t sx, uint32_
         return;
     }
 
+    if (!inside)
+        tilefile_explain_inc_edges(1u);
     scan_timed_slice(w, inside, first, end);
 }
 
@@ -506,8 +510,8 @@ int area_count_checked_time(const struct tilefile *tf, const struct area_box *bo
     struct time_walk w;
     memset(&w, 0, sizeof w);
     w.tf = tf;
-    w.cur = gpt2_cursor_new(tf->v2);
-    w.wcur = wm_cursor_new(wm);
+    w.cur = gpt2_cursor_acquire(tf->v2);
+    w.wcur = wm_cursor_acquire(wm);
     w.flt = flt;
     w.box = box;
     w.stats = stats;
@@ -518,8 +522,8 @@ int area_count_checked_time(const struct tilefile *tf, const struct area_box *bo
         free(w.bkts);
         free(w.batch_cnt);
         free(w.batch_iv);
-        wm_cursor_free(w.wcur);
-        gpt2_cursor_free(w.cur);
+        wm_cursor_release(w.wcur);
+        gpt2_cursor_release(w.cur);
         tilefile_record_error("area", "out of memory allocating timed count state", 0, 0, ENOMEM);
         return AREA_NO_MEMORY;
     }
@@ -530,8 +534,8 @@ int area_count_checked_time(const struct tilefile *tf, const struct area_box *bo
     free(w.bkts);
     free(w.batch_cnt);
     free(w.batch_iv);
-    wm_cursor_free(w.wcur);
-    gpt2_cursor_free(w.cur);
+    wm_cursor_release(w.wcur);
+    gpt2_cursor_release(w.cur);
     if (w.failed)
         return w.err_status;
     if (count_out != NULL)
@@ -571,8 +575,8 @@ enum area_points_status area_points_checked_time(const struct tilefile *tf, cons
     struct time_walk w;
     memset(&w, 0, sizeof w);
     w.tf = tf;
-    w.cur = gpt2_cursor_new(tf->v2);
-    w.wcur = wm_cursor_new(wm);
+    w.cur = gpt2_cursor_acquire(tf->v2);
+    w.wcur = wm_cursor_acquire(wm);
     w.flt = flt;
     w.box = box;
     w.limit = limit;
@@ -581,8 +585,8 @@ enum area_points_status area_points_checked_time(const struct tilefile *tf, cons
     w.bkts = malloc(WM_EXTRACT_MAX * sizeof *w.bkts);
     if (w.cur == NULL || w.wcur == NULL || w.bkts == NULL) {
         free(w.bkts);
-        wm_cursor_free(w.wcur);
-        gpt2_cursor_free(w.cur);
+        wm_cursor_release(w.wcur);
+        gpt2_cursor_release(w.cur);
         tilefile_record_error("area", "out of memory allocating timed export state", 0, 0, ENOMEM);
         return AREA_POINTS_NO_MEMORY;
     }
@@ -590,8 +594,8 @@ enum area_points_status area_points_checked_time(const struct tilefile *tf, cons
     walk_timed(&w, 0, 0, 0, 0, 0, tf->header.count);
 
     free(w.bkts);
-    wm_cursor_free(w.wcur);
-    gpt2_cursor_free(w.cur);
+    wm_cursor_release(w.wcur);
+    gpt2_cursor_release(w.cur);
     if (emitted_out != NULL)
         *emitted_out = w.found;
     if (w.failed)

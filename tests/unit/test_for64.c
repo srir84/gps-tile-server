@@ -162,11 +162,24 @@ static void for64_rejects_bad_and_noncanonical(void)
     memcpy(bad, buf, len);
     bad[0] ^= 1u;
     CHECK(for64_decode_super(bad, len, 5, out) != 0);
+    CHECK(for64_validate_super(bad, len, 5, NULL, NULL) != 0);
+    CHECK(for64_decode_subblock(bad, len, 5, 0, out, NULL) != 0);
+    size_t lb_idx = 0;
+    CHECK(for64_lower_bound(bad, len, 5, 0, 5, 10u, &lb_idx, NULL) != 0);
 
-    /* bw = 65 rejected. */
+    /* bw = 65 rejected across decode_super, validate_super, decode_subblock, and lower_bound. */
     memcpy(bad, buf, len);
     bad[2u + 8u] = 65u;
     CHECK(for64_decode_super(bad, len, 5, out) != 0);
+    CHECK(for64_validate_super(bad, len, 5, NULL, NULL) != 0);
+    CHECK(for64_decode_subblock(bad, len, 5, 0, out, NULL) != 0);
+    CHECK(for64_lower_bound(bad, len, 5, 0, 5, 10u, &lb_idx, NULL) != 0);
+
+    /* Truncated len rejected across decode_subblock and lower_bound. */
+    CHECK(for64_decode_subblock(buf, len - 1u, 5, 0, out, NULL) != 0);
+    CHECK(for64_lower_bound(buf, len - 1u, 5, 0, 5, 10u, &lb_idx, NULL) != 0);
+    CHECK(for64_decode_subblock(buf, 1u, 5, 0, out, NULL) != 0);
+    CHECK(for64_lower_bound(buf, 1u, 5, 0, 5, 10u, &lb_idx, NULL) != 0);
 
     /* Non-canonical over-wide bw (deltas fit in bw=1, claim bw=2) rejected. */
     unsigned char noncanon[2u + 9u + 1u];
@@ -175,6 +188,7 @@ static void for64_rejects_bad_and_noncanonical(void)
     noncanon[2u + 8u] = 2u; /* bw = 2 for 2 keys, delta = 1 (needs bw = 1) */
     noncanon[2u + 9u] = 1u;
     CHECK(for64_decode_super(noncanon, sizeof noncanon, 2, out) != 0);
+    CHECK(for64_validate_super(noncanon, sizeof noncanon, 2, NULL, NULL) != 0);
 
     /* base + delta overflow (base = UINT64_MAX - 1, delta = 2) rejected. */
     unsigned char wrap[2u + 9u + 1u];
@@ -186,6 +200,7 @@ static void for64_rejects_bad_and_noncanonical(void)
     wrap[2u + 8u] = 2u; /* bw = 2 */
     wrap[2u + 9u] = 2u; /* delta = 2 -> wraps past UINT64_MAX */
     CHECK(for64_decode_super(wrap, sizeof wrap, 2, out) != 0);
+    CHECK(for64_validate_super(wrap, sizeof wrap, 2, NULL, NULL) != 0);
 
     /* Non-monotonic deltas inside a sub-block (d1=3, d2=2) rejected. */
     unsigned char nonmono[2u + 9u + 1u];
@@ -194,6 +209,7 @@ static void for64_rejects_bad_and_noncanonical(void)
     nonmono[2u + 8u] = 2u; /* bw = 2, 3 keys -> 2 deltas * 2 bits = 4 bits */
     nonmono[2u + 9u] = (unsigned char)(3u | (2u << 2));
     CHECK(for64_decode_super(nonmono, sizeof nonmono, 3, out) != 0);
+    CHECK(for64_validate_super(nonmono, sizeof nonmono, 3, NULL, NULL) != 0);
 
     /* Two-subblock superblock (65 keys): corrupt rel_offs[1] and cross-subblock base < prev_key. */
     for (size_t i = 0; i < 65u; i++)
@@ -203,6 +219,7 @@ static void for64_rejects_bad_and_noncanonical(void)
     memcpy(bad2, buf, len);
     bad2[2u] ^= 1u; /* corrupt rel_offs[1] */
     CHECK(for64_decode_super(bad2, len, 65, out) != 0);
+    CHECK(for64_validate_super(bad2, len, 65, NULL, NULL) != 0);
 
     memcpy(bad2, buf, len);
     size_t sb1_off = (size_t)((uint16_t)bad2[2u] | ((uint16_t)bad2[3u] << 8));
@@ -210,6 +227,148 @@ static void for64_rejects_bad_and_noncanonical(void)
     for (unsigned k = 0; k < 8u; k++)
         bad2[sb1_off + k] = (unsigned char)(too_small >> (8u * k));
     CHECK(for64_decode_super(bad2, len, 65, out) != 0);
+    CHECK(for64_validate_super(bad2, len, 65, NULL, NULL) != 0);
+}
+
+static size_t brute_lower_bound(const uint64_t *keys, size_t lo, size_t hi, uint64_t val)
+{
+    for (size_t i = lo; i < hi; i++) {
+        if (keys[i] >= val)
+            return i;
+    }
+    return hi;
+}
+
+static void check_partial_lower_bound_all(const uint64_t *keys, size_t n)
+{
+    unsigned char tmp[FOR64_MAX_SUPER_BYTES];
+    size_t len = 0;
+    CHECK(for64_encode_super(keys, n, tmp, sizeof tmp, &len) == 0);
+    unsigned char *exact = malloc(len);
+    CHECK(exact != NULL);
+    memcpy(exact, tmp, len);
+
+    uint64_t fk = 0, lk = 0;
+    CHECK(for64_validate_super(exact, len, n, &fk, &lk) == 0);
+    CHECK_EQ_U64(fk, keys[0]);
+    CHECK_EQ_U64(lk, keys[n - 1u]);
+
+    /* Verify every sub-block via for64_decode_subblock. */
+    size_t nsb = (n + FOR64_BLOCK - 1u) / FOR64_BLOCK;
+    for (size_t s = 0; s < nsb; s++) {
+        uint64_t sb[FOR64_BLOCK];
+        size_t m = 0;
+        CHECK(for64_decode_subblock(exact, len, n, s, sb, &m) == 0);
+        size_t start = s * FOR64_BLOCK;
+        size_t want_m = n - start < FOR64_BLOCK ? n - start : FOR64_BLOCK;
+        CHECK_EQ_U64(m, want_m);
+        for (size_t i = 0; i < m; i++)
+            CHECK_EQ_U64(sb[i], keys[start + i]);
+    }
+    uint64_t sb_oob[FOR64_BLOCK];
+    CHECK(for64_decode_subblock(exact, len, n, nsb, sb_oob, NULL) != 0);
+
+    /* Probe critical keys and sub-block boundaries across full and partial [lo, hi) slices. */
+    size_t probes_idx[] = {0u, 1u, 62u, 63u, 64u, 65u, 127u, 128u, n / 2u, n - 1u};
+    for (size_t pi = 0; pi < sizeof probes_idx / sizeof probes_idx[0]; pi++) {
+        size_t idx = probes_idx[pi];
+        if (idx >= n)
+            continue;
+        uint64_t v = keys[idx];
+        uint64_t vals[3] = {v > 0u ? v - 1u : 0u, v, v < UINT64_MAX ? v + 1u : UINT64_MAX};
+        for (unsigned vi = 0; vi < 3u; vi++) {
+            size_t got = 0;
+            uint64_t pcnt = 0;
+            CHECK(for64_lower_bound(exact, len, n, 0u, n, vals[vi], &got, &pcnt) == 0);
+            CHECK_EQ_U64(got, brute_lower_bound(keys, 0u, n, vals[vi]));
+            /* O(log2(64)) sub-block probes + O(log2(64)) intra-subblock probes <= 14 (never full decode). */
+            CHECK(pcnt <= 14u);
+        }
+    }
+    for (unsigned q = 0; q < 40u; q++) {
+        size_t lo = (size_t)(check_rand() % (n + 1u));
+        size_t hi = (size_t)(check_rand() % (n + 1u));
+        if (lo > hi) {
+            size_t t = lo;
+            lo = hi;
+            hi = t;
+        }
+        uint64_t val = (q & 1u) ? keys[(size_t)(check_rand() % n)] : check_rand();
+        if ((q & 3u) == 1u && val > 0u)
+            val--;
+        if ((q & 3u) == 3u && val < UINT64_MAX)
+            val++;
+        size_t got = 0;
+        CHECK(for64_lower_bound(exact, len, n, lo, hi, val, &got, NULL) == 0);
+        CHECK_EQ_U64(got, brute_lower_bound(keys, lo, hi, val));
+    }
+    free(exact);
+}
+
+static void for64_partial_lower_bound_and_duplicates(void)
+{
+    uint64_t *keys = malloc(FOR64_SUPER * sizeof *keys);
+    CHECK(keys != NULL);
+
+    /* 1. 4,096 all-identical keys at 0, middle, and UINT64_MAX (Opus trap #4: duplicate runs). */
+    static const uint64_t dup_vals[3] = {0u, UINT64_C(0x123456789ABCDEF0), UINT64_MAX};
+    for (unsigned d = 0; d < 3u; d++) {
+        for (size_t i = 0; i < FOR64_SUPER; i++)
+            keys[i] = dup_vals[d];
+        check_partial_lower_bound_all(keys, FOR64_SUPER);
+    }
+
+    /* 2. Duplicate runs crossing sub-block boundaries (bw=0 sub-blocks mixed with bw>0 sub-blocks). */
+    for (size_t i = 0; i < 256u; i++) {
+        if (i < 60u)
+            keys[i] = 100u + (uint64_t)i;
+        else if (i < 140u)
+            keys[i] = 500u; /* crosses 63->64 and fills entire sub-block 1 (64..127, bw=0) into sub-block 2 */
+        else if (i < 200u)
+            keys[i] = 501u; /* starts inside sub-block 2 and crosses 191->192 */
+        else
+            keys[i] = 1000u + (uint64_t)i * 7u;
+    }
+    check_partial_lower_bound_all(keys, 256u);
+
+    /* 3. Value falling strictly between last key of sub-block j and base of sub-block j+1. */
+    for (size_t i = 0; i < 128u; i++)
+        keys[i] = i < 64u ? (100u + (uint64_t)i) : (1000u + (uint64_t)(i - 64u));
+    {
+        unsigned char buf[FOR64_MAX_SUPER_BYTES];
+        size_t len = 0, got = 0;
+        CHECK(for64_encode_super(keys, 128u, buf, sizeof buf, &len) == 0);
+        CHECK(for64_lower_bound(buf, len, 128u, 0u, 128u, 500u, &got, NULL) == 0);
+        CHECK_EQ_U64(got, 64u);
+        CHECK(for64_lower_bound(buf, len, 128u, 0u, 128u, 50u, &got, NULL) == 0);
+        CHECK_EQ_U64(got, 0u);
+        CHECK(for64_lower_bound(buf, len, 128u, 0u, 128u, 9999u, &got, NULL) == 0);
+        CHECK_EQ_U64(got, 128u);
+        /* Corrupted rel_off rejected defensively by for64_lower_bound / for64_decode_subblock. */
+        buf[2u] = 0xFFu;
+        buf[3u] = 0xFFu;
+        CHECK(for64_lower_bound(buf, len, 128u, 0u, 128u, 1000u, &got, NULL) != 0);
+        uint64_t sb[FOR64_BLOCK];
+        CHECK(for64_decode_subblock(buf, len, 128u, 1u, sb, NULL) != 0);
+    }
+
+    /* 4. 150 seeded random superblocks (6,000+ random range queries) including heavy duplicates. */
+    for (unsigned trial = 0; trial < 150u; trial++) {
+        size_t n = (size_t)(check_rand() % FOR64_SUPER) + 1u;
+        unsigned mode = trial % 5u;
+        uint64_t mask = mode == 0u   ? UINT64_MAX
+                        : mode == 1u ? ((UINT64_C(1) << (check_rand() % 63u + 1u)) - 1u)
+                        : mode == 2u ? 0xFFu
+                        : mode == 3u ? 0x7u
+                                     : 0x1u;
+        uint64_t prefix = check_rand() & ~mask;
+        for (size_t i = 0; i < n; i++)
+            keys[i] = prefix | (check_rand() & mask);
+        qsort(keys, n, sizeof *keys, cmp_u64);
+        check_partial_lower_bound_all(keys, n);
+    }
+
+    free(keys);
 }
 
 const struct check_case for64_cases[] = {
@@ -222,5 +381,8 @@ const struct check_case for64_cases[] = {
     {"for64_rejects_bad_and_noncanonical",
      "unsorted input, width > 64, non-canonical width, non-zero padding bits, bad rel_offs, base+delta wrap, or truncation accepted",
      for64_rejects_bad_and_noncanonical},
+    {"for64_partial_lower_bound_and_duplicates",
+     "partial 64-key sub-block lower_bound missing duplicate runs across sub-block boundaries, bw=0 sub-blocks, partial [lo,hi) slices, or corrupt rel_off OOB reads",
+     for64_partial_lower_bound_and_duplicates},
 };
 const size_t for64_cases_count = sizeof for64_cases / sizeof for64_cases[0];

@@ -27,4 +27,21 @@ int for64_encode_super(const uint64_t *keys, size_t n, unsigned char *dst, size_
  * nondecreasing order across and within sub-blocks, and exact consumption of `len`. Returns 0 or -1. */
 int for64_decode_super(const unsigned char *src, size_t len, size_t n, uint64_t *out);
 
+/* Runs the exact same strict canonical validation as for64_decode_super without requiring a 32 KiB
+ * decoded output buffer. Sets *first_out = keys[0] and *last_out = keys[n-1] (when non-NULL). */
+int for64_validate_super(const unsigned char *src, size_t len, size_t n, uint64_t *first_out, uint64_t *last_out);
+
+/* Decodes a single 64-key sub-block `sub_idx` (0 <= sub_idx < ceil(n/64)) from an already-validated
+ * canonical superblock src[0..len) into out[0..*m_out) (with 1 <= *m_out <= FOR64_BLOCK). Defensively
+ * bounds-checks all offsets and bit widths against `len`. Returns 0 or -1. */
+int for64_decode_subblock(const unsigned char *src, size_t len, size_t n, size_t sub_idx,
+                          uint64_t out[FOR64_BLOCK], size_t *m_out);
+
+/* Partial-decode lower_bound inside an already-validated canonical superblock src[0..len) of `n`
+ * keys over [lo, hi) (0 <= lo <= hi <= n): binary-searches the <= 64 sub-block bases in-place and
+ * decodes at most ONE 64-key sub-block. Writes first index in [lo, hi) with key >= value (or `hi`)
+ * to *idx_out and adds key comparisons to *probes_out (when non-NULL). Returns 0 or -1. */
+int for64_lower_bound(const unsigned char *src, size_t len, size_t n, size_t lo, size_t hi,
+                      uint64_t value, size_t *idx_out, uint64_t *probes_out);
+
 #endif

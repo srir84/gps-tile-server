@@ -7,7 +7,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -16,6 +18,141 @@
 #include "gpt2.h"
 
 static _Thread_local char g_tilefile_last_err[192];
+static _Thread_local struct tilefile_explain g_tilefile_explain;
+
+void tilefile_explain_reset(void)
+{
+    memset(&g_tilefile_explain, 0, sizeof g_tilefile_explain);
+}
+
+void tilefile_explain_get(struct tilefile_explain *out)
+{
+    if (out != NULL)
+        *out = g_tilefile_explain;
+}
+
+void tilefile_explain_add(const struct tilefile_explain *delta)
+{
+    if (delta == NULL)
+        return;
+    g_tilefile_explain.chunk_reads += delta->chunk_reads;
+    g_tilefile_explain.cache_hits += delta->cache_hits;
+    g_tilefile_explain.bytes_crc += delta->bytes_crc;
+    g_tilefile_explain.ranks += delta->ranks;
+    g_tilefile_explain.intervals += delta->intervals;
+    g_tilefile_explain.edges += delta->edges;
+    g_tilefile_explain.wm_extracts += delta->wm_extracts;
+}
+
+void tilefile_explain_inc_chunk_reads(uint64_t n)
+{
+    g_tilefile_explain.chunk_reads += n;
+}
+
+void tilefile_explain_inc_cache_hits(uint64_t n)
+{
+    g_tilefile_explain.cache_hits += n;
+}
+
+void tilefile_explain_inc_bytes_crc(uint64_t n)
+{
+    g_tilefile_explain.bytes_crc += n;
+}
+
+void tilefile_explain_inc_ranks(uint64_t n)
+{
+    g_tilefile_explain.ranks += n;
+}
+
+void tilefile_explain_inc_intervals(uint64_t n)
+{
+    g_tilefile_explain.intervals += n;
+}
+
+void tilefile_explain_inc_edges(uint64_t n)
+{
+    g_tilefile_explain.edges += n;
+}
+
+void tilefile_explain_inc_wm_extracts(uint64_t n)
+{
+    g_tilefile_explain.wm_extracts += n;
+}
+
+struct tilefile_counts_tls {
+    uint64_t counts[256u * 256u];
+    int in_use;
+};
+
+static pthread_once_t g_tf_counts_once = PTHREAD_ONCE_INIT;
+static pthread_key_t g_tf_counts_key;
+static int g_tf_counts_ready = 0;
+
+static void tf_counts_destroy(void *ptr)
+{
+    free(ptr);
+}
+
+static void tf_counts_atexit(void)
+{
+    if (!g_tf_counts_ready)
+        return;
+    struct tilefile_counts_tls *tls = pthread_getspecific(g_tf_counts_key);
+    if (tls != NULL && !tls->in_use) {
+        (void)pthread_setspecific(g_tf_counts_key, NULL);
+        free(tls);
+    }
+}
+
+static void tf_counts_init(void)
+{
+    if (pthread_key_create(&g_tf_counts_key, tf_counts_destroy) == 0) {
+        g_tf_counts_ready = 1;
+        (void)atexit(tf_counts_atexit);
+    }
+}
+
+uint64_t *tilefile_counts_acquire(int *owned_out)
+{
+    if (owned_out == NULL)
+        return NULL;
+    *owned_out = 0;
+    pthread_once(&g_tf_counts_once, tf_counts_init);
+    if (g_tf_counts_ready) {
+        struct tilefile_counts_tls *tls = pthread_getspecific(g_tf_counts_key);
+        if (tls == NULL) {
+            tls = malloc(sizeof *tls);
+            if (tls != NULL) {
+                tls->in_use = 1;
+                if (pthread_setspecific(g_tf_counts_key, tls) == 0)
+                    return tls->counts;
+                free(tls);
+            }
+        } else if (!tls->in_use) {
+            tls->in_use = 1;
+            return tls->counts;
+        }
+    }
+    uint64_t *fallback = malloc(256u * 256u * sizeof *fallback);
+    if (fallback != NULL && owned_out != NULL)
+        *owned_out = 1;
+    return fallback;
+}
+
+void tilefile_counts_release(uint64_t *counts, int owned)
+{
+    if (counts == NULL)
+        return;
+    if (owned) {
+        free(counts);
+        return;
+    }
+    if (g_tf_counts_ready) {
+        struct tilefile_counts_tls *tls = pthread_getspecific(g_tf_counts_key);
+        if (tls != NULL && tls->counts == counts)
+            tls->in_use = 0;
+    }
+}
 
 void tilefile_clear_error(void)
 {
@@ -264,6 +401,17 @@ uint64_t tilefile_pyramid_tiles(const struct tilefile *tf)
     return tf != NULL && tf->format == TILEFILE_FORMAT_V2 ? gpt2_pyr_count(tf->v2) : 0u;
 }
 
+uint64_t tilefile_dataset_id(const struct tilefile *tf)
+{
+    return tf != NULL && tf->format == TILEFILE_FORMAT_V2 ? gpt2_dataset_id(tf->v2) : 0u;
+}
+
+void tilefile_set_cache(struct tilefile *tf, struct blkcache *cache)
+{
+    if (tf != NULL && tf->format == TILEFILE_FORMAT_V2 && tf->v2 != NULL)
+        gpt2_set_cache(tf->v2, cache);
+}
+
 int tilefile_has_time(const struct tilefile *tf)
 {
     return tf != NULL && tf->format == TILEFILE_FORMAT_V2 && gpt2_wm(tf->v2) != NULL;
@@ -306,14 +454,14 @@ int tilefile_count_tile_time(const struct tilefile *tf, unsigned zoom, uint32_t 
     if (zoom > 0u) {
         uint64_t low = geo_code((uint32_t)((uint64_t)x << (32u - zoom)), (uint32_t)((uint64_t)y << (32u - zoom)));
         uint64_t high = low | (UINT64_MAX >> (2u * zoom));
-        struct gpt2_cursor *gc = gpt2_cursor_new(tf->v2);
+        struct gpt2_cursor *gc = gpt2_cursor_acquire(tf->v2);
         if (gc == NULL)
             return -2;
         int grc = gpt2_lower_bound(gc, 0u, tf->header.count, low, &first, NULL);
         if (grc == 0 && high < UINT64_MAX)
             grc = gpt2_lower_bound(gc, first, tf->header.count, high + 1u, &end, NULL);
         enum gpt2_err_code gerr = gpt2_cursor_error(gc)->code;
-        gpt2_cursor_free(gc);
+        gpt2_cursor_release(gc);
         if (grc != 0)
             return gerr == GPT2_E_NOMEM ? -2 : gerr == GPT2_E_ARG ? -1 : gerr == GPT2_E_IO ? -4 : -3;
     }
@@ -325,12 +473,12 @@ int tilefile_count_tile_time(const struct tilefile *tf, unsigned zoom, uint32_t 
         *count_out = end - first;
         return 0;
     }
-    struct wm_cursor *wc = wm_cursor_new(wm);
+    struct wm_cursor *wc = wm_cursor_acquire(wm);
     if (wc == NULL)
         return -2;
     int rc = wm_range_count(wc, first, end, flt.lo, flt.hi, count_out);
     enum wm_err we = wm_cursor_error(wc);
-    wm_cursor_free(wc);
+    wm_cursor_release(wc);
     if (rc != 0)
         return we == WM_E_NOMEM ? -2 : we == WM_E_ARG ? -1 : we == WM_E_IO ? -4 : -3;
     return 0;
@@ -360,12 +508,13 @@ int tilefile_read_code(const struct tilefile *tf, uint64_t i, uint64_t *code_out
     if (tf == NULL || code_out == NULL || i >= tf->header.count)
         return -1;
     if (tf->format == TILEFILE_FORMAT_V2) {
-        struct gpt2_cursor *c = gpt2_cursor_new(tf->v2);
+        struct gpt2_cursor *c = gpt2_cursor_acquire(tf->v2);
         if (c == NULL)
             return -2;
         int rc = gpt2_read_code(c, i, code_out);
-        gpt2_cursor_free(c);
-        return rc;
+        enum gpt2_err_code err = gpt2_cursor_error(c)->code;
+        gpt2_cursor_release(c);
+        return rc == 0 ? 0 : (err == GPT2_E_NOMEM ? -2 : -1);
     }
     *code_out = load_le64(tf->points + 8 * i);
     return 0;
@@ -381,12 +530,13 @@ int tilefile_find_lower_bound(const struct tilefile *tf, uint64_t lo, uint64_t h
     if (lo > hi)
         lo = hi;
     if (tf->format == TILEFILE_FORMAT_V2) {
-        struct gpt2_cursor *c = gpt2_cursor_new(tf->v2);
+        struct gpt2_cursor *c = gpt2_cursor_acquire(tf->v2);
         if (c == NULL)
             return -2;
         int rc = gpt2_lower_bound(c, lo, hi, value, out_idx, comparisons);
-        gpt2_cursor_free(c);
-        return rc;
+        enum gpt2_err_code err = gpt2_cursor_error(c)->code;
+        gpt2_cursor_release(c);
+        return rc == 0 ? 0 : (err == GPT2_E_NOMEM ? -2 : -1);
     }
     uint64_t probes = 0;
     while (lo < hi) {
@@ -418,7 +568,7 @@ int tilefile_find_tile(const struct tilefile *tf, unsigned zoom, uint32_t x, uin
     uint64_t low = geo_code((uint32_t)((uint64_t)x << (32u - zoom)), (uint32_t)((uint64_t)y << (32u - zoom)));
     uint64_t high = low | (UINT64_MAX >> (2u * zoom));
     if (tf->format == TILEFILE_FORMAT_V2) {
-        struct gpt2_cursor *c = gpt2_cursor_new(tf->v2);
+        struct gpt2_cursor *c = gpt2_cursor_acquire(tf->v2);
         if (c == NULL)
             return -2;
         int rc = gpt2_lower_bound(c, 0, count, low, first, NULL);
@@ -428,8 +578,9 @@ int tilefile_find_tile(const struct tilefile *tf, unsigned zoom, uint32_t x, uin
             else
                 rc = gpt2_lower_bound(c, *first, count, high + 1u, end, NULL);
         }
-        gpt2_cursor_free(c);
-        return rc;
+        enum gpt2_err_code err = gpt2_cursor_error(c)->code;
+        gpt2_cursor_release(c);
+        return rc == 0 ? 0 : (err == GPT2_E_NOMEM ? -2 : -1);
     }
     if (tilefile_find_lower_bound(tf, 0, count, low, first, NULL) != 0)
         return -1;

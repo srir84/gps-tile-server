@@ -6,6 +6,9 @@
 #include "gpt2.h"
 
 #include <errno.h>
+#ifdef __linux__
+#include <fcntl.h>
+#endif
 #include <limits.h>
 #include <pthread.h>
 #include <signal.h>
@@ -15,10 +18,11 @@
 #include <unistd.h>
 #include <zlib.h>
 
+#include "cache.h"
 #include "geo.h"
 
 #define GPT2_CRC_CHUNK (16u * 1024u * 1024u)
-#define GPT2_STAGE_SIZE 65536u
+#define GPT2_STAGE_SIZE (256u * 1024u)
 #define GPT2_IO_MIN_CAP (256u * 1024u)
 #define GPT2_CACHE_SLOTS 4u
 #define GPT2_PREAD_MAX (1024u * 1024u * 1024u) /* 1 GiB cap: macOS EINVAL above INT_MAX */
@@ -1086,6 +1090,7 @@ struct gpt2_pentry {
     uint32_t comp_len;
     uint32_t crc32;
 };
+_Static_assert(sizeof(struct gpt2_pentry) == GPT2_PENTRY_WIRE_SIZE, "gpt2_pentry must be 32 packed bytes");
 
 struct gpt2_file {
     int fd;                      /* >= 0 for pread() file mode; -1 for memory buffer mode */
@@ -1099,6 +1104,7 @@ struct gpt2_file {
     uint64_t dir_off;
     uint32_t max_comp;
 
+    unsigned char *dir_buf;      /* single contiguous backing allocation when loaded via fast LE path */
     uint64_t *first_keys;        /* [block_count] */
     uint64_t *block_offs;        /* [block_count + 1] */
     uint32_t *block_crcs;        /* [block_count] */
@@ -1106,7 +1112,58 @@ struct gpt2_file {
     _Atomic uint32_t *sb_verified;   /* 1 bit per superblock: verified keys[0] and cross-block order */
     _Atomic uint32_t *pidx_verified; /* 1 bit per pidx entry: verified exact tile_points vs superblocks */
     struct wm_index *wm;             /* non-NULL when GPT2_FLAG_WM_TIME is set */
+    uint64_t dataset_id;             /* monotonic unique ID for cache keys */
+    struct blkcache *cache;          /* optional shared checked-data CLOCK cache (borrowed) */
 };
+
+#ifdef __linux__
+static uint64_t gpt2_os_page_size(void)
+{
+    long ps = sysconf(_SC_PAGESIZE);
+    if (ps >= 4096 && ((uint64_t)ps & ((uint64_t)ps - 1u)) == 0u)
+        return (uint64_t)ps;
+    return 4096u;
+}
+#endif
+
+/* Drops full interior OS pages of an admitted read from the Linux page cache (never rounds
+ * outward, so uncached neighboring blocks on shared boundary pages are never evicted). Gated
+ * on admission and large buffer-pool sizing so default 64 MiB L1 caches preserve Linux L2 hits. */
+static void gpt2_fadvise_dontneed(const struct gpt2_file *g, uint64_t off, size_t len)
+{
+#ifdef __linux__
+    if (g->cache == NULL || g->fd < 0 || len == 0u)
+        return;
+    size_t cap = blkcache_capacity_bytes(g->cache);
+    if (cap < BLKCACHE_DONTNEED_MIN_BYTES || g->file_size <= (uint64_t)cap * BLKCACHE_DONTNEED_FILE_RATIO)
+        return;
+    uint64_t ps = gpt2_os_page_size();
+    if (len < ps)
+        return;
+    uint64_t mask = ps - 1u;
+    uint64_t d_off = (off + mask) & ~mask;
+    uint64_t d_end = (off + (uint64_t)len) & ~mask;
+    if (d_end > d_off)
+        (void)posix_fadvise(g->fd, (off_t)d_off, (off_t)(d_end - d_off), POSIX_FADV_DONTNEED);
+#else
+    (void)g;
+    (void)off;
+    (void)len;
+#endif
+}
+
+/* Compile both the direct little-endian pread() path and the portable load_le64/load_le32 path
+ * unconditionally so CI type-checks both and exercises the portable path via gpt2_open_buf()
+ * (and via -DGPT2_PORTABLE_LOAD for fd-backed files). */
+static int gpt2_use_fast_le_load(const struct gpt2_file *g)
+{
+#if !defined(GPT2_PORTABLE_LOAD) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    return g->fd >= 0 && g->buf == NULL;
+#else
+    (void)g;
+    return 0;
+#endif
+}
 
 static int bitset_test(const _Atomic uint32_t *bits, uint64_t idx)
 {
@@ -1172,36 +1229,41 @@ static enum tilefile_status open_read_status(const struct gpt2_error *err)
     return TILEFILE_CORRUPT;
 }
 
-/* Streams directory in 64 KiB chunks, computing CRC-32 and verifying all structural bounds.
- * Pre-validates block_offs[] streaming in 64 KiB chunks BEFORE allocating directory arrays, so a
- * giant sparse hole fails at entry 0 with only 64 KiB of RAM. */
-static enum tilefile_status load_and_validate_dir(struct gpt2_file *g, const struct gpt2_hdr_meta *m,
-                                                  unsigned char *chunk_buf)
+#ifndef GPT2_SINGLE_PASS_MAX_BYTES
+#define GPT2_SINGLE_PASS_MAX_BYTES (UINT64_C(16) * 1024u * 1024u)
+#endif
+
+/* Validates directory invariants and CRC-32 using only the 256 KiB staging buffer (zero large
+ * heap allocations) for directories larger than GPT2_SINGLE_PASS_MAX_BYTES.
+ * Validates block_offs[0..B] FIRST so a zero-filled sparse hole fails on the first 256 KiB read
+ * instead of scanning a huge zeroed first_keys[] section before checking offsets. */
+static enum tilefile_status prevalidate_dir_streaming(const struct gpt2_file *g, const struct gpt2_hdr_meta *m,
+                                                      unsigned char *chunk_buf)
 {
     uint64_t b = m->block_count;
-    if (b > SIZE_MAX / sizeof(uint64_t) - 1u)
-        return TILEFILE_NO_MEMORY;
-
     struct gpt2_error io_err = {0};
-    /* Streaming pre-check of block_offs[0..B] before large heap allocation. */
+
+    /* Pass 1 (fail-fast): block_offs[0..B] monotonicity & exact FOR-64 byte bounds. */
     uint64_t bo_pos = m->dir_off + b * 8u;
+    uint64_t idx = 0;
     uint64_t prev_off = 0;
-    for (uint64_t idx = 0; idx < b + 1u;) {
-        uint64_t rem = (b + 1u) - idx;
-        size_t take_items = rem > (GPT2_STAGE_SIZE / 8u) ? (GPT2_STAGE_SIZE / 8u) : (size_t)rem;
-        size_t bytes = take_items * 8u;
+    uint64_t bo_count = b + 1u;
+    while (idx < bo_count) {
+        uint64_t rem = bo_count - idx;
+        size_t take = rem > (GPT2_STAGE_SIZE / 8u) ? (GPT2_STAGE_SIZE / 8u) : (size_t)rem;
+        size_t bytes = take * 8u;
         if (gpt2_read_source(g, chunk_buf, bytes, bo_pos, &io_err, 0, "directory read failed") != 0)
             return open_read_status(&io_err);
-        for (size_t i = 0; i < take_items; i++) {
+        for (size_t i = 0; i < take; i++) {
             uint64_t cur_off = load_le64(chunk_buf + 8u * i);
-            uint64_t entry_idx = idx + (uint64_t)i;
-            if (entry_idx == 0u) {
+            uint64_t ei = idx + (uint64_t)i;
+            if (ei == 0u) {
                 if (cur_off != GPT2_HEADER_SIZE)
                     return TILEFILE_CORRUPT;
             } else {
                 if (cur_off <= prev_off || cur_off > m->pyr_off)
                     return TILEFILE_CORRUPT;
-                uint64_t sb_idx = entry_idx - 1u;
+                uint64_t sb_idx = ei - 1u;
                 size_t bn = (size_t)(g->header.count - sb_idx * FOR64_SUPER < FOR64_SUPER
                                          ? g->header.count - sb_idx * FOR64_SUPER
                                          : FOR64_SUPER);
@@ -1212,10 +1274,145 @@ static enum tilefile_status load_and_validate_dir(struct gpt2_file *g, const str
             prev_off = cur_off;
         }
         bo_pos += (uint64_t)bytes;
-        idx += (uint64_t)take_items;
+        idx += (uint64_t)take;
     }
     if (prev_off != m->pyr_off)
         return TILEFILE_CORRUPT;
+
+    /* Pass 2: monotonic first_keys[] + full directory CRC-32 across first_keys || block_offs || block_crcs. */
+    uint32_t crc = 0;
+    uint64_t pos = m->dir_off;
+    uint64_t prev_fk = 0;
+    idx = 0;
+    while (idx < b) {
+        uint64_t rem = b - idx;
+        size_t take = rem > (GPT2_STAGE_SIZE / 8u) ? (GPT2_STAGE_SIZE / 8u) : (size_t)rem;
+        size_t bytes = take * 8u;
+        if (gpt2_read_source(g, chunk_buf, bytes, pos, &io_err, 0, "directory read failed") != 0)
+            return open_read_status(&io_err);
+        crc = crc32_chunked(crc, chunk_buf, bytes);
+        for (size_t i = 0; i < take; i++) {
+            uint64_t fk = load_le64(chunk_buf + 8u * i);
+            if ((idx > 0u || i > 0u) && fk < prev_fk)
+                return TILEFILE_CORRUPT;
+            prev_fk = fk;
+        }
+        pos += (uint64_t)bytes;
+        idx += (uint64_t)take;
+    }
+
+    uint64_t tail_rem = (b + 1u) * 8u + b * 4u;
+    while (tail_rem > 0u) {
+        size_t bytes = tail_rem > GPT2_STAGE_SIZE ? GPT2_STAGE_SIZE : (size_t)tail_rem;
+        if (gpt2_read_source(g, chunk_buf, bytes, pos, &io_err, 0, "directory read failed") != 0)
+            return open_read_status(&io_err);
+        crc = crc32_chunked(crc, chunk_buf, bytes);
+        pos += (uint64_t)bytes;
+        tail_rem -= (uint64_t)bytes;
+    }
+    return crc == m->dir_crc32 ? TILEFILE_OK : TILEFILE_CORRUPT;
+}
+
+/* Directory loader with multi-entry sparse-hole probes before allocation, bounded streaming
+ * pre-validation above 16 MiB (prevents forged sparse-file OOM), and fast single-pass LE load. */
+static enum tilefile_status load_and_validate_dir(struct gpt2_file *g, const struct gpt2_hdr_meta *m,
+                                                  unsigned char *chunk_buf)
+{
+    uint64_t b = m->block_count;
+    if (b > SIZE_MAX / sizeof(uint64_t) - 1u || b > (SIZE_MAX - 8u) / 20u)
+        return TILEFILE_NO_MEMORY;
+
+    struct gpt2_error io_err = {0};
+    /* Upfront multi-entry sparse-hole probe of block_offs[0..min(B,32)] and block_offs[B-1..B]
+     * BEFORE any heap allocation (rejects boundary-only forged sparse files with zero malloc). */
+    size_t probe_n = b < 32u ? (size_t)b : 32u;
+    unsigned char probe_buf[33u * 8u];
+    if (gpt2_read_source(g, probe_buf, (probe_n + 1u) * 8u, m->dir_off + b * 8u, &io_err, 0,
+                         "directory read failed") != 0)
+        return open_read_status(&io_err);
+    uint64_t prev_off = load_le64(probe_buf);
+    if (prev_off != GPT2_HEADER_SIZE)
+        return TILEFILE_CORRUPT;
+    for (size_t i = 0; i < probe_n; i++) {
+        uint64_t cur_off = load_le64(probe_buf + (i + 1u) * 8u);
+        if (cur_off <= prev_off || cur_off > m->pyr_off)
+            return TILEFILE_CORRUPT;
+        size_t bn = (size_t)(g->header.count - (uint64_t)i * FOR64_SUPER < FOR64_SUPER
+                                 ? g->header.count - (uint64_t)i * FOR64_SUPER
+                                 : FOR64_SUPER);
+        uint64_t clen = cur_off - prev_off;
+        if (clen < for64_min_bytes(bn) || clen > for64_max_bytes(bn))
+            return TILEFILE_CORRUPT;
+        prev_off = cur_off;
+    }
+    if (b == 0u) {
+        if (m->pyr_off != GPT2_HEADER_SIZE)
+            return TILEFILE_CORRUPT;
+    } else if (b > probe_n) {
+        unsigned char tail16[16];
+        if (gpt2_read_source(g, tail16, 16u, m->dir_off + (2u * b - 1u) * 8u, &io_err, 0,
+                             "directory read failed") != 0)
+            return open_read_status(&io_err);
+        uint64_t tail_prev = load_le64(tail16);
+        uint64_t tail_end = load_le64(tail16 + 8u);
+        size_t last_bn = (size_t)(g->header.count - (b - 1u) * FOR64_SUPER);
+        if (tail_end != m->pyr_off || tail_end <= tail_prev || tail_prev < prev_off)
+            return TILEFILE_CORRUPT;
+        uint64_t last_clen = tail_end - tail_prev;
+        if (last_clen < for64_min_bytes(last_bn) || last_clen > for64_max_bytes(last_bn))
+            return TILEFILE_CORRUPT;
+    } else if (prev_off != m->pyr_off) {
+        return TILEFILE_CORRUPT;
+    }
+
+    uint64_t dir_bytes64 = b * 20u + 8u;
+    if (dir_bytes64 > GPT2_SINGLE_PASS_MAX_BYTES) {
+        enum tilefile_status pst = prevalidate_dir_streaming(g, m, chunk_buf);
+        if (pst != TILEFILE_OK)
+            return pst;
+    }
+
+    if (gpt2_use_fast_le_load(g)) {
+        /* Fast little-endian single-buffer single-pread() directory load (1 malloc, 1 pread, 1 CRC). */
+        size_t dir_bytes = (size_t)dir_bytes64;
+        g->dir_buf = malloc(dir_bytes);
+        if (g->dir_buf == NULL)
+            return TILEFILE_NO_MEMORY;
+        if (gpt2_read_source(g, g->dir_buf, dir_bytes, m->dir_off, &io_err, 0, "directory read failed") != 0)
+            return open_read_status(&io_err);
+        uint32_t crc = crc32_chunked(0u, g->dir_buf, dir_bytes);
+        if (crc != m->dir_crc32)
+            return TILEFILE_CORRUPT;
+
+        g->first_keys = b > 0u ? (uint64_t *)(void *)g->dir_buf : NULL;
+        g->block_offs = (uint64_t *)(void *)(g->dir_buf + (size_t)b * 8u);
+        g->block_crcs = b > 0u ? (uint32_t *)(void *)(g->dir_buf + (size_t)(2u * b + 1u) * 8u) : NULL;
+
+        for (uint64_t ei = 1u; ei < b; ei++) {
+            if (g->first_keys[ei] < g->first_keys[ei - 1u])
+                return TILEFILE_CORRUPT;
+        }
+        if (g->block_offs[0] != GPT2_HEADER_SIZE || g->block_offs[b] != m->pyr_off)
+            return TILEFILE_CORRUPT;
+        const uint64_t full_min = (uint64_t)for64_min_bytes(FOR64_SUPER);
+        const uint64_t full_max = (uint64_t)for64_max_bytes(FOR64_SUPER);
+        for (uint64_t sb_idx = 0u; sb_idx < b; sb_idx++) {
+            uint64_t p_off = g->block_offs[sb_idx];
+            uint64_t c_off = g->block_offs[sb_idx + 1u];
+            if (c_off <= p_off || c_off > m->pyr_off)
+                return TILEFILE_CORRUPT;
+            uint64_t clen = c_off - p_off;
+            if (sb_idx + 1u < b || (g->header.count % FOR64_SUPER) == 0u) {
+                if (clen < full_min || clen > full_max)
+                    return TILEFILE_CORRUPT;
+            } else {
+                size_t bn = (size_t)(g->header.count - sb_idx * FOR64_SUPER);
+                if (clen < for64_min_bytes(bn) || clen > for64_max_bytes(bn))
+                    return TILEFILE_CORRUPT;
+            }
+        }
+        return TILEFILE_OK;
+    }
 
     if (b > 0) {
         g->first_keys = malloc((size_t)b * sizeof *g->first_keys);
@@ -1228,7 +1425,7 @@ static enum tilefile_status load_and_validate_dir(struct gpt2_file *g, const str
     uint32_t crc = 0;
     uint64_t pos = m->dir_off;
 
-    /* 1. first_keys[B] (8 bytes each) */
+    /* 1. first_keys[B] (8 bytes each), checking non-decreasing order inline. */
     uint64_t idx = 0;
     while (idx < b) {
         uint64_t rem = b - idx;
@@ -1237,13 +1434,18 @@ static enum tilefile_status load_and_validate_dir(struct gpt2_file *g, const str
         if (gpt2_read_source(g, chunk_buf, bytes, pos, &io_err, 0, "directory read failed") != 0)
             return open_read_status(&io_err);
         crc = crc32_chunked(crc, chunk_buf, bytes);
-        for (size_t i = 0; i < take_items; i++)
-            g->first_keys[idx + i] = load_le64(chunk_buf + 8u * i);
+        for (size_t i = 0; i < take_items; i++) {
+            uint64_t fk = load_le64(chunk_buf + 8u * i);
+            uint64_t ei = idx + (uint64_t)i;
+            if (ei > 0u && fk < g->first_keys[ei - 1u])
+                return TILEFILE_CORRUPT;
+            g->first_keys[ei] = fk;
+        }
         pos += (uint64_t)bytes;
         idx += (uint64_t)take_items;
     }
 
-    /* 2. block_offs[B + 1] (8 bytes each) */
+    /* 2. block_offs[B + 1] (8 bytes each), checking monotonicity and FOR-64 byte bounds inline. */
     idx = 0;
     uint64_t bo_count = b + 1u;
     while (idx < bo_count) {
@@ -1253,11 +1455,31 @@ static enum tilefile_status load_and_validate_dir(struct gpt2_file *g, const str
         if (gpt2_read_source(g, chunk_buf, bytes, pos, &io_err, 0, "directory read failed") != 0)
             return open_read_status(&io_err);
         crc = crc32_chunked(crc, chunk_buf, bytes);
-        for (size_t i = 0; i < take_items; i++)
-            g->block_offs[idx + i] = load_le64(chunk_buf + 8u * i);
+        for (size_t i = 0; i < take_items; i++) {
+            uint64_t cur_off = load_le64(chunk_buf + 8u * i);
+            uint64_t ei = idx + (uint64_t)i;
+            if (ei == 0u) {
+                if (cur_off != GPT2_HEADER_SIZE)
+                    return TILEFILE_CORRUPT;
+            } else {
+                uint64_t p_off = g->block_offs[ei - 1u];
+                if (cur_off <= p_off || cur_off > m->pyr_off)
+                    return TILEFILE_CORRUPT;
+                uint64_t sb_idx = ei - 1u;
+                size_t bn = (size_t)(g->header.count - sb_idx * FOR64_SUPER < FOR64_SUPER
+                                         ? g->header.count - sb_idx * FOR64_SUPER
+                                         : FOR64_SUPER);
+                uint64_t clen = cur_off - p_off;
+                if (clen < for64_min_bytes(bn) || clen > for64_max_bytes(bn))
+                    return TILEFILE_CORRUPT;
+            }
+            g->block_offs[ei] = cur_off;
+        }
         pos += (uint64_t)bytes;
         idx += (uint64_t)take_items;
     }
+    if (g->block_offs[b] != m->pyr_off)
+        return TILEFILE_CORRUPT;
 
     /* 3. block_crcs[B] (4 bytes each) */
     idx = 0;
@@ -1276,22 +1498,67 @@ static enum tilefile_status load_and_validate_dir(struct gpt2_file *g, const str
 
     if (crc != m->dir_crc32)
         return TILEFILE_CORRUPT;
-    if (g->block_offs[0] != GPT2_HEADER_SIZE || g->block_offs[b] != m->pyr_off)
-        return TILEFILE_CORRUPT;
-
-    for (uint64_t i = 0; i < b; i++) {
-        if (g->block_offs[i + 1u] <= g->block_offs[i])
-            return TILEFILE_CORRUPT;
-        uint64_t clen = g->block_offs[i + 1u] - g->block_offs[i];
-        size_t bn = (size_t)(g->header.count - i * FOR64_SUPER < FOR64_SUPER
-                                 ? g->header.count - i * FOR64_SUPER
-                                 : FOR64_SUPER);
-        if (clen < for64_min_bytes(bn) || clen > for64_max_bytes(bn))
-            return TILEFILE_CORRUPT;
-        if (i > 0 && g->first_keys[i] < g->first_keys[i - 1u])
-            return TILEFILE_CORRUPT;
-    }
     return TILEFILE_OK;
+}
+
+static int pidx_rec_basic_ok(const struct gpt2_file *g, const struct gpt2_hdr_meta *m, size_t idx,
+                             uint64_t prev_tk, uint64_t tk, uint64_t foff, uint64_t pts, uint32_t clen)
+{
+    if (idx == 0u) {
+        if (tk != 0u || pts != g->header.count)
+            return 0;
+    } else {
+        if (tk <= prev_tk || (tk >> 53) != 0u)
+            return 0;
+        unsigned z = (unsigned)(tk >> 48);
+        uint64_t prefix = tk & ((UINT64_C(1) << 48) - 1u);
+        if (z > GEO_MAX_ZOOM || (z < 24u && (prefix >> (2u * z)) != 0u) ||
+            pts < g->pyr_thresh || pts > g->header.count)
+            return 0;
+    }
+    if (clen == 0u || clen > GPT2_MAX_PYR_BLOB || foff < m->pyr_off || foff >= m->dir_off ||
+        clen > m->dir_off - foff)
+        return 0;
+    return 1;
+}
+
+static enum tilefile_status prevalidate_pidx_streaming(const struct gpt2_file *g, const struct gpt2_hdr_meta *m,
+                                                       unsigned char *chunk_buf)
+{
+    uint64_t p = m->pidx_count;
+    struct gpt2_error io_err = {0};
+    uint32_t crc = 0;
+    uint64_t pos = m->pidx_off;
+    uint64_t idx = 0;
+    uint64_t prev_tk = 0;
+    uint64_t pyr_span = m->dir_off - m->pyr_off;
+    uint64_t blob_sum = 0;
+    while (idx < p) {
+        uint64_t rem = p - idx;
+        size_t take = rem > (GPT2_STAGE_SIZE / GPT2_PENTRY_WIRE_SIZE)
+                          ? (GPT2_STAGE_SIZE / GPT2_PENTRY_WIRE_SIZE)
+                          : (size_t)rem;
+        size_t bytes = take * GPT2_PENTRY_WIRE_SIZE;
+        if (gpt2_read_source(g, chunk_buf, bytes, pos, &io_err, 0, "pyramid index read failed") != 0)
+            return open_read_status(&io_err);
+        crc = crc32_chunked(crc, chunk_buf, bytes);
+        for (size_t i = 0; i < take; i++) {
+            const unsigned char *rec = chunk_buf + GPT2_PENTRY_WIRE_SIZE * i;
+            uint64_t tk = load_le64(rec + 0);
+            uint64_t foff = load_le64(rec + 8);
+            uint64_t pts = load_le64(rec + 16);
+            uint32_t clen = load_le32(rec + 24);
+            if (!pidx_rec_basic_ok(g, m, (size_t)(idx + (uint64_t)i), prev_tk, tk, foff, pts, clen))
+                return TILEFILE_CORRUPT;
+            if ((uint64_t)clen > pyr_span - blob_sum)
+                return TILEFILE_CORRUPT;
+            blob_sum += (uint64_t)clen;
+            prev_tk = tk;
+        }
+        pos += (uint64_t)bytes;
+        idx += (uint64_t)take;
+    }
+    return crc == m->pidx_crc32 ? TILEFILE_OK : TILEFILE_CORRUPT;
 }
 
 static enum tilefile_status load_and_validate_pidx(struct gpt2_file *g, const struct gpt2_hdr_meta *m,
@@ -1306,17 +1573,48 @@ static enum tilefile_status load_and_validate_pidx(struct gpt2_file *g, const st
     if (p > SIZE_MAX / sizeof *g->pidx)
         return TILEFILE_NO_MEMORY;
 
-    /* Streaming pre-check of pidx (root, ascending valid tile_keys, bounds, total blob bytes, and
-     * pidx_crc32) in 64 KiB chunks BEFORE allocating g->pidx, so a corrupt or sparse-hole pidx
-     * fails at entry 0 (or CRC mismatch) without touching heap proportional to pidx_count. */
+    /* Upfront multi-entry probe of pidx[0..min(P,8)] BEFORE allocating g->pidx (rejects zeroed
+     * or root-only forged sparse-hole pidx bombs immediately without heap allocation). */
     struct gpt2_error io_err = {0};
-    {
-        uint32_t pre_crc = 0;
+    size_t probe_n = p < 8u ? (size_t)p : 8u;
+    unsigned char probe_recs[8u * GPT2_PENTRY_WIRE_SIZE];
+    if (gpt2_read_source(g, probe_recs, probe_n * GPT2_PENTRY_WIRE_SIZE, m->pidx_off, &io_err, 0,
+                         "pyramid index read failed") != 0)
+        return open_read_status(&io_err);
+    uint64_t prev_tk = 0;
+    for (size_t i = 0; i < probe_n; i++) {
+        const unsigned char *rec = probe_recs + i * GPT2_PENTRY_WIRE_SIZE;
+        uint64_t tk = load_le64(rec + 0);
+        uint64_t foff = load_le64(rec + 8);
+        uint64_t pts = load_le64(rec + 16);
+        uint32_t clen = load_le32(rec + 24);
+        if (!pidx_rec_basic_ok(g, m, i, prev_tk, tk, foff, pts, clen))
+            return TILEFILE_CORRUPT;
+        prev_tk = tk;
+    }
+
+    uint64_t pidx_bytes64 = p * GPT2_PENTRY_WIRE_SIZE;
+    if (pidx_bytes64 > GPT2_SINGLE_PASS_MAX_BYTES) {
+        enum tilefile_status pst = prevalidate_pidx_streaming(g, m, chunk_buf);
+        if (pst != TILEFILE_OK)
+            return pst;
+    }
+
+    g->pidx = malloc((size_t)p * sizeof *g->pidx);
+    if (g->pidx == NULL)
+        return TILEFILE_NO_MEMORY;
+
+    /* Single-pass load of pidx[0..p) while computing pidx_crc32. */
+    uint32_t crc = 0;
+    if (gpt2_use_fast_le_load(g)) {
+        size_t pidx_bytes = (size_t)pidx_bytes64;
+        if (gpt2_read_source(g, (unsigned char *)g->pidx, pidx_bytes, m->pidx_off, &io_err, 0,
+                             "pyramid index read failed") != 0)
+            return open_read_status(&io_err);
+        crc = crc32_chunked(0u, (const unsigned char *)g->pidx, pidx_bytes);
+    } else {
         uint64_t pos = m->pidx_off;
         uint64_t idx = 0;
-        uint64_t prev_key = 0;
-        uint64_t total_blob = 0;
-        uint64_t pyr_span = m->dir_off - m->pyr_off;
         while (idx < p) {
             uint64_t rem = p - idx;
             size_t take_items = rem > (GPT2_STAGE_SIZE / GPT2_PENTRY_WIRE_SIZE)
@@ -1325,72 +1623,20 @@ static enum tilefile_status load_and_validate_pidx(struct gpt2_file *g, const st
             size_t bytes = take_items * GPT2_PENTRY_WIRE_SIZE;
             if (gpt2_read_source(g, chunk_buf, bytes, pos, &io_err, 0, "pyramid index read failed") != 0)
                 return open_read_status(&io_err);
-            pre_crc = crc32_chunked(pre_crc, chunk_buf, bytes);
+            crc = crc32_chunked(crc, chunk_buf, bytes);
             for (size_t i = 0; i < take_items; i++) {
                 const unsigned char *rec = chunk_buf + GPT2_PENTRY_WIRE_SIZE * i;
-                uint64_t tk = load_le64(rec + 0);
-                uint64_t foff = load_le64(rec + 8);
-                uint64_t tpts = load_le64(rec + 16);
-                uint32_t clen = load_le32(rec + 24);
-                uint64_t entry_idx = idx + (uint64_t)i;
-                if (entry_idx == 0u) {
-                    if (tk != 0u || tpts != g->header.count)
-                        return TILEFILE_CORRUPT;
-                } else if (tk <= prev_key) {
-                    return TILEFILE_CORRUPT;
-                }
-                if ((tk >> 53) != 0u)
-                    return TILEFILE_CORRUPT;
-                unsigned z = (unsigned)(tk >> 48);
-                uint64_t pref = tk & ((UINT64_C(1) << 48) - 1u);
-                if (z > GEO_MAX_ZOOM || (z < GEO_MAX_ZOOM && (pref >> (2u * z)) != 0u))
-                    return TILEFILE_CORRUPT;
-                if (tpts < m->pyr_thresh || tpts > g->header.count)
-                    return TILEFILE_CORRUPT;
-                if (clen == 0u || clen > GPT2_MAX_PYR_BLOB)
-                    return TILEFILE_CORRUPT;
-                if (foff < m->pyr_off || foff >= m->dir_off || clen > m->dir_off - foff)
-                    return TILEFILE_CORRUPT;
-                if (clen > pyr_span - total_blob)
-                    return TILEFILE_CORRUPT;
-                total_blob += clen;
-                prev_key = tk;
+                g->pidx[idx + i] = (struct gpt2_pentry){
+                    .tile_key = load_le64(rec + 0),
+                    .file_off = load_le64(rec + 8),
+                    .tile_points = load_le64(rec + 16),
+                    .comp_len = load_le32(rec + 24),
+                    .crc32 = load_le32(rec + 28),
+                };
             }
             pos += (uint64_t)bytes;
             idx += (uint64_t)take_items;
         }
-        if (pre_crc != m->pidx_crc32 || total_blob != pyr_span)
-            return TILEFILE_CORRUPT;
-    }
-
-    g->pidx = malloc((size_t)p * sizeof *g->pidx);
-    if (g->pidx == NULL)
-        return TILEFILE_NO_MEMORY;
-
-    uint32_t crc = 0;
-    uint64_t pos = m->pidx_off;
-    uint64_t idx = 0;
-    while (idx < p) {
-        uint64_t rem = p - idx;
-        size_t take_items = rem > (GPT2_STAGE_SIZE / GPT2_PENTRY_WIRE_SIZE)
-                                ? (GPT2_STAGE_SIZE / GPT2_PENTRY_WIRE_SIZE)
-                                : (size_t)rem;
-        size_t bytes = take_items * GPT2_PENTRY_WIRE_SIZE;
-        if (gpt2_read_source(g, chunk_buf, bytes, pos, &io_err, 0, "pyramid index read failed") != 0)
-            return open_read_status(&io_err);
-        crc = crc32_chunked(crc, chunk_buf, bytes);
-        for (size_t i = 0; i < take_items; i++) {
-            const unsigned char *rec = chunk_buf + GPT2_PENTRY_WIRE_SIZE * i;
-            g->pidx[idx + i] = (struct gpt2_pentry){
-                .tile_key = load_le64(rec + 0),
-                .file_off = load_le64(rec + 8),
-                .tile_points = load_le64(rec + 16),
-                .comp_len = load_le32(rec + 24),
-                .crc32 = load_le32(rec + 28),
-            };
-        }
-        pos += (uint64_t)bytes;
-        idx += (uint64_t)take_items;
     }
     if (crc != m->pidx_crc32)
         return TILEFILE_CORRUPT;
@@ -1409,6 +1655,9 @@ static enum tilefile_status load_and_validate_pidx(struct gpt2_file *g, const st
         return TILEFILE_NO_MEMORY;
 
     enum tilefile_status st = TILEFILE_OK;
+    unsigned prev_z = GEO_MAX_ZOOM + 1u;
+    uint64_t prev_ul = 0u;
+    size_t parent_cur = 0u;
     for (size_t i = 0; i < (size_t)p; i++) {
         const struct gpt2_pentry *e = &g->pidx[i];
         if (i > 0 && e->tile_key <= g->pidx[i - 1u].tile_key) {
@@ -1433,30 +1682,53 @@ static enum tilefile_status load_and_validate_pidx(struct gpt2_file *g, const st
             st = TILEFILE_CORRUPT;
             goto done;
         }
+        if (z != prev_z) {
+            prev_z = z;
+            prev_ul = 0u;
+            parent_cur = z > 0u ? z_start[z - 1u] : 0u;
+        }
         /* Cross-check tile_points against this tile's Morton interval in first_keys[] (zero I/O).
-         * Given a valid first_keys[] directory and pyr_thresh >= 4096, an empty sibling has m == 0
-         * (<= 4095 points < pyr_thresh) and is rejected on open; exact tile_points equality against
-         * boundary superblocks is also verified and cached on first tile render. */
+         * Within each zoom z, tiles are disjoint and sorted ascending, so bl >= prev_ul; galloping
+         * from prev_ul keeps open-time validation O(P) cache-local instead of O(P log B). */
         {
             uint64_t low = z == 0u ? 0u : (prefix << (64u - 2u * z));
             uint64_t high = z == 0u ? UINT64_MAX : (low | (UINT64_MAX >> (2u * z)));
             uint64_t nb = g->block_count;
-            uint64_t bl = 0, br = nb;
-            while (bl < br) {
-                uint64_t mid = bl + (br - bl) / 2u;
-                if (g->first_keys[mid] < low)
-                    bl = mid + 1u;
-                else
-                    br = mid;
+            uint64_t bl = prev_ul;
+            if (bl < nb && g->first_keys[bl] < low) {
+                uint64_t step = 1u;
+                while (bl + step < nb && g->first_keys[bl + step] < low) {
+                    bl += step;
+                    step <<= 1;
+                }
+                uint64_t br = bl + step < nb ? bl + step : nb;
+                bl++;
+                while (bl < br) {
+                    uint64_t mid = bl + (br - bl) / 2u;
+                    if (g->first_keys[mid] < low)
+                        bl = mid + 1u;
+                    else
+                        br = mid;
+                }
             }
-            uint64_t ul = bl, ur = nb;
-            while (ul < ur) {
-                uint64_t mid = ul + (ur - ul) / 2u;
-                if (g->first_keys[mid] <= high)
-                    ul = mid + 1u;
-                else
-                    ur = mid;
+            uint64_t ul = bl;
+            if (ul < nb && g->first_keys[ul] <= high) {
+                uint64_t step = 1u;
+                while (ul + step < nb && g->first_keys[ul + step] <= high) {
+                    ul += step;
+                    step <<= 1;
+                }
+                uint64_t ur = ul + step < nb ? ul + step : nb;
+                ul++;
+                while (ul < ur) {
+                    uint64_t mid = ul + (ur - ul) / 2u;
+                    if (g->first_keys[mid] <= high)
+                        ul = mid + 1u;
+                    else
+                        ur = mid;
+                }
             }
+            prev_ul = ul;
             if (ul <= bl) {
                 st = TILEFILE_CORRUPT; /* m == 0 => <= 4095 points < pyr_thresh */
                 goto done;
@@ -1483,13 +1755,15 @@ static enum tilefile_status load_and_validate_pidx(struct gpt2_file *g, const st
 
         if (z > 0u) {
             uint64_t parent_key = ((uint64_t)(z - 1u) << 48) | (prefix >> 2);
-            size_t pidx_pos = 0;
-            const struct gpt2_pentry *par = find_pidx(g, parent_key, &pidx_pos);
-            if (par == NULL || pidx_pos >= i || e->tile_points > par->tile_points - child_sums[pidx_pos]) {
+            size_t pz_end = z_end[z - 1u];
+            while (parent_cur < pz_end && g->pidx[parent_cur].tile_key < parent_key)
+                parent_cur++;
+            if (parent_cur >= pz_end || g->pidx[parent_cur].tile_key != parent_key || parent_cur >= i ||
+                e->tile_points > g->pidx[parent_cur].tile_points - child_sums[parent_cur]) {
                 st = TILEFILE_CORRUPT;
                 goto done;
             }
-            child_sums[pidx_pos] += e->tile_points;
+            child_sums[parent_cur] += e->tile_points;
         }
     }
 
@@ -1568,12 +1842,8 @@ static enum tilefile_status gpt2_open_common(int fd, const unsigned char *buf, u
         return st;
 
     struct gpt2_file *g = calloc(1, sizeof *g);
-    unsigned char *chunk_buf = malloc(GPT2_STAGE_SIZE);
-    if (g == NULL || chunk_buf == NULL) {
-        free(chunk_buf);
-        free(g);
+    if (g == NULL)
         return TILEFILE_NO_MEMORY;
-    }
     g->fd = fd;
     g->buf = buf;
     g->file_size = file_size;
@@ -1584,6 +1854,20 @@ static enum tilefile_status gpt2_open_common(int fd, const unsigned char *buf, u
     g->pyr_off = meta.pyr_off;
     g->dir_off = meta.dir_off;
     g->max_comp = 0;
+    g->dataset_id = blkcache_next_dataset_id();
+
+    unsigned char *chunk_buf = NULL;
+    int need_stage = !gpt2_use_fast_le_load(g) ||
+                     (meta.block_count * 20u + 8u > GPT2_SINGLE_PASS_MAX_BYTES) ||
+                     (meta.pidx_count * GPT2_PENTRY_WIRE_SIZE > GPT2_SINGLE_PASS_MAX_BYTES);
+    if (need_stage) {
+        chunk_buf = malloc(GPT2_STAGE_SIZE);
+        if (chunk_buf == NULL) {
+            g->fd = -1;
+            gpt2_close(g);
+            return TILEFILE_NO_MEMORY;
+        }
+    }
 
     st = load_and_validate_dir(g, &meta, chunk_buf);
     if (st == TILEFILE_OK)
@@ -1653,12 +1937,21 @@ void gpt2_close(struct gpt2_file *g)
 {
     if (g == NULL)
         return;
+    if (g->cache != NULL) {
+        blkcache_purge(g->cache, g->dataset_id);
+        if (g->wm != NULL)
+            wm_set_cache(g->wm, NULL, 0u);
+    }
     wm_close(g->wm);
     if (g->fd >= 0)
         close(g->fd);
-    free(g->first_keys);
-    free(g->block_offs);
-    free(g->block_crcs);
+    if (g->dir_buf != NULL) {
+        free(g->dir_buf);
+    } else {
+        free(g->first_keys);
+        free(g->block_offs);
+        free(g->block_crcs);
+    }
     free(g->pidx);
     free(g->sb_verified);
     free(g->pidx_verified);
@@ -1685,26 +1978,96 @@ const struct wm_index *gpt2_wm(const struct gpt2_file *g)
     return g != NULL ? g->wm : NULL;
 }
 
+uint64_t gpt2_dataset_id(const struct gpt2_file *g)
+{
+    return g != NULL ? g->dataset_id : 0u;
+}
+
+void gpt2_set_cache(struct gpt2_file *g, struct blkcache *cache)
+{
+    if (g == NULL)
+        return;
+    g->cache = cache;
+    if (g->wm != NULL)
+        wm_set_cache(g->wm, cache, g->dataset_id);
+}
+
 /* ============================================================================
  * Per-Query Heap Cursor & Pure-pread() Query Engine
  * ============================================================================ */
+
+struct time_tile_scratch;
 
 struct sb_slot {
     uint64_t blk_id;
     uint64_t stamp;
     uint32_t n;
-    uint64_t *keys;
+    uint32_t raw_len;
+    unsigned char *raw; /* validated canonical compressed FOR-64 superblock */
 };
+
+#define GPT2_CURSOR_PINS 2u
+#define GPT2_PIN_MIN_CACHE (2u * 1024u * 1024u)
 
 struct gpt2_cursor {
     const struct gpt2_file *g;
+    uint64_t dataset_id;
     struct sb_slot slot[GPT2_CACHE_SLOTS];
-    uint64_t *keys_pool;   /* GPT2_CACHE_SLOTS * FOR64_SUPER keys on heap */
-    unsigned char *io;     /* max(GPT2_IO_MIN_CAP, g->max_comp) bytes on heap */
+    /* Per-request pinned superblock handles (up to 2, only when cache >= 2 MiB); ALWAYS released
+     * in gpt2_cursor_release / gpt2_cursor_free so zero cache pins ever outlive a query. */
+    struct blkcache_entry *pin_ent[GPT2_CURSOR_PINS];
+    uint64_t pin_blk[GPT2_CURSOR_PINS];
+    uint64_t pin_stamp[GPT2_CURSOR_PINS];
+    unsigned char *raw_pool;           /* lazily allocated when g->cache == NULL */
+    uint64_t *tmp_keys;                /* lazily allocated FOR64_SUPER keys for sparse tile decode */
+    struct time_tile_scratch *time_sc; /* lazily allocated 3-level scratch for timed tile render */
+    unsigned char *io;                 /* max(GPT2_IO_MIN_CAP, g->max_comp) bytes on heap */
     size_t io_cap;
     uint64_t clock;
     struct gpt2_error err; /* first error sticks */
+    int tls_pooled;
+    int in_use;
 };
+
+static void gpt2_cursor_unpin_all(struct gpt2_cursor *c)
+{
+    for (unsigned i = 0; i < GPT2_CURSOR_PINS; i++) {
+        if (c->pin_ent[i] != NULL) {
+            blkcache_release(c->pin_ent[i]);
+            c->pin_ent[i] = NULL;
+            c->pin_blk[i] = UINT64_MAX;
+            c->pin_stamp[i] = 0u;
+        }
+    }
+}
+
+static pthread_once_t g_gpt2_tls_once = PTHREAD_ONCE_INIT;
+static pthread_key_t g_gpt2_tls_key;
+static int g_gpt2_tls_ready = 0;
+
+static void gpt2_tls_destroy(void *ptr)
+{
+    gpt2_cursor_free((struct gpt2_cursor *)ptr);
+}
+
+static void gpt2_tls_atexit(void)
+{
+    if (!g_gpt2_tls_ready)
+        return;
+    struct gpt2_cursor *c = pthread_getspecific(g_gpt2_tls_key);
+    if (c != NULL && !c->in_use) {
+        (void)pthread_setspecific(g_gpt2_tls_key, NULL);
+        gpt2_cursor_free(c);
+    }
+}
+
+static void gpt2_tls_init(void)
+{
+    if (pthread_key_create(&g_gpt2_tls_key, gpt2_tls_destroy) == 0) {
+        g_gpt2_tls_ready = 1;
+        (void)atexit(gpt2_tls_atexit);
+    }
+}
 
 struct gpt2_cursor *gpt2_cursor_new(const struct gpt2_file *g)
 {
@@ -1716,20 +2079,18 @@ struct gpt2_cursor *gpt2_cursor_new(const struct gpt2_file *g)
         return NULL;
     }
     c->g = g;
-    c->io_cap = g->max_comp > GPT2_IO_MIN_CAP ? (size_t)g->max_comp : GPT2_IO_MIN_CAP;
-    c->keys_pool = malloc(GPT2_CACHE_SLOTS * FOR64_SUPER * sizeof *c->keys_pool);
-    c->io = malloc(c->io_cap);
-    if (c->keys_pool == NULL || c->io == NULL) {
-        gpt2_cursor_free(c);
-        tilefile_record_error("gpt2", "out of memory allocating cursor buffers", 0, 0, ENOMEM);
-        return NULL;
-    }
+    c->dataset_id = g->dataset_id;
+    c->io_cap = 0u;
+    c->io = NULL;
     for (unsigned i = 0; i < GPT2_CACHE_SLOTS; i++) {
         c->slot[i].blk_id = UINT64_MAX;
         c->slot[i].stamp = 0;
         c->slot[i].n = 0;
-        c->slot[i].keys = c->keys_pool + (size_t)i * FOR64_SUPER;
+        c->slot[i].raw_len = 0;
+        c->slot[i].raw = NULL;
     }
+    for (unsigned i = 0; i < GPT2_CURSOR_PINS; i++)
+        c->pin_blk[i] = UINT64_MAX;
     return c;
 }
 
@@ -1737,9 +2098,61 @@ void gpt2_cursor_free(struct gpt2_cursor *c)
 {
     if (c == NULL)
         return;
-    free(c->keys_pool);
+    gpt2_cursor_unpin_all(c);
+    free(c->raw_pool);
+    free(c->tmp_keys);
+    free(c->time_sc);
     free(c->io);
     free(c);
+}
+
+struct gpt2_cursor *gpt2_cursor_acquire(const struct gpt2_file *g)
+{
+    if (g == NULL)
+        return NULL;
+    pthread_once(&g_gpt2_tls_once, gpt2_tls_init);
+    if (g_gpt2_tls_ready) {
+        struct gpt2_cursor *c = pthread_getspecific(g_gpt2_tls_key);
+        if (c == NULL) {
+            c = gpt2_cursor_new(g);
+            if (c == NULL)
+                return NULL;
+            if (pthread_setspecific(g_gpt2_tls_key, c) == 0) {
+                c->tls_pooled = 1;
+                c->in_use = 1;
+            }
+            return c;
+        }
+        if (!c->in_use) {
+            c->g = g;
+            c->dataset_id = g->dataset_id;
+            memset(&c->err, 0, sizeof c->err);
+            c->clock = 0;
+            for (unsigned i = 0; i < GPT2_CACHE_SLOTS; i++) {
+                c->slot[i].blk_id = UINT64_MAX;
+                c->slot[i].stamp = 0;
+                c->slot[i].n = 0;
+                c->slot[i].raw_len = 0;
+            }
+            c->in_use = 1;
+            return c;
+        }
+    }
+    return gpt2_cursor_new(g);
+}
+
+void gpt2_cursor_release(struct gpt2_cursor *c)
+{
+    if (c == NULL)
+        return;
+    gpt2_cursor_unpin_all(c);
+    if (c->tls_pooled) {
+        c->g = NULL;
+        c->dataset_id = 0u;
+        c->in_use = 0;
+        return;
+    }
+    gpt2_cursor_free(c);
 }
 
 const struct gpt2_error *gpt2_cursor_error(const struct gpt2_cursor *c)
@@ -1754,6 +2167,47 @@ static void cursor_set_err(struct gpt2_cursor *c, enum gpt2_err_code code, int s
         c->err = (struct gpt2_error){code, sys_errno, what, where};
         tilefile_record_error("gpt2", what, where, 1, sys_errno);
     }
+}
+
+static int cursor_ensure_raw_pool(struct gpt2_cursor *c)
+{
+    if (c->raw_pool != NULL)
+        return 0;
+    c->raw_pool = malloc((size_t)GPT2_CACHE_SLOTS * FOR64_MAX_SUPER_BYTES);
+    if (c->raw_pool == NULL) {
+        cursor_set_err(c, GPT2_E_NOMEM, ENOMEM, "out of memory allocating superblock slot buffer", 0);
+        return -1;
+    }
+    for (unsigned i = 0; i < GPT2_CACHE_SLOTS; i++)
+        c->slot[i].raw = c->raw_pool + (size_t)i * FOR64_MAX_SUPER_BYTES;
+    return 0;
+}
+
+static int cursor_ensure_io(struct gpt2_cursor *c)
+{
+    size_t want = c->g->max_comp > GPT2_IO_MIN_CAP ? (size_t)c->g->max_comp : GPT2_IO_MIN_CAP;
+    if (c->io != NULL && c->io_cap >= want)
+        return 0;
+    unsigned char *nio = realloc(c->io, want);
+    if (nio == NULL) {
+        cursor_set_err(c, GPT2_E_NOMEM, ENOMEM, "out of memory allocating cursor I/O buffer", 0);
+        return -1;
+    }
+    c->io = nio;
+    c->io_cap = want;
+    return 0;
+}
+
+static int cursor_ensure_tmp_keys(struct gpt2_cursor *c)
+{
+    if (c->tmp_keys != NULL)
+        return 0;
+    c->tmp_keys = malloc(FOR64_SUPER * sizeof *c->tmp_keys);
+    if (c->tmp_keys == NULL) {
+        cursor_set_err(c, GPT2_E_NOMEM, ENOMEM, "out of memory allocating superblock decode buffer", 0);
+        return -1;
+    }
+    return 0;
 }
 
 static size_t sb_point_count(const struct gpt2_file *g, uint64_t b)
@@ -1774,62 +2228,207 @@ static unsigned pick_lru_slot(const struct gpt2_cursor *c)
     return victim;
 }
 
-/* Verifies CRC-32, decodes FOR-64, checks cross-superblock directory agreement, and publishes slot. */
-static const uint64_t *sb_decode_into_slot(struct gpt2_cursor *c, uint64_t b, const unsigned char *raw,
-                                           size_t clen, size_t *n_out)
+static struct blkcache_key sb_cache_key(const struct gpt2_file *g, uint64_t b)
 {
+    return (struct blkcache_key){
+        .dataset_id = g->dataset_id,
+        .chunk_id = b,
+        .section = BLKCACHE_GPT2_SB,
+        .level = 0u,
+    };
+}
+
+static struct blkcache_key pyr_cache_key(const struct gpt2_file *g, size_t pe_idx)
+{
+    return (struct blkcache_key){
+        .dataset_id = g->dataset_id,
+        .chunk_id = (uint64_t)pe_idx,
+        .section = BLKCACHE_GPT2_PYR,
+        .level = 0u,
+    };
+}
+
+/* Fetches verified canonical compressed FOR-64 bytes for superblock `b`.
+ * Lifetime contract:
+ * - When `allow_cursor_pin != 0` and `g->cache != NULL` (>= 2 MiB), `*raw_out` may be borrowed
+ *   from `c->pin_ent[]` (`*pin_out == NULL`); it stays valid ONLY until the next
+ *   `sb_fetch_verified()` or `gpt2_cursor_release()` on `c`.
+ * - When `allow_cursor_pin == 0` and `g->cache != NULL`, `*pin_out` ALWAYS returns an independent
+ *   refcounted cache handle safe across arbitrary re-entrant callbacks until `blkcache_release()`.
+ * - When `g->cache == NULL`, `*raw_out` points into `c->slot[]` and is invalidated if another
+ *   `sb_fetch_verified()` on `c` displaces that slot. */
+static int sb_fetch_verified(struct gpt2_cursor *c, uint64_t b, int allow_cursor_pin,
+                             const unsigned char **raw_out, size_t *len_out, size_t *bn_out,
+                             struct blkcache_entry **pin_out)
+{
+    *pin_out = NULL;
     const struct gpt2_file *g = c->g;
+    if (b >= g->block_count) {
+        cursor_set_err(c, GPT2_E_ARG, 0, "superblock index out of range", b);
+        return -1;
+    }
     size_t bn = sb_point_count(g, b);
+    uint64_t off = g->block_offs[b];
+    uint64_t clen = g->block_offs[b + 1u] - off;
+
+    if (g->cache != NULL) {
+        int use_pins = allow_cursor_pin && blkcache_capacity_bytes(g->cache) >= GPT2_PIN_MIN_CACHE;
+        if (use_pins) {
+            for (unsigned i = 0; i < GPT2_CURSOR_PINS; i++) {
+                if (c->pin_ent[i] != NULL && c->pin_blk[i] == b) {
+                    if (blkcache_payload_bytes(c->pin_ent[i]) != (size_t)clen) {
+                        cursor_set_err(c, GPT2_E_CORRUPT, 0, "cached superblock length mismatch", b);
+                        return -1;
+                    }
+                    c->pin_stamp[i] = ++c->clock;
+                    tilefile_explain_inc_cache_hits(1u);
+                    if (raw_out != NULL)
+                        *raw_out = (const unsigned char *)blkcache_data(c->pin_ent[i]);
+                    if (len_out != NULL)
+                        *len_out = blkcache_payload_bytes(c->pin_ent[i]);
+                    if (bn_out != NULL)
+                        *bn_out = bn;
+                    *pin_out = NULL; /* borrowed from cursor's request pin slot */
+                    return 0;
+                }
+            }
+        }
+        struct blkcache_key key = sb_cache_key(g, b);
+        struct blkcache_entry *ent = blkcache_get(g->cache, key);
+        if (ent != NULL) {
+            if (blkcache_payload_bytes(ent) != (size_t)clen) {
+                blkcache_release(ent);
+                cursor_set_err(c, GPT2_E_CORRUPT, 0, "cached superblock length mismatch", b);
+                return -1;
+            }
+            tilefile_explain_inc_cache_hits(1u);
+            if (raw_out != NULL)
+                *raw_out = (const unsigned char *)blkcache_data(ent);
+            if (len_out != NULL)
+                *len_out = blkcache_payload_bytes(ent);
+            if (bn_out != NULL)
+                *bn_out = bn;
+            if (use_pins) {
+                unsigned victim = (c->pin_ent[0] == NULL || c->pin_stamp[0] <= c->pin_stamp[1]) ? 0u : 1u;
+                blkcache_release(c->pin_ent[victim]);
+                c->pin_ent[victim] = ent;
+                c->pin_blk[victim] = b;
+                c->pin_stamp[victim] = ++c->clock;
+                *pin_out = NULL;
+            } else {
+                *pin_out = ent;
+            }
+            return 0;
+        }
+        if (clen == 0u || clen > FOR64_MAX_SUPER_BYTES) {
+            cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock length out of bounds", b);
+            return -1;
+        }
+        ent = blkcache_alloc((size_t)clen);
+        if (ent == NULL) {
+            cursor_set_err(c, GPT2_E_NOMEM, ENOMEM, "out of memory allocating superblock cache entry", b);
+            return -1;
+        }
+        unsigned char *dst = (unsigned char *)blkcache_data_mut(ent);
+        if (gpt2_read_source(g, dst, (size_t)clen, off, &c->err, b, "superblock read failed") != 0) {
+            blkcache_release(ent);
+            return -1;
+        }
+        tilefile_explain_inc_chunk_reads(1u);
+        tilefile_explain_inc_bytes_crc(clen);
+        if (crc32_chunked(0, dst, (size_t)clen) != g->block_crcs[b]) {
+            blkcache_release(ent);
+            cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock CRC-32 mismatch", b);
+            return -1;
+        }
+        uint64_t first_k = 0, last_k = 0;
+        if (for64_validate_super(dst, (size_t)clen, bn, &first_k, &last_k) != 0) {
+            blkcache_release(ent);
+            cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock FOR-64 decode failed", b);
+            return -1;
+        }
+        if (first_k != g->first_keys[b] ||
+            (b + 1u < g->block_count && last_k > g->first_keys[b + 1u])) {
+            blkcache_release(ent);
+            cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock directory boundary mismatch", b);
+            return -1;
+        }
+        bitset_set(g->sb_verified, b);
+        int admitted = 0;
+        ent = blkcache_put(g->cache, key, ent, 1, &admitted);
+        if (admitted)
+            gpt2_fadvise_dontneed(g, off, (size_t)clen);
+        if (raw_out != NULL)
+            *raw_out = (const unsigned char *)blkcache_data(ent);
+        if (len_out != NULL)
+            *len_out = blkcache_payload_bytes(ent);
+        if (bn_out != NULL)
+            *bn_out = bn;
+        if (use_pins) {
+            unsigned victim = (c->pin_ent[0] == NULL || c->pin_stamp[0] <= c->pin_stamp[1]) ? 0u : 1u;
+            blkcache_release(c->pin_ent[victim]);
+            c->pin_ent[victim] = ent;
+            c->pin_blk[victim] = b;
+            c->pin_stamp[victim] = ++c->clock;
+            *pin_out = NULL;
+        } else {
+            *pin_out = ent;
+        }
+        return 0;
+    }
+
+    for (unsigned i = 0; i < GPT2_CACHE_SLOTS; i++) {
+        if (c->slot[i].blk_id == b) {
+            c->slot[i].stamp = ++c->clock;
+            if (raw_out != NULL)
+                *raw_out = c->slot[i].raw;
+            if (len_out != NULL)
+                *len_out = c->slot[i].raw_len;
+            if (bn_out != NULL)
+                *bn_out = c->slot[i].n;
+            return 0;
+        }
+    }
+    if (cursor_ensure_raw_pool(c) != 0)
+        return -1;
+    if (clen == 0u || clen > FOR64_MAX_SUPER_BYTES) {
+        cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock length out of bounds", b);
+        return -1;
+    }
     unsigned victim = pick_lru_slot(c);
     struct sb_slot *s = &c->slot[victim];
-    s->blk_id = UINT64_MAX; /* invalidate before decode so failures never leave stale data */
-
-    if (crc32_chunked(0, raw, clen) != g->block_crcs[b]) {
+    ++c->clock; /* bump before clobbering slot so re-entrant gpt2_scan detects even a failed fetch */
+    s->blk_id = UINT64_MAX;
+    if (gpt2_read_source(g, s->raw, (size_t)clen, off, &c->err, b, "superblock read failed") != 0)
+        return -1;
+    tilefile_explain_inc_chunk_reads(1u);
+    tilefile_explain_inc_bytes_crc(clen);
+    if (crc32_chunked(0, s->raw, (size_t)clen) != g->block_crcs[b]) {
         cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock CRC-32 mismatch", b);
-        return NULL;
+        return -1;
     }
-    if (for64_decode_super(raw, clen, bn, s->keys) != 0) {
+    uint64_t first_k = 0, last_k = 0;
+    if (for64_validate_super(s->raw, (size_t)clen, bn, &first_k, &last_k) != 0) {
         cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock FOR-64 decode failed", b);
-        return NULL;
+        return -1;
     }
-    if (s->keys[0] != g->first_keys[b] ||
-        (b + 1u < g->block_count && s->keys[bn - 1u] > g->first_keys[b + 1u])) {
+    if (first_k != g->first_keys[b] ||
+        (b + 1u < g->block_count && last_k > g->first_keys[b + 1u])) {
         cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock directory boundary mismatch", b);
-        return NULL;
+        return -1;
     }
     bitset_set(g->sb_verified, b);
     s->blk_id = b;
     s->n = (uint32_t)bn;
+    s->raw_len = (uint32_t)clen;
     s->stamp = ++c->clock;
-    if (n_out != NULL)
-        *n_out = bn;
-    return s->keys;
-}
-
-static const uint64_t *sb_load(struct gpt2_cursor *c, uint64_t b, size_t *n_out)
-{
-    const struct gpt2_file *g = c->g;
-    if (b >= g->block_count) {
-        cursor_set_err(c, GPT2_E_ARG, 0, "superblock index out of range", b);
-        return NULL;
-    }
-    for (unsigned i = 0; i < GPT2_CACHE_SLOTS; i++) {
-        if (c->slot[i].blk_id == b) {
-            c->slot[i].stamp = ++c->clock;
-            if (n_out != NULL)
-                *n_out = c->slot[i].n;
-            return c->slot[i].keys;
-        }
-    }
-    uint64_t off = g->block_offs[b];
-    uint64_t clen = g->block_offs[b + 1u] - off;
-    if (clen == 0 || clen > c->io_cap) {
-        cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock length out of bounds", b);
-        return NULL;
-    }
-    if (gpt2_read_source(g, c->io, (size_t)clen, off, &c->err, b, "superblock read failed") != 0)
-        return NULL;
-    return sb_decode_into_slot(c, b, c->io, (size_t)clen, n_out);
+    if (raw_out != NULL)
+        *raw_out = s->raw;
+    if (len_out != NULL)
+        *len_out = (size_t)clen;
+    if (bn_out != NULL)
+        *bn_out = bn;
+    return 0;
 }
 
 int gpt2_read_code(struct gpt2_cursor *c, uint64_t i, uint64_t *code_out)
@@ -1840,14 +2439,25 @@ int gpt2_read_code(struct gpt2_cursor *c, uint64_t i, uint64_t *code_out)
         return -1;
     }
     uint64_t b = i / FOR64_SUPER;
-    size_t bn = 0;
-    const uint64_t *keys = sb_load(c, b, &bn);
-    if (keys == NULL)
+    const unsigned char *raw = NULL;
+    size_t clen = 0, bn = 0;
+    struct blkcache_entry *pin = NULL;
+    if (sb_fetch_verified(c, b, 1, &raw, &clen, &bn, &pin) != 0)
         return -1;
     size_t off = (size_t)(i - b * FOR64_SUPER);
-    if (off >= bn)
+    if (off >= bn) {
+        blkcache_release(pin);
         return -1;
-    *code_out = keys[off];
+    }
+    uint64_t sb_keys[FOR64_BLOCK];
+    size_t m = 0;
+    int rc = for64_decode_subblock(raw, clen, bn, off / FOR64_BLOCK, sb_keys, &m);
+    blkcache_release(pin);
+    if (rc != 0 || (off % FOR64_BLOCK) >= m) {
+        cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock FOR-64 sub-block decode failed", b);
+        return -1;
+    }
+    *code_out = sb_keys[off % FOR64_BLOCK];
     return 0;
 }
 
@@ -1881,40 +2491,48 @@ int gpt2_lower_bound(struct gpt2_cursor *c, uint64_t lo, uint64_t hi, uint64_t v
     if (sl == s_lo) {
         /* Verify first_keys[s_lo] against superblock s_lo once (cached in sb_verified) so a
          * forged directory key cannot silently hide points strictly below first_keys[s_lo]. */
-        if (!bitset_test(g->sb_verified, s_lo) && sb_load(c, s_lo, NULL) == NULL)
-            return -1;
+        if (!bitset_test(g->sb_verified, s_lo)) {
+            struct blkcache_entry *pin = NULL;
+            if (sb_fetch_verified(c, s_lo, 1, NULL, NULL, NULL, &pin) != 0)
+                return -1;
+            blkcache_release(pin);
+        }
         if (comparisons != NULL)
             *comparisons += probes;
         *out_idx = lo;
         return 0;
     }
 
-    /* Otherwise candidate lies in superblock b = sl - 1 (handles duplicate runs crossing boundary). */
+    /* Candidate lies in superblock b = sl - 1 (handles duplicate runs crossing boundary). */
     uint64_t b = sl - 1u;
-    size_t bn = 0;
-    const uint64_t *keys = sb_load(c, b, &bn);
-    if (keys == NULL)
+    const unsigned char *raw = NULL;
+    size_t clen = 0, bn = 0;
+    struct blkcache_entry *pin = NULL;
+    if (sb_fetch_verified(c, b, 1, &raw, &clen, &bn, &pin) != 0)
         return -1;
 
     uint64_t b_start = b * FOR64_SUPER;
     uint64_t b_end = b_start + bn;
-    uint64_t l = lo > b_start ? lo - b_start : 0u;
-    uint64_t r = hi < b_end ? hi - b_start : (uint64_t)bn;
-    while (l < r) {
-        uint64_t mid = l + (r - l) / 2u;
-        probes++;
-        if (keys[mid] < value)
-            l = mid + 1u;
-        else
-            r = mid;
+    size_t l = lo > b_start ? (size_t)(lo - b_start) : 0u;
+    size_t r = hi < b_end ? (size_t)(hi - b_start) : bn;
+    size_t local_idx = r;
+    int rc = for64_lower_bound(raw, clen, bn, l, r, value, &local_idx, &probes);
+    blkcache_release(pin);
+    if (rc != 0) {
+        cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock FOR-64 lower_bound failed", b);
+        return -1;
     }
     if (comparisons != NULL)
         *comparisons += probes;
-    if (b_start + l < b_end) {
-        *out_idx = b_start + l;
+    if (b_start + local_idx < b_end) {
+        *out_idx = b_start + local_idx;
     } else {
-        if (sl <= s_hi && !bitset_test(g->sb_verified, sl) && sb_load(c, sl, NULL) == NULL)
-            return -1;
+        if (sl <= s_hi && !bitset_test(g->sb_verified, sl)) {
+            struct blkcache_entry *spin = NULL;
+            if (sb_fetch_verified(c, sl, 1, NULL, NULL, NULL, &spin) != 0)
+                return -1;
+            blkcache_release(spin);
+        }
         *out_idx = sl <= s_hi ? sl * FOR64_SUPER : hi;
     }
     return 0;
@@ -1934,28 +2552,60 @@ int gpt2_scan(struct gpt2_cursor *c, uint64_t first, uint64_t end,
     uint64_t pos = first;
     while (pos < end) {
         uint64_t b = pos / FOR64_SUPER;
-        size_t bn = 0;
-        const uint64_t *keys = sb_load(c, b, &bn);
-        if (keys == NULL)
+        const unsigned char *raw = NULL;
+        size_t clen = 0, bn = 0;
+        struct blkcache_entry *pin = NULL;
+        /* allow_cursor_pin=0: always hold an independent refcounted cache pin across fn(). */
+        if (sb_fetch_verified(c, b, 0, &raw, &clen, &bn, &pin) != 0)
             return -1;
         uint64_t sb_start = b * FOR64_SUPER;
         size_t off = (size_t)(pos - sb_start);
         size_t avail = bn - off;
         uint64_t rem = end - pos;
         size_t take = rem < avail ? (size_t)rem : avail;
-        if (fn(keys + off, take, ctx) != 0)
-            return 1;
+        size_t end_off = off + take;
+
+        /* Decode ONLY the 64-key sub-blocks overlapping [off, end_off) on the stack. */
+        size_t cur_off = off;
+        while (cur_off < end_off) {
+            size_t sub_idx = cur_off / FOR64_BLOCK;
+            size_t in_sub = cur_off % FOR64_BLOCK;
+            uint64_t sb_keys[FOR64_BLOCK];
+            size_t m = 0;
+            if (for64_decode_subblock(raw, clen, bn, sub_idx, sb_keys, &m) != 0 || in_sub >= m) {
+                blkcache_release(pin);
+                cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock FOR-64 sub-block decode failed", b);
+                return -1;
+            }
+            size_t sub_avail = m - in_sub;
+            size_t sub_take = (end_off - cur_off) < sub_avail ? (end_off - cur_off) : sub_avail;
+            uint64_t clk_before = c->clock;
+            if (fn(sb_keys + in_sub, sub_take, ctx) != 0) {
+                blkcache_release(pin);
+                return 1;
+            }
+            cur_off += sub_take;
+            /* On uncached mode, if a re-entrant callback used this cursor, re-acquire slot `b`. */
+            if (cur_off < end_off && g->cache == NULL && c->clock != clk_before) {
+                if (sb_fetch_verified(c, b, 0, &raw, &clen, &bn, &pin) != 0)
+                    return -1;
+            }
+        }
+        blkcache_release(pin);
         pos += (uint64_t)take;
     }
     return 0;
 }
 
 static int decode_pyr_to_rowmajor(struct gpt2_cursor *c, unsigned zoom, const struct gpt2_pentry *e,
-                                  const unsigned char *blob, uint64_t counts[GPT2_TILE_PIXELS])
+                                  const unsigned char *blob, uint64_t counts[GPT2_TILE_PIXELS], int check_crc)
 {
-    if (crc32_chunked(0, blob, e->comp_len) != e->crc32) {
-        cursor_set_err(c, GPT2_E_CORRUPT, 0, "pyramid tile CRC-32 mismatch", e->tile_key);
-        return -1;
+    if (check_crc) {
+        tilefile_explain_inc_bytes_crc((uint64_t)e->comp_len);
+        if (crc32_chunked(0, blob, e->comp_len) != e->crc32) {
+            cursor_set_err(c, GPT2_E_CORRUPT, 0, "pyramid tile CRC-32 mismatch", e->tile_key);
+            return -1;
+        }
     }
     uint64_t max_pix = c->g->header.max_pixel_count[zoom];
     const unsigned char *p = blob;
@@ -2003,6 +2653,30 @@ static int decode_pyr_to_rowmajor(struct gpt2_cursor *c, unsigned zoom, const st
     return 0;
 }
 
+static int verify_and_decode_sb_keys(struct gpt2_cursor *c, uint64_t k, const unsigned char *raw, size_t clen,
+                                     size_t *bn_out)
+{
+    const struct gpt2_file *g = c->g;
+    size_t bn = sb_point_count(g, k);
+    tilefile_explain_inc_bytes_crc((uint64_t)clen);
+    if (crc32_chunked(0, raw, clen) != g->block_crcs[k]) {
+        cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock CRC-32 mismatch", k);
+        return -1;
+    }
+    if (for64_decode_super(raw, clen, bn, c->tmp_keys) != 0) {
+        cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock FOR-64 decode failed", k);
+        return -1;
+    }
+    if (c->tmp_keys[0] != g->first_keys[k] ||
+        (k + 1u < g->block_count && c->tmp_keys[bn - 1u] > g->first_keys[k + 1u])) {
+        cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock directory boundary mismatch", k);
+        return -1;
+    }
+    bitset_set(g->sb_verified, k);
+    *bn_out = bn;
+    return 0;
+}
+
 int gpt2_tile_counts(struct gpt2_cursor *c, unsigned zoom, uint32_t x, uint32_t y,
                      uint64_t counts[GPT2_TILE_PIXELS], uint64_t *points_out)
 {
@@ -2025,7 +2699,7 @@ int gpt2_tile_counts(struct gpt2_cursor *c, unsigned zoom, uint32_t x, uint32_t 
     uint64_t tile_key = ((uint64_t)zoom << 48) | prefix;
 
     /* Fast path 1: dense tile hit in sparse pyramid -> exact boundary count verified & cached on
-     * first use (so render X-Points can never disagree with count), then 1 pread() + CRC + decode. */
+     * first use (so render X-Points can never disagree with count), then cache hit or 1 pread(). */
     size_t pe_idx = 0;
     const struct gpt2_pentry *pe = find_pidx(g, tile_key, &pe_idx);
     if (pe != NULL) {
@@ -2047,6 +2721,51 @@ int gpt2_tile_counts(struct gpt2_cursor *c, unsigned zoom, uint32_t x, uint32_t 
             }
             bitset_set(g->pidx_verified, pe_idx);
         }
+        if (g->cache != NULL && blkcache_entry_bytes(pe->comp_len) <= blkcache_shard_cap_bytes(g->cache)) {
+            struct blkcache_key pkey = pyr_cache_key(g, pe_idx);
+            struct blkcache_entry *ent = blkcache_get(g->cache, pkey);
+            if (ent != NULL) {
+                if (blkcache_payload_bytes(ent) != pe->comp_len) {
+                    blkcache_release(ent);
+                    cursor_set_err(c, GPT2_E_CORRUPT, 0, "cached pyramid blob length mismatch", tile_key);
+                    return -1;
+                }
+                tilefile_explain_inc_cache_hits(1u);
+                int drc = decode_pyr_to_rowmajor(c, zoom, pe, (const unsigned char *)blkcache_data(ent), counts, 0);
+                blkcache_release(ent);
+                if (drc != 0) {
+                    memset(counts, 0, GPT2_TILE_PIXELS * sizeof counts[0]);
+                    return -1;
+                }
+                *points_out = pe->tile_points;
+                return 0;
+            }
+            ent = blkcache_alloc(pe->comp_len);
+            if (ent == NULL) {
+                cursor_set_err(c, GPT2_E_NOMEM, ENOMEM, "out of memory allocating pyramid cache entry", tile_key);
+                return -1;
+            }
+            unsigned char *dst = (unsigned char *)blkcache_data_mut(ent);
+            if (gpt2_read_source(g, dst, pe->comp_len, pe->file_off, &c->err, tile_key,
+                                 "pyramid tile read failed") != 0) {
+                blkcache_release(ent);
+                return -1;
+            }
+            tilefile_explain_inc_chunk_reads(1u);
+            if (decode_pyr_to_rowmajor(c, zoom, pe, dst, counts, 1) != 0) {
+                blkcache_release(ent);
+                memset(counts, 0, GPT2_TILE_PIXELS * sizeof counts[0]);
+                return -1;
+            }
+            int admitted = 0;
+            (void)blkcache_put(g->cache, pkey, ent, 0, &admitted);
+            if (admitted)
+                gpt2_fadvise_dontneed(g, pe->file_off, pe->comp_len);
+            *points_out = pe->tile_points;
+            return 0;
+        }
+        if (cursor_ensure_io(c) != 0)
+            return -1;
         if (pe->comp_len > c->io_cap) {
             cursor_set_err(c, GPT2_E_CORRUPT, 0, "pyramid blob exceeds cursor capacity", tile_key);
             return -1;
@@ -2054,7 +2773,8 @@ int gpt2_tile_counts(struct gpt2_cursor *c, unsigned zoom, uint32_t x, uint32_t 
         if (gpt2_read_source(g, c->io, pe->comp_len, pe->file_off, &c->err, tile_key,
                              "pyramid tile read failed") != 0)
             return -1;
-        if (decode_pyr_to_rowmajor(c, zoom, pe, c->io, counts) != 0) {
+        tilefile_explain_inc_chunk_reads(1u);
+        if (decode_pyr_to_rowmajor(c, zoom, pe, c->io, counts, 1) != 0) {
             memset(counts, 0, GPT2_TILE_PIXELS * sizeof counts[0]);
             return -1;
         }
@@ -2083,15 +2803,22 @@ int gpt2_tile_counts(struct gpt2_cursor *c, unsigned zoom, uint32_t x, uint32_t 
             ur = mid;
     }
     if (ul == 0u) {
-        /* Verify first_keys[0] against superblock 0 once before concluding this tile is empty. */
-        if (!bitset_test(g->sb_verified, 0u) && sb_load(c, 0u, NULL) == NULL)
-            return -1;
+        if (!bitset_test(g->sb_verified, 0u)) {
+            struct blkcache_entry *pin = NULL;
+            if (sb_fetch_verified(c, 0u, 1, NULL, NULL, NULL, &pin) != 0)
+                return -1;
+            blkcache_release(pin);
+        }
         return 0; /* all points lie strictly after this tile */
     }
     uint64_t s_hi = ul - 1u;
     if (s_hi < s_lo) {
-        if (!bitset_test(g->sb_verified, s_lo) && sb_load(c, s_lo, NULL) == NULL)
-            return -1;
+        if (!bitset_test(g->sb_verified, s_lo)) {
+            struct blkcache_entry *pin = NULL;
+            if (sb_fetch_verified(c, s_lo, 1, NULL, NULL, NULL, &pin) != 0)
+                return -1;
+            blkcache_release(pin);
+        }
         return 0;
     }
 
@@ -2104,56 +2831,217 @@ int gpt2_tile_counts(struct gpt2_cursor *c, unsigned zoom, uint32_t x, uint32_t 
         return -1;
     }
 
-    /* Coalesced bounded pread() batches (each <= c->io_cap) across [s_lo .. s_hi]. */
     unsigned shift = 24u - zoom;
     uint64_t total = 0;
-    uint64_t b = s_lo;
-    while (b <= s_hi) {
-        uint64_t batch_off = g->block_offs[b];
-        uint64_t b_end = b + 1u;
-        while (b_end <= s_hi && g->block_offs[b_end + 1u] - batch_off <= c->io_cap)
-            b_end++;
-        uint64_t batch_len = g->block_offs[b_end] - batch_off;
-        if (batch_len == 0 || batch_len > c->io_cap) {
-            cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock batch length invalid", b);
-            return -1;
-        }
-        if (gpt2_read_source(g, c->io, (size_t)batch_len, batch_off, &c->err, b,
-                             "sparse tile read failed") != 0)
-            return -1;
-
-        for (uint64_t k = b; k < b_end; k++) {
-            uint64_t rel = g->block_offs[k] - batch_off;
-            uint64_t clen = g->block_offs[k + 1u] - g->block_offs[k];
-            if (rel > batch_len || clen > batch_len - rel) {
-                cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock slice out of batch bounds", k);
-                return -1;
+    if (g->cache != NULL) {
+        struct blkcache_entry *prefetched = NULL;
+        uint64_t prefetched_b = UINT64_MAX;
+        uint64_t b = s_lo;
+        while (b <= s_hi) {
+            struct blkcache_entry *ent = NULL;
+            if (prefetched != NULL && prefetched_b == b) {
+                ent = prefetched;
+                prefetched = NULL;
+                prefetched_b = UINT64_MAX;
+            } else {
+                ent = blkcache_get(g->cache, sb_cache_key(g, b));
             }
-            size_t bn = 0;
-            const uint64_t *keys = sb_decode_into_slot(c, k, c->io + (size_t)rel, (size_t)clen, &bn);
-            if (keys == NULL) {
+            if (ent != NULL) {
+                size_t want_clen = (size_t)(g->block_offs[b + 1u] - g->block_offs[b]);
+                if (blkcache_payload_bytes(ent) != want_clen) {
+                    blkcache_release(ent);
+                    blkcache_release(prefetched);
+                    memset(counts, 0, GPT2_TILE_PIXELS * sizeof counts[0]);
+                    cursor_set_err(c, GPT2_E_CORRUPT, 0, "cached superblock length mismatch", b);
+                    return -1;
+                }
+                tilefile_explain_inc_cache_hits(1u);
+                const unsigned char *raw = (const unsigned char *)blkcache_data(ent);
+                size_t clen = want_clen;
+                size_t bn = sb_point_count(g, b);
+                size_t first_idx = bn;
+                if (for64_lower_bound(raw, clen, bn, 0u, bn, low, &first_idx, NULL) != 0) {
+                    blkcache_release(ent);
+                    blkcache_release(prefetched);
+                    memset(counts, 0, GPT2_TILE_PIXELS * sizeof counts[0]);
+                    cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock FOR-64 lower_bound failed", b);
+                    return -1;
+                }
+                size_t nsb = (bn + FOR64_BLOCK - 1u) / FOR64_BLOCK;
+                int done_block = 0;
+                for (size_t sub = first_idx / FOR64_BLOCK; sub < nsb && !done_block; sub++) {
+                    uint64_t sb_keys[FOR64_BLOCK];
+                    size_t m = 0;
+                    if (for64_decode_subblock(raw, clen, bn, sub, sb_keys, &m) != 0) {
+                        blkcache_release(ent);
+                        blkcache_release(prefetched);
+                        memset(counts, 0, GPT2_TILE_PIXELS * sizeof counts[0]);
+                        cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock FOR-64 sub-block decode failed", b);
+                        return -1;
+                    }
+                    if (sb_keys[0] > high)
+                        break;
+                    size_t i0 = (sub == first_idx / FOR64_BLOCK) ? (first_idx % FOR64_BLOCK) : 0u;
+                    for (size_t i = i0; i < m; i++) {
+                        uint64_t code = sb_keys[i];
+                        if (code > high) {
+                            done_block = 1;
+                            break;
+                        }
+                        uint32_t wx = 0, wy = 0;
+                        geo_split(code, &wx, &wy);
+                        counts[(((wy >> shift) & 0xFFu) << 8) | ((wx >> shift) & 0xFFu)]++;
+                        total++;
+                    }
+                }
+                blkcache_release(ent);
+                b++;
+                continue;
+            }
+
+            if (cursor_ensure_tmp_keys(c) != 0 || cursor_ensure_io(c) != 0) {
+                blkcache_release(prefetched);
                 memset(counts, 0, GPT2_TILE_PIXELS * sizeof counts[0]);
                 return -1;
             }
-            for (size_t i = 0; i < bn; i++) {
-                uint64_t code = keys[i];
-                if (code < low)
-                    continue;
-                if (code > high)
+            uint64_t batch_off = g->block_offs[b];
+            uint64_t b_end = b + 1u;
+            while (b_end <= s_hi && g->block_offs[b_end + 1u] - batch_off <= c->io_cap) {
+                struct blkcache_entry *probe = blkcache_get(g->cache, sb_cache_key(g, b_end));
+                if (probe != NULL) {
+                    blkcache_release(prefetched);
+                    prefetched = probe;
+                    prefetched_b = b_end;
                     break;
-                uint32_t wx = 0, wy = 0;
-                geo_split(code, &wx, &wy);
-                counts[(((wy >> shift) & 0xFFu) << 8) | ((wx >> shift) & 0xFFu)]++;
-                total++;
+                }
+                b_end++;
             }
+            uint64_t batch_len = g->block_offs[b_end] - batch_off;
+            if (batch_len == 0u || batch_len > c->io_cap) {
+                blkcache_release(prefetched);
+                memset(counts, 0, GPT2_TILE_PIXELS * sizeof counts[0]);
+                cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock batch length invalid", b);
+                return -1;
+            }
+            if (gpt2_read_source(g, c->io, (size_t)batch_len, batch_off, &c->err, b,
+                                 "sparse tile read failed") != 0) {
+                blkcache_release(prefetched);
+                memset(counts, 0, GPT2_TILE_PIXELS * sizeof counts[0]);
+                return -1;
+            }
+            tilefile_explain_inc_chunk_reads(1u);
+
+            uint64_t adv_off = 0u, adv_end = 0u;
+            for (uint64_t k = b; k < b_end; k++) {
+                uint64_t rel = g->block_offs[k] - batch_off;
+                uint64_t clen = g->block_offs[k + 1u] - g->block_offs[k];
+                if (rel > batch_len || clen > batch_len - rel) {
+                    blkcache_release(prefetched);
+                    memset(counts, 0, GPT2_TILE_PIXELS * sizeof counts[0]);
+                    cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock slice out of batch bounds", k);
+                    return -1;
+                }
+                size_t bn = 0;
+                const unsigned char *raw_k = c->io + (size_t)rel;
+                if (verify_and_decode_sb_keys(c, k, raw_k, (size_t)clen, &bn) != 0) {
+                    blkcache_release(prefetched);
+                    memset(counts, 0, GPT2_TILE_PIXELS * sizeof counts[0]);
+                    return -1;
+                }
+                int admitted = 0;
+                struct blkcache_entry *ce = blkcache_alloc((size_t)clen);
+                if (ce != NULL) {
+                    memcpy(blkcache_data_mut(ce), raw_k, (size_t)clen);
+                    (void)blkcache_put(g->cache, sb_cache_key(g, k), ce, 0, &admitted);
+                }
+                if (admitted) {
+                    uint64_t s_off = g->block_offs[k];
+                    uint64_t s_end = g->block_offs[k + 1u];
+                    if (adv_end == s_off && adv_end > adv_off) {
+                        adv_end = s_end;
+                    } else {
+                        if (adv_end > adv_off)
+                            gpt2_fadvise_dontneed(g, adv_off, (size_t)(adv_end - adv_off));
+                        adv_off = s_off;
+                        adv_end = s_end;
+                    }
+                } else if (adv_end > adv_off) {
+                    gpt2_fadvise_dontneed(g, adv_off, (size_t)(adv_end - adv_off));
+                    adv_off = 0u;
+                    adv_end = 0u;
+                }
+                for (size_t i = 0; i < bn; i++) {
+                    uint64_t code = c->tmp_keys[i];
+                    if (code < low)
+                        continue;
+                    if (code > high)
+                        break;
+                    uint32_t wx = 0, wy = 0;
+                    geo_split(code, &wx, &wy);
+                    counts[(((wy >> shift) & 0xFFu) << 8) | ((wx >> shift) & 0xFFu)]++;
+                    total++;
+                }
+            }
+            if (adv_end > adv_off)
+                gpt2_fadvise_dontneed(g, adv_off, (size_t)(adv_end - adv_off));
+            b = b_end;
         }
-        b = b_end;
+        blkcache_release(prefetched);
+    } else {
+        if (cursor_ensure_tmp_keys(c) != 0 || cursor_ensure_io(c) != 0)
+            return -1;
+        /* Coalesced bounded pread() batches (each <= c->io_cap) across [s_lo .. s_hi]. */
+        uint64_t b = s_lo;
+        while (b <= s_hi) {
+            uint64_t batch_off = g->block_offs[b];
+            uint64_t b_end = b + 1u;
+            while (b_end <= s_hi && g->block_offs[b_end + 1u] - batch_off <= c->io_cap)
+                b_end++;
+            uint64_t batch_len = g->block_offs[b_end] - batch_off;
+            if (batch_len == 0 || batch_len > c->io_cap) {
+                cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock batch length invalid", b);
+                return -1;
+            }
+            if (gpt2_read_source(g, c->io, (size_t)batch_len, batch_off, &c->err, b,
+                                 "sparse tile read failed") != 0)
+                return -1;
+            tilefile_explain_inc_chunk_reads(1u);
+
+            for (uint64_t k = b; k < b_end; k++) {
+                uint64_t rel = g->block_offs[k] - batch_off;
+                uint64_t clen = g->block_offs[k + 1u] - g->block_offs[k];
+                if (rel > batch_len || clen > batch_len - rel) {
+                    cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock slice out of batch bounds", k);
+                    return -1;
+                }
+                size_t bn = 0;
+                if (verify_and_decode_sb_keys(c, k, c->io + (size_t)rel, (size_t)clen, &bn) != 0) {
+                    memset(counts, 0, GPT2_TILE_PIXELS * sizeof counts[0]);
+                    return -1;
+                }
+                for (size_t i = 0; i < bn; i++) {
+                    uint64_t code = c->tmp_keys[i];
+                    if (code < low)
+                        continue;
+                    if (code > high)
+                        break;
+                    uint32_t wx = 0, wy = 0;
+                    geo_split(code, &wx, &wy);
+                    counts[(((wy >> shift) & 0xFFu) << 8) | ((wx >> shift) & 0xFFu)]++;
+                    total++;
+                }
+            }
+            b = b_end;
+        }
     }
 
-    if (s_hi + 1u < nb && !bitset_test(g->sb_verified, s_hi + 1u) &&
-        sb_load(c, s_hi + 1u, NULL) == NULL) {
-        memset(counts, 0, GPT2_TILE_PIXELS * sizeof counts[0]);
-        return -1;
+    if (s_hi + 1u < nb && !bitset_test(g->sb_verified, s_hi + 1u)) {
+        struct blkcache_entry *pin = NULL;
+        if (sb_fetch_verified(c, s_hi + 1u, 1, NULL, NULL, NULL, &pin) != 0) {
+            memset(counts, 0, GPT2_TILE_PIXELS * sizeof counts[0]);
+            return -1;
+        }
+        blkcache_release(pin);
     }
 
     if (total >= g->pyr_thresh) {
@@ -2459,15 +3347,24 @@ struct quad_job {
     uint64_t sum;
     enum gpt2_err_code err;
     char err_detail[192];
+    struct tilefile_explain ex;
     int rc;
 };
+
+static struct time_tile_scratch *cursor_ensure_time_sc(struct gpt2_cursor *c)
+{
+    if (c->time_sc == NULL)
+        c->time_sc = malloc(3u * sizeof *c->time_sc);
+    return c->time_sc;
+}
 
 static void run_quad_job(struct quad_job *j)
 {
     tilefile_clear_error();
-    struct gpt2_cursor *cur = gpt2_cursor_new(j->g);
-    struct wm_cursor *wcur = wm_cursor_new(j->g->wm);
-    struct time_tile_scratch *sc = malloc(3u * sizeof *sc);
+    tilefile_explain_reset();
+    struct gpt2_cursor *cur = gpt2_cursor_acquire(j->g);
+    struct wm_cursor *wcur = wm_cursor_acquire(j->g->wm);
+    struct time_tile_scratch *sc = cur != NULL ? cursor_ensure_time_sc(cur) : NULL;
     if (cur == NULL || wcur == NULL || sc == NULL) {
         j->err = GPT2_E_NOMEM;
         j->rc = -1;
@@ -2486,9 +3383,9 @@ static void run_quad_job(struct quad_job *j)
             j->err_detail[len] = '\0';
         }
     }
-    free(sc);
-    wm_cursor_free(wcur);
-    gpt2_cursor_free(cur);
+    tilefile_explain_get(&j->ex);
+    wm_cursor_release(wcur);
+    gpt2_cursor_release(cur);
 }
 
 static void *quad_worker_fn(void *arg)
@@ -2537,7 +3434,7 @@ int gpt2_tile_counts_time(const struct gpt2_file *g, unsigned zoom, uint32_t x, 
     if (g->header.count == 0u)
         return 0;
     if (!flt->active) {
-        struct gpt2_cursor *cur = gpt2_cursor_new(g);
+        struct gpt2_cursor *cur = gpt2_cursor_acquire(g);
         if (cur == NULL) {
             gpt2_fail_err(err_out, GPT2_E_NOMEM, "out of memory allocating cursor", 0, 0, ENOMEM);
             return -1;
@@ -2545,7 +3442,7 @@ int gpt2_tile_counts_time(const struct gpt2_file *g, unsigned zoom, uint32_t x, 
         int rc = gpt2_tile_counts(cur, zoom, x, y, counts, points_out);
         if (rc != 0)
             *err_out = gpt2_cursor_error(cur)->code;
-        gpt2_cursor_free(cur);
+        gpt2_cursor_release(cur);
         return rc;
     }
     if (g->wm == NULL) {
@@ -2555,13 +3452,12 @@ int gpt2_tile_counts_time(const struct gpt2_file *g, unsigned zoom, uint32_t x, 
     if (flt->empty)
         return 0;
 
-    struct gpt2_cursor *cur = gpt2_cursor_new(g);
-    struct wm_cursor *wcur = wm_cursor_new(g->wm);
-    struct time_tile_scratch *sc = malloc(3u * sizeof *sc);
+    struct gpt2_cursor *cur = gpt2_cursor_acquire(g);
+    struct wm_cursor *wcur = wm_cursor_acquire(g->wm);
+    struct time_tile_scratch *sc = cur != NULL ? cursor_ensure_time_sc(cur) : NULL;
     if (cur == NULL || wcur == NULL || sc == NULL) {
-        free(sc);
-        wm_cursor_free(wcur);
-        gpt2_cursor_free(cur);
+        wm_cursor_release(wcur);
+        gpt2_cursor_release(cur);
         gpt2_fail_err(err_out, GPT2_E_NOMEM, "out of memory allocating timed tile state", 0, 0, ENOMEM);
         return -1;
     }
@@ -2695,8 +3591,10 @@ int gpt2_tile_counts_time(const struct gpt2_file *g, unsigned zoom, uint32_t x, 
                 jobs[i].err_detail[len] = '\0';
             }
         }
-        for (unsigned i = 0; i < spawned; i++)
+        for (unsigned i = 0; i < spawned; i++) {
             pthread_join(tids[i], NULL);
+            tilefile_explain_add(&jobs[1u + i].ex);
+        }
         release_extra_threads(claimed);
 
         uint64_t sum = 0;
@@ -2733,8 +3631,7 @@ int gpt2_tile_counts_time(const struct gpt2_file *g, unsigned zoom, uint32_t x, 
 cleanup:
     if (rc != 0)
         memset(counts, 0, GPT2_TILE_PIXELS * sizeof counts[0]);
-    free(sc);
-    wm_cursor_free(wcur);
-    gpt2_cursor_free(cur);
+    wm_cursor_release(wcur);
+    gpt2_cursor_release(cur);
     return rc;
 }

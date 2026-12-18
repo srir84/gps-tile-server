@@ -32,6 +32,7 @@ gpstiles is being built in small, reviewed steps across seven stages (v1 in stag
 | | [22](step-22.md) | Fast server + indexed PNG: 8-bit `PLTE`+`tRNS` (RGBA fallback > 255 colors), reactor + worker pools, keep-alive, `ETag`/`304`, export isolation |
 | | [23](step-23.md) | Dockerized 2 GiB / 4 GiB benchmark suite (`bench/`) vs ClickHouse, PostGIS, `datamaps`, and v1; updated `README.md`; `v1.0.0` release |
 | 7 · world-class hardening | [24](step-24.md) | Reconciled `origin/main` (2-parent merge preserving `v1.0.0`), cross-platform CI + `make tsan`, x86-64 runtime `popcnt`, `--version`, async 5xx logging, UI `.gpt2` badge, 2M timed `make demo` |
+| | [25](step-25.md) | 16-shard refcounted CLOCK checked-data cache (`--cache-mib 64`), partial 64-key `for64_lower_bound`, persistent TLS worker cursors, single-pass open + sparse-file streaming pre-validation, `--explain` / `count --bbox` |
 
 ## Where the evidence is
 

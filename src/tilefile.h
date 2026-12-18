@@ -10,6 +10,7 @@
 #include "build.h"
 
 struct gpt2_file; /* defined in gpt2.h (only for TILEFILE_FORMAT_V2) */
+struct blkcache;  /* defined in cache.h (optional checked-data cache for v2) */
 
 enum tilefile_format {
     TILEFILE_FORMAT_V1 = 1,
@@ -53,9 +54,13 @@ enum tilefile_status tilefile_check(const unsigned char *data, size_t size, stru
 enum tilefile_status tilefile_open(const char *path, struct tilefile *tf);
 void tilefile_close(struct tilefile *tf);
 
-/* v2 metadata helpers (return 0 for v1). */
+/* v2 metadata and cache helpers (return 0 / no-op for v1).
+ * When a blkcache is attached, the caller must keep it alive until tilefile_close(tf)
+ * or until detaching via tilefile_set_cache(tf, NULL). */
 uint64_t tilefile_superblocks(const struct tilefile *tf);
 uint64_t tilefile_pyramid_tiles(const struct tilefile *tf);
+uint64_t tilefile_dataset_id(const struct tilefile *tf);
+void tilefile_set_cache(struct tilefile *tf, struct blkcache *cache);
 
 /* Optional Step 21 Wavelet-Matrix time index helpers (return 0 / NULL for v1 or untimed v2). */
 struct wm_index;
@@ -101,5 +106,32 @@ void tilefile_tile(const struct tilefile *tf, unsigned zoom, uint32_t x, uint32_
 void tilefile_clear_error(void);
 void tilefile_record_error(const char *source, const char *what, uint64_t where, int has_where, int sys_errno);
 const char *tilefile_last_error(void);
+
+/* Thread-local query execution counters for CLI --explain (DESIGN §12.9, step 25). */
+struct tilefile_explain {
+    uint64_t chunk_reads; /* pread() / source reads for WM chunks, superblocks, and pyramid blobs */
+    uint64_t cache_hits;  /* checked-data cache hits (0 pread, 0 CRC-32) */
+    uint64_t bytes_crc;   /* total bytes CRC-32 verified during the query */
+    uint64_t ranks;       /* WM line rank1 evaluations */
+    uint64_t intervals;   /* K: WM intervals evaluated */
+    uint64_t edges;       /* boundary edge cells scanned during area walks */
+    uint64_t wm_extracts; /* wm_extract() calls */
+};
+
+void tilefile_explain_reset(void);
+void tilefile_explain_get(struct tilefile_explain *out);
+void tilefile_explain_add(const struct tilefile_explain *delta);
+void tilefile_explain_inc_chunk_reads(uint64_t n);
+void tilefile_explain_inc_cache_hits(uint64_t n);
+void tilefile_explain_inc_bytes_crc(uint64_t n);
+void tilefile_explain_inc_ranks(uint64_t n);
+void tilefile_explain_inc_intervals(uint64_t n);
+void tilefile_explain_inc_edges(uint64_t n);
+void tilefile_explain_inc_wm_extracts(uint64_t n);
+
+/* Thread-local reusable 65,536-pixel count buffer (512 KiB) for timed tile rendering
+ * (avoids per-request 512 KiB malloc/munmap page-fault churn; freed on thread exit / atexit). */
+uint64_t *tilefile_counts_acquire(int *owned_out);
+void tilefile_counts_release(uint64_t *counts, int owned);
 
 #endif

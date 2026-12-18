@@ -58,6 +58,10 @@ jobs:
           if [ -n "$GPSTILES_CHROME" ] && [ -x "$GPSTILES_CHROME" ]; then "$GPSTILES_CHROME" --version; fi
       - name: make check
         run: make check CC=$CC
+      - name: Portable loader & streaming pre-validation unit check
+        run: |
+          make B=build/portable CC=$CC MODE_FLAGS="-O2 -g -DGPT2_PORTABLE_LOAD -DGPT2_SINGLE_PASS_MAX_BYTES=1 -DWM_SINGLE_PASS_MAX_META=1" build/portable/tests/unit
+          ./build/portable/tests/unit
       - name: Verify x86-64 popcnt dispatch
         if: matrix.arch == 'x86_64'
         run: |

@@ -16,7 +16,9 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "area.h"
 #include "build.h"
+#include "cache.h"
 #include "geo.h"
 #include "import.h"
 #include "render.h"
@@ -55,13 +57,13 @@ static void print_usage(void)
           "                           sort the points into a .gpt (v1) or compressed .gpt2 (v2) file\n"
           "  info FILE.gpt|.gpt2      print the point count, file size, bounds and start view\n"
           "                           (west,south,east,north) and the densest pixel per zoom\n"
-          "  count FILE.gpt|.gpt2 Z X Y [--t0 SEC --t1 SEC]\n"
-          "                           print the number of points in map tile Z/X/Y\n"
-          "  render FILE.gpt|.gpt2 Z X Y [--t0 SEC --t1 SEC] -o OUT.png\n"
+          "  count FILE.gpt|.gpt2 (Z X Y | --bbox W,S,E,N) [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain]\n"
+          "                           print the number of points in map tile Z/X/Y or bounding box\n"
+          "  render FILE.gpt|.gpt2 Z X Y [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain] -o OUT.png\n"
           "                           draw map tile Z/X/Y as a 256 x 256 heat-map PNG\n"
-          "  bench FILE.gpt|.gpt2 [--t0 SEC --t1 SEC]\n"
+          "  bench FILE.gpt|.gpt2 [--t0 SEC --t1 SEC] [--cache-mib 64]\n"
           "                           time drawing tiles at each zoom: render only, no HTTP (p50/p99 in ms)\n"
-          "  serve [--host 127.0.0.1] [--port 8080] [--timeout 10] FILE.gpt|.gpt2...\n"
+          "  serve [--host 127.0.0.1] [--port 8080] [--timeout 10] [--cache-mib 64] FILE.gpt|.gpt2...\n"
           "                           serve the datasets' tiles and info over HTTP (--port 0: any free port)\n",
           stdout);
 }
@@ -1157,14 +1159,46 @@ static int parse_tile(const char *command, char **text, unsigned *zoom, uint32_t
     return 0;
 }
 
-#define COUNT_USAGE "usage: gpstiles count FILE.gpt|.gpt2 Z X Y [--t0 SEC --t1 SEC]"
+static void print_explain(const struct tilefile_explain *ex)
+{
+    printf("explain: chunk_reads=%" PRIu64 " cache_hits=%" PRIu64 " bytes_crc=%" PRIu64 " ranks=%" PRIu64
+           " K=%" PRIu64 " edges=%" PRIu64 " wm_extracts=%" PRIu64 "\n",
+           ex->chunk_reads, ex->cache_hits, ex->bytes_crc, ex->ranks, ex->intervals, ex->edges, ex->wm_extracts);
+}
 
-/* gpstiles count FILE.gpt Z X Y [--t0 SEC --t1 SEC]: prints the number of points in one tile. */
+static int parse_cache_mib(const char *command, const char *value, unsigned *out)
+{
+    unsigned long mib = 0;
+    if (parse_whole(value, BLKCACHE_MAX_MIB, &mib) != 0)
+        return bad_argument(command, "--cache-mib", value,
+                            "want a whole number of MiB from 0 to 4096 (0 disables cache)");
+    *out = (unsigned)mib;
+    return 0;
+}
+
+static int parse_repeat(const char *command, const char *value, unsigned *out)
+{
+    unsigned long rep = 0;
+    if (parse_whole(value, 1000, &rep) != 0 || rep == 0)
+        return bad_argument(command, "--repeat", value, "want a whole number from 1 to 1000");
+    *out = (unsigned)rep;
+    return 0;
+}
+
+#define COUNT_USAGE \
+    "usage: gpstiles count FILE.gpt|.gpt2 (Z X Y | --bbox W,S,E,N) [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain]"
+
+/* gpstiles count FILE.gpt|.gpt2 (Z X Y | --bbox W,S,E,N) ...: prints the number of points in one tile or box. */
 static int cmd_count(int argc, char **argv)
 {
     char *args[4];
-    int n = 0, has_t0 = 0, has_t1 = 0;
+    int n = 0, has_t0 = 0, has_t1 = 0, has_bbox = 0, has_cache = 0, has_repeat = 0, explain = 0;
     int64_t t0 = 0, t1 = 0;
+    unsigned cache_mib = BLKCACHE_DEFAULT_MIB, repeat = 1u;
+    const char *bbox_str = NULL;
+    struct area_box box;
+    memset(&box, 0, sizeof box);
+
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--t0") == 0 && !has_t0) {
             if (i + 1 >= argc || parse_i64_cli(argv[i + 1], &t0) != 0)
@@ -1178,6 +1212,28 @@ static int cmd_count(int argc, char **argv)
                                     "want a whole signed integer (Unix seconds)");
             has_t1 = 1;
             i++;
+        } else if (strcmp(argv[i], "--bbox") == 0 && !has_bbox) {
+            if (i + 1 >= argc)
+                return bad_argument("count", "--bbox", argv[i], COUNT_USAGE);
+            bbox_str = argv[++i];
+            const char *why = NULL;
+            if (area_parse_bbox(bbox_str, &box, &why) != 0)
+                return bad_argument("count", "--bbox", bbox_str, why);
+            has_bbox = 1;
+        } else if (strcmp(argv[i], "--cache-mib") == 0 && !has_cache) {
+            if (i + 1 >= argc)
+                return bad_argument("count", "--cache-mib", argv[i], COUNT_USAGE);
+            if (parse_cache_mib("count", argv[++i], &cache_mib) != 0)
+                return 2;
+            has_cache = 1;
+        } else if (strcmp(argv[i], "--repeat") == 0 && !has_repeat) {
+            if (i + 1 >= argc)
+                return bad_argument("count", "--repeat", argv[i], COUNT_USAGE);
+            if (parse_repeat("count", argv[++i], &repeat) != 0)
+                return 2;
+            has_repeat = 1;
+        } else if (strcmp(argv[i], "--explain") == 0 && !explain) {
+            explain = 1;
         } else if (argv[i][0] == '-' && (n == 0 || argv[i][1] < '0' || argv[i][1] > '9')) {
             return bad_argument("count", "argument", argv[i], COUNT_USAGE);
         } else if (n < 4) {
@@ -1186,7 +1242,14 @@ static int cmd_count(int argc, char **argv)
             return bad_argument("count", "argument", argv[i], COUNT_USAGE);
         }
     }
-    if (n < 4) {
+    if (has_bbox) {
+        if (n < 1) {
+            fputs("gpstiles count: missing arguments (" COUNT_USAGE ")\n", stderr);
+            return 2;
+        }
+        if (n > 1)
+            return bad_argument("count", "argument", args[1], "cannot combine --bbox with Z X Y");
+    } else if (n < 4) {
         fputs("gpstiles count: missing arguments (" COUNT_USAGE ")\n", stderr);
         return 2;
     }
@@ -1198,9 +1261,9 @@ static int cmd_count(int argc, char **argv)
         fputs("gpstiles count: --t0 must be <= --t1\n", stderr);
         return 2;
     }
-    unsigned zoom;
-    uint32_t x, y;
-    if (parse_tile("count", args + 1, &zoom, &x, &y) != 0)
+    unsigned zoom = 0;
+    uint32_t x = 0, y = 0;
+    if (!has_bbox && parse_tile("count", args + 1, &zoom, &x, &y) != 0)
         return 2;
     struct tilefile tf;
     if (open_gpt("count", args[0], &tf) != 0)
@@ -1210,32 +1273,58 @@ static int cmd_count(int argc, char **argv)
         file_error("count", args[0], "has no time index");
         return 2;
     }
+    struct blkcache *cache = NULL;
+    if (cache_mib > 0u) {
+        cache = blkcache_new(cache_mib);
+        if (cache == NULL) {
+            tilefile_close(&tf);
+            return file_error("count", args[0], "out of memory");
+        }
+        tilefile_set_cache(&tf, cache);
+    }
     uint64_t pts = 0;
     int rc = 0;
-    if (has_t0) {
-        rc = tilefile_count_tile_time(&tf, zoom, x, y, t0, t1, &pts);
-    } else {
-        uint64_t first = 0, end = 0;
-        rc = tilefile_find_tile(&tf, zoom, x, y, &first, &end);
-        pts = end - first;
+    struct tilefile_explain ex;
+    memset(&ex, 0, sizeof ex);
+    for (unsigned rep = 0; rep < repeat; rep++) {
+        tilefile_explain_reset();
+        if (has_bbox) {
+            int arc = has_t0 ? area_count_checked_time(&tf, &box, t0, t1, &pts, NULL)
+                             : area_count_checked(&tf, &box, &pts, NULL);
+            rc = arc == AREA_OK ? 0 : arc == AREA_NO_MEMORY ? -2 : -1;
+        } else if (has_t0) {
+            rc = tilefile_count_tile_time(&tf, zoom, x, y, t0, t1, &pts);
+        } else {
+            uint64_t first = 0, end = 0;
+            rc = tilefile_find_tile(&tf, zoom, x, y, &first, &end);
+            pts = end - first;
+        }
+        if (rc != 0)
+            break;
+        tilefile_explain_get(&ex);
     }
     tilefile_close(&tf);
+    blkcache_free(cache);
     if (rc != 0)
         return rc == -2 ? file_error("count", args[0], "out of memory")
                         : file_error("count", args[0], "broken .gpt: checksum mismatch or read error");
     printf("points=%" PRIu64 "\n", pts);
+    if (explain)
+        print_explain(&ex);
     return 0;
 }
 
-#define RENDER_USAGE "usage: gpstiles render FILE.gpt|.gpt2 Z X Y [--t0 SEC --t1 SEC] -o OUT.png"
+#define RENDER_USAGE \
+    "usage: gpstiles render FILE.gpt|.gpt2 Z X Y [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain] -o OUT.png"
 
-/* gpstiles render FILE.gpt Z X Y [--t0 SEC --t1 SEC] -o OUT.png: draws one tile to a PNG file. */
+/* gpstiles render FILE.gpt Z X Y ... -o OUT.png: draws one tile to a PNG file. */
 static int cmd_render(int argc, char **argv)
 {
     const char *out_path = NULL;
     char *args[4];
-    int n = 0, has_t0 = 0, has_t1 = 0;
+    int n = 0, has_t0 = 0, has_t1 = 0, has_cache = 0, has_repeat = 0, explain = 0;
     int64_t t0 = 0, t1 = 0;
+    unsigned cache_mib = BLKCACHE_DEFAULT_MIB, repeat = 1u;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-o") == 0 && out_path == NULL) {
             if (i + 1 >= argc || argv[i + 1][0] == '\0')
@@ -1253,6 +1342,20 @@ static int cmd_render(int argc, char **argv)
                                     "want a whole signed integer (Unix seconds)");
             has_t1 = 1;
             i++;
+        } else if (strcmp(argv[i], "--cache-mib") == 0 && !has_cache) {
+            if (i + 1 >= argc)
+                return bad_argument("render", "--cache-mib", argv[i], RENDER_USAGE);
+            if (parse_cache_mib("render", argv[++i], &cache_mib) != 0)
+                return 2;
+            has_cache = 1;
+        } else if (strcmp(argv[i], "--repeat") == 0 && !has_repeat) {
+            if (i + 1 >= argc)
+                return bad_argument("render", "--repeat", argv[i], RENDER_USAGE);
+            if (parse_repeat("render", argv[++i], &repeat) != 0)
+                return 2;
+            has_repeat = 1;
+        } else if (strcmp(argv[i], "--explain") == 0 && !explain) {
+            explain = 1;
         } else if (argv[i][0] == '-' && (n == 0 || argv[i][1] < '0' || argv[i][1] > '9')) {
             return bad_argument("render", "argument", argv[i], RENDER_USAGE);
         } else if (n < 4) {
@@ -1287,6 +1390,9 @@ static int cmd_render(int argc, char **argv)
     unsigned char *png = NULL;
     size_t size = 0;
     uint64_t points = 0;
+    struct blkcache *cache = NULL;
+    struct tilefile_explain ex;
+    memset(&ex, 0, sizeof ex);
     if (same_file_at(args[0], tmp.dir_fd, tmp.out_name)) {
         status = bad_argument("render", "-o", out_path, "it is also the input file");
         goto render_done;
@@ -1300,9 +1406,31 @@ static int cmd_render(int argc, char **argv)
         status = 2;
         goto render_done;
     }
-    int rc = has_t0 ? render_tile_time(&tf, zoom, x, y, t0, t1, &png, &size, &points)
+    if (cache_mib > 0u) {
+        cache = blkcache_new(cache_mib);
+        if (cache == NULL) {
+            tilefile_close(&tf);
+            fputs("gpstiles render: out of memory\n", stderr);
+            goto render_done;
+        }
+        tilefile_set_cache(&tf, cache);
+    }
+    int rc = RENDER_OK;
+    for (unsigned rep = 0; rep < repeat; rep++) {
+        free(png);
+        png = NULL;
+        size = 0;
+        points = 0;
+        tilefile_explain_reset();
+        rc = has_t0 ? render_tile_time(&tf, zoom, x, y, t0, t1, &png, &size, &points)
                     : render_tile(&tf, zoom, x, y, &png, &size, &points);
+        if (rc != RENDER_OK)
+            break;
+        tilefile_explain_get(&ex);
+    }
     tilefile_close(&tf);
+    blkcache_free(cache);
+    cache = NULL;
     if (rc != RENDER_OK) {
         if (rc == RENDER_DATA_ERROR || rc == RENDER_IO_ERROR)
             file_error("render", args[0], "broken .gpt: checksum mismatch or read error");
@@ -1313,15 +1441,19 @@ static int cmd_render(int argc, char **argv)
     errno = 0;
     status = fwrite(png, 1, size, tmp.fp) == size ? 0 : file_error("render", out_path, strerror(errno != 0 ? errno : EIO));
 render_done:
+    blkcache_free(cache);
     status = close_temp("render", &tmp, out_path, status);
     status = finish_temp("render", &tmp, out_path, status);
     free(png);
-    if (status == 0)
+    if (status == 0) {
         printf("points=%" PRIu64 " bytes=%zu\n", points, size);
+        if (explain)
+            print_explain(&ex);
+    }
     return status;
 }
 
-#define BENCH_USAGE "usage: gpstiles bench FILE.gpt|.gpt2 [--t0 SEC --t1 SEC]"
+#define BENCH_USAGE "usage: gpstiles bench FILE.gpt|.gpt2 [--t0 SEC --t1 SEC] [--cache-mib 64]"
 #define BENCH_TILES 100 /* renders timed per zoom */
 
 static int compare_double(const void *a, const void *b)
@@ -1333,8 +1465,9 @@ static int compare_double(const void *a, const void *b)
 static int cmd_bench(int argc, char **argv)
 {
     const char *path = NULL;
-    int has_t0 = 0, has_t1 = 0;
+    int has_t0 = 0, has_t1 = 0, has_cache = 0;
     int64_t t0 = 0, t1 = 0;
+    unsigned cache_mib = BLKCACHE_DEFAULT_MIB;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--t0") == 0 && !has_t0) {
             if (i + 1 >= argc || parse_i64_cli(argv[i + 1], &t0) != 0)
@@ -1348,6 +1481,12 @@ static int cmd_bench(int argc, char **argv)
                                     "want a whole signed integer (Unix seconds)");
             has_t1 = 1;
             i++;
+        } else if (strcmp(argv[i], "--cache-mib") == 0 && !has_cache) {
+            if (i + 1 >= argc)
+                return bad_argument("bench", "--cache-mib", argv[i], BENCH_USAGE);
+            if (parse_cache_mib("bench", argv[++i], &cache_mib) != 0)
+                return 2;
+            has_cache = 1;
         } else if (path == NULL && argv[i][0] != '-') {
             path = argv[i];
         } else {
@@ -1378,6 +1517,15 @@ static int cmd_bench(int argc, char **argv)
         tilefile_close(&tf);
         return file_error("bench", path, "has no points to time");
     }
+    struct blkcache *cache = NULL;
+    if (cache_mib > 0u) {
+        cache = blkcache_new(cache_mib);
+        if (cache == NULL) {
+            tilefile_close(&tf);
+            return file_error("bench", path, "out of memory");
+        }
+        tilefile_set_cache(&tf, cache);
+    }
     printf("zoom renders tiles p50_ms p99_ms max_ms points_per_render\n");
     for (unsigned zoom = 0; zoom <= GEO_MAX_ZOOM; zoom++) {
         double ms[BENCH_TILES];
@@ -1391,6 +1539,7 @@ static int cmd_bench(int argc, char **argv)
             int read_rc = tilefile_read_code(&tf, idx, &code);
             if (read_rc != 0) {
                 tilefile_close(&tf);
+                blkcache_free(cache);
                 return read_rc == -2 ? file_error("bench", path, "out of memory")
                                      : file_error("bench", path, "broken .gpt: checksum mismatch or read error");
             }
@@ -1410,6 +1559,7 @@ static int cmd_bench(int argc, char **argv)
             clock_gettime(CLOCK_MONOTONIC, &end);
             if (rc != RENDER_OK) {
                 tilefile_close(&tf);
+                blkcache_free(cache);
                 if (rc == RENDER_DATA_ERROR || rc == RENDER_IO_ERROR)
                     return file_error("bench", path, "broken .gpt: checksum mismatch or read error");
                 fputs("gpstiles bench: out of memory\n", stderr);
@@ -1424,10 +1574,12 @@ static int cmd_bench(int argc, char **argv)
                ms[(BENCH_TILES * 99 + 99) / 100 - 1], ms[BENCH_TILES - 1], points_total / BENCH_TILES);
     }
     tilefile_close(&tf);
+    blkcache_free(cache);
     return 0;
 }
 
-#define SERVE_USAGE "usage: gpstiles serve [--host 127.0.0.1] [--port 8080] [--timeout 10] FILE.gpt|.gpt2..."
+#define SERVE_USAGE \
+    "usage: gpstiles serve [--host 127.0.0.1] [--port 8080] [--timeout 10] [--cache-mib 64] FILE.gpt|.gpt2..."
 
 static int serve_error(const char *what, const char *arg, const char *want)
 {
@@ -1440,6 +1592,7 @@ static int cmd_serve(int argc, char **argv)
 {
     const char *host = "127.0.0.1";
     unsigned long port = 8080, timeout = SERVER_TIMEOUT_SECONDS;
+    unsigned cache_mib = BLKCACHE_DEFAULT_MIB;
     int i = 1;
     for (; i < argc && argv[i][0] == '-'; i++) {
         const char *option = argv[i];
@@ -1457,6 +1610,9 @@ static int cmd_serve(int argc, char **argv)
         } else if (strcmp(option, "--timeout") == 0) {
             if (parse_whole(value, 3600, &timeout) != 0 || timeout == 0)
                 return serve_error("--timeout", value, "want the seconds a client has to send its request, 1 to 3600");
+        } else if (strcmp(option, "--cache-mib") == 0) {
+            if (parse_cache_mib("serve", value, &cache_mib) != 0)
+                return 2;
         } else {
             return serve_error("argument", option, SERVE_USAGE);
         }
@@ -1493,14 +1649,28 @@ static int cmd_serve(int argc, char **argv)
                 return serve_error("file name", path, "two files have the same dataset id");
         }
     }
+    struct blkcache *cache = NULL;
+    if (cache_mib > 0u) {
+        cache = blkcache_new(cache_mib);
+        if (cache == NULL) {
+            fputs("gpstiles serve: out of memory allocating block cache\n", stderr);
+            return 1;
+        }
+    }
     for (int d = 0; d < count; d++) {
         if (open_gpt("serve", argv[i + d], &datasets[d].file) != 0) {
             for (int e = 0; e < d; e++)
                 tilefile_close(&datasets[e].file);
+            blkcache_free(cache);
             return 1;
         }
+        tilefile_set_cache(&datasets[d].file, cache);
     }
-    return server_run(host, (unsigned)port, (unsigned)timeout, datasets, (size_t)count);
+    int rc = server_run(host, (unsigned)port, (unsigned)timeout, datasets, (size_t)count);
+    for (int d = 0; d < count; d++)
+        tilefile_close(&datasets[d].file);
+    blkcache_free(cache);
+    return rc;
 }
 
 /* The end of every command: if its printed result couldn't be written (stdout closed, disk full), the

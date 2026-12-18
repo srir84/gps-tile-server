@@ -12,6 +12,7 @@
 
 #include "area.h"
 #include "build.h"
+#include "cache.h"
 #include "geo.h"
 #include "gpt2.h"
 #include "render.h"
@@ -593,6 +594,163 @@ static void gpt2_rejects_corrupt_crc_and_crc_valid_structural_violations(void)
         free(sdir);
     }
 
+    /* B3. Boundary-passing sparse-hole directory & pidx bombs (Codex R1 #1, R2 #14 / Opus M1):
+     * Every fixture passes decode_gpt2_header() (valid pidx_count >= 1, pyr section >= pidx_count,
+     * valid header_crc32) so rejection MUST occur inside load_and_validate_dir/pidx before malloc!
+     * (a) block_offs[0] == 512 and block_offs[B] == pyr_off PASS naive 2-point boundary checks,
+     *     while block_offs[1] == 0 -> multi-entry probe rejects before allocation.
+     * (b) pidx[0] is a valid root entry while pidx[1] == 0 -> multi-entry probe rejects before allocation.
+     * (c) dir_bytes > 16 MiB (900,000 blocks -> 18 MiB dir) where first 32 & last 2 block_offs[]
+     *     pass stack probes while interior block_offs[33] == 0 -> streaming pre-check rejects before malloc.
+     * (d) pidx[1] has an out-of-range prefix for its zoom (z=1, prefix=99) with valid pidx_crc32
+     *     -> rejected by pidx_rec_basic_ok / prevalidate_pidx_streaming before allocation. */
+    {
+        /* B3a: valid header (pidx_count=1, 64B pyr section) + boundary-passing directory hole (block_offs[1]==0). */
+        uint64_t b_cnt = 4000u;
+        uint64_t pts_cnt = b_cnt * FOR64_SUPER;
+        uint64_t sb_len = for64_min_bytes(FOR64_SUPER);
+        uint64_t s_pyr_off = GPT2_HEADER_SIZE + b_cnt * sb_len;
+        uint64_t s_dir_off = s_pyr_off + 64u;
+        uint64_t s_dir_bytes = b_cnt * 20u + 8u;
+        uint64_t s_pidx_off = s_dir_off + s_dir_bytes;
+        uint64_t s_file_sz = s_pidx_off + GPT2_PENTRY_WIRE_SIZE;
+        unsigned char hdr[GPT2_HEADER_SIZE];
+        memcpy(hdr, good, GPT2_HEADER_SIZE);
+        put_le64(hdr + 24u, pts_cnt);
+        put_le64(hdr + 272u, GPT2_MAX_PYR_THRESH);
+        put_le64(hdr + 280u, b_cnt);
+        put_le64(hdr + 288u, 1u);
+        put_le64(hdr + 296u, GPT2_HEADER_SIZE);
+        put_le64(hdr + 304u, s_pyr_off);
+        put_le64(hdr + 312u, s_dir_off);
+        put_le64(hdr + 320u, s_pidx_off);
+        put_le64(hdr + 328u, s_file_sz);
+        put_le32(hdr + 336u, 0u);
+        put_le32(hdr + 340u, 0u);
+        recompute_hdr_crc(hdr);
+
+        char spath[64] = "/tmp/gpstiles-sparse-b3a-XXXXXX";
+        int sfd = mkstemp(spath);
+        CHECK(sfd >= 0);
+        CHECK(ftruncate(sfd, (off_t)s_file_sz) == 0);
+        CHECK(pwrite(sfd, hdr, GPT2_HEADER_SIZE, 0) == (ssize_t)GPT2_HEADER_SIZE);
+        unsigned char o8[8];
+        put_le64(o8, GPT2_HEADER_SIZE);
+        CHECK(pwrite(sfd, o8, 8u, (off_t)(s_dir_off + b_cnt * 8u)) == 8);
+        put_le64(o8, s_pyr_off);
+        CHECK(pwrite(sfd, o8, 8u, (off_t)(s_dir_off + b_cnt * 16u)) == 8);
+        close(sfd);
+        CHECK(tilefile_open(spath, &tf) == TILEFILE_CORRUPT);
+        unlink(spath);
+
+        /* B3b: valid header (pyr section >= s_pidx_cnt) + valid dir + root-valid sparse pidx bomb (pidx[1]==0). */
+        uint64_t s_pidx_cnt = 100000u;
+        uint64_t b3b_dir_off = s_pyr_off + s_pidx_cnt;
+        uint64_t b3b_pidx_off = b3b_dir_off + s_dir_bytes;
+        uint64_t b3b_file_sz = b3b_pidx_off + s_pidx_cnt * GPT2_PENTRY_WIRE_SIZE;
+        unsigned char *sdir = calloc(1, (size_t)s_dir_bytes);
+        CHECK(sdir != NULL);
+        for (uint64_t i = 0; i <= b_cnt; i++)
+            put_le64(sdir + b_cnt * 8u + i * 8u, GPT2_HEADER_SIZE + i * sb_len);
+        put_le64(hdr + 272u, GPT2_MIN_PYR_THRESH);
+        put_le64(hdr + 288u, s_pidx_cnt);
+        put_le64(hdr + 312u, b3b_dir_off);
+        put_le64(hdr + 320u, b3b_pidx_off);
+        put_le64(hdr + 328u, b3b_file_sz);
+        put_le32(hdr + 336u, (uint32_t)crc32(0, sdir, (uInt)s_dir_bytes));
+        put_le32(hdr + 340u, 0u);
+        recompute_hdr_crc(hdr);
+
+        unsigned char root32[GPT2_PENTRY_WIRE_SIZE];
+        memset(root32, 0, sizeof root32);
+        put_le64(root32 + 0u, 0u);          /* root tile_key */
+        put_le64(root32 + 8u, s_pyr_off);   /* valid file_off */
+        put_le64(root32 + 16u, pts_cnt);    /* exact count */
+        put_le32(root32 + 24u, 16u);        /* valid comp_len */
+
+        char spath2[64] = "/tmp/gpstiles-sparse-b3b-XXXXXX";
+        int sfd2 = mkstemp(spath2);
+        CHECK(sfd2 >= 0);
+        CHECK(ftruncate(sfd2, (off_t)b3b_file_sz) == 0);
+        CHECK(pwrite(sfd2, hdr, GPT2_HEADER_SIZE, 0) == (ssize_t)GPT2_HEADER_SIZE);
+        CHECK(pwrite(sfd2, sdir, (size_t)s_dir_bytes, (off_t)b3b_dir_off) == (ssize_t)s_dir_bytes);
+        CHECK(pwrite(sfd2, root32, sizeof root32, (off_t)b3b_pidx_off) == (ssize_t)sizeof root32);
+        close(sfd2);
+        CHECK(tilefile_open(spath2, &tf) == TILEFILE_CORRUPT);
+        unlink(spath2);
+
+        /* B3d: valid header + valid dir + CRC-valid 2-entry pidx where entry 1 has out-of-range zoom prefix (z=1, prefix=99). */
+        uint64_t b3d_dir_off = s_pyr_off + 64u;
+        uint64_t b3d_pidx_off = b3d_dir_off + s_dir_bytes;
+        uint64_t b3d_file_sz = b3d_pidx_off + 2u * GPT2_PENTRY_WIRE_SIZE;
+        unsigned char bad_pidx[2u * GPT2_PENTRY_WIRE_SIZE];
+        memset(bad_pidx, 0, sizeof bad_pidx);
+        memcpy(bad_pidx, root32, GPT2_PENTRY_WIRE_SIZE);
+        put_le64(bad_pidx + 32u + 0u, (UINT64_C(1) << 48) | 99u); /* z=1 allows prefix 0..3 only */
+        put_le64(bad_pidx + 32u + 8u, s_pyr_off + 16u);
+        put_le64(bad_pidx + 32u + 16u, GPT2_MIN_PYR_THRESH);
+        put_le32(bad_pidx + 32u + 24u, 16u);
+        put_le64(hdr + 288u, 2u);
+        put_le64(hdr + 312u, b3d_dir_off);
+        put_le64(hdr + 320u, b3d_pidx_off);
+        put_le64(hdr + 328u, b3d_file_sz);
+        put_le32(hdr + 340u, (uint32_t)crc32(0, bad_pidx, (uInt)sizeof bad_pidx));
+        recompute_hdr_crc(hdr);
+
+        char spath4[64] = "/tmp/gpstiles-sparse-b3d-XXXXXX";
+        int sfd4 = mkstemp(spath4);
+        CHECK(sfd4 >= 0);
+        CHECK(ftruncate(sfd4, (off_t)b3d_file_sz) == 0);
+        CHECK(pwrite(sfd4, hdr, GPT2_HEADER_SIZE, 0) == (ssize_t)GPT2_HEADER_SIZE);
+        CHECK(pwrite(sfd4, sdir, (size_t)s_dir_bytes, (off_t)b3d_dir_off) == (ssize_t)s_dir_bytes);
+        CHECK(pwrite(sfd4, bad_pidx, sizeof bad_pidx, (off_t)b3d_pidx_off) == (ssize_t)sizeof bad_pidx);
+        close(sfd4);
+        CHECK(tilefile_open(spath4, &tf) == TILEFILE_CORRUPT);
+        unlink(spath4);
+        free(sdir);
+
+        /* B3c: valid header (pidx_count=1, 64B pyr section) + > 16 MiB directory sparse bomb where
+         *      first 32 & last 2 block_offs pass stack probes, while interior block_offs[33] == 0
+         *      -> offset-first streaming pre-check rejects on first 256 KiB read with zero large malloc. */
+        uint64_t big_b = 900000u; /* dir_bytes = 18,000,008 > 16 MiB */
+        uint64_t big_pts = big_b * FOR64_SUPER;
+        uint64_t big_pyr = GPT2_HEADER_SIZE + big_b * sb_len;
+        uint64_t big_dir_off = big_pyr + 64u;
+        uint64_t big_dir_bytes = big_b * 20u + 8u;
+        uint64_t big_pidx_off = big_dir_off + big_dir_bytes;
+        uint64_t big_end = big_pidx_off + GPT2_PENTRY_WIRE_SIZE;
+        memcpy(hdr, good, GPT2_HEADER_SIZE);
+        put_le64(hdr + 24u, big_pts);
+        put_le64(hdr + 272u, GPT2_MAX_PYR_THRESH);
+        put_le64(hdr + 280u, big_b);
+        put_le64(hdr + 288u, 1u);
+        put_le64(hdr + 296u, GPT2_HEADER_SIZE);
+        put_le64(hdr + 304u, big_pyr);
+        put_le64(hdr + 312u, big_dir_off);
+        put_le64(hdr + 320u, big_pidx_off);
+        put_le64(hdr + 328u, big_end);
+        put_le32(hdr + 336u, 0u);
+        put_le32(hdr + 340u, 0u);
+        recompute_hdr_crc(hdr);
+
+        char spath3[64] = "/tmp/gpstiles-sparse-b3c-XXXXXX";
+        int sfd3 = mkstemp(spath3);
+        CHECK(sfd3 >= 0);
+        CHECK(ftruncate(sfd3, (off_t)big_end) == 0);
+        CHECK(pwrite(sfd3, hdr, GPT2_HEADER_SIZE, 0) == (ssize_t)GPT2_HEADER_SIZE);
+        unsigned char first33[33u * 8u];
+        for (size_t i = 0; i <= 32u; i++)
+            put_le64(first33 + i * 8u, GPT2_HEADER_SIZE + (uint64_t)i * sb_len);
+        CHECK(pwrite(sfd3, first33, sizeof first33, (off_t)(big_dir_off + big_b * 8u)) == (ssize_t)sizeof first33);
+        unsigned char tail16[16];
+        put_le64(tail16, big_pyr - sb_len);
+        put_le64(tail16 + 8u, big_pyr);
+        CHECK(pwrite(sfd3, tail16, sizeof tail16, (off_t)(big_dir_off + (2u * big_b - 1u) * 8u)) == 16);
+        close(sfd3);
+        CHECK(tilefile_open(spath3, &tf) == TILEFILE_CORRUPT);
+        unlink(spath3);
+    }
+
     /* Impossible superblock section size (< min_sb_total) rejected in header before dir allocation. */
     memcpy(mut, good, sz);
     put_le64(mut + 304, GPT2_HEADER_SIZE + 100u);
@@ -934,6 +1092,91 @@ static void gpt2_rejects_corrupt_crc_and_crc_valid_structural_violations(void)
     free(vals);
 }
 
+struct reentrant_scan_ctx {
+    struct gpt2_cursor *cur;
+    struct blkcache *cache;
+    uint64_t dataset_id;
+    const uint64_t *expected;
+    size_t n;
+    size_t pos;
+    int bad;
+};
+
+static int reentrant_scan_cb(const uint64_t *keys, size_t n, void *arg)
+{
+    struct reentrant_scan_ctx *ctx = (struct reentrant_scan_ctx *)arg;
+    for (size_t i = 0; i < n; i++) {
+        if (ctx->pos >= ctx->n || keys[i] != ctx->expected[ctx->pos]) {
+            ctx->bad = 1;
+            return 1;
+        }
+        ctx->pos++;
+    }
+    /* Force cache to relinquish the scanned entry's own cache reference AND displace cursor pin_ent[]
+     * / uncached slot[] mid-scan! If gpt2_scan borrowed pin_ent[] instead of holding its own pin,
+     * ASan deterministically catches heap-use-after-free on the very next 64-key sub-block! */
+    if (ctx->cache != NULL)
+        blkcache_purge(ctx->cache, ctx->dataset_id);
+    for (size_t sb = 0; sb < 5u; sb++) {
+        size_t idx = sb * FOR64_SUPER + 7u;
+        if (idx >= ctx->n)
+            break;
+        uint64_t got = 0;
+        if (gpt2_read_code(ctx->cur, (uint64_t)idx, &got) != 0 || got != ctx->expected[idx]) {
+            ctx->bad = 1;
+            return 1;
+        }
+    }
+    if (ctx->cache != NULL)
+        blkcache_purge(ctx->cache, ctx->dataset_id);
+    return 0;
+}
+
+static void gpt2_scan_reentrant_callback_safety(void)
+{
+    const size_t n = 5u * FOR64_SUPER + 137u;
+    uint64_t *vals = malloc(n * sizeof *vals);
+    CHECK(vals != NULL);
+    for (size_t i = 0; i < n; i++)
+        vals[i] = (uint64_t)i * 7919u + 17u;
+
+    size_t sz = 0;
+    unsigned char *buf = build_bytes(vals, n, n, BUILD_FORMAT_V2, 131072, &sz, NULL);
+    CHECK(buf != NULL);
+
+    /* Test both uncached (slot[] displacement) and 2 MiB cached (pin_ent[2] active + purge-on-cb). */
+    for (int mode = 0; mode < 2; mode++) {
+        struct gpt2_file *g = NULL;
+        CHECK(gpt2_open_buf(buf, sz, &g, NULL) == TILEFILE_OK);
+        struct blkcache *cache = NULL;
+        if (mode == 1) {
+            cache = blkcache_new(2u);
+            CHECK(cache != NULL);
+            gpt2_set_cache(g, cache);
+        }
+        struct gpt2_cursor *cur = gpt2_cursor_acquire(g);
+        CHECK(cur != NULL);
+        struct reentrant_scan_ctx ctx = {
+            .cur = cur,
+            .cache = cache,
+            .dataset_id = gpt2_dataset_id(g),
+            .expected = vals,
+            .n = n,
+            .pos = 0u,
+            .bad = 0,
+        };
+        CHECK(gpt2_scan(cur, 0u, (uint64_t)n, reentrant_scan_cb, &ctx) == 0);
+        CHECK(ctx.bad == 0);
+        CHECK_EQ_U64(ctx.pos, n);
+        gpt2_cursor_release(cur);
+        gpt2_close(g);
+        blkcache_free(cache);
+    }
+
+    free(buf);
+    free(vals);
+}
+
 static void gpt2_build_is_gpt_recognizes_v2(void)
 {
     unsigned char h[16];
@@ -961,6 +1204,9 @@ const struct check_case gpt2_cases[] = {
     {"gpt2_rejects_corrupt_crc_and_crc_valid_structural_violations",
      "CRC-32 bypass, sparse-file OOM, empty-sibling pyramid spoofing, bad directory/pidx/blob structure with valid CRCs, or post-open truncation crash",
      gpt2_rejects_corrupt_crc_and_crc_valid_structural_violations},
+    {"gpt2_scan_reentrant_callback_safety",
+     "gpt2_scan losing or freeing its superblock buffer when a callback reads other superblocks on the same cursor",
+     gpt2_scan_reentrant_callback_safety},
     {"gpt2_build_is_gpt_recognizes_v2",
      "feeding a finished or unfinished .gpt2 into build as a .pts file",
      gpt2_build_is_gpt_recognizes_v2},

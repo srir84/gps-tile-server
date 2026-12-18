@@ -60,12 +60,12 @@ int render_count_checked(const struct tilefile *tf, unsigned zoom, uint32_t x, u
         (uint64_t)x >> zoom != 0 || (uint64_t)y >> zoom != 0)
         return RENDER_BAD_TILE;
     if (tf->format == TILEFILE_FORMAT_V2) {
-        struct gpt2_cursor *cur = gpt2_cursor_new(tf->v2);
+        struct gpt2_cursor *cur = gpt2_cursor_acquire(tf->v2);
         if (cur == NULL)
             return RENDER_NO_MEMORY;
         int rc = gpt2_tile_counts(cur, zoom, x, y, counts, points_out);
         enum gpt2_err_code err = gpt2_cursor_error(cur)->code;
-        gpt2_cursor_free(cur);
+        gpt2_cursor_release(cur);
         if (rc != 0)
             return err == GPT2_E_NOMEM ? RENDER_NO_MEMORY
                    : err == GPT2_E_ARG ? RENDER_BAD_TILE
