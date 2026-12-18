@@ -25,6 +25,7 @@
 #define SERVER_TIMEOUT_SECONDS 10  /* default for the whole request; --timeout changes it */
 #define SERVER_MAX_EXPORT 1000000  /* rows in one export */
 #define SERVER_ETAG_SIZE 40        /* "\"<16hex>-<16hex>\"" (35 chars + NUL) */
+#define SERVER_VTAG_LEN 32         /* 32-char lowercase hex dataset+render version token (Step 28) */
 
 struct blkcache;
 
@@ -47,10 +48,30 @@ int server_render_fingerprint(uint64_t *fp1_out, uint64_t *fp2_out);
 int server_render_fingerprint_with(const char *version, const char *src_hash, uint64_t *fp1_out, uint64_t *fp2_out);
 
 /* Computes a deterministic pre-render strong quoted 128-bit ETag for one .gpt2 tile request from the dataset
- * identity/content fingerprint, startup render fingerprint, and canonical tile/time parameters (Step 27). */
+ * identity/content fingerprint, startup render fingerprint, and canonical tile/time/max parameters (Steps 27-28).
+ * When has_max == 0, produces identical bytes to Step 27's server_tile_etag(). */
+void server_tile_etag_ex(const char *dataset_id, uint64_t fp1, uint64_t fp2, uint64_t render_fp1, uint64_t render_fp2,
+                         unsigned zoom, uint32_t x, uint32_t y, int has_time, int64_t t0, int64_t t1, int has_max,
+                         uint64_t max_scale, char out[SERVER_ETAG_SIZE], uint64_t *h1_out, uint64_t *h2_out);
 void server_tile_etag(const char *dataset_id, uint64_t fp1, uint64_t fp2, uint64_t render_fp1, uint64_t render_fp2,
                       unsigned zoom, uint32_t x, uint32_t y, int has_time, int64_t t0, int64_t t1,
                       char out[SERVER_ETAG_SIZE], uint64_t *h1_out, uint64_t *h2_out);
+
+/* Computes the 32-char lowercase hex dataset+render version tag `?v=<fp>` for .gpt2 datasets (Step 28). */
+void server_dataset_vtag(uint64_t fp1, uint64_t fp2, uint64_t render_fp1, uint64_t render_fp2,
+                         char out[SERVER_VTAG_LEN + 1]);
+
+/* Pure reactor decision helper: returns 1 iff a healthy tile response originally eligible for
+ * `immutable` caching must be downgraded to `private, no-cache` because a ctime-only event bumped
+ * `ds_gen` while the worker was running (Step 28). */
+int server_tile_should_downgrade(int v_match, int status, uint64_t dispatch_gen, uint64_t ds_gen, int corrupt,
+                                 int mutated);
+
+/* Formats downgraded `private, no-cache` HTTP/1.1 response headers for a healthy tile whose dataset
+ * experienced a ctime-only event mid-render (status 304, GET 200, or HEAD 200). Returns header byte
+ * length written into `out[0..cap)`, or 0 on invalid arguments or insufficient buffer capacity. */
+size_t server_tile_downgrade_headers(int status, const char *date, const char *conn_hdr, uint64_t tile_points,
+                                     size_t tile_size, const char *etag, char *out, size_t cap);
 
 /* Pure token-bucket slow-export rate-floor helper (Step 27): deducts `elapsed_ms`, refills from `bytes_sent`
  * at `min_bps` bytes/sec (carrying fractional byte-milliseconds in `*rem_bms` when non-NULL so small partial
@@ -77,13 +98,14 @@ int server_etag_matches(const char *inm_value, size_t inm_len, const char *stron
 
 /* What a request asks for, from its method and target (path + query). Pure: no sockets. */
 enum route_kind {
-    ROUTE_FILE,     /* GET / (the map page) or one of its files (www/) */
-    ROUTE_DATASETS, /* GET /api/datasets */
-    ROUTE_DATASET,  /* GET /api/datasets/{id} */
-    ROUTE_TILE,     /* GET /tiles/{id}/{z}/{x}/{y}.png */
-    ROUTE_COUNT,    /* GET /api/datasets/{id}/count?bbox=w,s,e,n */
-    ROUTE_EXPORT,   /* GET /api/datasets/{id}/export.csv?bbox=w,s,e,n[&limit=N] */
-    ROUTE_METRICS,  /* GET /metrics (Prometheus text exposition, reactor-inline) */
+    ROUTE_FILE,      /* GET / (the map page) or one of its files (www/) */
+    ROUTE_DATASETS,  /* GET /api/datasets */
+    ROUTE_DATASET,   /* GET /api/datasets/{id} */
+    ROUTE_TILE,      /* GET /tiles/{id}/{z}/{x}/{y}.png[?t0=&t1=&max=&v=] */
+    ROUTE_COUNT,     /* GET /api/datasets/{id}/count?bbox=w,s,e,n[&t0=&t1=] */
+    ROUTE_HISTOGRAM, /* GET /api/datasets/{id}/histogram?bbox=w,s,e,n&bins=64|128|256 */
+    ROUTE_EXPORT,    /* GET /api/datasets/{id}/export.csv?bbox=w,s,e,n[&limit=N][&t0=&t1=] */
+    ROUTE_METRICS,   /* GET /metrics (Prometheus text exposition, reactor-inline) */
     ROUTE_NOT_FOUND,
     ROUTE_BAD_REQUEST,
     ROUTE_BAD_METHOD
@@ -91,15 +113,20 @@ enum route_kind {
 
 struct route {
     enum route_kind kind;
-    const struct dataset *dataset; /* ROUTE_DATASET, ROUTE_TILE, ROUTE_COUNT, ROUTE_EXPORT */
+    const struct dataset *dataset; /* ROUTE_DATASET, ROUTE_TILE, ROUTE_COUNT, ROUTE_HISTOGRAM, ROUTE_EXPORT */
     unsigned zoom;                 /* ROUTE_TILE */
     uint32_t x, y;
     const char *message;         /* why, for the error kinds */
     const struct www_file *file; /* ROUTE_FILE */
-    struct area_box box;         /* ROUTE_COUNT, ROUTE_EXPORT */
+    struct area_box box;         /* ROUTE_COUNT, ROUTE_HISTOGRAM, ROUTE_EXPORT */
     uint64_t limit;              /* ROUTE_EXPORT: at most this many rows */
+    uint32_t hist_bins;          /* ROUTE_HISTOGRAM: requested bins (64, 128, or 256) */
     int has_time;                /* 1 when ?t0=...&t1=... is set on TILE, COUNT or EXPORT */
     int64_t t0, t1;              /* inclusive closed Unix-second interval [t0, t1] */
+    int has_max;                 /* 1 when opt-in ?max=N is set on TILE */
+    uint64_t max_scale;          /* positive explicit log-scale maximum (>= 1) */
+    int has_v;                   /* 1 when ?v=<token> is set on TILE */
+    char v_tag[SERVER_VTAG_LEN + 1];
 };
 
 struct route server_route(const char *method, const char *target, const struct dataset *datasets, size_t count);

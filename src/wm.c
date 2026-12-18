@@ -2901,6 +2901,210 @@ int wm_range_count_total(struct wm_cursor *c, const struct wm_interval *iv, size
     return wm_range_count_core(c, iv, k, lo, hi, NULL, total_out);
 }
 
+#ifndef WM_HIST_NODE_CAP
+#define WM_HIST_NODE_CAP 16384u
+#endif
+
+int wm_histogram_many(struct wm_cursor *c, const struct wm_interval *iv, size_t k, uint32_t depth,
+                      uint64_t *counts)
+{
+    if (c == NULL || c->wm == NULL || counts == NULL || (k > 0u && iv == NULL)) {
+        if (c != NULL)
+            wm_set_err(c, WM_E_ARG, 0);
+        return -1;
+    }
+    c->err = WM_OK;
+    c->sys_errno = 0;
+
+    const struct wm_index *wm = c->wm;
+    const unsigned wm_bits = wm->params.wm_bits;
+    if (depth == 0u || depth > 8u || depth > wm_bits) {
+        wm_set_err(c, WM_E_ARG, 0);
+        return -1;
+    }
+    const size_t nbins = (size_t)1u << depth;
+
+    uint64_t total_input = 0u;
+    for (size_t i = 0u; i < k; i++) {
+        if (iv[i].a > iv[i].b || iv[i].b > wm->n || (i > 0u && iv[i].a < iv[i - 1u].b)) {
+            wm_set_err(c, WM_E_ARG, 0);
+            return -1;
+        }
+        total_input += iv[i].b - iv[i].a;
+    }
+    if (k == 0u || total_input == 0u) {
+        memset(counts, 0, nbins * sizeof *counts);
+        return 0;
+    }
+    tilefile_explain_inc_intervals((uint64_t)k);
+
+    uint64_t local_counts[256];
+    memset(local_counts, 0, nbins * sizeof local_counts[0]);
+
+    const size_t max_split = (size_t)1u << (depth - 1u);
+    const size_t slice_cap = (size_t)WM_HIST_NODE_CAP > 0u ? (size_t)WM_HIST_NODE_CAP : 1u;
+
+    size_t pos = 0u;
+    while (pos < k) {
+        while (pos < k && iv[pos].a == iv[pos].b)
+            pos++;
+        if (pos >= k)
+            break;
+
+        /* Pack a byte-bounded slice whose exact worst-case frontier at level depth-1 fits in need_nodes. */
+        size_t s = pos;
+        size_t need_nodes = 0u;
+        while (pos < k) {
+            uint64_t len = iv[pos].b - iv[pos].a;
+            if (len == 0u) {
+                pos++;
+                continue;
+            }
+            size_t contrib = len < (uint64_t)max_split ? (size_t)len : max_split;
+            if (need_nodes > 0u && need_nodes + contrib > slice_cap)
+                break;
+            need_nodes += contrib;
+            pos++;
+        }
+        if (need_nodes == 0u)
+            continue;
+
+        if (ensure_iv_cap(c, 2u * need_nodes, 1) != 0 || ensure_u_cap(c, 2u * need_nodes) != 0)
+            return -1;
+
+        struct wm_interval *cur_iv = c->iv_a;
+        uint32_t *cur_pref = c->orig_a;
+        struct wm_interval *next_iv = c->iv_b;
+        uint32_t *next_pref = c->orig_b;
+
+        size_t cur_n = 0u;
+        for (size_t i = s; i < pos; i++) {
+            uint64_t a = iv[i].a, b = iv[i].b;
+            if (a == b)
+                continue;
+            if (cur_n > 0u && cur_iv[cur_n - 1u].b == a) {
+                cur_iv[cur_n - 1u].b = b;
+            } else {
+                cur_iv[cur_n] = (struct wm_interval){a, b};
+                cur_pref[cur_n] = 0u;
+                cur_n++;
+            }
+        }
+
+        const uint64_t limit_n = wm->n;
+        for (unsigned d = 0u; d < depth && cur_n > 0u; d++) {
+            size_t nu = 0u, ui = 0u;
+            pack_branch_endpoints(cur_iv, cur_n, c->u_pos, &nu, &ui);
+            if (level_rank1_sorted(c, d, c->u_pos, nu, c->u_r1) != 0)
+                return -1;
+
+            const uint64_t z = wm->zeros[d];
+            const int last = (d + 1u == depth);
+            size_t n0 = 0u, n1 = 0u;
+            struct wm_interval *iv0 = next_iv;
+            struct wm_interval *iv1 = next_iv + need_nodes;
+            uint32_t *pr0 = next_pref;
+            uint32_t *pr1 = next_pref + need_nodes;
+            uint64_t prev_b = 0u;
+
+            for (size_t i = 0u; i < cur_n; i++) {
+                uint64_t a = cur_iv[i].a, b = cur_iv[i].b;
+                uint64_t r1a;
+                if (i == 0u) {
+                    r1a = c->u_r1[ui];
+                } else {
+                    if (a != prev_b)
+                        ui++;
+                    r1a = c->u_r1[ui];
+                }
+                ui++;
+                uint64_t r1b = c->u_r1[ui];
+                prev_b = b;
+
+                uint64_t r0a = a - r1a, r0b = b - r1b;
+                if (r0b < r0a || r1b < r1a || r0b > z || z + r1b > limit_n) {
+                    wm_set_err(c, WM_E_CORRUPT, 0);
+                    return -1;
+                }
+                uint64_t len0 = r0b - r0a;
+                uint64_t len1 = r1b - r1a;
+                uint32_t p = cur_pref[i];
+
+                if (last) {
+                    local_counts[(p << 1) | 0u] += len0;
+                    local_counts[(p << 1) | 1u] += len1;
+                } else {
+                    if (len0 > 0u) {
+                        uint32_t np0 = (p << 1) | 0u;
+                        if (n0 > 0u && r0a < iv0[n0 - 1u].b) {
+                            wm_set_err(c, WM_E_CORRUPT, 0);
+                            return -1;
+                        }
+                        if (n0 > 0u && pr0[n0 - 1u] == np0 && iv0[n0 - 1u].b == r0a) {
+                            iv0[n0 - 1u].b = r0b;
+                        } else {
+                            if (n0 >= need_nodes) {
+                                wm_set_err(c, WM_E_CORRUPT, 0);
+                                return -1;
+                            }
+                            iv0[n0] = (struct wm_interval){r0a, r0b};
+                            pr0[n0] = np0;
+                            n0++;
+                        }
+                    }
+                    if (len1 > 0u) {
+                        uint64_t na1 = z + r1a, nb1 = z + r1b;
+                        uint32_t np1 = (p << 1) | 1u;
+                        if (n1 > 0u && na1 < iv1[n1 - 1u].b) {
+                            wm_set_err(c, WM_E_CORRUPT, 0);
+                            return -1;
+                        }
+                        if (n1 > 0u && pr1[n1 - 1u] == np1 && iv1[n1 - 1u].b == na1) {
+                            iv1[n1 - 1u].b = nb1;
+                        } else {
+                            if (n1 >= need_nodes) {
+                                wm_set_err(c, WM_E_CORRUPT, 0);
+                                return -1;
+                            }
+                            iv1[n1] = (struct wm_interval){na1, nb1};
+                            pr1[n1] = np1;
+                            n1++;
+                        }
+                    }
+                }
+            }
+
+            if (!last) {
+                if (n0 + n1 > need_nodes) {
+                    wm_set_err(c, WM_E_CORRUPT, 0);
+                    return -1;
+                }
+                if (n1 > 0u) {
+                    memmove(next_iv + n0, iv1, n1 * sizeof *next_iv);
+                    memmove(next_pref + n0, pr1, n1 * sizeof *next_pref);
+                }
+                struct wm_interval *tmp_iv = cur_iv;
+                cur_iv = next_iv;
+                next_iv = tmp_iv;
+                uint32_t *tmp_pr = cur_pref;
+                cur_pref = next_pref;
+                next_pref = tmp_pr;
+                cur_n = n0 + n1;
+            }
+        }
+    }
+
+    uint64_t sum = 0u;
+    for (size_t i = 0u; i < nbins; i++)
+        sum += local_counts[i];
+    if (sum != total_input) {
+        wm_set_err(c, WM_E_CORRUPT, 0);
+        return -1;
+    }
+    memcpy(counts, local_counts, nbins * sizeof *counts);
+    return 0;
+}
+
 /* Fused single-pass update & branchless compaction for a contiguous partition pos[0..n] (n + 1
  * strictly increasing endpoints). Hoists bit/sign/keep_next outside the inner loop and uses
  * branchless wn += (nb > prev_m) to eliminate 50/50 survival mispredictions as slices collapse. */

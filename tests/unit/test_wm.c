@@ -2989,6 +2989,565 @@ static void timed_pyramid_solver_adaptive_and_cut_corruption_rejected(void)
     free(codes);
 }
 
+/* Brute-force histogram oracle for wm_histogram_many over iv[0..k) and top-`depth` MSB prefixes. */
+static void brute_wm_histogram(const uint16_t *buckets, const struct wm_interval *iv, size_t k, uint32_t wm_bits,
+                               uint32_t depth, uint64_t *want)
+{
+    size_t nbins = (size_t)1u << depth;
+    memset(want, 0, nbins * sizeof *want);
+    uint32_t shift = wm_bits - depth;
+    for (size_t i = 0u; i < k; i++) {
+        for (uint64_t p = iv[i].a; p < iv[i].b; p++)
+            want[(size_t)(buckets[p] >> shift)]++;
+    }
+}
+
+/* Builds a standalone in-memory WM section from buckets[0..n) and opens it with wm_open(). */
+static unsigned char *build_raw_wm_index(const uint16_t *buckets, uint64_t n, uint32_t wm_bits, uint32_t max_bucket,
+                                         int64_t t_epoch, uint32_t t_step, struct wm_index **wm_out,
+                                         size_t *sec_len_out)
+{
+    FILE *spool = tmpfile(), *out = tmpfile();
+    if (spool == NULL || out == NULL) {
+        if (spool != NULL)
+            fclose(spool);
+        if (out != NULL)
+            fclose(out);
+        return NULL;
+    }
+    unsigned char b2[2];
+    for (uint64_t i = 0u; i < n; i++) {
+        store_le16(b2, buckets[i]);
+        if (fwrite(b2, 1, 2, spool) != 2) {
+            fclose(spool);
+            fclose(out);
+            return NULL;
+        }
+    }
+    struct wm_params wp;
+    wp.t_min = t_epoch;
+    wp.t_max = (int64_t)((uint64_t)t_epoch + (uint64_t)max_bucket * (uint64_t)t_step);
+    wp.t_epoch = t_epoch;
+    wp.t_step = t_step;
+    wp.wm_bits = wm_bits;
+    wp.max_bucket = max_bucket;
+    struct wm_tmp_factory tf = {open_tmp_cb, NULL};
+    uint64_t wm_bytes = 0u;
+    uint32_t wm_crc = 0u;
+    if (wm_write_section(out, spool, n, &wp, &tf, 64u << 20, &wm_bytes, &wm_crc) != BUILD_OK) {
+        fclose(spool);
+        fclose(out);
+        return NULL;
+    }
+    fclose(spool);
+    size_t sz = 0u;
+    unsigned char *sec = slurp_file(out, &sz);
+    fclose(out);
+    if (sec == NULL || sz != (size_t)wm_bytes) {
+        free(sec);
+        return NULL;
+    }
+    if (wm_open(-1, sec, sz, n, 0u, wm_bytes, t_epoch, t_step, wm_bits, wm_crc, wm_out) != TILEFILE_OK) {
+        free(sec);
+        return NULL;
+    }
+    if (sec_len_out != NULL)
+        *sec_len_out = sz;
+    return sec;
+}
+
+static void wm_histogram_many_all_depths_bit_order_boundaries_and_corrupt(void)
+{
+    uint64_t got[256], want[256];
+    const uint64_t SENTINEL = UINT64_C(0xDEADBEEFCAFEBABE);
+
+    /* 1. Skewed distinct power-of-2 frequencies per logical prefix [0..3] and [0..15] catch ANY
+     *    physical-vs-logical MSB bit reversal or 0/1 swap (where sum(bins) == total still passes!). */
+    {
+        /* 2-bit: prefix 0 -> 1, prefix 1 -> 2, prefix 2 -> 4, prefix 3 -> 8 (shuffled in input). */
+        static const uint16_t b2[15] = {3, 2, 3, 1, 3, 2, 3, 0, 3, 2, 3, 1, 3, 2, 3};
+        struct wm_index *wm = NULL;
+        unsigned char *sec = build_raw_wm_index(b2, 15u, 2u, 3u, 1000, 1u, &wm, NULL);
+        CHECK(sec != NULL && wm != NULL);
+        struct wm_cursor *c = wm_cursor_new(wm);
+        CHECK(c != NULL);
+        struct wm_interval all = {0u, 15u};
+        CHECK(wm_histogram_many(c, &all, 1u, 1u, got) == 0);
+        CHECK_EQ_U64(3u, got[0]);  /* 1 + 2 */
+        CHECK_EQ_U64(12u, got[1]); /* 4 + 8 */
+        CHECK(wm_histogram_many(c, &all, 1u, 2u, got) == 0);
+        CHECK_EQ_U64(1u, got[0]);
+        CHECK_EQ_U64(2u, got[1]);
+        CHECK_EQ_U64(4u, got[2]);
+        CHECK_EQ_U64(8u, got[3]);
+
+        /* 4-bit skewed counts across 16 bins: bin p gets (p + 1) occurrences. */
+        uint16_t b4[136];
+        size_t idx = 0u;
+        for (uint16_t p = 0u; p < 16u; p++) {
+            for (uint16_t r = 0u; r <= p; r++)
+                b4[idx++] = p;
+        }
+        /* Deterministic Fisher-Yates shuffle. */
+        for (size_t i = 135u; i > 0u; i--) {
+            size_t j = (size_t)(check_rand() % (i + 1u));
+            uint16_t t = b4[i];
+            b4[i] = b4[j];
+            b4[j] = t;
+        }
+        wm_cursor_free(c);
+        wm_close(wm);
+        free(sec);
+
+        sec = build_raw_wm_index(b4, 136u, 4u, 15u, -500000, 60u, &wm, NULL);
+        CHECK(sec != NULL && wm != NULL);
+        c = wm_cursor_new(wm);
+        CHECK(c != NULL);
+        struct wm_interval all4 = {0u, 136u};
+        for (uint32_t d = 1u; d <= 4u; d++) {
+            brute_wm_histogram(b4, &all4, 1u, 4u, d, want);
+            CHECK(wm_histogram_many(c, &all4, 1u, d, got) == 0);
+            CHECK(memcmp(got, want, ((size_t)1u << d) * sizeof got[0]) == 0);
+        }
+        wm_cursor_free(c);
+        wm_close(wm);
+        free(sec);
+    }
+
+    /* 2. Hand-checked negative-timestamp 6-row example: ts = {-1000, -990, -990, -970, -950, -950},
+     *    t_step = 10 -> buckets = {0, 1, 1, 3, 5, 5}, wm_bits = 3, max_bucket = 5. */
+    {
+        static const uint16_t neg_b[6] = {5u, 0u, 3u, 1u, 5u, 1u};
+        struct wm_index *wm = NULL;
+        unsigned char *sec = build_raw_wm_index(neg_b, 6u, 3u, 5u, -1000, 10u, &wm, NULL);
+        CHECK(sec != NULL && wm != NULL);
+        struct wm_cursor *c = wm_cursor_new(wm);
+        CHECK(c != NULL);
+        struct wm_interval all6 = {0u, 6u};
+        CHECK(wm_histogram_many(c, &all6, 1u, 1u, got) == 0);
+        CHECK_EQ_U64(4u, got[0]); /* buckets 0..3: {0, 1, 1, 3} */
+        CHECK_EQ_U64(2u, got[1]); /* buckets 4..7: {5, 5} */
+        CHECK(wm_histogram_many(c, &all6, 1u, 2u, got) == 0);
+        CHECK_EQ_U64(3u, got[0]); /* 0..1 */
+        CHECK_EQ_U64(1u, got[1]); /* 2..3 */
+        CHECK_EQ_U64(2u, got[2]); /* 4..5 */
+        CHECK_EQ_U64(0u, got[3]); /* 6..7 (beyond max_bucket) */
+        CHECK(wm_histogram_many(c, &all6, 1u, 3u, got) == 0);
+        static const uint64_t want3[8] = {1, 2, 0, 1, 0, 2, 0, 0};
+        CHECK(memcmp(got, want3, sizeof want3) == 0);
+        wm_cursor_free(c);
+        wm_close(wm);
+        free(sec);
+    }
+
+    /* 3. Exhaustive wm_bits = 1..16 (including max_bucket = 0, 1, 2^(w-1), 2^w - 1) across every
+     *    valid depth 1..min(8, wm_bits), k=0, touching/empty/gapped intervals, and 400-interval stress. */
+    for (uint32_t w = 1u; w <= WM_MAX_BITS; w++) {
+        uint32_t max_possible = (UINT32_C(1) << w) - 1u;
+        uint32_t mb_cases[3];
+        size_t nmb = 0u;
+        if (w == 1u) {
+            mb_cases[nmb++] = 0u;
+            mb_cases[nmb++] = 1u;
+        } else {
+            mb_cases[nmb++] = UINT32_C(1) << (w - 1u);
+            mb_cases[nmb++] = max_possible;
+        }
+        for (size_t mi = 0u; mi < nmb; mi++) {
+            uint32_t mb = mb_cases[mi];
+            const uint64_t n = 1024u;
+            uint16_t *b = malloc((size_t)n * sizeof *b);
+            CHECK(b != NULL);
+            b[0] = 0u;
+            b[1] = (uint16_t)mb;
+            for (uint64_t i = 2u; i < n; i++)
+                b[i] = mb == 0u ? 0u : (uint16_t)(check_rand() % ((uint64_t)mb + 1u));
+            struct wm_index *wm = NULL;
+            unsigned char *sec = build_raw_wm_index(b, n, w, mb, 1700000000, 5u, &wm, NULL);
+            CHECK(sec != NULL && wm != NULL);
+            struct wm_cursor *c = wm_cursor_new(wm);
+            CHECK(c != NULL);
+
+            uint32_t max_d = w < 8u ? w : 8u;
+            for (uint32_t d = 1u; d <= max_d; d++) {
+                size_t nb = (size_t)1u << d;
+                /* k = 0 -> all zeros */
+                memset(got, 0xAB, nb * sizeof got[0]);
+                CHECK(wm_histogram_many(c, NULL, 0u, d, got) == 0);
+                for (size_t i = 0u; i < nb; i++)
+                    CHECK_EQ_U64(0u, got[i]);
+
+                /* Touching + empty intervals covering [0, n) */
+                struct wm_interval touch[6] = {
+                    {0u, 0u}, {0u, 17u}, {17u, 17u}, {17u, 513u}, {513u, n}, {n, n},
+                };
+                brute_wm_histogram(b, touch, 6u, w, d, want);
+                CHECK(wm_histogram_many(c, touch, 6u, d, got) == 0);
+                CHECK(memcmp(got, want, nb * sizeof got[0]) == 0);
+
+                /* Random gapped/touching/empty intervals */
+                struct wm_interval rnd[24];
+                uint64_t p = 0u;
+                size_t rk = 1u + (size_t)(check_rand() % 24u);
+                for (size_t i = 0u; i < rk; i++) {
+                    uint64_t rem = n - p;
+                    uint64_t gap = (rem > 0u && (check_rand() & 3u) != 0u) ? (check_rand() % (rem / (rk - i) + 1u)) : 0u;
+                    p += gap;
+                    uint64_t a = p;
+                    rem = n - p;
+                    uint64_t len = rem > 0u ? (check_rand() % (rem / (rk - i) + 1u)) : 0u;
+                    p += len;
+                    rnd[i] = (struct wm_interval){a, p};
+                }
+                brute_wm_histogram(b, rnd, rk, w, d, want);
+                CHECK(wm_histogram_many(c, rnd, rk, d, got) == 0);
+                CHECK(memcmp(got, want, nb * sizeof got[0]) == 0);
+            }
+
+            /* Large fragmented k = 400 non-touching intervals to force WM_HIST_NODE_CAP slicing. */
+            if (w == 8u && mb == max_possible) {
+                struct wm_interval frag[400];
+                for (size_t i = 0u; i < 400u; i++)
+                    frag[i] = (struct wm_interval){(uint64_t)i * 2u, (uint64_t)i * 2u + 1u};
+                brute_wm_histogram(b, frag, 400u, w, 8u, want);
+                CHECK(wm_histogram_many(c, frag, 400u, 8u, got) == 0);
+                CHECK(memcmp(got, want, 256u * sizeof got[0]) == 0);
+            }
+
+            wm_cursor_free(c);
+            wm_close(wm);
+            free(sec);
+            free(b);
+        }
+    }
+
+    /* 4. Multi-chunk 448-bit line / 4 KiB chunk boundary stress (n = 448*64 + 13 = 28,685, 2 chunks),
+     *    both uncached and with blkcache, checking level_regressions == 0, plus bad-arg & corrupt checks
+     *    that MUST leave caller's counts[] completely untouched! */
+    {
+        const uint64_t n = WM_LINE_BITS * WM_CHUNK_LINES + 13u; /* 28,685 */
+        const uint32_t w = 12u, mb = 3100u;
+        uint16_t *b = malloc((size_t)n * sizeof *b);
+        CHECK(b != NULL);
+        b[0] = 0u;
+        b[n - 1u] = (uint16_t)mb;
+        for (uint64_t i = 1u; i + 1u < n; i++)
+            b[i] = (uint16_t)((i * 997u + (i >> 3)) % (mb + 1u));
+        struct wm_index *wm = NULL;
+        size_t sec_len = 0u;
+        unsigned char *sec = build_raw_wm_index(b, n, w, mb, 1600000000, 10u, &wm, &sec_len);
+        CHECK(sec != NULL && wm != NULL);
+
+        struct wm_interval spans[5] = {
+            {0u, 448u},
+            {448u, 449u}, /* touching at line 1 boundary */
+            {WM_LINE_BITS * WM_CHUNK_LINES - 5u, WM_LINE_BITS * WM_CHUNK_LINES + 5u}, /* spans chunk 0->1 */
+            {n - 6u, n}, /* non-overlapping tail past chunk 0->1 */
+            {n, n},
+        };
+        struct wm_cursor *c = wm_cursor_new(wm);
+        CHECK(c != NULL);
+        for (uint32_t d = 6u; d <= 8u; d++) {
+            size_t nb = (size_t)1u << d;
+            brute_wm_histogram(b, spans, 5u, w, d, want);
+            wm_cursor_reset_stats(c);
+            CHECK(wm_histogram_many(c, spans, 5u, d, got) == 0);
+            CHECK(memcmp(got, want, nb * sizeof got[0]) == 0);
+            /* Single-slice query must never regress levels (when WM_HIST_NODE_CAP >= 1024). */
+#if !defined(WM_HIST_NODE_CAP) || (WM_HIST_NODE_CAP >= 1024u)
+            CHECK_EQ_U64(0u, wm_cursor_level_regressions(c));
+#endif
+        }
+
+        /* Cached parity (cold populate + warm hit). */
+        struct blkcache *cache = blkcache_new(16u);
+        CHECK(cache != NULL);
+        wm_set_cache(wm, cache, 77u);
+        for (int pass = 0; pass < 2; pass++) {
+            brute_wm_histogram(b, spans, 5u, w, 8u, want);
+            CHECK(wm_histogram_many(c, spans, 5u, 8u, got) == 0);
+            CHECK(memcmp(got, want, 256u * sizeof got[0]) == 0);
+        }
+        wm_set_cache(wm, NULL, 0u);
+        blkcache_free(cache);
+
+        /* Bad-argument matrix: every call must fail with WM_E_ARG and leave counts[] untouched! */
+        for (size_t i = 0u; i < 256u; i++)
+            got[i] = SENTINEL;
+        CHECK(wm_histogram_many(NULL, spans, 5u, 6u, got) == -1);
+        CHECK(wm_histogram_many(c, spans, 5u, 6u, NULL) == -1 && wm_cursor_error(c) == WM_E_ARG);
+        CHECK(wm_histogram_many(c, NULL, 1u, 6u, got) == -1 && wm_cursor_error(c) == WM_E_ARG);
+        CHECK(wm_histogram_many(c, spans, 5u, 0u, got) == -1 && wm_cursor_error(c) == WM_E_ARG);
+        CHECK(wm_histogram_many(c, spans, 5u, 9u, got) == -1 && wm_cursor_error(c) == WM_E_ARG);
+        struct wm_interval bad_rev[1] = {{10u, 9u}};
+        struct wm_interval bad_oob[1] = {{0u, n + 1u}};
+        struct wm_interval bad_ovl[2] = {{0u, 10u}, {9u, 20u}};
+        CHECK(wm_histogram_many(c, bad_rev, 1u, 6u, got) == -1 && wm_cursor_error(c) == WM_E_ARG);
+        CHECK(wm_histogram_many(c, bad_oob, 1u, 6u, got) == -1 && wm_cursor_error(c) == WM_E_ARG);
+        CHECK(wm_histogram_many(c, bad_ovl, 2u, 6u, got) == -1 && wm_cursor_error(c) == WM_E_ARG);
+        for (size_t i = 0u; i < 256u; i++)
+            CHECK_EQ_U64(SENTINEL, got[i]);
+
+        /* Corrupt deep level (level 7, chunk 0) in place -> WM_E_CORRUPT and counts[] untouched! */
+        uint64_t lpl = n / WM_LINE_BITS + 1u;
+        size_t lvl7_off = (size_t)(WM_HEADER_SIZE + 7u * lpl * WM_LINE_BYTES + 12u);
+        CHECK(lvl7_off < sec_len);
+        sec[lvl7_off] ^= 0x55u;
+        CHECK(wm_histogram_many(c, spans, 5u, 8u, got) == -1);
+        CHECK(wm_cursor_error(c) == WM_E_CORRUPT);
+        for (size_t i = 0u; i < 256u; i++)
+            CHECK_EQ_U64(SENTINEL, got[i]);
+
+        wm_cursor_free(c);
+        wm_close(wm);
+        free(sec);
+        free(b);
+    }
+}
+
+struct hist_par_arg {
+    const struct tilefile *tf;
+    const struct area_box *box;
+    const struct area_histogram *want64;
+    const struct area_histogram *want256;
+    _Atomic int *go;
+    int tid;
+    int failed;
+};
+
+static int hist_equal(const struct area_histogram *a, const struct area_histogram *b)
+{
+    return a->requested_bins == b->requested_bins && a->bins == b->bins && a->active_bins == b->active_bins &&
+           a->t_epoch == b->t_epoch && a->t_step == b->t_step && a->t_max == b->t_max &&
+           a->max_bucket == b->max_bucket && a->bin_buckets == b->bin_buckets && a->bin_seconds == b->bin_seconds &&
+           a->total == b->total && memcmp(a->counts, b->counts, sizeof a->counts) == 0;
+}
+
+static void *hist_par_worker(void *arg)
+{
+    struct hist_par_arg *a = arg;
+    while (atomic_load_explicit(a->go, memory_order_acquire) == 0) {
+    }
+    for (int iter = 0; iter < 8 && !a->failed; iter++) {
+        uint32_t req = ((a->tid + iter) & 1) ? 256u : 64u;
+        const struct area_histogram *want = req == 256u ? a->want256 : a->want64;
+        struct area_histogram got;
+        if (area_histogram_checked(a->tf, a->box, req, &got, NULL) != AREA_OK || !hist_equal(&got, want))
+            a->failed = 1;
+    }
+    return NULL;
+}
+
+static void area_histogram_matches_oracle_trims_bins_flushes_batches_and_is_thread_safe(void)
+{
+    /* 1. Untimed .gpt2 and v1 .gpt must return AREA_DATA_ERROR. */
+    {
+        unsigned char v1[BUILD_HEADER_SIZE + 8];
+        struct build_header h;
+        memset(&h, 0, sizeof h);
+        h.count = 1u;
+        h.max_x = h.max_y = h.view_max_x = h.view_max_y = UINT32_MAX;
+        for (unsigned z = 0u; z <= GEO_MAX_ZOOM; z++)
+            h.max_pixel_count[z] = 1u;
+        build_encode_header(&h, v1);
+        store_le64(v1 + BUILD_HEADER_SIZE, geo_code(100u, 200u));
+        struct tilefile tf_v1;
+        CHECK(tilefile_check(v1, sizeof v1, &tf_v1) == TILEFILE_OK);
+        struct area_box world = {.x0 = 0u, .y0 = 0u, .x1 = UINT32_MAX, .y1 = UINT32_MAX};
+        struct area_histogram hist;
+        CHECK(area_histogram_checked(&tf_v1, &world, 64u, &hist, NULL) == AREA_DATA_ERROR);
+        tilefile_close(&tf_v1);
+    }
+
+    /* 2. Single-bucket negative pre-1970 dataset (max_bucket = 0, ts = -500000000):
+     *    req_bins = 64/128/256 -> active bins == 1, counts[0] == N, counts[1..255] == 0. */
+    {
+        uint64_t c1[5] = {geo_code(10u, 10u), geo_code(20u, 20u), geo_code(30u, 30u),
+                          geo_code(40u, 40u), geo_code(50u, 50u)};
+        int64_t t1[5] = {-500000000, -500000000, -500000000, -500000000, -500000000};
+        size_t sz1 = 0u;
+        unsigned char *buf1 = build_timed_gpt2_buf(c1, t1, 5u, 4u << 20, 60u, &sz1, NULL);
+        CHECK(buf1 != NULL);
+        struct tilefile tf1;
+        CHECK(tilefile_check(buf1, sz1, &tf1) == TILEFILE_OK);
+        struct area_box world = {.x0 = 0u, .y0 = 0u, .x1 = UINT32_MAX, .y1 = UINT32_MAX};
+        static const uint32_t valid_bins[3] = {64u, 128u, 256u};
+        for (size_t i = 0u; i < 3u; i++) {
+            struct area_histogram h;
+            CHECK(area_histogram_checked(&tf1, &world, valid_bins[i], &h, NULL) == AREA_OK);
+            CHECK_EQ_U64(valid_bins[i], h.requested_bins);
+            CHECK_EQ_U64(valid_bins[i], h.bins);
+            CHECK_EQ_U64(1u, h.active_bins);
+            CHECK(h.t_epoch == -500000000 && h.t_max == -500000000);
+            CHECK_EQ_U64(60u, h.t_step);
+            CHECK_EQ_U64(0u, h.max_bucket);
+            CHECK_EQ_U64(1u, h.bin_buckets);
+            CHECK_EQ_U64(60u, h.bin_seconds);
+            CHECK_EQ_U64(5u, h.total);
+            CHECK_EQ_U64(5u, h.counts[0]);
+            for (size_t b = 1u; b < AREA_HIST_MAX_BINS; b++)
+                CHECK_EQ_U64(0u, h.counts[b]);
+        }
+        /* Reject unsupported req_bins values. */
+        static const uint32_t bad_bins[] = {0u, 1u, 32u, 63u, 65u, 127u, 129u, 255u, 257u, 512u};
+        for (size_t i = 0u; i < sizeof bad_bins / sizeof bad_bins[0]; i++) {
+            struct area_histogram h;
+            CHECK(area_histogram_checked(&tf1, &world, bad_bins[i], &h, NULL) == AREA_DATA_ERROR);
+        }
+        tilefile_close(&tf1);
+        free(buf1);
+    }
+
+    /* 3. Non-power-of-two max_bucket = 100 (wm_bits = 7, t_step = 30), fragmented spatial boxes
+     *    (world, partial, thin sliver forcing edge-leaf batch flushes, corners, empty box),
+     *    exact per-bin parity vs brute-force scan + area_count_checked, TSan concurrent stress,
+     *    and corrupt WM chunk rejection. */
+    const size_t n = 40000u;
+    uint64_t *codes = malloc(n * sizeof *codes);
+    int64_t *ts = malloc(n * sizeof *ts);
+    CHECK(codes != NULL && ts != NULL);
+    const int64_t epoch = INT64_C(1700000000);
+    const uint32_t step = 30u;
+    const uint32_t max_bkt = 100u;
+    for (size_t i = 0u; i < n; i++) {
+        uint32_t x, y;
+        if (i == 0u) {
+            x = 0u;
+            y = 0u;
+        } else if (i == 1u) {
+            x = UINT32_MAX;
+            y = UINT32_MAX;
+        } else {
+            uint64_t r = check_rand();
+            x = (uint32_t)(r & 0xFFFFFFFFu);
+            y = (uint32_t)((r >> 32) & 0xFFFFFFFFu);
+        }
+        codes[i] = geo_code(x, y);
+        uint32_t bkt = i == 0u ? 0u : (i == 1u ? max_bkt : (uint32_t)((i * 73u + (x & 31u)) % (max_bkt + 1u)));
+        ts[i] = epoch + (int64_t)bkt * (int64_t)step;
+    }
+
+    size_t sz = 0u;
+    unsigned char *buf = build_timed_gpt2_buf(codes, ts, n, 16u << 20, step, &sz, NULL);
+    CHECK(buf != NULL);
+    struct tilefile tf;
+    CHECK(tilefile_check(buf, sz, &tf) == TILEFILE_OK);
+    struct blkcache *cache = blkcache_new(16u);
+    CHECK(cache != NULL);
+    tilefile_set_cache(&tf, cache);
+
+    struct area_box boxes[] = {
+        {.x0 = 0u, .y0 = 0u, .x1 = UINT32_MAX, .y1 = UINT32_MAX},
+        {.x0 = 0x20000000u, .y0 = 0x30000000u, .x1 = 0x90000000u, .y1 = 0xB0000000u},
+        /* Thin horizontal sliver crossing many Z-order squares (forces many edge intervals / batch flush). */
+        {.x0 = 0x05000000u, .y0 = 0x7FF00000u, .x1 = 0xF5000000u, .y1 = 0x80500000u},
+        {.x0 = 0u, .y0 = 0u, .x1 = 100u, .y1 = 100u},
+        {.x0 = UINT32_MAX - 100u, .y0 = UINT32_MAX - 100u, .x1 = UINT32_MAX, .y1 = UINT32_MAX},
+        {.x0 = 10u, .y0 = 10u, .x1 = 10u, .y1 = 10u}, /* empty point box */
+    };
+    static const uint32_t reqs[3] = {64u, 128u, 256u};
+    const uint32_t want_bins[3] = {51u, 101u, 101u};
+    const uint32_t want_bb[3] = {2u, 1u, 1u};
+
+    struct area_histogram saved_sliver_64, saved_sliver_256;
+    memset(&saved_sliver_64, 0, sizeof saved_sliver_64);
+    memset(&saved_sliver_256, 0, sizeof saved_sliver_256);
+
+    for (size_t bi = 0u; bi < sizeof boxes / sizeof boxes[0]; bi++) {
+        uint64_t cnt_exact = UINT64_MAX;
+        CHECK(area_count_checked(&tf, &boxes[bi], &cnt_exact, NULL) == AREA_OK);
+        for (size_t ri = 0u; ri < 3u; ri++) {
+            uint64_t want_c[AREA_HIST_MAX_BINS];
+            memset(want_c, 0, sizeof want_c);
+            uint64_t want_tot = 0u;
+            for (size_t i = 0u; i < n; i++) {
+                uint32_t wx, wy;
+                geo_split(codes[i], &wx, &wy);
+                if (wx < boxes[bi].x0 || wx > boxes[bi].x1 || wy < boxes[bi].y0 || wy > boxes[bi].y1)
+                    continue;
+                uint32_t bkt = (uint32_t)((ts[i] - epoch) / (int64_t)step);
+                want_c[bkt / want_bb[ri]]++;
+                want_tot++;
+            }
+            CHECK_EQ_U64(cnt_exact, want_tot);
+
+            struct area_histogram got;
+            struct area_stats st;
+            CHECK(area_histogram_checked(&tf, &boxes[bi], reqs[ri], &got, &st) == AREA_OK);
+            CHECK_EQ_U64(reqs[ri], got.requested_bins);
+            CHECK_EQ_U64(reqs[ri], got.bins);
+            CHECK_EQ_U64(want_bins[ri], got.active_bins);
+            CHECK_EQ_U64(want_bb[ri], got.bin_buckets);
+            CHECK_EQ_U64((uint64_t)want_bb[ri] * (uint64_t)step, got.bin_seconds);
+            CHECK(got.t_epoch == epoch);
+            CHECK(got.t_max == epoch + (int64_t)max_bkt * (int64_t)step);
+            CHECK_EQ_U64(max_bkt, got.max_bucket);
+            CHECK_EQ_U64(want_tot, got.total);
+            uint64_t sum_got = 0u;
+            for (size_t k = 0u; k < got.bins; k++) {
+                sum_got += got.counts[k];
+                if (k >= got.active_bins)
+                    CHECK_EQ_U64(0u, got.counts[k]);
+            }
+            CHECK_EQ_U64(want_tot, sum_got);
+            CHECK(memcmp(got.counts, want_c, sizeof want_c) == 0);
+            if (bi == 2u && ri == 0u)
+                saved_sliver_64 = got;
+            if (bi == 2u && ri == 2u)
+                saved_sliver_256 = got;
+        }
+    }
+
+    /* Concurrent 8-thread area_histogram_checked on shared .gpt2 + blkcache under TSan. */
+    {
+        _Atomic int go = 0;
+        pthread_t tids[8];
+        struct hist_par_arg args[8];
+        int started = 0;
+        for (int i = 0; i < 8; i++) {
+            args[i] = (struct hist_par_arg){
+                .tf = &tf,
+                .box = &boxes[2],
+                .want64 = &saved_sliver_64,
+                .want256 = &saved_sliver_256,
+                .go = &go,
+                .tid = i,
+                .failed = 0,
+            };
+            if (pthread_create(&tids[i], NULL, hist_par_worker, &args[i]) != 0)
+                break;
+            started++;
+        }
+        atomic_store_explicit(&go, 1, memory_order_release);
+        int join_err = 0;
+        for (int i = 0; i < started; i++) {
+            if (pthread_join(tids[i], NULL) != 0)
+                join_err = 1;
+        }
+        CHECK(started == 8 && join_err == 0);
+        for (int i = 0; i < 8; i++)
+            CHECK(args[i].failed == 0);
+    }
+
+    tilefile_set_cache(&tf, NULL);
+    tilefile_close(&tf);
+    blkcache_free(cache);
+
+    /* Corrupt WM data byte after open -> area_histogram_checked fails closed with AREA_DATA_ERROR. */
+    struct tilefile tf_bad;
+    CHECK(tilefile_check(buf, sz, &tf_bad) == TILEFILE_OK);
+    uint64_t wm_off = load_le64(buf + 344);
+    CHECK(wm_off + WM_HEADER_SIZE + 12u < sz);
+    buf[wm_off + WM_HEADER_SIZE + 12u] ^= 0xFFu;
+    struct area_histogram bad_h;
+    CHECK(area_histogram_checked(&tf_bad, &boxes[0], 64u, &bad_h, NULL) == AREA_DATA_ERROR);
+    tilefile_close(&tf_bad);
+
+    free(buf);
+    free(ts);
+    free(codes);
+}
+
 const struct check_case wm_cases[] = {
     {"wm_popcount_dispatch_matches_scalar_swar",
      "broken x86-64 popcnt dispatch, wrong SWAR bitmask, untested software fallback, unsafe error sanitization, or first-use pthread_once data race across threads (step 24)",
@@ -3029,5 +3588,11 @@ const struct check_case wm_cases[] = {
     {"timed_pyramid_solver_adaptive_and_cut_corruption_rejected",
      "missing tile_lo offset on z>=1 dense pyramid tiles, direct 1x1 or 4x4->1x1 adaptive solver bug, forged sum-preserving 5+5->6+4 pyramid redistribution slipping past cold or post-untimed-warm verify_pyr_pixel_cuts, or corrupt superblock skipped on empty-window/sparse timed tiles (step 26)",
      timed_pyramid_solver_adaptive_and_cut_corruption_rejected},
+    {"wm_histogram_many_all_depths_bit_order_boundaries_and_corrupt",
+     "physical-vs-logical MSB prefix bit swap in wm_histogram_many, line/chunk/WM_HIST_NODE_CAP slice boundary bugs across wm_bits 1..16 and depth 1..8, or bad args/corrupt chunks mutating caller counts[] (step 28)",
+     wm_histogram_many_all_depths_bit_order_boundaries_and_corrupt},
+    {"area_histogram_matches_oracle_trims_bins_flushes_batches_and_is_thread_safe",
+     "wrong bin trimming past max_bucket, sum(counts) != /count, multi-batch edge-leaf flush loss, untimed/bad-bins acceptance, corrupt WM bypass, or TSan cursor race in area_histogram_checked (step 28)",
+     area_histogram_matches_oracle_trims_bins_flushes_batches_and_is_thread_safe},
 };
 const size_t wm_cases_count = sizeof wm_cases / sizeof wm_cases[0];

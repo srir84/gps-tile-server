@@ -33,6 +33,14 @@
       <h2>TIME</h2>
       <button id="time-reset" class="tool tool-sm" type="button" disabled>Reset</button>
     </div>
+    <div id="time-spark-wrap">
+      <canvas id="time-spark" width="232" height="54" aria-label="Activity over time"></canvas>
+      <div id="time-brush"></div>
+    </div>
+    <div id="time-controls">
+      <button id="time-play" class="tool tool-sm" type="button">Play</button>
+      <label class="time-opt"><input type="checkbox" id="time-contrast"> Scale to window</label>
+    </div>
     <div class="time-row"><span>From</span><b id="time-from-label">–</b></div>
     <input id="time-from" class="time-slider" type="range" min="0" max="0" step="1" value="0" aria-label="Start time">
     <div class="time-row"><span>To</span><b id="time-to-label">–</b></div>

@@ -7,8 +7,9 @@
 struct www_file {
     const char *path; /* URL path: "/" for www/index.html, "/leaflet/leaflet.js", ... */
     const char *type; /* Content-Type */
-    const unsigned char *data;
-    size_t size;
+    const unsigned char *data; /* zlib-compressed payload when zsize > 0, else raw bytes */
+    size_t size;               /* exact uncompressed length in bytes */
+    size_t zsize;              /* compressed byte length in data[] (0 if uncompressed) */
 };
 
 extern const struct www_file www_files[];

@@ -1,9 +1,15 @@
 /* Unit tests for src/server.c ETag computation and RFC 9110 If-None-Match matching (TESTING.md §9, step 22). */
 #include "suites.h"
 
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
+#include "build.h"
+#include "geo.h"
+#include "gpt2.h"
 #include "server.h"
+#include "wm.h"
 
 static void etag_compute_is_deterministic_and_sensitive_to_bytes_and_points(void)
 {
@@ -246,6 +252,299 @@ static void api_wait_queue_skips_capped_counts_preserves_fifo_and_enforces_wait_
     CHECK_EQ_U64((uint64_t)SERVER_COUNT_WAIT_CAP, q.waiting_counts);
 }
 
+static FILE *srv_open_tmp(void *ctx)
+{
+    (void)ctx;
+    return tmpfile();
+}
+
+static unsigned char *srv_make_timed_ds(size_t *sz_out)
+{
+    FILE *f = tmpfile();
+    if (f == NULL)
+        return NULL;
+    struct wm_params wp = {1700000000, 1700000060, 1700000000, 60u, 1u, 1u};
+    struct wm_tmp_factory tf = {srv_open_tmp, NULL};
+    struct gpt2_writer *w = NULL;
+    if (gpt2_writer_start_timed(f, 2u, 0u, &wp, &tf, 1u << 20, &w) != BUILD_OK) {
+        fclose(f);
+        return NULL;
+    }
+    if (gpt2_writer_push_timed(w, geo_code(100u, 100u), 0u) != BUILD_OK ||
+        gpt2_writer_push_timed(w, geo_code(200u, 200u), 1u) != BUILD_OK) {
+        gpt2_writer_free(w);
+        fclose(f);
+        return NULL;
+    }
+    struct build_header h;
+    memset(&h, 0, sizeof h);
+    h.count = 2u;
+    h.max_x = h.max_y = h.view_max_x = h.view_max_y = UINT32_MAX;
+    for (unsigned z = 0u; z <= GEO_MAX_ZOOM; z++)
+        h.max_pixel_count[z] = 1u;
+    if (gpt2_writer_finish(w, &h) != BUILD_OK) {
+        gpt2_writer_free(w);
+        fclose(f);
+        return NULL;
+    }
+    gpt2_writer_free(w);
+    if (fflush(f) != 0 || fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return NULL;
+    }
+    long sz = ftell(f);
+    if (sz <= 0 || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return NULL;
+    }
+    unsigned char *buf = malloc((size_t)sz);
+    if (buf == NULL || fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+        free(buf);
+        fclose(f);
+        return NULL;
+    }
+    fclose(f);
+    *sz_out = (size_t)sz;
+    return buf;
+}
+
+static void server_route_histogram_parser_validates_bbox_bins_and_rejects_time(void)
+{
+    size_t tsz = 0u;
+    unsigned char *tbuf = srv_make_timed_ds(&tsz);
+    CHECK(tbuf != NULL);
+
+    unsigned char v1[BUILD_HEADER_SIZE + 8];
+    struct build_header vh;
+    memset(&vh, 0, sizeof vh);
+    vh.count = 1u;
+    vh.max_x = vh.max_y = vh.view_max_x = vh.view_max_y = UINT32_MAX;
+    for (unsigned z = 0u; z <= GEO_MAX_ZOOM; z++)
+        vh.max_pixel_count[z] = 1u;
+    build_encode_header(&vh, v1);
+    memset(v1 + BUILD_HEADER_SIZE, 0, 8);
+
+    struct dataset ds[2];
+    memset(ds, 0, sizeof ds);
+    strcpy(ds[0].id, "timed");
+    CHECK(tilefile_check(tbuf, tsz, &ds[0].file) == TILEFILE_OK);
+    strcpy(ds[1].id, "untimed");
+    CHECK(tilefile_check(v1, sizeof v1, &ds[1].file) == TILEFILE_OK);
+
+    /* Valid bins=64, 128, 256 for GET and HEAD. */
+    struct route r;
+    r = server_route("GET", "/api/datasets/timed/histogram?bbox=116,39,117,40&bins=64", ds, 2);
+    CHECK(r.kind == ROUTE_HISTOGRAM && r.dataset == &ds[0] && r.hist_bins == 64u);
+    r = server_route("HEAD", "/api/datasets/timed/histogram?bins=128&bbox=-180,-85,180,85", ds, 2);
+    CHECK(r.kind == ROUTE_HISTOGRAM && r.hist_bins == 128u);
+    r = server_route("GET", "/api/datasets/timed/histogram?bbox=0,0,1,1&bins=256", ds, 2);
+    CHECK(r.kind == ROUTE_HISTOGRAM && r.hist_bins == 256u);
+
+    /* Bad methods / unknown dataset. */
+    CHECK(server_route("POST", "/api/datasets/timed/histogram?bbox=0,0,1,1&bins=64", ds, 2).kind == ROUTE_BAD_METHOD);
+    CHECK(server_route("GET", "/api/datasets/nope/histogram?bbox=0,0,1,1&bins=64", ds, 2).kind == ROUTE_NOT_FOUND);
+
+    /* Untimed dataset -> 400. */
+    CHECK(server_route("GET", "/api/datasets/untimed/histogram?bbox=0,0,1,1&bins=64", ds, 2).kind == ROUTE_BAD_REQUEST);
+
+    /* Invalid / missing / duplicate / non-canonical bins, unknown params (incl. t0/t1/limit), bad bbox -> 400. */
+    static const char *const bad_urls[] = {
+        "/api/datasets/timed/histogram?bbox=0,0,1,1",
+        "/api/datasets/timed/histogram?bins=64",
+        "/api/datasets/timed/histogram?bbox=0,0,1,1&bins=",
+        "/api/datasets/timed/histogram?bbox=0,0,1,1&bins=0",
+        "/api/datasets/timed/histogram?bbox=0,0,1,1&bins=32",
+        "/api/datasets/timed/histogram?bbox=0,0,1,1&bins=65",
+        "/api/datasets/timed/histogram?bbox=0,0,1,1&bins=512",
+        "/api/datasets/timed/histogram?bbox=0,0,1,1&bins=064",
+        "/api/datasets/timed/histogram?bbox=0,0,1,1&bins=+64",
+        "/api/datasets/timed/histogram?bbox=0,0,1,1&bins=64&bins=64",
+        "/api/datasets/timed/histogram?bbox=0,0,1,1&bbox=0,0,1,1&bins=64",
+        "/api/datasets/timed/histogram?bbox=0,0,1,1&bins=64&t0=1700000000&t1=1700000060",
+        "/api/datasets/timed/histogram?bbox=0,0,1,1&bins=64&limit=10",
+        "/api/datasets/timed/histogram?bbox=0,0,1,1&bins=64&foo=bar",
+        "/api/datasets/timed/histogram?bbox=10,0,1,1&bins=64",
+        "/api/datasets/timed/histogram?bbox=0,0,1,1&bins=64&",
+        "/api/datasets/timed/histogram?bbox=0,0,1,1&&bins=64",
+        "/api/datasets/timed/histogram?bbox=0,0,1,1&bins=%ZZ",
+        "/api/datasets/timed/histogram?bbox=0,0,1,1&bins=64%00",
+        "/api/datasets/timed/count?bbox=0,0,1,1&",
+        "/api/datasets/timed/count?bbox=0,0,1,1&&t0=1700000000&t1=1700000060",
+        "/api/datasets/timed/export.csv?bbox=0,0,1,1&",
+        "/api/datasets/timed/export.csv?bbox=0,0,1,1&&limit=10",
+    };
+    for (size_t i = 0u; i < sizeof bad_urls / sizeof bad_urls[0]; i++)
+        CHECK(server_route("GET", bad_urls[i], ds, 2).kind == ROUTE_BAD_REQUEST);
+
+    tilefile_close(&ds[0].file);
+    tilefile_close(&ds[1].file);
+    free(tbuf);
+}
+
+static void server_route_tile_parser_validates_max_v_and_rejects_unknown_params(void)
+{
+    size_t tsz = 0u;
+    unsigned char *tbuf = srv_make_timed_ds(&tsz);
+    CHECK(tbuf != NULL);
+
+    unsigned char v1[BUILD_HEADER_SIZE + 8];
+    struct build_header vh;
+    memset(&vh, 0, sizeof vh);
+    vh.count = 1u;
+    vh.max_x = vh.max_y = vh.view_max_x = vh.view_max_y = UINT32_MAX;
+    for (unsigned z = 0u; z <= GEO_MAX_ZOOM; z++)
+        vh.max_pixel_count[z] = 1u;
+    build_encode_header(&vh, v1);
+    memset(v1 + BUILD_HEADER_SIZE, 0, 8);
+
+    struct dataset ds[2];
+    memset(ds, 0, sizeof ds);
+    strcpy(ds[0].id, "timed");
+    CHECK(tilefile_check(tbuf, tsz, &ds[0].file) == TILEFILE_OK);
+    strcpy(ds[1].id, "untimed");
+    CHECK(tilefile_check(v1, sizeof v1, &ds[1].file) == TILEFILE_OK);
+
+    /* Valid combinations: bare, ?v=1, ?v=<32hex>, ?max=1, ?max=UINT64_MAX, ?t0&t1&max&v. */
+    struct route r;
+    r = server_route("GET", "/tiles/untimed/0/0/0.png", ds, 2);
+    CHECK(r.kind == ROUTE_TILE && r.has_max == 0 && r.has_v == 0 && r.has_time == 0);
+    r = server_route("GET", "/tiles/timed/0/0/0.png?", ds, 2);
+    CHECK(r.kind == ROUTE_TILE && r.has_max == 0 && r.has_v == 0 && r.has_time == 0);
+
+    r = server_route("GET", "/tiles/untimed/0/0/0.png?v=1", ds, 2);
+    CHECK(r.kind == ROUTE_TILE && r.has_v == 1 && strcmp(r.v_tag, "1") == 0);
+
+    r = server_route("GET", "/tiles/untimed/0/0/0.png?max=1", ds, 2);
+    CHECK(r.kind == ROUTE_TILE && r.has_max == 1 && r.max_scale == 1u);
+
+    r = server_route("GET", "/tiles/timed/0/0/0.png?max=18446744073709551615&v=0123456789abcdef0123456789abcdef", ds, 2);
+    CHECK(r.kind == ROUTE_TILE && r.has_max == 1 && r.max_scale == UINT64_MAX && r.has_v == 1 &&
+          strcmp(r.v_tag, "0123456789abcdef0123456789abcdef") == 0);
+
+    r = server_route("GET", "/tiles/timed/0/0/0.png?t0=1700000000&t1=1700000060&max=42&v=Ab_1-z", ds, 2);
+    CHECK(r.kind == ROUTE_TILE && r.has_time == 1 && r.t0 == 1700000000 && r.t1 == 1700000060 &&
+          r.has_max == 1 && r.max_scale == 42u && r.has_v == 1 && strcmp(r.v_tag, "Ab_1-z") == 0);
+
+    /* Invalid ?max, ?v, unknown params (?mx=5, ?foo=1), duplicates, overflow, escapes -> 400. */
+    static const char *const bad_tiles[] = {
+        "/tiles/timed/0/0/0.png?max=0",
+        "/tiles/timed/0/0/0.png?max=-1",
+        "/tiles/timed/0/0/0.png?max=+5",
+        "/tiles/timed/0/0/0.png?max=05",
+        "/tiles/timed/0/0/0.png?max=1.5",
+        "/tiles/timed/0/0/0.png?max=0x10",
+        "/tiles/timed/0/0/0.png?max=18446744073709551616",
+        "/tiles/timed/0/0/0.png?max=",
+        "/tiles/timed/0/0/0.png?max=1&max=2",
+        "/tiles/timed/0/0/0.png?v=",
+        "/tiles/timed/0/0/0.png?v=0123456789abcdef0123456789abcdef0", /* 33 chars */
+        "/tiles/timed/0/0/0.png?v=bad.char",
+        "/tiles/timed/0/0/0.png?v=bad%20space",
+        "/tiles/timed/0/0/0.png?v=bad%ZZ",
+        "/tiles/timed/0/0/0.png?v=abc%00",
+        "/tiles/timed/0/0/0.png?max=%ZZ",
+        "/tiles/timed/0/0/0.png?max=10%00",
+        "/tiles/timed/0/0/0.png?v=1&v=2",
+        "/tiles/timed/0/0/0.png?mx=5",
+        "/tiles/timed/0/0/0.png?foo=bar",
+        "/tiles/timed/0/0/0.png?t0=1700000000&max=5",
+        "/tiles/untimed/0/0/0.png?t0=0&t1=1&max=5",
+        "/tiles/timed/0/0/0.png?&",
+        "/tiles/timed/0/0/0.png?max=5&",
+        "/tiles/timed/0/0/0.png?max=5&&v=1",
+    };
+    for (size_t i = 0u; i < sizeof bad_tiles / sizeof bad_tiles[0]; i++)
+        CHECK(server_route("GET", bad_tiles[i], ds, 2).kind == ROUTE_BAD_REQUEST);
+
+    tilefile_close(&ds[0].file);
+    tilefile_close(&ds[1].file);
+    free(tbuf);
+}
+
+static void tile_etag_ex_and_dataset_vtag_fold_max_and_rotate_deterministically(void)
+{
+    uint64_t rfp1 = 0u, rfp2 = 0u;
+    CHECK(server_render_fingerprint(&rfp1, &rfp2) == 0);
+    const uint64_t fp1 = UINT64_C(0x1122334455667788), fp2 = UINT64_C(0x99aabbccddeeff00);
+
+    /* 1. has_max=0 in server_tile_etag_ex MUST be byte-identical to Step 27's server_tile_etag. */
+    char old_tag[SERVER_ETAG_SIZE], ex_no_max[SERVER_ETAG_SIZE];
+    uint64_t oh1 = 0u, oh2 = 0u, nh1 = 0u, nh2 = 0u;
+    server_tile_etag("tdrive", fp1, fp2, rfp1, rfp2, 12u, 3372u, 1553u, 1, 100, 200, old_tag, &oh1, &oh2);
+    server_tile_etag_ex("tdrive", fp1, fp2, rfp1, rfp2, 12u, 3372u, 1553u, 1, 100, 200, 0, 0u, ex_no_max, &nh1, &nh2);
+    CHECK(strcmp(old_tag, ex_no_max) == 0);
+    CHECK_EQ_U64(oh1, nh1);
+    CHECK_EQ_U64(oh2, nh2);
+
+    /* 2. has_max=1 MUST differ from has_max=0 (even for max_scale=1 or max_scale=0) and across scales. */
+    char m1[SERVER_ETAG_SIZE], m2[SERVER_ETAG_SIZE], m_big[SERVER_ETAG_SIZE];
+    server_tile_etag_ex("tdrive", fp1, fp2, rfp1, rfp2, 12u, 3372u, 1553u, 1, 100, 200, 1, 1u, m1, NULL, NULL);
+    server_tile_etag_ex("tdrive", fp1, fp2, rfp1, rfp2, 12u, 3372u, 1553u, 1, 100, 200, 1, 2u, m2, NULL, NULL);
+    server_tile_etag_ex("tdrive", fp1, fp2, rfp1, rfp2, 12u, 3372u, 1553u, 1, 100, 200, 1, UINT64_MAX, m_big, NULL,
+                        NULL);
+    CHECK(strcmp(ex_no_max, m1) != 0);
+    CHECK(strcmp(m1, m2) != 0);
+    CHECK(strcmp(m2, m_big) != 0);
+
+    /* 3. server_dataset_vtag: exact 32 lowercase hex chars, deterministic, perturbs on any bit of fp or render_fp. */
+    char v0[SERVER_VTAG_LEN + 1], v1[SERVER_VTAG_LEN + 1], vd[SERVER_VTAG_LEN + 1];
+    server_dataset_vtag(fp1, fp2, rfp1, rfp2, v0);
+    server_dataset_vtag(fp1, fp2, rfp1, rfp2, v1);
+    CHECK(strcmp(v0, v1) == 0);
+    CHECK_EQ_U64(SERVER_VTAG_LEN, strlen(v0));
+    for (size_t i = 0u; i < SERVER_VTAG_LEN; i++) {
+        char ch = v0[i];
+        CHECK((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'));
+    }
+    server_dataset_vtag(fp1 ^ 1u, fp2, rfp1, rfp2, vd);
+    CHECK(strcmp(v0, vd) != 0);
+    server_dataset_vtag(fp1, fp2 ^ 1u, rfp1, rfp2, vd);
+    CHECK(strcmp(v0, vd) != 0);
+    server_dataset_vtag(fp1, fp2, rfp1 ^ 1u, rfp2, vd);
+    CHECK(strcmp(v0, vd) != 0);
+    server_dataset_vtag(fp1, fp2, rfp1, rfp2 ^ 1u, vd);
+    CHECK(strcmp(v0, vd) != 0);
+
+    /* 4. server_tile_should_downgrade & server_tile_downgrade_headers: mid-render ctime-only downgrade. */
+    CHECK(server_tile_should_downgrade(1, 200, 1u, 2u, 0, 0) == 1);
+    CHECK(server_tile_should_downgrade(1, 304, 1u, 2u, 0, 0) == 1);
+    CHECK(server_tile_should_downgrade(0, 200, 1u, 2u, 0, 0) == 0); /* not immutable */
+    CHECK(server_tile_should_downgrade(1, 500, 1u, 2u, 0, 0) == 0); /* error response */
+    CHECK(server_tile_should_downgrade(1, 200, 2u, 2u, 0, 0) == 0); /* same generation */
+    CHECK(server_tile_should_downgrade(1, 200, 1u, 2u, 1, 0) == 0); /* corrupt fails closed to 500 instead */
+    CHECK(server_tile_should_downgrade(1, 200, 1u, 2u, 0, 1) == 0); /* mutated fails closed to 500 instead */
+
+    char hdr[512];
+    const char *date = "Fri, 18 Dec 2026 12:00:00 GMT";
+    const char *conn = "Connection: keep-alive\r\nKeep-Alive: timeout=2, max=99\r\n";
+    const char *etag = "\"0123456789abcdef-fedcba9876543210\"";
+
+    size_t n304 = server_tile_downgrade_headers(304, date, conn, 42u, 1234u, etag, hdr, sizeof hdr);
+    CHECK(n304 > 0u && n304 < sizeof hdr);
+    CHECK(strncmp(hdr, "HTTP/1.1 304 Not Modified\r\n", 27) == 0);
+    CHECK(strstr(hdr, "ETag: \"0123456789abcdef-fedcba9876543210\"\r\n") != NULL);
+    CHECK(strstr(hdr, "Cache-Control: private, no-cache\r\n") != NULL);
+    CHECK(strstr(hdr, "immutable") == NULL);
+    CHECK(strstr(hdr, "Content-Length:") == NULL);
+    CHECK(n304 >= 4u && memcmp(hdr + n304 - 4u, "\r\n\r\n", 4) == 0);
+
+    size_t n200 = server_tile_downgrade_headers(200, date, conn, 98765u, 4321u, etag, hdr, sizeof hdr);
+    CHECK(n200 > 0u && n200 < sizeof hdr);
+    CHECK(strncmp(hdr, "HTTP/1.1 200 OK\r\n", 17) == 0);
+    CHECK(strstr(hdr, "Content-Type: image/png\r\n") != NULL);
+    CHECK(strstr(hdr, "Content-Length: 4321\r\n") != NULL);
+    CHECK(strstr(hdr, "X-Points: 98765\r\n") != NULL);
+    CHECK(strstr(hdr, "ETag: \"0123456789abcdef-fedcba9876543210\"\r\n") != NULL);
+    CHECK(strstr(hdr, "Cache-Control: private, no-cache\r\n") != NULL);
+    CHECK(strstr(hdr, "immutable") == NULL);
+    CHECK(n200 >= 4u && memcmp(hdr + n200 - 4u, "\r\n\r\n", 4) == 0);
+
+    /* Reject unsupported status, NULL args, and too-small buffer cleanly. */
+    CHECK_EQ_U64(0u, server_tile_downgrade_headers(500, date, conn, 1u, 1u, etag, hdr, sizeof hdr));
+    CHECK_EQ_U64(0u, server_tile_downgrade_headers(200, NULL, conn, 1u, 1u, etag, hdr, sizeof hdr));
+    CHECK_EQ_U64(0u, server_tile_downgrade_headers(200, date, conn, 1u, 1u, etag, hdr, 16u));
+}
+
 const struct check_case server_cases[] = {
     {"etag_compute_is_deterministic_and_sensitive_to_bytes_and_points",
      "non-deterministic ETag, missing byte sensitivity, or identical PNG bytes with different X-Points sharing an ETag (step 22)",
@@ -265,5 +564,14 @@ const struct check_case server_cases[] = {
     {"api_wait_queue_skips_capped_counts_preserves_fifo_and_enforces_wait_cap",
      "/count waiters head-of-line blocking tiles under the 4-worker cap, waiting_counts drifting after middle removal, or 17th queued /count bypassing SERVER_COUNT_WAIT_CAP (step 27)",
      api_wait_queue_skips_capped_counts_preserves_fifo_and_enforces_wait_cap},
+    {"server_route_histogram_parser_validates_bbox_bins_and_rejects_time",
+     "/histogram accepting unsupported/missing/duplicate bins, unknown t0/t1/limit params, untimed datasets, or POST (step 28)",
+     server_route_histogram_parser_validates_bbox_bins_and_rejects_time},
+    {"server_route_tile_parser_validates_max_v_and_rejects_unknown_params",
+     "/tiles accepting invalid ?max=0/overflow/non-canonical or invalid ?v= or silently ignoring unknown params like ?mx=5 (step 28)",
+     server_route_tile_parser_validates_max_v_and_rejects_unknown_params},
+    {"tile_etag_ex_and_dataset_vtag_fold_max_and_rotate_deterministically",
+     "server_tile_etag_ex drifting from Step 27 when has_max=0, omitting ?max=N from ETag, or server_dataset_vtag failing format/rotation checks (step 28)",
+     tile_etag_ex_and_dataset_vtag_fold_max_and_rotate_deterministically},
 };
 const size_t server_cases_count = sizeof server_cases / sizeof server_cases[0];

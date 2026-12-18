@@ -619,15 +619,21 @@ def test_chrome_time_slider_filters_tiles_counts_box_and_export():
             assert chrome.js("document.getElementById('time-to').max") == "3"
 
             # 3. Click "First 25%" preset (buckets 0..floor(3/4)=0 -> 100 pts).
+            ds_meta = json.loads(srv.get("/api/datasets/bj-timed")[2])
+            want_v = ds_meta["v"]
             chrome.click('#time-presets button[data-preset="first25"]')
             chrome.wait("document.getElementById('in-view').textContent === '100'")
+            chrome.wait(f"document.querySelectorAll('#map .heat-tile').length > 0 && "
+                        f"[...document.querySelectorAll('#map .heat-tile')].every((t) => "
+                        f"t.dataset.q === '?t0={base_ts}&t1={base_ts}&v={want_v}')")
             chrome.wait(loaded)
             assert chrome.js("document.getElementById('time-reset').disabled") is False
-            want_q = f"?t0={base_ts}&t1={base_ts}"
             urls_f25 = chrome.js("""performance.getEntriesByType("resource")
                 .map((e) => new URL(e.name)).filter((u) => u.pathname.startsWith("/tiles/bj-timed/"))
                 .map((u) => u.search)""")
-            assert want_q in urls_f25, urls_f25
+            parsed_f25 = [dict(urllib.parse.parse_qsl(q[1:], strict_parsing=True)) for q in urls_f25 if q.startswith("?")]
+            want_params = {"t0": str(base_ts), "t1": str(base_ts), "v": want_v}
+            assert any(p == want_params for p in parsed_f25), (want_params, urls_f25)
 
             # 4. Move sliders to middle window (buckets 1..2 -> 200 + 300 = 500 pts).
             chrome.js("""(() => {

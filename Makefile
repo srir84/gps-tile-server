@@ -83,7 +83,7 @@ $(DEMO_GEN): tools/demo_gen.c $(CONFIG_STAMP)
 
 $(B)/gen/www.c: $(WWW) tools/embed.sh
 	@mkdir -p $(dir $@)
-	sh tools/embed.sh $(WWW) > $@.tmp && mv $@.tmp $@
+	PYTHON="$(PYTHON)" sh tools/embed.sh $(WWW) > $@.tmp && mv $@.tmp $@
 
 $(WWW_OBJ): $(B)/gen/www.c src/www.h $(CONFIG_STAMP)
 	@mkdir -p $(dir $@)

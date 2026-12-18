@@ -61,6 +61,27 @@ enum area_points_status area_points_checked_time(const struct tilefile *tf, cons
                                                  int (*emit)(uint32_t x, uint32_t y, void *context), void *context,
                                                  uint64_t *emitted_out);
 
+/* Wavelet-Matrix time histogram for a spatial box (Step 28): req_bins must be 64, 128, or 256.
+ * Always emits exact `bins == req_bins` entries (power-of-two shape), with `active_bins = (max_bucket >> shift) + 1`
+ * covering [t_epoch, t_max], trailing counts[active_bins..bins) guaranteed 0, and sum(counts) == /count. */
+#define AREA_HIST_MAX_BINS 256u
+struct area_histogram {
+    uint32_t requested_bins;
+    uint32_t bins;
+    uint32_t active_bins;
+    int64_t t_epoch;
+    uint32_t t_step;
+    int64_t t_max;
+    uint32_t max_bucket;
+    uint32_t bin_buckets;
+    uint64_t bin_seconds;
+    uint64_t total;
+    uint64_t counts[AREA_HIST_MAX_BINS];
+};
+
+int area_histogram_checked(const struct tilefile *tf, const struct area_box *box, uint32_t req_bins,
+                           struct area_histogram *out, struct area_stats *stats);
+
 /* Unchecked v1-compatible wrappers. */
 uint64_t area_count(const struct tilefile *tf, const struct area_box *box);
 uint64_t area_count_stats(const struct tilefile *tf, const struct area_box *box, struct area_stats *stats);

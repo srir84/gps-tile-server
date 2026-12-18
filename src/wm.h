@@ -150,6 +150,13 @@ int wm_range_count_total(struct wm_cursor *c, const struct wm_interval *iv, size
 int wm_range_count_partition(struct wm_cursor *c, const uint64_t *pts, size_t k,
                              uint32_t lo, uint32_t hi, uint64_t *counts, uint64_t *sum_out);
 
+/* Top-`depth` level-synchronous Wavelet-Matrix histogram over k sorted, non-overlapping intervals
+ * iv[0..k) (1 <= depth <= min(8, wm_bits)). Writes exact counts[0 .. 2^depth) where counts[p] is the
+ * number of points in iv with top-`depth` MSB prefix p (bucket >> (wm_bits - depth) == p). Leaves
+ * counts untouched on error. Returns 0 or -1. */
+int wm_histogram_many(struct wm_cursor *c, const struct wm_interval *iv, size_t k, uint32_t depth,
+                      uint64_t *counts);
+
 /* Recovers bucket[pos] for a single position pos < n. Returns 0 or -1 on error. */
 int wm_access(struct wm_cursor *c, uint64_t pos, uint16_t *bucket_out);
 

@@ -3,14 +3,17 @@
 #include "suites.h"
 
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <zlib.h>
 
 #include "build.h"
 #include "geo.h"
+#include "gpt2.h"
 #include "render.h"
 #include "tilefile.h"
+#include "wm.h"
 
 static uint64_t counts[RENDER_PIXELS];
 
@@ -690,6 +693,182 @@ static void render_abi_and_deflate_golden_bytes_determinism(void)
     free(c_rgba);
 }
 
+static FILE *render_open_tmp_cb(void *ctx)
+{
+    (void)ctx;
+    return tmpfile();
+}
+
+static unsigned char *render_slurp(FILE *f, size_t *sz_out)
+{
+    if (fflush(f) != 0 || fseek(f, 0, SEEK_END) != 0)
+        return NULL;
+    long sz = ftell(f);
+    if (sz < 0 || fseek(f, 0, SEEK_SET) != 0)
+        return NULL;
+    unsigned char *b = malloc((size_t)sz + 1u);
+    if (b == NULL)
+        return NULL;
+    if (sz > 0 && fread(b, 1, (size_t)sz, f) != (size_t)sz) {
+        free(b);
+        return NULL;
+    }
+    *sz_out = (size_t)sz;
+    return b;
+}
+
+static void render_tile_max_and_time_max_override_log_scale_on_v1_and_v2(void)
+{
+    /* Build identical 64-point Beijing tile 10/843/388 (pixels with counts 1, 5, 18, 40) in:
+     *   (a) v1 .gpt, (b) untimed .gpt2, (c) timed .gpt2 (with 2 distinct buckets: 0 and 1). */
+    uint64_t codes[64];
+    uint16_t bkts[64];
+    size_t n = 0u;
+    static const struct {
+        uint32_t px, py;
+        unsigned cnt;
+    } spec[4] = {
+        {1u, 1u, 1u},
+        {20u, 30u, 5u},
+        {100u, 120u, 18u},
+        {240u, 250u, 40u},
+    };
+    for (size_t si = 0u; si < 4u; si++) {
+        for (unsigned k = 0u; k < spec[si].cnt; k++) {
+            codes[n] = beijing(spec[si].px, spec[si].py, k, 0u);
+            bkts[n] = (uint16_t)(k & 1u);
+            n++;
+        }
+    }
+    CHECK_EQ_U64(64u, n);
+    /* Sort by code (keep bucket aligned via simple insertion sort on 64 items). */
+    for (size_t i = 1u; i < n; i++) {
+        uint64_t c = codes[i];
+        uint16_t b = bkts[i];
+        size_t j = i;
+        while (j > 0u && codes[j - 1u] > c) {
+            codes[j] = codes[j - 1u];
+            bkts[j] = bkts[j - 1u];
+            j--;
+        }
+        codes[j] = c;
+        bkts[j] = b;
+    }
+
+    /* (a) v1 .gpt */
+    unsigned char v1_buf[BUILD_HEADER_SIZE + 8 * 64];
+    struct build_header vh;
+    memset(&vh, 0, sizeof vh);
+    vh.count = n;
+    vh.max_x = vh.max_y = vh.view_max_x = vh.view_max_y = UINT32_MAX;
+    for (unsigned z = 0u; z <= GEO_MAX_ZOOM; z++)
+        vh.max_pixel_count[z] = 40u;
+    build_encode_header(&vh, v1_buf);
+    for (size_t i = 0u; i < n; i++) {
+        for (int k = 0; k < 8; k++)
+            v1_buf[BUILD_HEADER_SIZE + 8u * i + (size_t)k] = (unsigned char)(codes[i] >> (8 * k));
+    }
+    struct tilefile tf_v1;
+    CHECK(tilefile_check(v1_buf, sizeof v1_buf, &tf_v1) == TILEFILE_OK);
+
+    /* (b) untimed .gpt2 */
+    FILE *fu = tmpfile();
+    CHECK(fu != NULL);
+    struct gpt2_writer *wu = NULL;
+    CHECK(gpt2_writer_start(fu, n, 0u, &wu) == BUILD_OK);
+    for (size_t i = 0u; i < n; i++)
+        CHECK(gpt2_writer_push(wu, codes[i]) == BUILD_OK);
+    CHECK(gpt2_writer_finish(wu, &vh) == BUILD_OK);
+    gpt2_writer_free(wu);
+    size_t u_sz = 0u;
+    unsigned char *u_buf = render_slurp(fu, &u_sz);
+    fclose(fu);
+    CHECK(u_buf != NULL);
+    struct tilefile tf_u;
+    CHECK(tilefile_check(u_buf, u_sz, &tf_u) == TILEFILE_OK);
+
+    /* (c) timed .gpt2 */
+    FILE *ft = tmpfile();
+    CHECK(ft != NULL);
+    struct wm_params wp = {1700000000, 1700000010, 1700000000, 10u, 1u, 1u};
+    struct wm_tmp_factory tmpf = {render_open_tmp_cb, NULL};
+    struct gpt2_writer *wt = NULL;
+    CHECK(gpt2_writer_start_timed(ft, n, 0u, &wp, &tmpf, 4u << 20, &wt) == BUILD_OK);
+    for (size_t i = 0u; i < n; i++)
+        CHECK(gpt2_writer_push_timed(wt, codes[i], bkts[i]) == BUILD_OK);
+    CHECK(gpt2_writer_finish(wt, &vh) == BUILD_OK);
+    gpt2_writer_free(wt);
+    size_t t_sz = 0u;
+    unsigned char *t_buf = render_slurp(ft, &t_sz);
+    fclose(ft);
+    CHECK(t_buf != NULL);
+    struct tilefile tf_t;
+    CHECK(tilefile_check(t_buf, t_sz, &tf_t) == TILEFILE_OK);
+
+    /* Check unfiltered render_tile_max across all 3 formats and multiple explicit max scales. */
+    const struct tilefile *tfs[3] = {&tf_v1, &tf_u, &tf_t};
+    static const uint64_t scales[] = {0u, 1u, 10u, 10000u, UINT64_MAX};
+    for (size_t fi = 0u; fi < 3u; fi++) {
+        uint64_t ref_pts = 0u;
+        CHECK(render_count_checked(tfs[fi], 10u, 843u, 388u, counts, &ref_pts) == RENDER_OK);
+        CHECK_EQ_U64(64u, ref_pts);
+        for (size_t si = 0u; si < sizeof scales / sizeof scales[0]; si++) {
+            uint64_t sc = scales[si];
+            unsigned char *got_png = NULL, *ref_png = NULL;
+            size_t got_sz = 0u, ref_sz = 0u;
+            uint64_t got_pts = 0u;
+            CHECK(render_tile_max(tfs[fi], 10u, 843u, 388u, sc, &got_png, &got_sz, &got_pts) == RENDER_OK);
+            CHECK_EQ_U64(64u, got_pts);
+            uint64_t eff_max = sc == 0u ? tfs[fi]->header.max_pixel_count[10] : sc;
+            CHECK(render_png(counts, eff_max, &ref_png, &ref_sz) == 0);
+            CHECK(got_sz == ref_sz && memcmp(got_png, ref_png, ref_sz) == 0);
+            verify_png_pixels(got_png, got_sz, counts, eff_max, 3, 0);
+            free(got_png);
+            free(ref_png);
+        }
+        /* Out-of-bounds tile rejected. */
+        unsigned char *bad = NULL;
+        size_t bad_sz = 0u;
+        uint64_t bad_pts = 0u;
+        CHECK(render_tile_max(tfs[fi], 10u, 1024u, 388u, 10u, &bad, &bad_sz, &bad_pts) == RENDER_BAD_TILE);
+    }
+
+    /* Check timed render_tile_time_max on bucket 0 only (counts: 1, 3, 9, 20 -> total 33). */
+    uint64_t t_counts[RENDER_PIXELS];
+    uint64_t t_ref_pts = 0u;
+    CHECK(render_count_checked_time(&tf_t, 10u, 843u, 388u, 1700000000, 1700000000, t_counts, &t_ref_pts) == RENDER_OK);
+    CHECK_EQ_U64(33u, t_ref_pts);
+    for (size_t si = 0u; si < sizeof scales / sizeof scales[0]; si++) {
+        uint64_t sc = scales[si];
+        unsigned char *got_png = NULL, *ref_png = NULL;
+        size_t got_sz = 0u, ref_sz = 0u;
+        uint64_t got_pts = 0u;
+        CHECK(render_tile_time_max(&tf_t, 10u, 843u, 388u, 1700000000, 1700000000, sc, &got_png, &got_sz, &got_pts) ==
+              RENDER_OK);
+        CHECK_EQ_U64(33u, got_pts);
+        uint64_t eff_max = sc == 0u ? tf_t.header.max_pixel_count[10] : sc;
+        CHECK(render_png(t_counts, eff_max, &ref_png, &ref_sz) == 0);
+        CHECK(got_sz == ref_sz && memcmp(got_png, ref_png, ref_sz) == 0);
+        verify_png_pixels(got_png, got_sz, t_counts, eff_max, 3, 0);
+        free(got_png);
+        free(ref_png);
+    }
+    /* render_tile_time_max on untimed .gpt2 or v1 .gpt -> RENDER_BAD_TILE. */
+    {
+        unsigned char *bad = NULL;
+        size_t bad_sz = 0u;
+        uint64_t bad_pts = 0u;
+        CHECK(render_tile_time_max(&tf_u, 10u, 843u, 388u, 0, 1, 10u, &bad, &bad_sz, &bad_pts) == RENDER_BAD_TILE);
+        CHECK(render_tile_time_max(&tf_v1, 10u, 843u, 388u, 0, 1, 10u, &bad, &bad_sz, &bad_pts) == RENDER_BAD_TILE);
+    }
+
+    tilefile_close(&tf_t);
+    tilefile_close(&tf_u);
+    tilefile_close(&tf_v1);
+    free(t_buf);
+    free(u_buf);
+}
+
 const struct check_case render_cases[] = {
     {"pixel_counts_of_a_hand_made_tile",
      "x/y swapped, a pixel off by one, the bottom row drawn at the top, or a point of the next tile drawn in this one",
@@ -715,5 +894,8 @@ const struct check_case render_cases[] = {
     {"render_abi_and_deflate_golden_bytes_determinism",
      "render_abi mismatch, wrong zlib level/strategy (Z_RLE vs Z_DEFAULT_STRATEGY), TLS deflateReset state leak across indexed/RGBA tiles, or golden PNG byte drift (step 27)",
      render_abi_and_deflate_golden_bytes_determinism},
+    {"render_tile_max_and_time_max_override_log_scale_on_v1_and_v2",
+     "render_tile_max or render_tile_time_max ignoring explicit ?max=N scale on v1 .gpt, untimed .gpt2, or timed .gpt2, or mishandling max=0/1/saturating/UINT64_MAX (step 28)",
+     render_tile_max_and_time_max_override_log_scale_on_v1_and_v2},
 };
 const size_t render_cases_count = sizeof render_cases / sizeof render_cases[0];

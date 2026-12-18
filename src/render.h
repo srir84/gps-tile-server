@@ -65,8 +65,9 @@ static inline int render_count_checked_time(const struct tilefile *tf, unsigned 
     return tilefile_tile_counts_time(tf, zoom, x, y, t0, t1, counts, points_out);
 }
 
-static inline int render_tile_time(const struct tilefile *tf, unsigned zoom, uint32_t x, uint32_t y,
-                                   int64_t t0, int64_t t1, unsigned char **png, size_t *size, uint64_t *points)
+static inline int render_tile_time_max(const struct tilefile *tf, unsigned zoom, uint32_t x, uint32_t y,
+                                       int64_t t0, int64_t t1, uint64_t max_override, unsigned char **png, size_t *size,
+                                       uint64_t *points)
 {
     if (tf == NULL || png == NULL || size == NULL || points == NULL || zoom > GEO_MAX_ZOOM ||
         ((uint64_t)x >> zoom) != 0u || ((uint64_t)y >> zoom) != 0u || !tilefile_has_time(tf))
@@ -76,7 +77,41 @@ static inline int render_tile_time(const struct tilefile *tf, unsigned zoom, uin
     if (counts == NULL)
         return RENDER_NO_MEMORY;
     int status = render_count_checked_time(tf, zoom, x, y, t0, t1, counts, points);
-    if (status == RENDER_OK && render_png(counts, tf->header.max_pixel_count[zoom], png, size) != 0)
+    uint64_t scale = max_override > 0u ? max_override : tf->header.max_pixel_count[zoom];
+    if (status == RENDER_OK && render_png(counts, scale, png, size) != 0)
+        status = RENDER_NO_MEMORY;
+    tilefile_counts_release(counts, owned);
+    return status;
+}
+
+static inline int render_tile_time(const struct tilefile *tf, unsigned zoom, uint32_t x, uint32_t y,
+                                   int64_t t0, int64_t t1, unsigned char **png, size_t *size, uint64_t *points)
+{
+    return render_tile_time_max(tf, zoom, x, y, t0, t1, 0u, png, size, points);
+}
+
+/* Explicit-max unfiltered tile render (Step 28, opt-in ?max=N). Uses tilefile_tile_counts_v2 on .gpt2
+ * and Step 4/12's render_count + render_png on v1 .gpt so Step 13's cross-build against Step 12's
+ * src/render.c (which lacks render_count_checked) keeps linking cleanly. */
+static inline int render_tile_max(const struct tilefile *tf, unsigned zoom, uint32_t x, uint32_t y,
+                                  uint64_t max_override, unsigned char **png, size_t *size, uint64_t *points)
+{
+    if (tf == NULL || png == NULL || size == NULL || points == NULL || zoom > GEO_MAX_ZOOM ||
+        ((uint64_t)x >> zoom) != 0u || ((uint64_t)y >> zoom) != 0u)
+        return RENDER_BAD_TILE;
+    if (max_override == 0u)
+        return render_tile(tf, zoom, x, y, png, size, points);
+    int owned = 0;
+    uint64_t *counts = tilefile_counts_acquire(&owned);
+    if (counts == NULL)
+        return RENDER_NO_MEMORY;
+    int status = RENDER_OK;
+    if (tf->format == TILEFILE_FORMAT_V2) {
+        status = tilefile_tile_counts_v2(tf, zoom, x, y, counts, points);
+    } else {
+        *points = render_count(tf, zoom, x, y, counts);
+    }
+    if (status == RENDER_OK && render_png(counts, max_override, png, size) != 0)
         status = RENDER_NO_MEMORY;
     tilefile_counts_release(counts, owned);
     return status;

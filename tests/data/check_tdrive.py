@@ -9,7 +9,10 @@ its 4 smaller tiles against a slow count over every point. Then `gpstiles render
 Prints SKIPPED and exits 0 when data/ is missing. Needs GPSTILES_BIN. Exit code 0 = every check passed."""
 import array
 import collections
+import datetime
+import http.client
 import importlib.util
+import json
 import os
 import pathlib
 import subprocess
@@ -33,6 +36,7 @@ def load(name):
 rules = load("import_rules")
 gpt = load("gpt_rules")
 tile = load("tile_rules")
+box_rules = load("box_rules")
 
 
 def fail(message):
@@ -81,6 +85,7 @@ def main():
                 fail(f"code {i} differs: gpstiles {a:#018x}, Python {b:#018x}")
         print(f"check-data: all {len(codes):,} codes in the .pts = the Python rules")
         check_build(pathlib.Path(tmp), pts, got)
+        check_timed_histogram(pathlib.Path(tmp), files)
 
 
 def check_build(tmp, pts, codes):
@@ -174,6 +179,125 @@ def check_render(path, codes, header):
         fail(f"render 11/1686/776: {len(wrong)} pixels differ from Python, first {wrong[:3]}")
     print(f"check-data: render 11/1686/776: {out}, all 65,536 pixels = Python's counts and colors "
           f"({len(counts):,} lit, densest pixel at zoom 11 = {max_count:,})")
+
+
+def check_timed_histogram(tmp, files):
+    """Independent raw-CSV Python oracle verifying /api/datasets/tdrive-timed/histogram (step 28, TESTING §9)."""
+    tpts = tmp / "tdrive-timed.pts"
+    tgpt2 = tmp / "tdrive-timed.gpt2"
+    gpstiles("import", "--time-col", "2", "--lon-col", "3", "--lat-col", "4", "-o", tpts, *files)
+    gpstiles("build", "-o", tgpt2, tpts)
+
+    boxes = [
+        ("world", -180.0, -85.0, 180.0, 85.0),
+        ("z12_view", 116.25, 39.85, 116.50, 40.00),
+        ("beijing_ring", 116.10, 39.70, 116.70, 40.15),
+    ]
+    wboxes = [(name, box_rules.world_x(w), box_rules.world_y(n), box_rules.world_x(e), box_rules.world_y(s))
+              for name, w, s, e, n in boxes]
+
+    proc = subprocess.Popen(
+        [os.environ["GPSTILES_BIN"], "serve", "--port", "0", str(tgpt2)],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+    )
+    try:
+        line = proc.stdout.readline().strip()
+        if not line.startswith("gpstiles serve: http://127.0.0.1:"):
+            fail(f"timed serve failed: {line!r}")
+        port = int(line.rsplit(":", 1)[1].rstrip("/"))
+
+        def get_json(path):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+            try:
+                conn.request("GET", path)
+                r = conn.getresponse()
+                body = r.read()
+                if r.status != 200:
+                    fail(f"GET {path} -> HTTP {r.status}: {body[:200]!r}")
+                return json.loads(body)
+            finally:
+                conn.close()
+
+        meta = get_json("/api/datasets/tdrive-timed")
+        t_epoch = meta["time"]["min"]
+        t_step = meta["time"]["step"]
+        wm_bits = meta["time"]["bits"]
+        max_bkt = (meta["time"]["max"] - t_epoch) // t_step
+        shifts = {64: wm_bits - min(6, wm_bits), 128: wm_bits - min(7, wm_bits), 256: wm_bits - min(8, wm_bits)}
+
+        # Independent raw-CSV pass over all 8,911 T-Drive files with cached YYYY-MM-DD epoch lookup.
+        day_cache = {}
+        raw_hists = {(name, rb): [0] * rb for name, *_ in wboxes for rb in (64, 128, 256)}
+        raw_totals = {name: 0 for name, *_ in wboxes}
+        imported = 0
+        min_ts, max_ts = None, None
+        max_lat = rules.MAX_LAT
+        for path in files:
+            with open(path, "rb") as f:
+                for raw_line in f:
+                    if raw_line.endswith(b"\n"):
+                        raw_line = raw_line[:-1]
+                    if raw_line.endswith(b"\r"):
+                        raw_line = raw_line[:-1]
+                    if not raw_line:
+                        continue
+                    parts = raw_line.split(b",")
+                    if len(parts) < 4:
+                        continue
+                    lon, lat = float(parts[2]), float(parts[3])
+                    if (lon == 0.0 and lat == 0.0) or not (-180.0 <= lon <= 180.0 and -max_lat <= lat <= max_lat):
+                        continue
+                    ts_b = parts[1]
+                    day_k = ts_b[:10]
+                    day_ep = day_cache.get(day_k)
+                    if day_ep is None:
+                        dt = datetime.datetime(int(day_k[0:4]), int(day_k[5:7]), int(day_k[8:10]),
+                                               tzinfo=datetime.timezone.utc)
+                        day_ep = int(dt.timestamp())
+                        day_cache[day_k] = day_ep
+                    ts = day_ep + int(ts_b[11:13]) * 3600 + int(ts_b[14:16]) * 60 + int(ts_b[17:19])
+                    if min_ts is None or ts < min_ts:
+                        min_ts = ts
+                    if max_ts is None or ts > max_ts:
+                        max_ts = ts
+                    imported += 1
+                    bkt = (ts - t_epoch) // t_step
+                    if bkt < 0 or bkt > max_bkt:
+                        fail(f"raw CSV bucket {bkt} outside [0, {max_bkt}]")
+                    wx = 0 if lon == 180.0 else box_rules.world_x(lon)
+                    wy = box_rules.world_y(lat)
+                    b64, b128, b256 = bkt >> shifts[64], bkt >> shifts[128], bkt >> shifts[256]
+                    for name, x0, y0, x1, y1 in wboxes:
+                        if x0 <= wx <= x1 and y0 <= wy <= y1:
+                            raw_totals[name] += 1
+                            raw_hists[(name, 64)][b64] += 1
+                            raw_hists[(name, 128)][b128] += 1
+                            raw_hists[(name, 256)][b256] += 1
+
+        if imported != 10064891 or min_ts != t_epoch or (max_ts - min_ts) // t_step != max_bkt:
+            fail(f"raw CSV time metadata mismatch: imported={imported}, min={min_ts}, max={max_ts}, meta={meta['time']}")
+
+        for name, w, s, e, n in boxes:
+            bstr = f"{w},{s},{e},{n}"
+            cnt_doc = get_json(f"/api/datasets/tdrive-timed/count?bbox={bstr}")
+            if cnt_doc["count"] != raw_totals[name]:
+                fail(f"/count {name}: got {cnt_doc['count']} != raw CSV {raw_totals[name]}")
+            for rb in (64, 128, 256):
+                hdoc = get_json(f"/api/datasets/tdrive-timed/histogram?bbox={bstr}&bins={rb}")
+                if hdoc["bins"] != rb or len(hdoc["counts"]) != rb:
+                    fail(f"/histogram {name} bins={rb}: wrong length {len(hdoc['counts'])}")
+                if hdoc["total"] != sum(hdoc["counts"]) or hdoc["total"] != raw_totals[name]:
+                    fail(f"/histogram {name} bins={rb}: total {hdoc['total']} != {raw_totals[name]}")
+                if hdoc["counts"] != raw_hists[(name, rb)]:
+                    fail(f"/histogram {name} bins={rb}: per-bin mismatch vs raw CSV")
+        print(f"check-data: timed /histogram: all 3 boxes x bins={{64,128,256}} match raw 8,911 T-Drive CSVs & /count ({imported:,} pts)")
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
 
 
 if __name__ == "__main__":

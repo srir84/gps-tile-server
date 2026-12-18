@@ -406,6 +406,9 @@ struct time_count_walk {
     struct area_iv_pool *pool;
     size_t len;
     uint64_t found;
+    uint64_t *hist_counts; /* non-NULL in histogram mode */
+    uint32_t hist_depth;
+    uint32_t hist_active;
     int failed;
     enum area_status err_status;
 };
@@ -430,6 +433,31 @@ static void flush_count_intervals(struct time_count_walk *w)
 {
     if (w->len == 0u || w->failed)
         return;
+    if (w->hist_counts != NULL) {
+        uint64_t batch[AREA_HIST_MAX_BINS];
+        const size_t nraw = (size_t)1u << w->hist_depth;
+        if (wm_histogram_many(w->wcur, w->pool->iv, w->len, w->hist_depth, batch) != 0) {
+            w->failed = 1;
+            w->err_status = area_err_from_wm(wm_cursor_error(w->wcur));
+            w->len = 0u;
+            return;
+        }
+        for (size_t j = w->hist_active; j < nraw; j++) {
+            if (batch[j] != 0u) {
+                w->failed = 1;
+                w->err_status = AREA_DATA_ERROR;
+                tilefile_record_error("area", "histogram point beyond max_bucket", (uint64_t)j, 1, 0);
+                w->len = 0u;
+                return;
+            }
+        }
+        for (size_t j = 0u; j < w->hist_active; j++) {
+            w->hist_counts[j] += batch[j];
+            w->found += batch[j];
+        }
+        w->len = 0u;
+        return;
+    }
     uint64_t batch_total = 0u;
     if (wm_range_count_total(w->wcur, w->pool->iv, w->len, w->flt.lo, w->flt.hi, &batch_total) != 0) {
         w->failed = 1;
@@ -649,6 +677,89 @@ int area_count_checked_time(const struct tilefile *tf, const struct area_box *bo
         return w.err_status;
     if (count_out != NULL)
         *count_out = w.found;
+    return AREA_OK;
+}
+
+int area_histogram_checked(const struct tilefile *tf, const struct area_box *box, uint32_t req_bins,
+                           struct area_histogram *out, struct area_stats *stats)
+{
+    if (stats != NULL)
+        memset(stats, 0, sizeof *stats);
+    if (out != NULL)
+        memset(out, 0, sizeof *out);
+    if (tf == NULL || box == NULL || out == NULL || !tilefile_has_time(tf))
+        return AREA_DATA_ERROR;
+    uint32_t req_levels;
+    if (req_bins == 64u)
+        req_levels = 6u;
+    else if (req_bins == 128u)
+        req_levels = 7u;
+    else if (req_bins == 256u)
+        req_levels = 8u;
+    else
+        return AREA_DATA_ERROR;
+
+    const struct wm_index *wm = tilefile_wm(tf);
+    const struct wm_params *p = wm_get_params(wm);
+    if (p == NULL || p->wm_bits == 0u || p->wm_bits > WM_MAX_BITS || p->t_step == 0u)
+        return AREA_DATA_ERROR;
+
+    uint32_t depth = req_levels < p->wm_bits ? req_levels : p->wm_bits;
+    uint32_t shift = p->wm_bits - depth;
+    uint32_t bin_buckets = UINT32_C(1) << shift;
+    uint32_t active_bins = (p->max_bucket >> shift) + 1u;
+    if (active_bins == 0u || active_bins > AREA_HIST_MAX_BINS)
+        return AREA_DATA_ERROR;
+
+    struct area_histogram res;
+    memset(&res, 0, sizeof res);
+    res.requested_bins = req_bins;
+    res.bins = req_bins;
+    res.active_bins = active_bins;
+    res.t_epoch = wm_time_min(p);
+    res.t_step = p->t_step;
+    res.t_max = wm_time_max(p);
+    res.max_bucket = p->max_bucket;
+    res.bin_buckets = bin_buckets;
+    res.bin_seconds = (uint64_t)bin_buckets * (uint64_t)p->t_step;
+
+    if (tf->header.count == 0u) {
+        memcpy(out, &res, sizeof *out);
+        return AREA_OK;
+    }
+
+    struct time_count_walk w;
+    memset(&w, 0, sizeof w);
+    w.cur = gpt2_cursor_acquire(tf->v2);
+    w.wcur = wm_cursor_acquire(wm);
+    w.pool = area_iv_acquire();
+    w.box = box;
+    w.sx0 = geo_code(box->x0, 0u);
+    w.sx1 = geo_code(box->x1, 0u);
+    w.sy0 = geo_code(0u, box->y0);
+    w.sy1 = geo_code(0u, box->y1);
+    w.stats = stats;
+    w.hist_counts = res.counts;
+    w.hist_depth = depth;
+    w.hist_active = active_bins;
+    if (w.cur == NULL || w.wcur == NULL || w.pool == NULL) {
+        area_iv_release(w.pool);
+        wm_cursor_release(w.wcur);
+        gpt2_cursor_release(w.cur);
+        tilefile_record_error("area", "out of memory allocating histogram state", 0, 0, ENOMEM);
+        return AREA_NO_MEMORY;
+    }
+
+    walk_timed_count(&w, 0, 0, 0, 0, 0, tf->header.count);
+    flush_count_intervals(&w);
+
+    area_iv_release(w.pool);
+    wm_cursor_release(w.wcur);
+    gpt2_cursor_release(w.cur);
+    if (w.failed)
+        return w.err_status;
+    res.total = w.found;
+    memcpy(out, &res, sizeof *out);
     return AREA_OK;
 }
 
