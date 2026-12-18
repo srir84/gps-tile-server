@@ -135,6 +135,18 @@ int wm_range_count(struct wm_cursor *c, uint64_t a, uint64_t b, uint32_t lo, uin
 int wm_range_count_many(struct wm_cursor *c, const struct wm_interval *iv, size_t k,
                         uint32_t lo, uint32_t hi, uint64_t *counts);
 
+/* Sum-only batched level-synchronous monotone BFS for k sorted, non-overlapping intervals iv[0..k).
+ * Merges touching intervals at every level as empty gaps collapse, writing total into *total_out. */
+int wm_range_count_total(struct wm_cursor *c, const struct wm_interval *iv, size_t k,
+                         uint32_t lo, uint32_t hi, uint64_t *total_out);
+
+/* Zero-copy batched level-synchronous monotone BFS for k contiguous touching intervals defined by
+ * k + 1 sorted endpoints pts[0..k] (0 <= pts[0] <= pts[1] <= ... <= pts[k] <= n): interval i is
+ * [pts[i], pts[i + 1]). Writes counts[0..k) and, if sum_out != NULL, the exact sum of counts[].
+ * Returns 0 or -1. */
+int wm_range_count_partition(struct wm_cursor *c, const uint64_t *pts, size_t k,
+                             uint32_t lo, uint32_t hi, uint64_t *counts, uint64_t *sum_out);
+
 /* Recovers bucket[pos] for a single position pos < n. Returns 0 or -1 on error. */
 int wm_access(struct wm_cursor *c, uint64_t pos, uint16_t *bucket_out);
 

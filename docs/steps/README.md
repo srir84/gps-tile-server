@@ -33,6 +33,7 @@ gpstiles is being built in small, reviewed steps across seven stages (v1 in stag
 | | [23](step-23.md) | Dockerized 2 GiB / 4 GiB benchmark suite (`bench/`) vs ClickHouse, PostGIS, `datamaps`, and v1; updated `README.md`; `v1.0.0` release |
 | 7 · world-class hardening | [24](step-24.md) | Reconciled `origin/main` (2-parent merge preserving `v1.0.0`), cross-platform CI + `make tsan`, x86-64 runtime `popcnt`, `--version`, async 5xx logging, UI `.gpt2` badge, 2M timed `make demo` |
 | | [25](step-25.md) | 16-shard refcounted CLOCK checked-data cache (`--cache-mib 64`), partial 64-key `for64_lower_bound`, persistent TLS worker cursors, single-pass open + sparse-file streaming pre-validation, `--explain` / `count --bbox` |
+| | [26](step-26.md) | Sub-5 ms spatio-temporal engine: level-synchronous empty-dropping batched WM (`wm_range_count_{many,total,partition}`), two-phase coalesced timed `/count` (`wm_extracts=0`), pyramid-prefix-sum adaptive timed tile render (`v1.0.0` byte-identical PNG), 9/9 wins over ClickHouse & PostGIS (0.12–0.79 ms) |
 
 ## Where the evidence is
 

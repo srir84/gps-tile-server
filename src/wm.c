@@ -124,6 +124,79 @@ __attribute__((target("popcnt"))) static uint64_t rank1_in_line_hw(const struct 
     return r;
 }
 
+/* Evaluates sorted positions pos[i..limit) lying inside a single decoded chunk [chk_lo_bit, chk_hi_bit)
+ * using hardware POPCNT and a per-line 7-word prefix sum, stopping at the first position >= chk_hi_bit
+ * (returned in *end_out) so warm cache hits avoid a separate chunk-boundary pre-scan pass. */
+__attribute__((target("popcnt"))) static int eval_chunk_ranks_hw(const struct wm_line *restrict lines,
+                                                                 uint64_t chk_lo_bit, uint64_t chk_hi_bit,
+                                                                 uint64_t wm_n, uint64_t ones, uint64_t zeros_d,
+                                                                 const uint64_t *restrict pos, size_t i, size_t limit,
+                                                                 uint64_t *restrict out_r1, uint64_t *ranks_done_io,
+                                                                 size_t *end_out)
+{
+    uint64_t line_lo = 0u, line_hi = 0u;
+    const struct wm_line *cur_L = NULL;
+    uint64_t wpfx[7] = {0};
+    uint64_t prev_p = UINT64_MAX;
+    uint64_t prev_r1 = i > 0u ? out_r1[i - 1u] : 0u;
+    uint64_t dups = 0u;
+    size_t k = i;
+    for (; k < limit; k++) {
+        uint64_t p = pos[k];
+        if (p >= chk_hi_bit)
+            break;
+        if (k > i) {
+            if (p == prev_p) {
+                out_r1[k] = prev_r1;
+                dups++;
+                continue;
+            }
+            if ((p < prev_p) | (p > wm_n)) {
+                *ranks_done_io += (uint64_t)(k - i) - dups;
+                return -1;
+            }
+        } else if (p > wm_n) {
+            return -1;
+        }
+        if (p >= line_hi) {
+            uint32_t rem = (uint32_t)(p - chk_lo_bit);
+            uint32_t ln_rel = rem / WM_LINE_BITS;
+            cur_L = &lines[ln_rel];
+            line_lo = chk_lo_bit + (uint64_t)ln_rel * WM_LINE_BITS;
+            line_hi = line_lo + WM_LINE_BITS;
+            uint64_t acc = cur_L->prefix1;
+            wpfx[0] = acc;
+            acc += (uint64_t)__builtin_popcountll(cur_L->w[0]);
+            wpfx[1] = acc;
+            acc += (uint64_t)__builtin_popcountll(cur_L->w[1]);
+            wpfx[2] = acc;
+            acc += (uint64_t)__builtin_popcountll(cur_L->w[2]);
+            wpfx[3] = acc;
+            acc += (uint64_t)__builtin_popcountll(cur_L->w[3]);
+            wpfx[4] = acc;
+            acc += (uint64_t)__builtin_popcountll(cur_L->w[4]);
+            wpfx[5] = acc;
+            acc += (uint64_t)__builtin_popcountll(cur_L->w[5]);
+            wpfx[6] = acc;
+        }
+        unsigned off = (unsigned)(p - line_lo);
+        unsigned wi = off >> 6;
+        unsigned bi = off & 63u;
+        uint64_t r1 = wpfx[wi] + (uint64_t)__builtin_popcountll(cur_L->w[wi] & ((UINT64_C(1) << bi) - 1u));
+        if ((r1 > p) | (r1 > ones) | (p - r1 > zeros_d) | (r1 < prev_r1)) {
+            *ranks_done_io += (uint64_t)(k - i + 1u) - dups;
+            return -1;
+        }
+        out_r1[k] = r1;
+        prev_p = p;
+        prev_r1 = r1;
+    }
+    *ranks_done_io += (uint64_t)(k - i) - dups;
+    if (end_out != NULL)
+        *end_out = k;
+    return 0;
+}
+
 int wm_has_hw_popcnt(void)
 {
     return wm_x86_popcnt_supported();
@@ -976,8 +1049,6 @@ static int wm_read_src(const struct wm_index *wm, unsigned char *dst, size_t len
     return 0;
 }
 
-/* Decodes one 64-byte LE wm_line, enforces all structural anti-underflow invariants, and
- * optionally returns the line's exact 1-bit popcount in *pc_out. */
 static uint64_t line_popcount7(const uint64_t w[7])
 {
     uint64_t pc = 0;
@@ -995,6 +1066,8 @@ static uint64_t line_popcount7(const uint64_t w[7])
     return pc;
 }
 
+/* Decodes one 64-byte LE wm_line, enforces all structural anti-underflow invariants, and
+ * optionally returns the line's exact 1-bit popcount in *pc_out. */
 static int decode_and_check_line_pc(const struct wm_index *wm, unsigned d, uint64_t line_idx,
                                     const unsigned char raw[WM_LINE_BYTES], struct wm_line *out,
                                     uint64_t *pc_out)
@@ -1067,6 +1140,86 @@ static uint64_t rank1_in_line(const struct wm_line *L, unsigned off_in_line)
         r += popcount64(L->w[wi] & ((UINT64_C(1) << bi) - 1u));
     return r;
 #endif
+}
+
+static int eval_chunk_ranks_base(const struct wm_line *restrict lines, uint64_t chk_lo_bit, uint64_t chk_hi_bit,
+                                 uint64_t wm_n, uint64_t ones, uint64_t zeros_d, const uint64_t *restrict pos, size_t i,
+                                 size_t limit, uint64_t *restrict out_r1, uint64_t *ranks_done_io, size_t *end_out)
+{
+    uint64_t line_lo = 0u, line_hi = 0u;
+    const struct wm_line *cur_L = NULL;
+    uint64_t wpfx[7] = {0};
+    uint64_t prev_p = UINT64_MAX;
+    uint64_t prev_r1 = i > 0u ? out_r1[i - 1u] : 0u;
+    uint64_t dups = 0u;
+    size_t k = i;
+    for (; k < limit; k++) {
+        uint64_t p = pos[k];
+        if (p >= chk_hi_bit)
+            break;
+        if (k > i) {
+            if (p == prev_p) {
+                out_r1[k] = prev_r1;
+                dups++;
+                continue;
+            }
+            if ((p < prev_p) | (p > wm_n)) {
+                *ranks_done_io += (uint64_t)(k - i) - dups;
+                return -1;
+            }
+        } else if (p > wm_n) {
+            return -1;
+        }
+        if (p >= line_hi) {
+            uint32_t rem = (uint32_t)(p - chk_lo_bit);
+            uint32_t ln_rel = rem / WM_LINE_BITS;
+            cur_L = &lines[ln_rel];
+            line_lo = chk_lo_bit + (uint64_t)ln_rel * WM_LINE_BITS;
+            line_hi = line_lo + WM_LINE_BITS;
+            uint64_t acc = cur_L->prefix1;
+            wpfx[0] = acc;
+            acc += popcount64(cur_L->w[0]);
+            wpfx[1] = acc;
+            acc += popcount64(cur_L->w[1]);
+            wpfx[2] = acc;
+            acc += popcount64(cur_L->w[2]);
+            wpfx[3] = acc;
+            acc += popcount64(cur_L->w[3]);
+            wpfx[4] = acc;
+            acc += popcount64(cur_L->w[4]);
+            wpfx[5] = acc;
+            acc += popcount64(cur_L->w[5]);
+            wpfx[6] = acc;
+        }
+        unsigned off = (unsigned)(p - line_lo);
+        unsigned wi = off >> 6;
+        unsigned bi = off & 63u;
+        uint64_t r1 = wpfx[wi] + popcount64(cur_L->w[wi] & ((UINT64_C(1) << bi) - 1u));
+        if ((r1 > p) | (r1 > ones) | (p - r1 > zeros_d) | (r1 < prev_r1)) {
+            *ranks_done_io += (uint64_t)(k - i + 1u) - dups;
+            return -1;
+        }
+        out_r1[k] = r1;
+        prev_p = p;
+        prev_r1 = r1;
+    }
+    *ranks_done_io += (uint64_t)(k - i) - dups;
+    if (end_out != NULL)
+        *end_out = k;
+    return 0;
+}
+
+static inline int eval_chunk_ranks(const struct wm_line *lines, uint64_t chk_lo_bit, uint64_t chk_hi_bit,
+                                   uint64_t wm_n, uint64_t ones, uint64_t zeros_d, const uint64_t *pos, size_t i,
+                                   size_t limit, uint64_t *out_r1, uint64_t *ranks_done_io, size_t *end_out)
+{
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__POPCNT__)
+    if (wm_x86_popcnt_supported())
+        return eval_chunk_ranks_hw(lines, chk_lo_bit, chk_hi_bit, wm_n, ones, zeros_d, pos, i, limit, out_r1,
+                                   ranks_done_io, end_out);
+#endif
+    return eval_chunk_ranks_base(lines, chk_lo_bit, chk_hi_bit, wm_n, ones, zeros_d, pos, i, limit, out_r1,
+                                 ranks_done_io, end_out);
 }
 
 enum tilefile_status wm_open(int fd, const unsigned char *buf, uint64_t file_size, uint64_t n,
@@ -1420,16 +1573,30 @@ const struct wm_params *wm_get_params(const struct wm_index *wm)
  * ============================================================================ */
 
 #define WM_LEVEL_PIN_MIN_CACHE (8u * 1024u * 1024u)
+#define WM_CURSOR_RETAIN_IV_CAP 65536u
+#define WM_CURSOR_RETAIN_U_CAP 262144u
 
 struct wm_cursor {
     const struct wm_index *wm;
     unsigned char *io; /* 64-byte aligned WM_IO_MAX bytes on heap */
+    /* Extraction scratch (lazily allocated up to WM_EXTRACT_MAX only when wm_extract runs). */
     uint64_t *pos_a;
     uint64_t *pos_b;
     uint64_t *ranks;
-    uint64_t *comb_pos;   /* 2 * cap for true level-synchronous dual-path BFS */
-    uint64_t *comb_ranks; /* 2 * cap */
     size_t cap;
+    /* Empty-dropping batched range-count scratch (active intervals per branch + deduped endpoints). */
+    struct wm_interval *iv_a;
+    struct wm_interval *iv_b;
+    uint32_t *orig_a;
+    uint32_t *orig_b;
+    size_t iv_cap;
+    size_t orig_cap;
+    uint64_t *part_a;
+    uint64_t *part_b;
+    size_t part_cap;
+    uint64_t *u_pos;
+    uint64_t *u_r1;
+    size_t u_cap;
     enum wm_err err;
     int sys_errno;
     uint64_t io_reads;
@@ -1526,6 +1693,30 @@ struct wm_cursor *wm_cursor_new(const struct wm_index *wm)
     return wm_cursor_alloc_internal(wm, 1);
 }
 
+static void wm_cursor_free_batch_bufs(struct wm_cursor *c)
+{
+    free(c->iv_a);
+    free(c->iv_b);
+    free(c->orig_a);
+    free(c->orig_b);
+    free(c->part_a);
+    free(c->part_b);
+    free(c->u_pos);
+    free(c->u_r1);
+    c->iv_a = NULL;
+    c->iv_b = NULL;
+    c->orig_a = NULL;
+    c->orig_b = NULL;
+    c->part_a = NULL;
+    c->part_b = NULL;
+    c->u_pos = NULL;
+    c->u_r1 = NULL;
+    c->iv_cap = 0u;
+    c->orig_cap = 0u;
+    c->part_cap = 0u;
+    c->u_cap = 0u;
+}
+
 void wm_cursor_free(struct wm_cursor *c)
 {
     if (c == NULL)
@@ -1535,8 +1726,7 @@ void wm_cursor_free(struct wm_cursor *c)
     free(c->pos_a);
     free(c->pos_b);
     free(c->ranks);
-    free(c->comb_pos);
-    free(c->comb_ranks);
+    wm_cursor_free_batch_bufs(c);
     free(c);
 }
 
@@ -1578,6 +1768,9 @@ void wm_cursor_release(struct wm_cursor *c)
         return;
     wm_cursor_unpin_all(c);
     if (c->tls_pooled) {
+        if (c->iv_cap > WM_CURSOR_RETAIN_IV_CAP || c->part_cap > WM_CURSOR_RETAIN_IV_CAP + 1u ||
+            c->u_cap > WM_CURSOR_RETAIN_U_CAP)
+            wm_cursor_free_batch_bufs(c);
         c->wm = NULL;
         c->in_use = 0;
         return;
@@ -1643,35 +1836,138 @@ static int ensure_cursor_cap(struct wm_cursor *c, size_t need)
 {
     if (need <= c->cap)
         return 0;
-    if (need > SIZE_MAX / (2u * sizeof(uint64_t))) {
+    if (need > SIZE_MAX / sizeof(uint64_t)) {
         wm_set_err(c, WM_E_NOMEM, 0);
         return -1;
     }
     uint64_t *na = malloc(need * sizeof *na);
     uint64_t *nb = malloc(need * sizeof *nb);
     uint64_t *nr = malloc(need * sizeof *nr);
-    uint64_t *ncp = malloc(2u * need * sizeof *ncp);
-    uint64_t *ncr = malloc(2u * need * sizeof *ncr);
-    if (na == NULL || nb == NULL || nr == NULL || ncp == NULL || ncr == NULL) {
+    if (na == NULL || nb == NULL || nr == NULL) {
         free(na);
         free(nb);
         free(nr);
-        free(ncp);
-        free(ncr);
         wm_set_err(c, WM_E_NOMEM, 0);
         return -1;
     }
     free(c->pos_a);
     free(c->pos_b);
     free(c->ranks);
-    free(c->comb_pos);
-    free(c->comb_ranks);
     c->pos_a = na;
     c->pos_b = nb;
     c->ranks = nr;
-    c->comb_pos = ncp;
-    c->comb_ranks = ncr;
     c->cap = need;
+    return 0;
+}
+
+static int ensure_iv_cap(struct wm_cursor *c, size_t need, int need_orig)
+{
+    if (need > c->iv_cap) {
+        if (need > SIZE_MAX / sizeof(struct wm_interval)) {
+            wm_set_err(c, WM_E_NOMEM, 0);
+            return -1;
+        }
+        struct wm_interval *na = malloc(need * sizeof *na);
+        struct wm_interval *nb = malloc(need * sizeof *nb);
+        if (na == NULL || nb == NULL) {
+            free(na);
+            free(nb);
+            wm_set_err(c, WM_E_NOMEM, 0);
+            return -1;
+        }
+        free(c->iv_a);
+        free(c->iv_b);
+        c->iv_a = na;
+        c->iv_b = nb;
+        c->iv_cap = need;
+    }
+    if (need_orig && need > c->orig_cap) {
+        if (need > SIZE_MAX / sizeof(uint32_t)) {
+            wm_set_err(c, WM_E_NOMEM, 0);
+            return -1;
+        }
+        uint32_t *oa = malloc(need * sizeof *oa);
+        uint32_t *ob = malloc(need * sizeof *ob);
+        if (oa == NULL || ob == NULL) {
+            free(oa);
+            free(ob);
+            wm_set_err(c, WM_E_NOMEM, 0);
+            return -1;
+        }
+        free(c->orig_a);
+        free(c->orig_b);
+        c->orig_a = oa;
+        c->orig_b = ob;
+        c->orig_cap = need;
+    }
+    return 0;
+}
+
+static int ensure_part_cap(struct wm_cursor *c, size_t k)
+{
+    if (k > SIZE_MAX - 1u || (k + 1u) > SIZE_MAX / sizeof(uint64_t)) {
+        wm_set_err(c, WM_E_NOMEM, 0);
+        return -1;
+    }
+    size_t need_p = k + 1u;
+    if (need_p > c->part_cap) {
+        uint64_t *pa = malloc(need_p * sizeof *pa);
+        uint64_t *pb = malloc(need_p * sizeof *pb);
+        if (pa == NULL || pb == NULL) {
+            free(pa);
+            free(pb);
+            wm_set_err(c, WM_E_NOMEM, 0);
+            return -1;
+        }
+        free(c->part_a);
+        free(c->part_b);
+        c->part_a = pa;
+        c->part_b = pb;
+        c->part_cap = need_p;
+    }
+    if (k > c->orig_cap) {
+        if (k > SIZE_MAX / sizeof(uint32_t)) {
+            wm_set_err(c, WM_E_NOMEM, 0);
+            return -1;
+        }
+        uint32_t *oa = malloc(k * sizeof *oa);
+        uint32_t *ob = malloc(k * sizeof *ob);
+        if (oa == NULL || ob == NULL) {
+            free(oa);
+            free(ob);
+            wm_set_err(c, WM_E_NOMEM, 0);
+            return -1;
+        }
+        free(c->orig_a);
+        free(c->orig_b);
+        c->orig_a = oa;
+        c->orig_b = ob;
+        c->orig_cap = k;
+    }
+    return 0;
+}
+
+static int ensure_u_cap(struct wm_cursor *c, size_t need)
+{
+    if (need <= c->u_cap)
+        return 0;
+    if (need > SIZE_MAX / sizeof(uint64_t)) {
+        wm_set_err(c, WM_E_NOMEM, 0);
+        return -1;
+    }
+    uint64_t *np = malloc(need * sizeof *np);
+    uint64_t *nr = malloc(need * sizeof *nr);
+    if (np == NULL || nr == NULL) {
+        free(np);
+        free(nr);
+        wm_set_err(c, WM_E_NOMEM, 0);
+        return -1;
+    }
+    free(c->u_pos);
+    free(c->u_r1);
+    c->u_pos = np;
+    c->u_r1 = nr;
+    c->u_cap = need;
     return 0;
 }
 
@@ -1871,18 +2167,6 @@ static int level_rank1_sorted(struct wm_cursor *c, unsigned d, const uint64_t *p
             uint64_t chk = pos[i] / chk_span;
             uint64_t chk_lo_bit = chk * chk_span;
             uint64_t chk_hi_bit = chk_lo_bit + chk_span;
-            size_t chunk_end = i + 1u;
-            while (chunk_end < m) {
-                uint64_t pj = pos[chunk_end];
-                if (pj > wm->n || pj < pos[chunk_end - 1u]) {
-                    blkcache_release(prefetched);
-                    wm_set_err(c, WM_E_CORRUPT, 0);
-                    return -1;
-                }
-                if (pj >= chk_hi_bit)
-                    break;
-                chunk_end++;
-            }
 
             struct blkcache_entry *local_pin = NULL;
             if (use_lpin) {
@@ -1894,23 +2178,12 @@ static int level_rank1_sorted(struct wm_cursor *c, unsigned d, const uint64_t *p
             if (local_pin != NULL) {
                 tilefile_explain_inc_cache_hits(1u);
                 const struct wm_line *lines = (const struct wm_line *)blkcache_data(local_pin);
-                for (size_t k = i; k < chunk_end; k++) {
-                    uint64_t p = pos[k];
-                    if (k > i && p == pos[k - 1u]) {
-                        out_r1[k] = out_r1[k - 1u];
-                        continue;
-                    }
-                    uint32_t rem = (uint32_t)(p - chk_lo_bit);
-                    uint32_t ln_rel = rem / WM_LINE_BITS;
-                    unsigned off = (unsigned)(rem - ln_rel * WM_LINE_BITS);
-                    uint64_t r1 = rank1_in_line(&lines[ln_rel], off);
-                    ranks_done++;
-                    if (r1 > p || r1 > ones || p - r1 > wm->zeros[d] || (k > 0u && r1 < out_r1[k - 1u])) {
-                        blkcache_release(prefetched);
-                        wm_set_err(c, WM_E_CORRUPT, 0);
-                        return -1;
-                    }
-                    out_r1[k] = r1;
+                size_t chunk_end = i;
+                if (eval_chunk_ranks(lines, chk_lo_bit, chk_hi_bit, wm->n, ones, wm->zeros[d], pos, i, m, out_r1,
+                                     &ranks_done, &chunk_end) != 0) {
+                    blkcache_release(prefetched);
+                    wm_set_err(c, WM_E_CORRUPT, 0);
+                    return -1;
                 }
                 i = chunk_end;
                 continue;
@@ -1927,24 +2200,13 @@ static int level_rank1_sorted(struct wm_cursor *c, unsigned d, const uint64_t *p
             if (ent != NULL) {
                 tilefile_explain_inc_cache_hits(1u);
                 const struct wm_line *lines = (const struct wm_line *)blkcache_data(ent);
-                for (size_t k = i; k < chunk_end; k++) {
-                    uint64_t p = pos[k];
-                    if (k > i && p == pos[k - 1u]) {
-                        out_r1[k] = out_r1[k - 1u];
-                        continue;
-                    }
-                    uint32_t rem = (uint32_t)(p - chk_lo_bit);
-                    uint32_t ln_rel = rem / WM_LINE_BITS;
-                    unsigned off = (unsigned)(rem - ln_rel * WM_LINE_BITS);
-                    uint64_t r1 = rank1_in_line(&lines[ln_rel], off);
-                    ranks_done++;
-                    if (r1 > p || r1 > ones || p - r1 > wm->zeros[d] || (k > 0u && r1 < out_r1[k - 1u])) {
-                        blkcache_release(ent);
-                        blkcache_release(prefetched);
-                        wm_set_err(c, WM_E_CORRUPT, 0);
-                        return -1;
-                    }
-                    out_r1[k] = r1;
+                size_t chunk_end = i;
+                if (eval_chunk_ranks(lines, chk_lo_bit, chk_hi_bit, wm->n, ones, wm->zeros[d], pos, i, m, out_r1,
+                                     &ranks_done, &chunk_end) != 0) {
+                    blkcache_release(ent);
+                    blkcache_release(prefetched);
+                    wm_set_err(c, WM_E_CORRUPT, 0);
+                    return -1;
                 }
                 if (use_lpin) {
                     unsigned slot = c->lvl_pin_next[d] & 1u;
@@ -1959,7 +2221,19 @@ static int level_rank1_sorted(struct wm_cursor *c, unsigned d, const uint64_t *p
                 continue;
             }
 
-            /* Cache miss: coalesce contiguous missing chunks within WM_GAP_LINES and <= WM_IO_MAX. */
+            /* Cache miss: scan to chunk_end, then coalesce contiguous missing chunks within WM_GAP_LINES. */
+            size_t chunk_end = i + 1u;
+            while (chunk_end < m) {
+                uint64_t pj = pos[chunk_end];
+                if (pj > wm->n || pj < pos[chunk_end - 1u]) {
+                    blkcache_release(prefetched);
+                    wm_set_err(c, WM_E_CORRUPT, 0);
+                    return -1;
+                }
+                if (pj >= chk_hi_bit)
+                    break;
+                chunk_end++;
+            }
             uint64_t chk_lo = chk;
             uint64_t chk_hi = chk;
             uint64_t batch_hi = (pos[chunk_end - 1u] / WM_LINE_BITS) + 1u;
@@ -2046,20 +2320,16 @@ static int level_rank1_sorted(struct wm_cursor *c, unsigned d, const uint64_t *p
                     blkcache_release(prefetched);
                     return -1;
                 }
-                while (k < j && (pos[k] / WM_LINE_BITS) < cl1) {
-                    uint64_t p = pos[k];
-                    uint64_t ln = p / WM_LINE_BITS;
-                    unsigned off = (unsigned)(p - ln * WM_LINE_BITS);
-                    uint64_t r1 = rank1_in_line(&lines[ln - cl0], off);
-                    ranks_done++;
-                    if (r1 > p || r1 > ones || p - r1 > wm->zeros[d] || (k > 0u && r1 < out_r1[k - 1u])) {
+                if (k < j && (pos[k] / WM_LINE_BITS) < cl1) {
+                    size_t k_end = k;
+                    if (eval_chunk_ranks(lines, cl0 * WM_LINE_BITS, cl1 * WM_LINE_BITS, wm->n, ones, wm->zeros[d], pos,
+                                         k, j, out_r1, &ranks_done, &k_end) != 0) {
                         blkcache_release(ce);
                         blkcache_release(prefetched);
                         wm_set_err(c, WM_E_CORRUPT, 0);
                         return -1;
                     }
-                    out_r1[k] = r1;
-                    k++;
+                    k = k_end;
                 }
                 int admitted = 0;
                 (void)blkcache_put(wm->cache, wm_cache_key(wm, d, cidx), ce, 0, &admitted);
@@ -2089,6 +2359,7 @@ static int level_rank1_sorted(struct wm_cursor *c, unsigned d, const uint64_t *p
         return 0;
     }
 
+    uint64_t uncached_ranks = 0u;
     size_t i = 0;
     while (i < m) {
         if (pos[i] > wm->n) {
@@ -2126,6 +2397,10 @@ static int level_rank1_sorted(struct wm_cursor *c, unsigned d, const uint64_t *p
         struct wm_line line;
         for (size_t k = i; k < j; k++) {
             uint64_t p = pos[k];
+            if (k > i && p == pos[k - 1u]) {
+                out_r1[k] = out_r1[k - 1u];
+                continue;
+            }
             uint64_t ln = p / WM_LINE_BITS;
             unsigned off = (unsigned)(p - ln * WM_LINE_BITS);
             if (ln != cached_ln) {
@@ -2136,11 +2411,12 @@ static int level_rank1_sorted(struct wm_cursor *c, unsigned d, const uint64_t *p
                 cached_ln = ln;
             }
             uint64_t r1 = rank1_in_line(&line, off);
+            uncached_ranks++;
             if (r1 > p || r1 > ones || p - r1 > wm->zeros[d]) {
                 wm_set_err(c, WM_E_CORRUPT, 0);
                 return -1;
             }
-            if (k > i && r1 < out_r1[k - 1u]) {
+            if (k > 0u && r1 < out_r1[k - 1u]) {
                 wm_set_err(c, WM_E_CORRUPT, 0);
                 return -1;
             }
@@ -2148,71 +2424,168 @@ static int level_rank1_sorted(struct wm_cursor *c, unsigned d, const uint64_t *p
         }
         i = j;
     }
-    tilefile_explain_inc_ranks((uint64_t)m);
+    tilefile_explain_inc_ranks(uncached_ranks);
     return 0;
 }
 
-/* Walks levels [start_d .. wm_bits) for a single bound `bound` on sorted endpoint pairs in
- * `pts[0..2k)`. When bit == 1, adds/subtracts rank0(b) - rank0(a) into counts[0..k). */
-static int bfs_one_path(struct wm_cursor *c, uint64_t *pts, size_t k, uint32_t bound, unsigned start_d,
-                        int sign, uint64_t *counts)
+/* Deepest level d in [0, wm_bits - 1] where bound has bit 1, or -1 if bound == 0.
+ * Levels strictly below this index have bit == 0 and never modify counts. */
+static int last_one_level(uint32_t bound, unsigned wm_bits)
+{
+    for (int d = (int)wm_bits - 1; d >= 0; d--) {
+        if (((bound >> (wm_bits - 1u - (unsigned)d)) & 1u) != 0u)
+            return d;
+    }
+    return -1;
+}
+
+/* Appends sorted non-empty intervals iv[0..n) into strictly increasing u_pos[*nu_io..),
+ * deduplicating touching boundaries (including across a prior branch's trailing endpoint).
+ * Sets *start_ui_out to the u_pos index of iv[0].a for O(1) rank replay. */
+static void pack_branch_endpoints(const struct wm_interval *iv, size_t n, uint64_t *u_pos, size_t *nu_io,
+                                  size_t *start_ui_out)
+{
+    size_t nu = *nu_io;
+    if (nu > 0u && u_pos[nu - 1u] == iv[0].a) {
+        *start_ui_out = nu - 1u;
+    } else {
+        *start_ui_out = nu;
+        u_pos[nu++] = iv[0].a;
+    }
+    u_pos[nu++] = iv[0].b;
+    uint64_t prev_b = iv[0].b;
+    for (size_t i = 1u; i < n; i++) {
+        uint64_t a = iv[i].a, b = iv[i].b;
+        if (a != prev_b)
+            u_pos[nu++] = a;
+        u_pos[nu++] = b;
+        prev_b = b;
+    }
+    *nu_io = nu;
+}
+
+/* Fused single-pass rank replay, count update (sign = +1 / -1 / 0), monotonicity verification,
+ * empty-interval dropping (na == nb), and touching-interval coalescing (when orig == NULL). */
+static int update_branch(struct wm_cursor *c, struct wm_interval *iv, uint32_t *orig, size_t n,
+                         const uint64_t *u_r1, size_t start_ui, uint64_t z, unsigned bit, int sign,
+                         int keep_next, uint64_t *counts, uint64_t *total_out, size_t *out_n)
+{
+    const uint64_t limit_n = c->wm->n;
+    size_t ui = start_ui;
+    size_t wn = 0u;
+    uint64_t prev_b = 0u;
+    uint64_t prev_mapped = 0u;
+    for (size_t i = 0u; i < n; i++) {
+        uint64_t a = iv[i].a, b = iv[i].b;
+        uint64_t r1a;
+        if (i == 0u) {
+            r1a = u_r1[ui];
+        } else {
+            if (a != prev_b)
+                ui++;
+            r1a = u_r1[ui];
+        }
+        ui++;
+        uint64_t r1b = u_r1[ui];
+        prev_b = b;
+
+        uint64_t r0a = a - r1a, r0b = b - r1b;
+        if (r0b < r0a || r1b < r1a) {
+            wm_set_err(c, WM_E_CORRUPT, 0);
+            return -1;
+        }
+        uint64_t na, nb;
+        if (bit == 1u) {
+            if (sign != 0) {
+                uint64_t add0 = r0b - r0a;
+                if (counts != NULL) {
+                    uint32_t idx = orig[i];
+                    if (sign > 0) {
+                        counts[idx] += add0;
+                    } else {
+                        if (add0 > counts[idx]) {
+                            wm_set_err(c, WM_E_CORRUPT, 0);
+                            return -1;
+                        }
+                        counts[idx] -= add0;
+                    }
+                } else {
+                    if (sign > 0) {
+                        *total_out += add0;
+                    } else {
+                        if (add0 > *total_out) {
+                            wm_set_err(c, WM_E_CORRUPT, 0);
+                            return -1;
+                        }
+                        *total_out -= add0;
+                    }
+                }
+            }
+            na = z + r1a;
+            nb = z + r1b;
+        } else {
+            na = r0a;
+            nb = r0b;
+        }
+        if (na > nb || nb > limit_n || (i > 0u && na < prev_mapped)) {
+            wm_set_err(c, WM_E_CORRUPT, 0);
+            return -1;
+        }
+        prev_mapped = nb;
+        if (keep_next && na < nb) {
+            if (orig == NULL && wn > 0u && iv[wn - 1u].b == na) {
+                iv[wn - 1u].b = nb;
+            } else {
+                iv[wn] = (struct wm_interval){na, nb};
+                if (orig != NULL)
+                    orig[wn] = orig[i];
+                wn++;
+            }
+        }
+    }
+    *out_n = wn;
+    return 0;
+}
+
+/* Walks levels [start_d .. last_d] for a single bound `bound` on active intervals iv[0..n),
+ * dropping collapsed intervals at every level and stopping at last_d (trailing-zero skip). */
+static int bfs_one_branch(struct wm_cursor *c, struct wm_interval *iv, uint32_t *orig, size_t n,
+                          uint32_t bound, unsigned start_d, unsigned last_d, int sign, uint64_t *counts,
+                          uint64_t *total_out)
 {
     const struct wm_index *wm = c->wm;
-    size_t m = 2u * k;
-    for (unsigned d = start_d; d < wm->params.wm_bits; d++) {
-        if (level_rank1_sorted(c, d, pts, m, c->ranks) != 0)
+    for (unsigned d = start_d; d <= last_d && n > 0u; d++) {
+        if (ensure_u_cap(c, 2u * n) != 0)
             return -1;
-        uint64_t z = wm->zeros[d];
+        size_t nu = 0u, ui = 0u;
+        pack_branch_endpoints(iv, n, c->u_pos, &nu, &ui);
+        if (level_rank1_sorted(c, d, c->u_pos, nu, c->u_r1) != 0)
+            return -1;
         unsigned bit = (bound >> (wm->params.wm_bits - 1u - d)) & 1u;
-        if (bit == 1u) {
-            for (size_t i = 0; i < k; i++) {
-                uint64_t a = pts[2u * i], b = pts[2u * i + 1u];
-                uint64_t r1a = c->ranks[2u * i], r1b = c->ranks[2u * i + 1u];
-                uint64_t r0a = a - r1a, r0b = b - r1b;
-                if (r0b < r0a || r1b < r1a) {
-                    wm_set_err(c, WM_E_CORRUPT, 0);
-                    return -1;
-                }
-                uint64_t add0 = r0b - r0a;
-                if (sign > 0)
-                    counts[i] += add0;
-                else {
-                    if (add0 > counts[i]) {
-                        wm_set_err(c, WM_E_CORRUPT, 0);
-                        return -1;
-                    }
-                    counts[i] -= add0;
-                }
-                pts[2u * i] = z + r1a;
-                pts[2u * i + 1u] = z + r1b;
-            }
-        } else {
-            for (size_t i = 0; i < m; i++)
-                pts[i] = pts[i] - c->ranks[i];
-        }
-        /* Post-mapping monotonicity check catches crafted inter-line prefix1 regressions. */
-        for (size_t i = 1u; i < m; i++) {
-            if (pts[i] < pts[i - 1u] || pts[i] > wm->n) {
-                wm_set_err(c, WM_E_CORRUPT, 0);
-                return -1;
-            }
-        }
+        int keep = d < last_d;
+        size_t next_n = 0u;
+        if (update_branch(c, iv, orig, n, c->u_r1, ui, wm->zeros[d], bit, sign, keep, counts, total_out,
+                          &next_n) != 0)
+            return -1;
+        n = next_n;
     }
     return 0;
 }
 
-int wm_range_count_many(struct wm_cursor *c, const struct wm_interval *iv, size_t k,
-                        uint32_t lo, uint32_t hi, uint64_t *counts)
+static int wm_range_count_core(struct wm_cursor *c, const struct wm_interval *iv, size_t k, uint32_t lo,
+                               uint32_t hi, uint64_t *counts, uint64_t *total_out)
 {
-    if (c == NULL || counts == NULL || (k > 0u && iv == NULL)) {
+    if (c == NULL || (counts == NULL) == (total_out == NULL) || (k > 0u && iv == NULL)) {
         if (c != NULL)
             wm_set_err(c, WM_E_ARG, 0);
         return -1;
     }
+    if (total_out != NULL)
+        *total_out = 0u;
     if (k == 0u)
         return 0;
     const struct wm_index *wm = c->wm;
-    for (size_t i = 0; i < k; i++) {
+    for (size_t i = 0u; i < k; i++) {
         if (iv[i].a > iv[i].b || iv[i].b > wm->n || (i > 0u && iv[i].a < iv[i - 1u].b)) {
             wm_set_err(c, WM_E_ARG, 0);
             return -1;
@@ -2222,169 +2595,718 @@ int wm_range_count_many(struct wm_cursor *c, const struct wm_interval *iv, size_
 
     uint32_t max_val = UINT32_C(1) << wm->params.wm_bits;
     if (lo > hi || lo >= max_val) {
-        memset(counts, 0, k * sizeof *counts);
+        if (counts != NULL)
+            memset(counts, 0, k * sizeof *counts);
         return 0;
     }
     uint32_t hi_excl = hi >= max_val - 1u ? max_val : hi + 1u;
 
     /* Fast path 1: full range [0, max_val) -> interval lengths directly. */
     if (lo == 0u && hi_excl == max_val) {
-        for (size_t i = 0; i < k; i++)
-            counts[i] = iv[i].b - iv[i].a;
+        if (counts != NULL) {
+            for (size_t i = 0u; i < k; i++)
+                counts[i] = iv[i].b - iv[i].a;
+        } else {
+            uint64_t sum = 0u;
+            for (size_t i = 0u; i < k; i++)
+                sum += iv[i].b - iv[i].a;
+            *total_out = sum;
+        }
         return 0;
     }
 
-    size_t m = 2u * k;
-    if (ensure_cursor_cap(c, m) != 0)
+    if (counts != NULL) {
+        if (k > UINT32_MAX) {
+            wm_set_err(c, WM_E_NOMEM, 0);
+            return -1;
+        }
+        memset(counts, 0, k * sizeof *counts);
+    }
+
+    if (ensure_iv_cap(c, k, counts != NULL) != 0)
         return -1;
+
+    /* Load non-empty intervals into iv_b[0..nb), coalescing touching intervals in sum-only mode. */
+    size_t nb = 0u;
+    for (size_t i = 0u; i < k; i++) {
+        uint64_t a = iv[i].a, b = iv[i].b;
+        if (a == b)
+            continue;
+        if (counts == NULL && nb > 0u && c->iv_b[nb - 1u].b == a) {
+            c->iv_b[nb - 1u].b = b;
+        } else {
+            c->iv_b[nb] = (struct wm_interval){a, b};
+            if (counts != NULL)
+                c->orig_b[nb] = (uint32_t)i;
+            nb++;
+        }
+    }
+    if (nb == 0u)
+        return 0;
+
+    uint32_t *ob = counts != NULL ? c->orig_b : NULL;
+    uint32_t *oa = counts != NULL ? c->orig_a : NULL;
 
     /* Fast path 2: [0, hi_excl) -> single path less(hi_excl). */
     if (lo == 0u) {
-        for (size_t i = 0; i < k; i++) {
-            c->pos_b[2u * i] = iv[i].a;
-            c->pos_b[2u * i + 1u] = iv[i].b;
-            counts[i] = 0u;
-        }
-        return bfs_one_path(c, c->pos_b, k, hi_excl, 0u, +1, counts);
+        int last_hi = last_one_level(hi_excl, wm->params.wm_bits);
+        if (last_hi < 0)
+            return 0;
+        return bfs_one_branch(c, c->iv_b, ob, nb, hi_excl, 0u, (unsigned)last_hi, +1, counts, total_out);
     }
 
     /* Fast path 3: [lo, max_val) -> (b - a) - less(lo). */
     if (hi_excl == max_val) {
-        for (size_t i = 0; i < k; i++) {
-            c->pos_a[2u * i] = iv[i].a;
-            c->pos_a[2u * i + 1u] = iv[i].b;
-            counts[i] = iv[i].b - iv[i].a;
+        if (counts != NULL) {
+            for (size_t i = 0u; i < nb; i++)
+                counts[ob[i]] = c->iv_b[i].b - c->iv_b[i].a;
+        } else {
+            uint64_t sum = 0u;
+            for (size_t i = 0u; i < nb; i++)
+                sum += c->iv_b[i].b - c->iv_b[i].a;
+            *total_out = sum;
         }
-        return bfs_one_path(c, c->pos_a, k, lo, 0u, -1, counts);
+        int last_lo = last_one_level(lo, wm->params.wm_bits);
+        if (last_lo < 0)
+            return 0;
+        return bfs_one_branch(c, c->iv_b, ob, nb, lo, 0u, (unsigned)last_lo, -1, counts, total_out);
     }
 
-    /* General case: shared-prefix dual-path BFS (lo < hi_excl < max_val). */
-    for (size_t i = 0; i < k; i++) {
-        c->pos_b[2u * i] = iv[i].a;
-        c->pos_b[2u * i + 1u] = iv[i].b;
-        counts[i] = 0u;
+    /* General case: shared-prefix dual-path BFS (0 < lo < hi_excl < max_val). */
+    uint32_t diff = lo ^ hi_excl;
+    unsigned lcp = 0u;
+    while (lcp < wm->params.wm_bits && ((diff >> (wm->params.wm_bits - 1u - lcp)) & 1u) == 0u)
+        lcp++;
+    int last_lo = last_one_level(lo, wm->params.wm_bits);
+    int last_hi = last_one_level(hi_excl, wm->params.wm_bits);
+
+    for (unsigned d = 0u; d < lcp && nb > 0u; d++) {
+        if (ensure_u_cap(c, 2u * nb) != 0)
+            return -1;
+        size_t nu = 0u, ui = 0u;
+        pack_branch_endpoints(c->iv_b, nb, c->u_pos, &nu, &ui);
+        if (level_rank1_sorted(c, d, c->u_pos, nu, c->u_r1) != 0)
+            return -1;
+        unsigned bit = (lo >> (wm->params.wm_bits - 1u - d)) & 1u;
+        size_t next_nb = 0u;
+        if (update_branch(c, c->iv_b, ob, nb, c->u_r1, ui, wm->zeros[d], bit, 0, 1, counts, total_out,
+                          &next_nb) != 0)
+            return -1;
+        nb = next_nb;
+    }
+    if (nb == 0u)
+        return 0;
+
+    /* Split level d = lcp: lo has bit 0, hi_excl has bit 1 -> ONE rank1 feeds both branches! */
+    if (ensure_u_cap(c, 2u * nb) != 0)
+        return -1;
+    size_t split_nu = 0u, split_ui = 0u;
+    pack_branch_endpoints(c->iv_b, nb, c->u_pos, &split_nu, &split_ui);
+    if (level_rank1_sorted(c, lcp, c->u_pos, split_nu, c->u_r1) != 0)
+        return -1;
+
+    uint64_t z = wm->zeros[lcp];
+    int want_a = last_lo > (int)lcp;
+    int want_b = last_hi > (int)lcp;
+    size_t na = 0u, new_nb = 0u;
+    size_t ui = split_ui;
+    uint64_t prev_b = 0u;
+    uint64_t prev_r0 = 0u, prev_r1 = 0u;
+    for (size_t i = 0u; i < nb; i++) {
+        uint64_t a = c->iv_b[i].a, b = c->iv_b[i].b;
+        uint64_t r1a;
+        if (i == 0u) {
+            r1a = c->u_r1[ui];
+        } else {
+            if (a != prev_b)
+                ui++;
+            r1a = c->u_r1[ui];
+        }
+        ui++;
+        uint64_t r1b = c->u_r1[ui];
+        prev_b = b;
+
+        uint64_t r0a = a - r1a, r0b = b - r1b;
+        if (r0b < r0a || r1b < r1a || r0b > z || z + r1b > wm->n ||
+            (i > 0u && (r0a < prev_r0 || r1a < prev_r1))) {
+            wm_set_err(c, WM_E_CORRUPT, 0);
+            return -1;
+        }
+        prev_r0 = r0b;
+        prev_r1 = r1b;
+
+        uint64_t add0 = r0b - r0a;
+        if (counts != NULL)
+            counts[ob[i]] = add0;
+        else
+            *total_out += add0;
+
+        if (want_a && r0a < r0b) {
+            if (oa == NULL && na > 0u && c->iv_a[na - 1u].b == r0a) {
+                c->iv_a[na - 1u].b = r0b;
+            } else {
+                c->iv_a[na] = (struct wm_interval){r0a, r0b};
+                if (oa != NULL)
+                    oa[na] = ob[i];
+                na++;
+            }
+        }
+        if (want_b && r1a < r1b) {
+            uint64_t b0 = z + r1a, b1 = z + r1b;
+            if (ob == NULL && new_nb > 0u && c->iv_b[new_nb - 1u].b == b0) {
+                c->iv_b[new_nb - 1u].b = b1;
+            } else {
+                c->iv_b[new_nb] = (struct wm_interval){b0, b1};
+                if (ob != NULL)
+                    ob[new_nb] = ob[i];
+                new_nb++;
+            }
+        }
+    }
+    nb = new_nb;
+
+    int max_last = last_lo > last_hi ? last_lo : last_hi;
+    for (unsigned d = lcp + 1u; (int)d <= max_last; d++) {
+        if ((int)d > last_lo)
+            na = 0u;
+        if ((int)d > last_hi)
+            nb = 0u;
+        if (na == 0u && nb == 0u)
+            break;
+
+        if (ensure_u_cap(c, 2u * (na + nb)) != 0)
+            return -1;
+        size_t nu = 0u, ui_a = 0u, ui_b = 0u;
+        if (na > 0u && nb > 0u) {
+            int a_first = c->iv_a[na - 1u].b <= c->iv_b[0].a;
+            if (!a_first && c->iv_b[nb - 1u].b > c->iv_a[0].a) {
+                wm_set_err(c, WM_E_CORRUPT, 0);
+                return -1;
+            }
+            if (a_first) {
+                pack_branch_endpoints(c->iv_a, na, c->u_pos, &nu, &ui_a);
+                pack_branch_endpoints(c->iv_b, nb, c->u_pos, &nu, &ui_b);
+            } else {
+                pack_branch_endpoints(c->iv_b, nb, c->u_pos, &nu, &ui_b);
+                pack_branch_endpoints(c->iv_a, na, c->u_pos, &nu, &ui_a);
+            }
+        } else if (na > 0u) {
+            pack_branch_endpoints(c->iv_a, na, c->u_pos, &nu, &ui_a);
+        } else {
+            pack_branch_endpoints(c->iv_b, nb, c->u_pos, &nu, &ui_b);
+        }
+
+        if (level_rank1_sorted(c, d, c->u_pos, nu, c->u_r1) != 0)
+            return -1;
+        uint64_t zd = wm->zeros[d];
+
+        /* Update upper-bound branch (+1) first, then lower-bound branch (-1) so underflow checks stay exact. */
+        if (nb > 0u) {
+            unsigned bit_b = (hi_excl >> (wm->params.wm_bits - 1u - d)) & 1u;
+            size_t next_nb = 0u;
+            if (update_branch(c, c->iv_b, ob, nb, c->u_r1, ui_b, zd, bit_b, +1, (int)d < last_hi, counts,
+                              total_out, &next_nb) != 0)
+                return -1;
+            nb = next_nb;
+        }
+        if (na > 0u) {
+            unsigned bit_a = (lo >> (wm->params.wm_bits - 1u - d)) & 1u;
+            size_t next_na = 0u;
+            if (update_branch(c, c->iv_a, oa, na, c->u_r1, ui_a, zd, bit_a, -1, (int)d < last_lo, counts,
+                              total_out, &next_na) != 0)
+                return -1;
+            na = next_na;
+        }
+    }
+    return 0;
+}
+
+int wm_range_count_many(struct wm_cursor *c, const struct wm_interval *iv, size_t k,
+                        uint32_t lo, uint32_t hi, uint64_t *counts)
+{
+    return wm_range_count_core(c, iv, k, lo, hi, counts, NULL);
+}
+
+int wm_range_count_total(struct wm_cursor *c, const struct wm_interval *iv, size_t k,
+                         uint32_t lo, uint32_t hi, uint64_t *total_out)
+{
+    return wm_range_count_core(c, iv, k, lo, hi, NULL, total_out);
+}
+
+/* Fused single-pass update & branchless compaction for a contiguous partition pos[0..n] (n + 1
+ * strictly increasing endpoints). Hoists bit/sign/keep_next outside the inner loop and uses
+ * branchless wn += (nb > prev_m) to eliminate 50/50 survival mispredictions as slices collapse. */
+static int update_partition(struct wm_cursor *c, uint64_t *restrict pos, uint32_t *restrict orig, size_t n,
+                            const uint64_t *restrict r1, uint64_t z, unsigned bit, int sign,
+                            int keep_next, uint64_t *restrict counts, uint64_t *restrict sum_io, size_t *out_n)
+{
+    const uint64_t limit_n = c->wm->n;
+    uint64_t a = pos[0], r1a = r1[0];
+    uint64_t r0a = a - r1a;
+    size_t wn = 0u;
+
+    if (bit == 0u) {
+        if (r0a > limit_n) {
+            wm_set_err(c, WM_E_CORRUPT, 0);
+            return -1;
+        }
+        for (size_t i = 0u; i < n; i++) {
+            uint64_t b = pos[i + 1u];
+            uint64_t r1b = r1[i + 1u];
+            uint64_t r0b = b - r1b;
+            if ((r0b < r0a) | (r1b < r1a) | (r0b > limit_n)) {
+                wm_set_err(c, WM_E_CORRUPT, 0);
+                return -1;
+            }
+            if (keep_next) {
+                pos[wn] = r0a;
+                orig[wn] = orig[i];
+                wn += (size_t)(r0b > r0a);
+            }
+            r1a = r1b;
+            r0a = r0b;
+        }
+        if (keep_next && wn > 0u)
+            pos[wn] = r0a;
+        *out_n = wn;
+        return 0;
+    }
+
+    uint64_t prev_m = z + r1a;
+    if (prev_m > limit_n) {
+        wm_set_err(c, WM_E_CORRUPT, 0);
+        return -1;
+    }
+    if (sign == 0) {
+        for (size_t i = 0u; i < n; i++) {
+            uint64_t b = pos[i + 1u];
+            uint64_t r1b = r1[i + 1u];
+            uint64_t r0b = b - r1b;
+            uint64_t nb = z + r1b;
+            if ((r0b < r0a) | (r1b < r1a) | (nb > limit_n)) {
+                wm_set_err(c, WM_E_CORRUPT, 0);
+                return -1;
+            }
+            if (keep_next) {
+                pos[wn] = prev_m;
+                orig[wn] = orig[i];
+                wn += (size_t)(nb > prev_m);
+            }
+            prev_m = nb;
+            r1a = r1b;
+            r0a = r0b;
+        }
+    } else if (sign > 0) {
+        uint64_t acc = *sum_io;
+        if (keep_next) {
+            for (size_t i = 0u; i < n; i++) {
+                uint64_t b = pos[i + 1u];
+                uint64_t r1b = r1[i + 1u];
+                uint64_t r0b = b - r1b;
+                uint64_t nb = z + r1b;
+                if ((r0b < r0a) | (r1b < r1a) | (nb > limit_n)) {
+                    wm_set_err(c, WM_E_CORRUPT, 0);
+                    return -1;
+                }
+                uint64_t add0 = r0b - r0a;
+                uint32_t idx = orig[i];
+                counts[idx] += add0;
+                acc += add0;
+                pos[wn] = prev_m;
+                orig[wn] = idx;
+                wn += (size_t)(nb > prev_m);
+                prev_m = nb;
+                r1a = r1b;
+                r0a = r0b;
+            }
+        } else {
+            for (size_t i = 0u; i < n; i++) {
+                uint64_t b = pos[i + 1u];
+                uint64_t r1b = r1[i + 1u];
+                uint64_t r0b = b - r1b;
+                if ((r0b < r0a) | (r1b < r1a) | (z + r1b > limit_n)) {
+                    wm_set_err(c, WM_E_CORRUPT, 0);
+                    return -1;
+                }
+                uint64_t add0 = r0b - r0a;
+                counts[orig[i]] += add0;
+                acc += add0;
+                r1a = r1b;
+                r0a = r0b;
+            }
+        }
+        *sum_io = acc;
+    } else {
+        uint64_t acc = *sum_io;
+        if (keep_next) {
+            for (size_t i = 0u; i < n; i++) {
+                uint64_t b = pos[i + 1u];
+                uint64_t r1b = r1[i + 1u];
+                uint64_t r0b = b - r1b;
+                uint64_t nb = z + r1b;
+                if ((r0b < r0a) | (r1b < r1a) | (nb > limit_n)) {
+                    wm_set_err(c, WM_E_CORRUPT, 0);
+                    return -1;
+                }
+                uint64_t add0 = r0b - r0a;
+                uint32_t idx = orig[i];
+                if (add0 > counts[idx] || add0 > acc) {
+                    wm_set_err(c, WM_E_CORRUPT, 0);
+                    return -1;
+                }
+                counts[idx] -= add0;
+                acc -= add0;
+                pos[wn] = prev_m;
+                orig[wn] = idx;
+                wn += (size_t)(nb > prev_m);
+                prev_m = nb;
+                r1a = r1b;
+                r0a = r0b;
+            }
+        } else {
+            for (size_t i = 0u; i < n; i++) {
+                uint64_t b = pos[i + 1u];
+                uint64_t r1b = r1[i + 1u];
+                uint64_t r0b = b - r1b;
+                if ((r0b < r0a) | (r1b < r1a) | (z + r1b > limit_n)) {
+                    wm_set_err(c, WM_E_CORRUPT, 0);
+                    return -1;
+                }
+                uint64_t add0 = r0b - r0a;
+                uint32_t idx = orig[i];
+                if (add0 > counts[idx] || add0 > acc) {
+                    wm_set_err(c, WM_E_CORRUPT, 0);
+                    return -1;
+                }
+                counts[idx] -= add0;
+                acc -= add0;
+                r1a = r1b;
+                r0a = r0b;
+            }
+        }
+        *sum_io = acc;
+    }
+    if (keep_next && wn > 0u)
+        pos[wn] = prev_m;
+    *out_n = wn;
+    return 0;
+}
+
+static int bfs_one_partition(struct wm_cursor *c, uint64_t *pos, uint32_t *orig, size_t n,
+                             uint32_t bound, unsigned start_d, unsigned last_d, int sign,
+                             uint64_t *counts, uint64_t *sum_io)
+{
+    const struct wm_index *wm = c->wm;
+    for (unsigned d = start_d; d <= last_d && n > 0u; d++) {
+        if (ensure_u_cap(c, n + 1u) != 0)
+            return -1;
+        if (level_rank1_sorted(c, d, pos, n + 1u, c->u_r1) != 0)
+            return -1;
+        unsigned bit = (bound >> (wm->params.wm_bits - 1u - d)) & 1u;
+        size_t next_n = 0u;
+        if (update_partition(c, pos, orig, n, c->u_r1, wm->zeros[d], bit, sign, d < last_d, counts, sum_io,
+                             &next_n) != 0)
+            return -1;
+        n = next_n;
+    }
+    return 0;
+}
+
+int wm_range_count_partition(struct wm_cursor *c, const uint64_t *pts, size_t k,
+                             uint32_t lo, uint32_t hi, uint64_t *counts, uint64_t *sum_out)
+{
+    if (sum_out != NULL)
+        *sum_out = 0u;
+    if (c == NULL || counts == NULL || (k > 0u && pts == NULL)) {
+        if (c != NULL)
+            wm_set_err(c, WM_E_ARG, 0);
+        return -1;
+    }
+    if (k == 0u)
+        return 0;
+    const struct wm_index *wm = c->wm;
+    if (pts[0] > wm->n) {
+        wm_set_err(c, WM_E_ARG, 0);
+        return -1;
+    }
+    tilefile_explain_inc_intervals((uint64_t)k);
+
+    uint32_t max_val = UINT32_C(1) << wm->params.wm_bits;
+    if (lo > hi || lo >= max_val) {
+        for (size_t i = 0u; i < k; i++) {
+            if (pts[i + 1u] < pts[i] || pts[i + 1u] > wm->n) {
+                wm_set_err(c, WM_E_ARG, 0);
+                return -1;
+            }
+        }
+        memset(counts, 0, k * sizeof *counts);
+        return 0;
+    }
+    uint32_t hi_excl = hi >= max_val - 1u ? max_val : hi + 1u;
+
+    if (lo == 0u && hi_excl == max_val) {
+        uint64_t acc = 0u;
+        for (size_t i = 0u; i < k; i++) {
+            if (pts[i + 1u] < pts[i] || pts[i + 1u] > wm->n) {
+                wm_set_err(c, WM_E_ARG, 0);
+                return -1;
+            }
+            uint64_t len = pts[i + 1u] - pts[i];
+            counts[i] = len;
+            acc += len;
+        }
+        if (sum_out != NULL)
+            *sum_out = acc;
+        return 0;
+    }
+    if (k > UINT32_MAX) {
+        wm_set_err(c, WM_E_NOMEM, 0);
+        return -1;
+    }
+    if (ensure_part_cap(c, k) != 0)
+        return -1;
+
+    /* Validate monotonicity and compact any empty pts[i] == pts[i + 1] in a single pass. */
+    size_t nb = 0u;
+    uint64_t prev_p = pts[0];
+    for (size_t i = 0u; i < k; i++) {
+        uint64_t nxt = pts[i + 1u];
+        if (nxt < prev_p || nxt > wm->n) {
+            wm_set_err(c, WM_E_ARG, 0);
+            return -1;
+        }
+        if (nxt > prev_p) {
+            c->part_b[nb] = prev_p;
+            c->orig_b[nb] = (uint32_t)i;
+            nb++;
+        }
+        prev_p = nxt;
+    }
+    memset(counts, 0, k * sizeof *counts);
+    if (nb == 0u)
+        return 0;
+    c->part_b[nb] = prev_p;
+
+    uint64_t total_sum = 0u;
+    if (lo == 0u) {
+        int last_hi = last_one_level(hi_excl, wm->params.wm_bits);
+        if (last_hi < 0)
+            return 0;
+        if (bfs_one_partition(c, c->part_b, c->orig_b, nb, hi_excl, 0u, (unsigned)last_hi, +1, counts,
+                              &total_sum) != 0)
+            return -1;
+        if (sum_out != NULL)
+            *sum_out = total_sum;
+        return 0;
+    }
+    if (hi_excl == max_val) {
+        for (size_t i = 0u; i < nb; i++) {
+            uint64_t len = c->part_b[i + 1u] - c->part_b[i];
+            counts[c->orig_b[i]] = len;
+            total_sum += len;
+        }
+        int last_lo = last_one_level(lo, wm->params.wm_bits);
+        if (last_lo >= 0 &&
+            bfs_one_partition(c, c->part_b, c->orig_b, nb, lo, 0u, (unsigned)last_lo, -1, counts, &total_sum) != 0)
+            return -1;
+        if (sum_out != NULL)
+            *sum_out = total_sum;
+        return 0;
     }
 
     uint32_t diff = lo ^ hi_excl;
     unsigned lcp = 0u;
     while (lcp < wm->params.wm_bits && ((diff >> (wm->params.wm_bits - 1u - lcp)) & 1u) == 0u)
         lcp++;
+    int last_lo = last_one_level(lo, wm->params.wm_bits);
+    int last_hi = last_one_level(hi_excl, wm->params.wm_bits);
 
-    for (unsigned d = 0u; d < lcp; d++) {
-        if (level_rank1_sorted(c, d, c->pos_b, m, c->ranks) != 0)
+    for (unsigned d = 0u; d < lcp && nb > 0u; d++) {
+        if (ensure_u_cap(c, nb + 1u) != 0)
             return -1;
-        uint64_t z = wm->zeros[d];
+        if (level_rank1_sorted(c, d, c->part_b, nb + 1u, c->u_r1) != 0)
+            return -1;
         unsigned bit = (lo >> (wm->params.wm_bits - 1u - d)) & 1u;
-        if (bit == 1u) {
-            for (size_t i = 0; i < m; i++)
-                c->pos_b[i] = z + c->ranks[i];
-        } else {
-            for (size_t i = 0; i < m; i++)
-                c->pos_b[i] = c->pos_b[i] - c->ranks[i];
-        }
-        for (size_t i = 1u; i < m; i++) {
-            if (c->pos_b[i] < c->pos_b[i - 1u] || c->pos_b[i] > wm->n) {
-                wm_set_err(c, WM_E_CORRUPT, 0);
-                return -1;
-            }
-        }
+        size_t next_nb = 0u;
+        if (update_partition(c, c->part_b, c->orig_b, nb, c->u_r1, wm->zeros[d], bit, 0, 1, counts, &total_sum,
+                             &next_nb) != 0)
+            return -1;
+        nb = next_nb;
     }
+    if (nb == 0u)
+        return 0;
 
-    /* Split level d = lcp: lo has bit 0, hi_excl has bit 1 -> ONE rank1 feeds both branches! */
-    if (level_rank1_sorted(c, lcp, c->pos_b, m, c->ranks) != 0)
+    /* Split level d = lcp: ONE level_rank1_sorted directly on part_b[0..nb] feeds both branches. */
+    if (ensure_u_cap(c, nb + 1u) != 0)
+        return -1;
+    if (level_rank1_sorted(c, lcp, c->part_b, nb + 1u, c->u_r1) != 0)
         return -1;
     uint64_t z = wm->zeros[lcp];
-    for (size_t i = 0; i < k; i++) {
-        uint64_t a = c->pos_b[2u * i], b = c->pos_b[2u * i + 1u];
-        uint64_t r1a = c->ranks[2u * i], r1b = c->ranks[2u * i + 1u];
-        uint64_t r0a = a - r1a, r0b = b - r1b;
-        if (r0b < r0a || r1b < r1a) {
+    int want_a = last_lo > (int)lcp;
+    int want_b = last_hi > (int)lcp;
+    uint64_t a0 = c->part_b[0], r1a = c->u_r1[0];
+    uint64_t r0a = a0 - r1a;
+    if (r0a > z || z + r1a > wm->n) {
+        wm_set_err(c, WM_E_CORRUPT, 0);
+        return -1;
+    }
+    size_t na = 0u, new_nb = 0u;
+    for (size_t i = 0u; i < nb; i++) {
+        uint64_t b0 = c->part_b[i + 1u];
+        uint64_t r1b = c->u_r1[i + 1u];
+        uint64_t r0b = b0 - r1b;
+        if ((r0b < r0a) | (r1b < r1a) | (r0b > z) | (z + r1b > wm->n)) {
             wm_set_err(c, WM_E_CORRUPT, 0);
             return -1;
         }
-        counts[i] = r0b - r0a;
-        c->pos_a[2u * i] = r0a;
-        c->pos_a[2u * i + 1u] = r0b;
-        c->pos_b[2u * i] = z + r1a;
-        c->pos_b[2u * i + 1u] = z + r1b;
-    }
-    for (size_t i = 1u; i < m; i++) {
-        if (c->pos_a[i] < c->pos_a[i - 1u] || c->pos_a[i] > wm->n ||
-            c->pos_b[i] < c->pos_b[i - 1u] || c->pos_b[i] > wm->n) {
-            wm_set_err(c, WM_E_CORRUPT, 0);
-            return -1;
+        uint64_t add0 = r0b - r0a;
+        uint32_t idx = c->orig_b[i];
+        counts[idx] = add0;
+        total_sum += add0;
+        if (want_a) {
+            c->part_a[na] = r0a;
+            c->orig_a[na] = idx;
+            na += (size_t)(r0b > r0a);
         }
+        if (want_b) {
+            c->part_b[new_nb] = z + r1a;
+            c->orig_b[new_nb] = idx;
+            new_nb += (size_t)(r1b > r1a);
+        }
+        r0a = r0b;
+        r1a = r1b;
     }
+    if (want_a && na > 0u)
+        c->part_a[na] = r0a;
+    if (want_b && new_nb > 0u)
+        c->part_b[new_nb] = z + r1a;
+    nb = new_nb;
 
-    /* True level-synchronous traversal after divergence: advance BOTH lo (pos_a) and hi_excl (pos_b)
-     * in one pass per level d = lcp+1 .. wm_bits-1, coalescing reads across both non-overlapping
-     * endpoint sets in a single level_rank1_sorted() call per level. */
-    for (unsigned d = lcp + 1u; d < wm->params.wm_bits; d++) {
-        int a_first = c->pos_a[m - 1u] <= c->pos_b[0];
-        if (!a_first && c->pos_b[m - 1u] > c->pos_a[0]) {
-            wm_set_err(c, WM_E_CORRUPT, 0);
-            return -1;
-        }
-        if (a_first) {
-            memcpy(c->comb_pos, c->pos_a, m * sizeof(uint64_t));
-            memcpy(c->comb_pos + m, c->pos_b, m * sizeof(uint64_t));
-        } else {
-            memcpy(c->comb_pos, c->pos_b, m * sizeof(uint64_t));
-            memcpy(c->comb_pos + m, c->pos_a, m * sizeof(uint64_t));
-        }
-        if (level_rank1_sorted(c, d, c->comb_pos, 2u * m, c->comb_ranks) != 0)
-            return -1;
-        const uint64_t *ra = a_first ? c->comb_ranks : c->comb_ranks + m;
-        const uint64_t *rb = a_first ? c->comb_ranks + m : c->comb_ranks;
+    int max_last = last_lo > last_hi ? last_lo : last_hi;
+    for (unsigned d = lcp + 1u; (int)d <= max_last; d++) {
+        if ((int)d > last_lo)
+            na = 0u;
+        if ((int)d > last_hi)
+            nb = 0u;
+        if (na == 0u && nb == 0u)
+            break;
         uint64_t zd = wm->zeros[d];
-        unsigned bit_a = (lo >> (wm->params.wm_bits - 1u - d)) & 1u;
-        unsigned bit_b = (hi_excl >> (wm->params.wm_bits - 1u - d)) & 1u;
-
-        /* Update upper-bound branch (+1) first, then lower-bound branch (-1). */
-        if (bit_b == 1u) {
-            for (size_t i = 0; i < k; i++) {
-                uint64_t a = c->pos_b[2u * i], b = c->pos_b[2u * i + 1u];
-                uint64_t r1a = rb[2u * i], r1b = rb[2u * i + 1u];
-                uint64_t r0a = a - r1a, r0b = b - r1b;
-                if (r0b < r0a || r1b < r1a) {
-                    wm_set_err(c, WM_E_CORRUPT, 0);
-                    return -1;
-                }
-                counts[i] += r0b - r0a;
-                c->pos_b[2u * i] = zd + r1a;
-                c->pos_b[2u * i + 1u] = zd + r1b;
-            }
-        } else {
-            for (size_t i = 0; i < m; i++)
-                c->pos_b[i] = c->pos_b[i] - rb[i];
-        }
-
-        if (bit_a == 1u) {
-            for (size_t i = 0; i < k; i++) {
-                uint64_t a = c->pos_a[2u * i], b = c->pos_a[2u * i + 1u];
-                uint64_t r1a = ra[2u * i], r1b = ra[2u * i + 1u];
-                uint64_t r0a = a - r1a, r0b = b - r1b;
-                if (r0b < r0a || r1b < r1a || r0b - r0a > counts[i]) {
-                    wm_set_err(c, WM_E_CORRUPT, 0);
-                    return -1;
-                }
-                counts[i] -= r0b - r0a;
-                c->pos_a[2u * i] = zd + r1a;
-                c->pos_a[2u * i + 1u] = zd + r1b;
-            }
-        } else {
-            for (size_t i = 0; i < m; i++)
-                c->pos_a[i] = c->pos_a[i] - ra[i];
-        }
-
-        for (size_t i = 1u; i < m; i++) {
-            if (c->pos_a[i] < c->pos_a[i - 1u] || c->pos_a[i] > wm->n ||
-                c->pos_b[i] < c->pos_b[i - 1u] || c->pos_b[i] > wm->n) {
+        if (wm->cache != NULL) {
+            /* Cached mode: evaluate each live branch directly in place (zero u_pos copy) while
+             * sharing any touching boundary endpoint so rank counts match uncached mode exactly.
+             * Update hi_excl (+1) BEFORE lo (-1) so per-interval underflow checks stay exact. */
+            if (na > 0u && nb > 0u && c->part_a[na] > c->part_b[0] && c->part_b[nb] > c->part_a[0]) {
                 wm_set_err(c, WM_E_CORRUPT, 0);
                 return -1;
             }
+            int touch_ab = (na > 0u && nb > 0u && c->part_a[na] == c->part_b[0]);
+            int touch_ba = (na > 0u && nb > 0u && !touch_ab && c->part_b[nb] == c->part_a[0]);
+            uint64_t shared_r1 = 0u;
+            if (nb > 0u) {
+                if (ensure_u_cap(c, nb + 1u) != 0)
+                    return -1;
+                if (level_rank1_sorted(c, d, c->part_b, nb + 1u, c->u_r1) != 0)
+                    return -1;
+                if (touch_ab)
+                    shared_r1 = c->u_r1[0];
+                else if (touch_ba)
+                    shared_r1 = c->u_r1[nb];
+                unsigned bit_b = (hi_excl >> (wm->params.wm_bits - 1u - d)) & 1u;
+                size_t next_nb = 0u;
+                if (update_partition(c, c->part_b, c->orig_b, nb, c->u_r1, zd, bit_b, +1, (int)d < last_hi, counts,
+                                     &total_sum, &next_nb) != 0)
+                    return -1;
+                nb = next_nb;
+            }
+            if (na > 0u) {
+                if (ensure_u_cap(c, na + 1u) != 0)
+                    return -1;
+                if (touch_ab) {
+                    if (level_rank1_sorted(c, d, c->part_a, na, c->u_r1) != 0)
+                        return -1;
+                    c->u_r1[na] = shared_r1;
+                } else if (touch_ba) {
+                    c->u_r1[0] = shared_r1;
+                    if (level_rank1_sorted(c, d, c->part_a + 1u, na, c->u_r1 + 1u) != 0)
+                        return -1;
+                } else {
+                    if (level_rank1_sorted(c, d, c->part_a, na + 1u, c->u_r1) != 0)
+                        return -1;
+                }
+                unsigned bit_a = (lo >> (wm->params.wm_bits - 1u - d)) & 1u;
+                size_t next_na = 0u;
+                if (update_partition(c, c->part_a, c->orig_a, na, c->u_r1, zd, bit_a, -1, (int)d < last_lo, counts,
+                                     &total_sum, &next_na) != 0)
+                    return -1;
+                na = next_na;
+            }
+        } else {
+            /* Uncached mode: combine both live branches into one sorted u_pos for coalesced pread(). */
+            if (ensure_u_cap(c, (na + 1u) + (nb + 1u)) != 0)
+                return -1;
+            size_t nu = 0u, off_a = 0u, off_b = 0u;
+            if (na > 0u && nb > 0u) {
+                int a_first = c->part_a[na] <= c->part_b[0];
+                if (!a_first && c->part_b[nb] > c->part_a[0]) {
+                    wm_set_err(c, WM_E_CORRUPT, 0);
+                    return -1;
+                }
+                if (a_first) {
+                    memcpy(c->u_pos, c->part_a, (na + 1u) * sizeof(uint64_t));
+                    off_a = 0u;
+                    nu = na + 1u;
+                    if (c->part_b[0] == c->u_pos[nu - 1u]) {
+                        off_b = nu - 1u;
+                        memcpy(c->u_pos + nu, c->part_b + 1u, nb * sizeof(uint64_t));
+                        nu += nb;
+                    } else {
+                        off_b = nu;
+                        memcpy(c->u_pos + nu, c->part_b, (nb + 1u) * sizeof(uint64_t));
+                        nu += nb + 1u;
+                    }
+                } else {
+                    memcpy(c->u_pos, c->part_b, (nb + 1u) * sizeof(uint64_t));
+                    off_b = 0u;
+                    nu = nb + 1u;
+                    if (c->part_a[0] == c->u_pos[nu - 1u]) {
+                        off_a = nu - 1u;
+                        memcpy(c->u_pos + nu, c->part_a + 1u, na * sizeof(uint64_t));
+                        nu += na;
+                    } else {
+                        off_a = nu;
+                        memcpy(c->u_pos + nu, c->part_a, (na + 1u) * sizeof(uint64_t));
+                        nu += na + 1u;
+                    }
+                }
+            } else if (na > 0u) {
+                memcpy(c->u_pos, c->part_a, (na + 1u) * sizeof(uint64_t));
+                nu = na + 1u;
+            } else {
+                memcpy(c->u_pos, c->part_b, (nb + 1u) * sizeof(uint64_t));
+                nu = nb + 1u;
+            }
+            if (level_rank1_sorted(c, d, c->u_pos, nu, c->u_r1) != 0)
+                return -1;
+            if (nb > 0u) {
+                unsigned bit_b = (hi_excl >> (wm->params.wm_bits - 1u - d)) & 1u;
+                size_t next_nb = 0u;
+                if (update_partition(c, c->part_b, c->orig_b, nb, c->u_r1 + off_b, zd, bit_b, +1, (int)d < last_hi,
+                                     counts, &total_sum, &next_nb) != 0)
+                    return -1;
+                nb = next_nb;
+            }
+            if (na > 0u) {
+                unsigned bit_a = (lo >> (wm->params.wm_bits - 1u - d)) & 1u;
+                size_t next_na = 0u;
+                if (update_partition(c, c->part_a, c->orig_a, na, c->u_r1 + off_a, zd, bit_a, -1, (int)d < last_lo,
+                                     counts, &total_sum, &next_na) != 0)
+                    return -1;
+                na = next_na;
+            }
         }
     }
+    if (sum_out != NULL)
+        *sum_out = total_sum;
     return 0;
 }
 

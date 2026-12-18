@@ -2,6 +2,7 @@
 #include "area.h"
 
 #include <errno.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -11,8 +12,15 @@
 #include "wm.h"
 
 #define SCAN_LIMIT 64 /* an edge square with at most this many points is checked point by point */
-#define TIME_BATCH_CAP 256u
-#define TIME_PRUNE_MIN 4096u
+#ifndef TIME_COUNT_INIT_CAP
+#define TIME_COUNT_INIT_CAP 4096u
+#endif
+#ifndef TIME_COUNT_BATCH_CAP
+#define TIME_COUNT_BATCH_CAP 16384u
+#endif
+_Static_assert(TIME_COUNT_INIT_CAP >= SCAN_LIMIT + 1u, "TIME_COUNT_INIT_CAP must hold SCAN_LIMIT + 1");
+_Static_assert(TIME_COUNT_BATCH_CAP >= SCAN_LIMIT + 1u, "TIME_COUNT_BATCH_CAP must hold SCAN_LIMIT + 1");
+#define TIME_EXPORT_PRUNE_MIN 4096u
 
 int area_parse_bbox(const char *text, struct area_box *box, const char **why)
 {
@@ -281,28 +289,8 @@ uint64_t area_points(const struct tilefile *tf, const struct area_box *box, uint
 }
 
 /* ============================================================================
- * Step 21: Time-Filtered Box Count & CSV Export via Wavelet Matrix
+ * Step 21/26: Time-Filtered Box Count (Two-Phase Coalesced) & CSV Export
  * ============================================================================ */
-
-struct time_walk {
-    const struct tilefile *tf;
-    struct gpt2_cursor *cur;
-    struct wm_cursor *wcur;
-    struct wm_time_filter flt;
-    const struct area_box *box;
-    uint64_t found, limit;
-    int (*emit)(uint32_t x, uint32_t y, void *context);
-    void *context;
-    struct area_stats *stats;
-    struct wm_interval *batch_iv;
-    uint64_t *batch_cnt;
-    size_t batch_len;
-    uint16_t *bkts;
-    int stopped;
-    int emit_stopped;
-    int failed;
-    enum area_status err_status;
-};
 
 static enum area_status area_err_from_gpt2(enum gpt2_err_code ec)
 {
@@ -314,7 +302,115 @@ static enum area_status area_err_from_wm(enum wm_err we)
     return we == WM_E_NOMEM ? AREA_NO_MEMORY : we == WM_E_IO ? AREA_IO_ERROR : AREA_DATA_ERROR;
 }
 
-static uint64_t time_search_bound(struct time_walk *w, uint64_t lo, uint64_t hi, uint64_t value)
+/* Reusable per-thread interval buffer for two-phase coalesced timed /count (0 malloc/free on
+ * steady-state HTTP requests; freed via pthread_key_t destructor on thread exit and atexit). */
+struct area_iv_pool {
+    struct wm_interval *iv;
+    size_t cap;
+    int tls_pooled;
+    int in_use;
+};
+
+static pthread_once_t g_area_iv_once = PTHREAD_ONCE_INIT;
+static pthread_key_t g_area_iv_key;
+static int g_area_iv_ready = 0;
+
+static void area_iv_pool_free(struct area_iv_pool *p)
+{
+    if (p == NULL)
+        return;
+    free(p->iv);
+    free(p);
+}
+
+static void area_iv_tls_destroy(void *ptr)
+{
+    area_iv_pool_free((struct area_iv_pool *)ptr);
+}
+
+static void area_iv_tls_atexit(void)
+{
+    if (!g_area_iv_ready)
+        return;
+    struct area_iv_pool *p = pthread_getspecific(g_area_iv_key);
+    if (p != NULL && !p->in_use) {
+        (void)pthread_setspecific(g_area_iv_key, NULL);
+        area_iv_pool_free(p);
+    }
+}
+
+static void area_iv_tls_init(void)
+{
+    if (pthread_key_create(&g_area_iv_key, area_iv_tls_destroy) == 0) {
+        g_area_iv_ready = 1;
+        (void)atexit(area_iv_tls_atexit);
+    }
+}
+
+static struct area_iv_pool *area_iv_acquire(void)
+{
+    pthread_once(&g_area_iv_once, area_iv_tls_init);
+    if (g_area_iv_ready) {
+        struct area_iv_pool *p = pthread_getspecific(g_area_iv_key);
+        if (p == NULL) {
+            p = calloc(1, sizeof *p);
+            if (p == NULL)
+                return NULL;
+            p->iv = malloc(TIME_COUNT_INIT_CAP * sizeof *p->iv);
+            if (p->iv == NULL) {
+                free(p);
+                return NULL;
+            }
+            p->cap = TIME_COUNT_INIT_CAP;
+            if (pthread_setspecific(g_area_iv_key, p) == 0) {
+                p->tls_pooled = 1;
+                p->in_use = 1;
+            }
+            return p;
+        }
+        if (!p->in_use) {
+            p->in_use = 1;
+            return p;
+        }
+    }
+    struct area_iv_pool *p = calloc(1, sizeof *p);
+    if (p == NULL)
+        return NULL;
+    p->iv = malloc(TIME_COUNT_INIT_CAP * sizeof *p->iv);
+    if (p->iv == NULL) {
+        free(p);
+        return NULL;
+    }
+    p->cap = TIME_COUNT_INIT_CAP;
+    return p;
+}
+
+static void area_iv_release(struct area_iv_pool *p)
+{
+    if (p == NULL)
+        return;
+    if (p->tls_pooled) {
+        p->in_use = 0;
+        return;
+    }
+    area_iv_pool_free(p);
+}
+
+struct time_count_walk {
+    struct gpt2_cursor *cur;
+    struct wm_cursor *wcur;
+    struct wm_time_filter flt;
+    const struct area_box *box;
+    uint64_t sx0, sx1, sy0, sy1; /* pre-spread inclusive x/y bounds for direct Morton comparison */
+    struct area_stats *stats;
+    struct area_iv_pool *pool;
+    size_t len;
+    uint64_t found;
+    int failed;
+    enum area_status err_status;
+};
+
+static uint64_t count_search_bound(struct time_count_walk *w, uint64_t lo, uint64_t hi, uint64_t value)
 {
     uint64_t *probes = NULL;
     if (w->stats != NULL) {
@@ -324,27 +420,266 @@ static uint64_t time_search_bound(struct time_walk *w, uint64_t lo, uint64_t hi,
     uint64_t idx = hi;
     if (gpt2_lower_bound(w->cur, lo, hi, value, &idx, probes) != 0) {
         w->failed = 1;
-        w->stopped = 1;
         w->err_status = area_err_from_gpt2(gpt2_cursor_error(w->cur)->code);
         return hi;
     }
     return idx;
 }
 
-static void flush_time_batch(struct time_walk *w)
+static void flush_count_intervals(struct time_count_walk *w)
 {
-    if (w->batch_len == 0u || w->failed)
+    if (w->len == 0u || w->failed)
         return;
-    if (wm_range_count_many(w->wcur, w->batch_iv, w->batch_len, w->flt.lo, w->flt.hi, w->batch_cnt) != 0) {
+    uint64_t batch_total = 0u;
+    if (wm_range_count_total(w->wcur, w->pool->iv, w->len, w->flt.lo, w->flt.hi, &batch_total) != 0) {
         w->failed = 1;
-        w->stopped = 1;
         w->err_status = area_err_from_wm(wm_cursor_error(w->wcur));
-        w->batch_len = 0u;
+        w->len = 0u;
         return;
     }
-    for (size_t i = 0; i < w->batch_len; i++)
-        w->found += w->batch_cnt[i];
-    w->batch_len = 0u;
+    w->found += batch_total;
+    w->len = 0u;
+}
+
+static int ensure_count_slack(struct time_count_walk *w, size_t slack)
+{
+    if (w->failed)
+        return -1;
+    if (w->len + slack <= w->pool->cap)
+        return 0;
+    if (w->pool->cap < TIME_COUNT_BATCH_CAP) {
+        size_t new_cap = w->pool->cap * 2u;
+        if (new_cap < w->len + slack)
+            new_cap = w->len + slack;
+        if (new_cap > TIME_COUNT_BATCH_CAP)
+            new_cap = TIME_COUNT_BATCH_CAP;
+        if (new_cap >= w->len + slack) {
+            struct wm_interval *ni = realloc(w->pool->iv, new_cap * sizeof *ni);
+            if (ni == NULL) {
+                w->failed = 1;
+                w->err_status = AREA_NO_MEMORY;
+                tilefile_record_error("area", "out of memory growing interval buffer", 0, 0, ENOMEM);
+                return -1;
+            }
+            w->pool->iv = ni;
+            w->pool->cap = new_cap;
+            return 0;
+        }
+    }
+    flush_count_intervals(w);
+    return w->failed ? -1 : 0;
+}
+
+static int append_count_interval(struct time_count_walk *w, uint64_t a, uint64_t b)
+{
+    if (w->failed || a == b)
+        return w->failed ? -1 : 0;
+    if (w->len > 0u) {
+        if (a < w->pool->iv[w->len - 1u].b) {
+            w->failed = 1;
+            w->err_status = AREA_DATA_ERROR;
+            tilefile_record_error("area", "non-monotonic interval during timed count", a, 1, 0);
+            return -1;
+        }
+        if (w->pool->iv[w->len - 1u].b == a) {
+            w->pool->iv[w->len - 1u].b = b;
+            return 0;
+        }
+    }
+    if (w->len >= w->pool->cap) {
+        w->failed = 1;
+        w->err_status = AREA_DATA_ERROR;
+        tilefile_record_error("area", "interval buffer overflow during timed count", a, 1, 0);
+        return -1;
+    }
+    w->pool->iv[w->len++] = (struct wm_interval){a, b};
+    return 0;
+}
+
+struct edge_collect_ctx {
+    struct time_count_walk *w;
+    uint64_t cur_pos;
+    uint64_t run_start;
+    uint64_t run_end;
+    int run_open;
+};
+
+static int collect_edge_cb(const uint64_t *keys, size_t n, void *uctx)
+{
+    struct edge_collect_ctx *ec = uctx;
+    struct time_count_walk *w = ec->w;
+    const uint64_t sx0 = w->sx0, sx1 = w->sx1, sy0 = w->sy0, sy1 = w->sy1;
+    for (size_t i = 0u; i < n; i++) {
+        uint64_t code = keys[i];
+        uint64_t kx = code & UINT64_C(0x5555555555555555);
+        uint64_t ky = code & UINT64_C(0xAAAAAAAAAAAAAAAA);
+        int hit = kx >= sx0 && kx <= sx1 && ky >= sy0 && ky <= sy1;
+        uint64_t pos = ec->cur_pos++;
+        if (hit) {
+            if (!ec->run_open) {
+                ec->run_open = 1;
+                ec->run_start = pos;
+            }
+            ec->run_end = pos + 1u;
+        } else if (ec->run_open) {
+            ec->run_open = 0;
+            if (append_count_interval(w, ec->run_start, ec->run_end) != 0)
+                return 1;
+        }
+    }
+    return 0;
+}
+
+/* Phase-1 spatial quadtree walk for timed /count: zero WM calls during the walk, coalescing
+ * interior cells and maximal matching edge-leaf runs into one sorted interval array for Phase 2. */
+static void walk_timed_count(struct time_count_walk *w, unsigned level, uint32_t sx, uint32_t sy, uint64_t start,
+                             uint64_t first, uint64_t end)
+{
+    if (w->failed || first == end)
+        return;
+    const struct area_box *b = w->box;
+    uint32_t span = (uint32_t)((UINT64_C(1) << (32 - level)) - 1);
+    uint32_t ex = sx + span, ey = sy + span;
+    if (ex < b->x0 || sx > b->x1 || ey < b->y0 || sy > b->y1)
+        return;
+    int inside = sx >= b->x0 && ex <= b->x1 && sy >= b->y0 && ey <= b->y1;
+
+    if (inside) {
+        if (ensure_count_slack(w, 1u) != 0)
+            return;
+        (void)append_count_interval(w, first, end);
+        return;
+    }
+
+    if (level < 32u && end - first > SCAN_LIMIT) {
+        uint32_t half = UINT32_C(1) << (31 - level);
+        uint64_t quarter = UINT64_C(1) << (2 * (31 - level));
+        uint64_t lo = first;
+        unsigned lo_k = 0;
+        for (unsigned k = 0; k < 4 && !w->failed && lo < end; k++) {
+            uint32_t cx = sx + (k & 1 ? half : 0);
+            uint32_t cy = sy + (k & 2 ? half : 0);
+            uint32_t cex = cx + (half - 1), cey = cy + (half - 1);
+            if (cex < b->x0 || cx > b->x1 || cey < b->y0 || cy > b->y1)
+                continue;
+            uint64_t c_start = start + k * quarter;
+            uint64_t c_first = lo_k == k ? lo : count_search_bound(w, lo, end, c_start);
+            if (w->failed)
+                return;
+            uint64_t c_end = k == 3 || c_first == end ? end : count_search_bound(w, c_first, end, c_start + quarter);
+            if (w->failed)
+                return;
+            lo = c_end;
+            lo_k = k + 1;
+            if (c_first < c_end)
+                walk_timed_count(w, level + 1, cx, cy, c_start, c_first, c_end);
+        }
+        return;
+    }
+
+    /* Edge leaf (<= SCAN_LIMIT points): scan keys and emit coalesced matching runs (0 wm_extracts).
+     * At most ceil(SCAN_LIMIT / 2) = 32 disjoint runs can be emitted; reserve SCAN_LIMIT + 1 slack. */
+    tilefile_explain_inc_edges(1u);
+    if (ensure_count_slack(w, (size_t)SCAN_LIMIT + 1u) != 0)
+        return;
+    struct edge_collect_ctx ec = {.w = w, .cur_pos = first, .run_start = 0u, .run_end = 0u, .run_open = 0};
+    int rc = gpt2_scan(w->cur, first, end, collect_edge_cb, &ec);
+    if (rc < 0) {
+        w->failed = 1;
+        w->err_status = area_err_from_gpt2(gpt2_cursor_error(w->cur)->code);
+        return;
+    }
+    if (w->failed)
+        return;
+    if (ec.cur_pos != end) {
+        w->failed = 1;
+        w->err_status = AREA_DATA_ERROR;
+        tilefile_record_error("area", "short edge scan during timed count", first, 1, 0);
+        return;
+    }
+    if (ec.run_open)
+        (void)append_count_interval(w, ec.run_start, ec.run_end);
+}
+
+int area_count_checked_time(const struct tilefile *tf, const struct area_box *box, int64_t t0, int64_t t1,
+                            uint64_t *count_out, struct area_stats *stats)
+{
+    if (stats != NULL)
+        memset(stats, 0, sizeof *stats);
+    if (count_out != NULL)
+        *count_out = 0;
+    if (tf == NULL || box == NULL || !tilefile_has_time(tf))
+        return AREA_DATA_ERROR;
+    const struct wm_index *wm = tilefile_wm(tf);
+    struct wm_time_filter flt;
+    if (wm_make_filter(wm_get_params(wm), t0, t1, &flt) != 0)
+        return AREA_DATA_ERROR;
+    if (tf->header.count == 0u || flt.empty)
+        return AREA_OK;
+    if (!flt.active)
+        return area_count_checked(tf, box, count_out, stats);
+
+    struct time_count_walk w;
+    memset(&w, 0, sizeof w);
+    w.cur = gpt2_cursor_acquire(tf->v2);
+    w.wcur = wm_cursor_acquire(wm);
+    w.pool = area_iv_acquire();
+    w.flt = flt;
+    w.box = box;
+    w.sx0 = geo_code(box->x0, 0u);
+    w.sx1 = geo_code(box->x1, 0u);
+    w.sy0 = geo_code(0u, box->y0);
+    w.sy1 = geo_code(0u, box->y1);
+    w.stats = stats;
+    if (w.cur == NULL || w.wcur == NULL || w.pool == NULL) {
+        area_iv_release(w.pool);
+        wm_cursor_release(w.wcur);
+        gpt2_cursor_release(w.cur);
+        tilefile_record_error("area", "out of memory allocating timed count state", 0, 0, ENOMEM);
+        return AREA_NO_MEMORY;
+    }
+
+    walk_timed_count(&w, 0, 0, 0, 0, 0, tf->header.count);
+    flush_count_intervals(&w);
+
+    area_iv_release(w.pool);
+    wm_cursor_release(w.wcur);
+    gpt2_cursor_release(w.cur);
+    if (w.failed)
+        return w.err_status;
+    if (count_out != NULL)
+        *count_out = w.found;
+    return AREA_OK;
+}
+
+/* ---- Timed CSV Export (retains subtree time pruning for selective-window row emission) ---- */
+
+struct time_walk {
+    const struct tilefile *tf;
+    struct gpt2_cursor *cur;
+    struct wm_cursor *wcur;
+    struct wm_time_filter flt;
+    const struct area_box *box;
+    uint64_t found, limit;
+    int (*emit)(uint32_t x, uint32_t y, void *context);
+    void *context;
+    uint16_t *bkts;
+    int stopped;
+    int emit_stopped;
+    int failed;
+    enum area_status err_status;
+};
+
+static uint64_t time_search_bound(struct time_walk *w, uint64_t lo, uint64_t hi, uint64_t value)
+{
+    uint64_t idx = hi;
+    if (gpt2_lower_bound(w->cur, lo, hi, value, &idx, NULL) != 0) {
+        w->failed = 1;
+        w->stopped = 1;
+        w->err_status = area_err_from_gpt2(gpt2_cursor_error(w->cur)->code);
+        return hi;
+    }
+    return idx;
 }
 
 struct time_scan_ctx {
@@ -368,19 +703,17 @@ static int scan_leaf_timed_cb(const uint64_t *keys, size_t n, void *uctx)
         geo_split(keys[i], &x, &y);
         if (!sc->inside && (x < b->x0 || x > b->x1 || y < b->y0 || y > b->y1))
             continue;
-        if (w->emit != NULL) {
-            if (w->found == w->limit) {
-                w->stopped = 1;
-                return 1;
-            }
-            if (w->emit(x, y, w->context) != 0) {
-                w->stopped = 1;
-                w->emit_stopped = 1;
-                return 1;
-            }
+        if (w->found == w->limit) {
+            w->stopped = 1;
+            return 1;
+        }
+        if (w->emit(x, y, w->context) != 0) {
+            w->stopped = 1;
+            w->emit_stopped = 1;
+            return 1;
         }
         w->found++;
-        if (w->emit != NULL && w->found == w->limit) {
+        if (w->found == w->limit) {
             w->stopped = 1;
             return 1; /* stop immediately before scanning any subsequent superblock */
         }
@@ -425,8 +758,8 @@ static void scan_timed_slice(struct time_walk *w, int inside, uint64_t first, ui
     }
 }
 
-static void walk_timed(struct time_walk *w, unsigned level, uint32_t sx, uint32_t sy, uint64_t start,
-                       uint64_t first, uint64_t end)
+static void walk_timed_export(struct time_walk *w, unsigned level, uint32_t sx, uint32_t sy, uint64_t start,
+                              uint64_t first, uint64_t end)
 {
     if (w->stopped || w->failed || first == end)
         return;
@@ -437,18 +770,11 @@ static void walk_timed(struct time_walk *w, unsigned level, uint32_t sx, uint32_
         return;
     int inside = sx >= b->x0 && ex <= b->x1 && sy >= b->y0 && ey <= b->y1;
 
-    if (inside && w->emit == NULL) {
-        w->batch_iv[w->batch_len++] = (struct wm_interval){first, end};
-        if (w->batch_len == TIME_BATCH_CAP)
-            flush_time_batch(w);
-        return;
-    }
-
     uint64_t n = end - first;
     int should_split = (!inside && level < 32 && n > SCAN_LIMIT) ||
-                       (inside && w->emit != NULL && level < 32 && n > WM_EXTRACT_MAX);
+                       (inside && level < 32 && n > WM_EXTRACT_MAX);
     if (should_split) {
-        if (n >= TIME_PRUNE_MIN) {
+        if (n >= TIME_EXPORT_PRUNE_MIN) {
             uint64_t sub = 0;
             if (wm_range_count(w->wcur, first, end, w->flt.lo, w->flt.hi, &sub) != 0) {
                 w->failed = 1;
@@ -479,7 +805,7 @@ static void walk_timed(struct time_walk *w, unsigned level, uint32_t sx, uint32_
             lo = c_end;
             lo_k = k + 1;
             if (c_first < c_end)
-                walk_timed(w, level + 1, cx, cy, c_start, c_first, c_end);
+                walk_timed_export(w, level + 1, cx, cy, c_start, c_first, c_end);
         }
         return;
     }
@@ -487,60 +813,6 @@ static void walk_timed(struct time_walk *w, unsigned level, uint32_t sx, uint32_
     if (!inside)
         tilefile_explain_inc_edges(1u);
     scan_timed_slice(w, inside, first, end);
-}
-
-int area_count_checked_time(const struct tilefile *tf, const struct area_box *box, int64_t t0, int64_t t1,
-                            uint64_t *count_out, struct area_stats *stats)
-{
-    if (stats != NULL)
-        memset(stats, 0, sizeof *stats);
-    if (count_out != NULL)
-        *count_out = 0;
-    if (tf == NULL || box == NULL || !tilefile_has_time(tf))
-        return AREA_DATA_ERROR;
-    const struct wm_index *wm = tilefile_wm(tf);
-    struct wm_time_filter flt;
-    if (wm_make_filter(wm_get_params(wm), t0, t1, &flt) != 0)
-        return AREA_DATA_ERROR;
-    if (tf->header.count == 0u || flt.empty)
-        return AREA_OK;
-    if (!flt.active)
-        return area_count_checked(tf, box, count_out, stats);
-
-    struct time_walk w;
-    memset(&w, 0, sizeof w);
-    w.tf = tf;
-    w.cur = gpt2_cursor_acquire(tf->v2);
-    w.wcur = wm_cursor_acquire(wm);
-    w.flt = flt;
-    w.box = box;
-    w.stats = stats;
-    w.batch_iv = malloc(TIME_BATCH_CAP * sizeof *w.batch_iv);
-    w.batch_cnt = malloc(TIME_BATCH_CAP * sizeof *w.batch_cnt);
-    w.bkts = malloc(WM_EXTRACT_MAX * sizeof *w.bkts);
-    if (w.cur == NULL || w.wcur == NULL || w.batch_iv == NULL || w.batch_cnt == NULL || w.bkts == NULL) {
-        free(w.bkts);
-        free(w.batch_cnt);
-        free(w.batch_iv);
-        wm_cursor_release(w.wcur);
-        gpt2_cursor_release(w.cur);
-        tilefile_record_error("area", "out of memory allocating timed count state", 0, 0, ENOMEM);
-        return AREA_NO_MEMORY;
-    }
-
-    walk_timed(&w, 0, 0, 0, 0, 0, tf->header.count);
-    flush_time_batch(&w);
-
-    free(w.bkts);
-    free(w.batch_cnt);
-    free(w.batch_iv);
-    wm_cursor_release(w.wcur);
-    gpt2_cursor_release(w.cur);
-    if (w.failed)
-        return w.err_status;
-    if (count_out != NULL)
-        *count_out = w.found;
-    return AREA_OK;
 }
 
 enum area_points_status area_points_checked_time(const struct tilefile *tf, const struct area_box *box,
@@ -591,7 +863,7 @@ enum area_points_status area_points_checked_time(const struct tilefile *tf, cons
         return AREA_POINTS_NO_MEMORY;
     }
 
-    walk_timed(&w, 0, 0, 0, 0, 0, tf->header.count);
+    walk_timed_export(&w, 0, 0, 0, 0, 0, tf->header.count);
 
     free(w.bkts);
     wm_cursor_release(w.wcur);

@@ -142,6 +142,11 @@ struct png_memo_entry {
 struct render_tls {
     uint64_t counts[RENDER_PIXELS];
     struct png_memo_entry memo[PNG_MEMO_SIZE];
+    uint64_t small_max;          /* max value for which small_rgb[1..255] is populated */
+    int small_ready;             /* 1 once small_rgb[1..255] has been computed for small_max */
+    uint32_t small_rgb[256];     /* cached 0x00RRGGBB from render_color(cnt, small_max) for cnt 1..255 */
+    unsigned char small_idx[256]; /* per-tile palette index 1..255 (0 = unassigned) for cnt 1..255 */
+    int memo_dirty;              /* 1 if memo[] was touched during the previous tile */
     uint32_t pal_key[PNG_PAL_SLOTS]; /* rgb | (1u << 24) when occupied, 0 = free */
     unsigned char pal_index[PNG_PAL_SLOTS];
     unsigned char plte[3 * 256];
@@ -315,35 +320,69 @@ static int png_encode(struct render_tls *w, size_t raw_size, unsigned char color
 static int render_png_with_tls(struct render_tls *w, const uint64_t counts[RENDER_PIXELS], uint64_t max,
                                unsigned char **png, size_t *size)
 {
-    memset(w->memo, 0, sizeof w->memo);
+    if (!w->small_ready || w->small_max != max) {
+        w->small_max = max;
+        w->small_ready = 1;
+        w->small_rgb[0] = 0u;
+        for (uint64_t cnt = 1u; cnt < 256u; cnt++) {
+            unsigned char c[4];
+            render_color(cnt, max, c);
+            w->small_rgb[cnt] = ((uint32_t)c[0] << 16) | ((uint32_t)c[1] << 8) | (uint32_t)c[2];
+        }
+    }
+    memset(w->small_idx, 0, sizeof w->small_idx);
+    if (w->memo_dirty) {
+        memset(w->memo, 0, sizeof w->memo);
+        w->memo_dirty = 0;
+    }
     memset(w->pal_key, 0, sizeof w->pal_key);
     w->plte[0] = w->plte[1] = w->plte[2] = 0;
 
     /* Pass 1: build 8-bit indexed scanlines (filter 0 + 256 palette indices per row). Index 0 is always
      * transparent (0, 0, 0, 0) via tRNS=[0]; distinct non-empty colors take 1..255 in raster order. */
     const size_t idx_row = 1u + RENDER_SIDE;
+    memset(w->raw, 0, RENDER_SIDE * idx_row);
     unsigned ncolors = 1u; /* entry 0 = transparent black */
     int fallback = 0;
     for (size_t py = 0; py < RENDER_SIDE && !fallback; py++) {
-        unsigned char *dst = w->raw + py * idx_row;
-        dst[0] = 0;
+        unsigned char *dst = w->raw + py * idx_row + 1u;
         const uint64_t *src = counts + py * RENDER_SIDE;
-        for (size_t px = 0; px < RENDER_SIDE; px++) {
-            uint64_t cnt = src[px];
-            if (cnt == 0) {
-                dst[1u + px] = 0;
+        for (size_t px = 0; px < RENDER_SIDE; px += 4u) {
+            if ((src[px] | src[px + 1u] | src[px + 2u] | src[px + 3u]) == 0u)
                 continue;
-            }
-            struct png_memo_entry *e = png_memo_get(w, cnt, max);
-            if (e->index == 0) {
-                unsigned char idx = png_palette_assign(w, e->rgb, &ncolors);
-                if (idx == 0) {
-                    fallback = 1;
-                    break;
+            for (size_t q = 0u; q < 4u; q++) {
+                uint64_t cnt = src[px + q];
+                if (cnt == 0u)
+                    continue;
+                unsigned char idx;
+                if (cnt < 256u) {
+                    idx = w->small_idx[cnt];
+                    if (idx == 0u) {
+                        idx = png_palette_assign(w, w->small_rgb[cnt], &ncolors);
+                        if (idx == 0u) {
+                            fallback = 1;
+                            break;
+                        }
+                        w->small_idx[cnt] = idx;
+                    }
+                } else {
+                    w->memo_dirty = 1;
+                    struct png_memo_entry *e = png_memo_get(w, cnt, max);
+                    if (e->index == 0u) {
+                        idx = png_palette_assign(w, e->rgb, &ncolors);
+                        if (idx == 0u) {
+                            fallback = 1;
+                            break;
+                        }
+                        e->index = idx;
+                    } else {
+                        idx = e->index;
+                    }
                 }
-                e->index = idx;
+                dst[px + q] = idx;
             }
-            dst[1u + px] = e->index;
+            if (fallback)
+                break;
         }
     }
 
@@ -362,10 +401,16 @@ static int render_png_with_tls(struct render_tls *w, const uint64_t counts[RENDE
             if (cnt == 0) {
                 p[0] = p[1] = p[2] = p[3] = 0;
             } else {
-                struct png_memo_entry *e = png_memo_get(w, cnt, max);
-                p[0] = (unsigned char)(e->rgb >> 16);
-                p[1] = (unsigned char)((e->rgb >> 8) & 0xFFu);
-                p[2] = (unsigned char)(e->rgb & 0xFFu);
+                uint32_t rgb;
+                if (cnt < 256u) {
+                    rgb = w->small_rgb[cnt];
+                } else {
+                    w->memo_dirty = 1;
+                    rgb = png_memo_get(w, cnt, max)->rgb;
+                }
+                p[0] = (unsigned char)(rgb >> 16);
+                p[1] = (unsigned char)((rgb >> 8) & 0xFFu);
+                p[2] = (unsigned char)(rgb & 0xFFu);
                 p[3] = 255;
             }
         }

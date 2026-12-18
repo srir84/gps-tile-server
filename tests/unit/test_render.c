@@ -174,6 +174,9 @@ static void verify_png_pixels(const unsigned char *png, size_t size, const uint6
         if (want_entries > 0)
             CHECK_EQ_U64(want_entries, plte_entries);
         CHECK_EQ_U64(0, alpha[0]);
+        /* Also prove exact v1.0.0 deterministic raster-order PLTE entries & palette indices! */
+        unsigned char exp_plte[3 * 256] = {0};
+        unsigned exp_n = 1u;
         for (size_t py = 0; py < 256u; py++) {
             CHECK_EQ_U64(0, raw[py * 257u]);
             for (size_t px = 0; px < 256u; px++) {
@@ -183,8 +186,25 @@ static void verify_png_pixels(const unsigned char *png, size_t size, const uint6
                 unsigned char want[4];
                 render_color(tile_counts[py * 256u + px], max, want);
                 CHECK(memcmp(got, want, 4) == 0);
+                unsigned want_idx = 0u;
+                if (tile_counts[py * 256u + px] > 0u) {
+                    for (unsigned k = 1u; k < exp_n; k++) {
+                        if (memcmp(exp_plte + 3u * k, want, 3) == 0) {
+                            want_idx = k;
+                            break;
+                        }
+                    }
+                    if (want_idx == 0u) {
+                        CHECK(exp_n < 256u);
+                        want_idx = exp_n++;
+                        memcpy(exp_plte + 3u * want_idx, want, 3);
+                    }
+                }
+                CHECK_EQ_U64(want_idx, idx);
             }
         }
+        CHECK_EQ_U64(exp_n, plte_entries);
+        CHECK(memcmp(plte, exp_plte, 3u * exp_n) == 0);
     } else {
         CHECK(chunks == 3u);
         for (size_t py = 0; py < 256u; py++) {
@@ -285,6 +305,22 @@ static void indexed_png_covers_empty_single_255_cutoff_and_rgba_fallback(void)
     CHECK(render_png(counts, 1000, &png, &size) == 0);
     verify_png_pixels(png, size, counts, 1000, 6, 0);
     free(png);
+
+    /* 5. Back-to-back max changes (0 -> 1 -> 10 -> 1000 -> 100000 -> 10) on the same thread prove
+     *    TLS small_rgb[] / small_max / memo_dirty never leak stale colors across tiles. */
+    static const uint64_t max_seq[] = {0u, 1u, 10u, 1000u, 100000u, 10u, 0u};
+    for (size_t mi = 0; mi < sizeof max_seq / sizeof max_seq[0]; mi++) {
+        memset(counts, 0, sizeof counts);
+        counts[0] = 1u;
+        counts[3] = 2u;
+        counts[7] = 50u;
+        counts[19] = 255u;
+        counts[31] = 256u;
+        counts[99] = 4096u;
+        CHECK(render_png(counts, max_seq[mi], &png, &size) == 0);
+        verify_png_pixels(png, size, counts, max_seq[mi], 3, 0);
+        free(png);
+    }
 }
 
 struct mt_render_arg {

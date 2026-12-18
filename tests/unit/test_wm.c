@@ -473,7 +473,8 @@ static void check_wm_instance(const uint16_t *buckets, uint64_t n, uint32_t wm_b
 
     /* Prove level-synchronous traversal (zero level regressions) on a diverging multi-bit window,
      * and prove same-chunk lines (line 0 and line 10, > WM_GAP_LINES apart but inside chunk 0)
-     * coalesce into a single pread() per level in both counting and extraction. */
+     * coalesce into at most 1 pread() per level (dropping early when intervals empty out) in
+     * counting and exactly 1 pread() per level in extraction. */
     if (wm_bits >= 4u && n >= 448u * 11u) {
         uint32_t dlo = 1u, dhi = (1u << wm_bits) - 2u;
         struct wm_interval same_chk[2] = {{0u, 10u}, {448u * 10u, 448u * 10u + 5u}};
@@ -482,7 +483,7 @@ static void check_wm_instance(const uint16_t *buckets, uint64_t n, uint32_t wm_b
         CHECK(wm_range_count_many(cur, same_chk, 2u, dlo, dhi, sc_cnt) == 0);
         CHECK_EQ_U64(0u, wm_cursor_level_regressions(cur));
         if (n <= 64u * 448u)
-            CHECK_EQ_U64(wm_bits, wm_cursor_io_reads(cur)); /* exactly 1 coalesced read per level! */
+            CHECK(wm_cursor_io_reads(cur) >= 1u && wm_cursor_io_reads(cur) <= wm_bits);
         /* Same-chunk extraction: extracting [0, 4096) on a 1-chunk level does 1 read at level 0. */
         uint16_t *ext1 = malloc(4096u * sizeof *ext1);
         CHECK(ext1 != NULL);
@@ -1305,8 +1306,8 @@ static void timed_gpt2_render_area_and_export_match_brute_force_oracle(void)
     free(codes);
     free(ts);
 
-    /* 2. Exercise the 4-quadrant parallel pthread path in gpt2_tile_counts_time (N >= 2^20 = 1,048,576)
-     *    under both release and ASan/UBSan builds, checking pixel-exact parity vs ground truth. */
+    /* 2. Exercise the 1M+ dense pyramid timed tile solver (N >= 2^20 = 1,048,576) under release,
+     *    ASan/UBSan, and TSan builds, checking pixel-exact parity vs ground truth and concurrency. */
     const size_t big_n = (1u << 20) + 1024u;
     uint64_t *big_codes = malloc(big_n * sizeof *big_codes);
     int64_t *big_ts = malloc(big_n * sizeof *big_ts);
@@ -1338,7 +1339,7 @@ static void timed_gpt2_render_area_and_export_match_brute_force_oracle(void)
     CHECK_EQ_U64(want_big, got_big);
     CHECK(memcmp(want_px, got_px, RENDER_PIXELS * sizeof *got_px) == 0);
 
-    /* Concurrent callers competing for g_time_extra_threads under TSan (joins all started threads before CHECK). */
+    /* Concurrent callers sharing one .gpt2 under TSan (joins all started threads before CHECK). */
     {
         _Atomic int go = 0;
         pthread_t tids[2];
@@ -1359,8 +1360,8 @@ static void timed_gpt2_render_area_and_export_match_brute_force_oracle(void)
         CHECK(started == 2 && join_err == 0 && par[0].failed == 0 && par[1].failed == 0);
     }
 
-    /* Corrupt WM level-0 chunk 20 (strictly inside quadrant 2's pixel subdivisions, untouched by
-     * wm_open or quadrant boundary cuts) and verify worker error + "wm:" detail propagate. */
+    /* Corrupt WM level-0 chunk 20 (strictly inside the tile's pixel partition, untouched by
+     * wm_open or tile bounds) and verify error + "wm:" detail propagate. */
     {
         uint64_t wm_off = load_le64(big_buf + 344);
         size_t bad_off = (size_t)(wm_off + WM_HEADER_SIZE + (20u * WM_CHUNK_LINES + 5u) * WM_LINE_BYTES + 12u);
@@ -2078,6 +2079,916 @@ static void cached_gpt2_wm_parity_explain_corrupt_and_1mib_stress(void)
     unlink(bad_path);
 }
 
+/* ---- Step 26 Unit & Differential Fuzz Tests (DESIGN §12.9, TESTING §9) ---- */
+
+static unsigned char *build_timed_gpt2_pyr_buf(const uint64_t *sorted_codes, const int64_t *sorted_ts, size_t n,
+                                               uint64_t pyr_thresh, uint32_t user_step, size_t *size_out,
+                                               struct wm_params *wp_out)
+{
+    if (n == 0u)
+        return NULL;
+    int64_t t_min = sorted_ts[0], t_max = sorted_ts[0];
+    for (size_t i = 1u; i < n; i++) {
+        if (sorted_ts[i] < t_min)
+            t_min = sorted_ts[i];
+        if (sorted_ts[i] > t_max)
+            t_max = sorted_ts[i];
+    }
+    struct wm_params wp;
+    if (wm_choose_params(t_min, t_max, user_step, &wp, NULL) != 0)
+        return NULL;
+    if (wp_out != NULL)
+        *wp_out = wp;
+
+    struct build_header stats;
+    memset(&stats, 0, sizeof stats);
+    stats.count = (uint64_t)n;
+    stats.min_x = stats.min_y = UINT32_MAX;
+    uint64_t prev_pix[GEO_MAX_ZOOM + 1u];
+    uint64_t cur_pix[GEO_MAX_ZOOM + 1u];
+    memset(cur_pix, 0, sizeof cur_pix);
+    for (unsigned z = 0u; z <= GEO_MAX_ZOOM; z++)
+        prev_pix[z] = UINT64_MAX;
+    for (size_t i = 0u; i < n; i++) {
+        uint64_t c = sorted_codes[i];
+        uint32_t wx, wy;
+        geo_split(c, &wx, &wy);
+        if (wx < stats.min_x)
+            stats.min_x = wx;
+        if (wx > stats.max_x)
+            stats.max_x = wx;
+        if (wy < stats.min_y)
+            stats.min_y = wy;
+        if (wy > stats.max_y)
+            stats.max_y = wy;
+        for (unsigned z = 0u; z <= GEO_MAX_ZOOM; z++) {
+            uint64_t pk = c >> (48u - 2u * z);
+            if (pk == prev_pix[z]) {
+                cur_pix[z]++;
+            } else {
+                prev_pix[z] = pk;
+                cur_pix[z] = 1u;
+            }
+            if (cur_pix[z] > stats.max_pixel_count[z])
+                stats.max_pixel_count[z] = cur_pix[z];
+        }
+    }
+    stats.view_min_x = stats.min_x;
+    stats.view_min_y = stats.min_y;
+    stats.view_max_x = stats.max_x;
+    stats.view_max_y = stats.max_y;
+
+    FILE *out = tmpfile();
+    if (out == NULL)
+        return NULL;
+    struct wm_tmp_factory tf = {open_tmp_cb, NULL};
+    struct gpt2_writer *gw = NULL;
+    if (gpt2_writer_start_timed(out, (uint64_t)n, pyr_thresh, &wp, &tf, 64u << 20, &gw) != BUILD_OK) {
+        fclose(out);
+        return NULL;
+    }
+    for (size_t i = 0u; i < n; i++) {
+        uint16_t b = wm_bucket_of(&wp, sorted_ts[i]);
+        if (gpt2_writer_push_timed(gw, sorted_codes[i], b) != BUILD_OK) {
+            gpt2_writer_free(gw);
+            fclose(out);
+            return NULL;
+        }
+    }
+    if (gpt2_writer_finish(gw, &stats) != BUILD_OK) {
+        gpt2_writer_free(gw);
+        fclose(out);
+        return NULL;
+    }
+    gpt2_writer_free(gw);
+    unsigned char *buf = slurp_file(out, size_out);
+    fclose(out);
+    return buf;
+}
+
+/* Exercises wm_range_count_many, wm_range_count_total, and wm_range_count_partition across empty-dropping,
+ * interval merging, trailing-zero early exit (last_one_level), touching/cross-seam endpoints, multi-chunk
+ * 448-bit/28,672-bit boundaries, cached vs uncached parity, deterministic coalescing vs early-death I/O
+ * counts, deep last-level chunk corruption, and invalid argument rejection. */
+static void wm_batch_total_and_partition_edge_cases_match_oracle(void)
+{
+    static const uint32_t bits_list[] = {1u, 2u, 4u, 8u, 16u};
+    for (size_t bi = 0u; bi < sizeof bits_list / sizeof bits_list[0]; bi++) {
+        uint32_t wb = bits_list[bi];
+        uint32_t max_val = UINT32_C(1) << wb;
+        uint32_t max_b = max_val - 1u;
+        uint64_t n = wb == 16u ? 57345u : (wb == 8u ? 6000u : 2048u);
+        uint16_t *buckets = malloc((size_t)n * sizeof *buckets);
+        CHECK(buckets != NULL);
+
+        /* Mix dense clusters, gap-collapsing runs of identical buckets, and planted extremes so
+         * both touching-interval merging AND full-depth live branches are thoroughly covered. */
+        for (uint64_t i = 0u; i < n; i++) {
+            if (i < 10u) {
+                /* Plant 0, 1, max_b - 1, max_b inside [0, 10) for deterministic full-depth coalescing. */
+                if (i == 0u)
+                    buckets[i] = 0u;
+                else if (i == 1u)
+                    buckets[i] = 1u <= max_b ? 1u : 0u;
+                else if (i == 2u)
+                    buckets[i] = (uint16_t)(max_b > 0u ? max_b - 1u : 0u);
+                else if (i == 3u)
+                    buckets[i] = (uint16_t)max_b;
+                else
+                    buckets[i] = (uint16_t)(check_rand() & max_b);
+            } else if (i >= 448u * 10u && i < 448u * 10u + 5u) {
+                /* Same-chunk line 10 (> WM_GAP_LINES from line 0) also planted with 0, 1, max_b-1, max_b. */
+                uint64_t k = i - 448u * 10u;
+                buckets[i] = (uint16_t)(k == 0u   ? 0u
+                                        : k == 1u ? (1u <= max_b ? 1u : 0u)
+                                        : k == 2u ? (max_b > 0u ? max_b - 1u : 0u)
+                                                  : max_b);
+            } else if (i >= 100u && i < 160u) {
+                buckets[i] = 0u; /* pure-zero block for early-death & gap collapse */
+            } else if (i >= 160u && i < 220u) {
+                buckets[i] = (uint16_t)max_b; /* pure-max block separating two bucket-0 regions */
+            } else if (i >= 220u && i < 280u) {
+                buckets[i] = 0u;
+            } else {
+                buckets[i] = (uint16_t)(check_rand() & max_b);
+            }
+        }
+        /* Guarantee max_b actually appears so wm_open accepts wm_bits. */
+        buckets[n - 1u] = (uint16_t)max_b;
+
+        struct wm_params wp = {
+            .t_min = 0,
+            .t_max = (int64_t)max_b,
+            .t_epoch = 0,
+            .t_step = 1u,
+            .wm_bits = wb,
+            .max_bucket = max_b,
+        };
+        FILE *spool = tmpfile();
+        FILE *out = tmpfile();
+        CHECK(spool != NULL && out != NULL);
+        for (uint64_t i = 0u; i < n; i++) {
+            unsigned char b2[2];
+            store_le16(b2, buckets[i]);
+            CHECK(fwrite(b2, 1, 2, spool) == 2);
+        }
+        struct wm_tmp_factory tf = {open_tmp_cb, NULL};
+        uint64_t wm_bytes = 0u;
+        uint32_t wm_crc = 0u;
+        CHECK(wm_write_section(out, spool, n, &wp, &tf, 64u << 20, &wm_bytes, &wm_crc) == BUILD_OK);
+        fclose(spool);
+
+        size_t buf_sz = 0u;
+        unsigned char *buf = slurp_file(out, &buf_sz);
+        CHECK(buf != NULL && buf_sz == wm_bytes);
+        CHECK(fflush(out) == 0);
+        int fd = fileno(out);
+        CHECK(fd >= 0);
+
+        struct wm_index *wm_unc = NULL, *wm_cac = NULL;
+        CHECK(wm_open(fd, NULL, wm_bytes, n, 0u, wm_bytes, wp.t_epoch, wp.t_step, wp.wm_bits, wp.max_bucket == max_b ? wm_crc : 0u,
+                      &wm_unc) == TILEFILE_OK);
+        CHECK(wm_open(-1, buf, wm_bytes, n, 0u, wm_bytes, wp.t_epoch, wp.t_step, wp.wm_bits, wm_crc, &wm_cac) == TILEFILE_OK);
+        struct blkcache *cache = blkcache_new(8u);
+        CHECK(cache != NULL);
+        wm_set_cache(wm_cac, cache, 9001u + bi);
+
+        struct wm_cursor *c_unc = wm_cursor_new(wm_unc);
+        struct wm_cursor *c_cac = wm_cursor_new(wm_cac);
+        CHECK(c_unc != NULL && c_cac != NULL);
+
+        /* Deterministic coalescing & early-death I/O read proofs (when 1 chunk covers lines 0..10). */
+        if (wb == 8u && n <= 64u * 448u) {
+            struct wm_interval same_chk[2] = {{0u, 10u}, {448u * 10u, 448u * 10u + 5u}};
+            uint64_t got2[2] = {0, 0};
+            wm_cursor_reset_stats(c_unc);
+            CHECK(wm_range_count_many(c_unc, same_chk, 2u, 1u, max_b - 1u, got2) == 0);
+            CHECK_EQ_U64(0u, wm_cursor_level_regressions(c_unc));
+            CHECK_EQ_U64(wb, wm_cursor_io_reads(c_unc)); /* both branches live to level wb-1 -> exact wb reads */
+
+            /* Early death: [100, 160) has ONLY bucket 0, query [129, 255] has last_one_level(129, 8) == 7
+             * (all 8 levels WOULD run if empty intervals were not dropped), yet dies at level 0 -> 1 read! */
+            struct wm_interval zero_only[1] = {{100u, 160u}};
+            uint64_t zcnt[1] = {99u};
+            wm_cursor_reset_stats(c_unc);
+            CHECK(wm_range_count_many(c_unc, zero_only, 1u, 129u, 255u, zcnt) == 0);
+            CHECK_EQ_U64(0u, zcnt[0]);
+            CHECK_EQ_U64(1u, wm_cursor_io_reads(c_unc));
+        }
+
+        /* Boundary window matrix covering trailing-zero early exit, lcp==0, lo==hi, lo==0, hi==max, hi==UINT32_MAX. */
+        uint32_t half = max_val >> 1;
+        struct {
+            uint32_t lo, hi;
+        } wins[] = {
+            {0u, max_b},
+            {0u, UINT32_MAX},
+            {max_b + 1u, max_b + 5u},
+            {half, half > 0u ? half - 1u : 0u}, /* empty lo > hi when half > 0 */
+            {0u, 0u},
+            {max_b, max_b},
+            {0u, half > 0u ? half - 1u : 0u},   /* hi_excl == 2^(b-1) -> last_hi == 0 */
+            {half, max_b},                      /* lo == 2^(b-1) -> last_lo == 0 */
+            {1u, max_b > 0u ? max_b - 1u : 0u}, /* odd lo -> deep last level live */
+            {half > 0u ? half - 1u : 0u, half}, /* straddles root lcp == 0 */
+            {half > 1u ? half - 2u : 0u, half > 1u ? half - 1u : 0u},
+            {half, half + (half > 1u ? 1u : 0u)},
+            {1u, 1u <= max_b ? 1u : 0u},
+            {max_b > 2u ? max_b - 2u : 0u, max_b > 1u ? max_b - 1u : 0u},
+        };
+
+        /* Build mixed touching, gapped, gap-collapsing, and zero-length intervals + contiguous partition. */
+        struct wm_interval ivs[] = {
+            {0u, 0u},
+            {0u, 10u},
+            {10u, 10u},
+            {10u, 99u},
+            {100u, 160u}, /* bucket 0 */
+            {220u, 280u}, /* bucket 0 -> merges with [100,160) after level 0 when max_b goes to ones! */
+            {447u, 449u}, /* crosses 448-bit line boundary */
+            {449u, 896u}, /* touching previous! */
+            {896u, n > 28673u ? 28672u : n / 2u},
+            {n > 28673u ? 28672u : n / 2u, n > 28673u ? 28674u : n - 1u}, /* crosses 4 KiB chunk boundary */
+            {n - 1u, n},
+        };
+        const size_t niv = sizeof ivs / sizeof ivs[0];
+        uint64_t pts[16];
+        size_t npart = 12u;
+        pts[0] = 0u;
+        pts[1] = 0u; /* zero-length piece inside partition */
+        pts[2] = 10u;
+        pts[3] = 100u;
+        pts[4] = 160u;
+        pts[5] = 220u;
+        pts[6] = 448u;
+        pts[7] = 448u; /* interior zero-length piece */
+        pts[8] = 896u;
+        pts[9] = n > 28673u ? 28671u : n / 2u;
+        pts[10] = n > 28673u ? 28673u : n - 1u;
+        pts[11] = n - 1u;
+        pts[12] = n;
+
+        for (size_t wi = 0u; wi < sizeof wins / sizeof wins[0]; wi++) {
+            uint32_t lo = wins[wi].lo, hi = wins[wi].hi;
+            uint64_t want_many[16], want_tot = 0u;
+            for (size_t k = 0u; k < niv; k++) {
+                uint64_t c = 0u;
+                if (lo <= hi) {
+                    for (uint64_t p = ivs[k].a; p < ivs[k].b; p++)
+                        if (buckets[p] >= lo && buckets[p] <= hi)
+                            c++;
+                }
+                want_many[k] = c;
+                want_tot += c;
+            }
+            uint64_t got_u[16], got_c[16], tot_u = UINT64_MAX, tot_c = UINT64_MAX;
+            CHECK(wm_range_count_many(c_unc, ivs, niv, lo, hi, got_u) == 0);
+            CHECK(wm_range_count_many(c_cac, ivs, niv, lo, hi, got_c) == 0);
+            CHECK(wm_range_count_total(c_unc, ivs, niv, lo, hi, &tot_u) == 0);
+            CHECK(wm_range_count_total(c_cac, ivs, niv, lo, hi, &tot_c) == 0);
+            CHECK_EQ_U64(want_tot, tot_u);
+            CHECK_EQ_U64(want_tot, tot_c);
+            for (size_t k = 0u; k < niv; k++) {
+                CHECK_EQ_U64(want_many[k], got_u[k]);
+                CHECK_EQ_U64(want_many[k], got_c[k]);
+            }
+
+            uint64_t want_p[16], want_psum = 0u;
+            for (size_t k = 0u; k < npart; k++) {
+                uint64_t c = 0u;
+                if (lo <= hi) {
+                    for (uint64_t p = pts[k]; p < pts[k + 1u]; p++)
+                        if (buckets[p] >= lo && buckets[p] <= hi)
+                            c++;
+                }
+                want_p[k] = c;
+                want_psum += c;
+            }
+            uint64_t pu[16], pc[16], su = UINT64_MAX, sc = UINT64_MAX;
+            tilefile_explain_reset();
+            CHECK(wm_range_count_partition(c_unc, pts, npart, lo, hi, pu, &su) == 0);
+            struct tilefile_explain ex_u, ex_c;
+            tilefile_explain_get(&ex_u);
+            tilefile_explain_reset();
+            CHECK(wm_range_count_partition(c_cac, pts, npart, lo, hi, pc, &sc) == 0);
+            tilefile_explain_get(&ex_c);
+            CHECK_EQ_U64(want_psum, su);
+            CHECK_EQ_U64(want_psum, sc);
+            /* Cached partition must deduplicate touching branch boundaries just like uncached mode! */
+            CHECK_EQ_U64(ex_u.ranks, ex_c.ranks);
+            for (size_t k = 0u; k < npart; k++) {
+                CHECK_EQ_U64(want_p[k], pu[k]);
+                CHECK_EQ_U64(want_p[k], pc[k]);
+            }
+        }
+
+        /* Bad-argument checks on total and partition APIs (separate fresh error checks). */
+        uint64_t bad_pts[3] = {10u, 5u, 20u};
+        uint64_t bad_out[2] = {0, 0};
+        struct wm_interval bad_iv[2] = {{5u, 15u}, {10u, 20u}};
+        uint64_t dummy = 0u;
+        CHECK(wm_range_count_partition(c_unc, bad_pts, 2u, 0u, max_b, bad_out, &dummy) == -1);
+        CHECK(wm_cursor_error(c_unc) == WM_E_ARG);
+        struct wm_cursor *c_arg = wm_cursor_new(wm_unc);
+        CHECK(c_arg != NULL);
+        CHECK(wm_range_count_total(c_arg, bad_iv, 2u, 0u, max_b, &dummy) == -1);
+        CHECK(wm_cursor_error(c_arg) == WM_E_ARG);
+        wm_cursor_free(c_arg);
+
+        /* Deep last-level (d = wb - 1) chunk corruption MUST be caught when lo is odd! */
+        if (wb == 8u) {
+            uint64_t lpl = n / WM_LINE_BITS + 1u;
+            size_t last_lvl_off = (size_t)(WM_HEADER_SIZE + (uint64_t)(wb - 1u) * lpl * WM_LINE_BYTES + 12u);
+            CHECK(last_lvl_off < buf_sz);
+            buf[last_lvl_off] ^= 0x01u;
+            /* Use uncached buffer handle so the mutated byte is read & verified fresh. */
+            struct wm_index *wm_mut = NULL;
+            CHECK(wm_open(-1, buf, wm_bytes, n, 0u, wm_bytes, wp.t_epoch, wp.t_step, wp.wm_bits, wm_crc, &wm_mut) ==
+                  TILEFILE_OK);
+            struct wm_cursor *c_mut1 = wm_cursor_new(wm_mut);
+            struct wm_cursor *c_mut2 = wm_cursor_new(wm_mut);
+            CHECK(c_mut1 != NULL && c_mut2 != NULL);
+            uint64_t mut_sum = 0u;
+            struct wm_interval all_iv[1] = {{0u, n}};
+            CHECK(wm_range_count_total(c_mut1, all_iv, 1u, 1u, max_b, &mut_sum) == -1);
+            CHECK(wm_cursor_error(c_mut1) == WM_E_CORRUPT);
+            uint64_t mut_p[16];
+            CHECK(wm_range_count_partition(c_mut2, pts, npart, 1u, max_b, mut_p, &mut_sum) == -1);
+            CHECK(wm_cursor_error(c_mut2) == WM_E_CORRUPT);
+            wm_cursor_free(c_mut1);
+            wm_cursor_free(c_mut2);
+            wm_close(wm_mut);
+        }
+
+        wm_cursor_free(c_unc);
+        wm_cursor_free(c_cac);
+        wm_set_cache(wm_cac, NULL, 0u);
+        wm_close(wm_unc);
+        wm_close(wm_cac);
+        blkcache_free(cache);
+        free(buf);
+        fclose(out);
+        free(buckets);
+    }
+}
+
+/* 10,000-case random + adversarial differential fuzz of area_count_checked_time vs brute-force linear scan,
+ * asserting exact equality AND wm_extracts == 0 on EVERY SINGLE CASE (TESTING §9, DESIGN §12.9). */
+static void timed_bbox_10000_case_differential_fuzz_zero_extracts(void)
+{
+    const size_t n = 10000u; /* spans 3 FOR-64 superblocks (crosses 64-key scan callbacks mid-run!) */
+    uint64_t *codes = malloc(n * sizeof *codes);
+    int64_t *ts = malloc(n * sizeof *ts);
+    CHECK(codes != NULL && ts != NULL);
+
+    /* Plant 4 world corners, duplicate Morton codes, dense Beijing cluster, narrow 1-unit clusters,
+     * and global scatter so every spatial & temporal edge case is densely populated. */
+    uint32_t corner_xy[4][2] = {
+        {0u, 0u}, {UINT32_MAX, 0u}, {0u, UINT32_MAX}, {UINT32_MAX, UINT32_MAX},
+    };
+    for (size_t i = 0u; i < n; i++) {
+        uint32_t x, y;
+        uint64_t r = check_rand();
+        if (i < 16u) {
+            x = corner_xy[i & 3u][0];
+            y = corner_xy[i & 3u][1];
+        } else if (i < 100u) {
+            /* 84 identical Morton codes (> SCAN_LIMIT = 64!) force timed walk all the way to level 32! */
+            x = (843u << 22) + 12345u;
+            y = (388u << 22) + 67890u;
+        } else if (i % 2u == 0u) {
+            /* Dense cluster inside tile 10/843/388 */
+            x = (843u << 22) + (uint32_t)(r & ((1u << 22) - 1u));
+            y = (388u << 22) + (uint32_t)((r >> 22) & ((1u << 22) - 1u));
+        } else {
+            /* Global uniform scatter */
+            x = (uint32_t)(r & 0xFFFFFFFFu);
+            y = (uint32_t)((r >> 32) & 0xFFFFFFFFu);
+        }
+        codes[i] = geo_code(x, y);
+        ts[i] = INT64_C(1700000000) + (int64_t)(check_rand() % 100000u);
+    }
+
+    /* Sort by (code, ts) for direct linear-scan oracle and custom pyr_thresh=4096 build. */
+    struct radix_pair *pairs = malloc(n * sizeof *pairs);
+    CHECK(pairs != NULL);
+    for (size_t i = 0u; i < n; i++) {
+        pairs[i].code = codes[i];
+        pairs[i].tkey = (uint64_t)ts[i] ^ (UINT64_C(1) << 63);
+    }
+    qsort(pairs, n, sizeof *pairs, cmp_radix_pair);
+    uint32_t *ox = malloc(n * sizeof *ox);
+    uint32_t *oy = malloc(n * sizeof *oy);
+    int64_t *oq = malloc(n * sizeof *oq);
+    CHECK(ox != NULL && oy != NULL && oq != NULL);
+    int64_t raw_tmin = INT64_MAX;
+    for (size_t i = 0u; i < n; i++) {
+        codes[i] = pairs[i].code;
+        ts[i] = (int64_t)(pairs[i].tkey ^ (UINT64_C(1) << 63));
+        if (ts[i] < raw_tmin)
+            raw_tmin = ts[i];
+        geo_split(codes[i], &ox[i], &oy[i]);
+    }
+    free(pairs);
+
+    size_t sz = 0u;
+    struct wm_params wp;
+    unsigned char *buf = build_timed_gpt2_pyr_buf(codes, ts, n, 4096u, 10u, &sz, &wp);
+    CHECK(buf != NULL);
+    /* Independent quantized timestamps (never calls wm_bucket_of or wm_make_filter!). */
+    for (size_t i = 0u; i < n; i++)
+        oq[i] = raw_tmin + ((ts[i] - raw_tmin) / 10) * 10;
+
+    struct tilefile tf;
+    CHECK(tilefile_check(buf, sz, &tf) == TILEFILE_OK);
+    struct blkcache *cache = blkcache_new(16u);
+    CHECK(cache != NULL);
+    tilefile_set_cache(&tf, cache);
+
+    int64_t tmin = wm_time_min(&wp), tmax = wm_time_max(&wp);
+    uint64_t tspan = (uint64_t)(tmax - tmin);
+
+    /* Explicit adversarial edge cases first, then random boxes × windows to reach 10,000 cases. */
+    const struct area_box edge_boxes[] = {
+        {.x0 = 0u, .y0 = 0u, .x1 = UINT32_MAX, .y1 = UINT32_MAX},
+        {.x0 = 0u, .y0 = 0u, .x1 = 0u, .y1 = 0u},
+        {.x0 = UINT32_MAX, .y0 = UINT32_MAX, .x1 = UINT32_MAX, .y1 = UINT32_MAX},
+        {.x0 = 0u, .y0 = UINT32_MAX, .x1 = 0u, .y1 = UINT32_MAX},
+        {.x0 = UINT32_MAX, .y0 = 0u, .x1 = UINT32_MAX, .y1 = 0u},
+        {.x0 = (843u << 22) + 12345u, .y0 = (388u << 22) + 67890u, .x1 = (843u << 22) + 12345u, .y1 = (388u << 22) + 67890u},
+        {.x0 = 843u << 22, .y0 = 388u << 22, .x1 = (844u << 22) - 1u, .y1 = (389u << 22) - 1u},
+        {.x0 = (843u << 22) + 1u, .y0 = (388u << 22) + 1u, .x1 = (844u << 22) - 2u, .y1 = (389u << 22) - 2u},
+        {.x0 = 0u, .y0 = 0u, .x1 = UINT32_MAX, .y1 = 0u},
+        {.x0 = 0u, .y0 = 0u, .x1 = 0u, .y1 = UINT32_MAX},
+        {.x0 = UINT32_MAX - 10u, .y0 = 0u, .x1 = UINT32_MAX, .y1 = UINT32_MAX},
+        {.x0 = 0u, .y0 = UINT32_MAX - 10u, .x1 = UINT32_MAX, .y1 = UINT32_MAX},
+    };
+    const size_t n_edge = sizeof edge_boxes / sizeof edge_boxes[0];
+
+    const size_t total_cases = 10000u;
+    for (size_t tc = 0u; tc < total_cases; tc++) {
+        struct area_box box;
+        memset(&box, 0, sizeof box);
+        if (tc < n_edge * 8u) {
+            box = edge_boxes[tc % n_edge];
+        } else if ((tc & 3u) == 0u) {
+            /* Random sub-box inside dense Beijing cluster */
+            uint32_t a = (uint32_t)(check_rand() & ((1u << 22) - 1u));
+            uint32_t b = (uint32_t)(check_rand() & ((1u << 22) - 1u));
+            uint32_t c = (uint32_t)(check_rand() & ((1u << 22) - 1u));
+            uint32_t d = (uint32_t)(check_rand() & ((1u << 22) - 1u));
+            box.x0 = (843u << 22) + (a < b ? a : b);
+            box.x1 = (843u << 22) + (a < b ? b : a);
+            box.y0 = (388u << 22) + (c < d ? c : d);
+            box.y1 = (388u << 22) + (c < d ? d : c);
+        } else if ((tc & 3u) == 1u) {
+            /* Narrow / 1-unit degenerate box anchored on an actual point */
+            size_t pi = (size_t)(check_rand() % n);
+            uint32_t pad_x = (uint32_t)(check_rand() & 3u);
+            uint32_t pad_y = (uint32_t)(check_rand() & 3u);
+            box.x0 = ox[pi] > pad_x ? ox[pi] - pad_x : 0u;
+            box.x1 = UINT32_MAX - ox[pi] > pad_x ? ox[pi] + pad_x : UINT32_MAX;
+            box.y0 = oy[pi] > pad_y ? oy[pi] - pad_y : 0u;
+            box.y1 = UINT32_MAX - oy[pi] > pad_y ? oy[pi] + pad_y : UINT32_MAX;
+        } else {
+            /* Full 32-bit random box */
+            uint32_t a = (uint32_t)check_rand();
+            uint32_t b = (uint32_t)check_rand();
+            uint32_t c = (uint32_t)check_rand();
+            uint32_t d = (uint32_t)check_rand();
+            box.x0 = a < b ? a : b;
+            box.x1 = a < b ? b : a;
+            box.y0 = c < d ? c : d;
+            box.y1 = c < d ? d : c;
+        }
+
+        int64_t t0, t1;
+        unsigned wmode = (unsigned)(tc % 10u);
+        if (wmode == 0u) {
+            t0 = tmin;
+            t1 = tmax; /* full span */
+        } else if (wmode == 1u) {
+            int64_t pt = tmin + (int64_t)((check_rand() % (wp.max_bucket + 1u)) * wp.t_step);
+            t0 = pt;
+            t1 = pt; /* lo == hi single bucket */
+        } else if (wmode == 2u) {
+            t0 = tmin + 1;
+            t1 = tmin + (int64_t)wp.t_step - 1; /* empty sub-step */
+        } else if (wmode == 3u) {
+            t0 = tmin - 500;
+            t1 = tmin - 1; /* empty before */
+        } else if (wmode == 4u) {
+            t0 = tmax + 1;
+            t1 = tmax + 500; /* empty after */
+        } else {
+            uint64_t r1 = check_rand() % (tspan + 1u);
+            uint64_t r2 = check_rand() % (tspan + 1u);
+            t0 = tmin + (int64_t)(r1 < r2 ? r1 : r2);
+            t1 = tmin + (int64_t)(r1 < r2 ? r2 : r1);
+        }
+
+        /* Independent quantized-interval oracle (zero calls to wm_make_filter / wm_bucket_of). */
+        uint64_t want = 0u;
+        for (size_t i = 0u; i < n; i++) {
+            if (ox[i] >= box.x0 && ox[i] <= box.x1 && oy[i] >= box.y0 && oy[i] <= box.y1 &&
+                oq[i] >= t0 && oq[i] <= t1)
+                want++;
+        }
+
+        /* Exercise BOTH cached and uncached on adversarial edge boxes (tc < n_edge*8) and tail cases! */
+        int use_uncached = (tc >= 9900u) || (tc < n_edge * 8u && (tc & 1u) != 0u);
+        tilefile_set_cache(&tf, use_uncached ? NULL : cache);
+
+        tilefile_explain_reset();
+        uint64_t got = UINT64_MAX;
+        CHECK(area_count_checked_time(&tf, &box, t0, t1, &got, NULL) == 0);
+        struct tilefile_explain ex;
+        tilefile_explain_get(&ex);
+        CHECK_EQ_U64(want, got);
+        CHECK_EQ_U64(0u, ex.wm_extracts);
+    }
+
+    tilefile_set_cache(&tf, NULL);
+    tilefile_close(&tf);
+    blkcache_free(cache);
+    free(buf);
+    free(oq);
+    free(oy);
+    free(ox);
+    free(ts);
+    free(codes);
+
+    /* Explicit mid-walk batch-flush test (18,000 disjoint alternating in/out runs > TIME_COUNT_BATCH_CAP=16384):
+     * places 36,000 points as 18,000 pairs {(i<<8, y=1) [inside], (i<<8, y=2) [outside]} so every pair
+     * shares top Morton bits and alternates strictly inside/outside in sorted Morton order -> forces
+     * exactly 18,000 disjoint runs, pool growth 4096 -> 16384, a mid-walk flush, and final tail flush! */
+    {
+        const size_t fn = 36000u;
+        uint64_t *fc = malloc(fn * sizeof *fc);
+        int64_t *ft = malloc(fn * sizeof *ft);
+        CHECK(fc != NULL && ft != NULL);
+        for (size_t i = 0u; i < fn; i++) {
+            uint32_t pair = (uint32_t)(i >> 1);
+            uint32_t x = pair << 8;
+            uint32_t y = (i & 1u) == 0u ? 1u : 2u;
+            fc[i] = geo_code(x, y);
+            ft[i] = INT64_C(1700000000) + (int64_t)((i % 100u) * 10u);
+        }
+        struct radix_pair *fp = malloc(fn * sizeof *fp);
+        CHECK(fp != NULL);
+        for (size_t i = 0u; i < fn; i++) {
+            fp[i].code = fc[i];
+            fp[i].tkey = (uint64_t)ft[i] ^ (UINT64_C(1) << 63);
+        }
+        qsort(fp, fn, sizeof *fp, cmp_radix_pair);
+        for (size_t i = 0u; i < fn; i++) {
+            fc[i] = fp[i].code;
+            ft[i] = (int64_t)(fp[i].tkey ^ (UINT64_C(1) << 63));
+        }
+        free(fp);
+
+        size_t fsz = 0u;
+        unsigned char *fbuf = build_timed_gpt2_pyr_buf(fc, ft, fn, 4096u, 10u, &fsz, NULL);
+        CHECK(fbuf != NULL);
+        struct tilefile ftf;
+        CHECK(tilefile_check(fbuf, fsz, &ftf) == TILEFILE_OK);
+        struct area_box fbox = {.x0 = 0u, .y0 = 0u, .x1 = UINT32_MAX, .y1 = 1u};
+        int64_t ft0 = INT64_C(1700000200), ft1 = INT64_C(1700000700);
+        uint64_t fwant = 0u;
+        for (size_t i = 0u; i < fn; i++) {
+            uint32_t wx, wy;
+            geo_split(fc[i], &wx, &wy);
+            if (wy <= 1u && ft[i] >= ft0 && ft[i] <= ft1)
+                fwant++;
+        }
+        tilefile_explain_reset();
+        uint64_t fgot = UINT64_MAX;
+        CHECK(area_count_checked_time(&ftf, &fbox, ft0, ft1, &fgot, NULL) == 0);
+        struct tilefile_explain fex;
+        tilefile_explain_get(&fex);
+        CHECK_EQ_U64(fwant, fgot);
+        CHECK_EQ_U64(0u, fex.wm_extracts);
+        CHECK(fex.intervals > 16384u); /* proves pool growth & mid-walk batch flush actually occurred! */
+        tilefile_close(&ftf);
+        free(fbuf);
+        free(ft);
+        free(fc);
+    }
+}
+
+/* Exercises the Step 26 pyramid-prefix-sum timed tile solver across all fast & adaptive paths
+ * (all-match, ne==1, direct 1x1 partition, ultra-sparse 4x4->1x1, sparse tile + next_sb), including
+ * non-zero tile_lo (z>=1), PLUS forged-CRC structural corruption proofs:
+ *   1. Sum-preserving 5+5 -> 6+4 pixel redistribution rejected BOTH cold AND after untimed cache warm!
+ *   2. Pyramid/superblock point-count mismatch rejected even on empty-window timed queries!
+ *   3. Sparse timed tile successor superblock corruption rejected! */
+static void timed_pyramid_solver_adaptive_and_cut_corruption_rejected(void)
+{
+    /* Build 25,000 points with pyr_thresh = 4096:
+     *   - 2,000 points strictly BEFORE tile 10/843/388 (ensures tile_lo > 0!)
+     *   - 12,000 points INSIDE tile 10/843/388 with:
+     *       * pixel Morton cell 0 = 5 points, cell 1 = 5 points (enables exact 5+5 -> 6+4 forgery!)
+     *       * remaining 11,990 points spread across > 600 distinct pixels (> 256, > 150 4x4 blocks!)
+     *         so BOTH direct 1x1 (tile_total >= 2*nb4) AND ultra-sparse 4x4->1x1 (tile_total < 2*nb4) fire!
+     *   - 5,000 points concentrated in ONE single pixel of tile 10/844/388 (dense ne==1 fast path!)
+     *   - 2,000 points in sparse tile 10/845/388 (< pyr_thresh = 4096)
+     *   - 4,000 points strictly AFTER tile 10/845/388 (provides a successor superblock next_sb!) */
+    const size_t n = 25000u;
+    uint64_t *codes = malloc(n * sizeof *codes);
+    int64_t *ts = malloc(n * sizeof *ts);
+    CHECK(codes != NULL && ts != NULL);
+
+    size_t k = 0u;
+    /* 1. 2,000 points before 10/843/388 (in tile 10/100/100) */
+    for (size_t i = 0u; i < 2000u; i++, k++) {
+        uint32_t x = (100u << 22) + (uint32_t)(i * 131u & ((1u << 22) - 1u));
+        uint32_t y = (100u << 22) + (uint32_t)(i * 257u & ((1u << 22) - 1u));
+        codes[k] = geo_code(x, y);
+        ts[k] = INT64_C(1700000000) + (int64_t)(i % 500u);
+    }
+    /* 2. 12,000 points in dense tile 10/843/388 */
+    uint64_t base_843 = geo_code(843u << 22, 388u << 22);
+    /* Morton cell 0 (5 pts) and Morton cell 1 (5 pts) */
+    for (size_t i = 0u; i < 5u; i++, k++) {
+        codes[k] = base_843 + ((uint64_t)0u << 28) + i * 10u;
+        ts[k] = INT64_C(1700000000) + (int64_t)(100u + i);
+    }
+    for (size_t i = 0u; i < 5u; i++, k++) {
+        codes[k] = base_843 + ((uint64_t)1u << 28) + i * 10u;
+        ts[k] = INT64_C(1700000000) + (int64_t)(200u + i);
+    }
+    /* Remaining 11,990 points inside tile 10/843/388 covering ALL adaptive 4x4 -> 1x1 branches:
+     *   - Block 1 (cells 16, 17, 18 -> 3 pixels, 6 pts total): ALL 6 match rare window [450, 459]
+     *     (proves multi-pixel full-match block shortcut cnt4 == raw4!).
+     *   - Blocks 2..5 (cells 32+3*b+{0,1,2} -> 3 pixels per block, 12 pts each): 4 pts in rare
+     *     window [450, 459] and 8 pts outside (proves multi-pixel MIXED block -> Stage 2
+     *     wm_range_count_many + k-index bookkeeping + per-block child sum check!).
+     *   - Remaining 11,936 points across 900+ distinct 4x4 blocks (cell = 256 + (i%900)*37) with
+     *     20 rare points in single-pixel blocks (proves e-s == 1 shortcut!) and nb4 >= 500 so
+     *     tile_total (~42) < 2*nb4 forces the 4x4 -> 1x1 path while dense window forces Direct 1x1! */
+    for (size_t i = 0u; i < 6u; i++, k++) {
+        uint16_t cell = (uint16_t)(16u + (i % 3u)); /* 4x4 block 1: 3 pixels, 100% rare match */
+        codes[k] = base_843 + ((uint64_t)cell << 28) + (uint64_t)(i * 11u);
+        ts[k] = INT64_C(1700000000) + (int64_t)(450u + (i % 10u));
+    }
+    for (size_t b = 0u; b < 4u; b++) {
+        for (size_t j = 0u; j < 12u; j++, k++) {
+            uint16_t cell = (uint16_t)((2u + b) * 16u + (j % 3u)); /* 3 pixels per block, mixed match */
+            codes[k] = base_843 + ((uint64_t)cell << 28) + (uint64_t)(j * 13u);
+            ts[k] = INT64_C(1700000000) + (int64_t)(j < 4u ? (450u + (j % 10u)) : (j * 20u));
+        }
+    }
+    for (size_t i = 0u; i < 11936u; i++, k++) {
+        uint16_t cell = (uint16_t)(256u + (i % 900u) * 37u);
+        codes[k] = base_843 + ((uint64_t)cell << 28) + (uint64_t)(i & 0xFFFFu);
+        if (i < 20u) {
+            ts[k] = INT64_C(1700000000) + (int64_t)(450u + (i % 10u));
+        } else {
+            ts[k] = INT64_C(1700000000) + (int64_t)(i % 400u);
+        }
+    }
+    /* 3. 5,000 points in ONE pixel of dense tile 10/844/388 (ne == 1 fast path) */
+    uint64_t base_844 = geo_code(844u << 22, 388u << 22);
+    for (size_t i = 0u; i < 5000u; i++, k++) {
+        codes[k] = base_844 + ((uint64_t)42u << 28) + (uint64_t)i;
+        ts[k] = INT64_C(1700000000) + (int64_t)(i % 500u);
+    }
+    /* 4. 2,000 points in sparse tile 10/845/388 (< pyr_thresh) */
+    uint64_t base_845 = geo_code(845u << 22, 388u << 22);
+    for (size_t i = 0u; i < 2000u; i++, k++) {
+        uint16_t cell = (uint16_t)((i * 19u) & 0xFFFFu);
+        codes[k] = base_845 + ((uint64_t)cell << 28) + (uint64_t)i;
+        ts[k] = INT64_C(1700000000) + (int64_t)(i % 500u);
+    }
+    /* 5. 4,000 points after 10/845/388 (tile 10/950/950 -> guarantees next_sb AND extends dataset tmax to
+     *    +600 so [tmin, tmin+499] is a truly ACTIVE WM filter matching 100% of 10/843/388!). */
+    uint64_t base_950 = geo_code(950u << 22, 950u << 22);
+    for (size_t i = 0u; i < 4000u; i++, k++) {
+        codes[k] = base_950 + ((uint64_t)(i & 0xFFu) << 28) + (uint64_t)i;
+        ts[k] = INT64_C(1700000000) + (int64_t)(i == 0u ? 600u : (i % 500u));
+    }
+    CHECK_EQ_U64(n, k);
+
+    struct radix_pair *pairs = malloc(n * sizeof *pairs);
+    CHECK(pairs != NULL);
+    for (size_t i = 0u; i < n; i++) {
+        pairs[i].code = codes[i];
+        pairs[i].tkey = (uint64_t)ts[i] ^ (UINT64_C(1) << 63);
+    }
+    qsort(pairs, n, sizeof *pairs, cmp_radix_pair);
+    for (size_t i = 0u; i < n; i++) {
+        codes[i] = pairs[i].code;
+        ts[i] = (int64_t)(pairs[i].tkey ^ (UINT64_C(1) << 63));
+    }
+    free(pairs);
+
+    size_t sz = 0u;
+    struct wm_params wp;
+    unsigned char *buf = build_timed_gpt2_pyr_buf(codes, ts, n, 4096u, 1u, &sz, &wp);
+    CHECK(buf != NULL);
+
+    struct tilefile tf;
+    CHECK(tilefile_check(buf, sz, &tf) == TILEFILE_OK);
+    struct blkcache *cache = blkcache_new(16u);
+    CHECK(cache != NULL);
+    tilefile_set_cache(&tf, cache);
+
+    uint64_t *got_px = malloc(RENDER_PIXELS * sizeof *got_px);
+    uint64_t *want_px = malloc(RENDER_PIXELS * sizeof *want_px);
+    CHECK(got_px != NULL && want_px != NULL);
+
+    struct {
+        unsigned z;
+        uint32_t x, y;
+    } test_tiles[] = {
+        {0u, 0u, 0u},      /* dense, tile_lo == 0 */
+        {10u, 843u, 388u}, /* dense, tile_lo > 0, > 256 pixels & > 200 4x4 blocks */
+        {10u, 844u, 388u}, /* dense, ne == 1 fast path */
+        {10u, 845u, 388u}, /* sparse (< pyr_thresh), has next_sb */
+    };
+    int64_t tmin = wm_time_min(&wp), tmax = wm_time_max(&wp);
+    struct {
+        int64_t t0, t1;
+    } test_wins[] = {
+        {tmin - 10, tmin - 1},       /* empty */
+        {tmin, tmax},                /* all-match bypass */
+        {tmin, tmin + 499},          /* all-match inside active WM filter */
+        {tmin + 100, tmin + 350},    /* dense -> Direct 1x1 partition (tile_total >= 2*nb4) */
+        {tmin + 450, tmin + 459},    /* ultra-sparse -> 4x4 -> 1x1 (tile_total == 42 < 2*nb4) */
+        {tmin + 450, tmin + 450},    /* single rare bucket (5 pts) */
+    };
+
+    for (size_t ti = 0u; ti < sizeof test_tiles / sizeof test_tiles[0]; ti++) {
+        unsigned z = test_tiles[ti].z;
+        uint32_t tx = test_tiles[ti].x, ty = test_tiles[ti].y;
+        uint64_t low = z == 0u ? 0u : geo_code((uint32_t)((uint64_t)tx << (32u - z)),
+                                               (uint32_t)((uint64_t)ty << (32u - z)));
+        uint64_t high = z == 0u ? UINT64_MAX : (low | (UINT64_MAX >> (2u * z)));
+        unsigned shift = 24u - z;
+        for (size_t wi = 0u; wi < sizeof test_wins / sizeof test_wins[0]; wi++) {
+            int64_t t0 = test_wins[wi].t0, t1 = test_wins[wi].t1;
+            struct wm_time_filter flt;
+            CHECK(wm_make_filter(&wp, t0, t1, &flt) == 0);
+            memset(want_px, 0, RENDER_PIXELS * sizeof *want_px);
+            uint64_t want_tot = 0u;
+            for (size_t i = 0u; i < n; i++) {
+                if (codes[i] < low || codes[i] > high)
+                    continue;
+                uint16_t b = wm_bucket_of(&wp, ts[i]);
+                if (!flt.empty && b >= flt.lo && b <= flt.hi) {
+                    uint32_t wx, wy;
+                    geo_split(codes[i], &wx, &wy);
+                    want_px[(((wy >> shift) & 0xFFu) << 8) | ((wx >> shift) & 0xFFu)]++;
+                    want_tot++;
+                }
+            }
+            uint64_t got_tot = UINT64_MAX;
+            CHECK(render_count_checked_time(&tf, z, tx, ty, t0, t1, got_px, &got_tot) == RENDER_OK);
+            CHECK_EQ_U64(want_tot, got_tot);
+            CHECK(memcmp(want_px, got_px, RENDER_PIXELS * sizeof *got_px) == 0);
+        }
+    }
+
+    tilefile_set_cache(&tf, NULL);
+    tilefile_close(&tf);
+    blkcache_free(cache);
+
+    /* Adversarial Corruption 1 (Codex Blocker #1): Forge sum-preserving 5+5 -> 6+4 pixel redistribution
+     * in dense tile 10/843/388 with valid blob CRC-32, pidx CRC-32, and header CRC-32!
+     * MUST be rejected BOTH cold AND after untimed render has already warmed blkcache & pidx_verified! */
+    {
+        unsigned char *forged = malloc(sz);
+        CHECK(forged != NULL);
+        memcpy(forged, buf, sz);
+        uint64_t pidx_count = load_le64(forged + 288);
+        uint64_t pidx_off = load_le64(forged + 320);
+        uint64_t key_843 = ((uint64_t)10u << 48) | (base_843 >> 44);
+        int found_843 = 0;
+        for (uint64_t pi = 0u; pi < pidx_count; pi++) {
+            unsigned char *ent = forged + pidx_off + pi * GPT2_PENTRY_WIRE_SIZE;
+            if (load_le64(ent + 0) == key_843) {
+                uint64_t foff = load_le64(ent + 8);
+                uint32_t clen = load_le32(ent + 24);
+                CHECK(clen >= 2u);
+                /* First two bytes of blob encode cell 0 (val=5 -> 10) and cell 1 (val=5 -> 10). */
+                CHECK_EQ_U64(10u, forged[foff + 0]);
+                CHECK_EQ_U64(10u, forged[foff + 1]);
+                forged[foff + 0] = 12u; /* 6 << 1 */
+                forged[foff + 1] = 8u;  /* 4 << 1 (sum unchanged: 6 + 4 == 5 + 5!) */
+                store_le32(ent + 28, crc32_all(forged + foff, clen));
+                found_843 = 1;
+                break;
+            }
+        }
+        CHECK(found_843 == 1);
+        store_le32(forged + 340, crc32_all(forged + pidx_off, (size_t)(pidx_count * GPT2_PENTRY_WIRE_SIZE)));
+        recompute_gpt2_header_crc(forged);
+
+        /* 1a. Cold timed render MUST fail with RENDER_DATA_ERROR on BOTH narrow AND full-span windows. */
+        struct tilefile tf_cold;
+        CHECK(tilefile_check(forged, sz, &tf_cold) == TILEFILE_OK);
+        uint64_t pts_out = 0u;
+        CHECK(render_count_checked_time(&tf_cold, 10u, 843u, 388u, tmin + 100, tmin + 350, got_px, &pts_out) ==
+              RENDER_DATA_ERROR);
+        CHECK(render_count_checked_time(&tf_cold, 10u, 843u, 388u, tmin, tmax, got_px, &pts_out) ==
+              RENDER_DATA_ERROR);
+        tilefile_close(&tf_cold);
+
+        /* 1b. Untimed render warms blkcache + pidx_verified first; subsequent timed render (both full-span
+         *     and narrow window) MUST STILL fail with RENDER_DATA_ERROR! */
+        struct tilefile tf_warm;
+        CHECK(tilefile_check(forged, sz, &tf_warm) == TILEFILE_OK);
+        struct blkcache *wcache = blkcache_new(16u);
+        CHECK(wcache != NULL);
+        tilefile_set_cache(&tf_warm, wcache);
+        CHECK(render_count_checked(&tf_warm, 10u, 843u, 388u, got_px, &pts_out) == RENDER_OK);
+        CHECK(render_count_checked_time(&tf_warm, 10u, 843u, 388u, tmin, tmax, got_px, &pts_out) ==
+              RENDER_DATA_ERROR);
+        CHECK(render_count_checked_time(&tf_warm, 10u, 843u, 388u, tmin + 100, tmin + 350, got_px, &pts_out) ==
+              RENDER_DATA_ERROR);
+        tilefile_set_cache(&tf_warm, NULL);
+        tilefile_close(&tf_warm);
+        blkcache_free(wcache);
+        free(forged);
+    }
+
+    /* Adversarial Corruption 2 (Codex Blocker #2): Corrupt a superblock overlapping dense tile 10/843/388
+     * OR sparse tile 10/845/388's successor superblock and verify timed render rejects it BEFORE any
+     * empty-window shortcut returns 0 points! */
+    {
+        unsigned char *bad_sb = malloc(sz);
+        CHECK(bad_sb != NULL);
+        memcpy(bad_sb, buf, sz);
+        /* Flip a byte inside the first superblock overlapping 10/843/388 (tile_lo = 2000 -> SB 0). */
+        bad_sb[GPT2_HEADER_SIZE + 16u] ^= 0xFFu;
+        struct tilefile tf_bad;
+        CHECK(tilefile_check(bad_sb, sz, &tf_bad) == TILEFILE_OK);
+        uint64_t pts_out = 0u;
+        /* Even on an EMPTY-RESULT window [tmin + 495, tmin + 499] (0 points in 10/843/388!), spatial
+         * lower_bound / verification runs BEFORE tile_total == 0 return and catches the corrupt SB! */
+        CHECK(render_count_checked_time(&tf_bad, 10u, 843u, 388u, tmin + 495, tmin + 499, got_px, &pts_out) ==
+              RENDER_DATA_ERROR);
+        tilefile_close(&tf_bad);
+        free(bad_sb);
+
+        /* 2b. Forged pe->tile_points (11999 instead of 12000, valid pidx/header CRCs) MUST fail on an
+         *     empty-result timed window BEFORE tile_total == 0 can return an empty tile! */
+        unsigned char *bad_pt = malloc(sz);
+        CHECK(bad_pt != NULL);
+        memcpy(bad_pt, buf, sz);
+        uint64_t pidx_count = load_le64(bad_pt + 288);
+        uint64_t pidx_off = load_le64(bad_pt + 320);
+        uint64_t key_843 = ((uint64_t)10u << 48) | (base_843 >> 44);
+        int patched_pt = 0;
+        for (uint64_t pi = 0u; pi < pidx_count; pi++) {
+            unsigned char *ent = bad_pt + pidx_off + pi * GPT2_PENTRY_WIRE_SIZE;
+            if (load_le64(ent + 0) == key_843) {
+                store_le64(ent + 16, load_le64(ent + 16) - 1u);
+                patched_pt = 1;
+                break;
+            }
+        }
+        CHECK(patched_pt == 1);
+        store_le32(bad_pt + 340, crc32_all(bad_pt + pidx_off, (size_t)(pidx_count * GPT2_PENTRY_WIRE_SIZE)));
+        recompute_gpt2_header_crc(bad_pt);
+        struct tilefile tf_pt;
+        CHECK(tilefile_check(bad_pt, sz, &tf_pt) == TILEFILE_OK);
+        CHECK(render_count_checked_time(&tf_pt, 10u, 843u, 388u, tmin + 495, tmin + 499, got_px, &pts_out) ==
+              RENDER_DATA_ERROR);
+        tilefile_close(&tf_pt);
+        free(bad_pt);
+    }
+
+    /* Adversarial Corruption 3: Corrupt successor superblock (next_sb = 6) of sparse tile 10/845/388
+     * (points [19000, 21000) end in SB 5, next_sb = 20999 / 4096 + 1 = 6) and verify rejection! */
+    {
+        unsigned char *bad_next = malloc(sz);
+        CHECK(bad_next != NULL);
+        memcpy(bad_next, buf, sz);
+        uint64_t dir_off = load_le64(bad_next + 312);
+        uint64_t block_count = load_le64(bad_next + 280);
+        uint64_t next_sb = 20999u / FOR64_SUPER + 1u;
+        CHECK(next_sb < block_count);
+        /* block_offs[] starts after first_keys[block_count] (8 * block_count bytes) at dir_off. */
+        uint64_t sb6_off = load_le64(bad_next + dir_off + block_count * 8u + next_sb * 8u);
+        CHECK(sb6_off + 8u < dir_off);
+        bad_next[sb6_off + 4u] ^= 0xFFu;
+        struct tilefile tf_next;
+        CHECK(tilefile_check(bad_next, sz, &tf_next) == TILEFILE_OK);
+        uint64_t pts_out = 0u;
+        CHECK(render_count_checked_time(&tf_next, 10u, 845u, 388u, tmin + 100, tmin + 350, got_px, &pts_out) ==
+              RENDER_DATA_ERROR);
+        tilefile_close(&tf_next);
+        free(bad_next);
+    }
+
+    free(got_px);
+    free(want_px);
+    free(buf);
+    free(ts);
+    free(codes);
+}
+
 const struct check_case wm_cases[] = {
     {"wm_popcount_dispatch_matches_scalar_swar",
      "broken x86-64 popcnt dispatch, wrong SWAR bitmask, untested software fallback, unsafe error sanitization, or first-use pthread_once data race across threads (step 24)",
@@ -2101,13 +3012,22 @@ const struct check_case wm_cases[] = {
      "DESIGN.md §9.3 WM binary header offsets disagreeing with wm_open, legacy .pts starting with GPSTPTT\\0 rejected, or magic-corrupted timed .pts misread as coordinates (step 21)",
      hand_assembled_wm_binary_and_pts_framing_match_design_spec},
     {"timed_gpt2_render_area_and_export_match_brute_force_oracle",
-     "multi-run timed build diverging from single-run, depth-step/4-quadrant parallel timed render differing from brute-force pixel counts, concurrent quadrant thread-claim races, lost worker error detail, or timed box count/export disagreeing with linear scan (step 21/24)",
+     "multi-run timed build diverging from single-run, 1M+ dense pyramid timed render differing from brute-force pixel counts, concurrent shared-dataset races, lost WM error detail, or timed box count/export disagreeing with linear scan (step 21/24/26)",
      timed_gpt2_render_area_and_export_match_brute_force_oracle},
     {"concurrent_shared_gpt2_and_wm_readers_are_race_free",
-     "data races on sb_verified/pidx_verified atomic bitsets over shared pread fds, zoom-1 count mismatch, cursor aliasing, or thread-local error races across concurrent .gpt2/WM readers under ThreadSanitizer (step 24)",
+     "data races on sb_verified/pidx_verified/pidx_cuts_verified atomic bitsets over shared pread fds, zoom-1 count mismatch, cursor aliasing, or thread-local error races across concurrent .gpt2/WM readers under ThreadSanitizer (step 24/26)",
      concurrent_shared_gpt2_and_wm_readers_are_race_free},
     {"cached_gpt2_wm_parity_explain_corrupt_and_1mib_stress",
      "checked-data cache diverging from uncached results, failing to hit bytes_crc==0/chunk_reads==0 on warm repeats, admitting corrupt blocks on cold bit-flips, or racing under 8-worker 1 MiB shared cache contention (step 25)",
      cached_gpt2_wm_parity_explain_corrupt_and_1mib_stress},
+    {"wm_batch_total_and_partition_edge_cases_match_oracle",
+     "empty-interval dropping, touching-interval merging, trailing-zero early exit (last_one_level), Kernel B wpfx rank evaluation, or deep last-level chunk corruption mishandled across cached and uncached WM batch/total/partition calls (step 26)",
+     wm_batch_total_and_partition_edge_cases_match_oracle},
+    {"timed_bbox_10000_case_differential_fuzz_zero_extracts",
+     "coalesced timed /count edge-leaf run collection, 64-key scan boundary state, Morton spread check, batch flush, UINT32_MAX corners, or lo==hi single-bucket filter disagreeing with brute force or invoking wm_extract (step 26)",
+     timed_bbox_10000_case_differential_fuzz_zero_extracts},
+    {"timed_pyramid_solver_adaptive_and_cut_corruption_rejected",
+     "missing tile_lo offset on z>=1 dense pyramid tiles, direct 1x1 or 4x4->1x1 adaptive solver bug, forged sum-preserving 5+5->6+4 pyramid redistribution slipping past cold or post-untimed-warm verify_pyr_pixel_cuts, or corrupt superblock skipped on empty-window/sparse timed tiles (step 26)",
+     timed_pyramid_solver_adaptive_and_cut_corruption_rejected},
 };
 const size_t wm_cases_count = sizeof wm_cases / sizeof wm_cases[0];

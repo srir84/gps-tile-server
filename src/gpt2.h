@@ -120,9 +120,10 @@ int gpt2_lower_bound(struct gpt2_cursor *c, uint64_t lo, uint64_t hi, uint64_t v
 int gpt2_tile_counts(struct gpt2_cursor *c, unsigned zoom, uint32_t x, uint32_t y,
                      uint64_t counts[GPT2_TILE_PIXELS], uint64_t *points_out);
 
-/* Time-filtered tile pixel counts using the embedded Wavelet Matrix (depth-step refinement +
- * subtree pruning + optional 4-quadrant parallelism for >= 1M-point tiles). When !flt->active,
- * delegates to gpt2_tile_counts(). Returns 0 or -1 with *err_out set. */
+/* Time-filtered tile pixel counts using the embedded Wavelet Matrix and pyramid Morton prefix sums
+ * (or unified Morton scan for sparse tiles < pyr_thresh), solved via direct 1x1 contiguous WM
+ * partition or 4x4->1x1 adaptive pruning for ultra-sparse windows, with first-use pixel-boundary
+ * verification against FOR-64 superblocks. Returns 0 or -1 with *err_out set. */
 int gpt2_tile_counts_time(const struct gpt2_file *g, unsigned zoom, uint32_t x, uint32_t y,
                           const struct wm_time_filter *flt, uint64_t counts[GPT2_TILE_PIXELS],
                           uint64_t *points_out, enum gpt2_err_code *err_out);
