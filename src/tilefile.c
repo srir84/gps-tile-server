@@ -6,12 +6,65 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include "gpt2.h"
+
+static _Thread_local char g_tilefile_last_err[192];
+
+void tilefile_clear_error(void)
+{
+    g_tilefile_last_err[0] = '\0';
+}
+
+void tilefile_record_error(const char *source, const char *what, uint64_t where, int has_where, int sys_errno)
+{
+    if (g_tilefile_last_err[0] != '\0')
+        return; /* first error sticks until cleared */
+    const char *msg = what != NULL && what[0] != '\0' ? what : "unknown error";
+    char errbuf[96];
+    errbuf[0] = '\0';
+    if (sys_errno != 0) {
+        /* strerror_r with _POSIX_C_SOURCE 200809L (XSI int return; fallback to numeric errno). */
+        if (strerror_r(sys_errno, errbuf, sizeof errbuf) != 0)
+            snprintf(errbuf, sizeof errbuf, "errno=%d", sys_errno);
+    }
+    int n = 0;
+    if (source == NULL || source[0] == '\0') {
+        n = snprintf(g_tilefile_last_err, sizeof g_tilefile_last_err, "%s", msg);
+    } else if (has_where && errbuf[0] != '\0') {
+        n = snprintf(g_tilefile_last_err, sizeof g_tilefile_last_err, "%s: %s (where=%" PRIu64 ", %s)",
+                     source, msg, where, errbuf);
+    } else if (has_where) {
+        n = snprintf(g_tilefile_last_err, sizeof g_tilefile_last_err, "%s: %s (where=%" PRIu64 ")",
+                     source, msg, where);
+    } else if (errbuf[0] != '\0') {
+        n = snprintf(g_tilefile_last_err, sizeof g_tilefile_last_err, "%s: %s (%s)", source, msg, errbuf);
+    } else {
+        n = snprintf(g_tilefile_last_err, sizeof g_tilefile_last_err, "%s: %s", source, msg);
+    }
+    if (n <= 0) {
+        g_tilefile_last_err[0] = '\0';
+        return;
+    }
+    size_t len = (size_t)n < sizeof g_tilefile_last_err ? (size_t)n : sizeof g_tilefile_last_err - 1u;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char ch = (unsigned char)g_tilefile_last_err[i];
+        if (ch < 0x20u || ch >= 0x7fu || ch == '"')
+            g_tilefile_last_err[i] = ' ';
+    }
+    g_tilefile_last_err[len] = '\0';
+}
+
+const char *tilefile_last_error(void)
+{
+    return g_tilefile_last_err;
+}
 
 static uint32_t load_le32(const unsigned char *p)
 {
@@ -122,13 +175,16 @@ enum tilefile_status tilefile_open(const char *path, struct tilefile *tf)
     unsigned char probe[8];
     size_t want_probe = size < sizeof probe ? (size_t)size : sizeof probe;
     size_t got_probe = 0;
-    while (got_probe < want_probe) {
-        ssize_t r = pread(fd, probe + got_probe, want_probe - got_probe, (off_t)got_probe);
+    while (got_probe < want_probe && got_probe < sizeof probe) {
+        size_t rem = want_probe - got_probe;
+        if (rem > sizeof probe - got_probe)
+            rem = sizeof probe - got_probe;
+        ssize_t r = pread(fd, probe + got_probe, rem, (off_t)got_probe);
         if (r < 0 && errno == EINTR)
             continue;
         if (r < 0)
             return close_with(fd, TILEFILE_OPEN_ERROR);
-        if (r == 0)
+        if (r == 0 || (size_t)r > rem)
             return close_with(fd, TILEFILE_CORRUPT);
         got_probe += (size_t)r;
     }
@@ -152,14 +208,18 @@ enum tilefile_status tilefile_open(const char *path, struct tilefile *tf)
         return close_with(fd, TILEFILE_NOT_GPT);
     if (size < BUILD_HEADER_SIZE) { /* too small to be worth mapping: read it to say what is wrong */
         unsigned char head[BUILD_HEADER_SIZE];
+        size_t want_head = (size_t)size;
         size_t got = 0;
-        while (got < (size_t)size) {
-            ssize_t r = pread(fd, head + got, (size_t)size - got, (off_t)got);
+        while (got < want_head && got < sizeof head) {
+            size_t rem = want_head - got;
+            if (rem > sizeof head - got)
+                rem = sizeof head - got;
+            ssize_t r = pread(fd, head + got, rem, (off_t)got);
             if (r < 0 && errno == EINTR)
                 continue;
             if (r < 0)
                 return close_with(fd, TILEFILE_OPEN_ERROR);
-            if (r == 0)
+            if (r == 0 || (size_t)r > rem)
                 return close_with(fd, TILEFILE_CORRUPT);
             got += (size_t)r;
         }

@@ -189,10 +189,13 @@ def test_the_real_docs_give_each_step_only_its_step_table_rows():
     with tempfile.TemporaryDirectory() as tmp:
         repo = Repo(tmp, docs={"docs/DESIGN.md": (real / "DESIGN.md").read_text(),
                                "docs/TESTING.md": (real / "TESTING.md").read_text()})
-        for step in ["24", "40"]:  # rows of the .gpt header's table and §8's, not steps (12, 16 and 21 are steps now)
+        for step in ["32", "40"]:  # rows of the .gpt/.gpt2 header tables, not steps (12, 16, 21 and 24–30 are steps now)
             assert repo.review(step).returncode == 2, step
         for step, words in [("8", "Export"), ("10", "GeoLife"), ("19", "v1 cleanup"), ("20", ".gpt2"),
-                            ("21", "Time index"), ("22", "Fast server"), ("23", "Benchmarks")]:
+                            ("21", "Time index"), ("22", "Fast server"), ("23", "Benchmarks"),
+                            ("24", "Reconcile"), ("25", "Checked-data"), ("26", "Sub-5 ms"),
+                            ("27", "Reactor-inline"), ("28", "Interactive time"), ("29", "Adversarial"),
+                            ("30", "Billion-scale")]:
             assert repo.review(step).returncode == 0, step
             prompt = (repo.fake / "prompt.txt").read_text()
             design_rows = prompt.split("(DESIGN §12):\n")[1].split("\n\nTests this step")[0].splitlines()

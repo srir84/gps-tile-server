@@ -1,6 +1,6 @@
 # Step reports
 
-gpstiles is being built in small, reviewed steps across six stages (v1 in stages 1–5; v2 in stage 6). Each report has the real command output, the bugs planted to prove the tests, and what the reviewers found.
+gpstiles is being built in small, reviewed steps across seven stages (v1 in stages 1–5; v2 in stage 6; world-class hardening & optimization in stage 7). Each report has the real command output, the bugs planted to prove the tests, and what the reviewers found.
 
 | Stage | Step | Built |
 |---|---|---|
@@ -31,6 +31,7 @@ gpstiles is being built in small, reviewed steps across six stages (v1 in stages
 | | [21](step-21.md) | Optional Wavelet-Matrix time index: `--time-col`, `GPSTWM1\0` pure-`pread()` BFS queries, `?t0=&t1=`, browser Time Slider |
 | | [22](step-22.md) | Fast server + indexed PNG: 8-bit `PLTE`+`tRNS` (RGBA fallback > 255 colors), reactor + worker pools, keep-alive, `ETag`/`304`, export isolation |
 | | [23](step-23.md) | Dockerized 2 GiB / 4 GiB benchmark suite (`bench/`) vs ClickHouse, PostGIS, `datamaps`, and v1; updated `README.md`; `v1.0.0` release |
+| 7 · world-class hardening | [24](step-24.md) | Reconciled `origin/main` (2-parent merge preserving `v1.0.0`), cross-platform CI + `make tsan`, x86-64 runtime `popcnt`, `--version`, async 5xx logging, UI `.gpt2` badge, 2M timed `make demo` |
 
 ## Where the evidence is
 

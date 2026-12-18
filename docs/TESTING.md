@@ -46,7 +46,7 @@ flowchart TB
 | 6 Commit | Pre-commit hook | `make check` + `make sanitize` green | Commit refused | §12.5 |
 | 7 Deploy | `make deploy` (from step 5b) | Smoke test green | Automatic rollback | §12.6 |
 | Release | `make release` (from step 9) | Smoke test of the packaged build green | No tag, no package | §12.7 |
-| Linux | GitHub Actions (`.github/workflows/linux.yml`), every push | `make check` + `make sanitize` green with gcc and clang on Ubuntu | Red badge in the README | — |
+| CI | GitHub Actions (`.github/workflows/linux.yml`), every push | `make check` + `make sanitize` + `make tsan` green on Linux x86-64 (gcc, clang), Linux arm64 (clang), and macOS arm64 (clang), plus x86-64 `popcnt` and 2M demo smoke | Red badge in the README | — |
 
 ---
 
@@ -244,6 +244,13 @@ At least 2 deliberate breaks per step from step 1 on. Steps 0a and 0b use a setu
 | 21 | Wavelet Matrix rank/select and 2D+time range counts = brute force on random `(code, time)` points (ties, extremes, empty ranges) · level-synchronous BFS and early pruning match full scan | Bad `t0`/`t1` (`t0 > t1`, non-integer, overflow) → 400 · `?t0=&t1=` on tiles, `/count`, `/export.csv` matches Python brute-force · Chrome Time Slider updates view and counts |
 | 22 | Indexed PNG (`PLTE`+`tRNS`+LUT, plus automatic RGBA fallback for tiles with > 255 distinct colors such as counts 1..1,000) decodes to the exact same RGBA pixels as `tile_rules.py` for empty, single-point, max-density, > 255-color and random tiles | HTTP/1.1 keep-alive (multiple requests per socket, idle timeout, bad request closes cleanly) · `ETag` / `If-None-Match` → 304 · concurrent slow exports do not starve tile workers |
 | 23 | Benchmark harness config/parser unit checks (no live DB required in `make check`) | `make release-test` smoke test for `1.0.0` · Dockerized 2 GiB / 4 GiB benchmark script validation in `step-23.sh` (SKIPPED without Docker) |
+| 24 | Multi-threaded concurrency stress unit test on shared `.gpt2` + Wavelet Matrix (`sb_verified`/`pidx_verified` atomics, `gpt2_tile_counts`, `gpt2_tile_counts_time`, `area_count_checked_time`, `wm_range_count_many`) under `make tsan` · runtime `popcnt` parity against scalar SWAR on edge bit patterns | `gpstiles --version` & `version` (exit 0, rejects extra args with exit 2) · HTTP 5xx responses write one structured sanitized stderr line with `gpt2`/`wm` detail · `/api/datasets` `"format"` field + Chrome UI `.gpt` vs `.gpt2` badge · `make demo-build` (2M synthetic timed flights) verified against independent count & decoded PNG · Linux x86-64 GCC/Clang `objdump` confirms `popcnt` instruction in `step-24.sh` |
+| 25 | Bounded sharded refcounted CLOCK cache concurrency + eviction + admission-CRC tests · partial 64-key sub-block `gpt2_lower_bound` parity vs full-superblock decode · `--explain` counter invariants | Cold-cache bit-flip → `500` (never wrong count) · warm repeat `bytes_crc == 0` · 8-worker 1 MiB cache TSan/ASan stress · OSM CLI single-pass dir load parity |
+| 26 | Shared empty-dropping level-synchronous WM interval-count unit tests · 10,000-case random bbox × window differential fuzz vs brute-force (degenerate edges, `UINT32_MAX`, `lo == hi`) · pyramid-prefix-sum timed tile counts = brute force | T-Drive `time-compare` 9/9 parity & warm p50 `≤ 5 ms` (beating `clickhouse_morton`) · timed PNG sha256 byte-identical to `v1.0.0` · `wm_extracts == 0` on `/count` |
+| 27 | Pre-render strong ETag determinism + ABI golden-bytes test · `fstat()` mutation bypass + fail-closed corrupt latch unit checks · Prometheus `/metrics` format & monotonic counters | `304` p50 `≤ 0.1 ms` with 0 `pread`s (`strace`) and 0 PNG encodes · post-warm-hit corruption still returns `500` + `no-store` · tile p95 `≤ 2×` idle under 8 counts + 4 slow exports · `promtool check metrics` |
+| 28 | WM `/histogram` exactness (`Σ bins == /count`, power-of-two bins `64\|128\|256`) · `?max=N` bounds validation & ETag inclusion | Raw-CSV & ClickHouse `GROUP BY` histogram parity · headless Chrome 60-frame scrub (p95 `≤ 16.7 ms`, 0 blank frames) + URL hash restore |
+| 29 | `gpstiles verify` single-bit-flip detection across every section · libFuzzer corpus replay in `make check` (`for64` round-trip, `gpt2_open_buf`, WM, HTTP head, import) · Nth `malloc`/`pread`/`write` fault injection | 24+ CPU-h CRC-repairing libFuzzer soak with 0 crashes/hangs/mismatches · 1,000-run interrupted-build crash harness (`ENOSPC`, `SIGKILL`, publish boundaries) |
+| 30 | Frozen held-out query generator determinism + DuckDB oracle schema tests (no live DB required in `make check`) | 1.2B timed AIS + 668M timed NYC 4 GiB 5-engine Docker benchmark parity & latency · multi-arch release tarball smoke tests (`≤ 512 KiB` stripped) |
 
 ---
 
@@ -265,9 +272,10 @@ At least 2 deliberate breaks per step from step 1 on. Steps 0a and 0b use a setu
 |---|---|---|
 | End-to-end and answer checks | Python, built-in modules only | C: more code for the same checks. Extra Python packages: an install step |
 | Real-data checks | Separate `make check-data` | Inside `make check`: needs 447 MB of data and takes minutes |
-| Fuzzing tool | Not used. Level 3 random bad input, plus reviewers' fuzzing against the Python rules (step 12: 3,000 files) | libFuzzer / AFL: extra setup |
+| Fuzzing tool | Stage 7 (step 29, approved 2026-12-17): 5 Clang libFuzzer targets with a CRC-repairing custom mutator (CI smoke + multi-core local soak), with the minimized regression corpus replayed inside `make check` | Unreplayed ad-hoc fuzzing or heavy AFL daemon in `make check` |
+| Thread safety | Stage 7 (step 24, approved 2026-12-17): `make tsan` (ThreadSanitizer) on macOS and Linux CI alongside `make sanitize` (ASan + UBSan) | Valgrind Helgrind: slower and redundant with TSan + ASan |
 | Code coverage | Not measured | `llvm-cov` report: not set up |
-| CI | GitHub Actions on Linux (`make check` + `make sanitize`, gcc and clang, every push) · the local pre-commit hook and `make verify` on macOS | The real-data checks run only on the developer's Mac (the data isn't in the repo) |
+| CI | GitHub Actions across Linux x86-64 (gcc, clang), Linux arm64 (clang), and macOS arm64 (clang) (`make check` + `make sanitize` + `make tsan`, every push) · the local pre-commit hook and `make verify` on macOS | The real-data checks run only on the developer's Mac (the data isn't in the repo) |
 | Closed loop | Codex reviewer · Stop hook · local service + release (decision 2026-10-28); from step 3a also a separate Claude skeptic agent, in its own copy | Public server: out of scope (DESIGN §14) |
 
 ---

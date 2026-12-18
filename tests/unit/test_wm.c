@@ -7,6 +7,8 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -680,9 +682,9 @@ static void radix_sort_pairs_matches_qsort_with_heavy_duplicates(void)
 }
 
 /* Builds a timed .gpt2 into an in-memory buffer (and optionally writes to a temp FILE*). */
-static unsigned char *build_timed_gpt2_buf(const uint64_t *codes, const int64_t *ts, size_t n,
-                                           uint64_t mem_bytes, uint32_t time_step, size_t *size_out,
-                                           FILE **keep_file)
+static unsigned char *build_timed_gpt2_buf_ex(const uint64_t *codes, const int64_t *ts, size_t n,
+                                              uint64_t mem_bytes, uint64_t pyr_thresh, uint32_t time_step,
+                                              size_t *size_out, FILE **keep_file)
 {
     FILE *pts = make_timed_pts(codes, ts, n);
     FILE *runs = tmpfile();
@@ -708,7 +710,7 @@ static unsigned char *build_timed_gpt2_buf(const uint64_t *codes, const int64_t 
         st = BUILD_BAD_TIME;
     struct build_finish_opts opts = {
         .format = BUILD_FORMAT_V2,
-        .pyr_thresh = 0u,
+        .pyr_thresh = pyr_thresh,
         .time_step = time_step,
         .min_time_step_out = NULL,
         .open_tmp = open_tmp_cb,
@@ -731,6 +733,13 @@ static unsigned char *build_timed_gpt2_buf(const uint64_t *codes, const int64_t 
     else
         fclose(out);
     return buf;
+}
+
+static unsigned char *build_timed_gpt2_buf(const uint64_t *codes, const int64_t *ts, size_t n,
+                                           uint64_t mem_bytes, uint32_t time_step, size_t *size_out,
+                                           FILE **keep_file)
+{
+    return build_timed_gpt2_buf_ex(codes, ts, n, mem_bytes, 0u, time_step, size_out, keep_file);
 }
 
 static void corrupt_wm_sections_and_bad_headers_are_rejected(void)
@@ -1071,6 +1080,32 @@ static void hand_assembled_wm_binary_and_pts_framing_match_design_spec(void)
     fclose(runs);
 }
 
+struct quad_par_arg {
+    const struct tilefile *tf;
+    const uint64_t *want_px;
+    uint64_t want_big;
+    _Atomic int *go;
+    int failed;
+};
+
+static void *quad_par_caller(void *arg)
+{
+    struct quad_par_arg *a = arg;
+    uint64_t *px = malloc(RENDER_PIXELS * sizeof *px);
+    if (px == NULL) {
+        a->failed = 1;
+        return NULL;
+    }
+    while (atomic_load_explicit(a->go, memory_order_acquire) == 0) {
+    }
+    uint64_t got = 0;
+    if (render_count_checked_time(a->tf, 0, 0, 0, 3, 9, px, &got) != RENDER_OK || got != a->want_big ||
+        memcmp(a->want_px, px, RENDER_PIXELS * sizeof *px) != 0)
+        a->failed = 1;
+    free(px);
+    return NULL;
+}
+
 struct export_check_ctx {
     const uint64_t *want_codes;
     size_t want_n;
@@ -1300,14 +1335,361 @@ static void timed_gpt2_render_area_and_export_match_brute_force_oracle(void)
     uint64_t got_big = 0;
     CHECK(render_count_checked_time(&tf, 0, 0, 0, 3, 9, got_px, &got_big) == RENDER_OK);
     CHECK_EQ_U64(want_big, got_big);
-    CHECK(memcmp(want_px, got_px, RENDER_PIXELS * sizeof *want_px) == 0);
+    CHECK(memcmp(want_px, got_px, RENDER_PIXELS * sizeof *got_px) == 0);
+
+    /* Concurrent callers competing for g_time_extra_threads under TSan (joins all started threads before CHECK). */
+    {
+        _Atomic int go = 0;
+        pthread_t tids[2];
+        struct quad_par_arg par[2];
+        int started = 0;
+        for (int i = 0; i < 2; i++) {
+            par[i] = (struct quad_par_arg){&tf, want_px, want_big, &go, 0};
+            if (pthread_create(&tids[i], NULL, quad_par_caller, &par[i]) != 0)
+                break;
+            started++;
+        }
+        atomic_store_explicit(&go, 1, memory_order_release);
+        int join_err = 0;
+        for (int i = 0; i < started; i++) {
+            if (pthread_join(tids[i], NULL) != 0)
+                join_err = 1;
+        }
+        CHECK(started == 2 && join_err == 0 && par[0].failed == 0 && par[1].failed == 0);
+    }
+
+    /* Corrupt WM level-0 chunk 20 (strictly inside quadrant 2's pixel subdivisions, untouched by
+     * wm_open or quadrant boundary cuts) and verify worker error + "wm:" detail propagate. */
+    {
+        uint64_t wm_off = load_le64(big_buf + 344);
+        size_t bad_off = (size_t)(wm_off + WM_HEADER_SIZE + (20u * WM_CHUNK_LINES + 5u) * WM_LINE_BYTES + 12u);
+        CHECK(bad_off < big_sz);
+        big_buf[bad_off] ^= 0xFFu;
+        tilefile_clear_error();
+        CHECK(render_count_checked_time(&tf, 0, 0, 0, 3, 9, got_px, &got_big) == RENDER_DATA_ERROR);
+        CHECK(strstr(tilefile_last_error(), "wm:") != NULL);
+        tilefile_clear_error();
+    }
+
     tilefile_close(&tf);
     free(big_buf);
     free(got_px);
     free(want_px);
 }
 
+struct popcnt_race_arg {
+    uint64_t seed;
+    _Atomic int *go;
+    int bad;
+};
+
+static void *popcnt_race_worker(void *arg)
+{
+    struct popcnt_race_arg *a = arg;
+    while (atomic_load_explicit(a->go, memory_order_acquire) == 0) {
+    }
+    uint64_t s = a->seed;
+    for (int i = 0; i < 2000; i++) {
+        s ^= s >> 12;
+        s ^= s << 25;
+        s ^= s >> 27;
+        uint64_t x = s * UINT64_C(0x2545F4914F6CDD1D);
+        if (wm_popcount64(x) != wm_popcount64_sw(x)) {
+            a->bad = 1;
+            break;
+        }
+    }
+    return NULL;
+}
+
+static void wm_popcount_dispatch_matches_scalar_swar(void)
+{
+    /* Run synchronized workers FIRST (before any serial wm_popcount64 / wm_has_hw_popcnt call in
+     * this process) so concurrent first-use pthread_once initialization is genuinely exercised. */
+    _Atomic int go = 0;
+    pthread_t tids[8];
+    struct popcnt_race_arg args[8];
+    int started = 0;
+    for (int i = 0; i < 8; i++) {
+        args[i] = (struct popcnt_race_arg){.seed = UINT64_C(0x123456789ABCDEF0) + (uint64_t)i * 97u, .go = &go, .bad = 0};
+        if (pthread_create(&tids[i], NULL, popcnt_race_worker, &args[i]) != 0)
+            break;
+        started++;
+    }
+    atomic_store_explicit(&go, 1, memory_order_release);
+    int join_err = 0;
+    for (int i = 0; i < started; i++) {
+        if (pthread_join(tids[i], NULL) != 0)
+            join_err = 1;
+    }
+    CHECK(started == 8 && join_err == 0);
+    for (int i = 0; i < 8; i++)
+        CHECK(args[i].bad == 0);
+
+    static const uint64_t edges[] = {
+        0u,
+        UINT64_MAX,
+        UINT64_C(0x5555555555555555),
+        UINT64_C(0xAAAAAAAAAAAAAAAA),
+        UINT64_C(0x0F0F0F0F0F0F0F0F),
+        UINT64_C(0xF0F0F0F0F0F0F0F0),
+        UINT64_C(0x0102040810204080),
+        UINT64_C(0x8000000000000001),
+    };
+    for (size_t i = 0; i < sizeof edges / sizeof edges[0]; i++)
+        CHECK_EQ_U64(wm_popcount64_sw(edges[i]), wm_popcount64(edges[i]));
+    for (unsigned b = 0; b < 64u; b++) {
+        uint64_t bit = UINT64_C(1) << b;
+        uint64_t prefix = b == 63u ? UINT64_MAX : (bit - 1u);
+        CHECK_EQ_U64(1u, wm_popcount64(bit));
+        CHECK_EQ_U64(1u, wm_popcount64_sw(bit));
+        CHECK_EQ_U64(wm_popcount64_sw(prefix), wm_popcount64(prefix));
+    }
+
+#if defined(__x86_64__) && defined(__linux__)
+    /* On x86-64 Linux with popcnt in /proc/cpuinfo, verify runtime dispatch actually chose HW popcnt. */
+    FILE *ci = fopen("/proc/cpuinfo", "r");
+    if (ci != NULL) {
+        char line[1024];
+        int cpu_has_popcnt = 0;
+        while (fgets(line, sizeof line, ci) != NULL) {
+            if (strncmp(line, "flags", 5) == 0 && strstr(line, " popcnt") != NULL) {
+                cpu_has_popcnt = 1;
+                break;
+            }
+        }
+        fclose(ci);
+        if (cpu_has_popcnt)
+            CHECK(wm_has_hw_popcnt() == 1);
+    }
+#endif
+
+    /* Exercise x86-64 software fallback path on a real WM query, then restore original dispatch state. */
+    {
+        int orig_hw = wm_has_hw_popcnt();
+        uint64_t sw_codes[512];
+        int64_t sw_ts[512];
+        uint64_t want = 0;
+        for (size_t i = 0; i < 512u; i++) {
+            sw_codes[i] = geo_code((uint32_t)(i * 8000000u), (uint32_t)(i * 6000000u));
+            sw_ts[i] = 1700000000 + (int64_t)(i & 31u);
+            if ((i & 31u) >= 5u && (i & 31u) <= 12u)
+                want++;
+        }
+        size_t sw_sz = 0;
+        unsigned char *sw_buf = build_timed_gpt2_buf(sw_codes, sw_ts, 512u, 4u << 20, 1u, &sw_sz, NULL);
+        CHECK(sw_buf != NULL);
+        wm_set_sw_popcnt_for_test(1);
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__POPCNT__)
+        CHECK(wm_has_hw_popcnt() == 0);
+#endif
+        CHECK_EQ_U64(wm_popcount64_sw(UINT64_C(0xF0E1D2C3B4A59687)), wm_popcount64(UINT64_C(0xF0E1D2C3B4A59687)));
+        struct tilefile sw_tf;
+        CHECK(tilefile_check(sw_buf, sw_sz, &sw_tf) == TILEFILE_OK);
+        uint64_t got = 0;
+        CHECK(tilefile_count_tile_time(&sw_tf, 0u, 0u, 0u, 1700000005, 1700000012, &got) == 0);
+        CHECK_EQ_U64(want, got);
+        tilefile_close(&sw_tf);
+        free(sw_buf);
+        wm_set_sw_popcnt_for_test(0);
+        CHECK(wm_has_hw_popcnt() == orig_hw);
+    }
+
+    /* Verify thread-local error sanitization strips control chars, quotes, and non-ASCII bytes. */
+    {
+        tilefile_clear_error();
+        CHECK(tilefile_last_error()[0] == '\0');
+        tilefile_record_error("test", "line1\r\n\t\"bad\"\x01\x7f\x80\xff", 42u, 1, EIO);
+        const char *msg = tilefile_last_error();
+        CHECK(strncmp(msg, "test: ", 6) == 0);
+        CHECK(strstr(msg, "where=42") != NULL);
+        for (const unsigned char *p = (const unsigned char *)msg; *p != '\0'; p++)
+            CHECK(*p >= 0x20u && *p < 0x7fu && *p != '"');
+        tilefile_clear_error();
+        CHECK(tilefile_last_error()[0] == '\0');
+    }
+}
+
+struct conc_reader_arg {
+    const struct tilefile *tf;
+    const struct tilefile *bad_tf;
+    const struct area_box *box;
+    int64_t t0, t1;
+    uint64_t want_world_all;
+    uint64_t want_z1[4];
+    uint64_t want_world_time;
+    uint64_t want_box_all;
+    uint64_t want_box_time;
+    _Atomic int *go;
+    int tid;
+    int failed;
+};
+
+static void *conc_reader_worker(void *arg)
+{
+    struct conc_reader_arg *a = arg;
+    uint64_t *px = malloc(RENDER_PIXELS * sizeof *px);
+    if (px == NULL) {
+        a->failed = 1;
+        return NULL;
+    }
+    while (atomic_load_explicit(a->go, memory_order_acquire) == 0) {
+    }
+    for (int iter = 0; iter < 4 && !a->failed; iter++) {
+        uint64_t pts = 0;
+        uint32_t qx = (uint32_t)(a->tid & 1);
+        uint32_t qy = (uint32_t)((a->tid >> 1) & 1);
+        /* Exercise cold sb_verified / pidx_verified atomic bitsets and shared-fd pread() WM queries concurrently. */
+        if (render_count_checked(a->tf, 0, 0, 0, px, &pts) != RENDER_OK || pts != a->want_world_all)
+            a->failed = 1;
+        if (render_count_checked(a->tf, 1, qx, qy, px, &pts) != RENDER_OK || pts != a->want_z1[(qy << 1) | qx])
+            a->failed = 1;
+        if (render_count_checked_time(a->tf, 0, 0, 0, a->t0, a->t1, px, &pts) != RENDER_OK || pts != a->want_world_time)
+            a->failed = 1;
+        uint64_t cnt = 0;
+        if (area_count_checked(a->tf, a->box, &cnt, NULL) != AREA_OK || cnt != a->want_box_all)
+            a->failed = 1;
+        if (area_count_checked_time(a->tf, a->box, a->t0, a->t1, &cnt, NULL) != AREA_OK || cnt != a->want_box_time)
+            a->failed = 1;
+        /* Exercise concurrent thread-local error recording & clearing on a shared-fd corrupt WM dataset. */
+        tilefile_clear_error();
+        if (render_count_checked_time(a->bad_tf, 0, 0, 0, a->t0, a->t1, px, &pts) != RENDER_DATA_ERROR ||
+            strstr(tilefile_last_error(), "wm:") == NULL)
+            a->failed = 1;
+        tilefile_clear_error();
+        if (tilefile_last_error()[0] != '\0')
+            a->failed = 1;
+    }
+    free(px);
+    return NULL;
+}
+
+static void concurrent_shared_gpt2_and_wm_readers_are_race_free(void)
+{
+    /* 40,000 points across 10 superblocks and pyr_thresh=4096 so world + all 4 zoom-1 tiles sit in the
+     * dense pyramid (exercising both sb_verified and pidx_verified atomic bitsets over shared pread fds). */
+    const size_t n = 40000u;
+    uint64_t *codes = malloc(n * sizeof *codes);
+    int64_t *ts = malloc(n * sizeof *ts);
+    CHECK(codes != NULL && ts != NULL);
+    struct area_box box;
+    const char *why = NULL;
+    CHECK(area_parse_bbox("-60,-30,90,50", &box, &why) == 0);
+    const int64_t t0 = 1700000000 + 200;
+    const int64_t t1 = 1700000000 + 700;
+    uint64_t want_z1[4] = {0, 0, 0, 0};
+    uint64_t want_world_time = 0, want_box_all = 0, want_box_time = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t wx = (uint32_t)(((uint64_t)i * UINT64_C(2654435761)) & UINT32_MAX);
+        uint32_t wy = (uint32_t)(((uint64_t)i * UINT64_C(2246822519) + 17u) & UINT32_MAX);
+        codes[i] = geo_code(wx, wy);
+        uint32_t qx = wx >> 31;
+        uint32_t qy = wy >> 31;
+        want_z1[(qy << 1) | qx]++;
+        int64_t t = 1700000000 + (int64_t)((i * 37u) % 1000u);
+        ts[i] = t;
+        int in_time = (t >= t0 && t <= t1);
+        int in_box = (wx >= box.x0 && wx <= box.x1 && wy >= box.y0 && wy <= box.y1);
+        if (in_time)
+            want_world_time++;
+        if (in_box)
+            want_box_all++;
+        if (in_box && in_time)
+            want_box_time++;
+    }
+    size_t sz = 0;
+    unsigned char *buf = build_timed_gpt2_buf_ex(codes, ts, n, 8u << 20, 4096u, 1u, &sz, NULL);
+    CHECK(buf != NULL);
+    free(codes);
+    free(ts);
+
+    /* Write healthy and corrupt-after-open copies to real files and open both via tilefile_open() (shared fd). */
+    char good_path[] = "/tmp/gpstiles-wm-good-XXXXXX";
+    char bad_path[] = "/tmp/gpstiles-wm-bad-XXXXXX";
+    int gfd = mkstemp(good_path);
+    int bfd = mkstemp(bad_path);
+    CHECK(gfd >= 0 && bfd >= 0);
+    size_t wrote_g = 0, wrote_b = 0;
+    while (wrote_g < sz) {
+        ssize_t w = write(gfd, buf + wrote_g, sz - wrote_g);
+        if (w <= 0)
+            break;
+        wrote_g += (size_t)w;
+    }
+    while (wrote_b < sz) {
+        ssize_t w = write(bfd, buf + wrote_b, sz - wrote_b);
+        if (w <= 0)
+            break;
+        wrote_b += (size_t)w;
+    }
+    close(gfd);
+    uint64_t wm_off = load_le64(buf + 344);
+    free(buf);
+    CHECK(wrote_g == sz && wrote_b == sz);
+
+    struct tilefile tf, bad_tf;
+    enum tilefile_status st_good = tilefile_open(good_path, &tf);
+    enum tilefile_status st_bad = tilefile_open(bad_path, &bad_tf);
+    /* Corrupt WM level-0 chunk 0 line 1 on disk AFTER open so readers hit live CRC failure on shared fd. */
+    unsigned char flip_b = 0;
+    ssize_t pr = pread(bfd, &flip_b, 1u, (off_t)(wm_off + WM_HEADER_SIZE + WM_LINE_BYTES + 12u));
+    flip_b ^= 0xFFu;
+    ssize_t pw = pwrite(bfd, &flip_b, 1u, (off_t)(wm_off + WM_HEADER_SIZE + WM_LINE_BYTES + 12u));
+    close(bfd);
+
+    int ok_open = (st_good == TILEFILE_OK && st_bad == TILEFILE_OK && pr == 1 && pw == 1);
+    uint64_t pyr_cnt = st_good == TILEFILE_OK ? tilefile_pyramid_tiles(&tf) : 0u;
+
+    _Atomic int go = 0;
+    pthread_t tids[8];
+    struct conc_reader_arg args[8];
+    int started = 0;
+    int join_err = 0;
+    if (ok_open && pyr_cnt >= 5u) {
+        for (int i = 0; i < 8; i++) {
+            args[i] = (struct conc_reader_arg){
+                .tf = &tf,
+                .bad_tf = &bad_tf,
+                .box = &box,
+                .t0 = t0,
+                .t1 = t1,
+                .want_world_all = n,
+                .want_z1 = {want_z1[0], want_z1[1], want_z1[2], want_z1[3]},
+                .want_world_time = want_world_time,
+                .want_box_all = want_box_all,
+                .want_box_time = want_box_time,
+                .go = &go,
+                .tid = i,
+                .failed = 0,
+            };
+            if (pthread_create(&tids[i], NULL, conc_reader_worker, &args[i]) != 0)
+                break;
+            started++;
+        }
+        atomic_store_explicit(&go, 1, memory_order_release);
+        for (int i = 0; i < started; i++) {
+            if (pthread_join(tids[i], NULL) != 0)
+                join_err = 1;
+        }
+    }
+    if (st_good == TILEFILE_OK)
+        tilefile_close(&tf);
+    if (st_bad == TILEFILE_OK)
+        tilefile_close(&bad_tf);
+    unlink(good_path);
+    unlink(bad_path);
+
+    CHECK(ok_open);
+    CHECK(pyr_cnt >= 5u);
+    CHECK(started == 8 && join_err == 0);
+    for (int i = 0; i < 8; i++)
+        CHECK(args[i].failed == 0);
+}
+
 const struct check_case wm_cases[] = {
+    {"wm_popcount_dispatch_matches_scalar_swar",
+     "broken x86-64 popcnt dispatch, wrong SWAR bitmask, untested software fallback, unsafe error sanitization, or first-use pthread_once data race across threads (step 24)",
+     wm_popcount_dispatch_matches_scalar_swar},
     {"wm_params_and_filter_respect_quantized_interval_and_partition_additivity",
      "wrong bucket step selection, UB on negative/extreme timestamps, sub-step empty window returning points, or partition additivity broken at integer cuts (step 21)",
      wm_params_and_filter_respect_quantized_interval_and_partition_additivity},
@@ -1327,7 +1709,10 @@ const struct check_case wm_cases[] = {
      "DESIGN.md §9.3 WM binary header offsets disagreeing with wm_open, legacy .pts starting with GPSTPTT\\0 rejected, or magic-corrupted timed .pts misread as coordinates (step 21)",
      hand_assembled_wm_binary_and_pts_framing_match_design_spec},
     {"timed_gpt2_render_area_and_export_match_brute_force_oracle",
-     "multi-run timed build diverging from single-run, depth-step/4-quadrant parallel timed render differing from brute-force pixel counts, or timed box count/export disagreeing with linear scan (step 21)",
+     "multi-run timed build diverging from single-run, depth-step/4-quadrant parallel timed render differing from brute-force pixel counts, concurrent quadrant thread-claim races, lost worker error detail, or timed box count/export disagreeing with linear scan (step 21/24)",
      timed_gpt2_render_area_and_export_match_brute_force_oracle},
+    {"concurrent_shared_gpt2_and_wm_readers_are_race_free",
+     "data races on sb_verified/pidx_verified atomic bitsets over shared pread fds, zoom-1 count mismatch, cursor aliasing, or thread-local error races across concurrent .gpt2/WM readers under ThreadSanitizer (step 24)",
+     concurrent_shared_gpt2_and_wm_readers_are_race_free},
 };
 const size_t wm_cases_count = sizeof wm_cases / sizeof wm_cases[0];

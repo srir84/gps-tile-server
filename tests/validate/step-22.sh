@@ -284,8 +284,20 @@ try:
             es.close()
 
     assert proc.poll() is None, "server exited unexpectedly"
-    log_f.flush()
-    assert log_path.read_bytes() == b"", f"unexpected stderr log: {log_path.read_bytes()!r}"
+    # Step 24 logs structured single-line stderr records for the deliberate corrupt-tile 500 and
+    # overload 503 above; wait briefly for async flush and reject any unexpected/malformed output.
+    deadline = time.monotonic() + 2.0
+    lines = []
+    while time.monotonic() < deadline:
+        log_f.flush()
+        lines = [ln for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if len(lines) >= 2:
+            break
+        time.sleep(0.02)
+    assert len(lines) == 2, f"expected 2 structured 5xx log lines, got {lines!r}"
+    assert all(ln.startswith("gpstiles serve: ts=") for ln in lines), lines
+    assert sum('status=500 route=tile dataset=corrupt ' in ln for ln in lines) == 1, lines
+    assert sum(f'status=503 route=export dataset={ds_id} ' in ln for ln in lines) == 1, lines
     print(f"  ok  {label} indexed PNG {tz}/{tx}/{ty}: type=3 {len(idx_bytes)} B ({len(pix_counts)} lit px, peak={peak_z}, all 65,536 = oracle) · >255-color RGBA fallback OK")
     print(f"  ok  keep-alive (10 reqs + 3-req pipeline), ETag/304, Date, corrupt .gpt2 If-None-Match:* -> 500, png_check rejects bad tRNS")
     print(f"  ok  isolation: 8 pinned exports (9th -> 503) + 12 slow readers, 32 concurrent tiles served in {tile_ms:.1f} ms (server clean)")

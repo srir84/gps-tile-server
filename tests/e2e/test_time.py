@@ -314,7 +314,7 @@ def test_cli_timed_import_build_info_count_render_and_unaligned_subbucket_oracle
                 assert decode_png_raw(out_png.read_bytes()) == want_rgba
 
         # CLI bench --t0 --t1 prints 25 zoom rows; bad/untimed/duplicate flags fail with exit 2.
-        rb = gpstiles("bench", g1, "--t0", base_ts, "--t1", base_ts + 200000)
+        rb = gpstiles("bench", g1, "--t0", base_ts, "--t1", base_ts + 200000, timeout=240)
         assert rb.returncode == 0 and len([l for l in rb.stdout.splitlines() if re.match(r"^\d+\s", l)]) == 25, rb.stdout
         assert gpstiles("count", g1, 0, 0, 0, "--t0", base_ts).returncode == 2
         assert gpstiles("count", g1, 0, 0, 0, "--t0", base_ts, "--t0", base_ts, "--t1", base_ts).returncode == 2

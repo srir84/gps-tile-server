@@ -68,11 +68,12 @@ if [ "$version" != test ]; then
         die "can't export $commit"
 fi
 env -u MAKEFLAGS -u MFLAGS -u CFLAGS -u LDFLAGS -u LDLIBS -u CC \
-    make -C "$src" --no-print-directory -s B="$work/obj" CC=cc LDLIBS="-lm -lz" MODE_FLAGS="-O2 -mmacosx-version-min=$MIN_MACOS" all \
+    make -C "$src" --no-print-directory -s B="$work/obj" CC=cc LDLIBS="-lm -lz" \
+    GPSTILES_VERSION="$version" MODE_FLAGS="-O2 -mmacosx-version-min=$MIN_MACOS" all \
     > "$work/make.log" 2>&1 || die "build failed: $work/make.log"
 libraries=$(otool -L "$work/obj/gpstiles" | tail -n +2 | awk '{print $1}' | LC_ALL=C sort | tr '\n' ' ')
 [ "$libraries" = "/usr/lib/libSystem.B.dylib /usr/lib/libz.1.dylib " ] || die "the program links $libraries"
-nm "$work/obj/gpstiles" | grep -q "__asan\|__ubsan" && die "the program holds sanitizer code"
+nm "$work/obj/gpstiles" | grep -q "__asan\|__ubsan\|__tsan" && die "the program holds sanitizer code"
 otool -l "$work/obj/gpstiles" | grep -q "minos $MIN_MACOS" || die "the program isn't built for macOS $MIN_MACOS"
 
 arch=$(uname -m)
@@ -92,6 +93,8 @@ COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs --uid 0 --gid 0 --uname roo
 smoke=$(mktemp -d "${TMPDIR:-/tmp}/gpstiles-release.XXXXXX") || exit 1
 tar -C "$smoke" -xzf "$work/$name.tar.gz" || die "can't unpack the package"
 bin=$smoke/$name/gpstiles
+ver_out=$("$bin" --version) || die "the packaged gpstiles --version failed"
+[ "$ver_out" = "gpstiles $version" ] || die "smoke: --version printed '$ver_out', expected 'gpstiles $version'"
 printf 'lon,lat\n116.39,39.90\n116.40,39.91\n116.41,39.92\n116.42,39.93\n116.43,39.94\n116.44,39.95\n116.45,39.96\n116.46,39.97\n116.47,39.98\n116.48,39.99\n' > "$smoke/ten.csv"
 "$bin" import --lon-col 1 --lat-col 2 --skip 1 -o "$smoke/ten.pts" "$smoke/ten.csv" > "$smoke/import.out" ||
     die "the packaged gpstiles can't import"

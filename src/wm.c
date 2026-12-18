@@ -8,6 +8,8 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -62,16 +64,104 @@ static void store_le64(unsigned char *p, uint64_t v)
     store_le32(p + 4, (uint32_t)(v >> 32));
 }
 
-static uint32_t popcount64(uint64_t x)
+uint32_t wm_popcount64_sw(uint64_t x)
 {
-#if defined(__GNUC__) || defined(__clang__)
-    return (uint32_t)__builtin_popcountll(x);
-#else
     x = x - ((x >> 1) & UINT64_C(0x5555555555555555));
     x = (x & UINT64_C(0x3333333333333333)) + ((x >> 2) & UINT64_C(0x3333333333333333));
     x = (x + (x >> 4)) & UINT64_C(0x0F0F0F0F0F0F0F0F);
     return (uint32_t)((x * UINT64_C(0x0101010101010101)) >> 56);
+}
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__POPCNT__)
+static pthread_once_t g_wm_popcnt_once = PTHREAD_ONCE_INIT;
+static int g_wm_popcnt_real = 1;       /* 1=sw, 2=hw; initialized strictly inside pthread_once */
+static _Atomic int g_wm_popcnt_state = 0; /* 0=uninit, 1=sw, 2=hw */
+
+static void wm_x86_popcnt_init(void)
+{
+    __builtin_cpu_init();
+    g_wm_popcnt_real = __builtin_cpu_supports("popcnt") ? 2 : 1;
+    atomic_store_explicit(&g_wm_popcnt_state, g_wm_popcnt_real, memory_order_release);
+}
+
+static inline int wm_x86_popcnt_supported(void)
+{
+    int s = atomic_load_explicit(&g_wm_popcnt_state, memory_order_acquire);
+    if (s == 0) {
+        pthread_once(&g_wm_popcnt_once, wm_x86_popcnt_init);
+        s = atomic_load_explicit(&g_wm_popcnt_state, memory_order_acquire);
+    }
+    return s == 2;
+}
+
+__attribute__((target("popcnt"))) static uint32_t popcount64_hw(uint64_t x)
+{
+    return (uint32_t)__builtin_popcountll(x);
+}
+
+__attribute__((target("popcnt"))) static uint64_t line_popcount7_hw(const uint64_t w[7])
+{
+    uint64_t pc = 0;
+    for (unsigned k = 0; k < 7u; k++)
+        pc += (uint64_t)__builtin_popcountll(w[k]);
+    return pc;
+}
+
+__attribute__((target("popcnt"))) static uint64_t rank1_in_line_hw(const struct wm_line *L, unsigned off_in_line)
+{
+    unsigned wi = off_in_line >> 6;
+    unsigned bi = off_in_line & 63u;
+    uint64_t r = L->prefix1;
+    for (unsigned k = 0; k < wi; k++)
+        r += (uint64_t)__builtin_popcountll(L->w[k]);
+    if (bi > 0u)
+        r += (uint64_t)__builtin_popcountll(L->w[wi] & ((UINT64_C(1) << bi) - 1u));
+    return r;
+}
+
+int wm_has_hw_popcnt(void)
+{
+    return wm_x86_popcnt_supported();
+}
+
+void wm_set_sw_popcnt_for_test(int enable)
+{
+    pthread_once(&g_wm_popcnt_once, wm_x86_popcnt_init);
+    atomic_store_explicit(&g_wm_popcnt_state, enable ? 1 : g_wm_popcnt_real, memory_order_release);
+}
+
+static uint32_t popcount64(uint64_t x)
+{
+    return wm_x86_popcnt_supported() ? popcount64_hw(x) : wm_popcount64_sw(x);
+}
+#else
+int wm_has_hw_popcnt(void)
+{
+#if defined(__aarch64__) || defined(__POPCNT__)
+    return 1;
+#else
+    return 0;
 #endif
+}
+
+void wm_set_sw_popcnt_for_test(int enable)
+{
+    (void)enable;
+}
+
+static uint32_t popcount64(uint64_t x)
+{
+#if defined(__aarch64__) || defined(__POPCNT__)
+    return (uint32_t)__builtin_popcountll(x);
+#else
+    return wm_popcount64_sw(x);
+#endif
+}
+#endif
+
+uint32_t wm_popcount64(uint64_t x)
+{
+    return popcount64(x);
 }
 
 static uint32_t bit_width_u32(uint32_t v)
@@ -513,7 +603,7 @@ enum build_status wm_write_section(FILE *out, FILE *spool, uint64_t n, const str
             emitter_reset_level(&em, chunk_crcs + (size_t)d * (size_t)cpl,
                                 chunk_ones + (size_t)d * (size_t)cpl);
             for (uint64_t i = 0; i < n; i++) {
-                if (emitter_push_bit(&em, (unsigned)((cur[i] >> shift) & 1u)) != 0) {
+                if (emitter_push_bit(&em, ((unsigned)cur[i] >> shift) & 1u) != 0) {
                     saved_err = errno != 0 ? errno : EIO;
                     status = BUILD_WRITE_ERROR;
                     goto cleanup;
@@ -529,7 +619,7 @@ enum build_status wm_write_section(FILE *out, FILE *spool, uint64_t n, const str
                 uint64_t p0 = 0, p1 = em.zeros;
                 for (uint64_t i = 0; i < n; i++) {
                     uint16_t v = cur[i];
-                    if ((v >> shift) & 1u)
+                    if (((unsigned)v >> shift) & 1u)
                         next[p1++] = v;
                     else
                         next[p0++] = v;
@@ -626,7 +716,7 @@ enum build_status wm_write_section(FILE *out, FILE *spool, uint64_t n, const str
                     }
                     for (size_t i = 0; i < take; i++) {
                         uint16_t v = load_le16(rbuf + 2u * i);
-                        unsigned bit = (unsigned)((v >> shift) & 1u);
+                        unsigned bit = ((unsigned)v >> shift) & 1u;
                         if (emitter_push_bit(&em, bit) != 0) {
                             saved_err = errno != 0 ? errno : EIO;
                             status = BUILD_WRITE_ERROR;
@@ -853,7 +943,6 @@ static int decode_and_check_line_pc(const struct wm_index *wm, unsigned d, uint6
         return -1;
 
     /* Unused bits at or beyond nb (including all bits of a sentinel line where nb == 0) must be 0. */
-    uint64_t pc = 0;
     for (unsigned k = 0; k < 7u; k++) {
         uint64_t wstart = (uint64_t)k * 64u;
         if (wstart >= nb) {
@@ -864,11 +953,20 @@ static int decode_and_check_line_pc(const struct wm_index *wm, unsigned d, uint6
             uint64_t mask = (UINT64_C(1) << valid) - 1u;
             if ((out->w[k] & ~mask) != 0u)
                 return -1;
-            pc += popcount64(out->w[k]);
-        } else {
-            pc += popcount64(out->w[k]);
         }
     }
+    uint64_t pc = 0;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__POPCNT__)
+    if (wm_x86_popcnt_supported()) {
+        pc = line_popcount7_hw(out->w);
+    } else {
+        for (unsigned k = 0; k < 7u; k++)
+            pc += wm_popcount64_sw(out->w[k]);
+    }
+#else
+    for (unsigned k = 0; k < 7u; k++)
+        pc += popcount64(out->w[k]);
+#endif
 
     uint64_t ones = wm->n - wm->zeros[d];
     if (pc > ones || out->prefix1 > ones - pc)
@@ -889,6 +987,18 @@ static int decode_and_check_line(const struct wm_index *wm, unsigned d, uint64_t
 
 static uint64_t rank1_in_line(const struct wm_line *L, unsigned off_in_line)
 {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__POPCNT__)
+    if (wm_x86_popcnt_supported())
+        return rank1_in_line_hw(L, off_in_line);
+    unsigned wi = off_in_line >> 6;
+    unsigned bi = off_in_line & 63u;
+    uint64_t r = L->prefix1;
+    for (unsigned k = 0; k < wi; k++)
+        r += wm_popcount64_sw(L->w[k]);
+    if (bi > 0u)
+        r += wm_popcount64_sw(L->w[wi] & ((UINT64_C(1) << bi) - 1u));
+    return r;
+#else
     unsigned wi = off_in_line >> 6;
     unsigned bi = off_in_line & 63u;
     uint64_t r = L->prefix1;
@@ -897,6 +1007,7 @@ static uint64_t rank1_in_line(const struct wm_line *L, unsigned off_in_line)
     if (bi > 0u)
         r += popcount64(L->w[wi] & ((UINT64_C(1) << bi) - 1u));
     return r;
+#endif
 }
 
 enum tilefile_status wm_open(int fd, const unsigned char *buf, uint64_t file_size, uint64_t n,
@@ -1212,12 +1323,15 @@ struct wm_cursor *wm_cursor_new(const struct wm_index *wm)
     if (wm == NULL)
         return NULL;
     struct wm_cursor *c = calloc(1, sizeof *c);
-    if (c == NULL)
+    if (c == NULL) {
+        tilefile_record_error("wm", "out of memory allocating cursor", 0, 0, ENOMEM);
         return NULL;
+    }
     c->wm = wm;
     void *io_ptr = NULL;
     if (posix_memalign(&io_ptr, 64u, WM_IO_MAX) != 0 || io_ptr == NULL) {
         free(c);
+        tilefile_record_error("wm", "out of memory allocating aligned cursor buffer", 0, 0, ENOMEM);
         return NULL;
     }
     c->io = io_ptr;
@@ -1272,12 +1386,24 @@ uint64_t wm_cursor_level_regressions(const struct wm_cursor *c)
     return c != NULL ? c->level_regressions : 0u;
 }
 
-static void wm_set_err(struct wm_cursor *c, enum wm_err err, int sys_errno)
+static void wm_set_err_at(struct wm_cursor *c, enum wm_err err, int sys_errno, const char *what,
+                          uint64_t where, int has_where)
 {
     if (c->err == WM_OK) {
         c->err = err;
         c->sys_errno = sys_errno;
+        const char *msg = what != NULL ? what
+                        : err == WM_E_IO      ? "pread I/O error"
+                        : err == WM_E_NOMEM   ? "out of memory"
+                        : err == WM_E_CORRUPT ? "corrupt wavelet-matrix chunk"
+                                              : "invalid wavelet-matrix argument";
+        tilefile_record_error("wm", msg, where, has_where, sys_errno);
     }
+}
+
+static void wm_set_err(struct wm_cursor *c, enum wm_err err, int sys_errno)
+{
+    wm_set_err_at(c, err, sys_errno, NULL, 0, 0);
 }
 
 static int ensure_cursor_cap(struct wm_cursor *c, size_t need)
@@ -1334,11 +1460,17 @@ static int read_verified_lines(struct wm_cursor *c, unsigned d, uint64_t want_lo
 
     size_t bytes = (size_t)(rd_hi - rd_lo) * WM_LINE_BYTES;
     if (bytes > WM_IO_MAX) {
-        wm_set_err(c, WM_E_CORRUPT, 0);
+        wm_set_err_at(c, WM_E_CORRUPT, 0, "chunk read exceeds WM_IO_MAX", base_chk + chk_lo, 1);
         return -1;
     }
-    if (wm_read_src(wm, c->io, bytes, wm->lvl_off[d] + rd_lo * WM_LINE_BYTES, &c->err, &c->sys_errno) != 0)
+    enum wm_err read_err = WM_OK;
+    int read_errno = 0;
+    uint64_t rd_off = wm->lvl_off[d] + rd_lo * WM_LINE_BYTES;
+    if (wm_read_src(wm, c->io, bytes, rd_off, &read_err, &read_errno) != 0) {
+        wm_set_err_at(c, read_err, read_errno,
+                      read_err == WM_E_IO ? "pread I/O error" : "truncated wavelet-matrix read", rd_off, 1);
         return -1;
+    }
     c->io_reads++;
     if (c->last_level >= 0 && (int)d < c->last_level)
         c->level_regressions++;
@@ -1354,7 +1486,7 @@ static int read_verified_lines(struct wm_cursor *c, unsigned d, uint64_t want_lo
         size_t off = (size_t)(cl0 - rd_lo) * WM_LINE_BYTES;
         size_t clen = (size_t)(cl1 - cl0) * WM_LINE_BYTES;
         if (crc32_chunked(0u, c->io + off, clen) != wm->chunk_crcs[gchk]) {
-            wm_set_err(c, WM_E_CORRUPT, 0);
+            wm_set_err_at(c, WM_E_CORRUPT, 0, "chunk CRC-32 mismatch", gchk, 1);
             return -1;
         }
         uint64_t chk_start = running;
@@ -1363,17 +1495,17 @@ static int read_verified_lines(struct wm_cursor *c, unsigned d, uint64_t want_lo
             uint64_t pc = 0;
             const unsigned char *raw = c->io + (size_t)(ln - rd_lo) * WM_LINE_BYTES;
             if (decode_and_check_line_pc(wm, d, ln, raw, &line, &pc) != 0 || line.prefix1 != running) {
-                wm_set_err(c, WM_E_CORRUPT, 0);
+                wm_set_err_at(c, WM_E_CORRUPT, 0, "line prefix1 mismatch", ln, 1);
                 return -1;
             }
             running += pc;
         }
         if (running - chk_start != wm->chunk_ones[gchk]) {
-            wm_set_err(c, WM_E_CORRUPT, 0);
+            wm_set_err_at(c, WM_E_CORRUPT, 0, "chunk popcount mismatch", gchk, 1);
             return -1;
         }
         if (chk + 1u == wm->cpl && running != wm->n - wm->zeros[d]) {
-            wm_set_err(c, WM_E_CORRUPT, 0);
+            wm_set_err_at(c, WM_E_CORRUPT, 0, "level total popcount mismatch", d, 1);
             return -1;
         }
     }
@@ -1927,7 +2059,7 @@ int wm_select(struct wm_cursor *c, uint16_t bucket, uint64_t kth, int *found_out
         uint64_t pts[2] = {a, b}, r1[2] = {0, 0};
         if (level_rank1_sorted(c, d, pts, 2u, r1) != 0)
             return -1;
-        unsigned bit = (unsigned)((bucket >> (wm->params.wm_bits - 1u - d)) & 1u);
+        unsigned bit = ((unsigned)bucket >> (wm->params.wm_bits - 1u - d)) & 1u;
         if (bit == 0u) {
             uint64_t r0a = a - r1[0], r0b = b - r1[1];
             if (r0b < r0a) {
@@ -1954,7 +2086,7 @@ int wm_select(struct wm_cursor *c, uint16_t bucket, uint64_t kth, int *found_out
     uint64_t p = a + kth;
     for (unsigned step = wm->params.wm_bits; step > 0u; step--) {
         unsigned d = step - 1u;
-        unsigned bit = (unsigned)((bucket >> (wm->params.wm_bits - 1u - d)) & 1u);
+        unsigned bit = ((unsigned)bucket >> (wm->params.wm_bits - 1u - d)) & 1u;
         uint64_t target = 0;
         if (bit == 1u) {
             if (p < wm->zeros[d] || p - wm->zeros[d] >= wm->n - wm->zeros[d]) {

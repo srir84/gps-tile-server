@@ -19,6 +19,8 @@ Use only these to build, test, review and deploy. Build and test commands exist 
 | `make` | Build `build/gpstiles` |
 | `make check` | Build + unit, random-input, bad-input and end-to-end tests (about 2 minutes, no `data/` needed) |
 | `make sanitize` | Same tests under AddressSanitizer + UndefinedBehaviorSanitizer |
+| `make tsan` | Same tests under ThreadSanitizer (`-O2 -g -fsanitize=thread`, from step 24) |
+| `make demo-build` / `make demo` | Generate 2,000,000 synthetic timed global flights (`.gpt2`) and serve locally with zero data downloads (from step 24) |
 | `make check-data` | Real-data checks (T-Drive, GeoLife, …) against `awk` / Python answers (minutes, needs `data/`; each dataset SKIPPED without its files) |
 | `make verify` (0b) | check + sanitize + check-data (if `data/` exists) + every step's `tests/validate/step-N.sh` |
 | `tools/review.sh N` (0b) | Codex reviews step N, read-only, fresh context → `.review/step-N/round-K.md` (max 2 rounds) |

@@ -17,8 +17,10 @@ import zlib
 
 TESTS = pathlib.Path(__file__).resolve().parents[1]
 ROOT = TESTS.parent
-IS_SAN = "/san/" in os.environ.get("GPSTILES_BIN", "") or bool(os.environ.get("ASAN_OPTIONS"))
-SCALE = 3.0 if IS_SAN else 1.0
+_BIN = os.environ.get("GPSTILES_BIN", "")
+IS_TSAN = "/tsan/" in _BIN or bool(os.environ.get("TSAN_OPTIONS"))
+IS_SAN = IS_TSAN or "/san/" in _BIN or bool(os.environ.get("ASAN_OPTIONS"))
+SCALE = 5.0 if IS_TSAN else (3.0 if IS_SAN else 1.0)
 
 
 def load(name, folder="oracle"):

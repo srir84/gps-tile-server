@@ -600,6 +600,7 @@ static void add_dataset(struct text *t, const struct dataset *d)
     add(t, ",\"max_zoom\":%d,\"max_pixel\":[", GEO_MAX_ZOOM);
     for (unsigned z = 0; z <= GEO_MAX_ZOOM; z++)
         add(t, "%" PRIu64 "%s", h->max_pixel_count[z], z < GEO_MAX_ZOOM ? "," : "]");
+    add(t, ",\"format\":%d", d->file.format == TILEFILE_FORMAT_V2 ? 2 : 1);
     int64_t tmin = 0, tmax = 0;
     uint32_t tstep = 0, tbits = 0;
     if (tilefile_time_info(&d->file, &tmin, &tmax, &tstep, &tbits) == 0) {
@@ -704,11 +705,228 @@ static int export_send_error(struct client *client, int status, const char *mess
     return send_all(client, buf, n);
 }
 
-static int export_csv(struct client *client, const struct route *r, const char *headers, size_t headers_len,
-                      int timeout)
+static const char *route_kind_name(enum route_kind k)
 {
+    switch (k) {
+    case ROUTE_FILE:
+        return "file";
+    case ROUTE_DATASETS:
+        return "datasets";
+    case ROUTE_DATASET:
+        return "dataset";
+    case ROUTE_TILE:
+        return "tile";
+    case ROUTE_COUNT:
+        return "count";
+    case ROUTE_EXPORT:
+        return "export";
+    case ROUTE_NOT_FOUND:
+        return "not_found";
+    case ROUTE_BAD_REQUEST:
+        return "bad_request";
+    case ROUTE_BAD_METHOD:
+        return "bad_method";
+    }
+    return "other";
+}
+
+/* Copies sanitized single-line printable ASCII (0x20..0x7E, excluding '"') into dst[cap]. */
+static void log_sanitize(char *dst, size_t cap, const char *src)
+{
+    if (cap == 0)
+        return;
+    if (src == NULL) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t i = 0;
+    for (; i + 1 < cap && src[i] != '\0'; i++) {
+        unsigned char ch = (unsigned char)src[i];
+        dst[i] = (ch < 0x20u || ch >= 0x7fu || ch == '"') ? ' ' : (char)ch;
+    }
+    dst[i] = '\0';
+}
+
+/* Bounded non-blocking stderr log queue (64 * 640 B = 40 KiB) drained by a dedicated logger thread so
+ * neither the reactor nor API/export workers can ever block on a stalled stderr pipe. */
+#define LOG_QUEUE_CAP 64u
+#define LOG_LINE_MAX 640u
+
+struct log_queue {
+    pthread_mutex_t lock;
+    pthread_cond_t not_empty;
+    char lines[LOG_QUEUE_CAP][LOG_LINE_MAX];
+    size_t lens[LOG_QUEUE_CAP];
+    size_t head, tail, count;
+    uint64_t dropped;
+    int stop;
+    int mutex_ready;
+    int cond_ready;
+};
+
+static int log_queue_init(struct log_queue *q)
+{
+    memset(q, 0, sizeof *q);
+    if (pthread_mutex_init(&q->lock, NULL) != 0)
+        return -1;
+    q->mutex_ready = 1;
+    if (pthread_cond_init(&q->not_empty, NULL) != 0) {
+        pthread_mutex_destroy(&q->lock);
+        q->mutex_ready = 0;
+        return -1;
+    }
+    q->cond_ready = 1;
+    return 0;
+}
+
+static void log_queue_stop(struct log_queue *q)
+{
+    if (!q->mutex_ready)
+        return;
+    pthread_mutex_lock(&q->lock);
+    q->stop = 1;
+    pthread_cond_broadcast(&q->not_empty);
+    pthread_mutex_unlock(&q->lock);
+}
+
+static void log_queue_destroy(struct log_queue *q)
+{
+    if (q->cond_ready) {
+        pthread_cond_destroy(&q->not_empty);
+        q->cond_ready = 0;
+    }
+    if (q->mutex_ready) {
+        pthread_mutex_destroy(&q->lock);
+        q->mutex_ready = 0;
+    }
+}
+
+static void write_stderr_all(struct log_queue *q, const char *buf, size_t len)
+{
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(STDERR_FILENO, buf + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                pthread_mutex_lock(&q->lock);
+                int stopping = q->stop;
+                pthread_mutex_unlock(&q->lock);
+                if (stopping)
+                    return;
+                struct pollfd pfd = {.fd = STDERR_FILENO, .events = POLLOUT, .revents = 0};
+                int pr = poll(&pfd, 1, 100);
+                if (pr < 0 && errno != EINTR)
+                    return;
+                if (pr > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0)
+                    return;
+                continue;
+            }
+            return;
+        }
+        if (w == 0)
+            return;
+        off += (size_t)w;
+    }
+}
+
+static void *log_worker_main(void *arg)
+{
+    struct log_queue *q = arg;
+    char line[LOG_LINE_MAX];
+    for (;;) {
+        pthread_mutex_lock(&q->lock);
+        while (q->count == 0u && !q->stop)
+            pthread_cond_wait(&q->not_empty, &q->lock);
+        if (q->count == 0u && q->stop) {
+            pthread_mutex_unlock(&q->lock);
+            break;
+        }
+        size_t len = q->lens[q->head];
+        memcpy(line, q->lines[q->head], len);
+        q->head = (q->head + 1u) % LOG_QUEUE_CAP;
+        q->count--;
+        pthread_mutex_unlock(&q->lock);
+        write_stderr_all(q, line, len);
+    }
+    return NULL;
+}
+
+static void format_iso_utc(char out[24])
+{
+    time_t now = time(NULL);
+    struct tm tm;
+    if (gmtime_r(&now, &tm) == NULL || strftime(out, 24, "%Y-%m-%dT%H:%M:%SZ", &tm) == 0)
+        memcpy(out, "1970-01-01T00:00:00Z", 21);
+}
+
+/* Enqueues one sanitized structured diagnostic line without blocking the caller.
+ * When the bounded queue is full (e.g. stalled stderr pipe), drops are counted and reported on the next accepted line. */
+static void log_http_event(struct log_queue *q, int status, const struct route *r, const char *reason,
+                           const char *detail)
+{
+    if (q == NULL || !q->mutex_ready)
+        return;
+
+    pthread_mutex_lock(&q->lock);
+    if (q->count >= LOG_QUEUE_CAP) {
+        q->dropped++;
+        pthread_mutex_unlock(&q->lock);
+        return;
+    }
+    uint64_t dropped = q->dropped;
+    q->dropped = 0u;
+
+    const char *rk = r != NULL ? route_kind_name(r->kind) : "other";
+    const char *ds = (r != NULL && r->dataset != NULL) ? r->dataset->id : "-";
+    char ts[24], clean_reason[96], clean_detail[192], suffix[40];
+    format_iso_utc(ts);
+    log_sanitize(clean_reason, sizeof clean_reason, reason != NULL ? reason : "error");
+    log_sanitize(clean_detail, sizeof clean_detail, detail);
+    suffix[0] = '\0';
+    if (dropped > 0u)
+        snprintf(suffix, sizeof suffix, " dropped=%" PRIu64, dropped);
+
+    char *dst = q->lines[q->tail];
+    int n = 0;
+    if (r != NULL && r->kind == ROUTE_TILE && clean_detail[0] != '\0') {
+        n = snprintf(dst, LOG_LINE_MAX,
+                     "gpstiles serve: ts=%s status=%d route=%s dataset=%s z=%u x=%" PRIu32 " y=%" PRIu32
+                     " reason=\"%s\" detail=\"%s\"%s\n",
+                     ts, status, rk, ds, r->zoom, r->x, r->y, clean_reason, clean_detail, suffix);
+    } else if (r != NULL && r->kind == ROUTE_TILE) {
+        n = snprintf(dst, LOG_LINE_MAX,
+                     "gpstiles serve: ts=%s status=%d route=%s dataset=%s z=%u x=%" PRIu32 " y=%" PRIu32
+                     " reason=\"%s\"%s\n",
+                     ts, status, rk, ds, r->zoom, r->x, r->y, clean_reason, suffix);
+    } else if (clean_detail[0] != '\0') {
+        n = snprintf(dst, LOG_LINE_MAX,
+                     "gpstiles serve: ts=%s status=%d route=%s dataset=%s reason=\"%s\" detail=\"%s\"%s\n",
+                     ts, status, rk, ds, clean_reason, clean_detail, suffix);
+    } else {
+        n = snprintf(dst, LOG_LINE_MAX, "gpstiles serve: ts=%s status=%d route=%s dataset=%s reason=\"%s\"%s\n",
+                     ts, status, rk, ds, clean_reason, suffix);
+    }
+    if (n > 0) {
+        size_t len = (size_t)n < LOG_LINE_MAX ? (size_t)n : LOG_LINE_MAX - 1u;
+        if (dst[len - 1u] != '\n')
+            dst[len - 1u] = '\n';
+        q->lens[q->tail] = len;
+        q->tail = (q->tail + 1u) % LOG_QUEUE_CAP;
+        q->count++;
+        pthread_cond_signal(&q->not_empty);
+    }
+    pthread_mutex_unlock(&q->lock);
+}
+
+static int export_csv(struct log_queue *log_q, struct client *client, const struct route *r, const char *headers,
+                      size_t headers_len, int timeout)
+{
+    tilefile_clear_error();
     struct csv *c = malloc(sizeof *c);
     if (c == NULL) {
+        log_http_event(log_q, 500, r, "out of memory", "export buffer allocation failed");
         (void)export_send_error(client, 500, "out of memory");
         return -1;
     }
@@ -716,11 +934,12 @@ static int export_csv(struct client *client, const struct route *r, const char *
     int area_rc = r->has_time ? area_count_checked_time(&r->dataset->file, &r->box, r->t0, r->t1, &total, NULL)
                               : area_count_checked(&r->dataset->file, &r->box, &total, NULL);
     if (area_rc != AREA_OK) {
+        const char *reason = area_rc == AREA_NO_MEMORY  ? "out of memory"
+                           : area_rc == AREA_IO_ERROR ? "read error"
+                                                      : "corrupt dataset";
+        log_http_event(log_q, 500, r, reason, tilefile_last_error());
         free(c);
-        (void)export_send_error(client, 500,
-                                area_rc == AREA_NO_MEMORY  ? "out of memory"
-                                : area_rc == AREA_IO_ERROR ? "read error"
-                                                           : "corrupt dataset");
+        (void)export_send_error(client, 500, reason);
         return -1;
     }
     char date[32];
@@ -756,8 +975,12 @@ static int export_csv(struct client *client, const struct route *r, const char *
             enum area_points_status st =
                 r->has_time ? area_points_checked_time(&r->dataset->file, &r->box, r->t0, r->t1, rows, add_row, c, NULL)
                             : area_points_checked(&r->dataset->file, &r->box, rows, add_row, c, NULL);
-            if (st < 0 || flush_csv(c) != 0 || (c->chunked && send_all(client, "0\r\n\r\n", 5) != 0))
+            if (st < 0) {
+                log_http_event(log_q, 200, r, "stream_aborted", tilefile_last_error());
                 ok = 0;
+            } else if (flush_csv(c) != 0 || (c->chunked && send_all(client, "0\r\n\r\n", 5) != 0)) {
+                ok = 0;
+            }
         }
     }
     free(c);
@@ -1060,6 +1283,7 @@ struct server_ctx {
     struct conn_queue api_q;
     struct conn_queue export_q;
     struct conn_queue ret_q;
+    struct log_queue log_q;
     int wake_pipe[2];
 };
 
@@ -1160,8 +1384,10 @@ static void wake_reactor(const struct server_ctx *s)
 
 /* ---- API Worker Response Assembly (zero socket I/O in worker threads) ---- */
 
-static void set_resp_error(struct conn *c, const struct server_ctx *s, int status, const char *message)
+static void set_resp_error(struct conn *c, struct server_ctx *s, int status, const char *message)
 {
+    if (status >= 500)
+        log_http_event(&s->log_q, status, &c->route, message, tilefile_last_error());
     int keep = status == 404 ? c->keep_alive : 0;
     unsigned max_left = SERVER_KEEPALIVE_MAX - c->req_count - 1u;
     size_t n = format_error_response(c->resp_head, sizeof c->resp_head, status, message, !c->is_head, keep,
@@ -1229,7 +1455,7 @@ static void set_resp_200(struct conn *c, const struct server_ctx *s, const char 
     c->outcome = OUTCOME_WRITE_RESP;
 }
 
-static void set_resp_json(struct conn *c, const struct server_ctx *s, struct text *t, const char *hdrs, size_t hlen)
+static void set_resp_json(struct conn *c, struct server_ctx *s, struct text *t, const char *hdrs, size_t hlen)
 {
     if (t->failed) {
         free(t->data);
@@ -1249,8 +1475,9 @@ static void set_resp_json(struct conn *c, const struct server_ctx *s, struct tex
 }
 
 /* Executes one non-export request purely in memory on an API worker thread. Never touches c->fd. */
-static void run_api_request(const struct server_ctx *s, struct conn *c)
+static void run_api_request(struct server_ctx *s, struct conn *c)
 {
+    tilefile_clear_error();
     const char *hdrs = c->buf + c->headers_off;
     size_t hlen = c->headers_len;
     const struct route *r = &c->route;
@@ -1376,7 +1603,7 @@ static void *export_worker_main(void *arg)
             .idle = 0,
             .write_deadline = seconds_from_now(6 * s->timeout),
         };
-        int rc = export_csv(&cl, &c->route, c->buf + c->headers_off, c->headers_len, s->timeout);
+        int rc = export_csv(&s->log_q, &cl, &c->route, c->buf + c->headers_off, c->headers_len, s->timeout);
         c->outcome = rc == 0 ? OUTCOME_LINGER : OUTCOME_CLOSE_NOW;
         (void)queue_push(&s->ret_q, c, 0);
         wake_reactor(s);
@@ -1522,9 +1749,11 @@ static void reactor_start_linger(struct conn *c, size_t *active_conns)
     c->deadline = seconds_from_now(1);
 }
 
-static void reactor_start_error(struct conn *c, int status, const char *message, int send_body, int linger,
-                                int timeout, size_t *active_conns)
+static void reactor_start_error(struct server_ctx *s, struct conn *c, int status, const char *message, int send_body,
+                                int linger, int timeout, size_t *active_conns)
 {
+    if (status >= 500)
+        log_http_event(&s->log_q, status, &c->route, message, NULL);
     reactor_free_resp(c);
     c->err_len = format_error_response(c->err_buf, sizeof c->err_buf, status, message, send_body, 0, 0, 0);
     c->err_sent = 0;
@@ -1580,14 +1809,14 @@ static void reactor_try_dispatch(struct server_ctx *s, struct conn *c, size_t *a
     if (hlen == 0) {
         if (c->used > c->scan_pos && memchr(c->buf + c->scan_pos, '\0', c->used - c->scan_pos) != NULL) {
             int send_body = !(c->used >= 5 && memcmp(c->buf, "HEAD ", 5) == 0);
-            reactor_start_error(c, 400, "bad request", send_body, 1, s->timeout, active_conns);
+            reactor_start_error(s, c, 400, "bad request", send_body, 1, s->timeout, active_conns);
             return;
         }
         c->scan_pos = c->used;
         if (c->used == SERVER_MAX_REQUEST) {
             int send_body = !(c->used >= 5 && memcmp(c->buf, "HEAD ", 5) == 0);
             int has_line = has_crlf(c->buf, c->used);
-            reactor_start_error(c, has_line ? 431 : 414,
+            reactor_start_error(s, c, has_line ? 431 : 414,
                                 has_line ? "request headers too large" : "request line too long", send_body, 1,
                                 s->timeout, active_conns);
         }
@@ -1596,33 +1825,33 @@ static void reactor_try_dispatch(struct server_ctx *s, struct conn *c, size_t *a
 
     c->is_head = (hlen >= 5 && memcmp(c->buf, "HEAD ", 5) == 0);
     if (hlen > c->scan_pos && memchr(c->buf + c->scan_pos, '\0', hlen - c->scan_pos) != NULL) {
-        reactor_start_error(c, 400, "bad request", !c->is_head, 1, s->timeout, active_conns);
+        reactor_start_error(s, c, 400, "bad request", !c->is_head, 1, s->timeout, active_conns);
         return;
     }
 
     struct request req;
     const char *bad = parse_head(c->buf, hlen, &req);
     if (bad != NULL) {
-        reactor_start_error(c, 400, bad, !c->is_head, 1, s->timeout, active_conns);
+        reactor_start_error(s, c, 400, bad, !c->is_head, 1, s->timeout, active_conns);
         return;
     }
     if (req.host != NULL && !safe_host(req.host, req.host_length)) {
-        reactor_start_error(c, 403, "this server only answers requests for localhost or an IP address", !c->is_head, 1,
-                            s->timeout, active_conns);
+        reactor_start_error(s, c, 403, "this server only answers requests for localhost or an IP address", !c->is_head,
+                            1, s->timeout, active_conns);
         return;
     }
 
     struct route r = server_route(req.method, req.target, s->datasets, s->count);
     if (r.kind == ROUTE_BAD_METHOD) {
-        reactor_start_error(c, 405, r.message, !c->is_head, 1, s->timeout, active_conns);
+        reactor_start_error(s, c, 405, r.message, !c->is_head, 1, s->timeout, active_conns);
         return;
     }
     if (req.has_body) {
-        reactor_start_error(c, 400, "request body not supported", !c->is_head, 1, s->timeout, active_conns);
+        reactor_start_error(s, c, 400, "request body not supported", !c->is_head, 1, s->timeout, active_conns);
         return;
     }
     if (r.kind == ROUTE_BAD_REQUEST) {
-        reactor_start_error(c, 400, r.message, !c->is_head, 1, s->timeout, active_conns);
+        reactor_start_error(s, c, 400, r.message, !c->is_head, 1, s->timeout, active_conns);
         return;
     }
 
@@ -1645,7 +1874,7 @@ static void reactor_try_dispatch(struct server_ctx *s, struct conn *c, size_t *a
             if (queue_push(&s->export_q, c, 1) != 0) {
                 (*running_exports)--;
                 c->was_export = 0;
-                reactor_start_error(c, 503, "too many concurrent exports", !c->is_head, 1, s->timeout, active_conns);
+                reactor_start_error(s, c, 503, "too many concurrent exports", !c->is_head, 1, s->timeout, active_conns);
             }
             return;
         }
@@ -1656,7 +1885,7 @@ static void reactor_try_dispatch(struct server_ctx *s, struct conn *c, size_t *a
             c->deadline = seconds_from_now(s->timeout);
             return;
         }
-        reactor_start_error(c, 503, "too many concurrent exports", !c->is_head, 1, s->timeout, active_conns);
+        reactor_start_error(s, c, 503, "too many concurrent exports", !c->is_head, 1, s->timeout, active_conns);
         return;
     }
 
@@ -1667,7 +1896,7 @@ static void reactor_try_dispatch(struct server_ctx *s, struct conn *c, size_t *a
         (*running_api)++;
         if (queue_push(&s->api_q, c, 1) != 0) {
             (*running_api)--;
-            reactor_start_error(c, 503, "server busy", !c->is_head, 1, s->timeout, active_conns);
+            reactor_start_error(s, c, 503, "server busy", !c->is_head, 1, s->timeout, active_conns);
         }
         return;
     }
@@ -1677,7 +1906,7 @@ static void reactor_try_dispatch(struct server_ctx *s, struct conn *c, size_t *a
         c->deadline = seconds_from_now(6 * s->timeout);
         return;
     }
-    reactor_start_error(c, 503, "server busy", !c->is_head, 1, s->timeout, active_conns);
+    reactor_start_error(s, c, 503, "server busy", !c->is_head, 1, s->timeout, active_conns);
 }
 
 static void reactor_promote_api_waiters(struct server_ctx *s, size_t *active_conns, size_t *running_api,
@@ -1694,7 +1923,7 @@ static void reactor_promote_api_waiters(struct server_ctx *s, size_t *active_con
         (*running_api)++;
         if (queue_push(&s->api_q, w, 1) != 0) {
             (*running_api)--;
-            reactor_start_error(w, 503, "server busy", !w->is_head, 1, s->timeout, active_conns);
+            reactor_start_error(s, w, 503, "server busy", !w->is_head, 1, s->timeout, active_conns);
         }
     }
 }
@@ -1714,7 +1943,7 @@ static void reactor_promote_export_waiters(struct server_ctx *s, size_t *active_
         if (queue_push(&s->export_q, w, 1) != 0) {
             (*running_exports)--;
             w->was_export = 0;
-            reactor_start_error(w, 503, "too many concurrent exports", !w->is_head, 1, s->timeout, active_conns);
+            reactor_start_error(s, w, 503, "too many concurrent exports", !w->is_head, 1, s->timeout, active_conns);
         }
     }
 }
@@ -1779,7 +2008,7 @@ int server_run(const char *host, unsigned port, unsigned timeout, const struct d
     if (conns == NULL || s.www_etags == NULL || pipe(s.wake_pipe) != 0 ||
         set_nonblock_cloexec(s.wake_pipe[0]) != 0 || set_nonblock_cloexec(s.wake_pipe[1]) != 0 ||
         queue_init(&s.api_q, SERVER_API_WORKERS) != 0 || queue_init(&s.export_q, SERVER_MAX_EXPORTS) != 0 ||
-        queue_init(&s.ret_q, SERVER_MAX_CONNECTIONS) != 0) {
+        queue_init(&s.ret_q, SERVER_MAX_CONNECTIONS) != 0 || log_queue_init(&s.log_q) != 0) {
         fprintf(stderr, "gpstiles serve: out of memory or pipe error\n");
         close(listener);
         if (s.wake_pipe[0] >= 0)
@@ -1789,6 +2018,7 @@ int server_run(const char *host, unsigned port, unsigned timeout, const struct d
         queue_destroy(&s.api_q);
         queue_destroy(&s.export_q);
         queue_destroy(&s.ret_q);
+        log_queue_destroy(&s.log_q);
         free(conns);
         free(s.www_etags);
         return 1;
@@ -1800,24 +2030,32 @@ int server_run(const char *host, unsigned port, unsigned timeout, const struct d
 
     pthread_t api_threads[SERVER_API_WORKERS];
     pthread_t export_threads[SERVER_MAX_EXPORTS];
+    pthread_t log_thread;
     size_t api_started = spawn_workers(api_threads, SERVER_API_WORKERS, api_worker_main, &s);
     size_t exp_started = api_started == SERVER_API_WORKERS
                              ? spawn_workers(export_threads, SERVER_MAX_EXPORTS, export_worker_main, &s)
                              : 0u;
-    if (api_started != SERVER_API_WORKERS || exp_started != SERVER_MAX_EXPORTS) {
+    size_t log_started = (api_started == SERVER_API_WORKERS && exp_started == SERVER_MAX_EXPORTS)
+                             ? spawn_workers(&log_thread, 1u, log_worker_main, &s.log_q)
+                             : 0u;
+    if (api_started != SERVER_API_WORKERS || exp_started != SERVER_MAX_EXPORTS || log_started != 1u) {
         fprintf(stderr, "gpstiles serve: can't start worker threads\n");
         queue_stop(&s.api_q);
         queue_stop(&s.export_q);
+        log_queue_stop(&s.log_q);
         for (size_t i = 0; i < api_started; i++)
             pthread_join(api_threads[i], NULL);
         for (size_t i = 0; i < exp_started; i++)
             pthread_join(export_threads[i], NULL);
+        if (log_started == 1u)
+            pthread_join(log_thread, NULL);
         close(listener);
         close(s.wake_pipe[0]);
         close(s.wake_pipe[1]);
         queue_destroy(&s.api_q);
         queue_destroy(&s.export_q);
         queue_destroy(&s.ret_q);
+        log_queue_destroy(&s.log_q);
         free(conns);
         free(s.www_etags);
         return 1;
@@ -1976,7 +2214,7 @@ int server_run(const char *host, unsigned port, unsigned timeout, const struct d
                 if (got == 0) {
                     if (c->state == CONN_READING && c->used > 0) {
                         int send_body = !(c->used >= 5 && memcmp(c->buf, "HEAD ", 5) == 0);
-                        reactor_start_error(c, 400, "request cut short", send_body, 0, s.timeout, &active_conns);
+                        reactor_start_error(&s, c, 400, "request cut short", send_body, 0, s.timeout, &active_conns);
                     } else {
                         reactor_close_conn(c, &active_conns);
                     }
@@ -2141,17 +2379,17 @@ int server_run(const char *host, unsigned port, unsigned timeout, const struct d
             if (c->state == CONN_READING && ms_left(&c->deadline) == 0) {
                 if (c->used > 0) {
                     int send_body = !(c->used >= 5 && memcmp(c->buf, "HEAD ", 5) == 0);
-                    reactor_start_error(c, 408, "request not received in time", send_body, 1, s.timeout,
+                    reactor_start_error(&s, c, 408, "request not received in time", send_body, 1, s.timeout,
                                         &active_conns);
                 } else {
                     reactor_close_conn(c, &active_conns);
                 }
             } else if (c->state == CONN_API_WAIT && ms_left(&c->deadline) == 0) {
                 api_wait_remove(&api_wait, c);
-                reactor_start_error(c, 503, "server busy", !c->is_head, 1, s.timeout, &active_conns);
+                reactor_start_error(&s, c, 503, "server busy", !c->is_head, 1, s.timeout, &active_conns);
             } else if (c->state == CONN_EXPORT_WAIT && ms_left(&c->deadline) == 0) {
                 export_wait_remove(&export_wait, c);
-                reactor_start_error(c, 503, "too many concurrent exports", !c->is_head, 1, s.timeout, &active_conns);
+                reactor_start_error(&s, c, 503, "too many concurrent exports", !c->is_head, 1, s.timeout, &active_conns);
             } else if ((c->state == CONN_IDLE || c->state == CONN_WRITING_RESP || c->state == CONN_WRITING_ERR ||
                         c->state == CONN_LINGER) &&
                        ms_left(&c->deadline) == 0) {

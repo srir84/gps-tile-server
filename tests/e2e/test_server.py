@@ -100,11 +100,11 @@ def expected_dataset(name, codes):
     def box(b):
         return [gpt.lon_of_x(b[0]), gpt.lat_of_y(b[3]), gpt.lon_of_x(b[2]), gpt.lat_of_y(b[1])]
     return dict(id=name, points=len(codes), bounds=box(h["bounds"]), view=box(h["view"]), max_zoom=24,
-                max_pixel=h["max_pixel"])
+                max_pixel=h["max_pixel"], format=1)
 
 
 def same_dataset(got, want):
-    return (got.keys() == want.keys() and all(got[k] == want[k] for k in ("id", "points", "max_zoom", "max_pixel"))
+    return (got.keys() == want.keys() and all(got[k] == want[k] for k in ("id", "points", "max_zoom", "max_pixel", "format"))
             and all(abs(a - b) < 2e-6 for k in ("bounds", "view") for a, b in zip(got[k], want[k])))
 
 
@@ -325,17 +325,21 @@ def test_the_server_does_not_grow_with_each_request():
                 return int(ps.stdout.strip()) * 1024
             for _ in range(200):
                 server.get("/tiles/big/3/1/1.png")
+            bin_path = os.environ.get("GPSTILES_BIN", "")
+            under_asan = "/san/" in bin_path or bool(os.environ.get("ASAN_OPTIONS"))
+            under_tsan = "/tsan/" in bin_path or bool(os.environ.get("TSAN_OPTIONS"))
             before = rss()
             for i in range(2000):  # a leaked tile shows as at least one 16 KB page: 32 MB over 2,000 tiles
                 assert server.get(f"/tiles/big/{i % 4}/0/0.png")[0] == 200
-            grown = rss() - before
-            assert grown < 16 * 2**20, f"the server grew by {grown / 2**20:.0f} MB over 2,000 tiles"
+            if not under_tsan:
+                grown = rss() - before
+                assert grown < 16 * 2**20, f"the server grew by {grown / 2**20:.0f} MB over 2,000 tiles"
             # Small leaks (a JSON or error answer) don't show in the size: macOS's leaks tool finds them, when
-            # it can look into the process (not under AddressSanitizer, which has its own allocator).
+            # it can look into the process (not under AddressSanitizer or ThreadSanitizer, which replace the allocator).
             for path in ("/api/datasets", "/api/datasets/big", "/nope", "/tiles/big/z/0/0.png") * 25:
                 server.get(path)
                 server.get(path, method="HEAD")
-            if os.path.exists("/usr/bin/leaks") and "/san/" not in os.environ["GPSTILES_BIN"]:
+            if os.path.exists("/usr/bin/leaks") and not under_asan and not under_tsan:
                 result = subprocess.run(["/usr/bin/leaks", str(server.process.pid)], capture_output=True, text=True)
                 found = [line for line in result.stdout.splitlines() if " leaks for " in line]
                 if found:  # leaks could look into the process

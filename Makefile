@@ -6,12 +6,26 @@ PYTHON ?= python3
 WARN   := -std=c11 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror
 CFLAGS ?= -O2 -g
 LDLIBS += -lm -lz
+GPSTILES_VERSION ?= 1.1.0-dev
 SANITIZE_FLAGS := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
+TSAN_FLAGS     := -O2 -g -fsanitize=thread -fno-omit-frame-pointer
 
-# `make sanitize` re-runs this Makefile with B=build/san and MODE_FLAGS=$(SANITIZE_FLAGS).
+# Validate GPSTILES_VERSION in pure GNU Make 3.81 (never shell-interpolated before allowlist check).
+_VER_CHARS := 0 1 2 3 4 5 6 7 8 9 a b c d e f g h i j k l m n o p q r s t u v w x y z A B C D E F G H I J K L M N O P Q R S T U V W X Y Z . _ + -
+_ver_raw   := $(value GPSTILES_VERSION)
+_ver_rem   := $(value _ver_raw)
+$(foreach c,$(_VER_CHARS),$(eval _ver_rem := $$(subst $$(c),,$$(value _ver_rem))))
+ifneq ($(words $(value _ver_raw)),1)
+$(error invalid GPSTILES_VERSION: must be a single non-empty token of [0-9A-Za-z._+-])
+endif
+ifneq ($(value _ver_rem),)
+$(error invalid GPSTILES_VERSION: disallowed character)
+endif
+
+# `make sanitize` / `make tsan` re-run this Makefile with B=build/san|tsan and MODE_FLAGS=...
 B          ?= build
 MODE_FLAGS ?= $(CFLAGS)
-ALL_CFLAGS  = $(WARN) $(MODE_FLAGS) -D_FILE_OFFSET_BITS=64 -pthread -MMD -MP -Isrc -Itests
+ALL_CFLAGS  = $(WARN) $(MODE_FLAGS) -D_FILE_OFFSET_BITS=64 -pthread -MMD -MP -Isrc -Itests -I$(B)/gen
 
 SRC      := $(wildcard src/*.c)
 LIB_SRC  := $(filter-out src/main.c,$(SRC))
@@ -24,14 +38,24 @@ WWW_OBJ  := $(B)/obj/www.o
 BIN      := $(B)/gpstiles
 UNIT_BIN := $(B)/tests/unit
 SELF_BIN := $(B)/tests/always_fails
+DEMO_GEN := $(B)/demo-gen
 
 objects = $(patsubst %.c,$(B)/obj/%.o,$(1))
 
 # Everything is rebuilt when the compiler or its flags change, so `make sanitize` can never
-# reuse objects built without sanitizers. The stamp is rewritten only when its text differs.
+# reuse objects built without sanitizers. Stamps are skipped during `make -n` dry runs.
 BUILD_CONFIG := $(CC) $(ALL_CFLAGS) $(LDLIBS)
 CONFIG_STAMP := $(B)/.build-config
+VERSION_H    := $(B)/gen/version.h
+_DRY_RUN     := $(filter n -n,$(MAKEFLAGS))$(findstring n,$(firstword $(filter-out --% %=%,$(MAKEFLAGS))))
+_ver_len_err := $(shell v="$(_ver_raw)"; n=$$(printf "%s" "$$v" | wc -c); if [ "$$n" -gt 64 ]; then echo "invalid GPSTILES_VERSION: length > 64"; fi)
+ifneq ($(_ver_len_err),)
+$(error $(_ver_len_err))
+endif
+ifeq ($(_DRY_RUN),)
 $(shell mkdir -p $(B) && echo '$(BUILD_CONFIG)' | cmp -s - $(CONFIG_STAMP) || echo '$(BUILD_CONFIG)' > $(CONFIG_STAMP))
+$(shell mkdir -p "$(B)/gen" && want=$$(printf "\043define GPSTILES_VERSION \"%s\"\n" "$(_ver_raw)"); if [ ! -f "$(VERSION_H)" ] || [ "$$(cat "$(VERSION_H)")" != "$$want" ]; then printf "%s\n" "$$want" > "$(VERSION_H)" && rm -f "$(B)/obj/src/main.o" "$(BIN)"; fi)
+endif
 
 all: $(BIN)
 
@@ -47,6 +71,10 @@ $(SELF_BIN): $(call objects,tests/selftest/always_fails.c tests/check.c)
 	@mkdir -p $(dir $@)
 	$(CC) $(ALL_CFLAGS) -o $@ $^
 
+$(DEMO_GEN): tools/demo_gen.c $(CONFIG_STAMP)
+	@mkdir -p $(dir $@)
+	$(CC) $(WARN) $(MODE_FLAGS) -o $@ $< -lm
+
 $(B)/gen/www.c: $(WWW) tools/embed.sh
 	@mkdir -p $(dir $@)
 	sh tools/embed.sh $(WWW) > $@.tmp && mv $@.tmp $@
@@ -55,17 +83,43 @@ $(WWW_OBJ): $(B)/gen/www.c src/www.h $(CONFIG_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(ALL_CFLAGS) -c -o $@ $<
 
+$(B)/obj/src/main.o: src/main.c $(VERSION_H) $(CONFIG_STAMP)
+	@mkdir -p $(dir $@)
+	$(CC) $(ALL_CFLAGS) -c -o $@ $<
+
 $(B)/obj/%.o: %.c $(CONFIG_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(ALL_CFLAGS) -c -o $@ $<
 
-check: $(BIN) $(UNIT_BIN) $(SELF_BIN)
+check: $(BIN) $(UNIT_BIN) $(SELF_BIN) $(DEMO_GEN)
 	@$(UNIT_BIN)
 	@GPSTILES_BIN=$(BIN) CHECK_SELFTEST_BIN=$(SELF_BIN) $(PYTHON) -I -B tests/e2e/run.py
 	@echo "ALL PASSED ($(B))"
 
 sanitize:
-	@$(MAKE) --no-print-directory check B=build/san MODE_FLAGS="$(SANITIZE_FLAGS)"
+	@rm -rf build/san/logs && mkdir -p build/san/logs
+	@rc=0; GPSTILES_SANITIZER=1 \
+	 ASAN_OPTIONS="halt_on_error=1:log_path='$(CURDIR)/build/san/logs/asan'" \
+	 UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1:log_path='$(CURDIR)/build/san/logs/ubsan'" \
+	 $(MAKE) --no-print-directory check B=build/san MODE_FLAGS="$(SANITIZE_FLAGS)" || rc=$$?; \
+	 if [ -n "$$(ls -A build/san/logs 2>/dev/null)" ]; then \
+	     echo "SANITIZER REPORT FOUND IN build/san/logs:" >&2; \
+	     head -n 60 build/san/logs/* >&2; \
+	     exit 1; \
+	 fi; \
+	 exit $$rc
+
+tsan:
+	@rm -rf build/tsan/logs && mkdir -p build/tsan/logs
+	@rc=0; GPSTILES_SANITIZER=1 \
+	 TSAN_OPTIONS="halt_on_error=1:exitcode=66:log_path='$(CURDIR)/build/tsan/logs/tsan'" \
+	 $(MAKE) --no-print-directory check B=build/tsan MODE_FLAGS="$(TSAN_FLAGS)" || rc=$$?; \
+	 if [ -n "$$(ls -A build/tsan/logs 2>/dev/null)" ]; then \
+	     echo "TSAN REPORT FOUND IN build/tsan/logs:" >&2; \
+	     head -n 60 build/tsan/logs/* >&2; \
+	     exit 1; \
+	 fi; \
+	 exit $$rc
 
 # Real-data checks against awk and Python (TESTING.md level 6), one script per dataset. Each prints SKIPPED without
 # its data in data/raw/.
@@ -133,6 +187,17 @@ hooks:
 clean:
 	rm -rf build
 
+# Zero-download timed demo: 2,000,000 synthetic great-circle flights with diurnal solar daylight wave.
+demo-build: $(BIN) $(DEMO_GEN)
+	@mkdir -p $(B)/demo
+	@bash -euo pipefail -c '"$(DEMO_GEN)" | "$(BIN)" import --lon-col 1 --lat-col 2 --time-col 3 --skip 1 -o "$(B)/demo/synthetic-flights.pts" /dev/stdin'
+	@$(BIN) build --time-step 60 -o $(B)/demo/synthetic-flights.gpt2 $(B)/demo/synthetic-flights.pts
+	@rm -f $(B)/demo/synthetic-flights.pts
+
+demo: demo-build
+	@echo "Serving 2,000,000 synthetic timed global flights (diurnal wave) at http://127.0.0.1:$${GPSTILES_PORT:-8080}/ (Ctrl-C to stop)"
+	@$(BIN) serve --port "$${GPSTILES_PORT:-8080}" $(B)/demo/synthetic-flights.gpt2
+
 -include $(patsubst %.c,$(B)/obj/%.d,$(SRC) $(UNIT_SRC) tests/selftest/always_fails.c)
 
-.PHONY: all check sanitize check-data verify hooks clean deploy-test deploy rollback undeploy status release-test release
+.PHONY: all check sanitize tsan check-data verify hooks clean demo-build demo deploy-test deploy rollback undeploy status release-test release

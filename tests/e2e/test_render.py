@@ -7,6 +7,7 @@ import pathlib
 import random
 import resource
 import subprocess
+import sys
 import tempfile
 
 TESTS = pathlib.Path(__file__).resolve().parents[1]
@@ -123,7 +124,7 @@ def test_bad_arguments_and_files_are_refused():
 
 
 def test_a_failed_write_leaves_the_old_png_and_no_temp_file():
-    """catches: -o naming the input .gpt (the dataset replaced by a picture), a failed rename or write reported as success, a temp file left behind, or the old PNG cut short"""
+    """catches: -o naming the input .gpt (the dataset replaced by a picture) or a failed rename reported as success or leaving a temp file behind"""
     with tempfile.TemporaryDirectory() as tmp:
         tmp = pathlib.Path(tmp)
         path = make_gpt(tmp, [gpt.code_of(i * 4097, i * 8191) for i in range(2000)])
@@ -135,6 +136,18 @@ def test_a_failed_write_leaves_the_old_png_and_no_temp_file():
         out.mkdir()
         result = gpstiles("render", path, 0, 0, 0, "-o", out)  # -o names a folder: the rename fails
         assert result.returncode == 1 and str(out) in result.stderr, result
+        assert os.listdir(out) == [] and sorted(os.listdir(tmp)) == ["in.gpt", "in.pts", "out"], os.listdir(tmp)
+
+
+def test_a_file_size_limit_leaves_the_old_png_and_no_temp_file():
+    """catches: a failed write (RLIMIT_FSIZE / disk full) reported as success, leaving a temp file behind, or cutting the old PNG short"""
+    if sys.platform == "linux" and ("/tsan/" in os.environ.get("GPSTILES_BIN", "") or "TSAN_OPTIONS" in os.environ):
+        return "SKIPPED: Linux TSan v3 runtime fails to map /tmp/tsan.rodata (512 KiB) before main() under RLIMIT_FSIZE < 512 KiB"
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = pathlib.Path(tmp)
+        path = make_gpt(tmp, [gpt.code_of(i * 4097, i * 8191) for i in range(2000)])
+        out = tmp / "out"
+        out.mkdir()
         old = out / "t.png"
         old.write_bytes(b"previous picture")
 

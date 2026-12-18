@@ -16,7 +16,7 @@
 | **What** | Turns millions to billions of GPS points into an interactive web map, served from **one file per dataset + one small C program**. One server can serve several datasets |
 | **Program** | `gpstiles` (commands: `import`, `build`, `serve`) |
 | **Language** | C11 + zlib. Map page: HTML/JS + Leaflet 1.9.4, compiled into the program |
-| **Runs on** | macOS · Linux for the program and `make check` / `make sanitize` (gcc and clang on every push: `.github/workflows/linux.yml`); the deploy, data and validation scripts use macOS tools |
+| **Runs on** | macOS · Linux for the program and `make check` / `make sanitize` / `make tsan` (Linux x86-64 gcc/clang, Linux arm64 clang, macOS arm64 clang on every push: `.github/workflows/linux.yml`); the deploy, data and validation scripts use macOS tools |
 | **Datasets tested** | 10, from 4.5 million to 2.7 billion points (README) |
 | **Status** | Stages 1–5 built (steps 0a–18). Each step's report: `docs/steps/` |
 
@@ -364,6 +364,7 @@ flowchart TD
 | `gpstiles count file.gpt\|.gpt2 Z X Y [--t0 SEC --t1 SEC]` | Points in one tile (optionally within inclusive `[t0, t1]`) | 3b, 20, 21 |
 | `gpstiles render file.gpt\|.gpt2 Z X Y [--t0 SEC --t1 SEC] -o tile.png` | Draw one tile to a file (optionally within `[t0, t1]`, colored on the unfiltered zoom scale) | 4, 20, 21 |
 | `gpstiles bench file.gpt\|.gpt2 [--t0 SEC --t1 SEC]` | Tile speed per zoom (p50/p99), unfiltered or time-filtered | 9, 20, 21 |
+| `gpstiles version` / `gpstiles --version` | Print `gpstiles <version>` on stdout and exit 0 | 24 |
 
 **Output file writes** (`import`, `build`, `render`, updated step 19)
 
@@ -379,13 +380,15 @@ flowchart TD
 | Endpoint | Returns | Step |
 |---|---|---|
 | `GET /` | Map page | 6 |
-| `GET /api/datasets` | JSON: every served dataset with id, count, bounds, start view, and optional `"time":{"min","max","step","bits"}` (omitted when untimed) | 5a, 21 |
-| `GET /api/datasets/{id}` | JSON: one dataset: count, bounds, start view, max zoom, and optional `"time"` | 5a, 21 |
+| `GET /api/datasets` | JSON: every served dataset with id, `"format":1\|2`, count, bounds, start view, and optional `"time":{"min","max","step","bits"}` (omitted when untimed) | 5a, 21, 24 |
+| `GET /api/datasets/{id}` | JSON: one dataset: `"format":1\|2`, count, bounds, start view, max zoom, and optional `"time"` | 5a, 21, 24 |
 | `GET /tiles/{id}/{z}/{x}/{y}.png[?t0=S&t1=S]` | 256×256 heat-map tile of dataset `{id}`; headers `X-Points`, `ETag`, `Cache-Control: private, no-cache` (`304 Not Modified` on matching `If-None-Match`) | 5a, 21, 22 |
 | `GET /api/datasets/{id}/count?bbox=w,s,e,n[&t0=S&t1=S]` | JSON: exact count in box (optionally time-filtered); `ETag`, `Cache-Control: private, no-cache` | 7, 21, 22 |
 | `GET /api/datasets/{id}/export.csv?bbox=w,s,e,n[&limit=N][&t0=S&t1=S]` | CSV `lon,lat` rows in the box, at most `limit` (1 to 1,000,000, default 1,000,000); headers `X-Total-Points`, `X-Rows`, `Cache-Control: no-store`; runs on an isolated 4-worker export pool (+ 4 queued slots; excess returns `503 Service Unavailable` with `Retry-After: 1` so exports never starve tiles) | 8, 21, 22 |
 | Unknown `{id}` | 404 with a short message | 5a |
 | Anything else | 404 / 405 / 400 / 503 with a short message (`Cache-Control: no-store`) | 5a, 22 |
+
+**Structured stderr diagnostics (step 24):** every HTTP `500`/`503` response and mid-stream CSV export abort enqueues one sanitized printable-ASCII line onto a bounded 64-slot non-blocking logger queue drained by a dedicated thread: `gpstiles serve: ts=YYYY-MM-DDTHH:MM:SSZ status=500|503|200 route=tile|count|export|... dataset=<id> [z=Z x=X y=Y] reason="<msg>" [detail="<gpt2/wm detail>"] [dropped=N]` (`status=200 reason="stream_aborted"` when an export fails after headers were sent; `dropped=N` appears only if the queue overflowed while stderr was stalled).
 
 **HTTP/1.1 connections & caching** (step 22): a single `poll()` reactor manages up to 128 concurrent sockets, reading headers incrementally, writing non-export responses non-blockingly via `writev()` + `TCP_NODELAY`, and dispatching parsed requests to a fixed 8-thread API/tile worker pool and an isolated 4-thread export pool (4 reactor-polled waiting slots with hang-up/timeout detection). Persistent HTTP/1.1 keep-alive connections handle up to 100 requests per socket (except `/export.csv`, which always closes with `Connection: close` and does not pipeline) with a `min(timeout, 2)` s idle close, one optional leading CRLF (RFC 9112 §2.2), pipelined-byte preservation, and strict request-smuggling rejection (`Transfer-Encoding` or duplicate/non-zero `Content-Length` on `GET`/`HEAD` → `400` + close; well-formed unsupported methods like `POST` with body → `405` + `Allow: GET, HEAD` + close). All responses carry `Date`. Cacheable routes (`/`, `www/*`, `/api/datasets*`, `/tiles/*`, `/count`) emit strong 128-bit content-hash `ETag`s and `Cache-Control: private, no-cache`, honoring strict RFC 9110 weak `If-None-Match` (`"*" / #entity-tag`) → `304 Not Modified` only after verifying data integrity (corrupt `.gpt2` / WM reads still return `500` with `Cache-Control: no-store`); `/export.csv` also honors standalone `If-None-Match: *` → `304` (`Cache-Control: no-store`) after box validation.
 
@@ -404,7 +407,7 @@ flowchart TD
 |---|---|
 | Quantization | Each imported timestamp `ts` (signed UTC Unix seconds in `[-62135596800, 253402300799]`) is bucketed at build time to `b = floor((ts - t_epoch) / t_step)` (`t_epoch = min(ts)`, `b ∈ [0, 65535]`, `wm_bits ∈ [1, 16]`), representing quantized instant `q(b) = t_epoch + b × t_step` |
 | Match predicate | A query `[t0, t1]` (`t0 ≤ t1`) is an **inclusive closed interval over quantized instants `q(b)`**: `lo = (t0 ≤ t_epoch) ? 0 : ceil((t0 - t_epoch) / t_step)`, `hi = min(floor((t1 - t_epoch) / t_step), max_bucket)`. Guarantees exact partition additivity `count([a, m]) + count([m+1, b]) = count([a, b])` for every integer cut `m`, exact-to-the-second matching when `t_step = 1`, and unfiltered fast-path bypass when `lo = 0` and `hi = max_bucket` |
-| Tile color scale | Time-filtered tiles always color against the dataset's unfiltered `max_pixel_count[zoom]` so brightness stays comparable as you scrub time |
+| Tile color scale | By default (no `max` query param), time-filtered tiles color against the dataset's unfiltered `max_pixel_count[zoom]` so brightness stays comparable across windows; step 28 adds an opt-in validated `?max=N` parameter (folded into `ETag`) for seam-free window-width contrast normalization (approved 2026-12-17) |
 | Rejected (400 / CLI exit 2) | Only one of `t0`/`t1` supplied, `t0 > t1`, non-integer / out-of-`int64` values, bare keys, duplicate keys, or any `t0`/`t1` on a dataset without a time index |
 
 **Dataset ids**
@@ -762,6 +765,34 @@ The goal (approved by the developer 2026-12-16): serve multi-billion-point datas
 | 22 | Indexed PNG (`PLTE`+`tRNS`, RGBA fallback > 255 colors), worker thread pool, HTTP/1.1 keep-alive, `ETag`/`Cache-Control`, export isolation, `tests/validate/step-22.sh` | Decode PNGs vs oracle (incl. > 255 distinct colors) · send keep-alive and `If-None-Match` requests · run slow exports alongside tile requests | Every pixel matches `tile_rules.py` · 304 on matching `ETag` · tiles stay fast while exports saturate export slots |
 | 23 | `bench/` Dockerized 2 GiB / 4 GiB suite, updated `README.md`, `v1.0.0` release, `tests/validate/step-23.sh` | Run `bench/` smoke/comparison · `make release-test` · after approval: `make release VERSION=1.0.0` | Reproducible benchmark table in `README.md` · unpacked `v1.0.0` passes smoke test · `dist/` tarball + `.sha256` + tag `v1.0.0` |
 
+### 12.9 Stage 7 steps (world-class systems push, v2.0 wire-format lock)
+
+The goal (approved by the developer 2026-12-17): eliminate every performance, verification, operability, and proof ceiling left in v1.0.0 **on the existing `v2.0` wire format** (no format churn, zlib-only, stripped binary `≤ 512 KiB` with web UI included), culminating in a frozen 1.2B timed AIS + 668M timed NYC 4 GiB head-to-head benchmark against ClickHouse and PostGIS before final bare-metal Linux NVMe verification.
+
+**In plain English**
+
+| Step | What we build | How we check it |
+|---|---|---|
+| 24 Reconcile, CI + TSan, `popcnt` & timed `make demo` | Reconcile `origin/main` assets (`.gitattributes`, badges, README code links) while preserving `v1.0.0`; fast C synthetic timed global-flights demo (`tools/demo_gen.c`, `make demo` / `make demo-build`); `make tsan` + multi-threaded concurrency test; x86-64 runtime `popcnt` dispatch in `wm.c`; `--version`; structured stderr logging for all HTTP 5xx responses (surfacing `gpt2`/`wm` details); `/api/datasets` `"format"` field + UI `.gpt2` badge fix; accurate `README.md` dense-pyramid description; cross-platform GitHub Actions workflow | `make check`, `make sanitize`, `make tsan` (0 races; non-atomic `bitset_set` break trips TSan) · `make demo-build` builds 2M timed synthetic flights in `≤ 10 s` (Mac) and passes independent count + PNG smoke test · Linux x86-64 Docker GCC/Clang `objdump` confirms `popcnt` in hot rank loop · 5xx logs carry `gpt2`/`wm` error detail |
+| 25 Checked-data cache, partial decode & `--explain` | Bounded, sharded, refcounted CLOCK cache (`--cache-mib`, default 64) for WM 4 KiB chunks & FOR-64 superblocks (CRC-32 + full structural decode once on admission into immutable heap memory + Linux `DONTNEED`); partial 64-key sub-block `gpt2_lower_bound`; persistent per-worker cursors; single-pass CLI directory load; `--explain` query counters | Warm repeat: `bytes_crc == 0`, `chunk_reads == 0` · tile `11/1686/776` 1d `≤ 8 ms`, untimed city `/count` `≤ 1.2 ms`, OSM CLI cold `≤ 15 ms` · cold-cache bit-flip returns `500` · 8-worker 1 MiB cache TSan/ASan clean |
+| 26 Sub-5 ms spatio-temporal engine | Shared level-synchronous batched dual-path WM interval-count primitive with per-level empty-interval dropping (`a == b`); two-phase coalesced `/count` (deleting `TIME_PRUNE_MIN`, `TIME_BATCH_CAP`, edge `wm_extract`); whole-tile timed render from pyramid prefix sums (deleting `refine_time_cell` recursion & quadrant `pthread_create`s) | `wm_extracts == 0` on `/count` · all 9 T-Drive queries warm p50 `≤ 5 ms` / p95 `≤ 8 ms`, beat `clickhouse_morton` 9/9 · timed `11/1686/776` `≤ 2 ms` (1h) / `≤ 4 ms` (1d), 100% byte-identical PNG sha256 to `v1.0.0` · 10,000-case random differential fuzz |
+| 27 Reactor-inline `304`, isolation, deflate & `/metrics` | Pre-render strong `ETag` evaluated inline on reactor with `fstat()` mutation bypass + fail-closed `dataset->corrupt` latch (`If-None-Match: *` stays on worker path); cap `/count` to 4 of 8 workers; slow-export byte-rate floor; deflate level/strategy tuning (`render_abi` + golden-bytes determinism test); reactor-inline Prometheus `/metrics` + `--access-log` | `304` p50 `≤ 0.1 ms` / p99 `≤ 0.5 ms`, 0 `pread`s (`strace`), 0 PNG encodes, `≥ 20K QPS` · `200` `11/1686/776` `≤ 2 ms` · tile p95 `≤ 2×` idle under 8 counts + 4 slow exports · `/metrics` `≤ 5 ms` when workers pinned + `promtool check metrics` · corruption still `500` + `no-store` |
+| 28 Interactive time analytics & 60 fps scrub UX | `GET /api/datasets/{id}/histogram?bbox=...&bins=64\|128\|256` from top WM levels; opt-in validated `?max=N` on tiles; UI time-slider sparkline with brush + play/pause, window-width contrast, zero-blank double-buffered tile swaps, `AbortController` on stale counts, time in URL hash, `?v=<fp>` `immutable` URLs | `Σ bins == /count` vs raw-CSV oracle & ClickHouse `GROUP BY` · viewport `/histogram ≤ 1 ms`, city `≤ 5 ms` · 12 z12 tiles × 60 frames p95 `≤ 16.7 ms` with 0 blank frames in Chrome · shared URL restores exact view |
+| 29 Adversarial verification (`verify`, fuzz, fault/crash) | `gpstiles verify FILE`; 5 libFuzzer targets with CRC-repairing custom mutator + corpus replayed in `make check`; SQLite-style Nth `malloc`/`pread`/`write` fault injection; 1,000-run interrupted-build crash harness; profile-gated FOR-64/CRC micro-kernel check | `verify` catches 100% of single-bit flips · `≥ 24` CPU-hours fuzzing with 0 crashes/hangs/mismatches · 100% Nth-fault runs exact or clean error · 1,000/1,000 interrupted builds reopen cleanly |
+| 30 Billion-scale timed proof & multi-arch release | Frozen seeded held-out queries (`≥ 100` boxes/class, `≥ 20` cold trials/class) + DuckDB/streaming oracle across T-Drive (10.1M), NYC (668M), and **AIS (1.2B)** under `4 GiB` (`swap=0`) vs `v1.0.0`, ClickHouse, and PostGIS; multi-arch release tarballs (Linux x86-64/arm64, macOS arm64, `≤ 512 KiB` stripped); demo-first `README.md` + `bench/README.md` | Build & serve 1.2B timed AIS + 668M timed NYC strictly within `4 GiB` `memory.peak`, 0 count/pixel mismatches · held-out 1.2B AIS timed box counts `≤ 50 ms` warm p50 / `≤ 100 ms` p95 · all 3 release archives pass native smoke tests |
+
+**Exact checks (commands and expected output)**
+
+| Step | Builds | You validate by | Expected result |
+|---|---|---|---|
+| 24 | `.gitattributes`, `tools/demo_gen.c`, `Makefile` (`tsan`, `demo-build`, `demo`), x86 `popcnt` dispatch (`wm.c`), `--version` (`main.c`), 5xx structured stderr logging (`server.c`/`tilefile.c`/`gpt2.c`/`wm.c`), `"format"` JSON + `.gpt2` badge (`server.c`/`www/app.js`), `.github/workflows/linux.yml`, `README.md` fixes, `tests/validate/step-24.sh` | `make check` · `make sanitize` · `make tsan` · `tests/validate/step-24.sh` | 0 TSan races · `make demo-build` builds 2M timed flights in `≤ 10 s` and serves verified filtered `/count` & PNG · Linux x86-64 GCC/Clang `objdump` shows `popcnt` · 5xx logs report failing `gpt2`/`wm` details · badge shows `.gpt2` |
+| 25 | Checked-data CLOCK cache (`--cache-mib`), partial 64-key sub-block `gpt2_lower_bound`, per-worker cursors, single-pass CLI dir load, `--explain` counters, `tests/validate/step-25.sh` | `tests/validate/step-25.sh` · `make tsan` · T-Drive oracle + bit-flip test | Warm repeats `bytes_crc == 0` · tile 1d `≤ 8 ms`, untimed city `/count ≤ 1.2 ms`, OSM CLI cold `≤ 15 ms` · bit-flip → `500` · 8-worker 1 MiB cache TSan clean |
+| 26 | Level-synchronous empty-dropping WM engine, two-phase `/count` (`area.c`), pyramid-prefix-sum timed render (`gpt2.c`), `tests/validate/step-26.sh` | `tests/validate/step-26.sh` · `bench/run.py --mode time-compare` · 10,000-case random fuzz | `wm_extracts == 0` on `/count` · all 9 T-Drive queries warm p50 `≤ 5 ms` / p95 `≤ 8 ms`, beat `clickhouse_morton` 9/9 · timed PNG sha256 identical to `v1.0.0` |
+| 27 | Reactor-inline strong `304` + `fstat()` bypass + corrupt latch, 4-worker `/count` cap, slow-export rate floor, deflate tuning + golden test, `/metrics` + `--access-log`, `tests/validate/step-27.sh` | `tests/validate/step-27.sh` · `bench --mode http` · `strace` · `promtool` | `304` p50 `≤ 0.1 ms`, 0 `pread`s, 0 PNG encodes, `≥ 20K QPS` · tile p95 `≤ 2×` idle under 8 counts + 4 slow exports · `/metrics ≤ 5 ms` · corruption → `500` + `no-store` |
+| 28 | `/histogram` endpoint, opt-in `?max=N`, UI sparkline + play/pause + double-buffered swap + `AbortController` + URL hash + `?v=` immutable tiles, `tests/validate/step-28.sh` | `tests/validate/step-28.sh` · raw-CSV & ClickHouse `GROUP BY` parity · headless Chrome scrub | `Σ bins == /count` · viewport `/histogram ≤ 1 ms` · 12-tile × 60-frame p95 `≤ 16.7 ms` with 0 blank frames · shared URL restores exact view |
+| 29 | `gpstiles verify`, 5 CRC-repairing libFuzzer targets + replay corpus, SQLite Nth-fault injection, 1,000-run interrupted-build crash harness, profile-gated kernel check, `tests/validate/step-29.sh` | `tests/validate/step-29.sh` · libFuzzer soak · fault & crash harnesses | `verify` catches 100% single-bit flips · `≥ 24` CPU-h 0 crashes · 100% Nth-fault exact/clean · 1,000/1,000 interrupted builds safe |
+| 30 | Frozen 1.2B timed AIS + 668M timed NYC 4 GiB 5-engine benchmark + DuckDB oracle, multi-arch `release.sh` + CI, demo-first `README.md` + `bench/README.md`, `tests/validate/step-30.sh` | `tests/validate/step-30.sh` · `bench/run.py` · multi-arch package smoke tests | 1.2B AIS + 668M NYC built & served inside `4 GiB` `memory.peak`, 0 count/pixel mismatches · AIS timed box p50 `≤ 50 ms` / p95 `≤ 100 ms` · stripped binary `≤ 512 KiB` |
+
 ---
 
 ## 13. Validation facts (known answers)
@@ -808,7 +839,7 @@ The goal (approved by the developer 2026-12-16): serve multi-billion-point datas
 | Compare two datasets | Not built |
 | Filter by other columns (fare, vehicle) | Later; needs a new index design |
 | Linux-only speedups (io_uring, O_DIRECT) | Not built (see Linux) |
-| Linux | The program, `make check` and `make sanitize` pass on Ubuntu 24.04 with gcc and clang on every push (`.github/workflows/linux.yml`; it found two macOS-only habits, now fixed: a `--mem` larger than the machine's memory, and `fetch-ais.sh`'s `date -j` and `stat -f`). The service (launchd), the release package and the data checks (bsdtar's `tar -xOf F '*.csv.gz'`, `ls -lnT`) are still macOS only |
+| Linux | The program, `make check`, `make sanitize`, and `make tsan` pass in GitHub Actions across Linux x86-64 (gcc and clang), Linux arm64 (clang), and macOS arm64 (clang) on every push (`.github/workflows/linux.yml`; it found two macOS-only habits, now fixed: a `--mem` larger than the machine's memory, and `fetch-ais.sh`'s `date -j` and `stat -f`). The service (launchd), the release package and the data checks (bsdtar's `tar -xOf F '*.csv.gz'`, `ls -lnT`) are still macOS only |
 | Logins, HTTPS, public hosting | Not planned (local tool) |
 
 ---

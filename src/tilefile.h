@@ -96,4 +96,10 @@ void tilefile_range(const struct tilefile *tf, uint64_t low, uint64_t high, uint
 void tilefile_tile(const struct tilefile *tf, unsigned zoom, uint32_t x, uint32_t y, uint64_t *first,
                    uint64_t *end);
 
+/* Thread-local forensic error detail recorded by gpt2/wm readers so HTTP 5xx logs report the exact
+ * failing section, block/offset and errno without breaking Step 13 cross-builds of render.c. */
+void tilefile_clear_error(void);
+void tilefile_record_error(const char *source, const char *what, uint64_t where, int has_where, int sys_errno);
+const char *tilefile_last_error(void);
+
 #endif

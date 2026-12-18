@@ -133,18 +133,21 @@ static void header_stats_match_slow_counts(void)
     fclose(out);
     CHECK_EQ_U64(n, h.count);
 
+    static struct geo_tile tiles[STAT_POINTS];
     for (unsigned z = 0; z <= GEO_MAX_ZOOM; z++) {
         /* Slow count: for every point, how many points share its pixel (a zoom z + 8 tile). */
+        if (z + 8 <= GEO_MAX_ZOOM) {
+            for (size_t j = 0; j < n; j++)
+                tiles[j] = geo_tile_of(codes[j], z + 8);
+        }
         uint64_t most = 0;
         for (size_t i = 0; i < n; i++) {
-            struct geo_tile a = geo_tile_of(codes[i], z + 8 > GEO_MAX_ZOOM ? GEO_MAX_ZOOM : z + 8);
             uint64_t same = 0;
             for (size_t j = 0; j < n; j++) {
                 if (z + 8 > GEO_MAX_ZOOM) { /* finer than a zoom 24 tile: compare x and y directly */
                     same += (xs[j] >> (24 - z)) == (xs[i] >> (24 - z)) && (ys[j] >> (24 - z)) == (ys[i] >> (24 - z));
                 } else {
-                    struct geo_tile b = geo_tile_of(codes[j], z + 8);
-                    same += a.x == b.x && a.y == b.y;
+                    same += tiles[i].x == tiles[j].x && tiles[i].y == tiles[j].y;
                 }
             }
             most = same > most ? same : most;

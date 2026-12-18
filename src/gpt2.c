@@ -1123,8 +1123,10 @@ static int gpt2_read_source(const struct gpt2_file *g, unsigned char *dst, size_
                             struct gpt2_error *err, uint64_t where, const char *what)
 {
     if (off > g->file_size || len > g->file_size - off) {
-        if (err != NULL && err->code == GPT2_OK)
+        if (err != NULL && err->code == GPT2_OK) {
             *err = (struct gpt2_error){GPT2_E_CORRUPT, 0, what, where};
+            tilefile_record_error("gpt2", what, where, 1, 0);
+        }
         return -1;
     }
     if (g->buf != NULL) {
@@ -1133,8 +1135,11 @@ static int gpt2_read_source(const struct gpt2_file *g, unsigned char *dst, size_
     }
     int eof = 0, sys_err = 0;
     if (pread_exact_fd(g->fd, dst, len, off, g->file_size, &eof, &sys_err) != 0) {
-        if (err != NULL && err->code == GPT2_OK)
-            *err = (struct gpt2_error){eof ? GPT2_E_CORRUPT : GPT2_E_IO, sys_err, what, where};
+        if (err != NULL && err->code == GPT2_OK) {
+            const char *msg = eof ? "truncated read" : what;
+            *err = (struct gpt2_error){eof ? GPT2_E_CORRUPT : GPT2_E_IO, sys_err, msg, where};
+            tilefile_record_error("gpt2", msg, where, 1, sys_err);
+        }
         return -1;
     }
     return 0;
@@ -1706,14 +1711,17 @@ struct gpt2_cursor *gpt2_cursor_new(const struct gpt2_file *g)
     if (g == NULL)
         return NULL;
     struct gpt2_cursor *c = calloc(1, sizeof *c);
-    if (c == NULL)
+    if (c == NULL) {
+        tilefile_record_error("gpt2", "out of memory allocating cursor", 0, 0, ENOMEM);
         return NULL;
+    }
     c->g = g;
     c->io_cap = g->max_comp > GPT2_IO_MIN_CAP ? (size_t)g->max_comp : GPT2_IO_MIN_CAP;
     c->keys_pool = malloc(GPT2_CACHE_SLOTS * FOR64_SUPER * sizeof *c->keys_pool);
     c->io = malloc(c->io_cap);
     if (c->keys_pool == NULL || c->io == NULL) {
         gpt2_cursor_free(c);
+        tilefile_record_error("gpt2", "out of memory allocating cursor buffers", 0, 0, ENOMEM);
         return NULL;
     }
     for (unsigned i = 0; i < GPT2_CACHE_SLOTS; i++) {
@@ -1742,8 +1750,10 @@ const struct gpt2_error *gpt2_cursor_error(const struct gpt2_cursor *c)
 static void cursor_set_err(struct gpt2_cursor *c, enum gpt2_err_code code, int sys_errno, const char *what,
                            uint64_t where)
 {
-    if (c->err.code == GPT2_OK)
+    if (c->err.code == GPT2_OK) {
         c->err = (struct gpt2_error){code, sys_errno, what, where};
+        tilefile_record_error("gpt2", what, where, 1, sys_errno);
+    }
 }
 
 static size_t sb_point_count(const struct gpt2_file *g, uint64_t b)
@@ -2249,6 +2259,13 @@ static int scan_time_leaf(struct gpt2_cursor *cur, struct wm_cursor *wcur, unsig
  *   still sorted & non-overlapping in Z-order) into ONE single wm_range_count_many() call!
  * Only tiny cells (n <= TIME_LEAF_MAX_N = 16) call wm_extract(), avoiding scattered pread()s at
  * deep Wavelet Matrix levels while keeping stack frames tiny (< 512 bytes). */
+static void gpt2_fail_err(enum gpt2_err_code *err_out, enum gpt2_err_code code, const char *what, uint64_t where,
+                          int has_where, int sys_errno)
+{
+    *err_out = code;
+    tilefile_record_error("gpt2", what, where, has_where, sys_errno);
+}
+
 static int refine_time_cell(struct gpt2_cursor *cur, struct wm_cursor *wcur, unsigned zoom,
                             const struct wm_time_filter *flt, unsigned depth, uint32_t px, uint32_t py,
                             uint64_t start_code, uint64_t first, uint64_t end, uint64_t expected_cnt,
@@ -2269,7 +2286,7 @@ static int refine_time_cell(struct gpt2_cursor *cur, struct wm_cursor *wcur, uns
         if (scan_time_leaf(cur, wcur, zoom, flt, first, end, sc_stack[0].bkts, counts, &got, err_out) != 0)
             return -1;
         if (got != expected_cnt) {
-            *err_out = GPT2_E_CORRUPT;
+            gpt2_fail_err(err_out, GPT2_E_CORRUPT, "timed leaf count mismatch", first, 1, 0);
             return -1;
         }
         *sum_out += got;
@@ -2322,7 +2339,7 @@ static int refine_time_cell(struct gpt2_cursor *cur, struct wm_cursor *wcur, uns
             child_sum += (*sum_out - before);
         }
         if (child_sum != expected_cnt) {
-            *err_out = GPT2_E_CORRUPT;
+            gpt2_fail_err(err_out, GPT2_E_CORRUPT, "timed block child count mismatch", first, 1, 0);
             return -1;
         }
         return 0;
@@ -2426,7 +2443,7 @@ static int refine_time_cell(struct gpt2_cursor *cur, struct wm_cursor *wcur, uns
         }
     }
     if (pix_sum != batch_expected || leaf_sum + pix_sum != expected_cnt) {
-        *err_out = GPT2_E_CORRUPT;
+        gpt2_fail_err(err_out, GPT2_E_CORRUPT, "timed pixel sum mismatch", first, 1, 0);
         return -1;
     }
     return 0;
@@ -2441,20 +2458,33 @@ struct quad_job {
     uint64_t *counts;
     uint64_t sum;
     enum gpt2_err_code err;
+    char err_detail[192];
     int rc;
 };
 
 static void run_quad_job(struct quad_job *j)
 {
+    tilefile_clear_error();
     struct gpt2_cursor *cur = gpt2_cursor_new(j->g);
     struct wm_cursor *wcur = wm_cursor_new(j->g->wm);
     struct time_tile_scratch *sc = malloc(3u * sizeof *sc);
     if (cur == NULL || wcur == NULL || sc == NULL) {
         j->err = GPT2_E_NOMEM;
         j->rc = -1;
+        tilefile_record_error("gpt2", "out of memory allocating quadrant cursor", 0, 0, ENOMEM);
     } else {
         j->rc = refine_time_cell(cur, wcur, j->zoom, j->flt, 1u, j->px, j->py, j->start_code, j->first, j->end,
                                  j->expected_cnt, sc, j->counts, &j->sum, &j->err);
+    }
+    if (j->rc != 0) {
+        const char *d = tilefile_last_error();
+        if (d[0] != '\0') {
+            size_t len = strlen(d);
+            if (len >= sizeof j->err_detail)
+                len = sizeof j->err_detail - 1u;
+            memcpy(j->err_detail, d, len);
+            j->err_detail[len] = '\0';
+        }
     }
     free(sc);
     wm_cursor_free(wcur);
@@ -2509,7 +2539,7 @@ int gpt2_tile_counts_time(const struct gpt2_file *g, unsigned zoom, uint32_t x, 
     if (!flt->active) {
         struct gpt2_cursor *cur = gpt2_cursor_new(g);
         if (cur == NULL) {
-            *err_out = GPT2_E_NOMEM;
+            gpt2_fail_err(err_out, GPT2_E_NOMEM, "out of memory allocating cursor", 0, 0, ENOMEM);
             return -1;
         }
         int rc = gpt2_tile_counts(cur, zoom, x, y, counts, points_out);
@@ -2532,7 +2562,7 @@ int gpt2_tile_counts_time(const struct gpt2_file *g, unsigned zoom, uint32_t x, 
         free(sc);
         wm_cursor_free(wcur);
         gpt2_cursor_free(cur);
-        *err_out = GPT2_E_NOMEM;
+        gpt2_fail_err(err_out, GPT2_E_NOMEM, "out of memory allocating timed tile state", 0, 0, ENOMEM);
         return -1;
     }
 
@@ -2582,7 +2612,7 @@ int gpt2_tile_counts_time(const struct gpt2_file *g, unsigned zoom, uint32_t x, 
             goto cleanup;
         }
         if (qcnt[0] + qcnt[1] + qcnt[2] + qcnt[3] != tile_total) {
-            *err_out = GPT2_E_CORRUPT;
+            gpt2_fail_err(err_out, GPT2_E_CORRUPT, "timed quadrant count mismatch", tile_lo, 1, 0);
             rc = -1;
             goto cleanup;
         }
@@ -2638,14 +2668,32 @@ int gpt2_tile_counts_time(const struct gpt2_file *g, unsigned zoom, uint32_t x, 
 
         /* Caller handles job 0 plus any jobs not spawned onto worker threads. */
         if (njobs > 0u) {
+            tilefile_clear_error();
             jobs[0].rc = refine_time_cell(cur, wcur, zoom, flt, 1u, jobs[0].px, jobs[0].py, jobs[0].start_code,
                                           jobs[0].first, jobs[0].end, jobs[0].expected_cnt, sc, counts, &jobs[0].sum,
                                           &jobs[0].err);
+            if (jobs[0].rc != 0) {
+                const char *d = tilefile_last_error();
+                size_t len = strlen(d);
+                if (len >= sizeof jobs[0].err_detail)
+                    len = sizeof jobs[0].err_detail - 1u;
+                memcpy(jobs[0].err_detail, d, len);
+                jobs[0].err_detail[len] = '\0';
+            }
         }
         for (unsigned i = 1u + spawned; i < njobs; i++) {
+            tilefile_clear_error();
             jobs[i].rc = refine_time_cell(cur, wcur, zoom, flt, 1u, jobs[i].px, jobs[i].py, jobs[i].start_code,
                                           jobs[i].first, jobs[i].end, jobs[i].expected_cnt, sc, counts, &jobs[i].sum,
                                           &jobs[i].err);
+            if (jobs[i].rc != 0) {
+                const char *d = tilefile_last_error();
+                size_t len = strlen(d);
+                if (len >= sizeof jobs[i].err_detail)
+                    len = sizeof jobs[i].err_detail - 1u;
+                memcpy(jobs[i].err_detail, d, len);
+                jobs[i].err_detail[len] = '\0';
+            }
         }
         for (unsigned i = 0; i < spawned; i++)
             pthread_join(tids[i], NULL);
@@ -2655,13 +2703,16 @@ int gpt2_tile_counts_time(const struct gpt2_file *g, unsigned zoom, uint32_t x, 
         for (unsigned i = 0; i < njobs; i++) {
             if (jobs[i].rc != 0) {
                 *err_out = jobs[i].err;
+                tilefile_clear_error();
+                if (jobs[i].err_detail[0] != '\0')
+                    tilefile_record_error(NULL, jobs[i].err_detail, 0, 0, 0);
                 rc = -1;
                 goto cleanup;
             }
             sum += jobs[i].sum;
         }
         if (sum != tile_total) {
-            *err_out = GPT2_E_CORRUPT;
+            gpt2_fail_err(err_out, GPT2_E_CORRUPT, "timed parallel quadrant sum mismatch", tile_lo, 1, 0);
             rc = -1;
             goto cleanup;
         }
@@ -2673,7 +2724,7 @@ int gpt2_tile_counts_time(const struct gpt2_file *g, unsigned zoom, uint32_t x, 
     rc = refine_time_cell(cur, wcur, zoom, flt, 0u, 0u, 0u, low, tile_lo, tile_hi, tile_total, sc, counts, &sum,
                           err_out);
     if (rc == 0 && sum != tile_total) {
-        *err_out = GPT2_E_CORRUPT;
+        gpt2_fail_err(err_out, GPT2_E_CORRUPT, "timed tile pixel total mismatch", tile_lo, 1, 0);
         rc = -1;
     } else if (rc == 0) {
         *points_out = sum;

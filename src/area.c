@@ -1,6 +1,7 @@
 /* area.c: box counts and box points, declared in area.h (DESIGN §5.6). */
 #include "area.h"
 
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -210,8 +211,10 @@ int area_count_checked(const struct tilefile *tf, const struct area_box *box, ui
     struct gpt2_cursor *cur = NULL;
     if (tf->format == TILEFILE_FORMAT_V2) {
         cur = gpt2_cursor_new(tf->v2);
-        if (cur == NULL)
+        if (cur == NULL) {
+            tilefile_record_error("area", "out of memory allocating gpt2 cursor", 0, 0, ENOMEM);
             return AREA_NO_MEMORY;
+        }
     }
     struct walk w = {tf, cur, box, 0, 0, NULL, NULL, stats, 0, 0, 0};
     walk(&w, 0, 0, 0, 0, 0, tf->header.count);
@@ -238,8 +241,10 @@ enum area_points_status area_points_checked(const struct tilefile *tf, const str
     struct gpt2_cursor *cur = NULL;
     if (tf->format == TILEFILE_FORMAT_V2) {
         cur = gpt2_cursor_new(tf->v2);
-        if (cur == NULL)
+        if (cur == NULL) {
+            tilefile_record_error("area", "out of memory allocating gpt2 cursor", 0, 0, ENOMEM);
             return AREA_POINTS_NO_MEMORY;
+        }
     }
     struct walk w = {tf, cur, box, 0, limit, emit, context, NULL, 0, 0, 0};
     walk(&w, 0, 0, 0, 0, 0, tf->header.count);
@@ -515,6 +520,7 @@ int area_count_checked_time(const struct tilefile *tf, const struct area_box *bo
         free(w.batch_iv);
         wm_cursor_free(w.wcur);
         gpt2_cursor_free(w.cur);
+        tilefile_record_error("area", "out of memory allocating timed count state", 0, 0, ENOMEM);
         return AREA_NO_MEMORY;
     }
 
@@ -577,6 +583,7 @@ enum area_points_status area_points_checked_time(const struct tilefile *tf, cons
         free(w.bkts);
         wm_cursor_free(w.wcur);
         gpt2_cursor_free(w.cur);
+        tilefile_record_error("area", "out of memory allocating timed export state", 0, 0, ENOMEM);
         return AREA_POINTS_NO_MEMORY;
     }
 

@@ -333,6 +333,8 @@ def test_the_run_file_goes_next_to_the_output_by_default():
 
 def test_a_file_size_limit_is_a_clean_error():
     """catches: a failed write (disk full, file too large) killing the program or skipped by the cleanup, leaving a temp file or a changed output"""
+    if sys.platform == "linux" and ("/tsan/" in os.environ.get("GPSTILES_BIN", "") or "TSAN_OPTIONS" in os.environ):
+        return "SKIPPED: Linux TSan v3 runtime fails to map /tmp/tsan.rodata (512 KiB) before main() under RLIMIT_FSIZE < 512 KiB"
     with tempfile.TemporaryDirectory() as tmp:
         tmp = pathlib.Path(tmp)
         pts, out, runs = tmp / "in.pts", tmp / "out", tmp / "runs"

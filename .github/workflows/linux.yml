@@ -1,6 +1,7 @@
-# linux.yml: builds gpstiles and runs `make check` and `make sanitize` on Linux with gcc and clang
-# (the developer's own runs are on macOS). No data: the real-data checks need data/, which isn't in the repo.
-name: Linux
+# linux.yml: cross-platform CI matrix (Linux x86-64 GCC & Clang with headless Chrome, Linux arm64 Clang, macOS arm64 Clang).
+# Runs `make check`, `make sanitize`, `make tsan`, x86-64 `popcnt` instruction verification, and timed `make demo-build` smoke.
+# Headless Chrome UI tests run on the Linux x86-64 jobs (arm64/macOS jobs report Chrome tests explicitly as SKIPPED).
+name: CI
 
 on:
   push:
@@ -11,22 +12,147 @@ permissions:
 
 jobs:
   check:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        cc: [gcc, clang]
+        include:
+          - name: linux-x86_64-gcc
+            os: ubuntu-24.04
+            cc: gcc
+            arch: x86_64
+            chrome: /usr/bin/google-chrome
+            demo_smoke: true
+          - name: linux-x86_64-clang
+            os: ubuntu-24.04
+            cc: clang
+            arch: x86_64
+            chrome: /usr/bin/google-chrome
+            demo_smoke: false
+          - name: linux-arm64-clang
+            os: ubuntu-24.04-arm
+            cc: clang
+            arch: arm64
+            chrome: ""
+            demo_smoke: true
+          - name: macos-arm64-clang
+            os: macos-15
+            cc: clang
+            arch: arm64
+            chrome: ""
+            demo_smoke: true
     env:
       CC: ${{ matrix.cc }}
-      GPSTILES_CHROME: /usr/bin/google-chrome
+      GPSTILES_CHROME: ${{ matrix.chrome }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - name: Install zlib
+      - name: Install zlib (Linux)
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y zlib1g-dev
-      - name: Versions
-        run: $CC --version | head -1 && python3 --version && google-chrome --version
+      - name: Toolchain versions
+        run: |
+          $CC --version | head -1
+          python3 --version
+          if [ -n "$GPSTILES_CHROME" ] && [ -x "$GPSTILES_CHROME" ]; then "$GPSTILES_CHROME" --version; fi
       - name: make check
         run: make check CC=$CC
-      - name: make sanitize
+      - name: Verify x86-64 popcnt dispatch
+        if: matrix.arch == 'x86_64'
+        run: |
+          objdump -dr build/obj/src/wm.o > build/wm.dis
+          nm -u build/obj/src/wm.o > build/wm_undef.txt
+          nr=$(awk '/<rank1_in_line_hw(\.[^>]*)?>:/{f=1} f&&/^$/{f=0} f&&/(^|[^[:alnum:]_])popcntq?([^[:alnum:]_]|$)/{c++} END{print c+0}' build/wm.dis)
+          nl=$(awk '/<line_popcount7_hw(\.[^>]*)?>:/{f=1} f&&/^$/{f=0} f&&/(^|[^[:alnum:]_])popcntq?([^[:alnum:]_]|$)/{c++} END{print c+0}' build/wm.dis)
+          nc=$(grep -cE '(call|jmp)q?[[:space:]].*<rank1_in_line_hw(\.[^>]*)?>' build/wm.dis)
+          echo "x86-64 popcnt: rank1_in_line_hw=$nr line_popcount7_hw=$nl rank1_calls=$nc"
+          [ "$nr" -gt 0 ] && [ "$nl" -gt 0 ] && [ "$nc" -gt 0 ]
+          ! grep -q "__popcountdi2" build/wm_undef.txt
+      - name: make sanitize (ASan + UBSan)
         run: make sanitize CC=$CC
+      - name: make tsan (ThreadSanitizer)
+        run: |
+          if [ "$(uname -s)" = "Linux" ]; then
+            setarch "$(uname -m)" -R make tsan CC=$CC
+          else
+            make tsan CC=$CC
+          fi
+      - name: Timed make demo smoke test
+        if: matrix.demo_smoke
+        run: |
+          t0=$(python3 -c 'import time; print(time.monotonic())')
+          make demo-build CC=$CC
+          elapsed=$(python3 -c "import time; print(f'{time.monotonic() - float($t0):.2f}')")
+          budget=60
+          if [ "$(uname -s)" = "Darwin" ]; then budget=10; fi
+          echo "demo-build elapsed: ${elapsed}s (budget <= ${budget}s)"
+          python3 -c "import sys; sys.exit(0 if float('$elapsed') <= $budget else 1)"
+          oracle=$(build/demo-gen | awk -F, '
+            BEGIN { pi = atan2(0, -1) }
+            NR > 1 {
+              lon[NR] = $1 + 0; lat[NR] = $2 + 0; t = $3 + 0; ts[NR] = t
+              if (n == 0 || t < mn) mn = t
+              n++
+            }
+            END {
+              for (i = 2; i <= n + 1; i++) {
+                q = mn + int((ts[i] - mn) / 60) * 60
+                if (q >= 1704088800 && q <= 1704099600) {
+                  c1++
+                  px = int((lon[i] + 180.0) / 360.0 * 256.0)
+                  if (px < 0) px = 0; if (px > 255) px = 255
+                  rad = lat[i] * pi / 180.0
+                  py = int((1.0 - log(sin(rad) / cos(rad) + 1.0 / cos(rad)) / pi) / 2.0 * 256.0)
+                  if (py < 0) py = 0; if (py > 255) py = 255
+                  k = py * 256 + px
+                  grid[k]++
+                  if (grid[k] > best_n) { best_n = grid[k]; best_px = px; best_py = py }
+                }
+                if (q >= 1704124800 && q <= 1704135600) c2++
+              }
+              epx = 10; epy = 245
+              for (y = 245; y >= 0; y--) {
+                for (x = 0; x < 256; x++) {
+                  if (!(y * 256 + x in grid)) { epx = x; epy = y; y = -1; break }
+                }
+              }
+              printf "%d %d %d %d %d %d\n", c1 + 0, c2 + 0, best_px, best_py, epx, epy
+            }')
+          python3 -I -B - "$elapsed" $oracle <<'PY'
+          import importlib.util, json, pathlib, subprocess, sys, urllib.request
+          elapsed = sys.argv[1]
+          want1, want2, bpx, bpy, epx, epy = (int(a) for a in sys.argv[2:8])
+          gpt2 = pathlib.Path("build/demo/synthetic-flights.gpt2")
+          assert gpt2.is_file(), "missing demo .gpt2"
+          spec = importlib.util.spec_from_file_location("tile_rules", pathlib.Path("tests/oracle/tile_rules.py"))
+          tile_rules = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(tile_rules)
+          p = subprocess.Popen(["build/gpstiles", "serve", "--port", "0", str(gpt2)],
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+          try:
+              line = p.stdout.readline().strip()
+              assert line.startswith("gpstiles serve: http://127.0.0.1:"), line
+              url = line.split("gpstiles serve: ", 1)[1].rstrip("/")
+              ds = json.loads(urllib.request.urlopen(f"{url}/api/datasets", timeout=10).read())["datasets"][0]
+              assert ds["id"] == "synthetic-flights" and ds["format"] == 2 and ds["points"] == 2000000, ds
+              c1 = json.loads(urllib.request.urlopen(
+                  f"{url}/api/datasets/synthetic-flights/count?bbox=-180,-85.05112877980659,180,85.05112877980659&t0=1704088800&t1=1704099600",
+                  timeout=15).read())["count"]
+              assert c1 == want1, (c1, want1)
+              with urllib.request.urlopen(f"{url}/tiles/synthetic-flights/0/0/0.png?t0=1704088800&t1=1704099600", timeout=15) as r1:
+                  assert int(r1.headers["X-Points"]) == want1, (r1.headers["X-Points"], want1)
+                  png1 = r1.read()
+              with urllib.request.urlopen(f"{url}/tiles/synthetic-flights/0/0/0.png?t0=1704124800&t1=1704135600", timeout=15) as r2:
+                  assert int(r2.headers["X-Points"]) == want2, (r2.headers["X-Points"], want2)
+                  png2 = r2.read()
+              assert png1 != png2, "disjoint time windows returned identical PNGs"
+              w, h, rows = tile_rules.decode_png(png1)
+              assert (w, h) == (256, 256)
+              assert rows[bpy][bpx][3] > 0, f"expected lit hub pixel ({bpx},{bpy})"
+              assert rows[epy][epx][3] == 0, f"expected empty ocean pixel ({epx},{epy})"
+              print(f"demo smoke OK ({elapsed}s): 2,000,000 pts, 3h count={c1} (== awk), alt3h={want2}, tile={len(png1)} B")
+          finally:
+              p.terminate()
+              p.wait(timeout=10)
+          PY

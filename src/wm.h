@@ -146,4 +146,10 @@ int wm_extract(struct wm_cursor *c, uint64_t a, uint64_t b, uint16_t *out);
 int wm_range_positions(struct wm_cursor *c, uint64_t a, uint64_t b, uint32_t lo, uint32_t hi,
                        int (*fn)(uint64_t pos, uint16_t bucket, void *ctx), void *ctx);
 
+/* Popcount dispatch diagnostics & verification helpers (step 24). */
+uint32_t wm_popcount64_sw(uint64_t x);
+uint32_t wm_popcount64(uint64_t x);
+int wm_has_hw_popcnt(void);
+void wm_set_sw_popcnt_for_test(int enable);
+
 #endif

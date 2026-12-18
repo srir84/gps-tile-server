@@ -1,6 +1,8 @@
 # gpstiles
 
-[![Linux tests](https://github.com/srir84/gps-tile-server/actions/workflows/linux.yml/badge.svg)](https://github.com/srir84/gps-tile-server/actions/workflows/linux.yml)
+[![CI](https://github.com/srir84/gps-tile-server/actions/workflows/linux.yml/badge.svg)](https://github.com/srir84/gps-tile-server/actions/workflows/linux.yml)
+[![release](https://img.shields.io/github/v/release/srir84/gps-tile-server)](https://github.com/srir84/gps-tile-server/releases)
+[![license: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 **Billions of GPS points → a zoomable heat map in your browser. One small C program, one file per dataset, on a laptop.**
 
@@ -44,6 +46,13 @@ Number the map's squares in a "Z" pattern. In binary, a square's number is its p
 
 One sort serves every zoom: the world is the whole file, each zoom-1 quarter a slice, and so on down to street level.
 
+**Start reading the C code at:**
+- [`geo_code()` in `src/geo.c`](src/geo.c#L74) — 64-bit Morton Z-order bit-interleaving (`spread()`)
+- [`count_cell()` in `src/render.c`](src/render.c#L26) — 30-line implicit quadtree subdivision (164 ms → 0.6 ms on Porto's world tile)
+- [`for64_encode_super()` in `src/for64.c`](src/for64.c#L116) — superblocked Frame-of-Reference delta compression for out-of-RAM `.gpt2` files
+- [`wm_range_count_many()` in `src/wm.c`](src/wm.c#L1637) — pure-`pread()` level-synchronous Wavelet-Matrix time filtering
+- [`server_run()` in `src/server.c`](src/server.c#L1976) — non-blocking HTTP/1.1 keep-alive `poll()` reactor with isolated export workers
+
 ## Design choices, measured
 
 | Idea | What it buys | Measured |
@@ -62,7 +71,7 @@ One sort serves every zoom: the world is the whole file, each zoom-1 quarter a s
 |---|---|---|
 | [datamaps](https://github.com/e-n-f/datamaps) (Erica Fischer) | Prior-art C renderer: sorts points by Z-order (quadkey) into an `mmap`-ed file and renders dot-density PNG tiles on demand | Builds on the same sorted-Z-order idea; adds exact box and hover counts, streamed CSV export, GPX/polyline import, and a built-in Leaflet page in one binary |
 | [adsb.exposed](https://github.com/ClickHouse/adsb.exposed) (ClickHouse) | Columnar database ordered by Web-Mercator Morton code, rendering map tiles over billions of aircraft positions with SQL/time filters and companion sample tables | No database server or query engine: one 300 KB C binary and one flat file per dataset, trading SQL and arbitrary attribute filters for zero setup and < 4 ms startup (`.gpt2` adds optional bucketed time filtering via a Wavelet Matrix) |
-| tippecanoe | Pre-builds vector tiles for each zoom, usually dropping points at low zooms to fit tile size limits | Pre-builds nothing: each tile is drawn on request from every point |
+| tippecanoe | Pre-builds vector tiles for each zoom, usually dropping points at low zooms to fit tile size limits | v1 draws every tile on demand from sorted points; v2 (`.gpt2`) pre-computes sparse dense-tile pixel histograms (e.g. `279.6 MiB` across zooms `0–24` inside OSM's `8.67 GiB` file) for tiles at or above the pyramid threshold while sparse tiles and partial time-window tiles draw directly from sorted points on request |
 | datashader | Rasterizes every point on request, in a Python (NumPy, Numba, Dask) stack | The same aggregate-every-point idea, as a 300 KB C server over a pre-sorted file |
 | PostGIS | A spatial database: indexes, arbitrary queries | No database: one sort; answers only points-in-tile and points-in-box, fast |
 
@@ -211,16 +220,17 @@ python3 -I -B bench/run.py --mode http --gpt1 data/build/tdrive.gpt --gpt2 data/
 
 Needs macOS or Linux with `cc`, `make`, zlib and Python 3 (macOS: `xcode-select --install`; Debian/Ubuntu: `apt install build-essential zlib1g-dev`). Google Chrome, if installed, runs a few browser tests too (on Linux: `export GPSTILES_CHROME=/usr/bin/google-chrome`).
 
-### 1. Build and test (no data, 2 minutes)
+### 1. Build, test, and run a 5-second local demo (no data download)
 
 ```bash
 git clone https://github.com/srir84/gps-tile-server.git
 cd gps-tile-server
 make
 make check
+make demo    # generates 2M synthetic timed global flights (.gpt2), serves http://127.0.0.1:8080
 ```
 
-`make` builds `build/gpstiles`; `make check` ends with `ALL PASSED (build)`.
+`make` builds `build/gpstiles`; `make check` ends with `ALL PASSED (build)`. `make demo` pipes 2,000,000 synthetic timed global great-circle flight points (with a westward diurnal daylight wave, labeled synthetic) through `import --time-col` and `build` into a `.gpt2` file and opens the interactive heat map + Time Slider with zero dataset downloads.
 
 ### 2. A real map (2 minutes)
 
@@ -308,6 +318,7 @@ Too many files for one command line: run from inside their folder, or import in 
 | `gpstiles render FILE.gpt\|.gpt2 Z X Y [--t0 SEC --t1 SEC] -o tile.png` | Draws one tile to a PNG (optionally matching quantized bucket start times in `[t0, t1]`) |
 | `gpstiles where LON LAT --zoom Z` | The tile `Z/X/Y` containing a place |
 | `gpstiles bench FILE.gpt\|.gpt2 [--t0 SEC --t1 SEC]` | Tile drawing speed at each zoom (p50/p99 in ms), unfiltered or time-filtered |
+| `gpstiles --version` (`version`) | Prints `gpstiles <version>` |
 
 ### HTTP API
 
@@ -315,7 +326,7 @@ Read-only over HTTP/1.1 with persistent keep-alive connections, fixed tile/API a
 
 | Request | Returns |
 |---|---|
-| `GET /api/datasets` | JSON: every dataset's id, points, bounds, start view, densest pixel per zoom, and optional `"time"` metadata |
+| `GET /api/datasets` | JSON: every dataset's id, points, bounds, start view, densest pixel per zoom, `"format"` (`1` or `2`), and optional `"time"` metadata |
 | `GET /api/datasets/{id}` | JSON: one dataset |
 | `GET /api/datasets/{id}/count?bbox=w,s,e,n[&t0=S&t1=S]` | JSON `{"id": ..., "count": N}`: points in the box (optionally whose bucket start time `time_min + b × time_step` is in `[t0, t1]`) |
 | `GET /api/datasets/{id}/export.csv?bbox=w,s,e,n[&limit=N][&t0=S&t1=S]` | CSV `lon,lat` of the points in the box, at most `limit` rows (1 to 1,000,000, the default); headers `X-Total-Points`, `X-Rows` |
@@ -351,6 +362,8 @@ It listens on 127.0.0.1:8080. Another port: `make undeploy`, then `GPSTILES_PORT
 |---|---|---|
 | `make check` | Unit, random-input, bad-input and end-to-end tests (about 2 minutes) | no |
 | `make sanitize` | The same under AddressSanitizer and UndefinedBehaviorSanitizer | no |
+| `make tsan` | The same under ThreadSanitizer (concurrency & atomic race detection) | no |
+| `make demo` | Generate 2,000,000 synthetic timed global flights into `.gpt2` and serve on `127.0.0.1:8080` | no |
 | `make check-data` | Each downloaded dataset against `awk`, Python or DuckDB (minutes; a dataset you don't have is SKIPPED) | yes |
 | `make verify` | All of the above plus every step's validation script, with screenshots in `build/validate/` (40–90 minutes with every dataset, depending on what is cached) | yes |
 </details>
@@ -373,7 +386,7 @@ AGENTS.md   instructions for the coding agents (CLAUDE.md and .claude/ point Cla
 
 ## Known limits
 
-- **Scripts need macOS.** The program builds cleanly under Linux GCC and Clang (`make check`, `make sanitize`, [CI](.github/workflows/linux.yml), and `bench/Dockerfile.gpstiles`); the deploy, release, data, and validation scripts use macOS tools.
+- **Scripts need macOS.** The program builds cleanly under Linux GCC and Clang (`make check`, `make sanitize`, `make tsan`, [CI](.github/workflows/linux.yml) on Linux x86-64/arm64 and macOS arm64, and `bench/Dockerfile.gpstiles`); the deploy, release, data, and validation scripts use macOS tools.
 - **Cold benchmark caveat on macOS Docker Desktop.** The 2 GiB / 4 GiB out-of-RAM and spatial+time benchmarks evict Linux-VM page cache (`total_pages > 0`, `0.0%` resident via `mincore()`) on container-local ext4 volumes, but macOS can still cache the VM disk image on the host — hence VM-cold latency is labeled honestly rather than claimed as bare-metal NVMe cold I/O.
 - **Arbitrary time-filtered bounding boxes are slower than tiles.** Filtered map tiles (`/tiles/...png?t0=&t1=`) are a single contiguous Morton range (`1.9–5.8 ms` world, `12.3–27.4 ms` city tiles), whereas non-tile-aligned `/count?bbox=...&t0=&t1=` decomposes into deep Z-order edge fragments (`217–610 ms` on 10M T-Drive; see [Honest trade-offs](#honest-trade-offs-where-other-tools-beat-gpstiles)).
 - **Optional quantized time index in `.gpt2` only.** v1 `.gpt` files hold places only; timed `.gpt2` files embed a ≤ 16-bit Wavelet-Matrix time index (`--time-col`, `?t0=&t1=`, browser Time Slider) matching quantized bucket start times `time_min + b × time_step ∈ [t0, t1]` (exact to the second when `time_step = 1`, spans up to 65,535 s).

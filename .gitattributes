@@ -1,0 +1,4 @@
+tests/** linguist-vendored
+tools/** linguist-vendored
+www/leaflet/** linguist-vendored
+docs/** linguist-documentation

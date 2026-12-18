@@ -22,6 +22,11 @@
 #include "render.h"
 #include "server.h"
 #include "tilefile.h"
+#include "version.h"
+
+#ifndef GPSTILES_VERSION
+#define GPSTILES_VERSION "1.1.0-dev"
+#endif
 
 /* Copies at most size-1 bytes of an untrusted argument, replacing control characters with '?',
  * so echoing it can't split the error over several lines or send terminal escape codes. */
@@ -41,6 +46,7 @@ static void print_usage(void)
           "\n"
           "commands:\n"
           "  help                     show this message\n"
+          "  version, --version       print the gpstiles version\n"
           "  where LON LAT --zoom Z   print the map tile zoom/x/y for a place\n"
           "  import (--lon-col C --lat-col C | --polyline C | --gpx) [--time-col C] [--delim D] [--skip N] -o OUT.pts FILE...\n"
           "                           read CSV/TSV rows, polylines or GPX track points into a .pts file\n"
@@ -1523,6 +1529,16 @@ int main(int argc, char **argv)
     if (strcmp(argv[1], "help") == 0 || strcmp(argv[1], "--help") == 0) {
         print_usage();
         return finish_output("help", 0);
+    }
+    if (strcmp(argv[1], "version") == 0 || strcmp(argv[1], "--version") == 0) {
+        if (argc > 2) {
+            char bad[65];
+            printable_copy(bad, sizeof bad, argv[2]);
+            fprintf(stderr, "gpstiles version: unexpected argument '%s' (usage: gpstiles version | --version)\n", bad);
+            return 2;
+        }
+        printf("gpstiles %s\n", GPSTILES_VERSION);
+        return finish_output("version", 0);
     }
     for (size_t i = 0; i < sizeof commands / sizeof commands[0]; i++) {
         if (strcmp(argv[1], commands[i].name) == 0)

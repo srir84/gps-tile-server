@@ -434,7 +434,7 @@ function show(dataset, view) {
   clearBox();
   setDrawing(false);
   forgetHover();
-  $("file").textContent = `${dataset.id}.gpt`;
+  $("file").textContent = `${dataset.id}.${dataset.format === 2 ? "gpt2" : "gpt"}`;
   $("points").textContent = format(dataset.points);
   for (const button of $("switch").children) button.classList.toggle("on", button.dataset.id === dataset.id);
   if (heat) map.removeLayer(heat);
