@@ -152,8 +152,10 @@ struct render_tls {
     unsigned char plte[3 * 256];
     unsigned char raw[RENDER_SIDE * (1 + 4 * RENDER_SIDE)]; /* RGBA size; indexed uses first 256 * 257 bytes */
     unsigned char zbuf[PNG_ZBUF_SIZE];
-    z_stream zstream;
-    int zready;
+    z_stream zstream_idx;  /* lazily initialized (level=1, Z_RLE) for 8-bit indexed tiles */
+    int zready_idx;
+    z_stream zstream_rgba; /* lazily initialized (level=1, Z_DEFAULT_STRATEGY) for >255-color RGBA tiles */
+    int zready_rgba;
 };
 
 static pthread_once_t render_tls_once = PTHREAD_ONCE_INIT;
@@ -165,8 +167,10 @@ static void render_tls_destroy(void *ptr)
     struct render_tls *tls = ptr;
     if (tls == NULL)
         return;
-    if (tls->zready)
-        deflateEnd(&tls->zstream);
+    if (tls->zready_idx)
+        deflateEnd(&tls->zstream_idx);
+    if (tls->zready_rgba)
+        deflateEnd(&tls->zstream_rgba);
     free(tls);
 }
 
@@ -196,32 +200,45 @@ static struct render_tls *render_tls_get(int *owned_out)
     return fallback;
 }
 
-/* Compresses src[0..src_len) into dst[0..*dst_len) using the thread-local reusable deflate stream
- * (zero per-tile zlib heap allocations once initialized). */
-static int tls_deflate(struct render_tls *w, unsigned char *dst, uLongf *dst_len, const unsigned char *src,
-                       uLong src_len)
+/* Prepares the thread-local reusable deflate stream for `color_type` (3 = indexed Z_RLE, 6 = RGBA
+ * level-1 Z_DEFAULT_STRATEGY) and writes its exact worst-case output size via deflateBound().
+ * Zero per-tile zlib heap allocations once initialized. */
+static int tls_deflate_prepare(struct render_tls *w, unsigned char color_type, uLong src_len, z_stream **zs_out,
+                               int **ready_out, uLongf *bound_out)
 {
-    if (!w->zready) {
-        memset(&w->zstream, 0, sizeof w->zstream);
-        if (deflateInit(&w->zstream, Z_DEFAULT_COMPRESSION) != Z_OK)
+    z_stream *zs = color_type == 3 ? &w->zstream_idx : &w->zstream_rgba;
+    int *zready = color_type == 3 ? &w->zready_idx : &w->zready_rgba;
+    int strategy = color_type == 3 ? Z_RLE : Z_DEFAULT_STRATEGY;
+    if (!*zready) {
+        memset(zs, 0, sizeof *zs);
+        if (deflateInit2(zs, 1, Z_DEFLATED, 15, 8, strategy) != Z_OK)
             return Z_MEM_ERROR;
-        w->zready = 1;
-    } else if (deflateReset(&w->zstream) != Z_OK) {
-        deflateEnd(&w->zstream);
-        w->zready = 0;
+        *zready = 1;
+    } else if (deflateReset(zs) != Z_OK) {
+        deflateEnd(zs);
+        *zready = 0;
         return Z_STREAM_ERROR;
     }
-    w->zstream.next_in = (Bytef *)(uintptr_t)src;
-    w->zstream.avail_in = (uInt)src_len;
-    w->zstream.next_out = dst;
-    w->zstream.avail_out = (uInt)*dst_len;
-    int rc = deflate(&w->zstream, Z_FINISH);
+    *zs_out = zs;
+    *ready_out = zready;
+    *bound_out = (uLongf)deflateBound(zs, src_len);
+    return Z_OK;
+}
+
+static int tls_deflate_run(z_stream *zs, int *zready, unsigned char *dst, uLongf *dst_len, const unsigned char *src,
+                           uLong src_len)
+{
+    zs->next_in = (Bytef *)(uintptr_t)src;
+    zs->avail_in = (uInt)src_len;
+    zs->next_out = dst;
+    zs->avail_out = (uInt)*dst_len;
+    int rc = deflate(zs, Z_FINISH);
     if (rc != Z_STREAM_END) {
-        deflateEnd(&w->zstream);
-        w->zready = 0;
+        deflateEnd(zs);
+        *zready = 0;
         return rc == Z_OK ? Z_BUF_ERROR : rc;
     }
-    *dst_len = w->zstream.total_out;
+    *dst_len = zs->total_out;
     return Z_OK;
 }
 
@@ -273,9 +290,14 @@ static unsigned char png_palette_assign(struct render_tls *w, uint32_t rgb, unsi
 static int png_encode(struct render_tls *w, size_t raw_size, unsigned char color_type, unsigned ncolors,
                       unsigned char **png, size_t *size)
 {
+    tilefile_inc_png_encodes(1u);
     static const unsigned char signature[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
     static const unsigned char trns_zero[1] = {0};
-    uLongf packed_size = compressBound((uLong)raw_size);
+    z_stream *zs = NULL;
+    int *zready = NULL;
+    uLongf packed_size = 0;
+    if (tls_deflate_prepare(w, color_type, (uLong)raw_size, &zs, &zready, &packed_size) != Z_OK)
+        return -1;
     size_t extra_chunks = color_type == 3 ? (12u + 3u * (size_t)ncolors) + (12u + 1u) : 0u;
     size_t need = 8u + 25u + extra_chunks + 12u + (size_t)packed_size + 12u;
     unsigned char *stage = need <= sizeof w->zbuf ? w->zbuf : malloc(need);
@@ -293,7 +315,7 @@ static int png_encode(struct render_tls *w, size_t raw_size, unsigned char color
         n += put_chunk(stage + n, "PLTE", w->plte, (uint32_t)(3u * ncolors));
         n += put_chunk(stage + n, "tRNS", trns_zero, 1u);
     }
-    int status = tls_deflate(w, stage + n + 8, &packed_size, w->raw, (uLong)raw_size);
+    int status = tls_deflate_run(zs, zready, stage + n + 8, &packed_size, w->raw, (uLong)raw_size);
     if (status != Z_OK) {
         if (stage_heap)
             free(stage);

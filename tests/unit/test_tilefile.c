@@ -283,6 +283,58 @@ static void broken_files_are_refused_and_a_good_header_reads_back(void)
     CHECK(tilefile_check(bad, BUILD_HEADER_SIZE, &tf) == TILEFILE_BAD_STATS);
 }
 
+static void stat_compare_detects_mutation_vs_ctime_only_and_v1_no_fd(void)
+{
+    struct tilefile_stat_snap base = {
+        .dev = 42u, .ino = 1001u, .size = 65536u,
+        .mtime_sec = 1700000000, .mtime_nsec = 123456789,
+        .ctime_sec = 1700000000, .ctime_nsec = 123456789,
+        .valid = 1,
+    };
+    struct tilefile_stat_snap cur = base;
+    CHECK(tilefile_stat_compare(&base, &cur) == TILEFILE_STAT_UNCHANGED);
+
+    /* ctime-only bump (chmod or atomic rename replacing path) -> CTIME_ONLY, NOT MUTATED! */
+    cur = base;
+    cur.ctime_sec += 1;
+    CHECK(tilefile_stat_compare(&base, &cur) == TILEFILE_STAT_CTIME_ONLY);
+    cur = base;
+    cur.ctime_nsec += 1;
+    CHECK(tilefile_stat_compare(&base, &cur) == TILEFILE_STAT_CTIME_ONLY);
+
+    /* Any change to dev, ino, size, mtime_sec, mtime_nsec, or invalid snapshot -> MUTATED! */
+    cur = base;
+    cur.dev += 1u;
+    CHECK(tilefile_stat_compare(&base, &cur) == TILEFILE_STAT_MUTATED);
+    cur = base;
+    cur.ino += 1u;
+    CHECK(tilefile_stat_compare(&base, &cur) == TILEFILE_STAT_MUTATED);
+    cur = base;
+    cur.size += 1u;
+    CHECK(tilefile_stat_compare(&base, &cur) == TILEFILE_STAT_MUTATED);
+    cur = base;
+    cur.mtime_sec += 1;
+    CHECK(tilefile_stat_compare(&base, &cur) == TILEFILE_STAT_MUTATED);
+    cur = base;
+    cur.mtime_nsec += 1;
+    CHECK(tilefile_stat_compare(&base, &cur) == TILEFILE_STAT_MUTATED);
+    cur = base;
+    cur.valid = 0;
+    CHECK(tilefile_stat_compare(&base, &cur) == TILEFILE_STAT_MUTATED);
+    CHECK(tilefile_stat_compare(NULL, &base) == TILEFILE_STAT_MUTATED);
+
+    /* Buffer-backed v1 tilefile has no live fd and no v2 header fingerprint. */
+    struct build_header empty;
+    memset(&empty, 0, sizeof empty);
+    unsigned char buf[BUILD_HEADER_SIZE];
+    build_encode_header(&empty, buf);
+    struct tilefile tf;
+    CHECK(tilefile_check(buf, sizeof buf, &tf) == TILEFILE_OK);
+    CHECK(tilefile_check_stat(&tf) == TILEFILE_STAT_NO_FD);
+    uint64_t fp1 = 1u, fp2 = 2u;
+    CHECK(tilefile_header_fingerprint(&tf, &fp1, &fp2) == -1);
+}
+
 const struct check_case tilefile_cases[] = {
     {"a_tile_count_is_the_slow_count_and_the_sum_of_its_4_children",
      "a tile's slice off by one at either end, x/y swapped in the tile code, or the first/last tile of the world lost",
@@ -296,5 +348,8 @@ const struct check_case tilefile_cases[] = {
     {"broken_files_are_refused_and_a_good_header_reads_back",
      "a wrong label, version, header size, point count or impossible stats accepted (reads past the file, divides by a 0 max), or fields read from the wrong offset",
      broken_files_are_refused_and_a_good_header_reads_back},
+    {"stat_compare_detects_mutation_vs_ctime_only_and_v1_no_fd",
+     "fstat comparison confusing ctime-only chmod/rename with data mutation, missing mtime/size/ino changes, or reporting a v2 fingerprint for v1 .gpt (step 27)",
+     stat_compare_detects_mutation_vs_ctime_only_and_v1_no_fd},
 };
 const size_t tilefile_cases_count = sizeof tilefile_cases / sizeof tilefile_cases[0];

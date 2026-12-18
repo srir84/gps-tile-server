@@ -153,7 +153,7 @@ if command -v docker > /dev/null 2>&1 && docker info > /dev/null 2>&1; then
                 nm -u build/obj/src/wm.o > /tmp/wm_undef.txt
                 nr=$(awk '/<rank1_in_line_hw(\.[^>]*)?>:/{f=1} f&&/^$/{f=0} f&&/(^|[^[:alnum:]_])popcntq?([^[:alnum:]_]|$)/{c++} END{print c+0}' /tmp/wm.dis)
                 nl=$(awk '/<line_popcount7_hw(\.[^>]*)?>:/{f=1} f&&/^$/{f=0} f&&/(^|[^[:alnum:]_])popcntq?([^[:alnum:]_]|$)/{c++} END{print c+0}' /tmp/wm.dis)
-                nc=$(grep -cE '(call|jmp)q?[[:space:]].*<rank1_in_line_hw(\.[^>]*)?>' /tmp/wm.dis)
+                nc=$(awk '/(call|jmp)q?[[:space:]].*<rank1_in_line_hw(\.[^>]*)?>/{c++; prev=0; next} /(call|jmp)q?[[:space:]]/{prev=1; next} prev && /R_X86_64_(PC32|PLT32)[[:space:]]+\.text\.rank1_in_line_hw/{c++} {prev=0} END{print c+0}' /tmp/wm.dis)
                 [ "$nr" -gt 0 ] || { echo "MISSING popcnt in rank1_in_line_hw for $cc" >&2; exit 1; }
                 [ "$nl" -gt 0 ] || { echo "MISSING popcnt in line_popcount7_hw for $cc" >&2; exit 1; }
                 [ "$nc" -gt 0 ] || { echo "MISSING call/jmp to rank1_in_line_hw for $cc" >&2; exit 1; }

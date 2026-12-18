@@ -87,4 +87,14 @@ size_t blkcache_shard_cap_bytes(const struct blkcache *c);
 /* Exact total resident byte cost (header + 64B-aligned payload) of an entry holding `payload_bytes`. */
 size_t blkcache_entry_bytes(size_t payload_bytes);
 
+/* Lock-free relaxed diagnostic snapshot for Prometheus /metrics (never acquires shard mutexes). */
+struct blkcache_stats {
+    uint64_t used_bytes;
+    uint64_t capacity_bytes;
+    uint64_t entries;
+    uint64_t hits;
+    uint64_t misses;
+};
+void blkcache_stats_snapshot(const struct blkcache *c, struct blkcache_stats *out);
+
 #endif

@@ -109,6 +109,9 @@ enum tilefile_status wm_open(int fd, const unsigned char *buf, uint64_t file_siz
 
 void wm_close(struct wm_index *wm);
 void wm_set_cache(struct wm_index *wm, struct blkcache *cache, uint64_t dataset_id);
+void wm_set_dataset_id(struct wm_index *wm, uint64_t dataset_id);
+void wm_set_bypass_cache(struct wm_index *wm, int bypass);
+void wm_meta_fingerprint(const struct wm_index *wm, uint64_t *fp1, uint64_t *fp2);
 const struct wm_params *wm_get_params(const struct wm_index *wm);
 
 /* Per-query heap cursor (one per query/thread, never shared).

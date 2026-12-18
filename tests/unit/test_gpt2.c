@@ -4,6 +4,8 @@
 #define _POSIX_C_SOURCE 200809L /* mkstemp, unlink, close with -std=c11 */
 #include "suites.h"
 
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1194,6 +1196,91 @@ static void gpt2_build_is_gpt_recognizes_v2(void)
     CHECK(build_is_gpt(h) == 0);
 }
 
+struct bypass_race_arg {
+    struct gpt2_file *g;
+    const uint64_t *ref_counts;
+    uint64_t ref_pts;
+    unsigned tid;
+    _Atomic int *failed;
+};
+
+static void *bypass_race_worker(void *arg)
+{
+    struct bypass_race_arg *a = (struct bypass_race_arg *)arg;
+    uint64_t *cnts = calloc(GPT2_TILE_PIXELS, sizeof *cnts);
+    if (cnts == NULL) {
+        atomic_store_explicit(a->failed, 1, memory_order_relaxed);
+        return NULL;
+    }
+    for (unsigned i = 0u; i < 60u; i++) {
+        if (a->tid == 0u)
+            gpt2_set_bypass_cache(a->g, (i & 1u) != 0u);
+        if (a->tid == 1u && (i % 10u) == 0u)
+            gpt2_purge_cache(a->g);
+        struct gpt2_cursor *cur = gpt2_cursor_acquire(a->g);
+        if (cur == NULL) {
+            atomic_store_explicit(a->failed, 1, memory_order_relaxed);
+            break;
+        }
+        uint64_t pts = 0u;
+        int rc = gpt2_tile_counts(cur, 0u, 0u, 0u, cnts, &pts);
+        gpt2_cursor_release(cur);
+        if (rc != 0 || pts != a->ref_pts || memcmp(cnts, a->ref_counts, GPT2_TILE_PIXELS * sizeof *cnts) != 0) {
+            atomic_store_explicit(a->failed, 1, memory_order_relaxed);
+            break;
+        }
+    }
+    free(cnts);
+    return NULL;
+}
+
+static void gpt2_concurrent_bypass_cache_toggle_matches_oracle(void)
+{
+    const size_t n = 3u * FOR64_SUPER + 77u;
+    uint64_t *vals = malloc(n * sizeof *vals);
+    CHECK(vals != NULL);
+    for (size_t i = 0u; i < n; i++)
+        vals[i] = geo_code((uint32_t)((i * 2654435761u) & 0xFFFFFFFFu), (uint32_t)((i * 2246822519u) & 0xFFFFFFFFu));
+    size_t sz = 0u;
+    unsigned char *buf = build_bytes(vals, n, n, BUILD_FORMAT_V2, 131072u, &sz, NULL);
+    CHECK(buf != NULL);
+
+    struct gpt2_file *g = NULL;
+    CHECK(gpt2_open_buf(buf, sz, &g, NULL) == TILEFILE_OK);
+    struct blkcache *cache = blkcache_new(2u);
+    CHECK(cache != NULL);
+    gpt2_set_cache(g, cache);
+
+    uint64_t *ref_counts = calloc(GPT2_TILE_PIXELS, sizeof *ref_counts);
+    CHECK(ref_counts != NULL);
+    uint64_t ref_pts = 0u;
+    struct gpt2_cursor *rcur = gpt2_cursor_acquire(g);
+    CHECK(rcur != NULL && gpt2_tile_counts(rcur, 0u, 0u, 0u, ref_counts, &ref_pts) == 0);
+    CHECK_EQ_U64((uint64_t)n, ref_pts);
+    gpt2_cursor_release(rcur);
+
+    _Atomic int failed = 0;
+    pthread_t tids[8];
+    struct bypass_race_arg args[8];
+    unsigned started = 0u;
+    for (unsigned t = 0u; t < 8u; t++) {
+        args[t] = (struct bypass_race_arg){.g = g, .ref_counts = ref_counts, .ref_pts = ref_pts, .tid = t, .failed = &failed};
+        if (pthread_create(&tids[t], NULL, bypass_race_worker, &args[t]) != 0)
+            break;
+        started++;
+    }
+    for (unsigned t = 0u; t < started; t++)
+        pthread_join(tids[t], NULL);
+    CHECK_EQ_U64(8u, started);
+    CHECK(atomic_load_explicit(&failed, memory_order_acquire) == 0);
+
+    free(ref_counts);
+    gpt2_close(g);
+    blkcache_free(cache);
+    free(buf);
+    free(vals);
+}
+
 const struct check_case gpt2_cases[] = {
     {"gpt2_empty_boundaries_and_limit_stop",
      "empty/boundary superblock off-by-one, duplicate-straddling lower_bound bug, limit=4096 extra block read, or tilefile_open mapping .gpt2",
@@ -1210,5 +1297,8 @@ const struct check_case gpt2_cases[] = {
     {"gpt2_build_is_gpt_recognizes_v2",
      "feeding a finished or unfinished .gpt2 into build as a .pts file",
      gpt2_build_is_gpt_recognizes_v2},
+    {"gpt2_concurrent_bypass_cache_toggle_matches_oracle",
+     "data race or stale cache/verified-bit corruption when toggling gpt2_set_bypass_cache and purging mid-query under 8 threads (step 27)",
+     gpt2_concurrent_bypass_cache_toggle_matches_oracle},
 };
 const size_t gpt2_cases_count = sizeof gpt2_cases / sizeof gpt2_cases[0];

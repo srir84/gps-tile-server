@@ -12,6 +12,14 @@
 
 #define RENDER_SIDE 256
 #define RENDER_PIXELS (RENDER_SIDE * RENDER_SIDE)
+#define RENDER_ABI_TAG "gpstiles-png-v2:idx=rle1-w15-m8,rgba=def1-w15-m8,plte=raster"
+
+/* Stable header-only ABI tag describing PNG encoding strategy/parameters (Step 27).
+ * Defined inline here so Step 13's cross-build against Step 12's src/render.c keeps linking cleanly. */
+static inline const char *render_abi(void)
+{
+    return RENDER_ABI_TAG;
+}
 
 enum render_status {
     RENDER_OK = 0,

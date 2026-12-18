@@ -95,6 +95,17 @@ uint64_t gpt2_pyr_thresh(const struct gpt2_file *g);
 uint64_t gpt2_dataset_id(const struct gpt2_file *g);
 const struct wm_index *gpt2_wm(const struct gpt2_file *g);
 void gpt2_set_cache(struct gpt2_file *g, struct blkcache *cache);
+void gpt2_set_bypass_cache(struct gpt2_file *g, int bypass);
+/* Rotates cache dataset_id to a fresh monotonic ID and disables cached verification bits without
+ * permanently disabling the shared block cache (used on ctime-only changes). Returns the previous ID
+ * so a worker thread can purge stale cache entries. */
+uint64_t gpt2_rotate_cache_epoch(struct gpt2_file *g);
+void gpt2_purge_cache(const struct gpt2_file *g);
+void gpt2_purge_cache_id(const struct gpt2_file *g, uint64_t dataset_id);
+/* Re-reads the 512-byte header and checks fstat size against open-time values. Returns 0 if identical, else -1. */
+int gpt2_verify_open_header(const struct gpt2_file *g);
+int gpt2_fd(const struct gpt2_file *g);
+void gpt2_header_fingerprint(const struct gpt2_file *g, uint64_t *fp1, uint64_t *fp2);
 
 /* ---- Per-Query Heap Cursor (thread-safe: one per query/thread, never shared) ---- */
 

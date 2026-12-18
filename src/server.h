@@ -15,13 +15,18 @@
 #define SERVER_MAX_ID 32
 #define SERVER_MAX_CONNECTIONS 128 /* reactor-managed concurrent open sockets */
 #define SERVER_API_WORKERS 8       /* fixed worker pool for static files, JSON, tiles and counts */
+#define SERVER_MAX_COUNTS 4        /* cap /count workers so at least 4 workers stay reserved for tiles */
+#define SERVER_COUNT_WAIT_CAP 16   /* cap queued /count waiters (excess gets 503 + Retry-After) */
 #define SERVER_MAX_EXPORTS 4       /* isolated worker pool for CSV exports */
 #define SERVER_EXPORT_QUEUE 4      /* bounded waiting slots for exports (excess beyond 8 gets 503) */
+#define SERVER_EXPORT_MIN_BPS 4096u /* slow-export byte-rate floor (bytes/s) */
 #define SERVER_KEEPALIVE_MAX 100   /* max requests handled on one persistent connection */
 #define SERVER_MAX_REQUEST 8192    /* request line + headers, bytes */
 #define SERVER_TIMEOUT_SECONDS 10  /* default for the whole request; --timeout changes it */
 #define SERVER_MAX_EXPORT 1000000  /* rows in one export */
 #define SERVER_ETAG_SIZE 40        /* "\"<16hex>-<16hex>\"" (35 chars + NUL) */
+
+struct blkcache;
 
 struct dataset {
     char id[SERVER_MAX_ID + 1];
@@ -34,6 +39,36 @@ int server_valid_id(const char *id);
 /* Computes a deterministic strong quoted 128-bit ETag ("<16hex>-<16hex>") over `data[0..size)`, folding in
  * `points` when `has_points != 0` so tiles with identical PNG bytes and different X-Points stay distinct. */
 void server_etag_compute(const void *data, size_t size, int has_points, uint64_t points, char out[SERVER_ETAG_SIZE]);
+
+/* Computes a startup render-ABI fingerprint by encoding fixed indexed + RGBA probe tiles through render_png()
+ * and folding build version, render source hash, render_abi(), and runtime zlibVersion().
+ * Returns 0 on success or -1 on OOM. */
+int server_render_fingerprint(uint64_t *fp1_out, uint64_t *fp2_out);
+int server_render_fingerprint_with(const char *version, const char *src_hash, uint64_t *fp1_out, uint64_t *fp2_out);
+
+/* Computes a deterministic pre-render strong quoted 128-bit ETag for one .gpt2 tile request from the dataset
+ * identity/content fingerprint, startup render fingerprint, and canonical tile/time parameters (Step 27). */
+void server_tile_etag(const char *dataset_id, uint64_t fp1, uint64_t fp2, uint64_t render_fp1, uint64_t render_fp2,
+                      unsigned zoom, uint32_t x, uint32_t y, int has_time, int64_t t0, int64_t t1,
+                      char out[SERVER_ETAG_SIZE], uint64_t *h1_out, uint64_t *h2_out);
+
+/* Pure token-bucket slow-export rate-floor helper (Step 27): deducts `elapsed_ms`, refills from `bytes_sent`
+ * at `min_bps` bytes/sec (carrying fractional byte-milliseconds in `*rem_bms` when non-NULL so small partial
+ * writes sustaining exactly `min_bps` lose zero credit), capped to `max_credit_ms`. Returns 0 if credit > 0, else -1. */
+int server_export_rate_step(int64_t *credit_ms, uint64_t *rem_bms, int64_t max_credit_ms, int64_t elapsed_ms,
+                            size_t bytes_sent, uint64_t min_bps);
+
+/* Pure bounded API wait queue enforcing SERVER_COUNT_WAIT_CAP and oldest-admissible FIFO pop so /count
+ * waiters never head-of-line block tiles when the 4-of-8 /count cap is active (Step 27). */
+struct server_api_queue {
+    void *items[SERVER_MAX_CONNECTIONS];
+    unsigned char is_count[SERVER_MAX_CONNECTIONS];
+    size_t count;
+    size_t waiting_counts;
+};
+int server_apiq_push(struct server_api_queue *q, void *item, int is_count);
+void *server_apiq_pop(struct server_api_queue *q, int allow_count);
+void server_apiq_remove(struct server_api_queue *q, const void *item);
 
 /* RFC 9110 §13.1.2 weak comparison of an If-None-Match header value (`inm_value[0..inm_len)`) against a
  * strong quoted ETag (`strong_etag`, e.g. "\"abc\""). Handles `*`, `W/"..."`, and comma-separated lists.
@@ -48,6 +83,7 @@ enum route_kind {
     ROUTE_TILE,     /* GET /tiles/{id}/{z}/{x}/{y}.png */
     ROUTE_COUNT,    /* GET /api/datasets/{id}/count?bbox=w,s,e,n */
     ROUTE_EXPORT,   /* GET /api/datasets/{id}/export.csv?bbox=w,s,e,n[&limit=N] */
+    ROUTE_METRICS,  /* GET /metrics (Prometheus text exposition, reactor-inline) */
     ROUTE_NOT_FOUND,
     ROUTE_BAD_REQUEST,
     ROUTE_BAD_METHOD
@@ -68,11 +104,18 @@ struct route {
 
 struct route server_route(const char *method, const char *target, const struct dataset *datasets, size_t count);
 
+struct server_opts {
+    const struct blkcache *cache; /* optional shared cache handle for lock-free /metrics gauges */
+    int access_log;               /* 1 when --access-log is enabled */
+};
+
 /* Listens on host:port (port 0: any free port) and serves until killed. A client has `timeout` seconds
  * to send its whole request, min(timeout, 2) seconds idle between keep-alive requests, and 6 × timeout to
- * read a non-export answer (an export: any time, but no pause of more than 3 × timeout). Prints
- * "gpstiles serve: http://HOST:PORT/" as the first line on stdout once listening. Returns 1 after printing
- * why if it can't listen (it never returns otherwise). */
+ * read a non-export answer (an export: any time, but no pause of more than 3 × timeout and at least
+ * SERVER_EXPORT_MIN_BPS sustained after the initial grace window). Prints "gpstiles serve: http://HOST:PORT/"
+ * as the first line on stdout once listening. Returns 1 after printing why if it can't listen. */
 int server_run(const char *host, unsigned port, unsigned timeout, const struct dataset *datasets, size_t count);
+int server_run_opts(const char *host, unsigned port, unsigned timeout, const struct dataset *datasets, size_t count,
+                    const struct server_opts *opts);
 
 #endif

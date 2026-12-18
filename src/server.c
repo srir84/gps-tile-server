@@ -13,6 +13,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,9 +22,19 @@
 #include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
+#include <zlib.h>
 
+#include "cache.h"
 #include "geo.h"
 #include "render.h"
+#include "version.h"
+
+#ifndef GPSTILES_VERSION
+#define GPSTILES_VERSION "unknown"
+#endif
+#ifndef GPSTILES_RENDER_SRC_HASH
+#define GPSTILES_RENDER_SRC_HASH "unknown"
+#endif
 
 /* ---- ETag computation and RFC 9110 conditional matching ---- */
 
@@ -67,6 +78,205 @@ void server_etag_compute(const void *data, size_t size, int has_points, uint64_t
     h1 = mix64(h1 ^ (h2 >> 13));
     h2 = mix64(h2 ^ (h1 << 7));
     snprintf(out, SERVER_ETAG_SIZE, "\"%016" PRIx64 "-%016" PRIx64 "\"", h1, h2);
+}
+
+static void hash_u32_le(uint64_t *h1, uint64_t *h2, uint32_t v)
+{
+    unsigned char b[4];
+    for (int i = 0; i < 4; i++)
+        b[i] = (unsigned char)(v >> (8 * i));
+    hash_bytes(h1, h2, b, 4u);
+}
+
+static void hash_u64_le(uint64_t *h1, uint64_t *h2, uint64_t v)
+{
+    unsigned char b[8];
+    for (int i = 0; i < 8; i++)
+        b[i] = (unsigned char)(v >> (8 * i));
+    hash_bytes(h1, h2, b, 8u);
+}
+
+static void hash_tlv(uint64_t *h1, uint64_t *h2, unsigned char tag, const void *data, size_t len)
+{
+    hash_bytes(h1, h2, &tag, 1u);
+    hash_u64_le(h1, h2, (uint64_t)len);
+    if (len > 0u && data != NULL)
+        hash_bytes(h1, h2, (const unsigned char *)data, len);
+}
+
+int server_render_fingerprint_with(const char *version, const char *src_hash, uint64_t *fp1_out, uint64_t *fp2_out)
+{
+    if (fp1_out == NULL || fp2_out == NULL)
+        return -1;
+    uint64_t *counts = calloc(RENDER_PIXELS, sizeof *counts);
+    if (counts == NULL)
+        return -1;
+
+    /* Probe 1: 16-color indexed tile (exercises PLTE + tRNS + indexed deflate path). */
+    for (size_t i = 0u; i < 16u; i++)
+        counts[i * 257u] = (uint64_t)(i * 60u + 1u);
+    unsigned char *png1 = NULL;
+    size_t sz1 = 0u;
+    if (render_png(counts, 1000u, &png1, &sz1) != 0) {
+        free(counts);
+        return -1;
+    }
+
+    /* Probe 2: >255-color tile (exercises automatic 32-bit RGBA fallback + RGBA deflate path). */
+    memset(counts, 0, RENDER_PIXELS * sizeof *counts);
+    for (size_t i = 0u; i < 1000u; i++)
+        counts[i] = (uint64_t)(i + 1u);
+    unsigned char *png2 = NULL;
+    size_t sz2 = 0u;
+    if (render_png(counts, 1000u, &png2, &sz2) != 0) {
+        free(png1);
+        free(counts);
+        return -1;
+    }
+
+    uint64_t h1 = UINT64_C(14695981039346656037);
+    uint64_t h2 = UINT64_C(0x243f6a8885a308d3);
+    const char *ver = version != NULL ? version : "";
+    const char *sh = src_hash != NULL ? src_hash : "";
+    const char *abi = render_abi();
+    const char *zver = zlibVersion();
+    hash_tlv(&h1, &h2, 'V', ver, strlen(ver));
+    hash_tlv(&h1, &h2, 'S', sh, strlen(sh));
+    hash_tlv(&h1, &h2, 'A', abi, strlen(abi));
+    hash_tlv(&h1, &h2, 'Z', zver, strlen(zver));
+    hash_tlv(&h1, &h2, '1', png1, sz1);
+    hash_tlv(&h1, &h2, '2', png2, sz2);
+    *fp1_out = mix64(h1 ^ (h2 >> 13));
+    *fp2_out = mix64(h2 ^ (h1 << 7));
+    free(png2);
+    free(png1);
+    free(counts);
+    return 0;
+}
+
+int server_render_fingerprint(uint64_t *fp1_out, uint64_t *fp2_out)
+{
+    return server_render_fingerprint_with(GPSTILES_VERSION, GPSTILES_RENDER_SRC_HASH, fp1_out, fp2_out);
+}
+
+void server_tile_etag(const char *dataset_id, uint64_t fp1, uint64_t fp2, uint64_t render_fp1, uint64_t render_fp2,
+                      unsigned zoom, uint32_t x, uint32_t y, int has_time, int64_t t0, int64_t t1,
+                      char out[SERVER_ETAG_SIZE], uint64_t *h1_out, uint64_t *h2_out)
+{
+    uint64_t h1 = UINT64_C(14695981039346656037);
+    uint64_t h2 = UINT64_C(0x243f6a8885a308d3);
+    unsigned char rtag = 'T';
+    hash_bytes(&h1, &h2, &rtag, 1u);
+    const char *id = dataset_id != NULL ? dataset_id : "";
+    hash_tlv(&h1, &h2, 'D', id, strlen(id));
+    hash_u64_le(&h1, &h2, fp1);
+    hash_u64_le(&h1, &h2, fp2);
+    hash_u64_le(&h1, &h2, render_fp1);
+    hash_u64_le(&h1, &h2, render_fp2);
+    hash_u32_le(&h1, &h2, (uint32_t)zoom);
+    hash_u32_le(&h1, &h2, x);
+    hash_u32_le(&h1, &h2, y);
+    unsigned char tf = has_time ? 1u : 0u;
+    hash_bytes(&h1, &h2, &tf, 1u);
+    hash_u64_le(&h1, &h2, has_time ? (uint64_t)t0 : 0u);
+    hash_u64_le(&h1, &h2, has_time ? (uint64_t)t1 : 0u);
+    h1 = mix64(h1 ^ (h2 >> 13));
+    h2 = mix64(h2 ^ (h1 << 7));
+    if (h1_out != NULL)
+        *h1_out = h1;
+    if (h2_out != NULL)
+        *h2_out = h2;
+    if (out != NULL)
+        snprintf(out, SERVER_ETAG_SIZE, "\"%016" PRIx64 "-%016" PRIx64 "\"", h1, h2);
+}
+
+int server_export_rate_step(int64_t *credit_ms, uint64_t *rem_bms, int64_t max_credit_ms, int64_t elapsed_ms,
+                            size_t bytes_sent, uint64_t min_bps)
+{
+    if (credit_ms == NULL || max_credit_ms <= 0 || min_bps == 0u)
+        return -1;
+    if (elapsed_ms > 0) {
+        if (*credit_ms < INT64_MIN + elapsed_ms)
+            *credit_ms = INT64_MIN;
+        else
+            *credit_ms -= elapsed_ms;
+    }
+    if (bytes_sent > 0u) {
+        uint64_t b = (uint64_t)bytes_sent;
+        uint64_t rem = rem_bms != NULL ? (*rem_bms % min_bps) : 0u;
+        uint64_t refill = 0u;
+        if (b > (UINT64_MAX - rem) / 1000u) {
+            refill = (uint64_t)max_credit_ms;
+            rem = 0u;
+        } else {
+            uint64_t num = rem + b * 1000u;
+            refill = num / min_bps;
+            rem = num % min_bps;
+        }
+        if (refill >= (uint64_t)max_credit_ms || *credit_ms > max_credit_ms - (int64_t)refill) {
+            *credit_ms = max_credit_ms;
+            rem = 0u;
+        } else {
+            *credit_ms += (int64_t)refill;
+        }
+        if (rem_bms != NULL)
+            *rem_bms = rem;
+    }
+    return *credit_ms > 0 ? 0 : -1;
+}
+
+int server_apiq_push(struct server_api_queue *q, void *item, int is_count)
+{
+    if (q == NULL || item == NULL || q->count >= SERVER_MAX_CONNECTIONS)
+        return -1;
+    if (is_count && q->waiting_counts >= SERVER_COUNT_WAIT_CAP)
+        return -1;
+    q->items[q->count] = item;
+    q->is_count[q->count] = is_count ? 1u : 0u;
+    q->count++;
+    if (is_count)
+        q->waiting_counts++;
+    return 0;
+}
+
+void *server_apiq_pop(struct server_api_queue *q, int allow_count)
+{
+    if (q == NULL)
+        return NULL;
+    for (size_t i = 0u; i < q->count; i++) {
+        int is_cnt = q->is_count[i] != 0u;
+        if (!allow_count && is_cnt)
+            continue;
+        void *item = q->items[i];
+        for (size_t j = i + 1u; j < q->count; j++) {
+            q->items[j - 1u] = q->items[j];
+            q->is_count[j - 1u] = q->is_count[j];
+        }
+        q->count--;
+        if (is_cnt && q->waiting_counts > 0u)
+            q->waiting_counts--;
+        return item;
+    }
+    return NULL;
+}
+
+void server_apiq_remove(struct server_api_queue *q, const void *item)
+{
+    if (q == NULL || item == NULL)
+        return;
+    for (size_t i = 0u; i < q->count; i++) {
+        if (q->items[i] == item) {
+            int is_cnt = q->is_count[i] != 0u;
+            for (size_t j = i + 1u; j < q->count; j++) {
+                q->items[j - 1u] = q->items[j];
+                q->is_count[j - 1u] = q->is_count[j];
+            }
+            q->count--;
+            if (is_cnt && q->waiting_counts > 0u)
+                q->waiting_counts--;
+            return;
+        }
+    }
 }
 
 /* 1 if trimmed inm_value[0..inm_len) is exactly "*". */
@@ -365,7 +575,9 @@ struct route server_route(const char *method, const char *target, const struct d
         return error_route(ROUTE_BAD_METHOD, "only GET and HEAD are supported");
     size_t length = strcspn(target, "?");
     const char *end = target + length, *query = target[length] == '?' ? target + length + 1 : "";
-    static const char api[] = "/api/datasets", tiles[] = "/tiles/";
+    static const char api[] = "/api/datasets", tiles[] = "/tiles/", metrics[] = "/metrics";
+    if (length == sizeof metrics - 1 && memcmp(target, metrics, length) == 0)
+        return (struct route){.kind = ROUTE_METRICS};
     for (size_t i = 0; i < www_file_count; i++) {
         if (strlen(www_files[i].path) == length && memcmp(www_files[i].path, target, length) == 0)
             return (struct route){.kind = ROUTE_FILE, .file = &www_files[i]};
@@ -427,7 +639,25 @@ struct client {
     int http11;
     int idle; /* > 0 during CSV export: each write pushes write_deadline forward by `idle` s */
     struct timespec write_deadline;
+    int rate_enforce;       /* 1 once CSV export headers are sent: enforce SERVER_EXPORT_MIN_BPS */
+    int64_t credit_ms;      /* token-bucket grace credit remaining (ms) */
+    int64_t max_credit_ms;  /* cap on banked credit (ms) so kernel buffer burst can't buy minutes */
+    int64_t rate_rem_ns;    /* sub-millisecond remainder accumulator for monotonic timing */
+    uint64_t rate_rem_bms;  /* sub-ms byte-millisecond refill remainder (< SERVER_EXPORT_MIN_BPS) */
+    uint64_t bytes_written; /* total bytes written to socket for access-log/metrics */
+    int slow_abort;         /* 1 when aborted specifically by the slow-export rate floor */
 };
+
+static int64_t timespec_diff_ns(const struct timespec *a, const struct timespec *b)
+{
+    int64_t ds = (int64_t)(b->tv_sec - a->tv_sec);
+    int64_t dn = (int64_t)(b->tv_nsec - a->tv_nsec);
+    if (ds < 0 || (ds == 0 && dn <= 0))
+        return 0;
+    if (ds > INT64_MAX / 1000000000LL - 1)
+        return INT64_MAX;
+    return ds * 1000000000LL + dn;
+}
 
 static int ms_left(const struct timespec *deadline)
 {
@@ -445,25 +675,71 @@ static struct timespec seconds_from_now(int seconds)
     return t;
 }
 
-static int wait_for(int fd, short events, const struct timespec *deadline)
+static int wait_for_ms(int fd, short events, int timeout_ms)
 {
+    if (timeout_ms < 0)
+        timeout_ms = 0;
+    struct timespec end;
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    end.tv_sec += timeout_ms / 1000;
+    end.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    if (end.tv_nsec >= 1000000000L) {
+        end.tv_sec++;
+        end.tv_nsec -= 1000000000L;
+    }
     for (;;) {
         struct pollfd p = {fd, events, 0};
-        int ready = poll(&p, 1, ms_left(deadline));
+        int ready = poll(&p, 1, ms_left(&end));
         if (ready < 0 && errno == EINTR)
             continue;
         return ready < 0 ? -1 : ready > 0;
     }
 }
 
-static int send_all(struct client *c, const void *data, size_t size)
+static int send_all_ex(struct client *c, const void *data, size_t size, int count_rate)
 {
     const char *p = data;
     while (size > 0) {
-        if (wait_for(c->fd, POLLOUT, &c->write_deadline) != 1)
+        int wait_ms = ms_left(&c->write_deadline);
+        if (c->rate_enforce) {
+            if (c->credit_ms <= 0) {
+                c->slow_abort = 1;
+                return -1;
+            }
+            if (c->credit_ms < (int64_t)wait_ms)
+                wait_ms = (int)c->credit_ms;
+        }
+        struct timespec t0, t1;
+        if (c->rate_enforce)
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+        int ready = wait_for_ms(c->fd, POLLOUT, wait_ms);
+        ssize_t sent = 0;
+        int wr_err = 0;
+        if (ready == 1) {
+            sent = write(c->fd, p, size);
+            if (sent < 0)
+                wr_err = errno;
+            else if (sent > 0)
+                c->bytes_written += (uint64_t)sent;
+        }
+        if (c->rate_enforce) {
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            int64_t dt_ns = timespec_diff_ns(&t0, &t1) + c->rate_rem_ns;
+            int64_t dt_ms = dt_ns / 1000000LL;
+            c->rate_rem_ns = dt_ns % 1000000LL;
+            size_t credited = (ready == 1 && sent > 0 && count_rate) ? (size_t)sent : 0u;
+            if (server_export_rate_step(&c->credit_ms, &c->rate_rem_bms, c->max_credit_ms, dt_ms, credited,
+                                        SERVER_EXPORT_MIN_BPS) != 0) {
+                c->slow_abort = 1;
+                return -1;
+            }
+        }
+        if (ready != 1) {
+            if (c->rate_enforce && ready == 0)
+                c->slow_abort = 1;
             return -1;
-        ssize_t sent = write(c->fd, p, size);
-        if (sent < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+        }
+        if (sent < 0 && (wr_err == EINTR || wr_err == EAGAIN || wr_err == EWOULDBLOCK))
             continue;
         if (sent <= 0)
             return -1;
@@ -473,6 +749,11 @@ static int send_all(struct client *c, const void *data, size_t size)
             c->write_deadline = seconds_from_now(c->idle);
     }
     return 0;
+}
+
+static int send_all(struct client *c, const void *data, size_t size)
+{
+    return send_all_ex(c, data, size, 0);
 }
 
 /* Locale-independent RFC 9110 §5.6.7 IMF-fixdate (UTC). */
@@ -658,8 +939,9 @@ static int flush_csv(struct csv *c)
 {
     char size[24];
     int n = snprintf(size, sizeof size, "%zx\r\n", c->used);
-    if (c->used > 0 && ((c->chunked && send_all(c->client, size, (size_t)n) != 0) ||
-                        send_all(c->client, c->data, c->used) != 0 || (c->chunked && send_all(c->client, "\r\n", 2) != 0)))
+    if (c->used > 0 && ((c->chunked && send_all_ex(c->client, size, (size_t)n, 0) != 0) ||
+                        send_all_ex(c->client, c->data, c->used, 1) != 0 ||
+                        (c->chunked && send_all_ex(c->client, "\r\n", 2, 0) != 0)))
         c->failed = 1;
     c->used = 0;
     return c->failed;
@@ -720,6 +1002,8 @@ static const char *route_kind_name(enum route_kind k)
         return "count";
     case ROUTE_EXPORT:
         return "export";
+    case ROUTE_METRICS:
+        return "metrics";
     case ROUTE_NOT_FOUND:
         return "not_found";
     case ROUTE_BAD_REQUEST:
@@ -747,10 +1031,15 @@ static void log_sanitize(char *dst, size_t cap, const char *src)
     dst[i] = '\0';
 }
 
-/* Bounded non-blocking stderr log queue (64 * 640 B = 40 KiB) drained by a dedicated logger thread so
- * neither the reactor nor API/export workers can ever block on a stalled stderr pipe. */
+/* Bounded non-blocking stderr log queues drained by a dedicated logger thread so neither the reactor
+ * nor API/export workers can ever block on a stalled stderr pipe. Error diagnostics (64 * 640 B, mutex)
+ * always drain ahead of optional --access-log lines (1024 * 256 B lock-free SPSC ring: zero reactor
+ * mutex waits!) so high QPS never stalls sockets or drops 5xx diagnostic logs. */
 #define LOG_QUEUE_CAP 64u
 #define LOG_LINE_MAX 640u
+#define ACCESS_LOG_CAP 1024u /* power of 2 for lock-free SPSC masking */
+#define ACCESS_LINE_MAX 256u
+#define ACCESS_BATCH_MAX 64u
 
 struct log_queue {
     pthread_mutex_t lock;
@@ -759,12 +1048,20 @@ struct log_queue {
     size_t lens[LOG_QUEUE_CAP];
     size_t head, tail, count;
     uint64_t dropped;
+    _Atomic uint64_t err_dropped_total;
+    int access_enabled;
+    char (*access_lines)[ACCESS_LINE_MAX];
+    size_t *access_lens;
+    _Atomic size_t access_head; /* consumer-owned (logger thread) */
+    _Atomic size_t access_tail; /* producer-owned (reactor thread) */
+    _Atomic int log_sleeping;   /* 1 when logger is blocked in cond_timedwait */
+    _Atomic uint64_t access_dropped_total;
     int stop;
     int mutex_ready;
     int cond_ready;
 };
 
-static int log_queue_init(struct log_queue *q)
+static int log_queue_init(struct log_queue *q, int access_log)
 {
     memset(q, 0, sizeof *q);
     if (pthread_mutex_init(&q->lock, NULL) != 0)
@@ -776,6 +1073,22 @@ static int log_queue_init(struct log_queue *q)
         return -1;
     }
     q->cond_ready = 1;
+    if (access_log) {
+        q->access_lines = calloc(ACCESS_LOG_CAP, sizeof *q->access_lines);
+        q->access_lens = calloc(ACCESS_LOG_CAP, sizeof *q->access_lens);
+        if (q->access_lines == NULL || q->access_lens == NULL) {
+            free(q->access_lines);
+            free(q->access_lens);
+            q->access_lines = NULL;
+            q->access_lens = NULL;
+            pthread_cond_destroy(&q->not_empty);
+            pthread_mutex_destroy(&q->lock);
+            q->cond_ready = 0;
+            q->mutex_ready = 0;
+            return -1;
+        }
+        q->access_enabled = 1;
+    }
     return 0;
 }
 
@@ -791,6 +1104,11 @@ static void log_queue_stop(struct log_queue *q)
 
 static void log_queue_destroy(struct log_queue *q)
 {
+    free(q->access_lines);
+    free(q->access_lens);
+    q->access_lines = NULL;
+    q->access_lens = NULL;
+    q->access_enabled = 0;
     if (q->cond_ready) {
         pthread_cond_destroy(&q->not_empty);
         q->cond_ready = 0;
@@ -835,20 +1153,70 @@ static void *log_worker_main(void *arg)
 {
     struct log_queue *q = arg;
     char line[LOG_LINE_MAX];
+    char batch[ACCESS_BATCH_MAX * ACCESS_LINE_MAX];
     for (;;) {
+        /* 1. Always drain diagnostic error lines ahead of access logs. */
         pthread_mutex_lock(&q->lock);
-        while (q->count == 0u && !q->stop)
-            pthread_cond_wait(&q->not_empty, &q->lock);
-        if (q->count == 0u && q->stop) {
+        if (q->count > 0u) {
+            size_t len = q->lens[q->head];
+            memcpy(line, q->lines[q->head], len);
+            q->head = (q->head + 1u) % LOG_QUEUE_CAP;
+            q->count--;
             pthread_mutex_unlock(&q->lock);
-            break;
+            write_stderr_all(q, line, len);
+            continue;
         }
-        size_t len = q->lens[q->head];
-        memcpy(line, q->lines[q->head], len);
-        q->head = (q->head + 1u) % LOG_QUEUE_CAP;
-        q->count--;
+        int stopping = q->stop;
         pthread_mutex_unlock(&q->lock);
-        write_stderr_all(q, line, len);
+
+        /* 2. Drain lock-free SPSC access-log ring in batches without holding q->lock. */
+        if (q->access_enabled) {
+            size_t head = atomic_load_explicit(&q->access_head, memory_order_relaxed);
+            size_t tail = atomic_load_explicit(&q->access_tail, memory_order_acquire);
+            if (head != tail) {
+                size_t used = 0u;
+                size_t taken = 0u;
+                while (head != tail && taken < ACCESS_BATCH_MAX) {
+                    size_t alen = q->access_lens[head];
+                    if (used + alen > sizeof batch)
+                        break;
+                    memcpy(batch + used, q->access_lines[head], alen);
+                    used += alen;
+                    head = (head + 1u) & (ACCESS_LOG_CAP - 1u);
+                    taken++;
+                }
+                atomic_store_explicit(&q->access_head, head, memory_order_release);
+                if (used > 0u)
+                    write_stderr_all(q, batch, used);
+                continue;
+            }
+        }
+        if (stopping)
+            break;
+
+        /* 3. Sleep until signaled (with 20 ms backstop if reactor's non-blocking trylock skipped signal). */
+        pthread_mutex_lock(&q->lock);
+        if (q->count == 0u && !q->stop) {
+            atomic_store_explicit(&q->log_sleeping, 1, memory_order_release);
+            size_t head = atomic_load_explicit(&q->access_head, memory_order_relaxed);
+            size_t tail = atomic_load_explicit(&q->access_tail, memory_order_acquire);
+            if (!q->access_enabled || head == tail) {
+                if (q->access_enabled) {
+                    struct timespec ts;
+                    clock_gettime(CLOCK_REALTIME, &ts);
+                    ts.tv_nsec += 20000000L;
+                    if (ts.tv_nsec >= 1000000000L) {
+                        ts.tv_sec++;
+                        ts.tv_nsec -= 1000000000L;
+                    }
+                    (void)pthread_cond_timedwait(&q->not_empty, &q->lock, &ts);
+                } else {
+                    pthread_cond_wait(&q->not_empty, &q->lock);
+                }
+            }
+            atomic_store_explicit(&q->log_sleeping, 0, memory_order_relaxed);
+        }
+        pthread_mutex_unlock(&q->lock);
     }
     return NULL;
 }
@@ -862,52 +1230,55 @@ static void format_iso_utc(char out[24])
 }
 
 /* Enqueues one sanitized structured diagnostic line without blocking the caller.
- * When the bounded queue is full (e.g. stalled stderr pipe), drops are counted and reported on the next accepted line. */
+ * Formats outside the mutex; when full, counts drops and reports them on the next accepted line. */
 static void log_http_event(struct log_queue *q, int status, const struct route *r, const char *reason,
                            const char *detail)
 {
     if (q == NULL || !q->mutex_ready)
         return;
 
+    const char *rk = r != NULL ? route_kind_name(r->kind) : "other";
+    const char *ds = (r != NULL && r->dataset != NULL) ? r->dataset->id : "-";
+    char ts[24], clean_reason[96], clean_detail[192], base[LOG_LINE_MAX];
+    format_iso_utc(ts);
+    log_sanitize(clean_reason, sizeof clean_reason, reason != NULL ? reason : "error");
+    log_sanitize(clean_detail, sizeof clean_detail, detail);
+
+    int bn = 0;
+    if (r != NULL && r->kind == ROUTE_TILE && clean_detail[0] != '\0') {
+        bn = snprintf(base, sizeof base,
+                      "gpstiles serve: ts=%s status=%d route=%s dataset=%s z=%u x=%" PRIu32 " y=%" PRIu32
+                      " reason=\"%s\" detail=\"%s\"",
+                      ts, status, rk, ds, r->zoom, r->x, r->y, clean_reason, clean_detail);
+    } else if (r != NULL && r->kind == ROUTE_TILE) {
+        bn = snprintf(base, sizeof base,
+                      "gpstiles serve: ts=%s status=%d route=%s dataset=%s z=%u x=%" PRIu32 " y=%" PRIu32
+                      " reason=\"%s\"",
+                      ts, status, rk, ds, r->zoom, r->x, r->y, clean_reason);
+    } else if (clean_detail[0] != '\0') {
+        bn = snprintf(base, sizeof base,
+                      "gpstiles serve: ts=%s status=%d route=%s dataset=%s reason=\"%s\" detail=\"%s\"",
+                      ts, status, rk, ds, clean_reason, clean_detail);
+    } else {
+        bn = snprintf(base, sizeof base, "gpstiles serve: ts=%s status=%d route=%s dataset=%s reason=\"%s\"",
+                      ts, status, rk, ds, clean_reason);
+    }
+    if (bn <= 0)
+        return;
+
     pthread_mutex_lock(&q->lock);
     if (q->count >= LOG_QUEUE_CAP) {
         q->dropped++;
+        atomic_fetch_add_explicit(&q->err_dropped_total, 1u, memory_order_relaxed);
         pthread_mutex_unlock(&q->lock);
         return;
     }
     uint64_t dropped = q->dropped;
     q->dropped = 0u;
 
-    const char *rk = r != NULL ? route_kind_name(r->kind) : "other";
-    const char *ds = (r != NULL && r->dataset != NULL) ? r->dataset->id : "-";
-    char ts[24], clean_reason[96], clean_detail[192], suffix[40];
-    format_iso_utc(ts);
-    log_sanitize(clean_reason, sizeof clean_reason, reason != NULL ? reason : "error");
-    log_sanitize(clean_detail, sizeof clean_detail, detail);
-    suffix[0] = '\0';
-    if (dropped > 0u)
-        snprintf(suffix, sizeof suffix, " dropped=%" PRIu64, dropped);
-
     char *dst = q->lines[q->tail];
-    int n = 0;
-    if (r != NULL && r->kind == ROUTE_TILE && clean_detail[0] != '\0') {
-        n = snprintf(dst, LOG_LINE_MAX,
-                     "gpstiles serve: ts=%s status=%d route=%s dataset=%s z=%u x=%" PRIu32 " y=%" PRIu32
-                     " reason=\"%s\" detail=\"%s\"%s\n",
-                     ts, status, rk, ds, r->zoom, r->x, r->y, clean_reason, clean_detail, suffix);
-    } else if (r != NULL && r->kind == ROUTE_TILE) {
-        n = snprintf(dst, LOG_LINE_MAX,
-                     "gpstiles serve: ts=%s status=%d route=%s dataset=%s z=%u x=%" PRIu32 " y=%" PRIu32
-                     " reason=\"%s\"%s\n",
-                     ts, status, rk, ds, r->zoom, r->x, r->y, clean_reason, suffix);
-    } else if (clean_detail[0] != '\0') {
-        n = snprintf(dst, LOG_LINE_MAX,
-                     "gpstiles serve: ts=%s status=%d route=%s dataset=%s reason=\"%s\" detail=\"%s\"%s\n",
-                     ts, status, rk, ds, clean_reason, clean_detail, suffix);
-    } else {
-        n = snprintf(dst, LOG_LINE_MAX, "gpstiles serve: ts=%s status=%d route=%s dataset=%s reason=\"%s\"%s\n",
-                     ts, status, rk, ds, clean_reason, suffix);
-    }
+    int n = dropped > 0u ? snprintf(dst, LOG_LINE_MAX, "%s dropped=%" PRIu64 "\n", base, dropped)
+                         : snprintf(dst, LOG_LINE_MAX, "%s\n", base);
     if (n > 0) {
         size_t len = (size_t)n < LOG_LINE_MAX ? (size_t)n : LOG_LINE_MAX - 1u;
         if (dst[len - 1u] != '\n')
@@ -920,10 +1291,81 @@ static void log_http_event(struct log_queue *q, int status, const struct route *
     pthread_mutex_unlock(&q->lock);
 }
 
-static int export_csv(struct log_queue *log_q, struct client *client, const struct route *r, const char *headers,
-                      size_t headers_len, int timeout)
+enum req_method {
+    RMETH_GET = 0,
+    RMETH_HEAD = 1,
+    RMETH_OTHER = 2
+};
+
+/* Lock-free SPSC enqueue called exclusively from the reactor thread: never blocks on any mutex. */
+static void log_access_event(struct log_queue *q, enum req_method m, const char *route_name, const char *dataset_id,
+                             int status, uint64_t bytes, uint64_t dur_us, int is_inline)
 {
+    if (q == NULL || !q->access_enabled)
+        return;
+    char ts[24], line[ACCESS_LINE_MAX];
+    format_iso_utc(ts);
+    const char *method = m == RMETH_HEAD ? "HEAD" : m == RMETH_GET ? "GET" : "OTHER";
+    const char *rk = route_name != NULL ? route_name : "other";
+    const char *ds = (dataset_id != NULL && dataset_id[0] != '\0') ? dataset_id : "-";
+    int n = snprintf(line, sizeof line,
+                     "gpstiles access: ts=%s method=%s route=%s dataset=%s status=%d bytes=%" PRIu64 " dur_us=%" PRIu64
+                     " inline=%d\n",
+                     ts, method, rk, ds, status, bytes, dur_us, is_inline ? 1 : 0);
+    if (n <= 0)
+        return;
+    size_t len = (size_t)n < sizeof line ? (size_t)n : sizeof line - 1u;
+    if (line[len - 1u] != '\n')
+        line[len - 1u] = '\n';
+
+    size_t tail = atomic_load_explicit(&q->access_tail, memory_order_relaxed);
+    size_t next = (tail + 1u) & (ACCESS_LOG_CAP - 1u);
+    size_t head = atomic_load_explicit(&q->access_head, memory_order_acquire);
+    if (next == head) {
+        atomic_fetch_add_explicit(&q->access_dropped_total, 1u, memory_order_relaxed);
+        return;
+    }
+    memcpy(q->access_lines[tail], line, len);
+    q->access_lens[tail] = len;
+    atomic_store_explicit(&q->access_tail, next, memory_order_release);
+
+    if (atomic_load_explicit(&q->log_sleeping, memory_order_acquire) != 0) {
+        if (pthread_mutex_trylock(&q->lock) == 0) {
+            pthread_cond_signal(&q->not_empty);
+            pthread_mutex_unlock(&q->lock);
+        }
+    }
+}
+
+enum export_abort_kind {
+    EXPORT_ABORT_NONE = 0,
+    EXPORT_ABORT_SLOW = 1,
+    EXPORT_ABORT_ERR = 2
+};
+
+static int export_csv(struct log_queue *log_q, struct client *client, const struct route *r, const char *headers,
+                      size_t headers_len, int timeout, const _Atomic int *ds_corrupt, const _Atomic int *ds_mutated,
+                      _Atomic uint64_t *ds_purge_id, _Atomic int *ds_hdr_check, int *status_out, int *corrupt_out,
+                      enum export_abort_kind *abort_out)
+{
+    *status_out = 500;
+    *corrupt_out = 0;
+    *abort_out = EXPORT_ABORT_NONE;
     tilefile_clear_error();
+    if (ds_purge_id != NULL) {
+        uint64_t pid = atomic_exchange_explicit(ds_purge_id, 0u, memory_order_acq_rel);
+        if (pid != 0u)
+            tilefile_purge_cache_id(&r->dataset->file, pid);
+    }
+    if (ds_hdr_check != NULL && atomic_load_explicit(ds_hdr_check, memory_order_acquire) != 0) {
+        if (tilefile_verify_open_header(&r->dataset->file) != 0) {
+            *corrupt_out = 1;
+            log_http_event(log_q, 500, r, "corrupt dataset", tilefile_last_error());
+            (void)export_send_error(client, 500, "corrupt dataset");
+            return -1;
+        }
+        atomic_store_explicit(ds_hdr_check, 0, memory_order_release);
+    }
     struct csv *c = malloc(sizeof *c);
     if (c == NULL) {
         log_http_event(log_q, 500, r, "out of memory", "export buffer allocation failed");
@@ -937,7 +1379,23 @@ static int export_csv(struct log_queue *log_q, struct client *client, const stru
         const char *reason = area_rc == AREA_NO_MEMORY  ? "out of memory"
                            : area_rc == AREA_IO_ERROR ? "read error"
                                                       : "corrupt dataset";
+        if (area_rc == AREA_DATA_ERROR)
+            *corrupt_out = 1;
         log_http_event(log_q, 500, r, reason, tilefile_last_error());
+        free(c);
+        (void)export_send_error(client, 500, reason);
+        return -1;
+    }
+    int ds_bad_pre = (ds_corrupt != NULL && atomic_load_explicit(ds_corrupt, memory_order_acquire) != 0) ||
+                     (ds_mutated != NULL && atomic_load_explicit(ds_mutated, memory_order_acquire) != 0);
+    int is_wildcard = headers_match_etag(headers, headers_len, NULL);
+    /* Fail closed before committing headers on HEAD, If-None-Match: *, or empty/out-of-range exports
+     * once a dataset is latched corrupt or mutated (non-empty GET still hits mid-stream abort below). */
+    if (ds_bad_pre && (is_wildcard || !client->body || total == 0u)) {
+        const char *reason = (ds_corrupt != NULL && atomic_load_explicit(ds_corrupt, memory_order_acquire) != 0)
+                                 ? "corrupt dataset"
+                                 : "mutated dataset";
+        log_http_event(log_q, 500, r, reason, NULL);
         free(c);
         (void)export_send_error(client, 500, reason);
         return -1;
@@ -945,8 +1403,9 @@ static int export_csv(struct log_queue *log_q, struct client *client, const stru
     char date[32];
     format_http_date(date);
     /* RFC 9110 §13.1.2: If-None-Match: * matches any existing representation even without an ETag. */
-    if (headers_match_etag(headers, headers_len, NULL)) {
+    if (is_wildcard) {
         free(c);
+        *status_out = 304;
         char head304[256];
         int m = snprintf(head304, sizeof head304,
                          "HTTP/1.1 304 Not Modified\r\nDate: %s\r\nCache-Control: no-store\r\n"
@@ -957,6 +1416,11 @@ static int export_csv(struct log_queue *log_q, struct client *client, const stru
     uint64_t rows = total < r->limit ? total : r->limit;
     client->idle = 3 * timeout;
     client->write_deadline = seconds_from_now(client->idle);
+    int64_t grace_ms = (int64_t)client->idle * 1000LL;
+    if (grace_ms < 3000LL)
+        grace_ms = 3000LL;
+    if (grace_ms > 30000LL)
+        grace_ms = 30000LL;
     char head[512];
     int n = snprintf(head, sizeof head,
                      "HTTP/1.1 200 OK\r\nDate: %s\r\nContent-Type: text/csv; charset=utf-8\r\n"
@@ -967,21 +1431,50 @@ static int export_csv(struct log_queue *log_q, struct client *client, const stru
                      date, r->dataset->id, total, rows, client->http11 ? "Transfer-Encoding: chunked\r\n" : "");
     *c = (struct csv){.client = client, .box = &r->box, .chunked = client->http11};
     int ok = 0;
+    *status_out = 200;
     if (n > 0 && (size_t)n < sizeof head && send_all(client, head, (size_t)n) == 0) {
         ok = 1;
         if (client->body) {
+            /* Enable token-bucket slow-export byte-rate floor after headers are accepted. */
+            client->rate_enforce = 1;
+            client->max_credit_ms = grace_ms;
+            client->credit_ms = grace_ms;
+            client->rate_rem_ns = 0;
+            client->rate_rem_bms = 0u;
+            client->slow_abort = 0;
             memcpy(c->data, "lon,lat\n", 8);
             c->used = 8;
             enum area_points_status st =
                 r->has_time ? area_points_checked_time(&r->dataset->file, &r->box, r->t0, r->t1, rows, add_row, c, NULL)
                             : area_points_checked(&r->dataset->file, &r->box, rows, add_row, c, NULL);
+            int ds_bad = (ds_corrupt != NULL && atomic_load_explicit(ds_corrupt, memory_order_acquire) != 0) ||
+                         (ds_mutated != NULL && atomic_load_explicit(ds_mutated, memory_order_acquire) != 0);
             if (st < 0) {
+                if (st == AREA_POINTS_DATA_ERROR)
+                    *corrupt_out = 1;
+                *abort_out = EXPORT_ABORT_ERR;
                 log_http_event(log_q, 200, r, "stream_aborted", tilefile_last_error());
                 ok = 0;
-            } else if (flush_csv(c) != 0 || (c->chunked && send_all(client, "0\r\n\r\n", 5) != 0)) {
+            } else if (ds_bad) {
+                /* Fail closed: never emit final chunked terminator for a corrupt or mutated dataset. */
+                *abort_out = EXPORT_ABORT_ERR;
+                log_http_event(log_q, 200, r, "stream_aborted", "dataset marked corrupt or mutated");
+                ok = 0;
+            } else if (c->failed || flush_csv(c) != 0 ||
+                       (c->chunked && send_all_ex(client, "0\r\n\r\n", 5, 0) != 0)) {
+                if (client->slow_abort) {
+                    char msg[64];
+                    snprintf(msg, sizeof msg, "export rate below %u B/s floor", (unsigned)SERVER_EXPORT_MIN_BPS);
+                    *abort_out = EXPORT_ABORT_SLOW;
+                    log_http_event(log_q, 200, r, "slow_client", msg);
+                } else {
+                    *abort_out = EXPORT_ABORT_ERR;
+                }
                 ok = 0;
             }
         }
+    } else {
+        *abort_out = EXPORT_ABORT_ERR;
     }
     free(c);
     return ok ? 0 : -1;
@@ -1223,10 +1716,122 @@ enum worker_outcome {
     OUTCOME_WRITE_RESP
 };
 
+/* Reactor-owned Prometheus metric indices (mutated exclusively on the reactor thread: zero locks/races). */
+enum metric_route {
+    MROUTE_FILE = 0,
+    MROUTE_DATASETS,
+    MROUTE_DATASET,
+    MROUTE_TILE,
+    MROUTE_COUNT,
+    MROUTE_EXPORT,
+    MROUTE_METRICS,
+    MROUTE_ERROR,
+    MROUTE_N
+};
+
+enum metric_code {
+    MCODE_200 = 0,
+    MCODE_304,
+    MCODE_400,
+    MCODE_403,
+    MCODE_404,
+    MCODE_405,
+    MCODE_408,
+    MCODE_414,
+    MCODE_431,
+    MCODE_500,
+    MCODE_503,
+    MCODE_N
+};
+
+enum metric_bypass {
+    BYPASS_WILDCARD = 0,
+    BYPASS_UNVERIFIED,
+    BYPASS_CORRUPT,
+    BYPASS_MUTATED,
+    BYPASS_CTIME,
+    BYPASS_N
+};
+
+#define MBUCKET_N 10u
+
+static const char *const MROUTE_NAMES[MROUTE_N] = {
+    "file", "datasets", "dataset", "tile", "count", "export", "metrics", "error"
+};
+
+static const char *const MCODE_NAMES[MCODE_N] = {
+    "200", "304", "400", "403", "404", "405", "408", "414", "431", "500", "503"
+};
+
+static const char *const MBYPASS_NAMES[BYPASS_N] = {
+    "wildcard", "unverified", "corrupt", "mutated", "ctime_changed"
+};
+
+static const uint64_t MBUCKET_NS[MBUCKET_N] = {
+    100000u, 250000u, 500000u, 1000000u, 2000000u, 5000000u, 10000000u, 50000000u, 250000000u, 1000000000u
+};
+
+static const char *const MBUCKET_LE[MBUCKET_N] = {
+    "0.0001", "0.00025", "0.0005", "0.001", "0.002", "0.005", "0.01", "0.05", "0.25", "1"
+};
+
+static const char WWW_CSP[] =
+    "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; "
+    "img-src 'self' data: blob: https://tile.openstreetmap.org; connect-src 'self'; base-uri 'none'; "
+    "form-action 'none'; frame-ancestors 'none'\r\n";
+
+struct server_metrics {
+    uint64_t requests_total[MROUTE_N][MCODE_N];
+    uint64_t dur_buckets[MROUTE_N][MBUCKET_N]; /* non-cumulative counts per bucket; emitted cumulative */
+    uint64_t dur_sum_ns[MROUTE_N];
+    uint64_t dur_count[MROUTE_N];
+    uint64_t tile_304_inline_total;
+    uint64_t tile_304_bypass_total[BYPASS_N];
+    uint64_t png_encodes_total;
+    uint64_t chunk_reads_total;
+    uint64_t export_aborts_slow;
+    uint64_t export_aborts_err;
+};
+
+/* Per-dataset reactor-local health, fingerprint, and precomputed JSON metadata (keeps struct dataset const). */
+struct ds_state {
+    int is_v2;
+    uint64_t fp1;
+    uint64_t fp2;
+    uint64_t gen;        /* monotonic generation (>= 1); incremented on mutation/corruption/ctime for O(1) invalidation */
+    uint64_t ctime_gen;  /* generation set on most recent ctime-only event (for bypass_reason telemetry) */
+    struct tilefile_stat_snap last_stat; /* re-baselined on ctime-only events so healthy chmod recovers inline 304 */
+    int mutated;         /* 1 once fstat() detects dev/ino/size/mtime change or error (permanent fail-closed) */
+    int corrupt;         /* fail-closed latch: 1 once any worker confirms CRC/structural corruption */
+    _Atomic int corrupt_latch; /* cross-thread mirror read by export workers before sending headers/0-chunk */
+    _Atomic int mutated_latch; /* cross-thread mirror read by export workers before sending headers/0-chunk */
+    _Atomic uint64_t purge_ds_id; /* previous dataset_id queued for worker blkcache_purge_id */
+    _Atomic int need_hdr_check;   /* set on ctime-only: worker verifies on-disk 512B header before trusting */
+    char *json;          /* startup-precomputed /api/datasets/{id} JSON */
+    size_t json_len;
+    char json_etag[SERVER_ETAG_SIZE];
+};
+
+/* 2-way set-associative reactor-local table of worker-verified .gpt2 tile ETags (16,384 slots, zero locks). */
+#define ETAG_CACHE_SETS 8192u
+
+struct etag_slot {
+    uint64_t gen; /* matches ds->gen when valid; 0 = empty */
+    uint64_t h1;
+    uint64_t h2;
+    uint32_t ds_idx;
+    uint32_t zoom_flags; /* (zoom << 1) | (has_time ? 1 : 0) */
+    uint32_t x;
+    uint32_t y;
+    int64_t t0;
+    int64_t t1;
+};
+
 struct conn {
     int fd;
     enum conn_state state;
     struct timespec deadline;
+    struct timespec req_start;
 
     char buf[SERVER_MAX_REQUEST + 1];
     size_t used;
@@ -1240,12 +1845,38 @@ struct conn {
     size_t headers_len;
     int http11;
     int is_head;
+    enum req_method req_meth;
     int keep_alive;
     unsigned req_count;
     int was_export;
+    int was_count;
     enum worker_outcome outcome;
+    int pipelined_pending;
 
-    /* API worker response payload written non-blockingly by reactor in CONN_WRITING_RESP. */
+    /* Completion tracking: emitted once when wire write completes (or aborts) with exact wire bytes. */
+    int completion_pending;
+    enum metric_route comp_mroute;
+    int comp_status;
+    int comp_inline;
+
+    /* Pre-render ETag & generation snapshot carried across worker dispatch (for .gpt2 tiles). */
+    int has_pre_etag;
+    size_t ds_idx;
+    uint64_t dispatch_gen;
+    uint64_t etag_h1;
+    uint64_t etag_h2;
+    char req_etag[SERVER_ETAG_SIZE];
+
+    /* Per-request telemetry populated by worker and aggregated by reactor on ret_q drain. */
+    int resp_status;
+    uint64_t resp_bytes;
+    int etag_verified;
+    int worker_corrupt;
+    int worker_png_encoded;
+    enum export_abort_kind export_abort;
+    struct tilefile_explain worker_ex;
+
+    /* API worker / reactor-inline response payload written non-blockingly in CONN_WRITING_RESP. */
     char resp_head[1024];
     size_t resp_head_len;
     size_t resp_head_sent;
@@ -1277,9 +1908,21 @@ struct conn_queue {
 struct server_ctx {
     const struct dataset *datasets;
     size_t count;
+    const struct blkcache *cache;
     int timeout;
     int idle_timeout;
+    uint64_t render_fp1;
+    uint64_t render_fp2;
     char (*www_etags)[SERVER_ETAG_SIZE];
+    char *datasets_json;
+    size_t datasets_json_len;
+    char datasets_etag[SERVER_ETAG_SIZE];
+    struct ds_state ds[SERVER_MAX_DATASETS];
+    struct etag_slot (*etag_table)[2];
+    uint32_t etag_rr;
+    struct server_metrics metrics;
+    uint64_t base_png_encodes;
+    uint64_t base_chunk_reads;
     struct conn_queue api_q;
     struct conn_queue export_q;
     struct conn_queue ret_q;
@@ -1397,6 +2040,8 @@ static void set_resp_error(struct conn *c, struct server_ctx *s, int status, con
     c->resp_owned_body = NULL;
     c->resp_body_len = 0;
     c->resp_keep_alive = keep;
+    c->resp_status = status;
+    c->resp_bytes = n;
     c->outcome = n > 0 ? OUTCOME_WRITE_RESP : OUTCOME_CLOSE_NOW;
 }
 
@@ -1407,15 +2052,22 @@ static void set_resp_304(struct conn *c, const struct server_ctx *s, const char 
     format_http_date(date);
     unsigned max_left = SERVER_KEEPALIVE_MAX - c->req_count - 1u;
     format_conn_header(c->keep_alive, s->idle_timeout, max_left, conn_hdr);
-    int n = snprintf(c->resp_head, sizeof c->resp_head,
-                     "HTTP/1.1 304 Not Modified\r\nDate: %s\r\nETag: %s\r\nCache-Control: %s\r\n"
-                     "X-Content-Type-Options: nosniff\r\n%s%s\r\n",
-                     date, etag, cache_control, conn_hdr, extra);
+    int n = etag != NULL
+                ? snprintf(c->resp_head, sizeof c->resp_head,
+                           "HTTP/1.1 304 Not Modified\r\nDate: %s\r\nETag: %s\r\nCache-Control: %s\r\n"
+                           "X-Content-Type-Options: nosniff\r\n%s%s\r\n",
+                           date, etag, cache_control, conn_hdr, extra)
+                : snprintf(c->resp_head, sizeof c->resp_head,
+                           "HTTP/1.1 304 Not Modified\r\nDate: %s\r\nCache-Control: %s\r\n"
+                           "X-Content-Type-Options: nosniff\r\n%s%s\r\n",
+                           date, cache_control, conn_hdr, extra);
     c->resp_head_len = (n > 0 && (size_t)n < sizeof c->resp_head) ? (size_t)n : 0;
     c->resp_body = NULL;
     c->resp_owned_body = NULL;
     c->resp_body_len = 0;
     c->resp_keep_alive = c->keep_alive;
+    c->resp_status = 304;
+    c->resp_bytes = 0u;
     c->outcome = c->resp_head_len > 0 ? OUTCOME_WRITE_RESP : OUTCOME_CLOSE_NOW;
 }
 
@@ -1437,6 +2089,8 @@ static void set_resp_200(struct conn *c, const struct server_ctx *s, const char 
         c->resp_body = NULL;
         c->resp_owned_body = NULL;
         c->resp_body_len = 0;
+        c->resp_status = 500;
+        c->resp_bytes = 0u;
         c->outcome = OUTCOME_CLOSE_NOW;
         return;
     }
@@ -1446,12 +2100,15 @@ static void set_resp_200(struct conn *c, const struct server_ctx *s, const char 
         c->resp_body = NULL;
         c->resp_owned_body = NULL;
         c->resp_body_len = 0;
+        c->resp_bytes = 0u;
     } else {
         c->resp_body = body;
         c->resp_owned_body = owned_body;
         c->resp_body_len = size;
+        c->resp_bytes = (uint64_t)size;
     }
     c->resp_keep_alive = c->keep_alive;
+    c->resp_status = 200;
     c->outcome = OUTCOME_WRITE_RESP;
 }
 
@@ -1478,101 +2135,166 @@ static void set_resp_json(struct conn *c, struct server_ctx *s, struct text *t, 
 static void run_api_request(struct server_ctx *s, struct conn *c)
 {
     tilefile_clear_error();
+    tilefile_explain_reset();
+    c->etag_verified = 0;
+    c->worker_corrupt = 0;
+    c->worker_png_encoded = 0;
+    c->export_abort = EXPORT_ABORT_NONE;
+    memset(&c->worker_ex, 0, sizeof c->worker_ex);
+
     const char *hdrs = c->buf + c->headers_off;
     size_t hlen = c->headers_len;
     const struct route *r = &c->route;
 
+    if (r->dataset != NULL && c->ds_idx < s->count) {
+        uint64_t pid = atomic_exchange_explicit(&s->ds[c->ds_idx].purge_ds_id, 0u, memory_order_acq_rel);
+        if (pid != 0u)
+            tilefile_purge_cache_id(&r->dataset->file, pid);
+        if ((r->kind == ROUTE_TILE || r->kind == ROUTE_COUNT) &&
+            atomic_load_explicit(&s->ds[c->ds_idx].need_hdr_check, memory_order_acquire) != 0) {
+            if (tilefile_verify_open_header(&r->dataset->file) != 0) {
+                c->worker_corrupt = 1;
+                set_resp_error(c, s, 500, "corrupt dataset");
+                tilefile_explain_get(&c->worker_ex);
+                return;
+            }
+            atomic_store_explicit(&s->ds[c->ds_idx].need_hdr_check, 0, memory_order_release);
+        }
+    }
+
     switch (r->kind) {
     case ROUTE_FILE: {
-        static const char csp[] =
-            "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; "
-            "img-src 'self' data: blob: https://tile.openstreetmap.org; connect-src 'self'; base-uri 'none'; "
-            "form-action 'none'; frame-ancestors 'none'\r\n";
         size_t idx = (size_t)(r->file - www_files);
         const char *etag = s->www_etags[idx];
         if (headers_match_etag(hdrs, hlen, etag)) {
-            set_resp_304(c, s, etag, "private, no-cache", csp);
+            set_resp_304(c, s, etag, "private, no-cache", WWW_CSP);
         } else {
             char extra[512];
-            snprintf(extra, sizeof extra, "ETag: %s\r\nCache-Control: private, no-cache\r\n%s", etag, csp);
+            snprintf(extra, sizeof extra, "ETag: %s\r\nCache-Control: private, no-cache\r\n%s", etag, WWW_CSP);
             set_resp_200(c, s, r->file->type, extra, r->file->data, NULL, r->file->size);
         }
-        return;
+        break;
     }
     case ROUTE_DATASETS: {
-        struct text t = {NULL, 0, 0, 0};
-        add(&t, "{\"datasets\":[");
-        for (size_t i = 0; i < s->count; i++) {
-            add(&t, i > 0 ? "," : "");
-            add_dataset(&t, &s->datasets[i]);
+        const char *etag = s->datasets_etag;
+        if (headers_match_etag(hdrs, hlen, etag)) {
+            set_resp_304(c, s, etag, "private, no-cache", "");
+        } else {
+            char extra[128];
+            snprintf(extra, sizeof extra, "ETag: %s\r\nCache-Control: private, no-cache\r\n", etag);
+            set_resp_200(c, s, "application/json", extra, (const unsigned char *)s->datasets_json, NULL,
+                         s->datasets_json_len);
         }
-        add(&t, "]}\n");
-        set_resp_json(c, s, &t, hdrs, hlen);
-        return;
+        break;
     }
     case ROUTE_DATASET: {
-        struct text t = {NULL, 0, 0, 0};
-        add_dataset(&t, r->dataset);
-        add(&t, "\n");
-        set_resp_json(c, s, &t, hdrs, hlen);
-        return;
+        size_t di = (size_t)(r->dataset - s->datasets);
+        const char *etag = s->ds[di].json_etag;
+        if (headers_match_etag(hdrs, hlen, etag)) {
+            set_resp_304(c, s, etag, "private, no-cache", "");
+        } else {
+            char extra[128];
+            snprintf(extra, sizeof extra, "ETag: %s\r\nCache-Control: private, no-cache\r\n", etag);
+            set_resp_200(c, s, "application/json", extra, (const unsigned char *)s->ds[di].json, NULL,
+                         s->ds[di].json_len);
+        }
+        break;
     }
     case ROUTE_TILE: {
+        if (c->has_pre_etag && headers_match_etag(hdrs, hlen, c->req_etag)) {
+            /* Worker-side pre-render ETag match (unverified tile, wildcard *, or post-ctime/mutation):
+             * verify every underlying superblock/pyramid/WM CRC-32 cleanly with ZERO PNG encoding. */
+            int owned = 0;
+            uint64_t *counts = tilefile_counts_acquire(&owned);
+            uint64_t points = 0;
+            int vrc = counts == NULL ? -2
+                      : r->has_time  ? tilefile_tile_counts_time(&r->dataset->file, r->zoom, r->x, r->y, r->t0, r->t1,
+                                                                 counts, &points)
+                                     : tilefile_tile_counts_v2(&r->dataset->file, r->zoom, r->x, r->y, counts, &points);
+            tilefile_counts_release(counts, owned);
+            if (vrc != 0) {
+                if (vrc == -3)
+                    c->worker_corrupt = 1;
+                set_resp_error(c, s, vrc == -1 ? 404 : 500,
+                               vrc == -1   ? "no such tile"
+                               : vrc == -2 ? "out of memory"
+                               : vrc == -4 ? "read error"
+                                           : "corrupt dataset");
+                break;
+            }
+            c->etag_verified = 1;
+            set_resp_304(c, s, c->req_etag, "private, no-cache", "");
+            break;
+        }
         unsigned char *png = NULL;
         size_t size = 0;
         uint64_t points = 0;
         int rrc = r->has_time ? render_tile_time(&r->dataset->file, r->zoom, r->x, r->y, r->t0, r->t1, &png, &size, &points)
                               : render_tile(&r->dataset->file, r->zoom, r->x, r->y, &png, &size, &points);
         if (rrc != RENDER_OK) {
+            if (rrc == RENDER_DATA_ERROR)
+                c->worker_corrupt = 1;
             set_resp_error(c, s, rrc == RENDER_BAD_TILE ? 404 : 500,
                            rrc == RENDER_BAD_TILE    ? "no such tile"
                            : rrc == RENDER_NO_MEMORY ? "out of memory"
                            : rrc == RENDER_IO_ERROR  ? "read error"
                                                      : "corrupt dataset");
-            return;
+            break;
         }
-        char etag[SERVER_ETAG_SIZE];
-        server_etag_compute(png, size, 1, points, etag);
+        c->worker_png_encoded = 1;
+        char etag_buf[SERVER_ETAG_SIZE];
+        const char *etag;
+        if (c->has_pre_etag) {
+            etag = c->req_etag;
+            c->etag_verified = 1;
+        } else {
+            server_etag_compute(png, size, 1, points, etag_buf);
+            etag = etag_buf;
+        }
         if (headers_match_etag(hdrs, hlen, etag)) {
             free(png);
             set_resp_304(c, s, etag, "private, no-cache", "");
-            return;
+            break;
         }
         char extra[160];
         snprintf(extra, sizeof extra, "X-Points: %" PRIu64 "\r\nETag: %s\r\nCache-Control: private, no-cache\r\n",
                  points, etag);
         set_resp_200(c, s, "image/png", extra, png, png, size);
-        return;
+        break;
     }
     case ROUTE_COUNT: {
         uint64_t found = 0;
         int arc = r->has_time ? area_count_checked_time(&r->dataset->file, &r->box, r->t0, r->t1, &found, NULL)
                               : area_count_checked(&r->dataset->file, &r->box, &found, NULL);
         if (arc != AREA_OK) {
+            if (arc == AREA_DATA_ERROR)
+                c->worker_corrupt = 1;
             set_resp_error(c, s, 500,
                            arc == AREA_NO_MEMORY  ? "out of memory"
                            : arc == AREA_IO_ERROR ? "read error"
                                                   : "corrupt dataset");
-            return;
+            break;
         }
         struct text t = {NULL, 0, 0, 0};
         add(&t, "{\"id\":\"%s\",\"count\":%" PRIu64 "}\n", r->dataset->id, found);
         set_resp_json(c, s, &t, hdrs, hlen);
-        return;
+        break;
     }
     case ROUTE_BAD_REQUEST:
         set_resp_error(c, s, 400, r->message);
-        return;
+        break;
     case ROUTE_BAD_METHOD:
         set_resp_error(c, s, 405, r->message);
-        return;
+        break;
     case ROUTE_NOT_FOUND:
         set_resp_error(c, s, 404, r->message);
-        return;
+        break;
     case ROUTE_EXPORT:
+    case ROUTE_METRICS:
         set_resp_error(c, s, 500, "internal dispatch error");
-        return;
+        break;
     }
+    tilefile_explain_get(&c->worker_ex);
 }
 
 static void *api_worker_main(void *arg)
@@ -1596,6 +2318,7 @@ static void *export_worker_main(void *arg)
         struct conn *c = queue_pop_wait(&s->export_q);
         if (c == NULL)
             break;
+        tilefile_explain_reset();
         struct client cl = {
             .fd = c->fd,
             .body = !c->is_head,
@@ -1603,7 +2326,21 @@ static void *export_worker_main(void *arg)
             .idle = 0,
             .write_deadline = seconds_from_now(6 * s->timeout),
         };
-        int rc = export_csv(&s->log_q, &cl, &c->route, c->buf + c->headers_off, c->headers_len, s->timeout);
+        int status = 500, corrupt = 0;
+        enum export_abort_kind abort_k = EXPORT_ABORT_NONE;
+        const _Atomic int *ds_cor = c->ds_idx < s->count ? &s->ds[c->ds_idx].corrupt_latch : NULL;
+        const _Atomic int *ds_mut = c->ds_idx < s->count ? &s->ds[c->ds_idx].mutated_latch : NULL;
+        _Atomic uint64_t *ds_prg = c->ds_idx < s->count ? &s->ds[c->ds_idx].purge_ds_id : NULL;
+        _Atomic int *ds_hdr = c->ds_idx < s->count ? &s->ds[c->ds_idx].need_hdr_check : NULL;
+        int rc = export_csv(&s->log_q, &cl, &c->route, c->buf + c->headers_off, c->headers_len, s->timeout, ds_cor,
+                            ds_mut, ds_prg, ds_hdr, &status, &corrupt, &abort_k);
+        c->resp_status = status;
+        c->resp_bytes = cl.bytes_written;
+        c->worker_corrupt = corrupt;
+        c->worker_png_encoded = 0;
+        c->etag_verified = 0;
+        c->export_abort = abort_k;
+        tilefile_explain_get(&c->worker_ex);
         c->outcome = rc == 0 ? OUTCOME_LINGER : OUTCOME_CLOSE_NOW;
         (void)queue_push(&s->ret_q, c, 0);
         wake_reactor(s);
@@ -1611,7 +2348,184 @@ static void *export_worker_main(void *arg)
     return NULL;
 }
 
-/* ---- Reactor helpers (called exclusively from server_run's main thread) ---- */
+/* ---- Reactor helpers (called exclusively from server_run_opts's main thread) ---- */
+
+static enum metric_route metric_route_of(enum route_kind k)
+{
+    switch (k) {
+    case ROUTE_FILE:
+        return MROUTE_FILE;
+    case ROUTE_DATASETS:
+        return MROUTE_DATASETS;
+    case ROUTE_DATASET:
+        return MROUTE_DATASET;
+    case ROUTE_TILE:
+        return MROUTE_TILE;
+    case ROUTE_COUNT:
+        return MROUTE_COUNT;
+    case ROUTE_EXPORT:
+        return MROUTE_EXPORT;
+    case ROUTE_METRICS:
+        return MROUTE_METRICS;
+    case ROUTE_NOT_FOUND:
+    case ROUTE_BAD_REQUEST:
+    case ROUTE_BAD_METHOD:
+        return MROUTE_ERROR;
+    }
+    return MROUTE_ERROR;
+}
+
+static enum metric_code metric_code_of(int status)
+{
+    switch (status) {
+    case 200:
+        return MCODE_200;
+    case 304:
+        return MCODE_304;
+    case 400:
+        return MCODE_400;
+    case 403:
+        return MCODE_403;
+    case 404:
+        return MCODE_404;
+    case 405:
+        return MCODE_405;
+    case 408:
+        return MCODE_408;
+    case 414:
+        return MCODE_414;
+    case 431:
+        return MCODE_431;
+    case 503:
+        return MCODE_503;
+    default:
+        return MCODE_500;
+    }
+}
+
+static enum req_method classify_method_prefix(const char *buf, size_t len)
+{
+    if (len >= 4u && memcmp(buf, "GET ", 4u) == 0)
+        return RMETH_GET;
+    if (len >= 5u && memcmp(buf, "HEAD ", 5u) == 0)
+        return RMETH_HEAD;
+    return RMETH_OTHER;
+}
+
+static void reactor_record_completion(struct server_ctx *s, const struct conn *c, enum metric_route mr, int status,
+                                      uint64_t bytes, int is_inline)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    uint64_t dur_ns = (uint64_t)timespec_diff_ns(&c->req_start, &now);
+    enum metric_code mc = metric_code_of(status);
+    s->metrics.requests_total[mr][mc]++;
+    s->metrics.dur_sum_ns[mr] += dur_ns;
+    s->metrics.dur_count[mr]++;
+    for (size_t b = 0u; b < MBUCKET_N; b++) {
+        if (dur_ns <= MBUCKET_NS[b]) {
+            s->metrics.dur_buckets[mr][b]++;
+            break;
+        }
+    }
+    if (s->log_q.access_enabled) {
+        const char *ds_id = (c->route.dataset != NULL) ? c->route.dataset->id : "-";
+        log_access_event(&s->log_q, c->req_meth, MROUTE_NAMES[mr], ds_id, status, bytes, dur_ns / 1000u, is_inline);
+    }
+}
+
+static void reactor_flush_completion(struct server_ctx *s, struct conn *c, uint64_t wire_bytes)
+{
+    if (!c->completion_pending)
+        return;
+    c->completion_pending = 0;
+    reactor_record_completion(s, c, c->comp_mroute, c->comp_status, wire_bytes, c->comp_inline);
+}
+
+static int etag_cache_lookup(const struct server_ctx *s, size_t ds_idx, uint64_t gen, const struct route *r,
+                             uint64_t h1, uint64_t h2)
+{
+    if (s->etag_table == NULL || gen == 0u)
+        return 0;
+    uint32_t zf = ((uint32_t)r->zoom << 1u) | (r->has_time ? 1u : 0u);
+    int64_t t0 = r->has_time ? r->t0 : 0;
+    int64_t t1 = r->has_time ? r->t1 : 0;
+    size_t set = (size_t)((h1 ^ (h1 >> 32)) & (ETAG_CACHE_SETS - 1u));
+    for (size_t w = 0u; w < 2u; w++) {
+        const struct etag_slot *e = &s->etag_table[set][w];
+        if (e->gen == gen && e->h1 == h1 && e->h2 == h2 && e->ds_idx == (uint32_t)ds_idx && e->zoom_flags == zf &&
+            e->x == r->x && e->y == r->y && e->t0 == t0 && e->t1 == t1)
+            return 1;
+    }
+    return 0;
+}
+
+static void etag_cache_insert(struct server_ctx *s, size_t ds_idx, uint64_t gen, const struct route *r, uint64_t h1,
+                              uint64_t h2)
+{
+    if (s->etag_table == NULL || gen == 0u)
+        return;
+    uint32_t zf = ((uint32_t)r->zoom << 1u) | (r->has_time ? 1u : 0u);
+    int64_t t0 = r->has_time ? r->t0 : 0;
+    int64_t t1 = r->has_time ? r->t1 : 0;
+    size_t set = (size_t)((h1 ^ (h1 >> 32)) & (ETAG_CACHE_SETS - 1u));
+    size_t way = 2u;
+    for (size_t w = 0u; w < 2u; w++) {
+        const struct etag_slot *e = &s->etag_table[set][w];
+        if (e->gen == 0u || (e->ds_idx < s->count && e->gen != s->ds[e->ds_idx].gen) ||
+            (e->ds_idx == (uint32_t)ds_idx && e->zoom_flags == zf && e->x == r->x && e->y == r->y && e->t0 == t0 &&
+             e->t1 == t1)) {
+            way = w;
+            break;
+        }
+    }
+    if (way == 2u) {
+        way = s->etag_rr & 1u;
+        s->etag_rr ^= 1u;
+    }
+    s->etag_table[set][way] = (struct etag_slot){
+        .gen = gen,
+        .h1 = h1,
+        .h2 = h2,
+        .ds_idx = (uint32_t)ds_idx,
+        .zoom_flags = zf,
+        .x = r->x,
+        .y = r->y,
+        .t0 = t0,
+        .t1 = t1,
+    };
+}
+
+static void reactor_check_dataset_stat(struct server_ctx *s, size_t ds_idx)
+{
+    struct ds_state *ds = &s->ds[ds_idx];
+    if (!ds->is_v2)
+        return;
+    struct tilefile_stat_snap cur;
+    memset(&cur, 0, sizeof cur);
+    enum tilefile_stat_cmp sc = tilefile_check_stat_against(&s->datasets[ds_idx].file, &ds->last_stat, &cur);
+    if (sc == TILEFILE_STAT_MUTATED) {
+        if (!ds->mutated) {
+            ds->mutated = 1;
+            atomic_store_explicit(&ds->mutated_latch, 1, memory_order_release);
+            ds->gen++;
+            tilefile_set_bypass_cache(&s->datasets[ds_idx].file, 1);
+            atomic_store_explicit(&ds->purge_ds_id, tilefile_dataset_id(&s->datasets[ds_idx].file),
+                                  memory_order_release);
+        }
+    } else if (sc == TILEFILE_STAT_CTIME_ONLY) {
+        ds->last_stat = cur;
+        ds->gen++;
+        ds->ctime_gen = ds->gen;
+        /* Rotate cache epoch to a fresh dataset_id (and require on-disk 512B header revalidation on worker):
+         * stale pre-ctime blocks are unreachable and purged on worker (defeating write+utimes tampering),
+         * while healthy chmod/rename keeps the checked-data cache active under the new epoch! */
+        uint64_t old_id = tilefile_rotate_cache_epoch(&s->datasets[ds_idx].file);
+        if (old_id != 0u)
+            atomic_store_explicit(&ds->purge_ds_id, old_id, memory_order_release);
+        atomic_store_explicit(&ds->need_hdr_check, 1, memory_order_release);
+    }
+}
 
 static struct timespec ms_from_now(int ms)
 {
@@ -1635,40 +2549,19 @@ static int socket_has_error(int fd)
     return err != 0;
 }
 
-struct api_wait_list {
-    struct conn *items[SERVER_MAX_CONNECTIONS];
-    size_t count;
-};
-
-static int api_wait_add(struct api_wait_list *wl, struct conn *c)
+static int api_wait_add(struct server_api_queue *wl, struct conn *c)
 {
-    if (wl->count >= SERVER_MAX_CONNECTIONS)
-        return -1;
-    wl->items[wl->count++] = c;
-    return 0;
+    return server_apiq_push(wl, c, c->route.kind == ROUTE_COUNT);
 }
 
-static void api_wait_remove(struct api_wait_list *wl, struct conn *c)
+static void api_wait_remove(struct server_api_queue *wl, struct conn *c)
 {
-    for (size_t i = 0; i < wl->count; i++) {
-        if (wl->items[i] == c) {
-            for (size_t j = i + 1; j < wl->count; j++)
-                wl->items[j - 1] = wl->items[j];
-            wl->count--;
-            return;
-        }
-    }
+    server_apiq_remove(wl, c);
 }
 
-static struct conn *api_wait_pop_front(struct api_wait_list *wl)
+static struct conn *api_wait_pop_eligible(struct server_api_queue *wl, int allow_count)
 {
-    if (wl->count == 0)
-        return NULL;
-    struct conn *c = wl->items[0];
-    for (size_t j = 1; j < wl->count; j++)
-        wl->items[j - 1] = wl->items[j];
-    wl->count--;
-    return c;
+    return (struct conn *)server_apiq_pop(wl, allow_count);
 }
 
 struct export_wait_list {
@@ -1707,6 +2600,124 @@ static struct conn *export_wait_pop_front(struct export_wait_list *wl)
     return c;
 }
 
+static void format_metrics_body(const struct server_ctx *s, size_t active_conns, size_t running_api,
+                                size_t running_counts, size_t running_exports, const struct server_api_queue *api_wait,
+                                const struct export_wait_list *export_wait, struct text *t)
+{
+    add(t, "# HELP gpstiles_http_requests_total Total HTTP responses by route and status code.\n");
+    add(t, "# TYPE gpstiles_http_requests_total counter\n");
+    for (size_t r = 0u; r < MROUTE_N; r++) {
+        for (size_t c = 0u; c < MCODE_N; c++) {
+            uint64_t v = s->metrics.requests_total[r][c];
+            int baseline = (r != MROUTE_ERROR && c == MCODE_200) || (r == MROUTE_TILE && c == MCODE_304);
+            if (v > 0u || baseline)
+                add(t, "gpstiles_http_requests_total{route=\"%s\",code=\"%s\"} %" PRIu64 "\n", MROUTE_NAMES[r],
+                    MCODE_NAMES[c], v);
+        }
+    }
+
+    add(t, "# HELP gpstiles_http_request_duration_seconds Request handling duration in seconds by route.\n");
+    add(t, "# TYPE gpstiles_http_request_duration_seconds histogram\n");
+    for (size_t r = 0u; r < MROUTE_N; r++) {
+        uint64_t total = s->metrics.dur_count[r];
+        uint64_t cum = 0u;
+        for (size_t b = 0u; b < MBUCKET_N; b++) {
+            cum += s->metrics.dur_buckets[r][b];
+            add(t, "gpstiles_http_request_duration_seconds_bucket{route=\"%s\",le=\"%s\"} %" PRIu64 "\n",
+                MROUTE_NAMES[r], MBUCKET_LE[b], cum);
+        }
+        add(t, "gpstiles_http_request_duration_seconds_bucket{route=\"%s\",le=\"+Inf\"} %" PRIu64 "\n",
+            MROUTE_NAMES[r], total);
+        add(t, "gpstiles_http_request_duration_seconds_sum{route=\"%s\"} %.6f\n", MROUTE_NAMES[r],
+            (double)s->metrics.dur_sum_ns[r] / 1e9);
+        add(t, "gpstiles_http_request_duration_seconds_count{route=\"%s\"} %" PRIu64 "\n", MROUTE_NAMES[r], total);
+    }
+
+    add(t, "# HELP gpstiles_tile_304_inline_total Total tile 304 responses served inline on the reactor.\n");
+    add(t, "# TYPE gpstiles_tile_304_inline_total counter\n");
+    add(t, "gpstiles_tile_304_inline_total %" PRIu64 "\n", s->metrics.tile_304_inline_total);
+
+    add(t, "# HELP gpstiles_tile_304_bypass_total Total conditional tile requests bypassed from inline 304.\n");
+    add(t, "# TYPE gpstiles_tile_304_bypass_total counter\n");
+    for (size_t i = 0u; i < BYPASS_N; i++)
+        add(t, "gpstiles_tile_304_bypass_total{reason=\"%s\"} %" PRIu64 "\n", MBYPASS_NAMES[i],
+            s->metrics.tile_304_bypass_total[i]);
+
+    uint64_t png_now = tilefile_total_png_encodes();
+    uint64_t png_enc = png_now >= s->base_png_encodes ? png_now - s->base_png_encodes : 0u;
+    add(t, "# HELP gpstiles_png_encodes_total Total PNG tile encodes executed by the server.\n");
+    add(t, "# TYPE gpstiles_png_encodes_total counter\n");
+    add(t, "gpstiles_png_encodes_total %" PRIu64 "\n", png_enc);
+
+    uint64_t rd_now = tilefile_total_chunk_reads();
+    uint64_t rd_cnt = rd_now >= s->base_chunk_reads ? rd_now - s->base_chunk_reads : 0u;
+    add(t, "# HELP gpstiles_chunk_reads_total Total disk block or chunk reads performed by the server.\n");
+    add(t, "# TYPE gpstiles_chunk_reads_total counter\n");
+    add(t, "gpstiles_chunk_reads_total %" PRIu64 "\n", rd_cnt);
+
+    add(t, "# HELP gpstiles_connections_active Current number of active client connections.\n");
+    add(t, "# TYPE gpstiles_connections_active gauge\n");
+    add(t, "gpstiles_connections_active %zu\n", active_conns);
+
+    size_t non_count_busy = running_api >= running_counts ? running_api - running_counts : 0u;
+    add(t, "# HELP gpstiles_workers_busy Current number of busy worker slots by disjoint pool.\n");
+    add(t, "# TYPE gpstiles_workers_busy gauge\n");
+    add(t, "gpstiles_workers_busy{pool=\"api\"} %zu\n", non_count_busy);
+    add(t, "gpstiles_workers_busy{pool=\"count\"} %zu\n", running_counts);
+    add(t, "gpstiles_workers_busy{pool=\"export\"} %zu\n", running_exports);
+
+    size_t non_count_wait = api_wait->count >= api_wait->waiting_counts ? api_wait->count - api_wait->waiting_counts : 0u;
+    add(t, "# HELP gpstiles_queue_depth Current number of queued connections waiting for workers.\n");
+    add(t, "# TYPE gpstiles_queue_depth gauge\n");
+    add(t, "gpstiles_queue_depth{queue=\"api\"} %zu\n", non_count_wait);
+    add(t, "gpstiles_queue_depth{queue=\"count\"} %zu\n", api_wait->waiting_counts);
+    add(t, "gpstiles_queue_depth{queue=\"export\"} %zu\n", export_wait->count);
+
+    add(t, "# HELP gpstiles_dataset_corrupt Dataset corruption latch state (1 if corruption detected, else 0).\n");
+    add(t, "# TYPE gpstiles_dataset_corrupt gauge\n");
+    for (size_t i = 0u; i < s->count; i++)
+        add(t, "gpstiles_dataset_corrupt{dataset=\"%s\"} %d\n", s->datasets[i].id, s->ds[i].corrupt ? 1 : 0);
+
+    add(t, "# HELP gpstiles_dataset_mutated Dataset on-disk mutation latch state (1 if dev/ino/size/mtime changed, else 0).\n");
+    add(t, "# TYPE gpstiles_dataset_mutated gauge\n");
+    for (size_t i = 0u; i < s->count; i++)
+        add(t, "gpstiles_dataset_mutated{dataset=\"%s\"} %d\n", s->datasets[i].id, s->ds[i].mutated ? 1 : 0);
+
+    add(t, "# HELP gpstiles_export_aborts_total Total aborted CSV exports by reason.\n");
+    add(t, "# TYPE gpstiles_export_aborts_total counter\n");
+    add(t, "gpstiles_export_aborts_total{reason=\"slow_client\"} %" PRIu64 "\n", s->metrics.export_aborts_slow);
+    add(t, "gpstiles_export_aborts_total{reason=\"error\"} %" PRIu64 "\n", s->metrics.export_aborts_err);
+
+    struct blkcache_stats cs;
+    blkcache_stats_snapshot(s->cache, &cs);
+    add(t, "# HELP gpstiles_cache_used_bytes Current bytes occupied in the checked-data block cache.\n");
+    add(t, "# TYPE gpstiles_cache_used_bytes gauge\n");
+    add(t, "gpstiles_cache_used_bytes %" PRIu64 "\n", cs.used_bytes);
+
+    add(t, "# HELP gpstiles_cache_capacity_bytes Configured capacity of the checked-data block cache in bytes.\n");
+    add(t, "# TYPE gpstiles_cache_capacity_bytes gauge\n");
+    add(t, "gpstiles_cache_capacity_bytes %" PRIu64 "\n", cs.capacity_bytes);
+
+    add(t, "# HELP gpstiles_cache_entries Current number of cached blocks in the checked-data block cache.\n");
+    add(t, "# TYPE gpstiles_cache_entries gauge\n");
+    add(t, "gpstiles_cache_entries %" PRIu64 "\n", cs.entries);
+
+    add(t, "# HELP gpstiles_cache_hits_total Total checked-data block cache hits.\n");
+    add(t, "# TYPE gpstiles_cache_hits_total counter\n");
+    add(t, "gpstiles_cache_hits_total %" PRIu64 "\n", cs.hits);
+
+    add(t, "# HELP gpstiles_cache_misses_total Total checked-data block cache misses.\n");
+    add(t, "# TYPE gpstiles_cache_misses_total counter\n");
+    add(t, "gpstiles_cache_misses_total %" PRIu64 "\n", cs.misses);
+
+    uint64_t err_drop = atomic_load_explicit(&s->log_q.err_dropped_total, memory_order_relaxed);
+    uint64_t acc_drop = atomic_load_explicit(&s->log_q.access_dropped_total, memory_order_relaxed);
+    add(t, "# HELP gpstiles_log_dropped_total Total log lines dropped due to full async stderr ring.\n");
+    add(t, "# TYPE gpstiles_log_dropped_total counter\n");
+    add(t, "gpstiles_log_dropped_total{stream=\"error\"} %" PRIu64 "\n", err_drop);
+    add(t, "gpstiles_log_dropped_total{stream=\"access\"} %" PRIu64 "\n", acc_drop);
+}
+
 static void reactor_free_resp(struct conn *c)
 {
     free(c->resp_owned_body);
@@ -1718,8 +2729,13 @@ static void reactor_free_resp(struct conn *c)
     c->resp_body_sent = 0;
 }
 
-static void reactor_close_conn(struct conn *c, size_t *active_conns)
+static void reactor_close_conn(struct server_ctx *s, struct conn *c, size_t *active_conns)
 {
+    if (c->completion_pending) {
+        uint64_t wb = c->state == CONN_WRITING_ERR ? (uint64_t)c->err_sent
+                                                   : (uint64_t)(c->resp_head_sent + c->resp_body_sent);
+        reactor_flush_completion(s, c, wb);
+    }
     reactor_free_resp(c);
     if (c->fd >= 0) {
         close(c->fd);
@@ -1732,21 +2748,33 @@ static void reactor_close_conn(struct conn *c, size_t *active_conns)
     c->skipped_leading_crlf = 0;
     c->req_count = 0;
     c->was_export = 0;
+    c->was_count = 0;
+    c->has_pre_etag = 0;
+    c->pipelined_pending = 0;
+    c->completion_pending = 0;
     c->linger_dropped = 0;
     c->read_closed = 0;
     (*active_conns)--;
 }
 
-static void reactor_start_linger(struct conn *c, size_t *active_conns)
+static void reactor_start_linger(struct server_ctx *s, struct conn *c, size_t *active_conns)
 {
     reactor_free_resp(c);
     if (shutdown(c->fd, SHUT_WR) != 0) {
-        reactor_close_conn(c, active_conns);
+        reactor_close_conn(s, c, active_conns);
         return;
     }
     c->state = CONN_LINGER;
     c->linger_dropped = 0;
     c->deadline = seconds_from_now(1);
+}
+
+static void reactor_arm_completion(struct conn *c, enum metric_route mr, int status, int is_inline)
+{
+    c->completion_pending = 1;
+    c->comp_mroute = mr;
+    c->comp_status = status;
+    c->comp_inline = is_inline;
 }
 
 static void reactor_start_error(struct server_ctx *s, struct conn *c, int status, const char *message, int send_body,
@@ -1758,12 +2786,80 @@ static void reactor_start_error(struct server_ctx *s, struct conn *c, int status
     c->err_len = format_error_response(c->err_buf, sizeof c->err_buf, status, message, send_body, 0, 0, 0);
     c->err_sent = 0;
     c->linger_after_err = linger;
+    reactor_arm_completion(c, metric_route_of(c->route.kind), status, 1);
     if (c->err_len == 0) {
-        reactor_close_conn(c, active_conns);
+        reactor_close_conn(s, c, active_conns);
         return;
     }
     c->state = CONN_WRITING_ERR;
     c->deadline = seconds_from_now(timeout < 2 ? timeout : 2);
+}
+
+/* Writes as much of CONN_WRITING_RESP as possible non-blockingly via writev().
+ * Returns 1 if the response finished on a keep-alive connection with pipelined bytes already buffered
+ * (so the caller should continue dispatching iteratively without recursion), 0 otherwise. */
+static int reactor_write_resp_step(struct server_ctx *s, struct conn *c, size_t *active_conns)
+{
+    struct iovec iov[2];
+    int iovcnt = 0;
+    if (c->resp_head_sent < c->resp_head_len) {
+        iov[iovcnt].iov_base = c->resp_head + c->resp_head_sent;
+        iov[iovcnt].iov_len = c->resp_head_len - c->resp_head_sent;
+        iovcnt++;
+    }
+    if (c->resp_body_sent < c->resp_body_len) {
+        iov[iovcnt].iov_base = (void *)(uintptr_t)(c->resp_body + c->resp_body_sent);
+        iov[iovcnt].iov_len = c->resp_body_len - c->resp_body_sent;
+        iovcnt++;
+    }
+    ssize_t sent = iovcnt > 0 ? writev(c->fd, iov, iovcnt) : 0;
+    if (sent < 0) {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+            return 0;
+        reactor_close_conn(s, c, active_conns);
+        return 0;
+    }
+    if (sent == 0 && iovcnt > 0) {
+        reactor_close_conn(s, c, active_conns);
+        return 0;
+    }
+    size_t n = (size_t)sent;
+    size_t head_rem = c->resp_head_len - c->resp_head_sent;
+    if (n <= head_rem) {
+        c->resp_head_sent += n;
+    } else {
+        c->resp_head_sent = c->resp_head_len;
+        c->resp_body_sent += (n - head_rem);
+    }
+    if (c->resp_head_sent >= c->resp_head_len && c->resp_body_sent >= c->resp_body_len) {
+        reactor_flush_completion(s, c, (uint64_t)(c->resp_head_sent + c->resp_body_sent));
+        int keep = c->resp_keep_alive;
+        reactor_free_resp(c);
+        if (keep) {
+            size_t rem = c->used - c->head_len;
+            if (rem > 0)
+                memmove(c->buf, c->buf + c->head_len, rem);
+            c->used = rem;
+            c->scan_pos = 0;
+            c->head_len = 0;
+            c->skipped_leading_crlf = 0;
+            c->req_count++;
+            if (c->used > 0) {
+                c->state = CONN_READING;
+                c->deadline = seconds_from_now(s->timeout);
+                return 1; /* iterative pipelined re-dispatch */
+            }
+            if (c->read_closed) {
+                reactor_close_conn(s, c, active_conns);
+                return 0;
+            }
+            c->state = CONN_IDLE;
+            c->deadline = seconds_from_now(s->idle_timeout);
+            return 0;
+        }
+        reactor_start_linger(s, c, active_conns);
+    }
+    return 0;
 }
 
 /* Finds the byte offset right after the first "\r\n\r\n" in buf[start..used), or 0 if not complete yet. */
@@ -1787,12 +2883,15 @@ static int has_crlf(const char *buf, size_t used)
     return 0;
 }
 
-/* Inspects newly arrived bytes in CONN_READING in O(new bytes) time. Dispatches complete requests to the
- * API pool (or reactor-polled CONN_API_WAIT), the Export pool (or CONN_EXPORT_WAIT), or CONN_WRITING_ERR. */
+/* Inspects newly arrived bytes in CONN_READING in O(new bytes) time. Handles reactor-inline routes
+ * (/metrics and verified non-wildcard 304s), otherwise dispatches to API / Export worker pools.
+ * Sets *inline_ready = 1 when c enters CONN_WRITING_RESP inline so the caller can optimistically flush. */
 static void reactor_try_dispatch(struct server_ctx *s, struct conn *c, size_t *active_conns, size_t *running_api,
-                                 struct api_wait_list *api_wait, size_t *running_exports,
-                                 struct export_wait_list *export_wait)
+                                 size_t *running_counts, struct server_api_queue *api_wait, size_t *running_exports,
+                                 struct export_wait_list *export_wait, int *inline_ready)
 {
+    *inline_ready = 0;
+    c->pipelined_pending = 0;
     /* RFC 9112 §2.2: ignore at most one leading CRLF before the request line, even if split across reads. */
     if (!c->skipped_leading_crlf && c->used >= 2) {
         c->skipped_leading_crlf = 1;
@@ -1808,22 +2907,31 @@ static void reactor_try_dispatch(struct server_ctx *s, struct conn *c, size_t *a
     size_t hlen = find_head_end_from(c->buf, search_from, c->used);
     if (hlen == 0) {
         if (c->used > c->scan_pos && memchr(c->buf + c->scan_pos, '\0', c->used - c->scan_pos) != NULL) {
-            int send_body = !(c->used >= 5 && memcmp(c->buf, "HEAD ", 5) == 0);
-            reactor_start_error(s, c, 400, "bad request", send_body, 1, s->timeout, active_conns);
+            clock_gettime(CLOCK_MONOTONIC, &c->req_start);
+            c->req_meth = classify_method_prefix(c->buf, c->used);
+            c->is_head = (c->req_meth == RMETH_HEAD);
+            c->route = error_route(ROUTE_BAD_REQUEST, "bad request");
+            reactor_start_error(s, c, 400, "bad request", !c->is_head, 1, s->timeout, active_conns);
             return;
         }
         c->scan_pos = c->used;
         if (c->used == SERVER_MAX_REQUEST) {
-            int send_body = !(c->used >= 5 && memcmp(c->buf, "HEAD ", 5) == 0);
+            clock_gettime(CLOCK_MONOTONIC, &c->req_start);
+            c->req_meth = classify_method_prefix(c->buf, c->used);
+            c->is_head = (c->req_meth == RMETH_HEAD);
+            c->route = error_route(ROUTE_BAD_REQUEST, "too large");
             int has_line = has_crlf(c->buf, c->used);
             reactor_start_error(s, c, has_line ? 431 : 414,
-                                has_line ? "request headers too large" : "request line too long", send_body, 1,
+                                has_line ? "request headers too large" : "request line too long", !c->is_head, 1,
                                 s->timeout, active_conns);
         }
         return;
     }
 
-    c->is_head = (hlen >= 5 && memcmp(c->buf, "HEAD ", 5) == 0);
+    clock_gettime(CLOCK_MONOTONIC, &c->req_start);
+    c->req_meth = classify_method_prefix(c->buf, hlen);
+    c->is_head = (c->req_meth == RMETH_HEAD);
+    c->route = error_route(ROUTE_BAD_REQUEST, "bad request");
     if (hlen > c->scan_pos && memchr(c->buf + c->scan_pos, '\0', hlen - c->scan_pos) != NULL) {
         reactor_start_error(s, c, 400, "bad request", !c->is_head, 1, s->timeout, active_conns);
         return;
@@ -1835,6 +2943,8 @@ static void reactor_try_dispatch(struct server_ctx *s, struct conn *c, size_t *a
         reactor_start_error(s, c, 400, bad, !c->is_head, 1, s->timeout, active_conns);
         return;
     }
+    c->req_meth = strcmp(req.method, "GET") == 0 ? RMETH_GET : strcmp(req.method, "HEAD") == 0 ? RMETH_HEAD : RMETH_OTHER;
+    c->is_head = (c->req_meth == RMETH_HEAD);
     if (req.host != NULL && !safe_host(req.host, req.host_length)) {
         reactor_start_error(s, c, 403, "this server only answers requests for localhost or an IP address", !c->is_head,
                             1, s->timeout, active_conns);
@@ -1842,11 +2952,13 @@ static void reactor_try_dispatch(struct server_ctx *s, struct conn *c, size_t *a
     }
 
     struct route r = server_route(req.method, req.target, s->datasets, s->count);
+    c->route = r;
     if (r.kind == ROUTE_BAD_METHOD) {
         reactor_start_error(s, c, 405, r.message, !c->is_head, 1, s->timeout, active_conns);
         return;
     }
     if (req.has_body) {
+        c->route = error_route(ROUTE_BAD_REQUEST, "request body not supported");
         reactor_start_error(s, c, 400, "request body not supported", !c->is_head, 1, s->timeout, active_conns);
         return;
     }
@@ -1863,7 +2975,119 @@ static void reactor_try_dispatch(struct server_ctx *s, struct conn *c, size_t *a
     c->headers_off = (size_t)(req.headers - c->buf);
     c->headers_len = req.headers_len;
     c->http11 = req.http11;
-    c->route = r;
+    c->keep_alive = keep;
+    c->was_export = 0;
+    c->was_count = 0;
+    c->has_pre_etag = 0;
+
+    const char *hdrs = c->buf + c->headers_off;
+    size_t hdrs_len = c->headers_len;
+
+    /* 1. Reactor-inline Prometheus /metrics (never queued behind API or export workers). */
+    if (r.kind == ROUTE_METRICS) {
+        if (headers_match_etag(hdrs, hdrs_len, NULL)) {
+            set_resp_304(c, s, NULL, "no-store", "");
+        } else {
+            struct text t = {NULL, 0, 0, 0};
+            format_metrics_body(s, *active_conns, *running_api, *running_counts, *running_exports, api_wait,
+                                export_wait, &t);
+            if (t.failed) {
+                free(t.data);
+                set_resp_error(c, s, 500, "out of memory");
+            } else {
+                set_resp_200(c, s, "text/plain; version=0.0.4; charset=utf-8", "Cache-Control: no-store\r\n",
+                             (const unsigned char *)t.data, (unsigned char *)t.data, t.length);
+            }
+        }
+        reactor_arm_completion(c, MROUTE_METRICS, c->resp_status, 1);
+        if (c->outcome == OUTCOME_WRITE_RESP) {
+            c->resp_head_sent = 0;
+            c->resp_body_sent = 0;
+            c->state = CONN_WRITING_RESP;
+            c->deadline = seconds_from_now(6 * s->timeout);
+            *inline_ready = 1;
+        } else {
+            reactor_close_conn(s, c, active_conns);
+        }
+        return;
+    }
+
+    /* 2. Reactor-inline 304 for immutable embedded files & startup-precomputed dataset metadata. */
+    if (r.kind == ROUTE_FILE || r.kind == ROUTE_DATASETS || r.kind == ROUTE_DATASET) {
+        const char *etag = NULL;
+        const char *extra = "";
+        if (r.kind == ROUTE_FILE) {
+            size_t fi = (size_t)(r.file - www_files);
+            etag = s->www_etags[fi];
+            extra = WWW_CSP;
+        } else if (r.kind == ROUTE_DATASETS) {
+            etag = s->datasets_etag;
+        } else {
+            size_t di = (size_t)(r.dataset - s->datasets);
+            etag = s->ds[di].json_etag;
+        }
+        if (etag != NULL && !headers_match_etag(hdrs, hdrs_len, NULL) && headers_match_etag(hdrs, hdrs_len, etag)) {
+            set_resp_304(c, s, etag, "private, no-cache", extra);
+            reactor_arm_completion(c, metric_route_of(r.kind), c->resp_status, 1);
+            if (c->outcome == OUTCOME_WRITE_RESP) {
+                c->resp_head_sent = 0;
+                c->resp_body_sent = 0;
+                c->state = CONN_WRITING_RESP;
+                c->deadline = seconds_from_now(6 * s->timeout);
+                *inline_ready = 1;
+            } else {
+                reactor_close_conn(s, c, active_conns);
+            }
+            return;
+        }
+    }
+
+    /* 3. Per-request fstat() mutation check on every .gpt2 dataset request (TILE, COUNT, EXPORT). */
+    size_t ds_idx = 0u;
+    if (r.dataset != NULL) {
+        ds_idx = (size_t)(r.dataset - s->datasets);
+        c->ds_idx = ds_idx;
+        if (r.kind == ROUTE_TILE || r.kind == ROUTE_COUNT || r.kind == ROUTE_EXPORT)
+            reactor_check_dataset_stat(s, ds_idx);
+    }
+
+    /* 4. Pre-render strong ETag + reactor-inline 304 for verified .gpt2 tiles (0 preads, 0 PNG encodes). */
+    if (r.kind == ROUTE_TILE && s->ds[ds_idx].is_v2) {
+        struct ds_state *ds = &s->ds[ds_idx];
+        c->has_pre_etag = 1;
+        c->dispatch_gen = ds->gen;
+        server_tile_etag(r.dataset->id, ds->fp1, ds->fp2, s->render_fp1, s->render_fp2, r.zoom, r.x, r.y, r.has_time,
+                         r.t0, r.t1, c->req_etag, &c->etag_h1, &c->etag_h2);
+        if (headers_match_etag(hdrs, hdrs_len, NULL)) {
+            /* RFC 9110 wildcard '*': MUST run on worker path so corrupt files still return 500 + no-store. */
+            s->metrics.tile_304_bypass_total[BYPASS_WILDCARD]++;
+        } else if (headers_match_etag(hdrs, hdrs_len, c->req_etag)) {
+            if (ds->corrupt) {
+                s->metrics.tile_304_bypass_total[BYPASS_CORRUPT]++;
+            } else if (ds->mutated) {
+                s->metrics.tile_304_bypass_total[BYPASS_MUTATED]++;
+            } else if (!etag_cache_lookup(s, ds_idx, ds->gen, &r, c->etag_h1, c->etag_h2)) {
+                if (ds->ctime_gen == ds->gen)
+                    s->metrics.tile_304_bypass_total[BYPASS_CTIME]++;
+                else
+                    s->metrics.tile_304_bypass_total[BYPASS_UNVERIFIED]++;
+            } else {
+                s->metrics.tile_304_inline_total++;
+                set_resp_304(c, s, c->req_etag, "private, no-cache", "");
+                reactor_arm_completion(c, MROUTE_TILE, c->resp_status, 1);
+                if (c->outcome == OUTCOME_WRITE_RESP) {
+                    c->resp_head_sent = 0;
+                    c->resp_body_sent = 0;
+                    c->state = CONN_WRITING_RESP;
+                    c->deadline = seconds_from_now(6 * s->timeout);
+                    *inline_ready = 1;
+                } else {
+                    reactor_close_conn(s, c, active_conns);
+                }
+                return;
+            }
+        }
+    }
 
     if (r.kind == ROUTE_EXPORT) {
         c->keep_alive = 0;
@@ -1889,13 +3113,19 @@ static void reactor_try_dispatch(struct server_ctx *s, struct conn *c, size_t *a
         return;
     }
 
-    c->keep_alive = keep;
-    c->was_export = 0;
-    if (*running_api < SERVER_API_WORKERS) {
+    int is_count = (r.kind == ROUTE_COUNT);
+    int can_run = (*running_api < SERVER_API_WORKERS) && (!is_count || *running_counts < SERVER_MAX_COUNTS);
+    if (can_run) {
         c->state = CONN_IN_API;
+        c->was_count = is_count;
         (*running_api)++;
+        if (is_count)
+            (*running_counts)++;
         if (queue_push(&s->api_q, c, 1) != 0) {
             (*running_api)--;
+            if (is_count)
+                (*running_counts)--;
+            c->was_count = 0;
             reactor_start_error(s, c, 503, "server busy", !c->is_head, 1, s->timeout, active_conns);
         }
         return;
@@ -1906,23 +3136,61 @@ static void reactor_try_dispatch(struct server_ctx *s, struct conn *c, size_t *a
         c->deadline = seconds_from_now(6 * s->timeout);
         return;
     }
-    reactor_start_error(s, c, 503, "server busy", !c->is_head, 1, s->timeout, active_conns);
+    reactor_start_error(s, c, 503, is_count ? "too many concurrent counts" : "server busy", !c->is_head, 1, s->timeout,
+                        active_conns);
+}
+
+/* Iteratively dispatches and optimistically flushes up to 8 inline responses per reactor tick so
+ * one pipelining client cannot monopolize the reactor across other sockets. */
+static void reactor_drive_conn(struct server_ctx *s, struct conn *c, size_t *active_conns, size_t *running_api,
+                               size_t *running_counts, struct server_api_queue *api_wait, size_t *running_exports,
+                               struct export_wait_list *export_wait)
+{
+    for (unsigned iter = 0u; iter < 8u; iter++) {
+        int inline_ready = 0;
+        reactor_try_dispatch(s, c, active_conns, running_api, running_counts, api_wait, running_exports, export_wait,
+                             &inline_ready);
+        if (!inline_ready)
+            return;
+        if (!reactor_write_resp_step(s, c, active_conns))
+            return;
+    }
+    if (c->state == CONN_READING && c->used > 0u) {
+        if (find_head_end_from(c->buf, 0u, c->used) > 0u)
+            c->pipelined_pending = 1;
+        else if (c->read_closed) {
+            clock_gettime(CLOCK_MONOTONIC, &c->req_start);
+            c->req_meth = classify_method_prefix(c->buf, c->used);
+            c->is_head = (c->req_meth == RMETH_HEAD);
+            c->route = error_route(ROUTE_BAD_REQUEST, "request cut short");
+            reactor_start_error(s, c, 400, "request cut short", !c->is_head, 0, s->timeout, active_conns);
+        }
+    }
 }
 
 static void reactor_promote_api_waiters(struct server_ctx *s, size_t *active_conns, size_t *running_api,
-                                        struct api_wait_list *api_wait)
+                                        size_t *running_counts, struct server_api_queue *api_wait)
 {
     while (*running_api < SERVER_API_WORKERS && api_wait->count > 0) {
-        struct conn *w = api_wait_pop_front(api_wait);
+        struct conn *w = api_wait_pop_eligible(api_wait, *running_counts < SERVER_MAX_COUNTS);
+        if (w == NULL)
+            break;
         if (socket_has_error(w->fd)) {
-            reactor_close_conn(w, active_conns);
+            reactor_close_conn(s, w, active_conns);
             continue;
         }
+        int is_count = (w->route.kind == ROUTE_COUNT);
         w->was_export = 0;
+        w->was_count = is_count;
         w->state = CONN_IN_API;
         (*running_api)++;
+        if (is_count)
+            (*running_counts)++;
         if (queue_push(&s->api_q, w, 1) != 0) {
             (*running_api)--;
+            if (is_count)
+                (*running_counts)--;
+            w->was_count = 0;
             reactor_start_error(s, w, 503, "server busy", !w->is_head, 1, s->timeout, active_conns);
         }
     }
@@ -1934,7 +3202,7 @@ static void reactor_promote_export_waiters(struct server_ctx *s, size_t *active_
     while (*running_exports < SERVER_MAX_EXPORTS && export_wait->count > 0) {
         struct conn *w = export_wait_pop_front(export_wait);
         if (socket_has_error(w->fd)) {
-            reactor_close_conn(w, active_conns);
+            reactor_close_conn(s, w, active_conns);
             continue;
         }
         w->was_export = 1;
@@ -1973,8 +3241,32 @@ static size_t spawn_workers(pthread_t *threads, size_t n, void *(*fn)(void *), v
     return started;
 }
 
+static void server_ctx_free_precomputed(struct server_ctx *s)
+{
+    free(s->www_etags);
+    s->www_etags = NULL;
+    free(s->datasets_json);
+    s->datasets_json = NULL;
+    for (size_t i = 0u; i < s->count && i < SERVER_MAX_DATASETS; i++) {
+        free(s->ds[i].json);
+        s->ds[i].json = NULL;
+    }
+    free(s->etag_table);
+    s->etag_table = NULL;
+}
+
 int server_run(const char *host, unsigned port, unsigned timeout, const struct dataset *datasets, size_t count)
 {
+    return server_run_opts(host, port, timeout, datasets, count, NULL);
+}
+
+int server_run_opts(const char *host, unsigned port, unsigned timeout, const struct dataset *datasets, size_t count,
+                    const struct server_opts *opts)
+{
+    if (count > SERVER_MAX_DATASETS || (count > 0u && datasets == NULL)) {
+        fprintf(stderr, "gpstiles serve: dataset count %zu exceeds limit %d\n", count, SERVER_MAX_DATASETS);
+        return 2;
+    }
     struct sockaddr_in address;
     memset(&address, 0, sizeof address);
     address.sin_family = AF_INET;
@@ -1999,16 +3291,59 @@ int server_run(const char *host, unsigned port, unsigned timeout, const struct d
     memset(&s, 0, sizeof s);
     s.datasets = datasets;
     s.count = count;
+    s.cache = opts != NULL ? opts->cache : NULL;
     s.timeout = (int)timeout;
     s.idle_timeout = (int)(timeout < 2u ? timeout : 2u);
     s.wake_pipe[0] = s.wake_pipe[1] = -1;
+    int access_log = opts != NULL ? opts->access_log : 0;
 
     struct conn *conns = calloc(SERVER_MAX_CONNECTIONS, sizeof *conns);
     s.www_etags = calloc(www_file_count > 0 ? www_file_count : 1u, sizeof *s.www_etags);
-    if (conns == NULL || s.www_etags == NULL || pipe(s.wake_pipe) != 0 ||
+    s.etag_table = calloc(ETAG_CACHE_SETS, sizeof *s.etag_table);
+
+    int precomp_ok = (server_render_fingerprint(&s.render_fp1, &s.render_fp2) == 0);
+    s.base_png_encodes = tilefile_total_png_encodes();
+    s.base_chunk_reads = tilefile_total_chunk_reads();
+    if (precomp_ok) {
+        struct text td = {NULL, 0, 0, 0};
+        add(&td, "{\"datasets\":[");
+        for (size_t i = 0; i < count; i++) {
+            add(&td, i > 0 ? "," : "");
+            add_dataset(&td, &datasets[i]);
+        }
+        add(&td, "]}\n");
+        if (td.failed || td.data == NULL) {
+            free(td.data);
+            precomp_ok = 0;
+        } else {
+            s.datasets_json = td.data;
+            s.datasets_json_len = td.length;
+            server_etag_compute(s.datasets_json, s.datasets_json_len, 0, 0, s.datasets_etag);
+        }
+    }
+    for (size_t i = 0; i < count && precomp_ok; i++) {
+        struct ds_state *ds = &s.ds[i];
+        ds->gen = 1u;
+        ds->last_stat = datasets[i].file.open_stat;
+        if (tilefile_header_fingerprint(&datasets[i].file, &ds->fp1, &ds->fp2) == 0)
+            ds->is_v2 = 1;
+        struct text t1 = {NULL, 0, 0, 0};
+        add_dataset(&t1, &datasets[i]);
+        add(&t1, "\n");
+        if (t1.failed || t1.data == NULL) {
+            free(t1.data);
+            precomp_ok = 0;
+            break;
+        }
+        ds->json = t1.data;
+        ds->json_len = t1.length;
+        server_etag_compute(ds->json, ds->json_len, 0, 0, ds->json_etag);
+    }
+
+    if (conns == NULL || s.www_etags == NULL || s.etag_table == NULL || !precomp_ok || pipe(s.wake_pipe) != 0 ||
         set_nonblock_cloexec(s.wake_pipe[0]) != 0 || set_nonblock_cloexec(s.wake_pipe[1]) != 0 ||
         queue_init(&s.api_q, SERVER_API_WORKERS) != 0 || queue_init(&s.export_q, SERVER_MAX_EXPORTS) != 0 ||
-        queue_init(&s.ret_q, SERVER_MAX_CONNECTIONS) != 0 || log_queue_init(&s.log_q) != 0) {
+        queue_init(&s.ret_q, SERVER_MAX_CONNECTIONS) != 0 || log_queue_init(&s.log_q, access_log) != 0) {
         fprintf(stderr, "gpstiles serve: out of memory or pipe error\n");
         close(listener);
         if (s.wake_pipe[0] >= 0)
@@ -2019,8 +3354,8 @@ int server_run(const char *host, unsigned port, unsigned timeout, const struct d
         queue_destroy(&s.export_q);
         queue_destroy(&s.ret_q);
         log_queue_destroy(&s.log_q);
+        server_ctx_free_precomputed(&s);
         free(conns);
-        free(s.www_etags);
         return 1;
     }
     for (size_t i = 0; i < SERVER_MAX_CONNECTIONS; i++)
@@ -2056,8 +3391,8 @@ int server_run(const char *host, unsigned port, unsigned timeout, const struct d
         queue_destroy(&s.export_q);
         queue_destroy(&s.ret_q);
         log_queue_destroy(&s.log_q);
+        server_ctx_free_precomputed(&s);
         free(conns);
-        free(s.www_etags);
         return 1;
     }
 
@@ -2068,8 +3403,8 @@ int server_run(const char *host, unsigned port, unsigned timeout, const struct d
 
     struct pollfd pfds[SERVER_MAX_CONNECTIONS + 2];
     int pmap[SERVER_MAX_CONNECTIONS + 2];
-    size_t active_conns = 0, running_api = 0, running_exports = 0;
-    struct api_wait_list api_wait;
+    size_t active_conns = 0, running_api = 0, running_counts = 0, running_exports = 0;
+    struct server_api_queue api_wait;
     struct export_wait_list export_wait;
     memset(&api_wait, 0, sizeof api_wait);
     memset(&export_wait, 0, sizeof export_wait);
@@ -2083,29 +3418,73 @@ int server_run(const char *host, unsigned port, unsigned timeout, const struct d
         }
         struct conn *ret;
         while ((ret = queue_try_pop(&s.ret_q)) != NULL) {
+            if (ret->export_abort == EXPORT_ABORT_SLOW)
+                s.metrics.export_aborts_slow++;
+            else if (ret->export_abort == EXPORT_ABORT_ERR)
+                s.metrics.export_aborts_err++;
+            if (ret->worker_corrupt && ret->route.dataset != NULL && ret->ds_idx < s.count) {
+                struct ds_state *ds = &s.ds[ret->ds_idx];
+                if (!ds->corrupt) {
+                    ds->corrupt = 1;
+                    atomic_store_explicit(&ds->corrupt_latch, 1, memory_order_release);
+                    ds->gen++;
+                    tilefile_set_bypass_cache(&s.datasets[ret->ds_idx].file, 1);
+                    atomic_store_explicit(&ds->purge_ds_id, tilefile_dataset_id(&s.datasets[ret->ds_idx].file),
+                                          memory_order_release);
+                }
+            }
+            /* Fail closed across ALL tile/count routes once a dataset latches corrupt or mutated,
+             * while preserving any forensic 500 already generated by the worker. */
+            if ((ret->route.kind == ROUTE_TILE || ret->route.kind == ROUTE_COUNT) && ret->route.dataset != NULL &&
+                ret->ds_idx < s.count) {
+                struct ds_state *ds = &s.ds[ret->ds_idx];
+                if ((ds->corrupt || ds->mutated) && ret->resp_status < 500) {
+                    reactor_free_resp(ret);
+                    set_resp_error(ret, &s, 500, ds->corrupt ? "corrupt dataset" : "mutated dataset");
+                    ret->etag_verified = 0;
+                }
+            }
+            if (ret->etag_verified && ret->has_pre_etag && ret->ds_idx < s.count) {
+                struct ds_state *ds = &s.ds[ret->ds_idx];
+                if (!ds->corrupt && !ds->mutated && ret->dispatch_gen == ds->gen)
+                    etag_cache_insert(&s, ret->ds_idx, ds->gen, &ret->route, ret->etag_h1, ret->etag_h2);
+            }
+
             if (ret->was_export) {
+                /* Export worker already completed all socket writes; record exact wire bytes now. */
+                reactor_record_completion(&s, ret, MROUTE_EXPORT, ret->resp_status, ret->resp_bytes, 0);
                 running_exports--;
                 ret->was_export = 0;
                 reactor_promote_export_waiters(&s, &active_conns, &running_exports, &export_wait);
             } else {
                 running_api--;
-                reactor_promote_api_waiters(&s, &active_conns, &running_api, &api_wait);
+                if (ret->was_count) {
+                    running_counts--;
+                    ret->was_count = 0;
+                }
+                reactor_promote_api_waiters(&s, &active_conns, &running_api, &running_counts, &api_wait);
             }
             if (ret->outcome == OUTCOME_WRITE_RESP) {
+                reactor_arm_completion(ret, metric_route_of(ret->route.kind), ret->resp_status, 0);
                 ret->resp_head_sent = 0;
                 ret->resp_body_sent = 0;
                 ret->state = CONN_WRITING_RESP;
                 ret->deadline = seconds_from_now(6 * s.timeout);
+                if (reactor_write_resp_step(&s, ret, &active_conns)) {
+                    reactor_drive_conn(&s, ret, &active_conns, &running_api, &running_counts, &api_wait,
+                                       &running_exports, &export_wait);
+                }
             } else if (ret->outcome == OUTCOME_LINGER) {
-                reactor_start_linger(ret, &active_conns);
+                reactor_start_linger(&s, ret, &active_conns);
             } else {
-                reactor_close_conn(ret, &active_conns);
+                reactor_close_conn(&s, ret, &active_conns);
             }
         }
 
         /* 2. Build pollfd set and compute earliest monotonic deadline across active reactor sockets. */
         nfds_t nfds = 0;
         int poll_ms = -1;
+        int has_pipelined = 0;
         pfds[nfds] = (struct pollfd){.fd = s.wake_pipe[0], .events = POLLIN, .revents = 0};
         pmap[nfds++] = -2;
         if (accept_paused) {
@@ -2121,11 +3500,17 @@ int server_run(const char *host, unsigned port, unsigned timeout, const struct d
         }
         for (size_t i = 0; i < SERVER_MAX_CONNECTIONS; i++) {
             enum conn_state st = conns[i].state;
+            if (st == CONN_READING && conns[i].pipelined_pending) {
+                has_pipelined = 1;
+                poll_ms = 0;
+            }
             if (st == CONN_READING || st == CONN_IDLE || st == CONN_API_WAIT || st == CONN_WRITING_RESP ||
                 st == CONN_EXPORT_WAIT || st == CONN_WRITING_ERR || st == CONN_LINGER) {
                 int left = ms_left(&conns[i].deadline);
                 if (poll_ms < 0 || left < poll_ms)
                     poll_ms = left;
+                if (st == CONN_READING && conns[i].read_closed)
+                    continue;
                 if (st == CONN_EXPORT_WAIT && conns[i].read_closed)
                     continue;
                 if (st == CONN_API_WAIT && (conns[i].read_closed || conns[i].used >= SERVER_MAX_REQUEST))
@@ -2191,6 +3576,10 @@ int server_run(const char *host, unsigned port, unsigned timeout, const struct d
                     c->skipped_leading_crlf = 0;
                     c->req_count = 0;
                     c->was_export = 0;
+                    c->was_count = 0;
+                    c->has_pre_etag = 0;
+                    c->pipelined_pending = 0;
+                    c->completion_pending = 0;
                     c->linger_dropped = 0;
                     c->read_closed = 0;
                     active_conns++;
@@ -2201,22 +3590,33 @@ int server_run(const char *host, unsigned port, unsigned timeout, const struct d
             struct conn *c = &conns[(size_t)idx];
             if (c->state == CONN_READING || c->state == CONN_IDLE) {
                 if (rev & (POLLERR | POLLNVAL)) {
-                    reactor_close_conn(c, &active_conns);
+                    reactor_close_conn(&s, c, &active_conns);
                     continue;
                 }
                 ssize_t got = read(c->fd, c->buf + c->used, SERVER_MAX_REQUEST - c->used);
                 if (got < 0) {
                     if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
                         continue;
-                    reactor_close_conn(c, &active_conns);
+                    reactor_close_conn(&s, c, &active_conns);
                     continue;
                 }
                 if (got == 0) {
                     if (c->state == CONN_READING && c->used > 0) {
-                        int send_body = !(c->used >= 5 && memcmp(c->buf, "HEAD ", 5) == 0);
-                        reactor_start_error(&s, c, 400, "request cut short", send_body, 0, s.timeout, &active_conns);
+                        if (find_head_end_from(c->buf, 0u, c->used) > 0u) {
+                            /* Complete pipelined request(s) already buffered before peer SHUT_WR: drain them first. */
+                            c->read_closed = 1;
+                            reactor_drive_conn(&s, c, &active_conns, &running_api, &running_counts, &api_wait,
+                                               &running_exports, &export_wait);
+                        } else {
+                            clock_gettime(CLOCK_MONOTONIC, &c->req_start);
+                            c->req_meth = classify_method_prefix(c->buf, c->used);
+                            c->is_head = (c->req_meth == RMETH_HEAD);
+                            c->route = error_route(ROUTE_BAD_REQUEST, "request cut short");
+                            reactor_start_error(&s, c, 400, "request cut short", !c->is_head, 0, s.timeout,
+                                                &active_conns);
+                        }
                     } else {
-                        reactor_close_conn(c, &active_conns);
+                        reactor_close_conn(&s, c, &active_conns);
                     }
                     continue;
                 }
@@ -2225,12 +3625,13 @@ int server_run(const char *host, unsigned port, unsigned timeout, const struct d
                     c->deadline = seconds_from_now(s.timeout);
                 }
                 c->used += (size_t)got;
-                reactor_try_dispatch(&s, c, &active_conns, &running_api, &api_wait, &running_exports, &export_wait);
+                reactor_drive_conn(&s, c, &active_conns, &running_api, &running_counts, &api_wait, &running_exports,
+                                   &export_wait);
             } else if (c->state == CONN_API_WAIT) {
                 /* Discard confirmed client resets before rendering; preserve half-close and pipelined bytes. */
                 if ((rev & (POLLERR | POLLNVAL)) || socket_has_error(c->fd)) {
                     api_wait_remove(&api_wait, c);
-                    reactor_close_conn(c, &active_conns);
+                    reactor_close_conn(&s, c, &active_conns);
                     continue;
                 }
                 if (c->used < SERVER_MAX_REQUEST) {
@@ -2238,7 +3639,7 @@ int server_run(const char *host, unsigned port, unsigned timeout, const struct d
                     if (got < 0) {
                         if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
                             api_wait_remove(&api_wait, c);
-                            reactor_close_conn(c, &active_conns);
+                            reactor_close_conn(&s, c, &active_conns);
                         }
                     } else if (got == 0) {
                         c->read_closed = 1;
@@ -2248,72 +3649,19 @@ int server_run(const char *host, unsigned port, unsigned timeout, const struct d
                 }
             } else if (c->state == CONN_WRITING_RESP) {
                 if (rev & (POLLERR | POLLHUP | POLLNVAL)) {
-                    reactor_close_conn(c, &active_conns);
+                    reactor_close_conn(&s, c, &active_conns);
                     continue;
                 }
-                struct iovec iov[2];
-                int iovcnt = 0;
-                if (c->resp_head_sent < c->resp_head_len) {
-                    iov[iovcnt].iov_base = c->resp_head + c->resp_head_sent;
-                    iov[iovcnt].iov_len = c->resp_head_len - c->resp_head_sent;
-                    iovcnt++;
-                }
-                if (c->resp_body_sent < c->resp_body_len) {
-                    iov[iovcnt].iov_base = (void *)(uintptr_t)(c->resp_body + c->resp_body_sent);
-                    iov[iovcnt].iov_len = c->resp_body_len - c->resp_body_sent;
-                    iovcnt++;
-                }
-                ssize_t sent = iovcnt > 0 ? writev(c->fd, iov, iovcnt) : 0;
-                if (sent < 0) {
-                    if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
-                        continue;
-                    reactor_close_conn(c, &active_conns);
-                    continue;
-                }
-                if (sent == 0 && iovcnt > 0) {
-                    reactor_close_conn(c, &active_conns);
-                    continue;
-                }
-                size_t n = (size_t)sent;
-                size_t head_rem = c->resp_head_len - c->resp_head_sent;
-                if (n <= head_rem) {
-                    c->resp_head_sent += n;
-                } else {
-                    c->resp_head_sent = c->resp_head_len;
-                    c->resp_body_sent += (n - head_rem);
-                }
-                if (c->resp_head_sent >= c->resp_head_len && c->resp_body_sent >= c->resp_body_len) {
-                    int keep = c->resp_keep_alive;
-                    reactor_free_resp(c);
-                    if (keep) {
-                        size_t rem = c->used - c->head_len;
-                        if (rem > 0)
-                            memmove(c->buf, c->buf + c->head_len, rem);
-                        c->used = rem;
-                        c->scan_pos = 0;
-                        c->head_len = 0;
-                        c->skipped_leading_crlf = 0;
-                        c->read_closed = 0;
-                        c->req_count++;
-                        if (c->used > 0) {
-                            c->state = CONN_READING;
-                            c->deadline = seconds_from_now(s.timeout);
-                            reactor_try_dispatch(&s, c, &active_conns, &running_api, &api_wait, &running_exports,
-                                                 &export_wait);
-                        } else {
-                            c->state = CONN_IDLE;
-                            c->deadline = seconds_from_now(s.idle_timeout);
-                        }
-                    } else {
-                        reactor_start_linger(c, &active_conns);
-                    }
+                if (reactor_write_resp_step(&s, c, &active_conns)) {
+                    reactor_drive_conn(&s, c, &active_conns, &running_api, &running_counts, &api_wait,
+                                       &running_exports, &export_wait);
                 }
             } else if (c->state == CONN_EXPORT_WAIT) {
                 /* Poll waiting export sockets for confirmed client reset so dead waiters free slots immediately.
                  * Preserve clean half-close (SHUT_WR, read == 0) per RFC 9112 §9.6; stop polling its read side. */
                 if ((rev & (POLLERR | POLLNVAL)) || socket_has_error(c->fd)) {
                     export_wait_remove(&export_wait, c);
-                    reactor_close_conn(c, &active_conns);
+                    reactor_close_conn(&s, c, &active_conns);
                     continue;
                 }
                 unsigned char discard[256];
@@ -2321,7 +3669,7 @@ int server_run(const char *host, unsigned port, unsigned timeout, const struct d
                 if (dr < 0) {
                     if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
                         export_wait_remove(&export_wait, c);
-                        reactor_close_conn(c, &active_conns);
+                        reactor_close_conn(&s, c, &active_conns);
                     }
                 } else if (dr == 0) {
                     c->read_closed = 1;
@@ -2329,47 +3677,58 @@ int server_run(const char *host, unsigned port, unsigned timeout, const struct d
                     c->linger_dropped += (size_t)dr;
                     if (c->linger_dropped >= 65536u) {
                         export_wait_remove(&export_wait, c);
-                        reactor_close_conn(c, &active_conns);
+                        reactor_close_conn(&s, c, &active_conns);
                     }
                 }
             } else if (c->state == CONN_WRITING_ERR) {
                 if (rev & (POLLERR | POLLHUP | POLLNVAL)) {
-                    reactor_close_conn(c, &active_conns);
+                    reactor_close_conn(&s, c, &active_conns);
                     continue;
                 }
                 ssize_t sent = write(c->fd, c->err_buf + c->err_sent, c->err_len - c->err_sent);
                 if (sent < 0) {
                     if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
                         continue;
-                    reactor_close_conn(c, &active_conns);
+                    reactor_close_conn(&s, c, &active_conns);
                     continue;
                 }
                 if (sent == 0) {
-                    reactor_close_conn(c, &active_conns);
+                    reactor_close_conn(&s, c, &active_conns);
                     continue;
                 }
                 c->err_sent += (size_t)sent;
                 if (c->err_sent >= c->err_len) {
+                    reactor_flush_completion(&s, c, (uint64_t)c->err_sent);
                     if (c->linger_after_err)
-                        reactor_start_linger(c, &active_conns);
+                        reactor_start_linger(&s, c, &active_conns);
                     else
-                        reactor_close_conn(c, &active_conns);
+                        reactor_close_conn(&s, c, &active_conns);
                 }
             } else if (c->state == CONN_LINGER) {
                 if (rev & (POLLERR | POLLNVAL)) {
-                    reactor_close_conn(c, &active_conns);
+                    reactor_close_conn(&s, c, &active_conns);
                     continue;
                 }
                 ssize_t got = read(c->fd, c->buf, SERVER_MAX_REQUEST);
                 if (got < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
                     continue;
                 if (got <= 0) {
-                    reactor_close_conn(c, &active_conns);
+                    reactor_close_conn(&s, c, &active_conns);
                     continue;
                 }
                 c->linger_dropped += (size_t)got;
                 if (c->linger_dropped >= 65536u)
-                    reactor_close_conn(c, &active_conns);
+                    reactor_close_conn(&s, c, &active_conns);
+            }
+        }
+
+        /* 3b. Fairly resume any connections that yielded after 8 pipelined inline responses. */
+        if (has_pipelined) {
+            for (size_t i = 0; i < SERVER_MAX_CONNECTIONS; i++) {
+                if (conns[i].state == CONN_READING && conns[i].pipelined_pending) {
+                    reactor_drive_conn(&s, &conns[i], &active_conns, &running_api, &running_counts, &api_wait,
+                                       &running_exports, &export_wait);
+                }
             }
         }
 
@@ -2378,11 +3737,14 @@ int server_run(const char *host, unsigned port, unsigned timeout, const struct d
             struct conn *c = &conns[i];
             if (c->state == CONN_READING && ms_left(&c->deadline) == 0) {
                 if (c->used > 0) {
-                    int send_body = !(c->used >= 5 && memcmp(c->buf, "HEAD ", 5) == 0);
-                    reactor_start_error(&s, c, 408, "request not received in time", send_body, 1, s.timeout,
+                    clock_gettime(CLOCK_MONOTONIC, &c->req_start);
+                    c->req_meth = classify_method_prefix(c->buf, c->used);
+                    c->is_head = (c->req_meth == RMETH_HEAD);
+                    c->route = error_route(ROUTE_BAD_REQUEST, "request not received in time");
+                    reactor_start_error(&s, c, 408, "request not received in time", !c->is_head, 1, s.timeout,
                                         &active_conns);
                 } else {
-                    reactor_close_conn(c, &active_conns);
+                    reactor_close_conn(&s, c, &active_conns);
                 }
             } else if (c->state == CONN_API_WAIT && ms_left(&c->deadline) == 0) {
                 api_wait_remove(&api_wait, c);
@@ -2393,7 +3755,7 @@ int server_run(const char *host, unsigned port, unsigned timeout, const struct d
             } else if ((c->state == CONN_IDLE || c->state == CONN_WRITING_RESP || c->state == CONN_WRITING_ERR ||
                         c->state == CONN_LINGER) &&
                        ms_left(&c->deadline) == 0) {
-                reactor_close_conn(c, &active_conns);
+                reactor_close_conn(&s, c, &active_conns);
             }
         }
     }

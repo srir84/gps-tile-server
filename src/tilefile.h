@@ -17,6 +17,25 @@ enum tilefile_format {
     TILEFILE_FORMAT_V2 = 2
 };
 
+/* Open-time regular-file stat snapshot for reactor-inline ETag mutation detection (Step 27). */
+struct tilefile_stat_snap {
+    uint64_t dev;
+    uint64_t ino;
+    uint64_t size;
+    int64_t mtime_sec;
+    int64_t mtime_nsec;
+    int64_t ctime_sec;
+    int64_t ctime_nsec;
+    int valid;
+};
+
+enum tilefile_stat_cmp {
+    TILEFILE_STAT_UNCHANGED = 0,  /* dev, ino, size, mtime, ctime all identical */
+    TILEFILE_STAT_CTIME_ONLY = 1, /* only ctime changed (e.g. chmod or atomic rename replacing path) */
+    TILEFILE_STAT_MUTATED = 2,    /* fstat failed, or dev/ino/size/mtime changed */
+    TILEFILE_STAT_NO_FD = 3       /* v1 mmap or buffer-backed handle without live fd */
+};
+
 struct tilefile {
     struct build_header header;
     enum tilefile_format format;
@@ -24,6 +43,7 @@ struct tilefile {
     void *map;                   /* v1 mmap base, or NULL (tilefile_check / v2) */
     uint64_t size;               /* bytes in the whole file (64-bit safe on 32-bit platforms) */
     struct gpt2_file *v2;        /* v2 handle (NULL for v1); owns fd or borrows check buffer */
+    struct tilefile_stat_snap open_stat;
 };
 
 enum tilefile_status {
@@ -61,6 +81,18 @@ uint64_t tilefile_superblocks(const struct tilefile *tf);
 uint64_t tilefile_pyramid_tiles(const struct tilefile *tf);
 uint64_t tilefile_dataset_id(const struct tilefile *tf);
 void tilefile_set_cache(struct tilefile *tf, struct blkcache *cache);
+void tilefile_set_bypass_cache(const struct tilefile *tf, int bypass);
+uint64_t tilefile_rotate_cache_epoch(const struct tilefile *tf);
+void tilefile_purge_cache(const struct tilefile *tf);
+void tilefile_purge_cache_id(const struct tilefile *tf, uint64_t dataset_id);
+int tilefile_verify_open_header(const struct tilefile *tf);
+int tilefile_header_fingerprint(const struct tilefile *tf, uint64_t *fp1, uint64_t *fp2);
+enum tilefile_stat_cmp tilefile_stat_compare(const struct tilefile_stat_snap *base,
+                                             const struct tilefile_stat_snap *cur);
+enum tilefile_stat_cmp tilefile_check_stat_against(const struct tilefile *tf,
+                                                   const struct tilefile_stat_snap *base,
+                                                   struct tilefile_stat_snap *cur_out);
+enum tilefile_stat_cmp tilefile_check_stat(const struct tilefile *tf);
 
 /* Optional Step 21 Wavelet-Matrix time index helpers (return 0 / NULL for v1 or untimed v2). */
 struct wm_index;
@@ -72,6 +104,10 @@ int tilefile_time_info(const struct tilefile *tf, int64_t *time_min, int64_t *ti
  * Returns 0 on success, -1 on invalid tile/no-time/t0>t1, -2 on OOM, -3 on corrupt data, or -4 on I/O error. */
 int tilefile_count_tile_time(const struct tilefile *tf, unsigned zoom, uint32_t x, uint32_t y,
                              int64_t t0, int64_t t1, uint64_t *count_out);
+/* Counts pixels (256 * 256) of a v2 .gpt2 tile zoom/x/y without PNG encoding (verifies all touched
+ * superblock/pyramid CRCs). Returns 0 on success, -1 invalid/non-v2, -2 OOM, -3 corrupt, -4 I/O error. */
+int tilefile_tile_counts_v2(const struct tilefile *tf, unsigned zoom, uint32_t x, uint32_t y,
+                            uint64_t counts[256 * 256], uint64_t *points_out);
 /* Counts pixels (256 * 256) of tile zoom/x/y within [t0, t1]. Returns 0 on success, -1 on invalid
  * tile/no-time/t0>t1, -2 on OOM, -3 on corrupt .gpt2/WM data, or -4 on pread I/O error. */
 int tilefile_tile_counts_time(const struct tilefile *tf, unsigned zoom, uint32_t x, uint32_t y,
@@ -128,6 +164,12 @@ void tilefile_explain_inc_ranks(uint64_t n);
 void tilefile_explain_inc_intervals(uint64_t n);
 void tilefile_explain_inc_edges(uint64_t n);
 void tilefile_explain_inc_wm_extracts(uint64_t n);
+
+/* Process-wide call-site counters for Prometheus /metrics (relaxed atomics, updated directly by
+ * gpt2/wm read sites and render_png() on any thread — reactor or worker). */
+uint64_t tilefile_total_chunk_reads(void);
+void tilefile_inc_png_encodes(uint64_t n);
+uint64_t tilefile_total_png_encodes(void);
 
 /* Thread-local reusable 65,536-pixel count buffer (512 KiB) for timed tile rendering
  * (avoids per-request 512 KiB malloc/munmap page-fault churn; freed on thread exit / atexit). */

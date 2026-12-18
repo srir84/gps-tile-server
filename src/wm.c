@@ -956,13 +956,21 @@ struct wm_index {
     uint16_t *chunk_ones;    /* [wm_bits * cpl]: exact 1-bits in each 64-line chunk */
     uint64_t *super_prefix1; /* [wm_bits * scpl]: cumulative 1-bits before chunk (s * 64) */
     struct blkcache *cache;  /* optional shared checked-data CLOCK cache (borrowed) */
-    uint64_t dataset_id;     /* monotonic handle ID for cache keys */
+    _Atomic uint64_t dataset_id; /* monotonic handle ID for cache keys (rotated on ctime-only) */
+    _Atomic int bypass_cache; /* non-zero after on-disk mutation/corruption: skip blkcache */
 };
+
+static struct blkcache *wm_active_cache(const struct wm_index *wm)
+{
+    if (wm->cache == NULL || atomic_load_explicit(&wm->bypass_cache, memory_order_acquire) != 0)
+        return NULL;
+    return wm->cache;
+}
 
 static struct blkcache_key wm_cache_key(const struct wm_index *wm, unsigned d, uint64_t chk)
 {
     return (struct blkcache_key){
-        .dataset_id = wm->dataset_id,
+        .dataset_id = atomic_load_explicit(&wm->dataset_id, memory_order_acquire),
         .chunk_id = chk,
         .section = BLKCACHE_WM_CHUNK,
         .level = (uint16_t)d,
@@ -1548,7 +1556,7 @@ void wm_close(struct wm_index *wm)
     if (wm == NULL)
         return;
     if (wm->cache != NULL)
-        blkcache_purge(wm->cache, wm->dataset_id);
+        blkcache_purge(wm->cache, atomic_load_explicit(&wm->dataset_id, memory_order_acquire));
     free(wm->chunk_crcs);
     free(wm->chunk_ones);
     free(wm->super_prefix1);
@@ -1560,7 +1568,65 @@ void wm_set_cache(struct wm_index *wm, struct blkcache *cache, uint64_t dataset_
     if (wm == NULL)
         return;
     wm->cache = cache;
-    wm->dataset_id = dataset_id;
+    atomic_store_explicit(&wm->dataset_id, dataset_id, memory_order_release);
+}
+
+void wm_set_dataset_id(struct wm_index *wm, uint64_t dataset_id)
+{
+    if (wm == NULL)
+        return;
+    atomic_store_explicit(&wm->dataset_id, dataset_id, memory_order_release);
+}
+
+void wm_set_bypass_cache(struct wm_index *wm, int bypass)
+{
+    if (wm == NULL)
+        return;
+    atomic_store_explicit(&wm->bypass_cache, bypass ? 1 : 0, memory_order_release);
+}
+
+static uint64_t wm_mix64(uint64_t x)
+{
+    x ^= x >> 30;
+    x *= UINT64_C(0xbf58476d1ce4e5b9);
+    x ^= x >> 27;
+    x *= UINT64_C(0x94d049bb133111eb);
+    return x ^ (x >> 31);
+}
+
+static void wm_fp_u64(uint64_t *a, uint64_t *b, uint64_t v)
+{
+    *a = wm_mix64(*a ^ v);
+    *b = wm_mix64(*b + v + UINT64_C(0x9e3779b97f4a7c15));
+}
+
+void wm_meta_fingerprint(const struct wm_index *wm, uint64_t *fp1, uint64_t *fp2)
+{
+    if (wm == NULL) {
+        if (fp1 != NULL)
+            *fp1 = 0u;
+        if (fp2 != NULL)
+            *fp2 = 0u;
+        return;
+    }
+    uint64_t a = UINT64_C(0x517cc1b727220a95);
+    uint64_t b = UINT64_C(0x9e3779b97f4a7c15);
+    wm_fp_u64(&a, &b, wm->n);
+    wm_fp_u64(&a, &b, (uint64_t)wm->params.t_epoch);
+    wm_fp_u64(&a, &b, wm->params.t_step);
+    wm_fp_u64(&a, &b, wm->params.wm_bits);
+    wm_fp_u64(&a, &b, wm->params.max_bucket);
+    for (uint32_t d = 0u; d < wm->params.wm_bits; d++)
+        wm_fp_u64(&a, &b, wm->zeros[d]);
+    size_t total = (size_t)wm->params.wm_bits * (size_t)wm->cpl;
+    for (size_t i = 0u; i < total; i++) {
+        uint64_t pair = ((uint64_t)wm->chunk_crcs[i] << 32) | (uint64_t)wm->chunk_ones[i];
+        wm_fp_u64(&a, &b, pair);
+    }
+    if (fp1 != NULL)
+        *fp1 = a;
+    if (fp2 != NULL)
+        *fp2 = b;
 }
 
 const struct wm_params *wm_get_params(const struct wm_index *wm)
@@ -1734,7 +1800,7 @@ struct wm_cursor *wm_cursor_acquire(const struct wm_index *wm)
 {
     if (wm == NULL)
         return NULL;
-    int eager_io = wm->cache == NULL;
+    int eager_io = wm_active_cache(wm) == NULL;
     pthread_once(&g_wm_tls_once, wm_tls_init);
     if (g_wm_tls_ready) {
         struct wm_cursor *c = pthread_getspecific(g_wm_tls_key);
@@ -2091,11 +2157,12 @@ static int wm_verify_chunk_into(struct wm_cursor *c, unsigned d, uint64_t chk, c
 
 /* Fetches one verified decoded WM chunk from cache, or reads + verifies + admits it on miss.
  * Caller MUST call blkcache_release(*ent_out) when done. Requires wm->cache != NULL. */
-static int wm_fetch_chunk_cached(struct wm_cursor *c, unsigned d, uint64_t chk, struct blkcache_entry **ent_out)
+static int wm_fetch_chunk_cached(struct wm_cursor *c, struct blkcache *cache, unsigned d, uint64_t chk,
+                                 struct blkcache_entry **ent_out)
 {
     const struct wm_index *wm = c->wm;
     struct blkcache_key key = wm_cache_key(wm, d, chk);
-    struct blkcache_entry *ent = blkcache_get(wm->cache, key);
+    struct blkcache_entry *ent = blkcache_get(cache, key);
     if (ent != NULL) {
         tilefile_explain_inc_cache_hits(1u);
         *ent_out = ent;
@@ -2136,7 +2203,7 @@ static int wm_fetch_chunk_cached(struct wm_cursor *c, unsigned d, uint64_t chk, 
         return -1;
     }
     int admitted = 0;
-    *ent_out = blkcache_put(wm->cache, key, ent, 1, &admitted);
+    *ent_out = blkcache_put(cache, key, ent, 1, &admitted);
     if (admitted)
         wm_fadvise_dontneed(wm, rd_off, clen);
     return 0;
@@ -2148,12 +2215,13 @@ static int wm_fetch_chunk_cached(struct wm_cursor *c, unsigned d, uint64_t chk, 
 static int level_rank1_sorted(struct wm_cursor *c, unsigned d, const uint64_t *pos, size_t m, uint64_t *out_r1)
 {
     const struct wm_index *wm = c->wm;
+    struct blkcache *cache = wm_active_cache(wm);
     const uint64_t max_lines = (WM_IO_MAX / WM_LINE_BYTES) - WM_CHUNK_LINES; /* leave headroom for chunk widening */
     uint64_t ones = wm->n - wm->zeros[d];
 
-    if (wm->cache != NULL) {
+    if (cache != NULL) {
         const uint64_t chk_span = (uint64_t)WM_CHUNK_LINES * WM_LINE_BITS;
-        int use_lpin = blkcache_capacity_bytes(wm->cache) >= WM_LEVEL_PIN_MIN_CACHE;
+        int use_lpin = blkcache_capacity_bytes(cache) >= WM_LEVEL_PIN_MIN_CACHE;
         uint64_t ranks_done = 0u;
         struct blkcache_entry *prefetched = NULL;
         uint64_t prefetched_chk = UINT64_MAX;
@@ -2195,7 +2263,7 @@ static int level_rank1_sorted(struct wm_cursor *c, unsigned d, const uint64_t *p
                 prefetched = NULL;
                 prefetched_chk = UINT64_MAX;
             } else {
-                ent = blkcache_get(wm->cache, wm_cache_key(wm, d, chk));
+                ent = blkcache_get(cache, wm_cache_key(wm, d, chk));
             }
             if (ent != NULL) {
                 tilefile_explain_inc_cache_hits(1u);
@@ -2256,7 +2324,7 @@ static int level_rank1_sorted(struct wm_cursor *c, unsigned d, const uint64_t *p
                 if (aligned_hi - aligned_lo > max_lines)
                     break;
                 if (nchk > chk_hi) {
-                    struct blkcache_entry *probe = blkcache_get(wm->cache, wm_cache_key(wm, d, nchk));
+                    struct blkcache_entry *probe = blkcache_get(cache, wm_cache_key(wm, d, nchk));
                     if (probe != NULL) {
                         blkcache_release(prefetched);
                         prefetched = probe;
@@ -2332,7 +2400,7 @@ static int level_rank1_sorted(struct wm_cursor *c, unsigned d, const uint64_t *p
                     k = k_end;
                 }
                 int admitted = 0;
-                (void)blkcache_put(wm->cache, wm_cache_key(wm, d, cidx), ce, 0, &admitted);
+                (void)blkcache_put(cache, wm_cache_key(wm, d, cidx), ce, 0, &admitted);
                 uint64_t c_off = wm->lvl_off[d] + cl0 * WM_LINE_BYTES;
                 uint64_t c_end = c_off + (uint64_t)nlines * WM_LINE_BYTES;
                 if (admitted) {
@@ -3191,7 +3259,7 @@ int wm_range_count_partition(struct wm_cursor *c, const uint64_t *pts, size_t k,
         if (na == 0u && nb == 0u)
             break;
         uint64_t zd = wm->zeros[d];
-        if (wm->cache != NULL) {
+        if (wm_active_cache(wm) != NULL) {
             /* Cached mode: evaluate each live branch directly in place (zero u_pos copy) while
              * sharing any touching boundary endpoint so rank counts match uncached mode exactly.
              * Update hi_excl (+1) BEFORE lo (-1) so per-interval underflow checks stay exact. */
@@ -3335,10 +3403,11 @@ int wm_access(struct wm_cursor *c, uint64_t pos, uint16_t *bucket_out)
         uint64_t ln = p / WM_LINE_BITS;
         unsigned off = (unsigned)(p - ln * WM_LINE_BITS);
         struct wm_line line;
-        if (wm->cache != NULL) {
+        struct blkcache *cache = wm_active_cache(wm);
+        if (cache != NULL) {
             uint64_t chk = ln / WM_CHUNK_LINES;
             struct blkcache_entry *ent = NULL;
-            if (wm_fetch_chunk_cached(c, d, chk, &ent) != 0)
+            if (wm_fetch_chunk_cached(c, cache, d, chk, &ent) != 0)
                 return -1;
             const struct wm_line *lines = (const struct wm_line *)blkcache_data(ent);
             line = lines[ln - chk * WM_CHUNK_LINES];
@@ -3430,7 +3499,8 @@ int wm_extract(struct wm_cursor *c, uint64_t a, uint64_t b, uint16_t *out)
         uint64_t ones = wm->n - wm->zeros[d];
         size_t zero_cnt = 0;
 
-        if (wm->cache != NULL) {
+        struct blkcache *cache = wm_active_cache(wm);
+        if (cache != NULL) {
             struct blkcache_entry *prefetched = NULL;
             uint64_t prefetched_chk = UINT64_MAX;
             size_t i = 0;
@@ -3461,7 +3531,7 @@ int wm_extract(struct wm_cursor *c, uint64_t a, uint64_t b, uint16_t *out)
                     prefetched = NULL;
                     prefetched_chk = UINT64_MAX;
                 } else {
-                    ent = blkcache_get(wm->cache, wm_cache_key(wm, d, chk));
+                    ent = blkcache_get(cache, wm_cache_key(wm, d, chk));
                 }
                 if (ent != NULL) {
                     tilefile_explain_inc_cache_hits(1u);
@@ -3517,7 +3587,7 @@ int wm_extract(struct wm_cursor *c, uint64_t a, uint64_t b, uint16_t *out)
                     if (aligned_hi - aligned_lo > max_lines)
                         break;
                     if (nchk > chk_hi) {
-                        struct blkcache_entry *probe = blkcache_get(wm->cache, wm_cache_key(wm, d, nchk));
+                        struct blkcache_entry *probe = blkcache_get(cache, wm_cache_key(wm, d, nchk));
                         if (probe != NULL) {
                             blkcache_release(prefetched);
                             prefetched = probe;
@@ -3612,7 +3682,7 @@ int wm_extract(struct wm_cursor *c, uint64_t a, uint64_t b, uint16_t *out)
                         k++;
                     }
                     int admitted = 0;
-                    (void)blkcache_put(wm->cache, wm_cache_key(wm, d, cidx), ce, 0, &admitted);
+                    (void)blkcache_put(cache, wm_cache_key(wm, d, cidx), ce, 0, &admitted);
                     uint64_t c_off = wm->lvl_off[d] + cl0 * WM_LINE_BYTES;
                     uint64_t c_end = c_off + (uint64_t)nlines * WM_LINE_BYTES;
                     if (admitted) {
@@ -3839,8 +3909,9 @@ int wm_select(struct wm_cursor *c, uint16_t bucket, uint64_t kth, int *found_out
         struct blkcache_entry *ent = NULL;
         const struct wm_line *cached_lines = NULL;
         uint64_t buf_lo = 0;
-        if (wm->cache != NULL) {
-            if (wm_fetch_chunk_cached(c, d, lo, &ent) != 0)
+        struct blkcache *cache = wm_active_cache(wm);
+        if (cache != NULL) {
+            if (wm_fetch_chunk_cached(c, cache, d, lo, &ent) != 0)
                 return -1;
             cached_lines = (const struct wm_line *)blkcache_data(ent);
         } else {

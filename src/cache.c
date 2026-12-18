@@ -37,6 +37,11 @@ struct cache_shard {
     size_t ring_cap;
     size_t ring_cnt;
     size_t clock_hand;
+    /* Lock-free relaxed telemetry mirrors updated under s->lock so /metrics never locks shards. */
+    _Atomic uint64_t used_bytes_pub;
+    _Atomic uint64_t entries_pub;
+    _Atomic uint64_t hits;
+    _Atomic uint64_t misses;
 };
 
 struct blkcache {
@@ -231,6 +236,8 @@ static void shard_unlink_locked(struct cache_shard *s, struct blkcache_entry *e)
         s->clock_hand = 0u;
 
     s->used_bytes -= e->alloc_bytes;
+    atomic_store_explicit(&s->used_bytes_pub, (uint64_t)s->used_bytes, memory_order_relaxed);
+    atomic_store_explicit(&s->entries_pub, (uint64_t)s->ring_cnt, memory_order_relaxed);
 }
 
 /* Must be called with s->lock held. Grows ring/buckets if needed; returns 0 or -1 on OOM. */
@@ -277,6 +284,11 @@ struct blkcache_entry *blkcache_get(struct blkcache *c, struct blkcache_key key)
     if (e != NULL) {
         atomic_fetch_add_explicit(&e->refcnt, 1u, memory_order_relaxed);
         e->referenced = 1u;
+        atomic_store_explicit(&s->hits, atomic_load_explicit(&s->hits, memory_order_relaxed) + 1u,
+                              memory_order_relaxed);
+    } else {
+        atomic_store_explicit(&s->misses, atomic_load_explicit(&s->misses, memory_order_relaxed) + 1u,
+                              memory_order_relaxed);
     }
     pthread_mutex_unlock(&s->lock);
     return e;
@@ -412,6 +424,8 @@ struct blkcache_entry *blkcache_put(struct blkcache *c, struct blkcache_key key,
     e->hash_next = s->buckets[bi];
     s->buckets[bi] = e;
     s->used_bytes += e->alloc_bytes;
+    atomic_store_explicit(&s->used_bytes_pub, (uint64_t)s->used_bytes, memory_order_relaxed);
+    atomic_store_explicit(&s->entries_pub, (uint64_t)s->ring_cnt, memory_order_relaxed);
     if (keep_pin) {
         atomic_fetch_add_explicit(&e->refcnt, 1u, memory_order_relaxed);
         ret = e;
@@ -495,4 +509,21 @@ size_t blkcache_shard_cap_bytes(const struct blkcache *c)
 {
     /* Remainder bytes go to shards 0..(rem-1), so shard BLKCACHE_SHARDS-1 holds the exact minimum cap. */
     return c != NULL ? c->shards[BLKCACHE_SHARDS - 1u].cap_bytes : 0u;
+}
+
+void blkcache_stats_snapshot(const struct blkcache *c, struct blkcache_stats *out)
+{
+    if (out == NULL)
+        return;
+    memset(out, 0, sizeof *out);
+    if (c == NULL)
+        return;
+    out->capacity_bytes = (uint64_t)c->cap_bytes;
+    for (unsigned i = 0; i < BLKCACHE_SHARDS; i++) {
+        const struct cache_shard *s = &c->shards[i];
+        out->used_bytes += atomic_load_explicit(&s->used_bytes_pub, memory_order_relaxed);
+        out->entries += atomic_load_explicit(&s->entries_pub, memory_order_relaxed);
+        out->hits += atomic_load_explicit(&s->hits, memory_order_relaxed);
+        out->misses += atomic_load_explicit(&s->misses, memory_order_relaxed);
+    }
 }

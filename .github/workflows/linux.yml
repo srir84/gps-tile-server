@@ -69,7 +69,7 @@ jobs:
           nm -u build/obj/src/wm.o > build/wm_undef.txt
           nr=$(awk '/<rank1_in_line_hw(\.[^>]*)?>:/{f=1} f&&/^$/{f=0} f&&/(^|[^[:alnum:]_])popcntq?([^[:alnum:]_]|$)/{c++} END{print c+0}' build/wm.dis)
           nl=$(awk '/<line_popcount7_hw(\.[^>]*)?>:/{f=1} f&&/^$/{f=0} f&&/(^|[^[:alnum:]_])popcntq?([^[:alnum:]_]|$)/{c++} END{print c+0}' build/wm.dis)
-          nc=$(grep -cE '(call|jmp)q?[[:space:]].*<rank1_in_line_hw(\.[^>]*)?>' build/wm.dis)
+          nc=$(awk '/(call|jmp)q?[[:space:]].*<rank1_in_line_hw(\.[^>]*)?>/{c++; prev=0; next} /(call|jmp)q?[[:space:]]/{prev=1; next} prev && /R_X86_64_(PC32|PLT32)[[:space:]]+\.text\.rank1_in_line_hw/{c++} {prev=0} END{print c+0}' build/wm.dis)
           echo "x86-64 popcnt: rank1_in_line_hw=$nr line_popcount7_hw=$nl rank1_calls=$nc"
           [ "$nr" -gt 0 ] && [ "$nl" -gt 0 ] && [ "$nc" -gt 0 ]
           ! grep -q "__popcountdi2" build/wm_undef.txt

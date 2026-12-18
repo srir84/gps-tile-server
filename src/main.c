@@ -63,7 +63,7 @@ static void print_usage(void)
           "                           draw map tile Z/X/Y as a 256 x 256 heat-map PNG\n"
           "  bench FILE.gpt|.gpt2 [--t0 SEC --t1 SEC] [--cache-mib 64]\n"
           "                           time drawing tiles at each zoom: render only, no HTTP (p50/p99 in ms)\n"
-          "  serve [--host 127.0.0.1] [--port 8080] [--timeout 10] [--cache-mib 64] FILE.gpt|.gpt2...\n"
+          "  serve [--host 127.0.0.1] [--port 8080] [--timeout 10] [--cache-mib 64] [--access-log] FILE.gpt|.gpt2...\n"
           "                           serve the datasets' tiles and info over HTTP (--port 0: any free port)\n",
           stdout);
 }
@@ -1579,7 +1579,7 @@ static int cmd_bench(int argc, char **argv)
 }
 
 #define SERVE_USAGE \
-    "usage: gpstiles serve [--host 127.0.0.1] [--port 8080] [--timeout 10] [--cache-mib 64] FILE.gpt|.gpt2..."
+    "usage: gpstiles serve [--host 127.0.0.1] [--port 8080] [--timeout 10] [--cache-mib 64] [--access-log] FILE.gpt|.gpt2..."
 
 static int serve_error(const char *what, const char *arg, const char *want)
 {
@@ -1593,9 +1593,14 @@ static int cmd_serve(int argc, char **argv)
     const char *host = "127.0.0.1";
     unsigned long port = 8080, timeout = SERVER_TIMEOUT_SECONDS;
     unsigned cache_mib = BLKCACHE_DEFAULT_MIB;
+    int access_log = 0;
     int i = 1;
     for (; i < argc && argv[i][0] == '-'; i++) {
         const char *option = argv[i];
+        if (strcmp(option, "--access-log") == 0) {
+            access_log = 1;
+            continue;
+        }
         if (i + 1 >= argc)
             return serve_error("argument", option, SERVE_USAGE);
         const char *value = argv[++i];
@@ -1666,7 +1671,8 @@ static int cmd_serve(int argc, char **argv)
         }
         tilefile_set_cache(&datasets[d].file, cache);
     }
-    int rc = server_run(host, (unsigned)port, (unsigned)timeout, datasets, (size_t)count);
+    struct server_opts sopts = {.cache = cache, .access_log = access_log};
+    int rc = server_run_opts(host, (unsigned)port, (unsigned)timeout, datasets, (size_t)count, &sopts);
     for (int d = 0; d < count; d++)
         tilefile_close(&datasets[d].file);
     blkcache_free(cache);

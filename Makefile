@@ -23,9 +23,15 @@ $(error invalid GPSTILES_VERSION: disallowed character)
 endif
 
 # `make sanitize` / `make tsan` re-run this Makefile with B=build/san|tsan and MODE_FLAGS=...
+UNAME_S    := $(shell uname -s)
+ifeq ($(UNAME_S),Darwin)
+GC_LDFLAGS := -Wl,-dead_strip
+else
+GC_LDFLAGS := -Wl,--gc-sections
+endif
 B          ?= build
 MODE_FLAGS ?= $(CFLAGS)
-ALL_CFLAGS  = $(WARN) $(MODE_FLAGS) -D_FILE_OFFSET_BITS=64 -pthread -MMD -MP -Isrc -Itests -I$(B)/gen
+ALL_CFLAGS  = $(WARN) $(MODE_FLAGS) -ffunction-sections -fdata-sections -D_FILE_OFFSET_BITS=64 -pthread -MMD -MP -Isrc -Itests -I$(B)/gen
 
 SRC      := $(wildcard src/*.c)
 LIB_SRC  := $(filter-out src/main.c,$(SRC))
@@ -44,7 +50,7 @@ objects = $(patsubst %.c,$(B)/obj/%.o,$(1))
 
 # Everything is rebuilt when the compiler or its flags change, so `make sanitize` can never
 # reuse objects built without sanitizers. Stamps are skipped during `make -n` dry runs.
-BUILD_CONFIG := $(CC) $(ALL_CFLAGS) $(LDLIBS)
+BUILD_CONFIG := $(CC) $(ALL_CFLAGS) $(GC_LDFLAGS) $(LDLIBS)
 CONFIG_STAMP := $(B)/.build-config
 VERSION_H    := $(B)/gen/version.h
 _DRY_RUN     := $(filter n -n,$(MAKEFLAGS))$(findstring n,$(firstword $(filter-out --% %=%,$(MAKEFLAGS))))
@@ -54,14 +60,14 @@ $(error $(_ver_len_err))
 endif
 ifeq ($(_DRY_RUN),)
 $(shell mkdir -p $(B) && echo '$(BUILD_CONFIG)' | cmp -s - $(CONFIG_STAMP) || echo '$(BUILD_CONFIG)' > $(CONFIG_STAMP))
-$(shell mkdir -p "$(B)/gen" && want=$$(printf "\043define GPSTILES_VERSION \"%s\"\n" "$(_ver_raw)"); if [ ! -f "$(VERSION_H)" ] || [ "$$(cat "$(VERSION_H)")" != "$$want" ]; then printf "%s\n" "$$want" > "$(VERSION_H)" && rm -f "$(B)/obj/src/main.o" "$(BIN)"; fi)
+$(shell mkdir -p "$(B)/gen" && rhash=$$(LC_ALL=C sh -c 'cat src/*.c src/*.h 2>/dev/null' | (sha256sum 2>/dev/null || shasum -a 256) | awk '{print $$1}'); want=$$(printf "\043define GPSTILES_VERSION \"%s\"\n\043define GPSTILES_RENDER_SRC_HASH \"%s\"\n" "$(_ver_raw)" "$$rhash"); if [ ! -f "$(VERSION_H)" ] || [ "$$(cat "$(VERSION_H)")" != "$$want" ]; then printf "%s\n" "$$want" > "$(VERSION_H)" && rm -f "$(B)/obj/src/main.o" "$(B)/obj/src/server.o" "$(BIN)" "$(UNIT_BIN)"; fi)
 endif
 
 all: $(BIN)
 
 $(BIN): $(call objects,$(SRC)) $(WWW_OBJ)
 	@mkdir -p $(dir $@)
-	$(CC) $(ALL_CFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(ALL_CFLAGS) $(GC_LDFLAGS) -o $@ $^ $(LDLIBS)
 
 $(UNIT_BIN): $(call objects,$(LIB_SRC) $(UNIT_SRC)) $(WWW_OBJ)
 	@mkdir -p $(dir $@)
@@ -84,6 +90,10 @@ $(WWW_OBJ): $(B)/gen/www.c src/www.h $(CONFIG_STAMP)
 	$(CC) $(ALL_CFLAGS) -c -o $@ $<
 
 $(B)/obj/src/main.o: src/main.c $(VERSION_H) $(CONFIG_STAMP)
+	@mkdir -p $(dir $@)
+	$(CC) $(ALL_CFLAGS) -c -o $@ $<
+
+$(B)/obj/src/server.o: src/server.c $(VERSION_H) $(CONFIG_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(ALL_CFLAGS) -c -o $@ $<
 

@@ -547,6 +547,149 @@ static void unsorted_file_never_reads_past_its_end(void)
     free(buf);
 }
 
+/* Verifies that a PNG's IDAT bytes exactly match a fresh standalone deflateInit2(level=1, wbits=15,
+ * memLevel=8, want_strategy) over its own inflated scanlines — proving exact deflate strategy/level and
+ * zero TLS deflateReset() state leakage across interleaved indexed/RGBA tiles on every zlib build. */
+static void verify_idat_matches_fresh_deflate(const unsigned char *png, size_t size, unsigned char want_color_type,
+                                              int want_strategy)
+{
+    size_t at = 8;
+    unsigned char color_type = 0;
+    const unsigned char *idat = NULL;
+    uint32_t idat_len = 0;
+    while (at + 12u <= size) {
+        uint32_t length = be32(png + at);
+        const unsigned char *type = png + at + 4, *data = png + at + 8;
+        CHECK(at + 12u + length <= size);
+        if (at + 12u + length > size)
+            return;
+        if (memcmp(type, "IHDR", 4) == 0 && length == 13u)
+            color_type = data[9];
+        else if (memcmp(type, "IDAT", 4) == 0) {
+            idat = data;
+            idat_len = length;
+        }
+        at += 12u + length;
+    }
+    CHECK_EQ_U64(want_color_type, color_type);
+    CHECK(idat != NULL && idat_len > 0u);
+    if (idat == NULL || idat_len == 0u)
+        return;
+
+    uLongf raw_len = color_type == 3 ? (uLongf)(256u * 257u) : (uLongf)(256u * 1025u);
+    unsigned char *raw = malloc((size_t)raw_len);
+    CHECK(raw != NULL);
+    if (raw == NULL)
+        return;
+    uLongf got_raw = raw_len;
+    CHECK(uncompress(raw, &got_raw, idat, idat_len) == Z_OK && got_raw == raw_len);
+
+    z_stream zs;
+    memset(&zs, 0, sizeof zs);
+    CHECK(deflateInit2(&zs, 1, Z_DEFLATED, 15, 8, want_strategy) == Z_OK);
+    uLong bound = deflateBound(&zs, raw_len);
+    unsigned char *ref = malloc((size_t)bound);
+    CHECK(ref != NULL);
+    if (ref != NULL) {
+        zs.next_in = raw;
+        zs.avail_in = (uInt)raw_len;
+        zs.next_out = ref;
+        zs.avail_out = (uInt)bound;
+        CHECK(deflate(&zs, Z_FINISH) == Z_STREAM_END);
+        CHECK_EQ_U64(zs.total_out, idat_len);
+        if (zs.total_out == idat_len)
+            CHECK(memcmp(ref, idat, idat_len) == 0);
+        free(ref);
+    }
+    deflateEnd(&zs);
+    free(raw);
+}
+
+static void render_abi_and_deflate_golden_bytes_determinism(void)
+{
+    CHECK(strcmp(render_abi(), RENDER_ABI_TAG) == 0);
+    CHECK(strstr(render_abi(), "idx=rle1") != NULL && strstr(render_abi(), "rgba=def1") != NULL);
+
+    uint64_t *c_empty = calloc(RENDER_PIXELS, sizeof(uint64_t));
+    uint64_t *c_idx = calloc(RENDER_PIXELS, sizeof(uint64_t));
+    uint64_t *c_rgba = calloc(RENDER_PIXELS, sizeof(uint64_t));
+    CHECK(c_empty != NULL && c_idx != NULL && c_rgba != NULL);
+    if (c_empty == NULL || c_idx == NULL || c_rgba == NULL) {
+        free(c_empty);
+        free(c_idx);
+        free(c_rgba);
+        return;
+    }
+
+    /* Deterministic indexed tile with horizontal runs + isolated points (16 distinct colors). */
+    for (size_t py = 10u; py < 240u; py += 15u) {
+        for (size_t px = 8u; px < 248u; px++)
+            c_idx[py * 256u + px] = ((py / 15u) + 1u) * 40u;
+    }
+    for (size_t i = 0u; i < 64u; i++)
+        c_idx[(i * 997u) % RENDER_PIXELS] = ((i % 15u) + 1u) * 55u;
+
+    /* Deterministic >255-color RGBA tile. */
+    for (size_t i = 0u; i < 1000u; i++)
+        c_rgba[i * 17u] = i + 1u;
+
+    unsigned char *p_idx1 = NULL, *p_rgba1 = NULL, *p_empty1 = NULL;
+    unsigned char *p_idx2 = NULL, *p_rgba2 = NULL, *p_empty2 = NULL;
+    size_t s_idx1 = 0, s_rgba1 = 0, s_empty1 = 0;
+    size_t s_idx2 = 0, s_rgba2 = 0, s_empty2 = 0;
+
+    /* Interleaved indexed -> RGBA -> empty -> indexed -> RGBA -> empty on one thread. */
+    CHECK(render_png(c_idx, 1000u, &p_idx1, &s_idx1) == 0);
+    CHECK(render_png(c_rgba, 1000u, &p_rgba1, &s_rgba1) == 0);
+    CHECK(render_png(c_empty, 1000u, &p_empty1, &s_empty1) == 0);
+    CHECK(render_png(c_idx, 1000u, &p_idx2, &s_idx2) == 0);
+    CHECK(render_png(c_rgba, 1000u, &p_rgba2, &s_rgba2) == 0);
+    CHECK(render_png(c_empty, 1000u, &p_empty2, &s_empty2) == 0);
+
+    CHECK(s_idx1 == s_idx2 && memcmp(p_idx1, p_idx2, s_idx1) == 0);
+    CHECK(s_rgba1 == s_rgba2 && memcmp(p_rgba1, p_rgba2, s_rgba1) == 0);
+    CHECK(s_empty1 == s_empty2 && memcmp(p_empty1, p_empty2, s_empty1) == 0);
+
+    verify_png_pixels(p_idx1, s_idx1, c_idx, 1000u, 3, 0);
+    verify_png_pixels(p_rgba1, s_rgba1, c_rgba, 1000u, 6, 0);
+    verify_png_pixels(p_empty1, s_empty1, c_empty, 1000u, 3, 1);
+
+    /* Independent fresh-deflate strategy/level oracle on EVERY zlib build. */
+    verify_idat_matches_fresh_deflate(p_idx1, s_idx1, 3, Z_RLE);
+    verify_idat_matches_fresh_deflate(p_rgba1, s_rgba1, 6, Z_DEFAULT_STRATEGY);
+    verify_idat_matches_fresh_deflate(p_empty1, s_empty1, 3, Z_RLE);
+
+    /* Pinned golden full-PNG (size, CRC-32) computed independently for vanilla zlib 1.2.11..1.3.1.
+     * Note: verify_png_pixels + verify_idat_matches_fresh_deflate above already validate exact chunk order,
+     * palette order, every pixel, and exact deflateInit2(level=1, Z_RLE/DEFAULT) output on ALL zlib builds. */
+    const char *zv = zlibVersion();
+    if (strcmp(zv, "1.2.11") == 0 || strcmp(zv, "1.2.12") == 0 || strcmp(zv, "1.2.13") == 0 ||
+        strcmp(zv, "1.3") == 0 || strcmp(zv, "1.3.1") == 0) {
+        uint32_t crc_empty = (uint32_t)crc32(0, p_empty1, (uInt)s_empty1);
+        uint32_t crc_idx = (uint32_t)crc32(0, p_idx1, (uInt)s_idx1);
+        uint32_t crc_rgba = (uint32_t)crc32(0, p_rgba1, (uInt)s_rgba1);
+        CHECK_EQ_U64(169u, s_empty1);
+        CHECK_EQ_U64(0x1916931eu, crc_empty);
+        CHECK_EQ_U64(489u, s_idx1);
+        CHECK_EQ_U64(0x9e226140u, crc_idx);
+        CHECK_EQ_U64(3006u, s_rgba1);
+        CHECK_EQ_U64(0x5498c936u, crc_rgba);
+    } else {
+        fprintf(stderr, "NOTE test_render: unlisted zlib %s (pinned full-PNG golden skipped; fresh-deflate oracle ran)\n",
+                zv);
+    }
+
+    free(p_idx1);
+    free(p_rgba1);
+    free(p_empty1);
+    free(p_idx2);
+    free(p_rgba2);
+    free(p_empty2);
+    free(c_empty);
+    free(c_idx);
+    free(c_rgba);
+}
+
 const struct check_case render_cases[] = {
     {"pixel_counts_of_a_hand_made_tile",
      "x/y swapped, a pixel off by one, the bottom row drawn at the top, or a point of the next tile drawn in this one",
@@ -569,5 +712,8 @@ const struct check_case render_cases[] = {
     {"unsorted_file_never_reads_past_its_end",
      "render_tile reading past points[count - 1] via tilefile_lower_bound on an unsorted .gpt under ASan",
      unsorted_file_never_reads_past_its_end},
+    {"render_abi_and_deflate_golden_bytes_determinism",
+     "render_abi mismatch, wrong zlib level/strategy (Z_RLE vs Z_DEFAULT_STRATEGY), TLS deflateReset state leak across indexed/RGBA tiles, or golden PNG byte drift (step 27)",
+     render_abi_and_deflate_golden_bytes_determinism},
 };
 const size_t render_cases_count = sizeof render_cases / sizeof render_cases[0];

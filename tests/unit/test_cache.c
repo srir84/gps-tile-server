@@ -553,6 +553,61 @@ static void cache_8worker_1mib_stress(void)
     run_8worker_cache_stress(1u, 1500u, 2000u, 1);
 }
 
+static void cache_lockfree_stats_snapshot_tracks_hits_misses_and_usage(void)
+{
+    struct blkcache_stats st;
+    blkcache_stats_snapshot(NULL, &st);
+    CHECK_EQ_U64(st.used_bytes, 0u);
+    CHECK_EQ_U64(st.capacity_bytes, 0u);
+    CHECK_EQ_U64(st.entries, 0u);
+    CHECK_EQ_U64(st.hits, 0u);
+    CHECK_EQ_U64(st.misses, 0u);
+
+    struct blkcache *c = blkcache_new_bytes(16u * 4096u);
+    CHECK(c != NULL);
+    uint64_t ds = blkcache_next_dataset_id();
+    struct blkcache_key k1 = {ds, 1u, BLKCACHE_GPT2_SB, 0u};
+    struct blkcache_key k2 = {ds, 2u, BLKCACHE_WM_CHUNK, 1u};
+
+    /* 2 misses before insert. */
+    CHECK(blkcache_get(c, k1) == NULL);
+    CHECK(blkcache_get(c, k2) == NULL);
+    blkcache_stats_snapshot(c, &st);
+    CHECK_EQ_U64(st.capacity_bytes, 16u * 4096u);
+    CHECK_EQ_U64(st.used_bytes, 0u);
+    CHECK_EQ_U64(st.entries, 0u);
+    CHECK_EQ_U64(st.hits, 0u);
+    CHECK_EQ_U64(st.misses, 2u);
+
+    /* Insert k1 and hit it twice; k2 still misses. */
+    struct blkcache_entry *e1 = blkcache_alloc(512u);
+    CHECK(e1 != NULL);
+    int adm = 0;
+    (void)blkcache_put(c, k1, e1, 0, &adm);
+    CHECK(adm == 1);
+    for (int i = 0; i < 2; i++) {
+        struct blkcache_entry *g = blkcache_get(c, k1);
+        CHECK(g != NULL);
+        blkcache_release(g);
+    }
+    CHECK(blkcache_get(c, k2) == NULL);
+    blkcache_stats_snapshot(c, &st);
+    CHECK_EQ_U64(st.used_bytes, blkcache_used_bytes(c));
+    CHECK_EQ_U64(st.entries, blkcache_entry_count(c));
+    CHECK_EQ_U64(st.entries, 1u);
+    CHECK_EQ_U64(st.hits, 2u);
+    CHECK_EQ_U64(st.misses, 3u);
+
+    /* Purge drops used_bytes/entries back to 0 while hits/misses remain monotonic. */
+    blkcache_purge(c, ds);
+    blkcache_stats_snapshot(c, &st);
+    CHECK_EQ_U64(st.used_bytes, 0u);
+    CHECK_EQ_U64(st.entries, 0u);
+    CHECK_EQ_U64(st.hits, 2u);
+    CHECK_EQ_U64(st.misses, 3u);
+    blkcache_free(c);
+}
+
 const struct check_case cache_cases[] = {
     {"cache_basic_budget_and_purge",
      "cache key collisions across datasets/sections, unaligned payloads, oversized admission blowing budget, or purge UAF on pinned entries",
@@ -569,5 +624,8 @@ const struct check_case cache_cases[] = {
     {"cache_8worker_1mib_stress",
      "data races on refcnt/CLOCK/rehash state, premature eviction of pinned entries, or budget overflow under 8-worker 1 MiB cache thrashing",
      cache_8worker_1mib_stress},
+    {"cache_lockfree_stats_snapshot_tracks_hits_misses_and_usage",
+     "lock-free /metrics cache telemetry drifting from actual shard bytes/entries or failing to increment hits/misses monotonically (step 27)",
+     cache_lockfree_stats_snapshot_tracks_hits_misses_and_usage},
 };
 const size_t cache_cases_count = sizeof cache_cases / sizeof cache_cases[0];

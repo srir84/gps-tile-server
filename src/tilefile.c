@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,6 +20,8 @@
 
 static _Thread_local char g_tilefile_last_err[192];
 static _Thread_local struct tilefile_explain g_tilefile_explain;
+static _Atomic uint64_t g_total_chunk_reads;
+static _Atomic uint64_t g_total_png_encodes;
 
 void tilefile_explain_reset(void)
 {
@@ -47,6 +50,22 @@ void tilefile_explain_add(const struct tilefile_explain *delta)
 void tilefile_explain_inc_chunk_reads(uint64_t n)
 {
     g_tilefile_explain.chunk_reads += n;
+    atomic_fetch_add_explicit(&g_total_chunk_reads, n, memory_order_relaxed);
+}
+
+uint64_t tilefile_total_chunk_reads(void)
+{
+    return atomic_load_explicit(&g_total_chunk_reads, memory_order_relaxed);
+}
+
+void tilefile_inc_png_encodes(uint64_t n)
+{
+    atomic_fetch_add_explicit(&g_total_png_encodes, n, memory_order_relaxed);
+}
+
+uint64_t tilefile_total_png_encodes(void)
+{
+    return atomic_load_explicit(&g_total_png_encodes, memory_order_relaxed);
 }
 
 void tilefile_explain_inc_cache_hits(uint64_t n)
@@ -283,6 +302,26 @@ enum tilefile_status tilefile_check(const unsigned char *data, size_t size, stru
     return TILEFILE_OK;
 }
 
+static void stat_to_snap(const struct stat *st, struct tilefile_stat_snap *out)
+{
+    memset(out, 0, sizeof *out);
+    out->dev = (uint64_t)st->st_dev;
+    out->ino = (uint64_t)st->st_ino;
+    out->size = st->st_size >= 0 ? (uint64_t)st->st_size : 0u;
+#ifdef __APPLE__
+    out->mtime_sec = (int64_t)st->st_mtime;
+    out->mtime_nsec = (int64_t)st->st_mtimensec;
+    out->ctime_sec = (int64_t)st->st_ctime;
+    out->ctime_nsec = (int64_t)st->st_ctimensec;
+#else
+    out->mtime_sec = (int64_t)st->st_mtim.tv_sec;
+    out->mtime_nsec = (int64_t)st->st_mtim.tv_nsec;
+    out->ctime_sec = (int64_t)st->st_ctim.tv_sec;
+    out->ctime_nsec = (int64_t)st->st_ctim.tv_nsec;
+#endif
+    out->valid = 1;
+}
+
 /* Closes fd, keeping errno, and returns status. */
 static enum tilefile_status close_with(int fd, enum tilefile_status status)
 {
@@ -338,6 +377,7 @@ enum tilefile_status tilefile_open(const char *path, struct tilefile *tf)
         tf->map = NULL;
         tf->size = size;
         tf->v2 = v2; /* owns fd */
+        stat_to_snap(&st, &tf->open_stat);
         return TILEFILE_OK;
     }
 
@@ -375,6 +415,7 @@ enum tilefile_status tilefile_open(const char *path, struct tilefile *tf)
         return status;
     }
     tf->map = map;
+    stat_to_snap(&st, &tf->open_stat);
     return TILEFILE_OK;
 }
 
@@ -410,6 +451,85 @@ void tilefile_set_cache(struct tilefile *tf, struct blkcache *cache)
 {
     if (tf != NULL && tf->format == TILEFILE_FORMAT_V2 && tf->v2 != NULL)
         gpt2_set_cache(tf->v2, cache);
+}
+
+void tilefile_set_bypass_cache(const struct tilefile *tf, int bypass)
+{
+    if (tf != NULL && tf->format == TILEFILE_FORMAT_V2 && tf->v2 != NULL)
+        gpt2_set_bypass_cache(tf->v2, bypass);
+}
+
+uint64_t tilefile_rotate_cache_epoch(const struct tilefile *tf)
+{
+    if (tf != NULL && tf->format == TILEFILE_FORMAT_V2 && tf->v2 != NULL)
+        return gpt2_rotate_cache_epoch(tf->v2);
+    return 0u;
+}
+
+void tilefile_purge_cache(const struct tilefile *tf)
+{
+    if (tf != NULL && tf->format == TILEFILE_FORMAT_V2 && tf->v2 != NULL)
+        gpt2_purge_cache(tf->v2);
+}
+
+void tilefile_purge_cache_id(const struct tilefile *tf, uint64_t dataset_id)
+{
+    if (tf != NULL && tf->format == TILEFILE_FORMAT_V2 && tf->v2 != NULL)
+        gpt2_purge_cache_id(tf->v2, dataset_id);
+}
+
+int tilefile_verify_open_header(const struct tilefile *tf)
+{
+    if (tf != NULL && tf->format == TILEFILE_FORMAT_V2 && tf->v2 != NULL)
+        return gpt2_verify_open_header(tf->v2);
+    return 0;
+}
+
+int tilefile_header_fingerprint(const struct tilefile *tf, uint64_t *fp1, uint64_t *fp2)
+{
+    if (tf == NULL || tf->format != TILEFILE_FORMAT_V2 || tf->v2 == NULL)
+        return -1;
+    gpt2_header_fingerprint(tf->v2, fp1, fp2);
+    return 0;
+}
+
+enum tilefile_stat_cmp tilefile_stat_compare(const struct tilefile_stat_snap *base,
+                                             const struct tilefile_stat_snap *cur)
+{
+    if (base == NULL || cur == NULL || !base->valid || !cur->valid)
+        return TILEFILE_STAT_MUTATED;
+    if (base->dev != cur->dev || base->ino != cur->ino || base->size != cur->size ||
+        base->mtime_sec != cur->mtime_sec || base->mtime_nsec != cur->mtime_nsec)
+        return TILEFILE_STAT_MUTATED;
+    if (base->ctime_sec != cur->ctime_sec || base->ctime_nsec != cur->ctime_nsec)
+        return TILEFILE_STAT_CTIME_ONLY;
+    return TILEFILE_STAT_UNCHANGED;
+}
+
+enum tilefile_stat_cmp tilefile_check_stat_against(const struct tilefile *tf,
+                                                   const struct tilefile_stat_snap *base,
+                                                   struct tilefile_stat_snap *cur_out)
+{
+    if (tf == NULL || tf->format != TILEFILE_FORMAT_V2 || tf->v2 == NULL || base == NULL || !base->valid)
+        return TILEFILE_STAT_NO_FD;
+    int fd = gpt2_fd(tf->v2);
+    if (fd < 0)
+        return TILEFILE_STAT_NO_FD;
+    struct stat st;
+    if (fstat(fd, &st) != 0)
+        return TILEFILE_STAT_MUTATED;
+    struct tilefile_stat_snap cur;
+    stat_to_snap(&st, &cur);
+    if (cur_out != NULL)
+        *cur_out = cur;
+    return tilefile_stat_compare(base, &cur);
+}
+
+enum tilefile_stat_cmp tilefile_check_stat(const struct tilefile *tf)
+{
+    if (tf == NULL)
+        return TILEFILE_STAT_NO_FD;
+    return tilefile_check_stat_against(tf, &tf->open_stat, NULL);
 }
 
 int tilefile_has_time(const struct tilefile *tf)
@@ -481,6 +601,23 @@ int tilefile_count_tile_time(const struct tilefile *tf, unsigned zoom, uint32_t 
     wm_cursor_release(wc);
     if (rc != 0)
         return we == WM_E_NOMEM ? -2 : we == WM_E_ARG ? -1 : we == WM_E_IO ? -4 : -3;
+    return 0;
+}
+
+int tilefile_tile_counts_v2(const struct tilefile *tf, unsigned zoom, uint32_t x, uint32_t y,
+                            uint64_t counts[256 * 256], uint64_t *points_out)
+{
+    if (tf == NULL || counts == NULL || points_out == NULL || tf->format != TILEFILE_FORMAT_V2 || tf->v2 == NULL ||
+        zoom > GEO_MAX_ZOOM || ((uint64_t)x >> zoom) != 0u || ((uint64_t)y >> zoom) != 0u)
+        return -1;
+    struct gpt2_cursor *cur = gpt2_cursor_acquire(tf->v2);
+    if (cur == NULL)
+        return -2;
+    int rc = gpt2_tile_counts(cur, zoom, x, y, counts, points_out);
+    enum gpt2_err_code err = gpt2_cursor_error(cur)->code;
+    gpt2_cursor_release(cur);
+    if (rc != 0)
+        return err == GPT2_E_NOMEM ? -2 : err == GPT2_E_ARG ? -1 : err == GPT2_E_IO ? -4 : -3;
     return 0;
 }
 

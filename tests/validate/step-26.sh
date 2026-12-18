@@ -410,7 +410,38 @@ try:
     sp_raw_pts = int(h_sp_raw["x-points"])
     assert 0 < sp_raw_pts < 131072, f"14/13490/6210 not sparse non-pyramid: raw_pts={sp_raw_pts}"
 
-    # Mandatory 9/9 byte-identical PNG SHA-256 comparison against fresh-built v1.0.0!
+    # Mandatory 9/9 canonical PNG parity vs fresh-built v1.0.0: every non-IDAT chunk (IHDR, PLTE
+    # palette order, tRNS, IEND) AND inflated IDAT scanlines must be byte-for-byte identical to v1.0.0
+    # (compressed IDAT bytes intentionally changed in Step 27 via deflate Z_RLE / level-1 tuning).
+    import zlib as _zlib
+    def png_canonical_parts(raw):
+        assert raw[:8] == b"\x89PNG\r\n\x1a\n", "bad PNG signature"
+        pos = 8
+        # Preserve exact chunk ordering (moving IDAT before PLTE changes the canonical tuple and fails!).
+        chunks = []
+        idats = []
+        saw_idat = False
+        while pos < len(raw):
+            assert pos + 12 <= len(raw), "truncated PNG chunk"
+            clen = struct.unpack_from(">I", raw, pos)[0]
+            ctype = raw[pos + 4 : pos + 8]
+            cdata = raw[pos + 8 : pos + 8 + clen]
+            ccrc = struct.unpack_from(">I", raw, pos + 8 + clen)[0]
+            assert (_zlib.crc32(ctype + cdata) & 0xFFFFFFFF) == ccrc, f"bad CRC on {ctype!r}"
+            if ctype == b"IDAT":
+                if not saw_idat:
+                    chunks.append((b"IDAT_INFLATED", None))
+                    saw_idat = True
+                elif chunks[-1][0] != b"IDAT_INFLATED":
+                    raise AssertionError("non-contiguous IDAT chunks")
+                idats.append(cdata)
+            else:
+                chunks.append((ctype, cdata))
+            pos += 12 + clen
+        assert saw_idat, "missing IDAT chunk"
+        inflated = _zlib.decompress(b"".join(idats))
+        return [(ct, inflated if ct == b"IDAT_INFLATED" else cd) for ct, cd in chunks]
+
     tile_checks = [
         ("dense 11/1686/776 1h",             q_1h, 3, None),
         ("dense 11/1686/776 1d",             q_1d, 3, None),
@@ -426,7 +457,7 @@ try:
     for desc, tp, want_ctype, want_pts_exact in tile_checks:
         b_cur, h_cur_t = get(conn, tp)
         b_v1, _ = get(c_v100, tp)
-        assert b_cur == b_v1, f"PNG byte mismatch vs v1.0.0 on {desc} ({tp})"
+        assert png_canonical_parts(b_cur) == png_canonical_parts(b_v1), f"PNG canonical chunk/scanline mismatch vs v1.0.0 on {desc} ({tp})"
         got_p = int(h_cur_t["x-points"])
         assert got_p > 0, f"{desc}: expected X-Points > 0"
         if want_pts_exact is not None:
@@ -439,7 +470,7 @@ try:
     print(f"  ok  T-Drive 10.1M 9/9 host /count: wm_extracts=0, max_p50={max_p50:.2f} ms, max_p95={max_p95:.2f} ms (oracle: {oracle_src})")
     print(f"  ok  T-Drive 11/1686/776: 1h p50={p50_1h:.2f} ms (<=2.0, {len(png_1h)} B, {int(hdr_1h['x-points']):,} pts) · "
           f"1d p50={p50_1d:.2f} ms (<=4.0, {len(png_1d)} B, {int(hdr_1d['x-points']):,} pts) · "
-          f"v1.0.0 byte-identical PNG SHA-256 {v100_checked}/{v100_checked} (incl. sparse raw={sp_raw_pts:,}<131K + partial-filtered RGBA color_type=6)")
+          f"v1.0.0 canonical PNG (IHDR+PLTE+tRNS+inflated IDAT) {v100_checked}/{v100_checked} (incl. sparse raw={sp_raw_pts:,}<131K + partial-filtered RGBA color_type=6)")
     assert p50_1h <= 2.0, f"11/1686/776 1h p50={p50_1h:.2f} ms > 2.0 ms"
     assert p50_1d <= 4.0, f"11/1686/776 1d p50={p50_1d:.2f} ms > 4.0 ms"
 finally:
