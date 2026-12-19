@@ -1,0 +1,43 @@
+/* fault_inject.h: SQLite-style Nth-fault injection control API for tests/fault/ binaries only
+ * (DESIGN §12.9, step 29). Never linked into production build/gpstiles. */
+#ifndef FAULT_INJECT_H
+#define FAULT_INJECT_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+enum fi_class {
+    FI_ALLOC = 0,
+    FI_PREAD,
+    FI_WRITE,
+    FI_FSYNC_FILE,
+    FI_FSYNC_DIR,
+    FI_RENAME,
+    FI_THREAD,
+    FI_TMPFILE,
+    FI_CLASS_N
+};
+
+enum fi_action {
+    FI_ACT_NONE = 0,
+    FI_ACT_ENOMEM,
+    FI_ACT_EIO,
+    FI_ACT_ENOSPC,
+    FI_ACT_EROFS,
+    FI_ACT_EINVAL,
+    FI_ACT_EINTR,
+    FI_ACT_SHORT,
+    FI_ACT_EOF,
+    FI_ACT_KILL_BEFORE,
+    FI_ACT_KILL_AFTER
+};
+
+void fi_reset_all(void);
+void fi_arm(enum fi_class cls, uint64_t fail_at_n, int sticky, enum fi_action act);
+void fi_set_force_single_thread(int enable);
+void fi_set_pread_hook(void (*fn)(uint64_t call_n, void *ctx), void *ctx);
+void fi_disarm(void);
+uint64_t fi_calls(enum fi_class cls);
+uint64_t fi_injected(enum fi_class cls);
+
+#endif /* FAULT_INJECT_H */

@@ -131,6 +131,44 @@ struct route {
 
 struct route server_route(const char *method, const char *target, const struct dataset *datasets, size_t count);
 
+enum server_head_status {
+    SERVER_HEAD_INCOMPLETE = 0, /* need more bytes */
+    SERVER_HEAD_OK = 1,         /* parsed & routed cleanly */
+    SERVER_HEAD_ERROR = 2       /* immediate HTTP error (400/403/405/414/431) */
+};
+
+struct server_head_state {
+    size_t used;
+    size_t scan_pos;
+    int skipped_leading_crlf;
+};
+
+enum server_http_method {
+    SERVER_METHOD_GET = 0,
+    SERVER_METHOD_HEAD = 1,
+    SERVER_METHOD_OTHER = 2
+};
+
+struct server_head_decision {
+    enum server_head_status status;
+    int error_code;        /* 400, 403, 405, 414, 431 on SERVER_HEAD_ERROR */
+    const char *error_msg; /* error detail on SERVER_HEAD_ERROR */
+    enum server_http_method method_kind;
+    int is_head;
+    int http11;
+    int keep_alive;        /* negotiated keep-alive before SERVER_KEEPALIVE_MAX cap */
+    size_t head_len;       /* bytes consumed (preserves buf[head_len..used) pipelined suffix) */
+    size_t headers_off;
+    size_t headers_len;
+    struct route route;
+};
+
+/* Pure production HTTP/1.1 incremental head framing, smuggling rejection, host check, and routing
+ * decision (called directly by the poll() reactor and fuzzed directly by fuzz_http, step 29). */
+void server_head_decide(char *buf, struct server_head_state *st, const struct dataset *datasets, size_t count,
+                        struct server_head_decision *out);
+int server_headers_match_etag(const char *headers, size_t headers_len, const char *strong_etag);
+
 struct server_opts {
     const struct blkcache *cache; /* optional shared cache handle for lock-free /metrics gauges */
     int access_log;               /* 1 when --access-log is enabled */

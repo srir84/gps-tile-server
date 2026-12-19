@@ -1,0 +1,82 @@
+GET /t HTTP/1.0
+f:
+If-None-Match: "ff0"
+.1ch:""
+If-None-Match: ""
+If-None-Match:"e"
+If-None-Match:"400"
+If-None-Match: ""
+If-None-Match:"ef."
+If-None-Match:"e"
+ch: -
+If-None-Match:""
+h::
+If-NonE-Match:""
+If-None-Match: "0"
+If-None-Match:""
+If-None-Match: ""
+If-None-Match: ""
+If-None-Match:"e"
+If-None-Match:"8"
+.:
+If-None-Match:""
+If-M:e.
+If-None-Match: "ef"
+If-None-Match:""
+If-None-Match:"e00"
+If-None-Match:""
+If-None-Match: "ef-"
+If-None-Match:"e"
+If-None-Match:"0"
+.:
+If-None-Match:"e00"
+If-None-Match:""
+If-None-Match: "e"
+If-None-Match:"e"
+If-None-Match:"4"
+.:80
+If-None-Match:""
+If-None-Match: "ef-"
+If-None-Match:"e"
+If-None-Match:""
+If-NonE-Match:""
+If-None-Match: ""
+h:0
+If-None-Match:"ef"
+If-N:"
+h::
+If-NonE-Match:""
+If-None-Match: "0"
+If-None-Match:""
+If-None-Match:""
+If-None-Match:""
+If-None-Match:"e"
+If-None-Match:"8"
+.:
+If-None-Match:""
+f-M:e.
+If-None-Match: "ef"
+If-None-Match:"-"
+If-None-Match:"e00"
+If-None-Match:""
+If-None-Match: "ef-"
+If-None-Match:"e"
+If-None-Match:"0"
+.:
+If-None-Match:"e00"
+If-None-Match: ""
+If-None-Match: "e"
+If-None-Match:"e"
+If-None-Match:"4"
+.:80
+If-None-Match:""
+If-None-Match: "ef-"
+If-None-Match:"e"
+If-None-Match:""
+If-NonE-Match:""
+If-None-Match: ""
+h: 5
+If-None-Match:"ef"
+If-None-Match:"e"
+If-None-Match:"2"
+

@@ -1,0 +1,19 @@
+GET / HTTP/1.0
+h:
+If-None-Match: "01.3456é89abcdeef-fdcba9876543210","0032251991abcdeef-fdcba9876ÀÀÃ…10"
+If-None-Match: "$061728394abcdebf-fd+/a9876543210","0123456789abcdeeë-fdcba9876234510" ,"0123456789abcdeef-fdcba9871543210",
+If-None-Match:"0123456789accdeef-fdcba987654321Ú" 
+If-None-Match:"0123456788abcdeef-fdcba8r7654:210" ,
+If-None-Match: "0123456789abcdeef-fdcba9876543210"
+If-None-Match: "0123456789abcdeef-fdcba987654321p"
+If-None-Match: "012345ó789abcdeef-fdcba8r76543210" ,
+M:
+If-None-Match: "0123456789abcdeef-fdcba9786543211" 
+If-None-Match:"0123456789abcdeef-fdcba6765432@10",
+If-None-Match:"0123456789abcdeef-fdcba6765432@10" ,
+h:
+If-None-Match: "0123456789abcdeef-fdcba8r76543211"
+c:,
+If-None-Match:"0123456789abcdeef-fdcba9876543210" 
+If-None-Match: "0123456…«0abcdeef-fdcba9876543210" 
+

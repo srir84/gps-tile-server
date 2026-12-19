@@ -7,6 +7,7 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include "sys.h"
 
 #define SHARD_INIT_RING 64u
 #define SHARD_INIT_BUCKETS 128u
@@ -95,7 +96,7 @@ struct blkcache_entry *blkcache_alloc(size_t payload_bytes)
     if (aligned == SIZE_MAX)
         return NULL;
     void *ptr = NULL;
-    if (posix_memalign(&ptr, ENTRY_HDR_ALIGN, aligned) != 0 || ptr == NULL)
+    if (sys_posix_memalign(&ptr, ENTRY_HDR_ALIGN, aligned) != 0 || ptr == NULL)
         return NULL;
     struct blkcache_entry *e = ptr;
     memset(e, 0, sizeof *e);
@@ -152,7 +153,7 @@ struct blkcache *blkcache_new_bytes(size_t max_bytes)
 {
     if (max_bytes == 0u)
         return NULL;
-    struct blkcache *c = calloc(1, sizeof *c);
+    struct blkcache *c = sys_calloc(1, sizeof *c);
     if (c == NULL)
         return NULL;
     c->cap_bytes = max_bytes;
@@ -166,8 +167,8 @@ struct blkcache *blkcache_new_bytes(size_t max_bytes)
         }
         s->lock_ready = 1;
         s->cap_bytes = per_shard + (i < rem ? 1u : 0u);
-        s->buckets = calloc(SHARD_INIT_BUCKETS, sizeof *s->buckets);
-        s->ring = malloc(SHARD_INIT_RING * sizeof *s->ring);
+        s->buckets = sys_calloc(SHARD_INIT_BUCKETS, sizeof *s->buckets);
+        s->ring = sys_malloc(SHARD_INIT_RING * sizeof *s->ring);
         if (s->buckets == NULL || s->ring == NULL) {
             blkcache_free(c);
             return NULL;
@@ -247,7 +248,7 @@ static int shard_ensure_capacity_locked(struct cache_shard *s)
         if (s->ring_cap > SIZE_MAX / (2u * sizeof *s->ring))
             return -1;
         size_t ncap = s->ring_cap * 2u;
-        struct blkcache_entry **nr = realloc(s->ring, ncap * sizeof *nr);
+        struct blkcache_entry **nr = sys_realloc(s->ring, ncap * sizeof *nr);
         if (nr == NULL)
             return -1;
         s->ring = nr;
@@ -257,7 +258,7 @@ static int shard_ensure_capacity_locked(struct cache_shard *s)
         if (s->bucket_cnt > SIZE_MAX / (2u * sizeof *s->buckets))
             return 0; /* keep existing table if doubling would overflow */
         size_t nb = s->bucket_cnt * 2u;
-        struct blkcache_entry **nt = calloc(nb, sizeof *nt);
+        struct blkcache_entry **nt = sys_calloc(nb, sizeof *nt);
         if (nt == NULL)
             return 0; /* non-fatal: keep existing table */
         for (size_t i = 0; i < s->ring_cnt; i++) {

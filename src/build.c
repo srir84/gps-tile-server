@@ -11,6 +11,7 @@
 #include "import.h"
 #include "radix.h"
 #include "wm.h"
+#include "sys.h"
 
 #define HISTOGRAM_BUCKETS 65536 /* top 16 bits of x or y: ~600 m at the equator */
 #define OUT_CODES 8192
@@ -55,13 +56,13 @@ struct build *build_start(size_t chunk_codes, FILE *runs)
 {
     if (chunk_codes == 0 || chunk_codes > SIZE_MAX / sizeof(uint64_t))
         return NULL;
-    struct build *b = calloc(1, sizeof *b);
+    struct build *b = sys_calloc(1, sizeof *b);
     if (b == NULL)
         return NULL;
     size_t chunk_bytes = chunk_codes * sizeof(uint64_t);
     size_t alloc_bytes = chunk_bytes < sizeof(struct radix_pair) ? sizeof(struct radix_pair) : chunk_bytes;
     /* cmd_build asks for no more than the input when its size is known (a large --mem, a small file). */
-    b->buf = malloc(alloc_bytes);
+    b->buf = sys_malloc(alloc_bytes);
     if (b->buf == NULL) {
         free(b);
         return NULL;
@@ -96,12 +97,12 @@ static enum build_status flush_run(struct build *b)
     if (b->input_kind == 2) {
         struct radix_pair *pairs = b->buf;
         radix_sort_pairs(pairs, b->filled, 0);
-        if (fwrite(pairs, sizeof *pairs, b->filled, b->runs) != b->filled)
+        if (sys_fwrite(pairs, sizeof *pairs, b->filled, b->runs) != b->filled)
             return BUILD_TEMP_ERROR;
     } else {
         uint64_t *codes = b->buf;
         radix_sort_u64(codes, b->filled, 0);
-        if (fwrite(codes, sizeof *codes, b->filled, b->runs) != b->filled)
+        if (sys_fwrite(codes, sizeof *codes, b->filled, b->runs) != b->filled)
             return BUILD_TEMP_ERROR;
     }
     b->run_start[b->run_count] = b->total;
@@ -169,14 +170,14 @@ enum build_status build_add_mode(struct build *b, FILE *in, int mode)
      * even one whose first 36 bytes happen to spell a 0-count timed header — are unambiguously
      * distinguished. */
     unsigned char head[40];
-    size_t got = fread(head, 1, sizeof head, in);
+    size_t got = sys_fread(head, 1, sizeof head, in);
     if (got >= 16u && build_is_gpt(head))
         return BUILD_GPT_INPUT;
     uint64_t expected_count = 0;
     int is_timed = 0;
     if (mode == 2) {
         if (got < IMPORT_TIMED_HEADER_SIZE || import_decode_timed_header(head, &expected_count) != 0)
-            return ferror(in) ? BUILD_READ_ERROR : BUILD_BAD_TIME;
+            return sys_ferror(in) ? BUILD_READ_ERROR : BUILD_BAD_TIME;
         is_timed = 1;
     } else if (mode == 0 && got >= IMPORT_TIMED_HEADER_SIZE &&
                import_decode_timed_header(head, &expected_count) == 0) {
@@ -195,9 +196,9 @@ enum build_status build_add_mode(struct build *b, FILE *in, int mode)
             if (carry > 0u)
                 return BUILD_BAD_TIME;
             unsigned char extra = 0;
-            if (fread(&extra, 1, 1, in) != 0)
+            if (sys_fread(&extra, 1, 1, in) != 0)
                 return BUILD_BAD_TIME;
-            return ferror(in) ? BUILD_READ_ERROR : BUILD_OK;
+            return sys_ferror(in) ? BUILD_READ_ERROR : BUILD_OK;
         }
 
         unsigned char rbuf[8192]; /* 512 timed records per read */
@@ -210,10 +211,10 @@ enum build_status build_add_mode(struct build *b, FILE *in, int mode)
                                    : (size_t)rem;
             size_t want_bytes = want_recs * IMPORT_TIMED_RECORD_SIZE;
             size_t need = want_bytes - carry;
-            size_t nread = carry + (need > 0u ? fread(rbuf + carry, 1, need, in) : 0u);
+            size_t nread = carry + (need > 0u ? sys_fread(rbuf + carry, 1, need, in) : 0u);
             carry = 0u;
             if (nread != want_bytes)
-                return ferror(in) ? BUILD_READ_ERROR : BUILD_BAD_TIME;
+                return sys_ferror(in) ? BUILD_READ_ERROR : BUILD_BAD_TIME;
             for (size_t i = 0; i < want_recs; i++) {
                 uint64_t code = load_le64(rbuf + IMPORT_TIMED_RECORD_SIZE * i);
                 int64_t ts = (int64_t)load_le64(rbuf + IMPORT_TIMED_RECORD_SIZE * i + 8u);
@@ -224,13 +225,13 @@ enum build_status build_add_mode(struct build *b, FILE *in, int mode)
             rem -= (uint64_t)want_recs;
         }
         unsigned char extra = 0;
-        if (fread(&extra, 1, 1, in) != 0)
+        if (sys_fread(&extra, 1, 1, in) != 0)
             return BUILD_BAD_TIME; /* trailing bytes past header count */
-        return ferror(in) ? BUILD_READ_ERROR : BUILD_OK;
+        return sys_ferror(in) ? BUILD_READ_ERROR : BUILD_OK;
     }
 
     if (got == 0u)
-        return ferror(in) ? BUILD_READ_ERROR : BUILD_OK;
+        return sys_ferror(in) ? BUILD_READ_ERROR : BUILD_OK;
     if (b->input_kind == 2)
         return BUILD_MIXED_INPUT;
     b->input_kind = 1;
@@ -241,7 +242,7 @@ enum build_status build_add_mode(struct build *b, FILE *in, int mode)
             return status;
     }
     if (got < sizeof head) {
-        if (ferror(in))
+        if (sys_ferror(in))
             return BUILD_READ_ERROR;
         return got % sizeof(uint64_t) == 0 ? BUILD_OK : BUILD_BAD_INPUT;
     }
@@ -254,13 +255,13 @@ enum build_status build_add_mode(struct build *b, FILE *in, int mode)
         }
         unsigned char *space = (unsigned char *)(codes + b->filled);
         size_t want = (b->chunk_codes - b->filled) * sizeof(uint64_t);
-        got = fread(space, 1, want, in);
+        got = sys_fread(space, 1, want, in);
         size_t ncodes = got / sizeof(uint64_t);
         for (size_t i = 0; i < ncodes; i++) /* .pts is little-endian; the chunk is in this machine's order */
             codes[b->filled + i] = load_le64(space + sizeof(uint64_t) * i);
         b->filled += ncodes;
         if (got < want) { /* fread stops short only at the end of the file or on an error */
-            if (ferror(in))
+            if (sys_ferror(in))
                 return BUILD_READ_ERROR;
             return got % sizeof(uint64_t) == 0 ? BUILD_OK : BUILD_BAD_INPUT;
         }
@@ -286,7 +287,8 @@ static int run_load(struct run *r, FILE *runs)
     r->have = n;
     if (n == 0)
         return 0;
-    if (fseeko(runs, (off_t)(r->pos * sizeof(uint64_t)), SEEK_SET) != 0 || fread(r->buf, sizeof(uint64_t), n, runs) != n)
+    if (sys_fseeko(runs, (off_t)(r->pos * sizeof(uint64_t)), SEEK_SET) != 0 ||
+        sys_fread(r->buf, sizeof(uint64_t), n, runs) != n)
         return -1;
     r->pos += n;
     r->left -= n;
@@ -381,9 +383,9 @@ static enum build_status merge(struct build *b, FILE *out, struct gpt2_writer *v
 {
     enum build_status status = BUILD_NO_MEMORY;
     size_t n = b->run_count;
-    struct run *runs = calloc(n, sizeof *runs);
-    size_t *heap = calloc(n, sizeof *heap);
-    unsigned char *out_buf = v2 == NULL ? malloc(OUT_CODES * sizeof(uint64_t)) : NULL;
+    struct run *runs = sys_calloc(n, sizeof *runs);
+    size_t *heap = sys_calloc(n, sizeof *heap);
+    unsigned char *out_buf = v2 == NULL ? sys_malloc(OUT_CODES * sizeof(uint64_t)) : NULL;
     if (runs == NULL || heap == NULL || (v2 == NULL && out_buf == NULL))
         goto done;
     /* The sort buffer is freed by now: windows share its size (minus v2 directory metadata) to stay near --mem. */
@@ -396,7 +398,7 @@ static enum build_status merge(struct build *b, FILE *out, struct gpt2_writer *v
     window = window < BUILD_MERGE_MIN ? BUILD_MERGE_MIN : window > BUILD_MERGE_CODES ? BUILD_MERGE_CODES : window;
     for (size_t i = 0; i < n; i++) {
         runs[i].window = window;
-        runs[i].buf = malloc(window * sizeof(uint64_t));
+        runs[i].buf = sys_malloc(window * sizeof(uint64_t));
         if (runs[i].buf == NULL)
             goto done;
         runs[i].pos = b->run_start[i];
@@ -422,7 +424,7 @@ static enum build_status merge(struct build *b, FILE *out, struct gpt2_writer *v
         } else {
             store_le64(out_buf + sizeof(uint64_t) * used++, code);
             if (used == OUT_CODES) {
-                if (fwrite(out_buf, sizeof(uint64_t), used, out) != used) {
+                if (sys_fwrite(out_buf, sizeof(uint64_t), used, out) != used) {
                     status = BUILD_WRITE_ERROR;
                     goto done;
                 }
@@ -442,7 +444,7 @@ static enum build_status merge(struct build *b, FILE *out, struct gpt2_writer *v
     if (v2 != NULL)
         status = BUILD_OK;
     else
-        status = fwrite(out_buf, sizeof(uint64_t), used, out) == used ? BUILD_OK : BUILD_WRITE_ERROR;
+        status = sys_fwrite(out_buf, sizeof(uint64_t), used, out) == used ? BUILD_OK : BUILD_WRITE_ERROR;
 done:
     if (runs != NULL) {
         for (size_t i = 0; i < b->run_count; i++)
@@ -468,8 +470,8 @@ static int pair_run_load(struct pair_run *r, FILE *runs)
     r->have = n;
     if (n == 0)
         return 0;
-    if (fseeko(runs, (off_t)(r->pos * sizeof(struct radix_pair)), SEEK_SET) != 0 ||
-        fread(r->buf, sizeof(struct radix_pair), n, runs) != n)
+    if (sys_fseeko(runs, (off_t)(r->pos * sizeof(struct radix_pair)), SEEK_SET) != 0 ||
+        sys_fread(r->buf, sizeof(struct radix_pair), n, runs) != n)
         return -1;
     r->pos += n;
     r->left -= n;
@@ -505,8 +507,8 @@ static enum build_status merge_timed(struct build *b, struct gpt2_writer *v2, ui
 {
     enum build_status status = BUILD_NO_MEMORY;
     size_t n = b->run_count;
-    struct pair_run *runs = calloc(n, sizeof *runs);
-    size_t *heap = calloc(n, sizeof *heap);
+    struct pair_run *runs = sys_calloc(n, sizeof *runs);
+    size_t *heap = sys_calloc(n, sizeof *heap);
     if (runs == NULL || heap == NULL)
         goto done;
 
@@ -519,7 +521,7 @@ static enum build_status merge_timed(struct build *b, struct gpt2_writer *v2, ui
 
     for (size_t i = 0; i < n; i++) {
         runs[i].window = window;
-        runs[i].buf = malloc(window * sizeof *runs[i].buf);
+        runs[i].buf = sys_malloc(window * sizeof *runs[i].buf);
         if (runs[i].buf == NULL)
             goto done;
         runs[i].pos = b->run_start[i];
@@ -565,7 +567,7 @@ done:
 static FILE *default_open_tmp(void *ctx)
 {
     (void)ctx;
-    return tmpfile();
+    return sys_tmpfile();
 }
 
 enum build_status build_finish_opts(struct build *b, FILE *out, const struct build_finish_opts *opts,
@@ -582,7 +584,7 @@ enum build_status build_finish_opts(struct build *b, FILE *out, const struct bui
     b->buf = NULL;
     *runs_used = b->run_count;
     memset(header, 0, sizeof *header);
-    if (fflush(b->runs) != 0)
+    if (sys_fflush(b->runs) != 0)
         return BUILD_TEMP_ERROR;
 
     if (b->input_kind == 2 && format != BUILD_FORMAT_V2)
@@ -607,8 +609,8 @@ enum build_status build_finish_opts(struct build *b, FILE *out, const struct bui
         if (status != BUILD_OK)
             return status;
         if (b->run_count > 0) {
-            struct stats s = {header, {0}, {0}, calloc(HISTOGRAM_BUCKETS, sizeof(uint64_t)),
-                              calloc(HISTOGRAM_BUCKETS, sizeof(uint64_t))};
+            struct stats s = {header, {0}, {0}, sys_calloc(HISTOGRAM_BUCKETS, sizeof(uint64_t)),
+                              sys_calloc(HISTOGRAM_BUCKETS, sizeof(uint64_t))};
             if (s.hist_x == NULL || s.hist_y == NULL)
                 status = BUILD_NO_MEMORY;
             else if (wm_ptr != NULL)
@@ -631,11 +633,11 @@ enum build_status build_finish_opts(struct build *b, FILE *out, const struct bui
     unsigned char bytes[BUILD_HEADER_SIZE] = {0};
     build_encode_header(header, bytes);
     memset(bytes + 8, 0, 4);
-    if (fwrite(bytes, 1, sizeof bytes, out) != sizeof bytes)
+    if (sys_fwrite(bytes, 1, sizeof bytes, out) != sizeof bytes)
         return BUILD_WRITE_ERROR;
     if (b->run_count > 0) {
-        struct stats s = {header, {0}, {0}, calloc(HISTOGRAM_BUCKETS, sizeof(uint64_t)),
-                          calloc(HISTOGRAM_BUCKETS, sizeof(uint64_t))};
+        struct stats s = {header, {0}, {0}, sys_calloc(HISTOGRAM_BUCKETS, sizeof(uint64_t)),
+                          sys_calloc(HISTOGRAM_BUCKETS, sizeof(uint64_t))};
         status = s.hist_x != NULL && s.hist_y != NULL ? merge(b, out, NULL, 0, &s) : BUILD_NO_MEMORY;
         if (status == BUILD_OK)
             set_view_box(header, s.hist_x, s.hist_y);
@@ -645,7 +647,7 @@ enum build_status build_finish_opts(struct build *b, FILE *out, const struct bui
             return status;
     }
     build_encode_header(header, bytes);
-    if (fseeko(out, 0, SEEK_SET) != 0 || fwrite(bytes, 1, sizeof bytes, out) != sizeof bytes || fflush(out) != 0)
+    if (sys_fseeko(out, 0, SEEK_SET) != 0 || sys_fwrite(bytes, 1, sizeof bytes, out) != sizeof bytes || sys_fflush(out) != 0)
         return BUILD_WRITE_ERROR;
     return BUILD_OK;
 }

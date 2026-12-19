@@ -6,6 +6,7 @@
 #include <zlib.h>
 
 #include "geo.h"
+#include "sys.h"
 
 #define NUMBER_CHARS "0123456789+-.eE"
 #define READ_SIZE (1u << 20) /* must be larger than IMPORT_MAX_LINE and IMPORT_MAX_POLYLINE_LINE */
@@ -478,9 +479,9 @@ static int next_line(struct line_reader *r, char **line, size_t *length)
             r->end = available;
         }
         r->start = 0;
-        size_t got = fread(r->buf + r->end, 1, READ_SIZE - r->end, r->in);
+        size_t got = sys_fread(r->buf + r->end, 1, READ_SIZE - r->end, r->in);
         if (got == 0) {
-            if (ferror(r->in))
+            if (sys_ferror(r->in))
                 return LINE_ERROR;
             r->eof = 1;
         }
@@ -492,7 +493,7 @@ static int write_code(FILE *out, uint64_t code)
 {
     unsigned char bytes[8];
     put_le64(bytes, code);
-    return fwrite(bytes, 1, sizeof bytes, out) == sizeof bytes ? 0 : -1;
+    return sys_fwrite(bytes, 1, sizeof bytes, out) == sizeof bytes ? 0 : -1;
 }
 
 static int write_timed_record(FILE *out, uint64_t code, int64_t ts)
@@ -500,7 +501,7 @@ static int write_timed_record(FILE *out, uint64_t code, int64_t ts)
     unsigned char bytes[16];
     put_le64(bytes, code);
     put_le64(bytes + 8, (uint64_t)ts);
-    return fwrite(bytes, 1, sizeof bytes, out) == sizeof bytes ? 0 : -1;
+    return sys_fwrite(bytes, 1, sizeof bytes, out) == sizeof bytes ? 0 : -1;
 }
 
 /* Counts one classified row or point, and writes a kept point. Returns 0, or -1 on a write error. */
@@ -599,7 +600,7 @@ static const char *tag_end(const char *s, size_t i, size_t n)
  * tag is a row; one with no '>' within IMPORT_MAX_GPX_TAG bytes (or before the end) is malformed. */
 static int gpx_stream(FILE *in, FILE *out, struct import_counts *counts)
 {
-    char *buf = malloc(READ_SIZE);
+    char *buf = sys_malloc(READ_SIZE);
     if (buf == NULL)
         return -1;
     size_t start = 0, end = 0;
@@ -630,9 +631,9 @@ static int gpx_stream(FILE *in, FILE *out, struct import_counts *counts)
         memmove(buf, buf + keep, end - keep);
         end -= keep;
         start = 0;
-        size_t got = fread(buf + end, 1, READ_SIZE - end, in);
+        size_t got = sys_fread(buf + end, 1, READ_SIZE - end, in);
         if (got == 0) {
-            if (ferror(in)) {
+            if (sys_ferror(in)) {
                 status = -1;
                 break;
             }
@@ -649,9 +650,9 @@ int import_stream(FILE *in, FILE *out, const struct import_options *options, str
     if (options->gpx)
         return gpx_stream(in, out, counts);
     int polyline = options->polyline_col != 0;
-    struct line_reader reader = {in, malloc(READ_SIZE + 1), 0, 0, 0,
+    struct line_reader reader = {in, sys_malloc(READ_SIZE + 1), 0, 0, 0,
                                  polyline ? IMPORT_MAX_POLYLINE_LINE : IMPORT_MAX_LINE};
-    double *lonlat = polyline ? malloc(2 * IMPORT_MAX_PAIRS * sizeof *lonlat) : NULL;
+    double *lonlat = polyline ? sys_malloc(2 * IMPORT_MAX_PAIRS * sizeof *lonlat) : NULL;
     int status = 0;
     if (reader.buf == NULL || (polyline && lonlat == NULL)) {
         status = -1;

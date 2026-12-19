@@ -75,6 +75,23 @@ jobs:
           ! grep -q "__popcountdi2" build/wm_undef.txt
       - name: make sanitize (ASan + UBSan)
         run: make sanitize CC=$CC
+      - name: Linux Clang LSan fault-injection & fuzz-corpus leak check (with canary)
+        if: runner.os == 'Linux' && matrix.cc == 'clang'
+        run: |
+          if ASAN_OPTIONS="detect_leaks=1:halt_on_error=1" build/san/tests/fault_unit --leak-canary 2>/tmp/canary.err; then
+            echo "ERROR: LSan canary did not detect deliberate leak" >&2
+            exit 1
+          fi
+          grep -q "detected memory leaks" /tmp/canary.err
+          ASAN_OPTIONS="detect_leaks=1:halt_on_error=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" build/san/tests/fault_unit
+          ASAN_OPTIONS="detect_leaks=1:halt_on_error=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" build/san/tests/fuzz_replay tests/fuzz/corpus
+      - name: libFuzzer smoke check (Clang)
+        if: runner.os == 'Linux' && matrix.cc == 'clang'
+        run: |
+          printf '#include <stddef.h>\nint LLVMFuzzerTestOneInput(const unsigned char *d, size_t n){(void)d;(void)n;return 0;}\n' | \
+            "$CC" -x c - -fsanitize=fuzzer -o /tmp/fz_probe
+          rm -f /tmp/fz_probe
+          FUZZ_CC="$CC" bash tools/fuzz.sh smoke 5
       - name: make tsan (ThreadSanitizer)
         run: |
           if [ "$(uname -s)" = "Linux" ]; then

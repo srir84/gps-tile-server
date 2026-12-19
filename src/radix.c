@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "sys.h"
 
 #define INSERTION_LIMIT 32u
 #define PARALLEL_MIN_N 65536u
@@ -169,7 +170,7 @@ static void pool_run(struct sort_pool *pool, struct afs_scratch *sc_opt)
     struct afs_scratch *owned = NULL;
     struct afs_scratch *sc = sc_opt;
     if (sc == NULL) {
-        owned = malloc(sizeof *owned);
+        owned = sys_malloc(sizeof *owned);
         sc = owned;
     }
     for (;;) {
@@ -199,7 +200,7 @@ static int push_task(struct sort_task **arr, size_t *len, size_t *cap, struct so
         size_t ncap = *cap == 0 ? 512u : (*cap <= SIZE_MAX / 2u ? *cap * 2u : 0);
         if (ncap == 0 || ncap > SIZE_MAX / sizeof **arr)
             return -1;
-        struct sort_task *next = realloc(*arr, ncap * sizeof *next);
+        struct sort_task *next = sys_realloc(*arr, ncap * sizeof *next);
         if (next == NULL)
             return -1;
         *arr = next;
@@ -236,7 +237,7 @@ void radix_sort_u64(uint64_t *data, size_t n, unsigned threads)
     if (threads > RADIX_MAX_THREADS)
         threads = RADIX_MAX_THREADS;
 
-    struct afs_scratch *sc = malloc(sizeof *sc);
+    struct afs_scratch *sc = sys_malloc(sizeof *sc);
     if (sc == NULL) {
         heap_sort(data, n);
         return;
@@ -336,7 +337,7 @@ void radix_sort_u64(uint64_t *data, size_t n, unsigned threads)
     size_t spawned = 0;
     if (masked) {
         for (size_t t = 0; t < want_workers; t++) {
-            if (pthread_create(&tids[spawned], NULL, pool_worker, &pool) == 0)
+            if (sys_pthread_create(&tids[spawned], NULL, pool_worker, &pool) == 0)
                 spawned++;
         }
         pthread_sigmask(SIG_SETMASK, &saved_set, NULL);
@@ -514,7 +515,7 @@ static void pair_pool_run(struct pair_pool *pool, struct afs_scratch_pair *sc)
 static void *pair_pool_worker(void *arg)
 {
     struct pair_pool *pool = arg;
-    struct afs_scratch_pair *sc = malloc(sizeof *sc);
+    struct afs_scratch_pair *sc = sys_malloc(sizeof *sc);
     pair_pool_run(pool, sc);
     free(sc);
     return NULL;
@@ -533,7 +534,7 @@ void radix_sort_pairs(struct radix_pair *data, size_t n, unsigned threads)
     if (threads > RADIX_MAX_THREADS)
         threads = RADIX_MAX_THREADS;
 
-    struct afs_scratch_pair *sc = malloc(sizeof *sc);
+    struct afs_scratch_pair *sc = sys_malloc(sizeof *sc);
     if (sc == NULL) {
         pair_heap_sort(data, n);
         return;
@@ -628,7 +629,7 @@ void radix_sort_pairs(struct radix_pair *data, size_t n, unsigned threads)
     size_t spawned = 0;
     if (masked) {
         for (size_t t = 0; t < want_workers; t++) {
-            if (pthread_create(&tids[spawned], NULL, pair_pool_worker, &pool) == 0)
+            if (sys_pthread_create(&tids[spawned], NULL, pair_pool_worker, &pool) == 0)
                 spawned++;
         }
         pthread_sigmask(SIG_SETMASK, &saved_set, NULL);

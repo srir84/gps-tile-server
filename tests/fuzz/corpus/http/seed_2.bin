@@ -1,0 +1,8 @@
+
+HEAD /metrics HTTP/1.1
+Host: [::1]:8080
+If-None-Match: *
+
+GET / HTTP/1.1
+Host: localhost
+

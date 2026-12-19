@@ -1,4 +1,5 @@
 tests/** linguist-vendored
+tests/fuzz/corpus/** -text -diff
 tools/** linguist-vendored
 www/leaflet/** linguist-vendored
 docs/** linguist-documentation

@@ -1,0 +1,1829 @@
+/* verify.c: streaming O(1)-RAM integrity verifier for v1 .gpt and v2 .gpt2 files declared in
+ * verify.h (DESIGN §12.9, step 29). Never calls mmap; verifies every CRC-32, canonical FOR-64
+ * encoding, sorted order, header stats, lockstep 25-zoom pyramid blobs, zero alignment padding,
+ * and Wavelet Matrix chunks + extrema in ~1.4 MiB fixed heap. */
+#define _POSIX_C_SOURCE 200809L /* open, fstat, pread with -std=c11 */
+
+#include "verify.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <zlib.h>
+
+#include "build.h"
+#include "for64.h"
+#include "geo.h"
+#include "gpt2.h"
+#include "import.h"
+#include "sys.h"
+#include "tilefile.h"
+#include "wm.h"
+
+#define VR_STAGE_BYTES (64u * 1024u)
+#define VR_DIR_BUF_BYTES (32u * 1024u)
+#define VR_Z_PIDX_BYTES 2048u
+#define VR_Z_BLOB_BYTES 4096u
+#define VR_HIST_BUCKETS 65536u
+#define VR_CRC_CHUNK (16u * 1024u * 1024u)
+#define VR_PREAD_MAX (1024u * 1024u * 1024u)
+
+static uint16_t load_le16(const unsigned char *p)
+{
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t load_le32(const unsigned char *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t load_le64(const unsigned char *p)
+{
+    return (uint64_t)load_le32(p) | ((uint64_t)load_le32(p + 4) << 32);
+}
+
+static uint32_t vr_crc32(uint32_t crc, const unsigned char *buf, size_t len)
+{
+    while (len > 0u) {
+        size_t take = len > VR_CRC_CHUNK ? VR_CRC_CHUNK : len;
+        crc = (uint32_t)crc32(crc, buf, (uInt)take);
+        buf += take;
+        len -= take;
+    }
+    return crc;
+}
+
+static uint32_t vr_bit_width_u32(uint32_t v)
+{
+    if (v == 0u)
+        return 1u;
+    uint32_t w = 0u;
+    while (v != 0u) {
+        w++;
+        v >>= 1;
+    }
+    return w;
+}
+
+/* Matches gpt2_mix64 / gpt2_fp_u64 in src/gpt2.c for identical 128-bit content fingerprints. */
+static uint64_t vr_mix64(uint64_t x)
+{
+    x ^= x >> 30;
+    x *= UINT64_C(0xbf58476d1ce4e5b9);
+    x ^= x >> 27;
+    x *= UINT64_C(0x94d049bb133111eb);
+    return x ^ (x >> 31);
+}
+
+static void vr_fp_u64(uint64_t *a, uint64_t *b, uint64_t v)
+{
+    *a = vr_mix64(*a ^ v);
+    *b = vr_mix64(*b + v + UINT64_C(0x9e3779b97f4a7c15));
+}
+
+static void vr_set_err(struct verify_result *r, enum verify_status st, const char *section, int sys_err,
+                       const char *fmt, ...)
+{
+    if (r->status != VERIFY_OK)
+        return;
+    r->status = st;
+    r->sys_errno = sys_err;
+    snprintf(r->section, sizeof r->section, "%s", section != NULL ? section : "file");
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(r->message, sizeof r->message, fmt, ap);
+    va_end(ap);
+    for (size_t i = 0; r->message[i] != '\0'; i++) {
+        unsigned char c = (unsigned char)r->message[i];
+        if (c < 0x20u || c >= 0x7fu)
+            r->message[i] = '?';
+    }
+}
+
+/* ---- Bounded Pure-pread() / Buffer Source ---- */
+
+struct vr_src {
+    int fd;                   /* >= 0 for fd mode, -1 for buffer mode */
+    const unsigned char *buf; /* non-NULL in buffer mode */
+    uint64_t size;
+};
+
+static int vr_read_exact(const struct vr_src *s, unsigned char *dst, size_t len, uint64_t off,
+                         struct verify_result *r, const char *section)
+{
+    if (off > s->size || len > s->size - off) {
+        vr_set_err(r, VERIFY_CORRUPT, section, 0, "%s truncated at offset %" PRIu64 " (need %zu bytes)",
+                   section, off, len);
+        return -1;
+    }
+    if (len == 0u)
+        return 0;
+    if (s->buf != NULL) {
+        memcpy(dst, s->buf + (size_t)off, len);
+        return 0;
+    }
+    size_t done = 0u;
+    while (done < len) {
+        size_t rem = len - done;
+        if (rem > VR_PREAD_MAX)
+            rem = VR_PREAD_MAX;
+        uint64_t cur = off + (uint64_t)done;
+        if (cur > (uint64_t)INT64_MAX) {
+            vr_set_err(r, VERIFY_CORRUPT, section, 0, "%s offset overflow %" PRIu64, section, cur);
+            return -1;
+        }
+        ssize_t got = sys_pread(s->fd, dst + done, rem, (off_t)cur);
+        if (got < 0) {
+            if (errno == EINTR)
+                continue;
+            int e = errno != 0 ? errno : EIO;
+            vr_set_err(r, VERIFY_IO_ERROR, section, e, "%s read failed at offset %" PRIu64 ": %s", section, cur,
+                       strerror(e));
+            return -1;
+        }
+        if (got == 0) {
+            vr_set_err(r, VERIFY_CORRUPT, section, 0, "%s unexpected EOF at offset %" PRIu64, section, cur);
+            return -1;
+        }
+        done += (size_t)got;
+    }
+    return 0;
+}
+
+/* ---- Sequential Buffered Stream Reader (O(1) RAM with optional running CRC-32) ---- */
+
+struct vr_stream {
+    const struct vr_src *src;
+    uint64_t pos;
+    uint64_t end;
+    unsigned char *buf;
+    size_t cap;
+    size_t off;
+    size_t len;
+    uint32_t crc;
+    int track_crc;
+};
+
+static void vr_stream_init(struct vr_stream *st, const struct vr_src *src, uint64_t start, uint64_t end,
+                           unsigned char *buf, size_t cap, int track_crc)
+{
+    st->src = src;
+    st->pos = start;
+    st->end = end;
+    st->buf = buf;
+    st->cap = cap;
+    st->off = 0u;
+    st->len = 0u;
+    st->crc = 0u;
+    st->track_crc = track_crc;
+}
+
+static uint64_t vr_stream_remaining(const struct vr_stream *st)
+{
+    return (st->end - st->pos) + (uint64_t)(st->len - st->off);
+}
+
+static int vr_stream_refill(struct vr_stream *st, struct verify_result *r, const char *section)
+{
+    st->off = 0u;
+    st->len = 0u;
+    if (st->pos >= st->end)
+        return 0;
+    uint64_t rem = st->end - st->pos;
+    size_t take = rem > (uint64_t)st->cap ? st->cap : (size_t)rem;
+    if (vr_read_exact(st->src, st->buf, take, st->pos, r, section) != 0)
+        return -1;
+    st->pos += (uint64_t)take;
+    st->len = take;
+    if (st->track_crc)
+        st->crc = vr_crc32(st->crc, st->buf, take);
+    return 1;
+}
+
+static int vr_stream_read(struct vr_stream *st, unsigned char *dst, size_t n, struct verify_result *r,
+                          const char *section)
+{
+    while (n > 0u) {
+        if (st->off == st->len) {
+            int rc = vr_stream_refill(st, r, section);
+            if (rc < 0)
+                return -1;
+            if (rc == 0) {
+                vr_set_err(r, VERIFY_CORRUPT, section, 0, "%s truncated stream at offset %" PRIu64, section, st->pos);
+                return -1;
+            }
+        }
+        size_t avail = st->len - st->off;
+        size_t take = n < avail ? n : avail;
+        memcpy(dst, st->buf + st->off, take);
+        st->off += take;
+        dst += take;
+        n -= take;
+    }
+    return 0;
+}
+
+static int vr_stream_read_byte(struct vr_stream *st, unsigned char *b_out, struct verify_result *r,
+                               const char *section)
+{
+    if (st->off == st->len) {
+        int rc = vr_stream_refill(st, r, section);
+        if (rc < 0)
+            return -1;
+        if (rc == 0) {
+            vr_set_err(r, VERIFY_CORRUPT, section, 0, "%s unexpected end of blob at offset %" PRIu64, section,
+                       st->pos);
+            return -1;
+        }
+    }
+    *b_out = st->buf[st->off++];
+    return 0;
+}
+
+/* Canonical LEB128 decoder matching decode_leb128() in src/gpt2.c (rejects overlong/overflow). */
+static int vr_stream_read_leb128(struct vr_stream *st, uint64_t *val_out, struct verify_result *r,
+                                 const char *section, uint64_t tile_key)
+{
+    unsigned char b0 = 0u;
+    if (vr_stream_read_byte(st, &b0, r, section) != 0)
+        return -1;
+    if ((b0 & 0x80u) == 0u) {
+        *val_out = b0;
+        return 0;
+    }
+    uint64_t v = (uint64_t)(b0 & 0x7Fu);
+    unsigned shift = 7u;
+    size_t bytes = 1u;
+    for (;;) {
+        if (bytes >= 10u) {
+            vr_set_err(r, VERIFY_CORRUPT, section, 0, "pyramid blob LEB128 overflow in tile_key=%" PRIu64, tile_key);
+            return -1;
+        }
+        unsigned char b = 0u;
+        if (vr_stream_read_byte(st, &b, r, section) != 0)
+            return -1;
+        bytes++;
+        if (bytes == 10u && b > 1u) {
+            vr_set_err(r, VERIFY_CORRUPT, section, 0, "pyramid blob 64-bit LEB128 overflow in tile_key=%" PRIu64,
+                       tile_key);
+            return -1;
+        }
+        if (b == 0u) {
+            vr_set_err(r, VERIFY_CORRUPT, section, 0, "pyramid blob non-minimal LEB128 in tile_key=%" PRIu64,
+                       tile_key);
+            return -1;
+        }
+        v |= (uint64_t)(b & 0x7Fu) << shift;
+        if ((b & 0x80u) == 0u) {
+            *val_out = v;
+            return 0;
+        }
+        shift += 7u;
+    }
+}
+
+/* ---- Exact Header Stats Accumulator (matches src/build.c:320-376) ---- */
+
+struct vr_stats {
+    struct build_header h;
+    uint64_t pixel[GEO_MAX_ZOOM + 1];
+    uint64_t same[GEO_MAX_ZOOM + 1];
+    uint64_t *hist_x;
+    uint64_t *hist_y;
+};
+
+static void vr_stats_point(struct vr_stats *s, uint64_t code)
+{
+    struct build_header *h = &s->h;
+    uint32_t x = 0u, y = 0u;
+    geo_split(code, &x, &y);
+    if (h->count == 0u) {
+        h->min_x = h->max_x = x;
+        h->min_y = h->max_y = y;
+    } else {
+        if (x < h->min_x)
+            h->min_x = x;
+        if (x > h->max_x)
+            h->max_x = x;
+        if (y < h->min_y)
+            h->min_y = y;
+        if (y > h->max_y)
+            h->max_y = y;
+    }
+    s->hist_x[x >> 16]++;
+    s->hist_y[y >> 16]++;
+    for (unsigned z = 0u; z <= GEO_MAX_ZOOM; z++) {
+        uint64_t pix = code >> (48u - 2u * z);
+        if (h->count > 0u && pix == s->pixel[z]) {
+            s->same[z]++;
+        } else {
+            s->pixel[z] = pix;
+            s->same[z] = 1u;
+        }
+        if (s->same[z] > h->max_pixel_count[z])
+            h->max_pixel_count[z] = s->same[z];
+    }
+    h->count++;
+}
+
+static uint32_t vr_bucket_of_rank(const uint64_t *hist, uint64_t rank)
+{
+    uint64_t seen = 0u;
+    uint32_t b = 0u;
+    for (; b < VR_HIST_BUCKETS - 1u; b++) {
+        seen += hist[b];
+        if (seen > rank)
+            break;
+    }
+    return b;
+}
+
+static void vr_compute_view(uint64_t count, const uint64_t *hx, const uint64_t *hy, uint64_t div, uint32_t *min_x,
+                            uint32_t *min_y, uint32_t *max_x, uint32_t *max_y)
+{
+    if (count == 0u) {
+        *min_x = *min_y = *max_x = *max_y = 0u;
+        return;
+    }
+    uint64_t cut = count / div;
+    *min_x = vr_bucket_of_rank(hx, cut) << 16;
+    *min_y = vr_bucket_of_rank(hy, cut) << 16;
+    *max_x = (vr_bucket_of_rank(hx, count - 1u - cut) << 16) | 0xFFFFu;
+    *max_y = (vr_bucket_of_rank(hy, count - 1u - cut) << 16) | 0xFFFFu;
+}
+
+static int vr_check_header_stats(const struct build_header *want, const struct vr_stats *got, int allow_legacy_1pct,
+                                 int *legacy_used_out, struct verify_result *r)
+{
+    if (got->h.count != want->count) {
+        vr_set_err(r, VERIFY_CORRUPT, "stats", 0, "point count mismatch (header=%" PRIu64 ", actual=%" PRIu64 ")",
+                   want->count, got->h.count);
+        return -1;
+    }
+    if (got->h.min_x != want->min_x || got->h.min_y != want->min_y || got->h.max_x != want->max_x ||
+        got->h.max_y != want->max_y) {
+        vr_set_err(r, VERIFY_CORRUPT, "stats", 0, "bounds mismatch vs point data");
+        return -1;
+    }
+    for (unsigned z = 0u; z <= GEO_MAX_ZOOM; z++) {
+        if (got->h.max_pixel_count[z] != want->max_pixel_count[z]) {
+            vr_set_err(r, VERIFY_CORRUPT, "stats", 0,
+                       "max_pixel_count[%u] mismatch (header=%" PRIu64 ", actual=%" PRIu64 ")", z,
+                       want->max_pixel_count[z], got->h.max_pixel_count[z]);
+            return -1;
+        }
+    }
+    uint32_t vx0 = 0u, vy0 = 0u, vx1 = 0u, vy1 = 0u;
+    vr_compute_view(got->h.count, got->hist_x, got->hist_y, 20u, &vx0, &vy0, &vx1, &vy1);
+    if (vx0 == want->view_min_x && vy0 == want->view_min_y && vx1 == want->view_max_x && vy1 == want->view_max_y) {
+        if (legacy_used_out != NULL)
+            *legacy_used_out = 0;
+        return 0;
+    }
+    if (allow_legacy_1pct && got->h.count > 0u) {
+        vr_compute_view(got->h.count, got->hist_x, got->hist_y, 100u, &vx0, &vy0, &vx1, &vy1);
+        if (vx0 == want->view_min_x && vy0 == want->view_min_y && vx1 == want->view_max_x &&
+            vy1 == want->view_max_y) {
+            if (legacy_used_out != NULL)
+                *legacy_used_out = 1;
+            return 0;
+        }
+    }
+    vr_set_err(r, VERIFY_CORRUPT, "stats", 0, "view_box mismatch vs point data");
+    return -1;
+}
+
+/* ---- v1 .gpt Streaming Verification (O(1) RAM, pread(), zero mmap) ---- */
+
+static int vr_is_v1_placeholder(const unsigned char h[BUILD_HEADER_SIZE])
+{
+    if (memcmp(h, BUILD_MAGIC, 8) != 0 || load_le32(h + 8) != 0u || load_le32(h + 12) != BUILD_HEADER_SIZE)
+        return 0;
+    for (size_t i = 16u; i < BUILD_HEADER_SIZE; i++) {
+        if (h[i] != 0u)
+            return 0;
+    }
+    return 1;
+}
+
+static enum verify_status verify_v1(const struct vr_src *src, const unsigned char hbuf[BUILD_HEADER_SIZE],
+                                    struct verify_result *r)
+{
+    r->format = 1;
+    uint32_t ver = load_le32(hbuf + 8);
+    if (ver == 0u) {
+        if (vr_is_v1_placeholder(hbuf)) {
+            vr_set_err(r, VERIFY_UNFINISHED, "header", 0, "unfinished v1 build (placeholder version=0)");
+            return r->status;
+        }
+        vr_set_err(r, VERIFY_CORRUPT, "header", 0, "header version=0 on non-placeholder v1 header (offset 8)");
+        return r->status;
+    }
+    if (ver != BUILD_VERSION) {
+        vr_set_err(r, VERIFY_CORRUPT, "header", 0, "unsupported v1 header version %" PRIu32 " (offset 8)", ver);
+        return r->status;
+    }
+    if (load_le32(hbuf + 12) != BUILD_HEADER_SIZE) {
+        vr_set_err(r, VERIFY_CORRUPT, "header", 0, "invalid v1 header_size %" PRIu32 " (offset 12)",
+                   load_le32(hbuf + 12));
+        return r->status;
+    }
+    uint64_t count = load_le64(hbuf + 16);
+    if (src->size > (uint64_t)INT64_MAX || count > (src->size - BUILD_HEADER_SIZE) / 8u ||
+        src->size - BUILD_HEADER_SIZE != count * 8u) {
+        vr_set_err(r, VERIFY_CORRUPT, "header", 0, "v1 file size %" PRIu64 " does not match count=%" PRIu64,
+                   src->size, count);
+        return r->status;
+    }
+
+    struct build_header hdr;
+    memset(&hdr, 0, sizeof hdr);
+    hdr.count = count;
+    hdr.min_x = load_le32(hbuf + 24);
+    hdr.min_y = load_le32(hbuf + 28);
+    hdr.max_x = load_le32(hbuf + 32);
+    hdr.max_y = load_le32(hbuf + 36);
+    for (unsigned z = 0u; z <= GEO_MAX_ZOOM; z++)
+        hdr.max_pixel_count[z] = load_le64(hbuf + 40u + 8u * z);
+    hdr.view_min_x = load_le32(hbuf + 240);
+    hdr.view_min_y = load_le32(hbuf + 244);
+    hdr.view_max_x = load_le32(hbuf + 248);
+    hdr.view_max_y = load_le32(hbuf + 252);
+    if (!tilefile_stats_possible(&hdr)) {
+        vr_set_err(r, VERIFY_CORRUPT, "header", 0, "impossible v1 header stats");
+        return r->status;
+    }
+    r->count = count;
+    if (count == 0u)
+        return VERIFY_OK;
+
+    struct vr_stats stats;
+    memset(&stats, 0, sizeof stats);
+    stats.hist_x = sys_calloc(VR_HIST_BUCKETS, sizeof(uint64_t));
+    stats.hist_y = sys_calloc(VR_HIST_BUCKETS, sizeof(uint64_t));
+    unsigned char *stage = sys_malloc(VR_STAGE_BYTES);
+    if (stats.hist_x == NULL || stats.hist_y == NULL || stage == NULL) {
+        free(stats.hist_x);
+        free(stats.hist_y);
+        free(stage);
+        vr_set_err(r, VERIFY_NO_MEMORY, "file", ENOMEM, "out of memory allocating verify buffers");
+        return r->status;
+    }
+
+    uint64_t idx = 0u;
+    uint64_t prev = 0u;
+    uint64_t pos = BUILD_HEADER_SIZE;
+    while (idx < count) {
+        uint64_t rem = count - idx;
+        size_t take = rem > (VR_STAGE_BYTES / 8u) ? (VR_STAGE_BYTES / 8u) : (size_t)rem;
+        size_t bytes = take * 8u;
+        if (vr_read_exact(src, stage, bytes, pos, r, "points") != 0)
+            break;
+        for (size_t i = 0u; i < take; i++) {
+            uint64_t code = load_le64(stage + 8u * i);
+            if ((idx > 0u || i > 0u) && code < prev) {
+                uint64_t bad_i = idx + (uint64_t)i;
+                vr_set_err(r, VERIFY_CORRUPT, "points", 0, "unsorted v1 code at point %" PRIu64 " (offset %" PRIu64 ")",
+                           bad_i, BUILD_HEADER_SIZE + bad_i * 8u);
+                goto done;
+            }
+            prev = code;
+            vr_stats_point(&stats, code);
+        }
+        pos += (uint64_t)bytes;
+        idx += (uint64_t)take;
+    }
+    if (r->status == VERIFY_OK)
+        (void)vr_check_header_stats(&hdr, &stats, 1, &r->legacy_1pct, r);
+
+done:
+    free(stats.hist_x);
+    free(stats.hist_y);
+    free(stage);
+    return r->status;
+}
+
+/* ---- v2 .gpt2 Streaming Lockstep Verification (O(1) RAM) ---- */
+
+struct vr_v2_meta {
+    uint32_t flags;
+    uint64_t pyr_thresh;
+    uint64_t block_count;
+    uint64_t pidx_count;
+    uint64_t sb_off;
+    uint64_t pyr_off;
+    uint64_t dir_off;
+    uint64_t pidx_off;
+    uint64_t file_size;
+    uint32_t dir_crc32;
+    uint32_t pidx_crc32;
+    uint64_t wm_off;
+    uint64_t wm_bytes;
+    int64_t t_epoch;
+    uint32_t t_step;
+    uint32_t wm_crc32;
+    uint32_t wm_bits;
+};
+
+static int vr_is_v2_placeholder(const unsigned char h[GPT2_HEADER_SIZE])
+{
+    if (memcmp(h, GPT2_MAGIC, 8) != 0 || load_le32(h + 8) != 0u || load_le32(h + 12) != GPT2_HEADER_SIZE ||
+        load_le32(h + 264) != FOR64_SUPER || load_le32(h + 268) != FOR64_BLOCK)
+        return 0;
+    for (size_t i = 16u; i < GPT2_HEADER_SIZE; i++) {
+        if (i >= 264u && i < 272u)
+            continue;
+        if (h[i] != 0u)
+            return 0;
+    }
+    return 1;
+}
+
+static int vr_parse_v2_header(const unsigned char in[GPT2_HEADER_SIZE], uint64_t actual_size,
+                              struct build_header *h, struct vr_v2_meta *m, struct verify_result *r)
+{
+    uint32_t version = load_le32(in + 8);
+    if (version == 0u) {
+        if (vr_is_v2_placeholder(in)) {
+            vr_set_err(r, VERIFY_UNFINISHED, "header", 0, "unfinished v2 build (placeholder version=0)");
+            return -1;
+        }
+        vr_set_err(r, VERIFY_CORRUPT, "header", 0, "header version=0 on non-placeholder v2 header (offset 8)");
+        return -1;
+    }
+    if (version != GPT2_VERSION) {
+        vr_set_err(r, VERIFY_CORRUPT, "header", 0, "unsupported v2 header version %" PRIu32 " (offset 8)", version);
+        return -1;
+    }
+    if (load_le32(in + 12) != GPT2_HEADER_SIZE) {
+        vr_set_err(r, VERIFY_CORRUPT, "header", 0, "invalid v2 header_size %" PRIu32 " (offset 12)",
+                   load_le32(in + 12));
+        return -1;
+    }
+
+    unsigned char copy[GPT2_HEADER_SIZE];
+    memcpy(copy, in, GPT2_HEADER_SIZE);
+    memset(copy + 16, 0, 4);
+    uint32_t want_crc = vr_crc32(0u, copy, GPT2_HEADER_SIZE);
+    uint32_t got_crc = load_le32(in + 16);
+    if (want_crc != got_crc) {
+        vr_set_err(r, VERIFY_CORRUPT, "header", 0,
+                   "header CRC-32 mismatch (offset 0..511, stored=0x%08" PRIx32 ", actual=0x%08" PRIx32 ")",
+                   got_crc, want_crc);
+        return -1;
+    }
+
+    uint32_t flags = load_le32(in + 20);
+    if ((flags & ~GPT2_FLAG_WM_TIME) != 0u) {
+        vr_set_err(r, VERIFY_CORRUPT, "header", 0, "unknown header flags 0x%08" PRIx32 " (offset 20)", flags);
+        return -1;
+    }
+    for (size_t i = 380u; i < GPT2_HEADER_SIZE; i++) {
+        if (in[i] != 0u) {
+            vr_set_err(r, VERIFY_CORRUPT, "header", 0, "non-zero reserved header byte at offset %zu", i);
+            return -1;
+        }
+    }
+    if (load_le32(in + 264) != FOR64_SUPER || load_le32(in + 268) != FOR64_BLOCK) {
+        vr_set_err(r, VERIFY_CORRUPT, "header", 0, "invalid FOR-64 block parameters in header (offset 264..271)");
+        return -1;
+    }
+
+    memset(h, 0, sizeof *h);
+    h->count = load_le64(in + 24);
+    h->min_x = load_le32(in + 32);
+    h->min_y = load_le32(in + 36);
+    h->max_x = load_le32(in + 40);
+    h->max_y = load_le32(in + 44);
+    h->view_min_x = load_le32(in + 48);
+    h->view_min_y = load_le32(in + 52);
+    h->view_max_x = load_le32(in + 56);
+    h->view_max_y = load_le32(in + 60);
+    for (unsigned z = 0u; z <= GEO_MAX_ZOOM; z++)
+        h->max_pixel_count[z] = load_le64(in + 64u + 8u * z);
+    if (!tilefile_stats_possible(h)) {
+        vr_set_err(r, VERIFY_CORRUPT, "header", 0, "impossible header stats");
+        return -1;
+    }
+
+    memset(m, 0, sizeof *m);
+    m->flags = flags;
+    m->pyr_thresh = load_le64(in + 272);
+    m->block_count = load_le64(in + 280);
+    m->pidx_count = load_le64(in + 288);
+    m->sb_off = load_le64(in + 296);
+    m->pyr_off = load_le64(in + 304);
+    m->dir_off = load_le64(in + 312);
+    m->pidx_off = load_le64(in + 320);
+    m->file_size = load_le64(in + 328);
+    m->dir_crc32 = load_le32(in + 336);
+    m->pidx_crc32 = load_le32(in + 340);
+    m->wm_off = load_le64(in + 344);
+    m->wm_bytes = load_le64(in + 352);
+    m->t_epoch = (int64_t)load_le64(in + 360);
+    m->t_step = load_le32(in + 368);
+    m->wm_crc32 = load_le32(in + 372);
+    m->wm_bits = load_le32(in + 376);
+
+    if (m->pyr_thresh < GPT2_MIN_PYR_THRESH || m->pyr_thresh > GPT2_MAX_PYR_THRESH) {
+        vr_set_err(r, VERIFY_CORRUPT, "header", 0, "invalid pyr_thresh %" PRIu64, m->pyr_thresh);
+        return -1;
+    }
+    uint64_t expected_blocks = h->count / FOR64_SUPER + (h->count % FOR64_SUPER != 0u ? 1u : 0u);
+    if (m->block_count != expected_blocks) {
+        vr_set_err(r, VERIFY_CORRUPT, "header", 0, "block_count mismatch (%" PRIu64 " vs %" PRIu64 ")",
+                   m->block_count, expected_blocks);
+        return -1;
+    }
+    if ((h->count < m->pyr_thresh) != (m->pidx_count == 0u)) {
+        vr_set_err(r, VERIFY_CORRUPT, "header", 0, "pidx_count %" PRIu64 " contradicts count/pyr_thresh",
+                   m->pidx_count);
+        return -1;
+    }
+    if (m->file_size != actual_size || m->file_size > (uint64_t)INT64_MAX) {
+        vr_set_err(r, VERIFY_CORRUPT, "header", 0, "file_size mismatch (header=%" PRIu64 ", actual=%" PRIu64 ")",
+                   m->file_size, actual_size);
+        return -1;
+    }
+    if (m->sb_off != GPT2_HEADER_SIZE || m->pyr_off < m->sb_off || m->dir_off < m->pyr_off ||
+        m->dir_off > m->file_size || (m->pidx_count == 0u && m->dir_off != m->pyr_off)) {
+        vr_set_err(r, VERIFY_CORRUPT, "header", 0, "invalid section offsets in header");
+        return -1;
+    }
+
+    uint64_t sb_bytes = m->pyr_off - m->sb_off;
+    uint64_t full_sbs = h->count / FOR64_SUPER;
+    size_t tail_n = (size_t)(h->count % FOR64_SUPER);
+    uint64_t full_min = (uint64_t)for64_min_bytes(FOR64_SUPER);
+    uint64_t full_max = (uint64_t)for64_max_bytes(FOR64_SUPER);
+    uint64_t tail_min = tail_n > 0u ? (uint64_t)for64_min_bytes(tail_n) : 0u;
+    uint64_t tail_max = tail_n > 0u ? (uint64_t)for64_max_bytes(tail_n) : 0u;
+    if (full_sbs > (UINT64_MAX - tail_min) / full_min || sb_bytes < full_sbs * full_min + tail_min ||
+        (full_sbs <= (UINT64_MAX - tail_max) / full_max && sb_bytes > full_sbs * full_max + tail_max)) {
+        vr_set_err(r, VERIFY_CORRUPT, "header", 0, "superblock section bytes %" PRIu64 " out of FOR-64 bounds",
+                   sb_bytes);
+        return -1;
+    }
+
+    uint64_t max_per_zoom = h->count / m->pyr_thresh;
+    uint64_t max_pidx = max_per_zoom <= UINT64_MAX / (GEO_MAX_ZOOM + 1u)
+                            ? max_per_zoom * (GEO_MAX_ZOOM + 1u)
+                            : UINT64_MAX;
+    if (m->pidx_count > max_pidx || m->pidx_count > m->dir_off - m->pyr_off) {
+        vr_set_err(r, VERIFY_CORRUPT, "header", 0, "pidx_count %" PRIu64 " exceeds bounds", m->pidx_count);
+        return -1;
+    }
+
+    if (m->block_count > (UINT64_MAX - 8u) / 20u) {
+        vr_set_err(r, VERIFY_CORRUPT, "header", 0, "directory byte size overflow");
+        return -1;
+    }
+    uint64_t dir_bytes = m->block_count * 20u + 8u;
+    if (dir_bytes > m->file_size - m->dir_off || m->pidx_off != m->dir_off + dir_bytes) {
+        vr_set_err(r, VERIFY_CORRUPT, "header", 0, "directory/pidx offset mismatch");
+        return -1;
+    }
+
+    if (m->pidx_count > UINT64_MAX / GPT2_PENTRY_WIRE_SIZE) {
+        vr_set_err(r, VERIFY_CORRUPT, "header", 0, "pidx byte size overflow");
+        return -1;
+    }
+    uint64_t pidx_bytes = m->pidx_count * GPT2_PENTRY_WIRE_SIZE;
+    if (pidx_bytes > m->file_size - m->pidx_off) {
+        vr_set_err(r, VERIFY_CORRUPT, "header", 0, "pidx extends past EOF");
+        return -1;
+    }
+    uint64_t end_pidx = m->pidx_off + pidx_bytes;
+
+    if ((flags & GPT2_FLAG_WM_TIME) == 0u) {
+        if (m->wm_off != 0u || m->wm_bytes != 0u || m->t_epoch != 0 || m->t_step != 0u || m->wm_crc32 != 0u ||
+            m->wm_bits != 0u) {
+            vr_set_err(r, VERIFY_CORRUPT, "header", 0, "non-zero WM header fields without WM flag");
+            return -1;
+        }
+        if (end_pidx != m->file_size) {
+            vr_set_err(r, VERIFY_CORRUPT, "header", 0, "trailing bytes after pidx (end=%" PRIu64 ", size=%" PRIu64 ")",
+                       end_pidx, m->file_size);
+            return -1;
+        }
+    } else {
+        if (m->wm_bits == 0u || m->wm_bits > WM_MAX_BITS || m->t_step == 0u || h->count == 0u ||
+            end_pidx > UINT64_MAX - 63u) {
+            vr_set_err(r, VERIFY_CORRUPT, "header", 0, "invalid WM parameters in header");
+            return -1;
+        }
+        uint64_t want_wm_off = (end_pidx + 63u) & ~UINT64_C(63);
+        uint64_t want_wm = wm_section_bytes(h->count, m->wm_bits);
+        if (want_wm == 0u || m->wm_off != want_wm_off || m->wm_bytes != want_wm || m->wm_off > m->file_size ||
+            m->wm_bytes != m->file_size - m->wm_off) {
+            vr_set_err(r, VERIFY_CORRUPT, "header", 0, "WM section offset/size mismatch in header");
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* ---- Per-Zoom Lockstep Pyramid Entry + Blob Verifier (25 instances = ~150 KiB fixed) ---- */
+
+struct vr_zstate {
+    unsigned z;
+    uint64_t pyr_thresh;
+    uint64_t max_px;
+    struct vr_stream pidx_st;
+    uint64_t pidx_rem;
+    int have_next;
+    uint64_t next_tk;
+    uint64_t next_off;
+    uint64_t next_pts;
+    uint32_t next_clen;
+    uint32_t next_crc;
+
+    int have_tile;
+    uint64_t cur_pref;
+    uint64_t cur_cnt;
+
+    int in_pyr;
+    struct vr_stream blob_st;
+    unsigned char *blob_buf;
+    uint64_t exp_tk;
+    uint64_t exp_pts;
+    uint32_t exp_crc;
+    uint32_t next_blob_cell;
+    int have_cell;
+    uint32_t cur_cell;
+    uint64_t cur_cell_cnt;
+};
+
+static int vr_z_load_next_pidx(struct vr_zstate *zs, struct verify_result *r)
+{
+    if (zs->pidx_rem == 0u) {
+        zs->have_next = 0;
+        return 0;
+    }
+    unsigned char rec[GPT2_PENTRY_WIRE_SIZE];
+    if (vr_stream_read(&zs->pidx_st, rec, sizeof rec, r, "pyramid_index") != 0)
+        return -1;
+    zs->pidx_rem--;
+    zs->have_next = 1;
+    zs->next_tk = load_le64(rec + 0);
+    zs->next_off = load_le64(rec + 8);
+    zs->next_pts = load_le64(rec + 16);
+    zs->next_clen = load_le32(rec + 24);
+    zs->next_crc = load_le32(rec + 28);
+    return 0;
+}
+
+static int vr_z_flush_cell(struct vr_zstate *zs, struct verify_result *r)
+{
+    if (!zs->have_cell)
+        return 0;
+    uint32_t cell = zs->cur_cell;
+    uint64_t cnt = zs->cur_cell_cnt;
+    if (cell > zs->next_blob_cell) {
+        uint64_t tok = 0u;
+        if (vr_stream_read_leb128(&zs->blob_st, &tok, r, "pyramid_blob", zs->exp_tk) != 0)
+            return -1;
+        uint64_t want_zrun = (uint64_t)(cell - zs->next_blob_cell);
+        if ((tok & 1u) == 0u || (tok >> 1) != want_zrun) {
+            vr_set_err(r, VERIFY_CORRUPT, "pyramid_blob", 0,
+                       "pyramid blob zero-run mismatch in tile_key=%" PRIu64 " at cell %" PRIu32, zs->exp_tk, cell);
+            return -1;
+        }
+        zs->next_blob_cell = cell;
+    }
+    uint64_t tok = 0u;
+    if (vr_stream_read_leb128(&zs->blob_st, &tok, r, "pyramid_blob", zs->exp_tk) != 0)
+        return -1;
+    uint64_t bcnt = tok >> 1;
+    if ((tok & 1u) != 0u || bcnt != cnt || bcnt == 0u || bcnt > zs->max_px) {
+        vr_set_err(r, VERIFY_CORRUPT, "pyramid_blob", 0,
+                   "pyramid blob pixel count mismatch in tile_key=%" PRIu64 " cell %" PRIu32 " (blob=%" PRIu64
+                   ", superblocks=%" PRIu64 ")",
+                   zs->exp_tk, cell, bcnt, cnt);
+        return -1;
+    }
+    zs->next_blob_cell = cell + 1u;
+    zs->have_cell = 0;
+    zs->cur_cell_cnt = 0u;
+    return 0;
+}
+
+static int vr_z_finish_tile(struct vr_zstate *zs, struct verify_result *r)
+{
+    if (!zs->have_tile)
+        return 0;
+    if (zs->in_pyr) {
+        if (vr_z_flush_cell(zs, r) != 0)
+            return -1;
+        if (zs->next_blob_cell < GPT2_TILE_PIXELS) {
+            uint64_t tok = 0u;
+            if (vr_stream_read_leb128(&zs->blob_st, &tok, r, "pyramid_blob", zs->exp_tk) != 0)
+                return -1;
+            uint64_t want_zrun = (uint64_t)(GPT2_TILE_PIXELS - zs->next_blob_cell);
+            if ((tok & 1u) == 0u || (tok >> 1) != want_zrun) {
+                vr_set_err(r, VERIFY_CORRUPT, "pyramid_blob", 0,
+                           "pyramid blob trailing zero-run mismatch in tile_key=%" PRIu64, zs->exp_tk);
+                return -1;
+            }
+            zs->next_blob_cell = GPT2_TILE_PIXELS;
+        }
+        if (vr_stream_remaining(&zs->blob_st) != 0u) {
+            vr_set_err(r, VERIFY_CORRUPT, "pyramid_blob", 0,
+                       "pyramid blob trailing bytes in tile_key=%" PRIu64, zs->exp_tk);
+            return -1;
+        }
+        if (zs->blob_st.crc != zs->exp_crc) {
+            vr_set_err(r, VERIFY_CORRUPT, "pyramid_blob", 0,
+                       "pyramid blob CRC-32 mismatch in tile_key=%" PRIu64 " (stored=0x%08" PRIx32
+                       ", actual=0x%08" PRIx32 ")",
+                       zs->exp_tk, zs->exp_crc, zs->blob_st.crc);
+            return -1;
+        }
+        if (zs->cur_cnt != zs->exp_pts || zs->cur_cnt < zs->pyr_thresh) {
+            vr_set_err(r, VERIFY_CORRUPT, "pyramid_index", 0,
+                       "pyramid tile_points mismatch in tile_key=%" PRIu64 " (pidx=%" PRIu64 ", actual=%" PRIu64 ")",
+                       zs->exp_tk, zs->exp_pts, zs->cur_cnt);
+            return -1;
+        }
+        zs->in_pyr = 0;
+        if (vr_z_load_next_pidx(zs, r) != 0)
+            return -1;
+    } else if (zs->cur_cnt >= zs->pyr_thresh) {
+        uint64_t tk = ((uint64_t)zs->z << 48) | zs->cur_pref;
+        vr_set_err(r, VERIFY_CORRUPT, "pyramid_index", 0,
+                   "missing dense pyramid tile_key=%" PRIu64 " (points=%" PRIu64 " >= thresh=%" PRIu64 ")", tk,
+                   zs->cur_cnt, zs->pyr_thresh);
+        return -1;
+    }
+    zs->have_tile = 0;
+    zs->cur_cnt = 0u;
+    return 0;
+}
+
+static int vr_z_push(struct vr_zstate *zs, const struct vr_src *src, uint64_t code, struct verify_result *r)
+{
+    uint64_t pref = zs->z == 0u ? 0u : (code >> (64u - 2u * zs->z));
+    uint32_t cell = (uint32_t)((code >> (48u - 2u * zs->z)) & 0xFFFFu);
+    if (!zs->have_tile || pref != zs->cur_pref) {
+        if (zs->have_tile && vr_z_finish_tile(zs, r) != 0)
+            return -1;
+        uint64_t tk = ((uint64_t)zs->z << 48) | pref;
+        if (zs->have_next && zs->next_tk < tk) {
+            vr_set_err(r, VERIFY_CORRUPT, "pyramid_index", 0,
+                       "spurious pyramid index entry tile_key=%" PRIu64 " has no matching points", zs->next_tk);
+            return -1;
+        }
+        zs->have_tile = 1;
+        zs->cur_pref = pref;
+        zs->cur_cnt = 0u;
+        if (zs->have_next && zs->next_tk == tk) {
+            zs->in_pyr = 1;
+            zs->exp_tk = zs->next_tk;
+            zs->exp_pts = zs->next_pts;
+            zs->exp_crc = zs->next_crc;
+            zs->next_blob_cell = 0u;
+            zs->have_cell = 0;
+            zs->cur_cell = 0u;
+            zs->cur_cell_cnt = 0u;
+            vr_stream_init(&zs->blob_st, src, zs->next_off, zs->next_off + (uint64_t)zs->next_clen, zs->blob_buf,
+                           VR_Z_BLOB_BYTES, 1);
+        } else {
+            zs->in_pyr = 0;
+        }
+    }
+    zs->cur_cnt++;
+    if (zs->in_pyr) {
+        if (zs->have_cell) {
+            if (cell == zs->cur_cell) {
+                zs->cur_cell_cnt++;
+            } else {
+                if (vr_z_flush_cell(zs, r) != 0)
+                    return -1;
+                zs->cur_cell = cell;
+                zs->cur_cell_cnt = 1u;
+                zs->have_cell = 1;
+            }
+        } else {
+            zs->cur_cell = cell;
+            zs->cur_cell_cnt = 1u;
+            zs->have_cell = 1;
+        }
+    }
+    return 0;
+}
+
+/* ---- Streaming Wavelet Matrix Verification (O(1) RAM + inline extrema proof) ---- */
+
+static uint64_t vr_wm_line_rank_prefix(const uint64_t w[7], unsigned off)
+{
+    unsigned wi = off >> 6;
+    unsigned bi = off & 63u;
+    uint64_t r1 = 0u;
+    for (unsigned k = 0u; k < wi; k++)
+        r1 += (uint64_t)wm_popcount64(w[k]);
+    if (bi > 0u)
+        r1 += (uint64_t)wm_popcount64(w[wi] & ((UINT64_C(1) << bi) - 1u));
+    return r1;
+}
+
+static int vr_verify_wm(const struct vr_src *src, const struct build_header *hdr, const struct vr_v2_meta *m,
+                        uint64_t *wm_fp1_out, uint64_t *wm_fp2_out, uint64_t *wm_chunks_out, struct verify_result *r)
+{
+    uint64_t end_pidx = m->pidx_off + m->pidx_count * GPT2_PENTRY_WIRE_SIZE;
+    size_t pad = (size_t)(m->wm_off - end_pidx);
+    if (pad > 0u) {
+        unsigned char pbuf[64];
+        if (vr_read_exact(src, pbuf, pad, end_pidx, r, "padding") != 0)
+            return -1;
+        for (size_t i = 0u; i < pad; i++) {
+            if (pbuf[i] != 0u) {
+                vr_set_err(r, VERIFY_CORRUPT, "padding", 0, "non-zero WM alignment pad byte at offset %" PRIu64,
+                           end_pidx + (uint64_t)i);
+                return -1;
+            }
+        }
+    }
+
+    unsigned char whdr[WM_HEADER_SIZE];
+    if (vr_read_exact(src, whdr, sizeof whdr, m->wm_off, r, "wm_header") != 0)
+        return -1;
+
+    uint64_t n = hdr->count;
+    uint64_t lpl = n / WM_LINE_BITS + 1u;
+    uint64_t cpl = (lpl + WM_CHUNK_LINES - 1u) / WM_CHUNK_LINES;
+    uint64_t total_chunks = (uint64_t)m->wm_bits * cpl;
+
+    if (memcmp(whdr, WM_MAGIC, 8) != 0 || load_le32(whdr + 8) != WM_LINE_BITS ||
+        load_le32(whdr + 12) != WM_CHUNK_LINES || load_le64(whdr + 16) != n || load_le64(whdr + 24) != lpl) {
+        vr_set_err(r, VERIFY_CORRUPT, "wm_header", 0, "invalid WM header magic or geometry at offset %" PRIu64,
+                   m->wm_off);
+        return -1;
+    }
+    for (size_t i = 52u; i < 64u; i++) {
+        if (whdr[i] != 0u) {
+            vr_set_err(r, VERIFY_CORRUPT, "wm_header", 0, "non-zero reserved byte in WM header at offset %" PRIu64,
+                       m->wm_off + (uint64_t)i);
+            return -1;
+        }
+    }
+
+    int64_t t_min = (int64_t)load_le64(whdr + 32);
+    int64_t t_max = (int64_t)load_le64(whdr + 40);
+    uint32_t max_bucket = load_le32(whdr + 48);
+    if (t_min < IMPORT_TIME_MIN || t_max > IMPORT_TIME_MAX || t_min > t_max || m->t_epoch != t_min) {
+        vr_set_err(r, VERIFY_CORRUPT, "wm_header", 0, "invalid WM time domain [t_min, t_max] vs header t_epoch");
+        return -1;
+    }
+    uint64_t max_b64 = ((uint64_t)t_max - (uint64_t)m->t_epoch) / m->t_step;
+    if (max_b64 > 65535u || (uint32_t)max_b64 != max_bucket || max_bucket >= (UINT32_C(1) << m->wm_bits) ||
+        vr_bit_width_u32(max_bucket) != m->wm_bits) {
+        vr_set_err(r, VERIFY_CORRUPT, "wm_header", 0, "WM max_bucket/wm_bits/t_step inconsistent");
+        return -1;
+    }
+
+    uint64_t zeros[WM_MAX_BITS];
+    for (unsigned d = 0u; d < WM_MAX_BITS; d++) {
+        zeros[d] = load_le64(whdr + 64u + 8u * d);
+        if (d < m->wm_bits) {
+            if (zeros[d] > n) {
+                vr_set_err(r, VERIFY_CORRUPT, "wm_header", 0, "WM zeros[%u]=%" PRIu64 " exceeds count=%" PRIu64, d,
+                           zeros[d], n);
+                return -1;
+            }
+        } else if (zeros[d] != 0u) {
+            vr_set_err(r, VERIFY_CORRUPT, "wm_header", 0, "non-zero unused WM zeros[%u]", d);
+            return -1;
+        }
+    }
+
+    uint64_t lvl_bytes = lpl * WM_LINE_BYTES;
+    uint64_t crc_off = m->wm_off + WM_HEADER_SIZE + (uint64_t)m->wm_bits * lvl_bytes;
+    uint64_t ones_off = crc_off + total_chunks * 4u;
+    uint64_t wm_end = m->wm_off + m->wm_bytes;
+    if (ones_off + total_chunks * 2u != wm_end) {
+        vr_set_err(r, VERIFY_CORRUPT, "wm_header", 0, "WM section size layout mismatch");
+        return -1;
+    }
+
+    uint32_t hdr_crc = vr_crc32(0u, whdr, WM_HEADER_SIZE);
+    /* Pre-verify wm_crc32 over hdr192 || chunk_crcs || chunk_ones so corrupt table entries report wm_table. */
+    {
+        unsigned char *tbuf = sys_malloc(VR_STAGE_BYTES);
+        if (tbuf == NULL) {
+            vr_set_err(r, VERIFY_NO_MEMORY, "wm_table", ENOMEM, "out of memory allocating WM table verify buffer");
+            return -1;
+        }
+        uint32_t tbl_crc = hdr_crc;
+        uint64_t pos = crc_off;
+        uint64_t rem = wm_end - crc_off;
+        while (rem > 0u) {
+            size_t take = rem > VR_STAGE_BYTES ? VR_STAGE_BYTES : (size_t)rem;
+            if (vr_read_exact(src, tbuf, take, pos, r, "wm_table") != 0) {
+                free(tbuf);
+                return -1;
+            }
+            tbl_crc = vr_crc32(tbl_crc, tbuf, take);
+            pos += (uint64_t)take;
+            rem -= (uint64_t)take;
+        }
+        free(tbuf);
+        if (tbl_crc != m->wm_crc32) {
+            vr_set_err(r, VERIFY_CORRUPT, "wm_table", 0,
+                       "WM metadata CRC-32 mismatch (stored=0x%08" PRIx32 ", actual=0x%08" PRIx32 ")", m->wm_crc32,
+                       tbl_crc);
+            return -1;
+        }
+    }
+
+    unsigned char *bufs = sys_malloc(VR_DIR_BUF_BYTES * 2u + VR_STAGE_BYTES);
+    if (bufs == NULL) {
+        vr_set_err(r, VERIFY_NO_MEMORY, "wm_chunk", ENOMEM, "out of memory allocating WM verify buffers");
+        return -1;
+    }
+    struct vr_stream wcrc_st, wones_st;
+    vr_stream_init(&wcrc_st, src, crc_off, ones_off, bufs, VR_DIR_BUF_BYTES, 0);
+    vr_stream_init(&wones_st, src, ones_off, wm_end, bufs + VR_DIR_BUF_BYTES, VR_DIR_BUF_BYTES, 0);
+    unsigned char *lvl_buf = bufs + VR_DIR_BUF_BYTES * 2u;
+
+    /* Streaming wm_meta_fingerprint() identical to src/wm.c:1603-1630. */
+    uint64_t wfa = UINT64_C(0x517cc1b727220a95);
+    uint64_t wfb = UINT64_C(0x9e3779b97f4a7c15);
+    vr_fp_u64(&wfa, &wfb, n);
+    vr_fp_u64(&wfa, &wfb, (uint64_t)m->t_epoch);
+    vr_fp_u64(&wfa, &wfb, m->t_step);
+    vr_fp_u64(&wfa, &wfb, m->wm_bits);
+    vr_fp_u64(&wfa, &wfb, max_bucket);
+    for (unsigned d = 0u; d < m->wm_bits; d++)
+        vr_fp_u64(&wfa, &wfb, zeros[d]);
+
+    /* Inline rank endpoints proving count(0) >= 1, count(max_bucket) >= 1, count(> max_bucket) == 0. */
+    uint64_t a0 = 0u, b0 = n;
+    uint64_t am = 0u, bm = n;
+
+    int rc = 0;
+    for (unsigned d = 0u; d < m->wm_bits; d++) {
+        uint64_t ones_total = n - zeros[d];
+        uint64_t running = 0u;
+        uint64_t r1_a0 = a0 == n ? ones_total : 0u;
+        uint64_t r1_b0 = b0 == n ? ones_total : 0u;
+        uint64_t r1_am = am == n ? ones_total : 0u;
+        uint64_t r1_bm = bm == n ? ones_total : 0u;
+
+        uint64_t lvl_off = m->wm_off + WM_HEADER_SIZE + (uint64_t)d * lvl_bytes;
+        struct vr_stream lvl_st;
+        vr_stream_init(&lvl_st, src, lvl_off, lvl_off + lvl_bytes, lvl_buf, VR_STAGE_BYTES, 0);
+
+        for (uint64_t chk = 0u; chk < cpl; chk++) {
+            unsigned char b4[4], b2[2];
+            if (vr_stream_read(&wcrc_st, b4, 4u, r, "wm_table") != 0 ||
+                vr_stream_read(&wones_st, b2, 2u, r, "wm_table") != 0) {
+                rc = -1;
+                goto done;
+            }
+            uint32_t want_ccrc = load_le32(b4);
+            uint16_t want_cones = load_le16(b2);
+            vr_fp_u64(&wfa, &wfb, ((uint64_t)want_ccrc << 32) | (uint64_t)want_cones);
+
+            uint64_t first_line = chk * WM_CHUNK_LINES;
+            uint64_t n_lines = lpl - first_line < WM_CHUNK_LINES ? lpl - first_line : WM_CHUNK_LINES;
+            uint64_t bit_lo = first_line * WM_LINE_BITS;
+            uint64_t cbits = bit_lo < n ? (n - bit_lo < (uint64_t)WM_CHUNK_LINES * WM_LINE_BITS
+                                               ? n - bit_lo
+                                               : (uint64_t)WM_CHUNK_LINES * WM_LINE_BITS)
+                                        : 0u;
+            if ((uint64_t)want_cones > cbits) {
+                vr_set_err(r, VERIFY_CORRUPT, "wm_table", 0,
+                           "WM chunk_ones %" PRIu16 " exceeds valid bits %" PRIu64 " at level %u chunk %" PRIu64,
+                           want_cones, cbits, d, chk);
+                rc = -1;
+                goto done;
+            }
+
+            unsigned char raw_chk[WM_CHUNK_LINES * WM_LINE_BYTES];
+            size_t cbytes = (size_t)n_lines * WM_LINE_BYTES;
+            if (vr_stream_read(&lvl_st, raw_chk, cbytes, r, "wm_chunk") != 0) {
+                rc = -1;
+                goto done;
+            }
+            uint32_t got_ccrc = vr_crc32(0u, raw_chk, cbytes);
+            if (got_ccrc != want_ccrc) {
+                vr_set_err(r, VERIFY_CORRUPT, "wm_chunk", 0,
+                           "WM chunk CRC-32 mismatch at level %u chunk %" PRIu64 " (stored=0x%08" PRIx32
+                           ", actual=0x%08" PRIx32 ")",
+                           d, chk, want_ccrc, got_ccrc);
+                rc = -1;
+                goto done;
+            }
+
+            uint64_t chk_pc = 0u;
+            for (uint64_t li = 0u; li < n_lines; li++) {
+                uint64_t abs_line = first_line + li;
+                const unsigned char *lp = raw_chk + (size_t)li * WM_LINE_BYTES;
+                uint64_t pfx = load_le64(lp);
+                if (pfx != running) {
+                    vr_set_err(r, VERIFY_CORRUPT, "wm_chunk", 0,
+                               "WM prefix1 mismatch at level %u line %" PRIu64 " (stored=%" PRIu64 ", actual=%" PRIu64
+                               ")",
+                               d, abs_line, pfx, running);
+                    rc = -1;
+                    goto done;
+                }
+                uint64_t w[7];
+                for (unsigned k = 0u; k < 7u; k++)
+                    w[k] = load_le64(lp + 8u + 8u * k);
+
+                uint64_t base = abs_line * WM_LINE_BITS;
+                uint64_t nb = base < n ? (n - base < WM_LINE_BITS ? n - base : WM_LINE_BITS) : 0u;
+                for (unsigned k = 0u; k < 7u; k++) {
+                    uint64_t wstart = (uint64_t)k * 64u;
+                    if (wstart >= nb) {
+                        if (w[k] != 0u) {
+                            vr_set_err(r, VERIFY_CORRUPT, "wm_chunk", 0,
+                                       "non-zero unused WM tail word at level %u line %" PRIu64, d, abs_line);
+                            rc = -1;
+                            goto done;
+                        }
+                    } else if (nb - wstart < 64u) {
+                        unsigned valid = (unsigned)(nb - wstart);
+                        uint64_t mask = (UINT64_C(1) << valid) - 1u;
+                        if ((w[k] & ~mask) != 0u) {
+                            vr_set_err(r, VERIFY_CORRUPT, "wm_chunk", 0,
+                                       "non-zero unused WM tail bits at level %u line %" PRIu64, d, abs_line);
+                            rc = -1;
+                            goto done;
+                        }
+                    }
+                }
+
+                uint64_t pc = 0u;
+                for (unsigned k = 0u; k < 7u; k++)
+                    pc += (uint64_t)wm_popcount64(w[k]);
+                if (pc > ones_total || running > ones_total - pc) {
+                    vr_set_err(r, VERIFY_CORRUPT, "wm_chunk", 0,
+                               "WM 1-bit count exceeds level total at level %u line %" PRIu64, d, abs_line);
+                    rc = -1;
+                    goto done;
+                }
+
+                if (a0 > 0u && a0 < n && a0 / WM_LINE_BITS == abs_line)
+                    r1_a0 = pfx + vr_wm_line_rank_prefix(w, (unsigned)(a0 % WM_LINE_BITS));
+                if (b0 > 0u && b0 < n && b0 / WM_LINE_BITS == abs_line)
+                    r1_b0 = pfx + vr_wm_line_rank_prefix(w, (unsigned)(b0 % WM_LINE_BITS));
+                if (am > 0u && am < n && am / WM_LINE_BITS == abs_line)
+                    r1_am = pfx + vr_wm_line_rank_prefix(w, (unsigned)(am % WM_LINE_BITS));
+                if (bm > 0u && bm < n && bm / WM_LINE_BITS == abs_line)
+                    r1_bm = pfx + vr_wm_line_rank_prefix(w, (unsigned)(bm % WM_LINE_BITS));
+
+                running += pc;
+                chk_pc += pc;
+            }
+
+            if (chk_pc != (uint64_t)want_cones) {
+                vr_set_err(r, VERIFY_CORRUPT, "wm_table", 0,
+                           "WM chunk_ones mismatch at level %u chunk %" PRIu64 " (table=%" PRIu16 ", actual=%" PRIu64
+                           ")",
+                           d, chk, want_cones, chk_pc);
+                rc = -1;
+                goto done;
+            }
+        }
+
+        if (running != ones_total) {
+            vr_set_err(r, VERIFY_CORRUPT, "wm_header", 0,
+                       "WM level %u popcount mismatch (zeros says %" PRIu64 " ones, actual=%" PRIu64 ")", d,
+                       ones_total, running);
+            rc = -1;
+            goto done;
+        }
+
+        a0 = a0 - r1_a0;
+        b0 = b0 - r1_b0;
+        unsigned bit_m = (max_bucket >> (m->wm_bits - 1u - d)) & 1u;
+        if (bit_m == 0u) {
+            if (r1_bm != r1_am) {
+                vr_set_err(r, VERIFY_CORRUPT, "wm_chunk", 0,
+                           "WM contains bucket strictly above max_bucket=%" PRIu32 " (diverged at level %u)",
+                           max_bucket, d);
+                rc = -1;
+                goto done;
+            }
+            am = am - r1_am;
+            bm = bm - r1_bm;
+        } else {
+            am = zeros[d] + r1_am;
+            bm = zeros[d] + r1_bm;
+        }
+    }
+
+    if (b0 <= a0) {
+        vr_set_err(r, VERIFY_CORRUPT, "wm_header", 0, "WM has 0 points in bucket 0 (contradicts t_min)");
+        rc = -1;
+        goto done;
+    }
+    if (bm <= am) {
+        vr_set_err(r, VERIFY_CORRUPT, "wm_header", 0,
+                   "WM has 0 points in max_bucket=%" PRIu32 " (contradicts t_max)", max_bucket);
+        rc = -1;
+        goto done;
+    }
+
+    *wm_fp1_out = wfa;
+    *wm_fp2_out = wfb;
+    *wm_chunks_out = total_chunks;
+
+done:
+    free(bufs);
+    return rc;
+}
+
+static enum verify_status verify_v2(const struct vr_src *src, const unsigned char hbuf[GPT2_HEADER_SIZE],
+                                    struct verify_result *r)
+{
+    r->format = 2;
+    struct build_header hdr;
+    struct vr_v2_meta m;
+    if (vr_parse_v2_header(hbuf, src->size, &hdr, &m, r) != 0)
+        return r->status;
+
+    r->count = hdr.count;
+    r->superblocks = m.block_count;
+    r->pyramid_tiles = m.pidx_count;
+    r->has_time = (m.flags & GPT2_FLAG_WM_TIME) != 0u;
+    r->wm_bits = m.wm_bits;
+
+    /* Streaming gpt2_header_fingerprint() seed matching src/gpt2.c:1158-1164. */
+    uint64_t fp_a = UINT64_C(14695981039346656037);
+    uint64_t fp_b = UINT64_C(0x243f6a8885a308d3);
+    for (size_t i = 0u; i < GPT2_HEADER_SIZE; i += 8u)
+        vr_fp_u64(&fp_a, &fp_b, load_le64(hbuf + i));
+    vr_fp_u64(&fp_a, &fp_b, m.block_count);
+
+    /* Empty .gpt2 (count == 0): verify directory sentinel block_offs[0] == 512 and its CRC-32. */
+    if (hdr.count == 0u) {
+        if (m.pidx_crc32 != 0u) {
+            vr_set_err(r, VERIFY_CORRUPT, "pyramid_index", 0, "empty .gpt2 has non-zero pidx_crc32");
+            return r->status;
+        }
+        unsigned char bo0[8];
+        if (vr_read_exact(src, bo0, 8u, m.dir_off, r, "directory") != 0)
+            return r->status;
+        if (load_le64(bo0) != GPT2_HEADER_SIZE) {
+            vr_set_err(r, VERIFY_CORRUPT, "directory", 0, "empty .gpt2 directory offset != 512");
+            return r->status;
+        }
+        uint32_t dcrc = vr_crc32(0u, bo0, 8u);
+        if (dcrc != m.dir_crc32) {
+            vr_set_err(r, VERIFY_CORRUPT, "directory", 0, "empty .gpt2 dir_crc32 mismatch");
+            return r->status;
+        }
+        vr_fp_u64(&fp_a, &fp_b, 0u); /* pidx_count */
+        vr_fp_u64(&fp_a, &fp_b, 0u); /* has_wm */
+        r->fp1 = vr_mix64(fp_a ^ (fp_b >> 13));
+        r->fp2 = vr_mix64(fp_b ^ (fp_a << 7));
+        return VERIFY_OK;
+    }
+
+    /* Pass 1: streaming pidx pre-pass (CRC-32, ascending tile_keys, bounds, per-zoom ranges, contiguity). */
+    uint64_t z_pidx_off[GEO_MAX_ZOOM + 1];
+    uint64_t z_pidx_cnt[GEO_MAX_ZOOM + 1];
+    memset(z_pidx_off, 0, sizeof z_pidx_off);
+    memset(z_pidx_cnt, 0, sizeof z_pidx_cnt);
+
+    unsigned char *stage = sys_malloc(VR_STAGE_BYTES);
+    if (stage == NULL) {
+        vr_set_err(r, VERIFY_NO_MEMORY, "pyramid_index", ENOMEM, "out of memory allocating stage buffer");
+        return r->status;
+    }
+
+    if (m.pidx_count == 0u) {
+        if (m.pidx_crc32 != 0u) {
+            free(stage);
+            vr_set_err(r, VERIFY_CORRUPT, "pyramid_index", 0, "pidx_count=0 with non-zero pidx_crc32");
+            return r->status;
+        }
+    } else {
+        struct vr_stream pst;
+        vr_stream_init(&pst, src, m.pidx_off, m.pidx_off + m.pidx_count * GPT2_PENTRY_WIRE_SIZE, stage,
+                       VR_STAGE_BYTES, 1);
+        uint64_t prev_tk = 0u;
+        for (uint64_t i = 0u; i < m.pidx_count; i++) {
+            unsigned char rec[GPT2_PENTRY_WIRE_SIZE];
+            if (vr_stream_read(&pst, rec, sizeof rec, r, "pyramid_index") != 0) {
+                free(stage);
+                return r->status;
+            }
+            uint64_t tk = load_le64(rec + 0);
+            uint64_t foff = load_le64(rec + 8);
+            uint64_t pts = load_le64(rec + 16);
+            uint32_t clen = load_le32(rec + 24);
+            if (i == 0u) {
+                if (tk != 0u || pts != hdr.count) {
+                    free(stage);
+                    vr_set_err(r, VERIFY_CORRUPT, "pyramid_index", 0, "pidx[0] must be root tile 0/0/0 with all points");
+                    return r->status;
+                }
+            } else if (tk <= prev_tk) {
+                free(stage);
+                vr_set_err(r, VERIFY_CORRUPT, "pyramid_index", 0, "non-ascending tile_key in pidx[%" PRIu64 "]", i);
+                return r->status;
+            }
+            if ((tk >> 53) != 0u) {
+                free(stage);
+                vr_set_err(r, VERIFY_CORRUPT, "pyramid_index", 0, "invalid tile_key bits in pidx[%" PRIu64 "]", i);
+                return r->status;
+            }
+            unsigned z = (unsigned)(tk >> 48);
+            uint64_t pref = tk & ((UINT64_C(1) << 48) - 1u);
+            if (z > GEO_MAX_ZOOM || (z < GEO_MAX_ZOOM && (pref >> (2u * z)) != 0u) || pts < m.pyr_thresh ||
+                pts > hdr.count || clen == 0u || clen > GPT2_MAX_PYR_BLOB || foff < m.pyr_off || foff >= m.dir_off ||
+                (uint64_t)clen > m.dir_off - foff) {
+                free(stage);
+                vr_set_err(r, VERIFY_CORRUPT, "pyramid_index", 0, "invalid record fields in pidx[%" PRIu64 "]", i);
+                return r->status;
+            }
+            if (z_pidx_cnt[z] == 0u)
+                z_pidx_off[z] = m.pidx_off + i * GPT2_PENTRY_WIRE_SIZE;
+            z_pidx_cnt[z]++;
+            prev_tk = tk;
+        }
+        if (pst.crc != m.pidx_crc32) {
+            free(stage);
+            vr_set_err(r, VERIFY_CORRUPT, "pyramid_index", 0,
+                       "pidx CRC-32 mismatch (stored=0x%08" PRIx32 ", actual=0x%08" PRIx32 ")", m.pidx_crc32,
+                       pst.crc);
+            return r->status;
+        }
+
+        /* Zoom-descending exact contiguity of pyramid blobs across [pyr_off, dir_off). */
+        uint64_t cursor = m.pyr_off;
+        for (unsigned z = GEO_MAX_ZOOM + 1u; z-- > 0u;) {
+            if (z_pidx_cnt[z] == 0u)
+                continue;
+            vr_stream_init(&pst, src, z_pidx_off[z], z_pidx_off[z] + z_pidx_cnt[z] * GPT2_PENTRY_WIRE_SIZE, stage,
+                           VR_STAGE_BYTES, 0);
+            for (uint64_t i = 0u; i < z_pidx_cnt[z]; i++) {
+                unsigned char rec[GPT2_PENTRY_WIRE_SIZE];
+                if (vr_stream_read(&pst, rec, sizeof rec, r, "pyramid_index") != 0) {
+                    free(stage);
+                    return r->status;
+                }
+                uint64_t foff = load_le64(rec + 8);
+                uint32_t clen = load_le32(rec + 24);
+                if (foff != cursor || (uint64_t)clen > m.dir_off - cursor) {
+                    free(stage);
+                    vr_set_err(r, VERIFY_CORRUPT, "pyramid_blob", 0,
+                               "pyramid blob gap or overlap at zoom %u entry %" PRIu64 " (off=%" PRIu64 ", want=%" PRIu64
+                               ")",
+                               z, i, foff, cursor);
+                    return r->status;
+                }
+                cursor += (uint64_t)clen;
+            }
+        }
+        if (cursor != m.dir_off) {
+            free(stage);
+            vr_set_err(r, VERIFY_CORRUPT, "pyramid_blob", 0,
+                       "pyramid section ends at %" PRIu64 ", expected dir_off=%" PRIu64, cursor, m.dir_off);
+            return r->status;
+        }
+    }
+
+    /* Pre-verify directory CRC-32 sequentially so bit flips in block_crcs/first_keys/block_offs report directory. */
+    {
+        uint32_t dcrc = 0u;
+        uint64_t pos = m.dir_off;
+        uint64_t rem = m.pidx_off - m.dir_off;
+        while (rem > 0u) {
+            size_t take = rem > VR_STAGE_BYTES ? VR_STAGE_BYTES : (size_t)rem;
+            if (vr_read_exact(src, stage, take, pos, r, "directory") != 0) {
+                free(stage);
+                return r->status;
+            }
+            dcrc = vr_crc32(dcrc, stage, take);
+            pos += (uint64_t)take;
+            rem -= (uint64_t)take;
+        }
+        if (dcrc != m.dir_crc32) {
+            free(stage);
+            vr_set_err(r, VERIFY_CORRUPT, "directory", 0,
+                       "directory CRC-32 mismatch (stored=0x%08" PRIx32 ", actual=0x%08" PRIx32 ")", m.dir_crc32,
+                       dcrc);
+            return r->status;
+        }
+    }
+
+    /* Pass 2: single sequential superblock + directory + 25-zoom lockstep pyramid-blob pass. */
+    struct vr_stats stats;
+    memset(&stats, 0, sizeof stats);
+    stats.hist_x = sys_calloc(VR_HIST_BUCKETS, sizeof(uint64_t));
+    stats.hist_y = sys_calloc(VR_HIST_BUCKETS, sizeof(uint64_t));
+    uint64_t *sb_keys = sys_malloc(FOR64_SUPER * sizeof *sb_keys);
+    unsigned char *sb_buf = sys_malloc(FOR64_MAX_SUPER_BYTES);
+    unsigned char *dir_bufs = sys_malloc(VR_DIR_BUF_BYTES * 3u);
+    unsigned char *z_bufs = sys_malloc((GEO_MAX_ZOOM + 1u) * (VR_Z_PIDX_BYTES + VR_Z_BLOB_BYTES));
+    struct vr_zstate *zs = sys_calloc(GEO_MAX_ZOOM + 1u, sizeof *zs);
+    if (stats.hist_x == NULL || stats.hist_y == NULL || sb_keys == NULL || sb_buf == NULL || dir_bufs == NULL ||
+        z_bufs == NULL || zs == NULL) {
+        vr_set_err(r, VERIFY_NO_MEMORY, "superblock", ENOMEM, "out of memory allocating verify buffers");
+        goto cleanup;
+    }
+
+    for (unsigned z = 0u; z <= GEO_MAX_ZOOM; z++) {
+        unsigned char *zp = z_bufs + (size_t)z * (VR_Z_PIDX_BYTES + VR_Z_BLOB_BYTES);
+        zs[z].z = z;
+        zs[z].pyr_thresh = m.pyr_thresh;
+        zs[z].max_px = hdr.max_pixel_count[z];
+        zs[z].pidx_rem = z_pidx_cnt[z];
+        zs[z].blob_buf = zp + VR_Z_PIDX_BYTES;
+        if (z_pidx_cnt[z] > 0u) {
+            vr_stream_init(&zs[z].pidx_st, src, z_pidx_off[z],
+                           z_pidx_off[z] + z_pidx_cnt[z] * GPT2_PENTRY_WIRE_SIZE, zp, VR_Z_PIDX_BYTES, 0);
+            if (vr_z_load_next_pidx(&zs[z], r) != 0)
+                goto cleanup;
+        }
+    }
+
+    uint64_t fk_off = m.dir_off;
+    uint64_t bo_off = fk_off + m.block_count * 8u;
+    uint64_t bc_off = bo_off + (m.block_count + 1u) * 8u;
+    uint64_t dir_end = bc_off + m.block_count * 4u;
+
+    struct vr_stream fk_st, bo_st, bc_st;
+    vr_stream_init(&fk_st, src, fk_off, bo_off, dir_bufs, VR_DIR_BUF_BYTES, 0);
+    vr_stream_init(&bo_st, src, bo_off, bc_off, dir_bufs + VR_DIR_BUF_BYTES, VR_DIR_BUF_BYTES, 0);
+    vr_stream_init(&bc_st, src, bc_off, dir_end, dir_bufs + VR_DIR_BUF_BYTES * 2u, VR_DIR_BUF_BYTES, 0);
+
+    unsigned char b8[8], b4[4];
+    if (vr_stream_read(&bo_st, b8, 8u, r, "directory") != 0)
+        goto cleanup;
+    uint64_t prev_off = load_le64(b8);
+    if (prev_off != GPT2_HEADER_SIZE) {
+        vr_set_err(r, VERIFY_CORRUPT, "directory", 0, "block_offs[0]=%" PRIu64 " != 512", prev_off);
+        goto cleanup;
+    }
+
+    uint64_t prev_fk = 0u;
+    uint64_t prev_last_key = 0u;
+    for (uint64_t b = 0u; b < m.block_count; b++) {
+        if (vr_stream_read(&fk_st, b8, 8u, r, "directory") != 0)
+            goto cleanup;
+        uint64_t fk = load_le64(b8);
+        if (vr_stream_read(&bo_st, b8, 8u, r, "directory") != 0)
+            goto cleanup;
+        uint64_t next_off = load_le64(b8);
+        if (vr_stream_read(&bc_st, b4, 4u, r, "directory") != 0)
+            goto cleanup;
+        uint32_t want_crc = load_le32(b4);
+
+        if (b > 0u && fk < prev_fk) {
+            vr_set_err(r, VERIFY_CORRUPT, "directory", 0, "non-monotonic first_keys[%" PRIu64 "]", b);
+            goto cleanup;
+        }
+        size_t bn = (size_t)(hdr.count - b * FOR64_SUPER < FOR64_SUPER ? hdr.count - b * FOR64_SUPER : FOR64_SUPER);
+        if (next_off <= prev_off || next_off > m.pyr_off) {
+            vr_set_err(r, VERIFY_CORRUPT, "directory", 0, "invalid block_offs[%" PRIu64 "]=%" PRIu64, b + 1u,
+                       next_off);
+            goto cleanup;
+        }
+        uint64_t clen = next_off - prev_off;
+        if (clen < for64_min_bytes(bn) || clen > for64_max_bytes(bn)) {
+            vr_set_err(r, VERIFY_CORRUPT, "directory", 0, "superblock %" PRIu64 " length %" PRIu64 " out of FOR-64 bounds",
+                       b, clen);
+            goto cleanup;
+        }
+        vr_fp_u64(&fp_a, &fp_b, fk);
+        vr_fp_u64(&fp_a, &fp_b, ((uint64_t)want_crc << 32) ^ clen);
+
+        if (vr_read_exact(src, sb_buf, (size_t)clen, prev_off, r, "superblock") != 0)
+            goto cleanup;
+        uint32_t got_crc = vr_crc32(0u, sb_buf, (size_t)clen);
+        if (got_crc != want_crc) {
+            vr_set_err(r, VERIFY_CORRUPT, "superblock", 0,
+                       "superblock %" PRIu64 " CRC-32 mismatch (offset %" PRIu64 ", stored=0x%08" PRIx32
+                       ", actual=0x%08" PRIx32 ")",
+                       b, prev_off, want_crc, got_crc);
+            goto cleanup;
+        }
+        if (for64_decode_super(sb_buf, (size_t)clen, bn, sb_keys) != 0) {
+            vr_set_err(r, VERIFY_CORRUPT, "superblock", 0, "invalid FOR-64 encoding in superblock %" PRIu64, b);
+            goto cleanup;
+        }
+        if (sb_keys[0] != fk) {
+            vr_set_err(r, VERIFY_CORRUPT, "superblock", 0,
+                       "superblock %" PRIu64 " keys[0] mismatch vs directory first_keys", b);
+            goto cleanup;
+        }
+        if (b > 0u && sb_keys[0] < prev_last_key) {
+            vr_set_err(r, VERIFY_CORRUPT, "superblock", 0, "unsorted key across superblock boundary %" PRIu64, b);
+            goto cleanup;
+        }
+
+        for (size_t k = 0u; k < bn; k++) {
+            uint64_t code = sb_keys[k];
+            vr_stats_point(&stats, code);
+            for (unsigned z = 0u; z <= GEO_MAX_ZOOM; z++) {
+                if (vr_z_push(&zs[z], src, code, r) != 0)
+                    goto cleanup;
+            }
+        }
+        prev_fk = fk;
+        prev_last_key = sb_keys[bn - 1u];
+        prev_off = next_off;
+    }
+
+    if (prev_off != m.pyr_off) {
+        vr_set_err(r, VERIFY_CORRUPT, "directory", 0, "block_offs[B]=%" PRIu64 " != pyr_off=%" PRIu64, prev_off,
+                   m.pyr_off);
+        goto cleanup;
+    }
+
+    for (unsigned z = 0u; z <= GEO_MAX_ZOOM; z++) {
+        if (vr_z_finish_tile(&zs[z], r) != 0)
+            goto cleanup;
+        if (zs[z].have_next || zs[z].pidx_rem != 0u) {
+            vr_set_err(r, VERIFY_CORRUPT, "pyramid_index", 0,
+                       "trailing unvisited pyramid index entry at zoom %u (tile_key=%" PRIu64 ")", z, zs[z].next_tk);
+            goto cleanup;
+        }
+    }
+
+    if (vr_check_header_stats(&hdr, &stats, 0, NULL, r) != 0)
+        goto cleanup;
+
+    /* Fold pidx entries into streaming gpt2_header_fingerprint() in exact tile_key order while
+     * re-checking pidx_crc32 so no unverified second read can slip past a concurrent edit. */
+    vr_fp_u64(&fp_a, &fp_b, m.pidx_count);
+    if (m.pidx_count > 0u) {
+        struct vr_stream pst;
+        vr_stream_init(&pst, src, m.pidx_off, m.pidx_off + m.pidx_count * GPT2_PENTRY_WIRE_SIZE, stage,
+                       VR_STAGE_BYTES, 1);
+        for (uint64_t i = 0u; i < m.pidx_count; i++) {
+            unsigned char rec[GPT2_PENTRY_WIRE_SIZE];
+            if (vr_stream_read(&pst, rec, sizeof rec, r, "pyramid_index") != 0)
+                goto cleanup;
+            uint64_t tk = load_le64(rec + 0);
+            uint32_t clen = load_le32(rec + 24);
+            uint32_t crc = load_le32(rec + 28);
+            vr_fp_u64(&fp_a, &fp_b, tk);
+            vr_fp_u64(&fp_a, &fp_b, ((uint64_t)crc << 32) | (uint64_t)clen);
+        }
+        if (pst.crc != m.pidx_crc32) {
+            vr_set_err(r, VERIFY_CORRUPT, "pyramid_index", 0,
+                       "pidx CRC-32 mismatch during fingerprint fold (stored=0x%08" PRIx32 ", actual=0x%08" PRIx32 ")",
+                       m.pidx_crc32, pst.crc);
+            goto cleanup;
+        }
+    }
+
+    /* Free Pass 2 buffers before Pass 3 so peak RAM stays <= ~1.4 MiB. */
+    free(stats.hist_x);
+    stats.hist_x = NULL;
+    free(stats.hist_y);
+    stats.hist_y = NULL;
+    free(sb_keys);
+    sb_keys = NULL;
+    free(sb_buf);
+    sb_buf = NULL;
+    free(dir_bufs);
+    dir_bufs = NULL;
+    free(z_bufs);
+    z_bufs = NULL;
+    free(zs);
+    zs = NULL;
+
+    /* Pass 3: zero alignment padding + streaming Wavelet Matrix chunks & extrema. */
+    if ((m.flags & GPT2_FLAG_WM_TIME) != 0u) {
+        uint64_t wm_fp1 = 0u, wm_fp2 = 0u, wm_chks = 0u;
+        if (vr_verify_wm(src, &hdr, &m, &wm_fp1, &wm_fp2, &wm_chks, r) != 0)
+            goto cleanup;
+        r->wm_chunks = wm_chks;
+        vr_fp_u64(&fp_a, &fp_b, UINT64_C(1));
+        vr_fp_u64(&fp_a, &fp_b, wm_fp1);
+        vr_fp_u64(&fp_a, &fp_b, wm_fp2);
+    } else {
+        vr_fp_u64(&fp_a, &fp_b, UINT64_C(0));
+    }
+
+    r->fp1 = vr_mix64(fp_a ^ (fp_b >> 13));
+    r->fp2 = vr_mix64(fp_b ^ (fp_a << 7));
+
+cleanup:
+    free(stage);
+    free(stats.hist_x);
+    free(stats.hist_y);
+    free(sb_keys);
+    free(sb_buf);
+    free(dir_bufs);
+    free(z_bufs);
+    free(zs);
+    return r->status;
+}
+
+/* ---- Top-Level Dispatchers ---- */
+
+static enum verify_status verify_src(const struct vr_src *src, struct verify_result *r)
+{
+    memset(r, 0, sizeof *r);
+    r->file_size = src->size;
+    if (src->size < 8u) {
+        vr_set_err(r, VERIFY_CORRUPT, "header", 0, "file too small (%" PRIu64 " bytes)", src->size);
+        return r->status;
+    }
+    unsigned char magic[8];
+    if (vr_read_exact(src, magic, 8u, 0u, r, "header") != 0)
+        return r->status;
+    if (memcmp(magic, GPT2_MAGIC, 8) == 0) {
+        r->format = 2;
+        if (src->size < GPT2_HEADER_SIZE) {
+            vr_set_err(r, VERIFY_CORRUPT, "header", 0, "v2 header cut short (%" PRIu64 " < 512 bytes)", src->size);
+            return r->status;
+        }
+        unsigned char hbuf[GPT2_HEADER_SIZE];
+        if (vr_read_exact(src, hbuf, GPT2_HEADER_SIZE, 0u, r, "header") != 0)
+            return r->status;
+        return verify_v2(src, hbuf, r);
+    }
+    if (memcmp(magic, BUILD_MAGIC, 8) == 0) {
+        r->format = 1;
+        if (src->size < BUILD_HEADER_SIZE) {
+            vr_set_err(r, VERIFY_CORRUPT, "header", 0, "v1 header cut short (%" PRIu64 " < 256 bytes)", src->size);
+            return r->status;
+        }
+        unsigned char hbuf[BUILD_HEADER_SIZE];
+        if (vr_read_exact(src, hbuf, BUILD_HEADER_SIZE, 0u, r, "header") != 0)
+            return r->status;
+        return verify_v1(src, hbuf, r);
+    }
+    vr_set_err(r, VERIFY_CORRUPT, "header", 0, "not a .gpt or .gpt2 file (unrecognized magic at offset 0)");
+    return r->status;
+}
+
+enum verify_status tilefile_verify_buf(const unsigned char *data, size_t size, struct verify_result *out)
+{
+    struct verify_result local;
+    struct verify_result *r = out != NULL ? out : &local;
+    if (data == NULL && size > 0u) {
+        memset(r, 0, sizeof *r);
+        vr_set_err(r, VERIFY_CORRUPT, "file", 0, "NULL data buffer");
+        return r->status;
+    }
+    struct vr_src src = {.fd = -1, .buf = data, .size = (uint64_t)size};
+    return verify_src(&src, r);
+}
+
+enum verify_status tilefile_verify_fd(int fd, uint64_t file_size, struct verify_result *out)
+{
+    struct verify_result local;
+    struct verify_result *r = out != NULL ? out : &local;
+    if (fd < 0) {
+        memset(r, 0, sizeof *r);
+        vr_set_err(r, VERIFY_IO_ERROR, "file", EBADF, "invalid file descriptor");
+        return r->status;
+    }
+    struct vr_src src = {.fd = fd, .buf = NULL, .size = file_size};
+    return verify_src(&src, r);
+}
+
+static void vr_stat_snap(const struct stat *st, struct tilefile_stat_snap *out)
+{
+    memset(out, 0, sizeof *out);
+    out->dev = (uint64_t)st->st_dev;
+    out->ino = (uint64_t)st->st_ino;
+    out->size = st->st_size >= 0 ? (uint64_t)st->st_size : 0u;
+#ifdef __APPLE__
+    out->mtime_sec = (int64_t)st->st_mtime;
+    out->mtime_nsec = (int64_t)st->st_mtimensec;
+    out->ctime_sec = (int64_t)st->st_ctime;
+    out->ctime_nsec = (int64_t)st->st_ctimensec;
+#else
+    out->mtime_sec = (int64_t)st->st_mtim.tv_sec;
+    out->mtime_nsec = (int64_t)st->st_mtim.tv_nsec;
+    out->ctime_sec = (int64_t)st->st_ctim.tv_sec;
+    out->ctime_nsec = (int64_t)st->st_ctim.tv_nsec;
+#endif
+    out->valid = 1;
+}
+
+enum verify_status tilefile_verify_path(const char *path, struct verify_result *out)
+{
+    struct verify_result local;
+    struct verify_result *r = out != NULL ? out : &local;
+    memset(r, 0, sizeof *r);
+    if (path == NULL || path[0] == '\0') {
+        vr_set_err(r, VERIFY_IO_ERROR, "file", EINVAL, "empty path");
+        return r->status;
+    }
+    int fd;
+    do {
+        fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        int e = errno != 0 ? errno : EIO;
+        vr_set_err(r, VERIFY_IO_ERROR, "file", e, "%s", strerror(e));
+        return r->status;
+    }
+    struct stat st0;
+    if (fstat(fd, &st0) != 0) {
+        int e = errno != 0 ? errno : EIO;
+        close(fd);
+        vr_set_err(r, VERIFY_IO_ERROR, "file", e, "%s", strerror(e));
+        return r->status;
+    }
+    if (!S_ISREG(st0.st_mode)) {
+        close(fd);
+        vr_set_err(r, VERIFY_NOT_REGULAR, "file", 0, "not a regular file");
+        return r->status;
+    }
+    if (st0.st_size < 0) {
+        close(fd);
+        vr_set_err(r, VERIFY_CORRUPT, "file", 0, "negative file size");
+        return r->status;
+    }
+    uint64_t fsize = (uint64_t)st0.st_size;
+    struct tilefile_stat_snap snap0;
+    vr_stat_snap(&st0, &snap0);
+
+    size_t hdr_n = fsize < GPT2_HEADER_SIZE ? (size_t)fsize : GPT2_HEADER_SIZE;
+    unsigned char hdr0[GPT2_HEADER_SIZE];
+    struct vr_src src = {.fd = fd, .buf = NULL, .size = fsize};
+    if (hdr_n > 0u && vr_read_exact(&src, hdr0, hdr_n, 0u, r, "header") != 0) {
+        close(fd);
+        return r->status;
+    }
+
+    enum verify_status st = tilefile_verify_fd(fd, fsize, r);
+    /* Check whether the file changed (in-place write, preserved-mtime ctime update, truncation, or
+     * path rename/replacement) during verification. Re-read the header BEFORE the final fstat() so
+     * any mutation observed in either header or metadata (including ctime) is caught. */
+    struct stat st1;
+    int fstat_ok = (fstat(fd, &st1) == 0);
+    int fstat_err = fstat_ok ? 0 : (errno != 0 ? errno : EIO);
+    int modified = 0;
+    if (fstat_ok) {
+        struct tilefile_stat_snap snap1;
+        vr_stat_snap(&st1, &snap1);
+        if (snap0.dev != snap1.dev || snap0.ino != snap1.ino || snap0.size != snap1.size ||
+            snap0.mtime_sec != snap1.mtime_sec || snap0.mtime_nsec != snap1.mtime_nsec ||
+            snap0.ctime_sec != snap1.ctime_sec || snap0.ctime_nsec != snap1.ctime_nsec) {
+            modified = 1;
+        }
+    }
+    if (st == VERIFY_OK) {
+        if (!fstat_ok) {
+            vr_set_err(r, VERIFY_IO_ERROR, "file", fstat_err, "post-verify fstat failed: %s", strerror(fstat_err));
+        } else if (modified) {
+            vr_set_err(r, VERIFY_IO_ERROR, "file", 0, "file modified during verify");
+        } else {
+            if (hdr_n > 0u) {
+                unsigned char hdr1[GPT2_HEADER_SIZE];
+                if (vr_read_exact(&src, hdr1, hdr_n, 0u, r, "header") != 0) {
+                    /* If a concurrent truncation caused a short header re-read, report modified (IO_ERROR). */
+                    struct stat st_tr;
+                    if (fstat(fd, &st_tr) == 0) {
+                        struct tilefile_stat_snap snap_tr;
+                        vr_stat_snap(&st_tr, &snap_tr);
+                        if (snap0.dev != snap_tr.dev || snap0.ino != snap_tr.ino || snap0.size != snap_tr.size ||
+                            snap0.mtime_sec != snap_tr.mtime_sec || snap0.mtime_nsec != snap_tr.mtime_nsec ||
+                            snap0.ctime_sec != snap_tr.ctime_sec || snap0.ctime_nsec != snap_tr.ctime_nsec) {
+                            r->status = VERIFY_OK;
+                            vr_set_err(r, VERIFY_IO_ERROR, "file", 0, "file modified during verify");
+                        }
+                    }
+                } else if (memcmp(hdr0, hdr1, hdr_n) != 0) {
+                    vr_set_err(r, VERIFY_IO_ERROR, "file", 0, "header modified during verify");
+                }
+            }
+            if (r->status == VERIFY_OK) {
+                struct stat st2, st_path;
+                if (fstat(fd, &st2) != 0) {
+                    int e = errno != 0 ? errno : EIO;
+                    vr_set_err(r, VERIFY_IO_ERROR, "file", e, "post-verify fstat failed: %s", strerror(e));
+                } else {
+                    struct tilefile_stat_snap snap2;
+                    vr_stat_snap(&st2, &snap2);
+                    if (snap0.dev != snap2.dev || snap0.ino != snap2.ino || snap0.size != snap2.size ||
+                        snap0.mtime_sec != snap2.mtime_sec || snap0.mtime_nsec != snap2.mtime_nsec ||
+                        snap0.ctime_sec != snap2.ctime_sec || snap0.ctime_nsec != snap2.ctime_nsec) {
+                        vr_set_err(r, VERIFY_IO_ERROR, "file", 0, "file modified during verify");
+                    } else if (stat(path, &st_path) != 0 || (uint64_t)st_path.st_dev != snap0.dev ||
+                               (uint64_t)st_path.st_ino != snap0.ino) {
+                        vr_set_err(r, VERIFY_IO_ERROR, "file", 0, "path replaced or removed during verify");
+                    }
+                }
+            }
+        }
+    } else if (st == VERIFY_CORRUPT && modified) {
+        r->status = VERIFY_OK; /* allow vr_set_err to supersede static VERIFY_CORRUPT with concurrent modification */
+        vr_set_err(r, VERIFY_IO_ERROR, "file", 0, "file modified during verify");
+    }
+    close(fd);
+    return r->status;
+}

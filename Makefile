@@ -36,15 +36,21 @@ ALL_CFLAGS  = $(WARN) $(MODE_FLAGS) -ffunction-sections -fdata-sections -D_FILE_
 SRC      := $(wildcard src/*.c)
 LIB_SRC  := $(filter-out src/main.c,$(SRC))
 UNIT_SRC := $(wildcard tests/unit/*.c) tests/check.c
+FUZZ_SRC := tests/fuzz/fuzz_for64.c tests/fuzz/fuzz_gpt2.c tests/fuzz/fuzz_wm.c tests/fuzz/fuzz_http.c tests/fuzz/fuzz_import.c
 
 # The map page and Leaflet, compiled into the program (src/www.h, tools/embed.sh).
 WWW      := www/index.html www/app.css www/app.js www/leaflet/leaflet.css www/leaflet/leaflet.js
 WWW_OBJ  := $(B)/obj/www.o
 
-BIN      := $(B)/gpstiles
-UNIT_BIN := $(B)/tests/unit
-SELF_BIN := $(B)/tests/always_fails
-DEMO_GEN := $(B)/demo-gen
+BIN             := $(B)/gpstiles
+UNIT_BIN        := $(B)/tests/unit
+SELF_BIN        := $(B)/tests/always_fails
+DEMO_GEN        := $(B)/demo-gen
+FUZZ_REPLAY_BIN := $(B)/tests/fuzz_replay
+FAULT_UNIT_BIN  := $(B)/tests/fault_unit
+FAULT_CLI_BIN   := $(B)/tests/gpstiles-fi
+# Test-only fault-injection flags (linked only into build/*/tests/{fault_unit,gpstiles-fi}).
+FAULT_CFLAGS     = $(ALL_CFLAGS) -DGPSTILES_FAULT_INJECT -Itests/fault
 
 objects = $(patsubst %.c,$(B)/obj/%.o,$(1))
 
@@ -60,7 +66,7 @@ $(error $(_ver_len_err))
 endif
 ifeq ($(_DRY_RUN),)
 $(shell mkdir -p $(B) && echo '$(BUILD_CONFIG)' | cmp -s - $(CONFIG_STAMP) || echo '$(BUILD_CONFIG)' > $(CONFIG_STAMP))
-$(shell mkdir -p "$(B)/gen" && rhash=$$(LC_ALL=C sh -c 'cat src/*.c src/*.h 2>/dev/null' | (sha256sum 2>/dev/null || shasum -a 256) | awk '{print $$1}'); want=$$(printf "\043define GPSTILES_VERSION \"%s\"\n\043define GPSTILES_RENDER_SRC_HASH \"%s\"\n" "$(_ver_raw)" "$$rhash"); if [ ! -f "$(VERSION_H)" ] || [ "$$(cat "$(VERSION_H)")" != "$$want" ]; then printf "%s\n" "$$want" > "$(VERSION_H)" && rm -f "$(B)/obj/src/main.o" "$(B)/obj/src/server.o" "$(BIN)" "$(UNIT_BIN)"; fi)
+$(shell mkdir -p "$(B)/gen" && rhash=$$(LC_ALL=C sh -c 'cat src/*.c src/*.h 2>/dev/null' | (sha256sum 2>/dev/null || shasum -a 256) | awk '{print $$1}'); want=$$(printf "\043define GPSTILES_VERSION \"%s\"\n\043define GPSTILES_RENDER_SRC_HASH \"%s\"\n" "$(_ver_raw)" "$$rhash"); if [ ! -f "$(VERSION_H)" ] || [ "$$(cat "$(VERSION_H)")" != "$$want" ]; then printf "%s\n" "$$want" > "$(VERSION_H)" && rm -f "$(B)/obj/src/main.o" "$(B)/obj/src/server.o" "$(B)/obj/fi/src/main.o" "$(B)/obj/fi/src/server.o" "$(BIN)" "$(UNIT_BIN)" "$(FUZZ_REPLAY_BIN)" "$(FAULT_UNIT_BIN)" "$(FAULT_CLI_BIN)"; fi)
 endif
 
 all: $(BIN)
@@ -80,6 +86,30 @@ $(SELF_BIN): $(call objects,tests/selftest/always_fails.c tests/check.c)
 $(DEMO_GEN): tools/demo_gen.c $(CONFIG_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(WARN) $(MODE_FLAGS) -o $@ $< -lm
+
+$(FUZZ_REPLAY_BIN): $(call objects,$(LIB_SRC) $(FUZZ_SRC) tests/fuzz/replay.c) $(WWW_OBJ)
+	@mkdir -p $(dir $@)
+	$(CC) $(ALL_CFLAGS) -o $@ $^ $(LDLIBS)
+
+$(B)/obj/fi/src/main.o: src/main.c $(VERSION_H) $(CONFIG_STAMP)
+	@mkdir -p $(dir $@)
+	$(CC) $(FAULT_CFLAGS) -c -o $@ $<
+
+$(B)/obj/fi/src/server.o: src/server.c $(VERSION_H) $(CONFIG_STAMP)
+	@mkdir -p $(dir $@)
+	$(CC) $(FAULT_CFLAGS) -c -o $@ $<
+
+$(B)/obj/fi/%.o: %.c $(CONFIG_STAMP)
+	@mkdir -p $(dir $@)
+	$(CC) $(FAULT_CFLAGS) -c -o $@ $<
+
+$(FAULT_UNIT_BIN): $(patsubst %.c,$(B)/obj/fi/%.o,$(LIB_SRC)) $(B)/obj/tests/fault/fault_inject.o $(B)/obj/fi/tests/fault/test_fault.o $(WWW_OBJ)
+	@mkdir -p $(dir $@)
+	$(CC) $(ALL_CFLAGS) -o $@ $^ $(LDLIBS)
+
+$(FAULT_CLI_BIN): $(patsubst %.c,$(B)/obj/fi/%.o,$(SRC)) $(B)/obj/tests/fault/fault_inject.o $(WWW_OBJ)
+	@mkdir -p $(dir $@)
+	$(CC) $(ALL_CFLAGS) $(GC_LDFLAGS) -o $@ $^ $(LDLIBS)
 
 $(B)/gen/www.c: $(WWW) tools/embed.sh
 	@mkdir -p $(dir $@)
@@ -101,9 +131,11 @@ $(B)/obj/%.o: %.c $(CONFIG_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(ALL_CFLAGS) -c -o $@ $<
 
-check: $(BIN) $(UNIT_BIN) $(SELF_BIN) $(DEMO_GEN)
+check: $(BIN) $(UNIT_BIN) $(SELF_BIN) $(DEMO_GEN) $(FUZZ_REPLAY_BIN) $(FAULT_UNIT_BIN) $(FAULT_CLI_BIN)
 	@$(UNIT_BIN)
-	@GPSTILES_BIN=$(BIN) CHECK_SELFTEST_BIN=$(SELF_BIN) $(PYTHON) -I -B tests/e2e/run.py
+	@$(FUZZ_REPLAY_BIN) tests/fuzz/corpus
+	@$(FAULT_UNIT_BIN)
+	@GPSTILES_BIN=$(BIN) GPSTILES_FI_BIN=$(FAULT_CLI_BIN) CHECK_SELFTEST_BIN=$(SELF_BIN) $(PYTHON) -I -B tests/e2e/run.py
 	@echo "ALL PASSED ($(B))"
 
 sanitize:
@@ -208,6 +240,6 @@ demo: demo-build
 	@echo "Serving 2,000,000 synthetic timed global flights (diurnal wave) at http://127.0.0.1:$${GPSTILES_PORT:-8080}/ (Ctrl-C to stop)"
 	@$(BIN) serve --port "$${GPSTILES_PORT:-8080}" $(B)/demo/synthetic-flights.gpt2
 
--include $(patsubst %.c,$(B)/obj/%.d,$(SRC) $(UNIT_SRC) tests/selftest/always_fails.c)
+-include $(patsubst %.c,$(B)/obj/%.d,$(SRC) $(UNIT_SRC) $(FUZZ_SRC) tests/fuzz/replay.c tests/fault/fault_inject.c tests/selftest/always_fails.c) $(patsubst %.c,$(B)/obj/fi/%.d,$(SRC) tests/fault/test_fault.c)
 
 .PHONY: all check sanitize tsan check-data verify hooks clean demo-build demo deploy-test deploy rollback undeploy status release-test release

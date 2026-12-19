@@ -5,9 +5,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <zlib.h>
-
 #include "geo.h"
 #include "gpt2.h"
+#include "sys.h"
 
 /* Magenta → pink → red → orange → pale yellow, evenly spaced from t = 0 to t = 1 (the bright half of the
  * "magma" scale: even a single point stays visible on a dark base map). */
@@ -174,9 +174,22 @@ static void render_tls_destroy(void *ptr)
     free(tls);
 }
 
+static void render_tls_atexit(void)
+{
+    if (!render_tls_ready)
+        return;
+    struct render_tls *tls = pthread_getspecific(render_tls_key);
+    if (tls != NULL) {
+        (void)pthread_setspecific(render_tls_key, NULL);
+        render_tls_destroy(tls);
+    }
+}
+
 static void render_tls_init(void)
 {
     render_tls_ready = (pthread_key_create(&render_tls_key, render_tls_destroy) == 0);
+    if (render_tls_ready)
+        (void)atexit(render_tls_atexit);
 }
 
 static struct render_tls *render_tls_get(int *owned_out)
@@ -187,14 +200,14 @@ static struct render_tls *render_tls_get(int *owned_out)
         struct render_tls *tls = pthread_getspecific(render_tls_key);
         if (tls != NULL)
             return tls;
-        tls = calloc(1, sizeof *tls);
+        tls = sys_calloc(1, sizeof *tls);
         if (tls == NULL)
             return NULL;
         if (pthread_setspecific(render_tls_key, tls) == 0)
             return tls;
         free(tls);
     }
-    struct render_tls *fallback = calloc(1, sizeof *fallback);
+    struct render_tls *fallback = sys_calloc(1, sizeof *fallback);
     if (fallback != NULL)
         *owned_out = 1;
     return fallback;
@@ -203,6 +216,20 @@ static struct render_tls *render_tls_get(int *owned_out)
 /* Prepares the thread-local reusable deflate stream for `color_type` (3 = indexed Z_RLE, 6 = RGBA
  * level-1 Z_DEFAULT_STRATEGY) and writes its exact worst-case output size via deflateBound().
  * Zero per-tile zlib heap allocations once initialized. */
+#ifdef GPSTILES_FAULT_INJECT
+static voidpf render_zalloc(voidpf opaque, uInt items, uInt size)
+{
+    (void)opaque;
+    return sys_calloc((size_t)items, (size_t)size);
+}
+
+static void render_zfree(voidpf opaque, voidpf address)
+{
+    (void)opaque;
+    free(address);
+}
+#endif
+
 static int tls_deflate_prepare(struct render_tls *w, unsigned char color_type, uLong src_len, z_stream **zs_out,
                                int **ready_out, uLongf *bound_out)
 {
@@ -211,6 +238,10 @@ static int tls_deflate_prepare(struct render_tls *w, unsigned char color_type, u
     int strategy = color_type == 3 ? Z_RLE : Z_DEFAULT_STRATEGY;
     if (!*zready) {
         memset(zs, 0, sizeof *zs);
+#ifdef GPSTILES_FAULT_INJECT
+        zs->zalloc = render_zalloc;
+        zs->zfree = render_zfree;
+#endif
         if (deflateInit2(zs, 1, Z_DEFLATED, 15, 8, strategy) != Z_OK)
             return Z_MEM_ERROR;
         *zready = 1;
@@ -300,7 +331,7 @@ static int png_encode(struct render_tls *w, size_t raw_size, unsigned char color
         return -1;
     size_t extra_chunks = color_type == 3 ? (12u + 3u * (size_t)ncolors) + (12u + 1u) : 0u;
     size_t need = 8u + 25u + extra_chunks + 12u + (size_t)packed_size + 12u;
-    unsigned char *stage = need <= sizeof w->zbuf ? w->zbuf : malloc(need);
+    unsigned char *stage = need <= sizeof w->zbuf ? w->zbuf : sys_malloc(need);
     int stage_heap = stage != w->zbuf;
     if (stage == NULL)
         return -1;
@@ -327,7 +358,7 @@ static int png_encode(struct render_tls *w, size_t raw_size, unsigned char color
     n += 12u + (size_t)packed_size;
     n += put_chunk(stage + n, "IEND", NULL, 0);
 
-    unsigned char *out = malloc(n);
+    unsigned char *out = sys_malloc(n);
     if (out != NULL)
         memcpy(out, stage, n);
     if (stage_heap)

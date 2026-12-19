@@ -19,9 +19,12 @@
 
 #include "cache.h"
 #include "geo.h"
+#include "sys.h"
 
 #define GPT2_CRC_CHUNK (16u * 1024u * 1024u)
+#ifndef GPT2_STAGE_SIZE
 #define GPT2_STAGE_SIZE (256u * 1024u)
+#endif
 #define GPT2_IO_MIN_CAP (256u * 1024u)
 #define GPT2_CACHE_SLOTS 4u
 #define GPT2_PREAD_MAX (1024u * 1024u * 1024u) /* 1 GiB cap: macOS EINVAL above INT_MAX */
@@ -128,7 +131,7 @@ static int pread_exact_fd(int fd, unsigned char *dst, size_t len, uint64_t off, 
     while (done < len) {
         size_t rem = len - done;
         size_t chunk = rem > GPT2_PREAD_MAX ? GPT2_PREAD_MAX : rem;
-        ssize_t got = pread(fd, dst + done, chunk, (off_t)(off + done));
+        ssize_t got = sys_pread(fd, dst + done, chunk, (off_t)(off + done));
         if (got < 0 && errno == EINTR)
             continue;
         if (got < 0) {
@@ -418,7 +421,7 @@ static int dense_push(struct dense_list *list, uint64_t prefix, uint64_t first, 
         size_t ncap = list->cap == 0 ? 64u : (list->cap <= SIZE_MAX / 2u ? list->cap * 2u : 0);
         if (ncap == 0 || ncap > SIZE_MAX / sizeof *list->items)
             return -1;
-        struct dense_rec *next = realloc(list->items, ncap * sizeof *next);
+        struct dense_rec *next = sys_realloc(list->items, ncap * sizeof *next);
         if (next == NULL)
             return -1;
         list->items = next;
@@ -461,7 +464,7 @@ enum build_status gpt2_writer_start_timed(FILE *out, uint64_t total_points, uint
     errno = 0;
     w->wm_spool = tmp->open(tmp->ctx);
     int open_err = errno;
-    w->wm_spool_buf = malloc(GPT2_STAGE_SIZE);
+    w->wm_spool_buf = sys_malloc(GPT2_STAGE_SIZE);
     if (w->wm_spool == NULL || w->wm_spool_buf == NULL) {
         enum build_status err = w->wm_spool_buf == NULL ? BUILD_NO_MEMORY : BUILD_TEMP_ERROR;
         gpt2_writer_free(w);
@@ -490,7 +493,7 @@ enum build_status gpt2_writer_start(FILE *out, uint64_t total_points, uint64_t p
     if (b > (UINT64_MAX - 8u) / 20u || b >= SIZE_MAX / sizeof(uint64_t))
         return BUILD_NO_MEMORY;
 
-    struct gpt2_writer *w = calloc(1, sizeof *w);
+    struct gpt2_writer *w = sys_calloc(1, sizeof *w);
     if (w == NULL)
         return BUILD_NO_MEMORY;
     w->out = out;
@@ -499,12 +502,12 @@ enum build_status gpt2_writer_start(FILE *out, uint64_t total_points, uint64_t p
     w->block_count = b;
 
     if (b > 0) {
-        w->first_keys = malloc((size_t)b * sizeof *w->first_keys);
-        w->block_crcs = malloc((size_t)b * sizeof *w->block_crcs);
+        w->first_keys = sys_malloc((size_t)b * sizeof *w->first_keys);
+        w->block_crcs = sys_malloc((size_t)b * sizeof *w->block_crcs);
     }
-    w->block_offs = malloc((size_t)(b + 1u) * sizeof *w->block_offs);
-    w->sb_keys = malloc(FOR64_SUPER * sizeof *w->sb_keys);
-    w->sb_buf = malloc(FOR64_MAX_SUPER_BYTES);
+    w->block_offs = sys_malloc((size_t)(b + 1u) * sizeof *w->block_offs);
+    w->sb_keys = sys_malloc(FOR64_SUPER * sizeof *w->sb_keys);
+    w->sb_buf = sys_malloc(FOR64_MAX_SUPER_BYTES);
     if ((b > 0 && (w->first_keys == NULL || w->block_crcs == NULL)) || w->block_offs == NULL ||
         w->sb_keys == NULL || w->sb_buf == NULL) {
         gpt2_writer_free(w);
@@ -518,7 +521,7 @@ enum build_status gpt2_writer_start(FILE *out, uint64_t total_points, uint64_t p
     memset(&zero_m, 0, sizeof zero_m);
     unsigned char hbuf[GPT2_HEADER_SIZE];
     encode_gpt2_header(&zero_h, &zero_m, hbuf);
-    if (fwrite(hbuf, 1, sizeof hbuf, out) != sizeof hbuf) {
+    if (sys_fwrite(hbuf, 1, sizeof hbuf, out) != sizeof hbuf) {
         gpt2_writer_free(w);
         return BUILD_WRITE_ERROR;
     }
@@ -537,7 +540,7 @@ static enum build_status writer_flush_sb(struct gpt2_writer *w)
     size_t clen = 0;
     if (for64_encode_super(w->sb_keys, w->sb_len, w->sb_buf, FOR64_MAX_SUPER_BYTES, &clen) != 0)
         return BUILD_WRITE_ERROR;
-    if (fwrite(w->sb_buf, 1, clen, w->out) != clen)
+    if (sys_fwrite(w->sb_buf, 1, clen, w->out) != clen)
         return BUILD_WRITE_ERROR;
     uint64_t b = w->blocks_written++;
     w->first_keys[b] = w->sb_keys[0];
@@ -591,7 +594,7 @@ enum build_status gpt2_writer_push_timed(struct gpt2_writer *w, uint64_t code, u
     if (st != BUILD_OK || !w->has_wm)
         return st;
     if (w->wm_spool_used + 2u > GPT2_STAGE_SIZE) {
-        if (fwrite(w->wm_spool_buf, 1, w->wm_spool_used, w->wm_spool) != w->wm_spool_used)
+        if (sys_fwrite(w->wm_spool_buf, 1, w->wm_spool_used, w->wm_spool) != w->wm_spool_used)
             return BUILD_TEMP_ERROR;
         w->wm_spool_used = 0;
     }
@@ -613,7 +616,7 @@ static int stage_flush(struct stage_out *s)
 {
     if (s->used == 0)
         return 0;
-    if (fwrite(s->buf, 1, s->used, s->out) != s->used)
+    if (sys_fwrite(s->buf, 1, s->used, s->out) != s->used)
         return -1;
     s->crc = crc32_chunked(s->crc, s->buf, s->used);
     s->written += (uint64_t)s->used;
@@ -782,9 +785,9 @@ static int build_add_child(int fd, uint64_t file_limit, const struct dense_rec *
     if (child->comp_len == 0 || child->comp_len > GPT2_MAX_PYR_BLOB)
         return -1;
     if (child->comp_len > *blob_cap) {
-        unsigned char *next = realloc(*blob_buf, child->comp_len);
+        unsigned char *next = sys_realloc(*blob_buf, child->comp_len);
         if (next == NULL)
-            return -1;
+            return -2; /* out of memory */
         *blob_buf = next;
         *blob_cap = child->comp_len;
     }
@@ -843,10 +846,10 @@ enum build_status gpt2_writer_finish(struct gpt2_writer *w, const struct build_h
     }
 
     uint64_t pyr_off = w->out_pos;
-    if (fflush(w->out) != 0)
+    if (sys_fflush(w->out) != 0)
         return BUILD_WRITE_ERROR;
 
-    unsigned char *stage_buf = malloc(GPT2_STAGE_SIZE);
+    unsigned char *stage_buf = sys_malloc(GPT2_STAGE_SIZE);
     unsigned char *blob_buf = NULL;
     size_t blob_cap = 0;
     struct build_sb_memo memo = {
@@ -901,9 +904,10 @@ enum build_status gpt2_writer_finish(struct gpt2_writer *w, const struct build_h
                             status = BUILD_WRITE_ERROR;
                             goto done;
                         }
-                        if (build_add_child(memo.fd, readable_limit, c, stats->max_pixel_count[z + 1u],
-                                            &blob_buf, &blob_cap, &enc) != 0) {
-                            status = BUILD_WRITE_ERROR;
+                        int ch_rc = build_add_child(memo.fd, readable_limit, c, stats->max_pixel_count[z + 1u],
+                                                    &blob_buf, &blob_cap, &enc);
+                        if (ch_rc != 0) {
+                            status = ch_rc == -2 ? BUILD_NO_MEMORY : BUILD_WRITE_ERROR;
                             goto done;
                         }
                         pos = c->first + c->count;
@@ -921,7 +925,7 @@ enum build_status gpt2_writer_finish(struct gpt2_writer *w, const struct build_h
                 status = BUILD_WRITE_ERROR;
                 goto done;
             }
-            if (fflush(w->out) != 0) {
+            if (sys_fflush(w->out) != 0) {
                 status = BUILD_WRITE_ERROR;
                 goto done;
             }
@@ -990,7 +994,7 @@ enum build_status gpt2_writer_finish(struct gpt2_writer *w, const struct build_h
     uint32_t t_step = 0u, wm_crc32 = 0u, wm_bits = 0u;
     if (w->has_wm && w->total_points > 0u) {
         if (w->wm_spool_used > 0u) {
-            if (fwrite(w->wm_spool_buf, 1, w->wm_spool_used, w->wm_spool) != w->wm_spool_used) {
+            if (sys_fwrite(w->wm_spool_buf, 1, w->wm_spool_used, w->wm_spool) != w->wm_spool_used) {
                 status = BUILD_TEMP_ERROR;
                 goto done;
             }
@@ -1008,7 +1012,7 @@ enum build_status gpt2_writer_finish(struct gpt2_writer *w, const struct build_h
         if (pad > 0u) {
             unsigned char zeros_pad[64];
             memset(zeros_pad, 0, pad);
-            if (fwrite(zeros_pad, 1, pad, w->out) != pad) {
+            if (sys_fwrite(zeros_pad, 1, pad, w->out) != pad) {
                 status = BUILD_WRITE_ERROR;
                 goto done;
             }
@@ -1020,7 +1024,7 @@ enum build_status gpt2_writer_finish(struct gpt2_writer *w, const struct build_h
         status = wm_write_section(w->out, w->wm_spool, w->total_points, &w->wm_params, &w->wm_tmp, wm_budget,
                                   &wm_bytes, &wm_crc32);
         int wm_errno = errno;
-        fclose(w->wm_spool);
+        sys_fclose(w->wm_spool);
         w->wm_spool = NULL;
         if (status != BUILD_OK) {
             errno = wm_errno;
@@ -1056,8 +1060,8 @@ enum build_status gpt2_writer_finish(struct gpt2_writer *w, const struct build_h
     };
     unsigned char hbuf[GPT2_HEADER_SIZE];
     encode_gpt2_header(stats, &meta, hbuf);
-    if (fseeko(w->out, 0, SEEK_SET) != 0 || fwrite(hbuf, 1, sizeof hbuf, w->out) != sizeof hbuf ||
-        fflush(w->out) != 0) {
+    if (sys_fseeko(w->out, 0, SEEK_SET) != 0 || sys_fwrite(hbuf, 1, sizeof hbuf, w->out) != sizeof hbuf ||
+        sys_fflush(w->out) != 0) {
         status = BUILD_WRITE_ERROR;
         goto done;
     }
@@ -1079,7 +1083,7 @@ void gpt2_writer_free(struct gpt2_writer *w)
     free(w->sb_keys);
     free(w->sb_buf);
     if (w->wm_spool != NULL)
-        fclose(w->wm_spool);
+        sys_fclose(w->wm_spool);
     free(w->wm_spool_buf);
     for (unsigned z = 0; z <= GEO_MAX_ZOOM; z++)
         free(w->dense[z].items);
@@ -1453,7 +1457,7 @@ static enum tilefile_status load_and_validate_dir(struct gpt2_file *g, const str
     if (gpt2_use_fast_le_load(g)) {
         /* Fast little-endian single-buffer single-pread() directory load (1 malloc, 1 pread, 1 CRC). */
         size_t dir_bytes = (size_t)dir_bytes64;
-        g->dir_buf = malloc(dir_bytes);
+        g->dir_buf = sys_malloc(dir_bytes);
         if (g->dir_buf == NULL)
             return TILEFILE_NO_MEMORY;
         if (gpt2_read_source(g, g->dir_buf, dir_bytes, m->dir_off, &io_err, 0, "directory read failed") != 0)
@@ -1493,10 +1497,10 @@ static enum tilefile_status load_and_validate_dir(struct gpt2_file *g, const str
     }
 
     if (b > 0) {
-        g->first_keys = malloc((size_t)b * sizeof *g->first_keys);
-        g->block_crcs = malloc((size_t)b * sizeof *g->block_crcs);
+        g->first_keys = sys_malloc((size_t)b * sizeof *g->first_keys);
+        g->block_crcs = sys_malloc((size_t)b * sizeof *g->block_crcs);
     }
-    g->block_offs = malloc((size_t)(b + 1u) * sizeof *g->block_offs);
+    g->block_offs = sys_malloc((size_t)(b + 1u) * sizeof *g->block_offs);
     if ((b > 0 && (g->first_keys == NULL || g->block_crcs == NULL)) || g->block_offs == NULL)
         return TILEFILE_NO_MEMORY;
 
@@ -1678,7 +1682,7 @@ static enum tilefile_status load_and_validate_pidx(struct gpt2_file *g, const st
             return pst;
     }
 
-    g->pidx = malloc((size_t)p * sizeof *g->pidx);
+    g->pidx = sys_malloc((size_t)p * sizeof *g->pidx);
     if (g->pidx == NULL)
         return TILEFILE_NO_MEMORY;
 
@@ -1728,7 +1732,7 @@ static enum tilefile_status load_and_validate_pidx(struct gpt2_file *g, const st
         z_end[z] = 0;
     }
 
-    uint64_t *child_sums = calloc((size_t)p, sizeof *child_sums);
+    uint64_t *child_sums = sys_calloc((size_t)p, sizeof *child_sums);
     if (child_sums == NULL)
         return TILEFILE_NO_MEMORY;
 
@@ -1882,8 +1886,10 @@ static enum tilefile_status gpt2_open_common(int fd, const unsigned char *buf, u
             if (buf != NULL) {
                 memcpy(probe, buf, have < 16u ? have : 16u);
             } else {
-                int sys_err = 0;
-                if (pread_exact_fd(fd, probe, have < 16u ? have : 16u, 0, file_size, NULL, &sys_err) != 0) {
+                int eof = 0, sys_err = 0;
+                if (pread_exact_fd(fd, probe, have < 16u ? have : 16u, 0, file_size, &eof, &sys_err) != 0) {
+                    if (eof)
+                        return TILEFILE_CORRUPT;
                     errno = sys_err != 0 ? sys_err : EIO;
                     return TILEFILE_OPEN_ERROR;
                 }
@@ -1906,8 +1912,10 @@ static enum tilefile_status gpt2_open_common(int fd, const unsigned char *buf, u
     if (buf != NULL) {
         memcpy(hbuf, buf, GPT2_HEADER_SIZE);
     } else {
-        int sys_err = 0;
-        if (pread_exact_fd(fd, hbuf, GPT2_HEADER_SIZE, 0, file_size, NULL, &sys_err) != 0) {
+        int eof = 0, sys_err = 0;
+        if (pread_exact_fd(fd, hbuf, GPT2_HEADER_SIZE, 0, file_size, &eof, &sys_err) != 0) {
+            if (eof)
+                return TILEFILE_CORRUPT;
             errno = sys_err != 0 ? sys_err : EIO;
             return TILEFILE_OPEN_ERROR;
         }
@@ -1919,7 +1927,7 @@ static enum tilefile_status gpt2_open_common(int fd, const unsigned char *buf, u
     if (st != TILEFILE_OK)
         return st;
 
-    struct gpt2_file *g = calloc(1, sizeof *g);
+    struct gpt2_file *g = sys_calloc(1, sizeof *g);
     if (g == NULL)
         return TILEFILE_NO_MEMORY;
     g->fd = fd;
@@ -1940,7 +1948,7 @@ static enum tilefile_status gpt2_open_common(int fd, const unsigned char *buf, u
                      (meta.block_count * 20u + 8u > GPT2_SINGLE_PASS_MAX_BYTES) ||
                      (meta.pidx_count * GPT2_PENTRY_WIRE_SIZE > GPT2_SINGLE_PASS_MAX_BYTES);
     if (need_stage) {
-        chunk_buf = malloc(GPT2_STAGE_SIZE);
+        chunk_buf = sys_malloc(GPT2_STAGE_SIZE);
         if (chunk_buf == NULL) {
             g->fd = -1;
             gpt2_close(g);
@@ -1978,14 +1986,14 @@ static enum tilefile_status gpt2_open_common(int fd, const unsigned char *buf, u
 
     if (st == TILEFILE_OK && g->block_count > 0u) {
         size_t words = (size_t)((g->block_count + 31u) / 32u);
-        g->sb_verified = calloc(words, sizeof *g->sb_verified);
+        g->sb_verified = sys_calloc(words, sizeof *g->sb_verified);
         if (g->sb_verified == NULL)
             st = TILEFILE_NO_MEMORY;
     }
     if (st == TILEFILE_OK && g->pidx_count > 0u) {
         size_t words = (size_t)((g->pidx_count + 31u) / 32u);
-        g->pidx_verified = calloc(words, sizeof *g->pidx_verified);
-        g->pidx_cuts_verified = calloc(words, sizeof *g->pidx_cuts_verified);
+        g->pidx_verified = sys_calloc(words, sizeof *g->pidx_verified);
+        g->pidx_cuts_verified = sys_calloc(words, sizeof *g->pidx_cuts_verified);
         if (g->pidx_verified == NULL || g->pidx_cuts_verified == NULL)
             st = TILEFILE_NO_MEMORY;
     }
@@ -2224,7 +2232,7 @@ struct gpt2_cursor *gpt2_cursor_new(const struct gpt2_file *g)
 {
     if (g == NULL)
         return NULL;
-    struct gpt2_cursor *c = calloc(1, sizeof *c);
+    struct gpt2_cursor *c = sys_calloc(1, sizeof *c);
     if (c == NULL) {
         tilefile_record_error("gpt2", "out of memory allocating cursor", 0, 0, ENOMEM);
         return NULL;
@@ -2327,7 +2335,7 @@ static int cursor_ensure_raw_pool(struct gpt2_cursor *c)
 {
     if (c->raw_pool != NULL)
         return 0;
-    c->raw_pool = malloc((size_t)GPT2_CACHE_SLOTS * FOR64_MAX_SUPER_BYTES);
+    c->raw_pool = sys_malloc((size_t)GPT2_CACHE_SLOTS * FOR64_MAX_SUPER_BYTES);
     if (c->raw_pool == NULL) {
         cursor_set_err(c, GPT2_E_NOMEM, ENOMEM, "out of memory allocating superblock slot buffer", 0);
         return -1;
@@ -2342,7 +2350,7 @@ static int cursor_ensure_io(struct gpt2_cursor *c)
     size_t want = c->g->max_comp > GPT2_IO_MIN_CAP ? (size_t)c->g->max_comp : GPT2_IO_MIN_CAP;
     if (c->io != NULL && c->io_cap >= want)
         return 0;
-    unsigned char *nio = realloc(c->io, want);
+    unsigned char *nio = sys_realloc(c->io, want);
     if (nio == NULL) {
         cursor_set_err(c, GPT2_E_NOMEM, ENOMEM, "out of memory allocating cursor I/O buffer", 0);
         return -1;
@@ -2356,7 +2364,7 @@ static int cursor_ensure_tmp_keys(struct gpt2_cursor *c)
 {
     if (c->tmp_keys != NULL)
         return 0;
-    c->tmp_keys = malloc(FOR64_SUPER * sizeof *c->tmp_keys);
+    c->tmp_keys = sys_malloc(FOR64_SUPER * sizeof *c->tmp_keys);
     if (c->tmp_keys == NULL) {
         cursor_set_err(c, GPT2_E_NOMEM, ENOMEM, "out of memory allocating superblock decode buffer", 0);
         return -1;
@@ -3320,7 +3328,7 @@ static void gpt2_fail_err(enum gpt2_err_code *err_out, enum gpt2_err_code code, 
 static struct time_tile_scratch *cursor_ensure_time_sc(struct gpt2_cursor *c)
 {
     if (c->time_sc == NULL) {
-        c->time_sc = malloc(sizeof *c->time_sc);
+        c->time_sc = sys_malloc(sizeof *c->time_sc);
         if (c->time_sc != NULL)
             c->time_sc->sparse = NULL;
     }
@@ -3699,7 +3707,7 @@ int gpt2_tile_counts_time(const struct gpt2_file *g, unsigned zoom, uint32_t x, 
 
     /* Ultra-sparse path (tile_total < 2 * nb4): Stage 1 = 4x4 blocks, Stage 2 = surviving 1x1 pixels. */
     if (sc->sparse == NULL) {
-        sc->sparse = malloc(sizeof *sc->sparse);
+        sc->sparse = sys_malloc(sizeof *sc->sparse);
         if (sc->sparse == NULL) {
             gpt2_fail_err(err_out, GPT2_E_NOMEM, "out of memory allocating sparse timed tile scratch", 0, 0, ENOMEM);
             rc = -1;

@@ -10,6 +10,7 @@
 #include "gpt2.h"
 #include "import.h"
 #include "wm.h"
+#include "sys.h"
 
 #define SCAN_LIMIT 64 /* an edge square with at most this many points is checked point by point */
 #ifndef TIME_COUNT_INIT_CAP
@@ -353,10 +354,10 @@ static struct area_iv_pool *area_iv_acquire(void)
     if (g_area_iv_ready) {
         struct area_iv_pool *p = pthread_getspecific(g_area_iv_key);
         if (p == NULL) {
-            p = calloc(1, sizeof *p);
+            p = sys_calloc(1, sizeof *p);
             if (p == NULL)
                 return NULL;
-            p->iv = malloc(TIME_COUNT_INIT_CAP * sizeof *p->iv);
+            p->iv = sys_malloc(TIME_COUNT_INIT_CAP * sizeof *p->iv);
             if (p->iv == NULL) {
                 free(p);
                 return NULL;
@@ -373,10 +374,10 @@ static struct area_iv_pool *area_iv_acquire(void)
             return p;
         }
     }
-    struct area_iv_pool *p = calloc(1, sizeof *p);
+    struct area_iv_pool *p = sys_calloc(1, sizeof *p);
     if (p == NULL)
         return NULL;
-    p->iv = malloc(TIME_COUNT_INIT_CAP * sizeof *p->iv);
+    p->iv = sys_malloc(TIME_COUNT_INIT_CAP * sizeof *p->iv);
     if (p->iv == NULL) {
         free(p);
         return NULL;
@@ -482,7 +483,7 @@ static int ensure_count_slack(struct time_count_walk *w, size_t slack)
         if (new_cap > TIME_COUNT_BATCH_CAP)
             new_cap = TIME_COUNT_BATCH_CAP;
         if (new_cap >= w->len + slack) {
-            struct wm_interval *ni = realloc(w->pool->iv, new_cap * sizeof *ni);
+            struct wm_interval *ni = sys_realloc(w->pool->iv, new_cap * sizeof *ni);
             if (ni == NULL) {
                 w->failed = 1;
                 w->err_status = AREA_NO_MEMORY;
@@ -965,7 +966,7 @@ enum area_points_status area_points_checked_time(const struct tilefile *tf, cons
     w.limit = limit;
     w.emit = emit;
     w.context = context;
-    w.bkts = malloc(WM_EXTRACT_MAX * sizeof *w.bkts);
+    w.bkts = sys_malloc(WM_EXTRACT_MAX * sizeof *w.bkts);
     if (w.cur == NULL || w.wcur == NULL || w.bkts == NULL) {
         free(w.bkts);
         wm_cursor_release(w.wcur);

@@ -1,0 +1,1173 @@
+/* test_fault.c: SQLite-style Nth malloc/pread/write/fsync/pthread fault injection sweep
+ * (DESIGN §12.9, TESTING §9, step 29).
+ * catches: memory leaks, null derefs, half-initialized TLS/cache corruption, wrong error-code
+ * mapping (e.g. DATA_ERROR/WRITE_ERROR on OOM or EIO), silent 1-element short-write success,
+ * thread-spawn failure crashes, and missed mid-verify ctime/rename/truncation mutations. */
+#define _POSIX_C_SOURCE 200809L
+
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "area.h"
+#include "build.h"
+#include "cache.h"
+#include "fault_inject.h"
+#include "geo.h"
+#include "gpt2.h"
+#include "import.h"
+#include "radix.h"
+#include "render.h"
+#include "sys.h"
+#include "tilefile.h"
+#include "verify.h"
+#include "wm.h"
+
+static uint64_t g_total_sweeps;
+static uint64_t g_total_faults_injected;
+
+static void failf(const char *what, uint64_t n, int sticky, const char *detail)
+{
+    fi_disarm();
+    fprintf(stderr, "FAIL test_fault [%s N=%" PRIu64 " sticky=%d]: %s\n", what, n, sticky, detail);
+    exit(1);
+}
+
+static void put64(unsigned char *p, uint64_t v)
+{
+    for (unsigned k = 0u; k < 8u; k++)
+        p[k] = (unsigned char)(v >> (8u * k));
+}
+
+struct tmp_counter {
+    uint64_t opened;
+};
+
+static FILE *counted_open_tmp(void *ctx)
+{
+    struct tmp_counter *tc = ctx;
+    FILE *f = sys_tmpfile();
+    if (f != NULL && tc != NULL)
+        tc->opened++;
+    return f;
+}
+
+static unsigned char *read_stream_all(FILE *f, size_t *len_out)
+{
+    if (fseeko(f, 0, SEEK_END) != 0)
+        return NULL;
+    off_t sz = ftello(f);
+    if (sz < 0 || fseeko(f, 0, SEEK_SET) != 0)
+        return NULL;
+    unsigned char *buf = malloc((size_t)sz + 1u);
+    if (buf == NULL)
+        return NULL;
+    if (sz > 0 && fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+        free(buf);
+        return NULL;
+    }
+    *len_out = (size_t)sz;
+    return buf;
+}
+
+static int write_temp_fd(const unsigned char *buf, size_t len)
+{
+    char tmpl[] = "/tmp/gpstiles_fi_XXXXXX";
+    int fd = mkstemp(tmpl);
+    if (fd < 0)
+        return -1;
+    unlink(tmpl);
+    size_t done = 0u;
+    while (done < len) {
+        ssize_t w = write(fd, buf + done, len - done);
+        if (w <= 0) {
+            close(fd);
+            return -1;
+        }
+        done += (size_t)w;
+    }
+    return fd;
+}
+
+/* Builds a clean reference .pts + .gpt/.gpt2 buffer with fault injection disarmed. */
+static unsigned char *build_ref(size_t n, int timed, enum build_format fmt, uint64_t pyr_thresh, size_t *len_out,
+                                unsigned char **pts_out, size_t *pts_len_out)
+{
+    fi_disarm();
+    FILE *in = tmpfile();
+    FILE *runs = tmpfile();
+    FILE *out = tmpfile();
+    if (in == NULL || runs == NULL || out == NULL)
+        exit(2);
+    if (timed) {
+        unsigned char thdr[IMPORT_TIMED_HEADER_SIZE];
+        import_encode_timed_header(thdr, (uint64_t)n);
+        if (fwrite(thdr, 1, sizeof thdr, in) != sizeof thdr)
+            exit(2);
+    }
+    for (size_t i = 0u; i < n; i++) {
+        uint32_t x = UINT32_C(0x10000000) + (uint32_t)((i * 7919u) & 0x00FFFFFFu);
+        uint32_t y = UINT32_C(0x10000000) + (uint32_t)((i * 6271u) & 0x00FFFFFFu);
+        unsigned char rec[16];
+        put64(rec, geo_code(x, y));
+        put64(rec + 8, (uint64_t)(INT64_C(1700000000) + (int64_t)((i % 64u) * 60u)));
+        if (fwrite(rec, 1, timed ? 16u : 8u, in) != (timed ? 16u : 8u))
+            exit(2);
+    }
+    if (fflush(in) != 0)
+        exit(2);
+    if (pts_out != NULL)
+        *pts_out = read_stream_all(in, pts_len_out);
+    if (fseeko(in, 0, SEEK_SET) != 0)
+        exit(2);
+    struct build *b = build_start(65536u, runs);
+    if (b == NULL || build_add_mode(b, in, timed ? 2 : 1) != BUILD_OK)
+        exit(2);
+    struct build_finish_opts opts = {.format = fmt,
+                                     .pyr_thresh = pyr_thresh,
+                                     .time_step = 60u,
+                                     .min_time_step_out = NULL,
+                                     .open_tmp = NULL};
+    struct build_header hdr;
+    size_t runs_used = 0u;
+    if (build_finish_opts(b, out, &opts, &hdr, &runs_used) != BUILD_OK)
+        exit(2);
+    build_free(b);
+    unsigned char *buf = read_stream_all(out, len_out);
+    fclose(in);
+    fclose(runs);
+    fclose(out);
+    return buf;
+}
+
+/* ---- 1. gpt2_open_fd & tilefile_verify_fd sweeps (alloc + pread EIO/EINTR/SHORT/EOF) ---- */
+
+static void sweep_open_and_verify(const unsigned char *v2_buf, size_t v2_len, const unsigned char *v1_buf,
+                                  size_t v1_len)
+{
+    int v2_fd = write_temp_fd(v2_buf, v2_len);
+    int v1_fd = write_temp_fd(v1_buf, v1_len);
+    if (v2_fd < 0 || v1_fd < 0)
+        failf("setup", 0, 0, "write_temp_fd failed");
+
+    struct verify_result ref_vr2, ref_vr1;
+    if (tilefile_verify_fd(v2_fd, (uint64_t)v2_len, &ref_vr2) != VERIFY_OK ||
+        tilefile_verify_fd(v1_fd, (uint64_t)v1_len, &ref_vr1) != VERIFY_OK)
+        failf("setup", 0, 0, "baseline verify failed");
+    if (ref_vr2.pyramid_tiles == 0u)
+        failf("setup", 0, 0, "v2 fixture expected non-zero pyramid_tiles");
+
+    /* 1a. gpt2_open_fd under FI_ALLOC (one-shot & sticky) */
+    for (int sticky = 0; sticky <= 1; sticky++) {
+        uint64_t total_inj = 0u;
+        for (uint64_t n = 1u;; n++) {
+            int dup_fd = dup(v2_fd);
+            if (dup_fd < 0)
+                failf("gpt2_open_fd_alloc", n, sticky, "dup failed");
+            fi_reset_all();
+            fi_arm(FI_ALLOC, n, sticky, FI_ACT_ENOMEM);
+            struct gpt2_file *g = NULL;
+            struct build_header hdr;
+            memset(&hdr, 0, sizeof hdr);
+            enum tilefile_status st = gpt2_open_fd(dup_fd, (uint64_t)v2_len, &g, &hdr);
+            uint64_t inj = fi_injected(FI_ALLOC);
+            fi_disarm();
+            g_total_sweeps++;
+            g_total_faults_injected += inj;
+            total_inj += inj;
+            if (inj == 0u) {
+                if (st != TILEFILE_OK || g == NULL || hdr.count != ref_vr2.count)
+                    failf("gpt2_open_fd_alloc", n, sticky, "unfaulted open failed");
+                gpt2_close(g);
+                break;
+            }
+            if (st == TILEFILE_OK) {
+                /* Verify handle is completely usable if an internal optional alloc failed safely. */
+                struct tilefile tf_chk;
+                memset(&tf_chk, 0, sizeof tf_chk);
+                tf_chk.header = hdr;
+                tf_chk.format = TILEFILE_FORMAT_V2;
+                tf_chk.size = (uint64_t)v2_len;
+                tf_chk.v2 = g;
+                struct area_box full = {.x0 = 0u, .y0 = 0u, .x1 = UINT32_MAX, .y1 = UINT32_MAX};
+                uint64_t cnt_chk = 0u;
+                if (g == NULL || hdr.count != ref_vr2.count || !tilefile_has_time(&tf_chk) ||
+                    area_count_checked(&tf_chk, &full, &cnt_chk, NULL) != AREA_OK || cnt_chk != ref_vr2.count)
+                    failf("gpt2_open_fd_alloc", n, sticky, "TILEFILE_OK on fault returned broken handle");
+                gpt2_close(g);
+            } else {
+                close(dup_fd); /* contract: caller still owns fd on error */
+                if (st != TILEFILE_NO_MEMORY)
+                    failf("gpt2_open_fd_alloc", n, sticky, "alloc fault did not return TILEFILE_NO_MEMORY");
+            }
+        }
+        if (total_inj == 0u)
+            failf("gpt2_open_fd_alloc", 0, sticky, "vacuous: zero alloc faults injected");
+    }
+
+    /* 1b. gpt2_open_fd under FI_PREAD (EIO -> OPEN_ERROR, EOF -> CORRUPT, EINTR/SHORT -> OK) */
+    const enum fi_action pread_acts[4] = {FI_ACT_EIO, FI_ACT_EOF, FI_ACT_EINTR, FI_ACT_SHORT};
+    for (size_t ai = 0u; ai < 4u; ai++) {
+        enum fi_action act = pread_acts[ai];
+        uint64_t total_inj = 0u;
+        for (uint64_t n = 1u;; n++) {
+            int dup_fd = dup(v2_fd);
+            if (dup_fd < 0)
+                failf("gpt2_open_fd_pread", n, 0, "dup failed");
+            fi_reset_all();
+            fi_arm(FI_PREAD, n, 0, act);
+            struct gpt2_file *g = NULL;
+            struct build_header hdr;
+            memset(&hdr, 0, sizeof hdr);
+            enum tilefile_status st = gpt2_open_fd(dup_fd, (uint64_t)v2_len, &g, &hdr);
+            uint64_t inj = fi_injected(FI_PREAD);
+            fi_disarm();
+            g_total_sweeps++;
+            g_total_faults_injected += inj;
+            total_inj += inj;
+            if (inj == 0u) {
+                if (st != TILEFILE_OK || g == NULL)
+                    failf("gpt2_open_fd_pread", n, 0, "unfaulted open failed");
+                gpt2_close(g);
+                break;
+            }
+            if (act == FI_ACT_EINTR || act == FI_ACT_SHORT) {
+                if (st != TILEFILE_OK || g == NULL || hdr.count != ref_vr2.count)
+                    failf("gpt2_open_fd_pread", n, 0, "EINTR/SHORT retry failed on gpt2_open_fd");
+                gpt2_close(g);
+            } else if (act == FI_ACT_EIO) {
+                if (st == TILEFILE_OK) {
+                    gpt2_close(g);
+                    failf("gpt2_open_fd_pread", n, 0, "EIO unexpectedly succeeded");
+                }
+                close(dup_fd);
+                if (st != TILEFILE_OPEN_ERROR)
+                    failf("gpt2_open_fd_pread", n, 0, "pread EIO did not return TILEFILE_OPEN_ERROR");
+            } else { /* EOF */
+                if (st == TILEFILE_OK) {
+                    gpt2_close(g);
+                    failf("gpt2_open_fd_pread", n, 0, "EOF unexpectedly succeeded");
+                }
+                close(dup_fd);
+                if (st != TILEFILE_CORRUPT)
+                    failf("gpt2_open_fd_pread", n, 0, "pread EOF did not return TILEFILE_CORRUPT");
+            }
+        }
+        if (total_inj == 0u)
+            failf("gpt2_open_fd_pread", 0, (int)ai, "vacuous: zero pread faults injected");
+    }
+
+    /* 1c. tilefile_verify_fd (v2 & v1) under FI_ALLOC and FI_PREAD */
+    for (int fmt = 1; fmt <= 2; fmt++) {
+        int fd = fmt == 2 ? v2_fd : v1_fd;
+        uint64_t sz = (uint64_t)(fmt == 2 ? v2_len : v1_len);
+        const struct verify_result *ref = fmt == 2 ? &ref_vr2 : &ref_vr1;
+        for (int sticky = 0; sticky <= 1; sticky++) {
+            uint64_t total_inj = 0u;
+            for (uint64_t n = 1u;; n++) {
+                fi_reset_all();
+                fi_arm(FI_ALLOC, n, sticky, FI_ACT_ENOMEM);
+                struct verify_result r;
+                enum verify_status st = tilefile_verify_fd(fd, sz, &r);
+                uint64_t inj = fi_injected(FI_ALLOC);
+                fi_disarm();
+                g_total_sweeps++;
+                g_total_faults_injected += inj;
+                total_inj += inj;
+                if (inj == 0u) {
+                    if (st != VERIFY_OK || r.fp1 != ref->fp1 || r.fp2 != ref->fp2)
+                        failf("verify_alloc", n, sticky, "unfaulted verify failed");
+                    break;
+                }
+                if (st != VERIFY_NO_MEMORY)
+                    failf("verify_alloc", n, sticky, "alloc fault did not return VERIFY_NO_MEMORY");
+            }
+            if (total_inj == 0u)
+                failf("verify_alloc", 0, sticky, "vacuous: zero alloc faults injected");
+        }
+        for (size_t ai = 0u; ai < 4u; ai++) {
+            enum fi_action act = pread_acts[ai];
+            uint64_t total_inj = 0u;
+            for (uint64_t n = 1u;; n++) {
+                fi_reset_all();
+                fi_arm(FI_PREAD, n, 0, act);
+                struct verify_result r;
+                enum verify_status st = tilefile_verify_fd(fd, sz, &r);
+                uint64_t inj = fi_injected(FI_PREAD);
+                fi_disarm();
+                g_total_sweeps++;
+                g_total_faults_injected += inj;
+                total_inj += inj;
+                if (inj == 0u) {
+                    if (st != VERIFY_OK)
+                        failf("verify_pread", n, 0, "unfaulted verify failed");
+                    break;
+                }
+                if (act == FI_ACT_EINTR || act == FI_ACT_SHORT) {
+                    if (st != VERIFY_OK || r.count != ref->count || r.fp1 != ref->fp1)
+                        failf("verify_pread", n, 0, "EINTR/SHORT retry failed in verify");
+                } else if (act == FI_ACT_EIO) {
+                    if (st != VERIFY_IO_ERROR)
+                        failf("verify_pread", n, 0, "pread EIO did not return VERIFY_IO_ERROR");
+                } else {
+                    if (st != VERIFY_CORRUPT)
+                        failf("verify_pread", n, 0, "pread EOF did not return VERIFY_CORRUPT");
+                }
+            }
+            if (total_inj == 0u)
+                failf("verify_pread", 0, (int)ai, "vacuous: zero pread faults injected");
+        }
+    }
+
+    close(v2_fd);
+    close(v1_fd);
+}
+
+/* ---- 2. Queries + Fresh-Thread Render & Area TLS + Cache sweeps with post-fault recovery ---- */
+
+struct emit_seq {
+    uint64_t count;
+    uint64_t hash; /* FNV-1a over exact emitted (x, y) sequence in file order */
+};
+
+static int seq_emit_cb(uint32_t x, uint32_t y, void *ctx)
+{
+    struct emit_seq *s = ctx;
+    uint64_t v = ((uint64_t)x << 32) | (uint64_t)y;
+    s->hash ^= v;
+    s->hash *= UINT64_C(1099511628211);
+    s->count++;
+    return 0;
+}
+
+struct fresh_area_job {
+    const struct tilefile *tf;
+    const struct area_box *box;
+    int op; /* 0: area_count_checked_time, 1: area_histogram_checked */
+    int64_t t0, t1;
+    uint64_t n;
+    int sticky;
+    uint64_t want_cnt;
+    const struct area_histogram *want_hist;
+    uint64_t inj;
+    int ok;
+    int bad_status;
+    int retry_failed;
+};
+
+static void *fresh_area_worker(void *arg)
+{
+    struct fresh_area_job *j = arg;
+    fi_reset_all();
+    fi_arm(FI_ALLOC, j->n, j->sticky, FI_ACT_ENOMEM);
+    if (j->op == 0) {
+        uint64_t got = 0u;
+        int rc = area_count_checked_time(j->tf, j->box, j->t0, j->t1, &got, NULL);
+        j->inj = fi_injected(FI_ALLOC);
+        fi_disarm();
+        if (rc == AREA_OK) {
+            if (got != j->want_cnt)
+                j->bad_status = 1;
+            else
+                j->ok = 1;
+        } else if (rc != AREA_NO_MEMORY) {
+            j->bad_status = 1;
+        }
+        uint64_t r2 = 0u;
+        if (area_count_checked_time(j->tf, j->box, j->t0, j->t1, &r2, NULL) != AREA_OK || r2 != j->want_cnt)
+            j->retry_failed = 1;
+    } else {
+        struct area_histogram h;
+        int rc = area_histogram_checked(j->tf, j->box, 64u, &h, NULL);
+        j->inj = fi_injected(FI_ALLOC);
+        fi_disarm();
+        if (rc == AREA_OK) {
+            if (h.total != j->want_hist->total ||
+                memcmp(h.counts, j->want_hist->counts, 64u * sizeof(uint64_t)) != 0)
+                j->bad_status = 1;
+            else
+                j->ok = 1;
+        } else if (rc != AREA_NO_MEMORY) {
+            j->bad_status = 1;
+        }
+        struct area_histogram h2;
+        if (area_histogram_checked(j->tf, j->box, 64u, &h2, NULL) != AREA_OK || h2.total != j->want_hist->total ||
+            memcmp(h2.counts, j->want_hist->counts, 64u * sizeof(uint64_t)) != 0)
+            j->retry_failed = 1;
+    }
+    return NULL;
+}
+
+struct fresh_render_job {
+    const struct tilefile *tf;
+    int timed;
+    int64_t t0, t1;
+    uint64_t n;
+    int sticky;
+    const unsigned char *want_png;
+    size_t want_len;
+    uint64_t want_pts;
+    uint64_t inj;
+    int ok;
+    int bad_status;
+    int retry_failed;
+};
+
+static void *fresh_render_worker(void *arg)
+{
+    struct fresh_render_job *j = arg;
+    fi_reset_all();
+    fi_arm(FI_ALLOC, j->n, j->sticky, FI_ACT_ENOMEM);
+    unsigned char *png = NULL;
+    size_t plen = 0u;
+    uint64_t pts = 0u;
+    int rc = j->timed ? render_tile_time(j->tf, 0u, 0u, 0u, j->t0, j->t1, &png, &plen, &pts)
+                      : render_tile(j->tf, 0u, 0u, 0u, &png, &plen, &pts);
+    j->inj = fi_injected(FI_ALLOC);
+    fi_disarm();
+    if (rc == RENDER_OK) {
+        if (pts != j->want_pts || plen != j->want_len || memcmp(png, j->want_png, plen) != 0)
+            j->bad_status = 1;
+        else
+            j->ok = 1;
+    } else if (rc != RENDER_NO_MEMORY) {
+        j->bad_status = 1;
+    }
+    free(png);
+
+    /* Immediately retry render on this SAME worker thread to prove half-init TLS didn't stick! */
+    png = NULL;
+    plen = 0u;
+    pts = 0u;
+    int r2 = j->timed ? render_tile_time(j->tf, 0u, 0u, 0u, j->t0, j->t1, &png, &plen, &pts)
+                      : render_tile(j->tf, 0u, 0u, 0u, &png, &plen, &pts);
+    if (r2 != RENDER_OK || pts != j->want_pts || plen != j->want_len || memcmp(png, j->want_png, plen) != 0)
+        j->retry_failed = 1;
+    free(png);
+    return NULL;
+}
+
+static void sweep_queries_render_cache(const unsigned char *v2_buf, size_t v2_len)
+{
+    int v2_fd = write_temp_fd(v2_buf, v2_len);
+    if (v2_fd < 0)
+        failf("query_setup", 0, 0, "write_temp_fd failed");
+
+    struct gpt2_file *g = NULL;
+    struct build_header hdr;
+    memset(&hdr, 0, sizeof hdr);
+    int dup_fd = dup(v2_fd);
+    if (dup_fd < 0 || gpt2_open_fd(dup_fd, (uint64_t)v2_len, &g, &hdr) != TILEFILE_OK)
+        failf("query_setup", 0, 0, "gpt2_open_fd failed");
+
+    struct tilefile tf;
+    memset(&tf, 0, sizeof tf);
+    tf.header = hdr;
+    tf.format = TILEFILE_FORMAT_V2;
+    tf.size = (uint64_t)v2_len;
+    tf.v2 = g;
+
+    struct area_box box = {.x0 = UINT32_C(0x10000000),
+                           .y0 = UINT32_C(0x10000000),
+                           .x1 = UINT32_C(0x10800000),
+                           .y1 = UINT32_C(0x10800000)};
+    int64_t tmin = 0, tmax = 0;
+    uint32_t tstep = 0u, tbits = 0u;
+    if (tilefile_time_info(&tf, &tmin, &tmax, &tstep, &tbits) != 0)
+        failf("query_setup", 0, 0, "tilefile_time_info failed");
+    int64_t tmid = tmin + (int64_t)(20u * tstep);
+
+    /* Capture clean oracle answers before fault sweeps. */
+    uint64_t want_cnt = 0u, want_tcnt = 0u;
+    struct emit_seq want_seq = {0u, UINT64_C(14695981039346656037)};
+    struct area_histogram want_hist;
+    unsigned char *want_png = NULL, *want_tpng = NULL;
+    size_t want_png_len = 0u, want_tpng_len = 0u;
+    uint64_t want_tpts = 0u, want_ttpts = 0u;
+    if (area_count_checked(&tf, &box, &want_cnt, NULL) != AREA_OK ||
+        area_count_checked_time(&tf, &box, tmin, tmid, &want_tcnt, NULL) != AREA_OK ||
+        area_histogram_checked(&tf, &box, 64u, &want_hist, NULL) != AREA_OK ||
+        area_points_checked_time(&tf, &box, tmin, tmid, 100000u, seq_emit_cb, &want_seq, NULL) != AREA_POINTS_OK ||
+        want_seq.count != want_tcnt || render_tile(&tf, 0u, 0u, 0u, &want_png, &want_png_len, &want_tpts) != RENDER_OK ||
+        render_tile_time(&tf, 0u, 0u, 0u, tmin, tmid, &want_tpng, &want_tpng_len, &want_ttpts) != RENDER_OK)
+        failf("query_setup", 0, 0, "oracle queries failed");
+
+    /* 2a. blkcache_new() under FI_ALLOC */
+    {
+        uint64_t total_inj = 0u;
+        for (uint64_t n = 1u;; n++) {
+            fi_reset_all();
+            fi_arm(FI_ALLOC, n, 1, FI_ACT_ENOMEM);
+            struct blkcache *c = blkcache_new(1u);
+            uint64_t inj = fi_injected(FI_ALLOC);
+            fi_disarm();
+            g_total_sweeps++;
+            g_total_faults_injected += inj;
+            total_inj += inj;
+            if (inj == 0u) {
+                if (c == NULL)
+                    failf("blkcache_new", n, 1, "unfaulted blkcache_new failed");
+                blkcache_free(c);
+                break;
+            }
+            if (c != NULL)
+                blkcache_free(c);
+        }
+        if (total_inj == 0u)
+            failf("blkcache_new", 0, 1, "vacuous: zero alloc faults injected");
+    }
+
+    struct blkcache *cache = blkcache_new(1u);
+    if (cache == NULL)
+        failf("query_setup", 0, 0, "blkcache_new failed");
+    tilefile_set_cache(&tf, cache);
+
+    /* 2b. Fresh-thread first-render TLS + zlib allocation failure sweep (render_tile & render_tile_time) */
+    for (int timed = 0; timed <= 1; timed++) {
+        for (int sticky = 0; sticky <= 1; sticky++) {
+            uint64_t total_inj = 0u;
+            for (uint64_t n = 1u;; n++) {
+                tilefile_purge_cache(&tf);
+                struct fresh_render_job job = {.tf = &tf,
+                                               .timed = timed,
+                                               .t0 = tmin,
+                                               .t1 = tmid,
+                                               .n = n,
+                                               .sticky = sticky,
+                                               .want_png = timed ? want_tpng : want_png,
+                                               .want_len = timed ? want_tpng_len : want_png_len,
+                                               .want_pts = timed ? want_ttpts : want_tpts};
+                pthread_t th;
+                if (pthread_create(&th, NULL, fresh_render_worker, &job) != 0)
+                    failf("fresh_render", n, sticky, "pthread_create failed");
+                pthread_join(th, NULL);
+                g_total_sweeps++;
+                g_total_faults_injected += job.inj;
+                total_inj += job.inj;
+                if (job.bad_status)
+                    failf("fresh_render", n, sticky, "wrong PNG or non-NO_MEMORY status on alloc fault");
+                if (job.retry_failed)
+                    failf("fresh_render", n, sticky, "post-fault render retry on same worker failed");
+                if (job.inj == 0u) {
+                    if (!job.ok)
+                        failf("fresh_render", n, sticky, "unfaulted fresh-thread render failed");
+                    break;
+                }
+            }
+            if (total_inj == 0u)
+                failf("fresh_render", 0, sticky, "vacuous: zero alloc faults injected on fresh render thread");
+        }
+    }
+
+    /* 2b2. Fresh-thread first-use timed area interval-pool TLS allocation failure sweep (area.c:355) */
+    for (int aop = 0; aop <= 1; aop++) {
+        for (int sticky = 0; sticky <= 1; sticky++) {
+            uint64_t total_inj = 0u;
+            for (uint64_t n = 1u;; n++) {
+                tilefile_purge_cache(&tf);
+                struct fresh_area_job job = {.tf = &tf,
+                                             .box = &box,
+                                             .op = aop,
+                                             .t0 = tmin,
+                                             .t1 = tmid,
+                                             .n = n,
+                                             .sticky = sticky,
+                                             .want_cnt = want_tcnt,
+                                             .want_hist = &want_hist};
+                pthread_t th;
+                if (pthread_create(&th, NULL, fresh_area_worker, &job) != 0)
+                    failf("fresh_area", n, sticky, "pthread_create failed");
+                pthread_join(th, NULL);
+                g_total_sweeps++;
+                g_total_faults_injected += job.inj;
+                total_inj += job.inj;
+                if (job.bad_status)
+                    failf("fresh_area", n, sticky, "wrong result or non-NO_MEMORY status on fresh area thread");
+                if (job.retry_failed)
+                    failf("fresh_area", n, sticky, "post-fault area retry on same worker failed");
+                if (job.inj == 0u) {
+                    if (!job.ok)
+                        failf("fresh_area", n, sticky, "unfaulted fresh-thread area query failed");
+                    break;
+                }
+            }
+            if (total_inj == 0u)
+                failf("fresh_area", 0, sticky, "vacuous: zero alloc faults injected on fresh area thread");
+        }
+    }
+
+    /* 2c. Sweep FI_ALLOC (one-shot & sticky) and FI_PREAD (EIO one-shot/sticky, EOF, EINTR, SHORT) across
+     * all 6 query + render operations, checking exact status class + full post-fault recovery! */
+    struct q_fault_cfg {
+        enum fi_class cls;
+        enum fi_action act;
+        int sticky;
+    } cfgs[] = {
+        {FI_ALLOC, FI_ACT_ENOMEM, 0}, {FI_ALLOC, FI_ACT_ENOMEM, 1}, {FI_PREAD, FI_ACT_EIO, 0},
+        {FI_PREAD, FI_ACT_EIO, 1},    {FI_PREAD, FI_ACT_EOF, 0},    {FI_PREAD, FI_ACT_EINTR, 0},
+        {FI_PREAD, FI_ACT_SHORT, 0},
+    };
+    for (size_t ci = 0u; ci < sizeof cfgs / sizeof cfgs[0]; ci++) {
+        enum fi_class cls = cfgs[ci].cls;
+        enum fi_action act = cfgs[ci].act;
+        int sticky = cfgs[ci].sticky;
+        /* Op 0: area_count, 1: area_count_time, 2: area_histogram, 3: area_points_time,
+         * 4: render_tile, 5: render_tile_time */
+        for (int op = 0; op < 6; op++) {
+            uint64_t total_inj = 0u;
+            for (uint64_t n = 1u;; n++) {
+                tilefile_purge_cache(&tf);
+                fi_reset_all();
+                fi_arm(cls, n, sticky, act);
+                int ok = 0;
+                int bad_err = 0;
+                if (op == 0) {
+                    uint64_t got = 0u;
+                    int ast = area_count_checked(&tf, &box, &got, NULL);
+                    if (ast == AREA_OK) {
+                        if (got != want_cnt)
+                            failf("area_count", n, sticky, "returned wrong count on fault");
+                        ok = 1;
+                    } else if (cls == FI_ALLOC && ast != AREA_NO_MEMORY) {
+                        bad_err = 1;
+                    } else if (cls == FI_PREAD && act == FI_ACT_EIO && ast != AREA_IO_ERROR) {
+                        bad_err = 1;
+                    } else if (cls == FI_PREAD && act == FI_ACT_EOF && ast != AREA_DATA_ERROR) {
+                        bad_err = 1;
+                    }
+                } else if (op == 1) {
+                    uint64_t got = 0u;
+                    int ast = area_count_checked_time(&tf, &box, tmin, tmid, &got, NULL);
+                    if (ast == AREA_OK) {
+                        if (got != want_tcnt)
+                            failf("area_count_time", n, sticky, "returned wrong timed count on fault");
+                        ok = 1;
+                    } else if (cls == FI_ALLOC && ast != AREA_NO_MEMORY) {
+                        bad_err = 1;
+                    } else if (cls == FI_PREAD && act == FI_ACT_EIO && ast != AREA_IO_ERROR) {
+                        bad_err = 1;
+                    } else if (cls == FI_PREAD && act == FI_ACT_EOF && ast != AREA_DATA_ERROR) {
+                        bad_err = 1;
+                    }
+                } else if (op == 2) {
+                    struct area_histogram h;
+                    int ast = area_histogram_checked(&tf, &box, 64u, &h, NULL);
+                    if (ast == AREA_OK) {
+                        if (h.total != want_hist.total ||
+                            memcmp(h.counts, want_hist.counts, 64u * sizeof(uint64_t)) != 0)
+                            failf("area_histogram", n, sticky, "returned wrong histogram on fault");
+                        ok = 1;
+                    } else if (cls == FI_ALLOC && ast != AREA_NO_MEMORY) {
+                        bad_err = 1;
+                    } else if (cls == FI_PREAD && act == FI_ACT_EIO && ast != AREA_IO_ERROR) {
+                        bad_err = 1;
+                    } else if (cls == FI_PREAD && act == FI_ACT_EOF && ast != AREA_DATA_ERROR) {
+                        bad_err = 1;
+                    }
+                } else if (op == 3) {
+                    struct emit_seq got_s = {0u, UINT64_C(14695981039346656037)};
+                    enum area_points_status pst =
+                        area_points_checked_time(&tf, &box, tmin, tmid, 100000u, seq_emit_cb, &got_s, NULL);
+                    if (pst == AREA_POINTS_OK) {
+                        if (got_s.count != want_seq.count || got_s.hash != want_seq.hash)
+                            failf("area_points_time", n, sticky, "returned wrong emitted coordinates on fault");
+                        ok = 1;
+                    } else if (cls == FI_ALLOC && pst != AREA_POINTS_NO_MEMORY) {
+                        bad_err = 1;
+                    } else if (cls == FI_PREAD && act == FI_ACT_EIO && pst != AREA_POINTS_IO_ERROR) {
+                        bad_err = 1;
+                    } else if (cls == FI_PREAD && act == FI_ACT_EOF && pst != AREA_POINTS_DATA_ERROR) {
+                        bad_err = 1;
+                    }
+                } else if (op == 4) {
+                    unsigned char *png = NULL;
+                    size_t plen = 0u;
+                    uint64_t pts = 0u;
+                    int rrc = render_tile(&tf, 0u, 0u, 0u, &png, &plen, &pts);
+                    if (rrc == RENDER_OK) {
+                        if (pts != want_tpts || plen != want_png_len || memcmp(png, want_png, plen) != 0) {
+                            free(png);
+                            failf("render_tile", n, sticky, "returned wrong PNG on fault");
+                        }
+                        ok = 1;
+                    } else if (cls == FI_ALLOC && rrc != RENDER_NO_MEMORY) {
+                        bad_err = 1;
+                    } else if (cls == FI_PREAD && act == FI_ACT_EIO && rrc != RENDER_IO_ERROR) {
+                        bad_err = 1;
+                    } else if (cls == FI_PREAD && act == FI_ACT_EOF && rrc != RENDER_DATA_ERROR) {
+                        bad_err = 1;
+                    }
+                    free(png);
+                } else {
+                    unsigned char *png = NULL;
+                    size_t plen = 0u;
+                    uint64_t pts = 0u;
+                    int rrc = render_tile_time(&tf, 0u, 0u, 0u, tmin, tmid, &png, &plen, &pts);
+                    if (rrc == RENDER_OK) {
+                        if (pts != want_ttpts || plen != want_tpng_len || memcmp(png, want_tpng, plen) != 0) {
+                            free(png);
+                            failf("render_tile_time", n, sticky, "returned wrong timed PNG on fault");
+                        }
+                        ok = 1;
+                    } else if (cls == FI_ALLOC && rrc != RENDER_NO_MEMORY) {
+                        bad_err = 1;
+                    } else if (cls == FI_PREAD && act == FI_ACT_EIO && rrc != RENDER_IO_ERROR) {
+                        bad_err = 1;
+                    } else if (cls == FI_PREAD && act == FI_ACT_EOF && rrc != RENDER_DATA_ERROR) {
+                        bad_err = 1;
+                    }
+                    free(png);
+                }
+                uint64_t inj = fi_injected(cls);
+                fi_disarm();
+                g_total_sweeps++;
+                g_total_faults_injected += inj;
+                total_inj += inj;
+
+                if (bad_err)
+                    failf("query_err_class", n, (int)ci * 10 + op, "wrong error status (e.g. DATA_ERROR on OOM/EIO)");
+                if (inj > 0u && cls == FI_PREAD && (act == FI_ACT_EINTR || act == FI_ACT_SHORT) && !ok)
+                    failf("query_eintr_short", n, op, "EINTR/SHORT retry failed during query/render");
+
+                /* Post-fault retry invariant: SAME handle + cache MUST now return exact oracle
+                 * (incl. every histogram bin, exact exported (x,y) sequence, and both PNG renders)! */
+                uint64_t rc_cnt = 0u, rc_tcnt = 0u;
+                struct area_histogram rc_h;
+                struct emit_seq rc_seq = {0u, UINT64_C(14695981039346656037)};
+                unsigned char *rp1 = NULL, *rp2 = NULL;
+                size_t rpl1 = 0u, rpl2 = 0u;
+                uint64_t rpt1 = 0u, rpt2 = 0u;
+                if (area_count_checked(&tf, &box, &rc_cnt, NULL) != AREA_OK || rc_cnt != want_cnt ||
+                    area_count_checked_time(&tf, &box, tmin, tmid, &rc_tcnt, NULL) != AREA_OK || rc_tcnt != want_tcnt ||
+                    area_histogram_checked(&tf, &box, 64u, &rc_h, NULL) != AREA_OK || rc_h.total != want_hist.total ||
+                    memcmp(rc_h.counts, want_hist.counts, 64u * sizeof(uint64_t)) != 0 ||
+                    area_points_checked_time(&tf, &box, tmin, tmid, 100000u, seq_emit_cb, &rc_seq, NULL) !=
+                        AREA_POINTS_OK ||
+                    rc_seq.count != want_seq.count || rc_seq.hash != want_seq.hash ||
+                    render_tile(&tf, 0u, 0u, 0u, &rp1, &rpl1, &rpt1) != RENDER_OK || rpt1 != want_tpts ||
+                    rpl1 != want_png_len || memcmp(rp1, want_png, rpl1) != 0 ||
+                    render_tile_time(&tf, 0u, 0u, 0u, tmin, tmid, &rp2, &rpl2, &rpt2) != RENDER_OK ||
+                    rpt2 != want_ttpts || rpl2 != want_tpng_len || memcmp(rp2, want_tpng, rpl2) != 0) {
+                    free(rp1);
+                    free(rp2);
+                    failf("post_fault_retry", n, (int)ci * 10 + op, "handle/cache/render corrupted after fault");
+                }
+                free(rp1);
+                free(rp2);
+
+                if (inj == 0u) {
+                    if (!ok)
+                        failf("query_unfaulted", n, (int)ci * 10 + op, "unfaulted query failed");
+                    break;
+                }
+            }
+            /* Note: cached/TLS-warmed ops may do 0 allocs on main thread, so anti-vacuity checks pread > 0. */
+            if (cls == FI_PREAD && total_inj == 0u)
+                failf("query_pread_vacuity", 0, (int)ci * 10 + op, "vacuous: zero pread faults injected");
+        }
+    }
+
+    tilefile_set_cache(&tf, NULL);
+    blkcache_free(cache);
+    tilefile_close(&tf);
+    close(v2_fd);
+    free(want_png);
+    free(want_tpng);
+}
+
+/* ---- 3. Build sweeps: v1, untimed v2 multi-run, timed v2 in-RAM WM, streaming WM, pyramid ---- */
+
+static void sweep_build_case(const char *label, const unsigned char *pts, size_t pts_len, int timed,
+                             enum build_format fmt, size_t chunk_codes, uint64_t pyr_thresh,
+                             const unsigned char *ref_out, size_t ref_len, int expect_streaming_wm,
+                             int expect_pyramid)
+{
+    /* Prove unfaulted baseline matches byte-for-byte AND exercises the intended WM + pyramid build paths! */
+    {
+        fi_reset_all();
+        fi_set_force_single_thread(1);
+        FILE *in = fmemopen((void *)(uintptr_t)pts, pts_len, "rb");
+        FILE *runs = tmpfile();
+        FILE *out = tmpfile();
+        struct tmp_counter tc = {0u};
+        struct build *b = build_start(chunk_codes, runs);
+        struct build_header hdr;
+        size_t runs_used = 0u;
+        struct build_finish_opts opts = {.format = fmt,
+                                         .pyr_thresh = pyr_thresh,
+                                         .time_step = 60u,
+                                         .min_time_step_out = NULL,
+                                         .open_tmp = counted_open_tmp,
+                                         .tmp_ctx = &tc};
+        enum build_status st = BUILD_NO_MEMORY;
+        if (in != NULL && runs != NULL && out != NULL && b != NULL) {
+            st = build_add_mode(b, in, timed ? 2 : 1);
+            if (st == BUILD_OK)
+                st = build_finish_opts(b, out, &opts, &hdr, &runs_used);
+        }
+        build_free(b);
+        size_t got_len = 0u;
+        unsigned char *got = st == BUILD_OK ? read_stream_all(out, &got_len) : NULL;
+        if (in)
+            fclose(in);
+        if (runs)
+            fclose(runs);
+        if (out)
+            fclose(out);
+        fi_disarm();
+        if (st != BUILD_OK || got == NULL || got_len != ref_len || memcmp(got, ref_out, ref_len) != 0)
+            failf(label, 0, 0, "baseline build did not match reference bytes");
+        if (expect_pyramid) {
+            struct verify_result vr;
+            if (tilefile_verify_buf(got, got_len, &vr) != VERIFY_OK || vr.pyramid_tiles == 0u)
+                failf(label, 0, 0, "pyramid build fixture produced pyramid_tiles == 0!");
+        }
+        free(got);
+        /* Anti-vacuity: verify in-RAM WM opens 1 spool tmp, while streaming WM opens >= 3 tmps! */
+        if (timed && expect_streaming_wm && tc.opened < 3u)
+            failf(label, 0, 0, "streaming WM path was NOT actually exercised (tc.opened < 3)");
+        if (timed && !expect_streaming_wm && tc.opened != 1u)
+            failf(label, 0, 0, "in-RAM WM path unexpectedly spilled to streaming");
+    }
+
+    const enum fi_class classes[4] = {FI_ALLOC, FI_WRITE, FI_TMPFILE, FI_PREAD};
+    const enum fi_action acts[4] = {FI_ACT_ENOMEM, FI_ACT_ENOSPC, FI_ACT_ENOSPC, FI_ACT_EIO};
+    for (size_t ci = 0u; ci < 4u; ci++) {
+        for (int sticky = 0; sticky <= 1; sticky++) {
+            if (ci != 0u && sticky == 1)
+                continue;
+            uint64_t class_inj = 0u;
+            for (uint64_t n = 1u;; n++) {
+                FILE *in = fmemopen((void *)(uintptr_t)pts, pts_len, "rb");
+                FILE *runs = tmpfile();
+                FILE *out = tmpfile();
+                if (in == NULL || runs == NULL || out == NULL)
+                    failf(label, n, sticky, "host tmpfile/fmemopen failed");
+                fi_reset_all();
+                fi_set_force_single_thread(1);
+                fi_arm(classes[ci], n, sticky, acts[ci]);
+
+                struct build *b = build_start(chunk_codes, runs);
+                struct build_header hdr;
+                size_t runs_used = 0u;
+                enum build_status st = b == NULL ? BUILD_NO_MEMORY : build_add_mode(b, in, timed ? 2 : 1);
+                if (st == BUILD_OK) {
+                    /* .open_tmp = NULL routes directly through production default_open_tmp() -> sys_tmpfile()! */
+                    struct build_finish_opts opts = {.format = fmt,
+                                                     .pyr_thresh = pyr_thresh,
+                                                     .time_step = 60u,
+                                                     .min_time_step_out = NULL,
+                                                     .open_tmp = NULL};
+                    st = build_finish_opts(b, out, &opts, &hdr, &runs_used);
+                }
+                build_free(b);
+                uint64_t inj = fi_injected(classes[ci]);
+                fi_disarm();
+                g_total_sweeps++;
+                g_total_faults_injected += inj;
+                class_inj += inj;
+
+                if (st == BUILD_OK) {
+                    /* Either unfaulted, OR graceful fallback (e.g. in-RAM WM alloc -> streaming WM):
+                     * output MUST still be 100% byte-identical to golden reference! */
+                    size_t got_len = 0u;
+                    unsigned char *got = read_stream_all(out, &got_len);
+                    if (got == NULL || got_len != ref_len || memcmp(got, ref_out, ref_len) != 0) {
+                        free(got);
+                        failf(label, n, sticky, "BUILD_OK after fault produced non-identical output!");
+                    }
+                    free(got);
+                } else {
+                    /* Verify clean error class! */
+                    if (classes[ci] == FI_ALLOC && st != BUILD_NO_MEMORY && st != BUILD_TEMP_ERROR)
+                        failf(label, n, sticky, "alloc fault produced unexpected build_status");
+                    if (classes[ci] == FI_WRITE && st != BUILD_WRITE_ERROR && st != BUILD_TEMP_ERROR)
+                        failf(label, n, sticky, "write fault produced unexpected build_status");
+                    if (classes[ci] == FI_TMPFILE && st != BUILD_TEMP_ERROR)
+                        failf(label, n, sticky, "tmpfile fault did not return BUILD_TEMP_ERROR");
+                    if (classes[ci] == FI_PREAD && st != BUILD_READ_ERROR && st != BUILD_TEMP_ERROR &&
+                        st != BUILD_WRITE_ERROR)
+                        failf(label, n, sticky, "pread/fread fault produced unexpected build_status");
+                }
+                sys_fclose(in);
+                sys_fclose(runs);
+                sys_fclose(out);
+                if (inj == 0u) {
+                    if (st != BUILD_OK)
+                        failf(label, n, sticky, "unfaulted build failed");
+                    break;
+                }
+            }
+            /* Anti-vacuity: every applicable fault class MUST actually fire! */
+            if (classes[ci] == FI_ALLOC || classes[ci] == FI_WRITE || classes[ci] == FI_PREAD) {
+                if (class_inj == 0u)
+                    failf(label, 0, (int)ci, "vacuous: zero faults injected for build class");
+            } else if (classes[ci] == FI_TMPFILE && timed) {
+                uint64_t want_min = expect_streaming_wm ? 3u : 1u;
+                if (class_inj < want_min)
+                    failf(label, class_inj, sticky, "vacuous: FI_TMPFILE fired fewer times than expected");
+            }
+        }
+    }
+}
+
+/* ---- 4. One-record short-write regression (nmemb == 1 MUST fail cleanly, never succeed) ---- */
+
+static void test_one_record_short_write(void)
+{
+    size_t pts1_len = 0u, ref1_len = 0u;
+    unsigned char *pts1 = NULL;
+    unsigned char *ref1 = build_ref(1u, 0, BUILD_FORMAT_V2, 4096u, &ref1_len, &pts1, &pts1_len);
+    uint64_t total_inj = 0u;
+    for (uint64_t n = 1u;; n++) {
+        FILE *in = fmemopen(pts1, pts1_len, "rb");
+        FILE *runs = tmpfile();
+        FILE *out = tmpfile();
+        if (in == NULL || runs == NULL || out == NULL)
+            failf("one_rec_short", n, 0, "tmpfile failed");
+        fi_reset_all();
+        fi_set_force_single_thread(1);
+        fi_arm(FI_WRITE, n, 0, FI_ACT_SHORT);
+        struct build *b = build_start(1u, runs); /* 1-element chunk forces nmemb == 1 flush_run fwrite! */
+        struct build_header hdr;
+        size_t runs_used = 0u;
+        enum build_status st = b == NULL ? BUILD_NO_MEMORY : build_add_mode(b, in, 1);
+        if (st == BUILD_OK)
+            st = build_finish_format(b, out, BUILD_FORMAT_V2, 4096u, &hdr, &runs_used);
+        build_free(b);
+        uint64_t inj = fi_injected(FI_WRITE);
+        fi_disarm();
+        g_total_sweeps++;
+        g_total_faults_injected += inj;
+        total_inj += inj;
+        sys_fclose(in);
+        sys_fclose(runs);
+        sys_fclose(out);
+        if (inj == 0u) {
+            if (st != BUILD_OK)
+                failf("one_rec_short", n, 0, "unfaulted 1-rec build failed");
+            break;
+        }
+        if (st == BUILD_OK)
+            failf("one_rec_short", n, 0, "1-element short write silently succeeded!");
+        if (st != BUILD_WRITE_ERROR && st != BUILD_TEMP_ERROR)
+            failf("one_rec_short", n, 0, "1-element short write returned unexpected status");
+    }
+    if (total_inj == 0u)
+        failf("one_rec_short", 0, 0, "vacuous: zero short-write faults injected");
+    free(pts1);
+    free(ref1);
+}
+
+/* ---- 5. Multi-threaded radix sort pthread_create failure fallback (>= 65,536 threshold!) ---- */
+
+static void test_pthread_create_fallback(void)
+{
+    /* 100% CPU-count-independent: request explicit 4 threads (3 workers) on 70,000 keys/pairs
+     * so both fail_at=1 (sticky) and fail_at=2 (partial worker spawn failure) ALWAYS fire even
+     * on 1- or 2-CPU CI runners! */
+    const size_t n = 70000u;
+    uint64_t *u_ref = malloc(n * sizeof *u_ref);
+    uint64_t *u_buf = malloc(n * sizeof *u_buf);
+    struct radix_pair *p_ref = malloc(n * sizeof *p_ref);
+    struct radix_pair *p_buf = malloc(n * sizeof *p_buf);
+    if (u_ref == NULL || u_buf == NULL || p_ref == NULL || p_buf == NULL)
+        failf("pthread_create_fallback", 0, 0, "malloc failed");
+    for (size_t i = 0u; i < n; i++) {
+        uint64_t k = (uint64_t)((i * 2654435761u) ^ (i >> 3)) * UINT64_C(0x9E3779B97F4A7C15);
+        u_ref[i] = k;
+        p_ref[i].code = k;
+        p_ref[i].tkey = (uint64_t)(INT64_C(1700000000) + (int64_t)(i % 3600u)) ^ (UINT64_C(1) << 63);
+    }
+    radix_sort_u64(u_ref, n, 1u);
+    radix_sort_pairs(p_ref, n, 1u);
+
+    const struct {
+        uint64_t fail_at;
+        int sticky;
+    } cases[2] = {{1u, 1}, {2u, 0}};
+    for (size_t ci = 0u; ci < 2u; ci++) {
+        for (size_t i = 0u; i < n; i++)
+            u_buf[i] = (uint64_t)((i * 2654435761u) ^ (i >> 3)) * UINT64_C(0x9E3779B97F4A7C15);
+        fi_reset_all();
+        fi_arm(FI_THREAD, cases[ci].fail_at, cases[ci].sticky, FI_ACT_ENOMEM);
+        radix_sort_u64(u_buf, n, 4u);
+        uint64_t inj = fi_injected(FI_THREAD);
+        fi_disarm();
+        g_total_sweeps++;
+        g_total_faults_injected += inj;
+        if (inj == 0u || memcmp(u_buf, u_ref, n * sizeof *u_ref) != 0)
+            failf("pthread_create_fallback_u64", cases[ci].fail_at, cases[ci].sticky,
+                  "radix_sort_u64 thread-fallback mismatch or zero injections");
+
+        for (size_t i = 0u; i < n; i++) {
+            p_buf[i].code = (uint64_t)((i * 2654435761u) ^ (i >> 3)) * UINT64_C(0x9E3779B97F4A7C15);
+            p_buf[i].tkey = (uint64_t)(INT64_C(1700000000) + (int64_t)(i % 3600u)) ^ (UINT64_C(1) << 63);
+        }
+        fi_reset_all();
+        fi_arm(FI_THREAD, cases[ci].fail_at, cases[ci].sticky, FI_ACT_ENOMEM);
+        radix_sort_pairs(p_buf, n, 4u);
+        inj = fi_injected(FI_THREAD);
+        fi_disarm();
+        g_total_sweeps++;
+        g_total_faults_injected += inj;
+        if (inj == 0u || memcmp(p_buf, p_ref, n * sizeof *p_ref) != 0)
+            failf("pthread_create_fallback_pairs", cases[ci].fail_at, cases[ci].sticky,
+                  "radix_sort_pairs thread-fallback mismatch or zero injections");
+    }
+    free(u_ref);
+    free(u_buf);
+    free(p_ref);
+    free(p_buf);
+}
+
+/* ---- 6. Deterministic mid-verify concurrent mutation guard (ctime-only, rename-swap, truncate) ---- */
+
+struct verify_mut_ctx {
+    const char *path;
+    const char *alt_path;
+    int kind; /* 0: chmod ctime-only (preserves mtime), 1: rename path swap, 2: truncate mid-verify */
+    int fired;
+    int mut_err;
+};
+
+static void verify_mut_hook(uint64_t call_n, void *vctx)
+{
+    struct verify_mut_ctx *c = vctx;
+    if (c->fired || call_n != 2u)
+        return;
+    c->fired = 1;
+    if (c->kind == 0) {
+        /* Advance past Linux's ~4ms coarse filesystem timestamp tick before chmod so ctime
+         * genuinely changes while mtime & file contents remain strictly untouched! */
+        struct timespec ts = {.tv_sec = 0, .tv_nsec = 20000000L};
+        (void)nanosleep(&ts, NULL);
+        if (chmod(c->path, 0640) != 0)
+            c->mut_err = 1;
+    } else if (c->kind == 1) {
+        if (rename(c->alt_path, c->path) != 0)
+            c->mut_err = 1;
+    } else {
+        if (truncate(c->path, 600) != 0)
+            c->mut_err = 1;
+    }
+}
+
+static void test_verify_concurrent_mutation(const unsigned char *v2_buf, size_t v2_len)
+{
+    for (int kind = 0; kind < 3; kind++) {
+        char p1[] = "/tmp/gpstiles_vmut1_XXXXXX";
+        char p2[] = "/tmp/gpstiles_vmut2_XXXXXX";
+        int fd1 = mkstemp(p1);
+        int fd2 = mkstemp(p2);
+        if (fd1 < 0 || fd2 < 0)
+            failf("verify_concurrent", (uint64_t)kind, 0, "mkstemp failed");
+        size_t w1 = 0u, w2 = 0u;
+        while (w1 < v2_len) {
+            ssize_t r = write(fd1, v2_buf + w1, v2_len - w1);
+            if (r <= 0)
+                failf("verify_concurrent", (uint64_t)kind, 0, "write p1 failed");
+            w1 += (size_t)r;
+        }
+        while (w2 < v2_len) {
+            ssize_t r = write(fd2, v2_buf + w2, v2_len - w2);
+            if (r <= 0)
+                failf("verify_concurrent", (uint64_t)kind, 0, "write p2 failed");
+            w2 += (size_t)r;
+        }
+        close(fd1);
+        close(fd2);
+        (void)chmod(p1, 0600);
+
+        fi_reset_all();
+        struct verify_mut_ctx ctx = {.path = p1, .alt_path = p2, .kind = kind, .fired = 0};
+        fi_set_pread_hook(verify_mut_hook, &ctx);
+        struct verify_result vr;
+        enum verify_status st = tilefile_verify_path(p1, &vr);
+        fi_disarm();
+        g_total_sweeps++;
+        g_total_faults_injected += (uint64_t)ctx.fired;
+
+        unlink(p1);
+        unlink(p2);
+        if (!ctx.fired || ctx.mut_err)
+            failf("verify_concurrent", (uint64_t)kind, 0, "vacuous or failed pread mutation hook");
+        if (st != VERIFY_IO_ERROR)
+            failf("verify_concurrent", (uint64_t)kind, 0,
+                  "concurrent ctime/rename/truncate mutation did not return VERIFY_IO_ERROR");
+    }
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 2 && strcmp(argv[1], "--leak-canary") == 0) {
+        char *volatile p = malloc(64u);
+        if (p != NULL) {
+            memset(p, 0x5A, 64u);
+            p = NULL;
+        }
+        return 0; /* LSan detect_leaks=1 MUST fail this canary! */
+    }
+
+    size_t v2_len = 0u, v1_len = 0u, pts_t_len = 0u, pts_u_len = 0u;
+    unsigned char *pts_timed = NULL, *pts_untimed = NULL;
+    /* 4,500 clustered timed points with pyr_thresh=4096 -> 2 superblocks, real multi-zoom pyramid,
+     * alignment pad, and timed WM! */
+    unsigned char *v2_timed = build_ref(4500u, 1, BUILD_FORMAT_V2, 4096u, &v2_len, &pts_timed, &pts_t_len);
+    unsigned char *v1_untimed = build_ref(1200u, 0, BUILD_FORMAT_V1, 0u, &v1_len, &pts_untimed, &pts_u_len);
+
+    size_t v2_u_len = 0u;
+    unsigned char *v2_untimed = build_ref(1200u, 0, BUILD_FORMAT_V2, 4096u, &v2_u_len, NULL, NULL);
+
+    /* Smaller 600-point timed fixture for exhaustive in-RAM & streaming WM build sweeps. */
+    size_t sm_pts_len = 0u, sm_v2_len = 0u;
+    unsigned char *sm_pts = NULL;
+    unsigned char *sm_v2 = build_ref(600u, 1, BUILD_FORMAT_V2, 4096u, &sm_v2_len, &sm_pts, &sm_pts_len);
+
+    /* 1. Open & Verify sweeps */
+    sweep_open_and_verify(v2_timed, v2_len, v1_untimed, v1_len);
+
+    /* 2. Queries + Fresh-Thread Render TLS + Cache sweeps + post-fault retry invariant */
+    sweep_queries_render_cache(v2_timed, v2_len);
+
+    /* 3. Build sweeps: v1 multi-run, untimed v2 multi-run, timed v2 in-RAM WM, streaming WM, AND pyramid! */
+    sweep_build_case("build_v1_multirun", pts_untimed, pts_u_len, 0, BUILD_FORMAT_V1, 500u, 0u, v1_untimed, v1_len, 0,
+                     0);
+    sweep_build_case("build_v2_untimed_multirun", pts_untimed, pts_u_len, 0, BUILD_FORMAT_V2, 500u, 4096u, v2_untimed,
+                     v2_u_len, 0, 0);
+    sweep_build_case("build_v2_timed_inram_wm", sm_pts, sm_pts_len, 1, BUILD_FORMAT_V2, 65536u, 4096u, sm_v2,
+                     sm_v2_len, 0, 0);
+    sweep_build_case("build_v2_timed_stream_wm", sm_pts, sm_pts_len, 1, BUILD_FORMAT_V2, 100u, 4096u, sm_v2, sm_v2_len,
+                     1, 0);
+    /* Pyramid build fault sweep: 4,500 clustered points with pyr_thresh=4096 (verified pyramid_tiles > 0!) */
+    sweep_build_case("build_v2_timed_pyramid", pts_timed, pts_t_len, 1, BUILD_FORMAT_V2, 65536u, 4096u, v2_timed,
+                     v2_len, 0, 1);
+
+    /* 4. One-record FI_ACT_SHORT regression */
+    test_one_record_short_write();
+
+    /* 5. Multi-threaded radix sort pthread_create failure fallback (70,000 pts > 65,536 threshold!) */
+    test_pthread_create_fallback();
+
+    /* 6. Deterministic mid-verify concurrent mutation guard (ctime-only, rename-swap, truncate) */
+    test_verify_concurrent_mutation(v2_timed, v2_len);
+
+    free(v2_timed);
+    free(v1_untimed);
+    free(v2_untimed);
+    free(pts_timed);
+    free(pts_untimed);
+    free(sm_pts);
+    free(sm_v2);
+
+    printf("fault-inject %" PRIu64 " sweeps (%" PRIu64 " faults injected) — 100%% exact or clean error\n",
+           g_total_sweeps, g_total_faults_injected);
+    return 0;
+}

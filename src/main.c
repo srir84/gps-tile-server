@@ -24,7 +24,9 @@
 #include "render.h"
 #include "server.h"
 #include "tilefile.h"
+#include "verify.h"
 #include "version.h"
+#include "sys.h"
 
 #ifndef GPSTILES_VERSION
 #define GPSTILES_VERSION "1.1.0-dev"
@@ -57,6 +59,7 @@ static void print_usage(void)
           "                           sort the points into a .gpt (v1) or compressed .gpt2 (v2) file\n"
           "  info FILE.gpt|.gpt2      print the point count, file size, bounds and start view\n"
           "                           (west,south,east,north) and the densest pixel per zoom\n"
+          "  verify FILE.gpt|.gpt2    verify every checksum, block, pyramid tile, and time index\n"
           "  count FILE.gpt|.gpt2 (Z X Y | --bbox W,S,E,N) [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain]\n"
           "                           print the number of points in map tile Z/X/Y or bounding box\n"
           "  render FILE.gpt|.gpt2 Z X Y [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain] -o OUT.png\n"
@@ -191,7 +194,7 @@ static int import_error(const char *what, const char *arg, const char *want)
 static int file_error(const char *command, const char *path, const char *reason)
 {
     size_t length = strlen(path);
-    char *shown = malloc(length + 1);
+    char *shown = sys_malloc(length + 1);
     if (shown != NULL)
         printable_copy(shown, length + 1, path);
     fprintf(stderr, "gpstiles %s: %s: %s\n", command, shown != NULL ? shown : "(out of memory)", reason);
@@ -234,8 +237,8 @@ static int import_files(char **files, int count, const char *out_path, FILE *out
         errno = 0;
         int status = import_stream(in, out, options, counts);
         int error = errno != 0 ? errno : EIO;
-        int read_failed = ferror(in);
-        fclose(in);
+        int read_failed = sys_ferror(in);
+        sys_fclose(in);
         if (status != 0)
             return file_error("import", read_failed ? files[i] : out_path, strerror(error));
     }
@@ -300,9 +303,9 @@ static char *folder_of(const char *path)
 {
     const char *slash = strrchr(path, '/');
     if (slash == NULL)
-        return strdup(".");
+        return sys_strdup(".");
     size_t length = slash == path ? 1 : (size_t)(slash - path);
-    char *folder = malloc(length + 1);
+    char *folder = sys_malloc(length + 1);
     if (folder != NULL) {
         memcpy(folder, path, length);
         folder[length] = '\0';
@@ -323,7 +326,7 @@ static void left_behind(const char *command, const char *path, int error)
 static int sync_fd(int fd)
 {
     int status;
-    while ((status = fsync(fd)) != 0 && errno == EINTR)
+    while ((status = sys_fsync(fd)) != 0 && errno == EINTR)
         ;
     return status;
 }
@@ -446,7 +449,7 @@ static int open_temp_beside(const char *command, const char *path, struct temp_o
     umask(mask);
     mode_t mode = have_old ? old.st_mode & 07777 : 0666 & ~mask; /* never widen access */
 
-    char *tmp_path = malloc(length + sizeof suffix);
+    char *tmp_path = sys_malloc(length + sizeof suffix);
     if (tmp_path == NULL) {
         close(dir_fd);
         file_error(command, path, strerror(ENOMEM));
@@ -465,7 +468,7 @@ static int open_temp_beside(const char *command, const char *path, struct temp_o
     int error = open_err;
     if (fd >= 0) {
         if (fchmod(fd, mode) == 0)
-            f = fdopen(fd, "w+b");
+            f = sys_fdopen(fd, "w+b");
         if (f == NULL)
             error = errno;
     }
@@ -502,11 +505,11 @@ static int close_temp(const char *command, struct temp_output *tmp, const char *
 {
     if (status == 0) {
         errno = 0;
-        if (fflush(tmp->fp) != 0 || sync_fd(fileno(tmp->fp)) != 0)
+        if (sys_fflush(tmp->fp) != 0 || sync_fd(fileno(tmp->fp)) != 0)
             status = file_error(command, out_path, strerror(errno != 0 ? errno : EIO));
     }
     errno = 0;
-    if (fclose(tmp->fp) != 0 && status == 0)
+    if (sys_fclose(tmp->fp) != 0 && status == 0)
         status = file_error(command, out_path, strerror(errno != 0 ? errno : EIO));
     tmp->fp = NULL;
     return status;
@@ -522,7 +525,7 @@ static int finish_temp(const char *command, struct temp_output *tmp, const char 
     sigset_t saved;
     block_fatal_signals(&saved);
     if (status == 0) {
-        if (renameat(tmp->dir_fd, tmp->tmp_name, tmp->dir_fd, tmp->out_name) == 0) {
+        if (sys_renameat(tmp->dir_fd, tmp->tmp_name, tmp->dir_fd, tmp->out_name) == 0) {
             renamed = 1;
             temp_dir_fd = -1;
             temp_name = NULL;
@@ -658,7 +661,7 @@ static int cmd_import(int argc, char **argv)
         unsigned char thdr[IMPORT_TIMED_HEADER_SIZE];
         import_encode_timed_header(thdr, 0u);
         errno = 0;
-        if (fwrite(thdr, 1, sizeof thdr, tmp.fp) != sizeof thdr)
+        if (sys_fwrite(thdr, 1, sizeof thdr, tmp.fp) != sizeof thdr)
             status = file_error("import", out_path, strerror(errno != 0 ? errno : EIO));
     }
     if (status == 0)
@@ -667,8 +670,8 @@ static int cmd_import(int argc, char **argv)
         unsigned char thdr[IMPORT_TIMED_HEADER_SIZE];
         import_encode_timed_header(thdr, counts.imported);
         errno = 0;
-        if (fflush(tmp.fp) != 0 || fseeko(tmp.fp, 0, SEEK_SET) != 0 ||
-            fwrite(thdr, 1, sizeof thdr, tmp.fp) != sizeof thdr)
+        if (sys_fflush(tmp.fp) != 0 || sys_fseeko(tmp.fp, 0, SEEK_SET) != 0 ||
+            sys_fwrite(thdr, 1, sizeof thdr, tmp.fp) != sizeof thdr)
             status = file_error("import", out_path, strerror(errno != 0 ? errno : EIO));
     }
     status = close_temp("import", &tmp, out_path, status);
@@ -722,7 +725,7 @@ static FILE *open_run_file_mode(int dir_fd, const char *folder, int quiet)
 {
     static const char name[] = "/gpstiles-runs-XXXXXX";
     size_t length = strlen(folder);
-    char *path = malloc(length + sizeof name);
+    char *path = sys_malloc(length + sizeof name);
     if (path == NULL) {
         if (!quiet)
             file_error("build", folder, strerror(ENOMEM));
@@ -736,9 +739,16 @@ static FILE *open_run_file_mode(int dir_fd, const char *folder, int quiet)
     if (dir_fd >= 0) {
         const char *rel = path + length + 1; /* "gpstiles-runs-XXXXXX" */
         char *xs = path + length + sizeof name - 7;
+        sigset_t saved;
+        block_fatal_signals(&saved);
         fd = create_unique_in(dir_fd, rel, xs, 0, &error);
+        int unlinked = 1;
         if (fd >= 0 && unlinkat(dir_fd, rel, 0) != 0) {
             error = errno;
+            unlinked = 0;
+        }
+        restore_signals(&saved);
+        if (fd >= 0 && !unlinked) {
             left_behind("build", path, error);
             close(fd);
             free(path);
@@ -746,10 +756,17 @@ static FILE *open_run_file_mode(int dir_fd, const char *folder, int quiet)
             return NULL;
         }
     } else {
+        sigset_t saved;
+        block_fatal_signals(&saved);
         fd = mkstemp(path);
         error = errno;
+        int unlinked = 1;
         if (fd >= 0 && unlink(path) != 0) {
             error = errno;
+            unlinked = 0;
+        }
+        restore_signals(&saved);
+        if (fd >= 0 && !unlinked) {
             left_behind("build", path, error);
             close(fd);
             free(path);
@@ -758,7 +775,7 @@ static FILE *open_run_file_mode(int dir_fd, const char *folder, int quiet)
         }
     }
     if (fd >= 0) {
-        f = fdopen(fd, "w+b");
+        f = sys_fdopen(fd, "w+b");
         error = errno;
         if (f == NULL)
             close(fd);
@@ -843,13 +860,33 @@ static int check_build_files(char **files, int count, const char *out_path, enum
             sized = 0;
             continue; /* a pipe can be read only once: build_add checks it */
         }
-        /* pread, not fread: /dev/stdin redirected from a file shares its offset (macOS). */
-        int fd = open(files[f], O_RDONLY);
+        /* pread, not fread: /dev/stdin redirected from a file shares its offset (macOS). Retry
+         * EINTR and accumulate short reads so transient interruptions never mimic corrupt headers. */
+        int fd;
+        do {
+            fd = open(files[f], O_RDONLY);
+        } while (fd < 0 && errno == EINTR);
         unsigned char head[IMPORT_TIMED_HEADER_SIZE];
         if (fd < 0)
             return file_error("build", files[f], strerror(errno));
-        ssize_t got = pread(fd, head, sizeof head, 0);
+        size_t got_u = 0;
+        int read_err = 0;
+        while (got_u < sizeof head) {
+            ssize_t r = sys_pread(fd, head + got_u, sizeof head - got_u, (off_t)got_u);
+            if (r < 0) {
+                if (errno == EINTR)
+                    continue;
+                read_err = errno != 0 ? errno : EIO;
+                break;
+            }
+            if (r == 0)
+                break;
+            got_u += (size_t)r;
+        }
         close(fd);
+        if (read_err != 0)
+            return file_error("build", files[f], strerror(read_err));
+        ssize_t got = (ssize_t)got_u;
         if (got >= 16 && build_is_gpt(head))
             return build_failed(BUILD_GPT_INPUT, 0, files[f], NULL, NULL, 0);
         if (st.st_size % 8 == 4) {
@@ -1008,14 +1045,27 @@ static int cmd_build(int argc, char **argv)
             status = file_error("build", files[f], strerror(errno));
             goto done;
         }
-        int add_mode = 0;
+        int add_mode = 0, is_reg = 0;
         struct stat ist;
-        if (fstat(fileno(in), &ist) == 0 && S_ISREG(ist.st_mode))
+        if (fstat(fileno(in), &ist) == 0 && S_ISREG(ist.st_mode)) {
+            is_reg = 1;
             add_mode = (ist.st_size % 8 == 4) ? 2 : 1;
+        }
         errno = 0;
         enum build_status result = build_add_mode(b, in, add_mode);
         int error = errno;
-        fclose(in);
+        if (result == BUILD_OK && is_reg) {
+            /* Guard against premature record-aligned EOF or concurrent truncation silently publishing
+             * an empty/partial dataset over an existing destination (step 29). */
+            off_t consumed = ftello(in);
+            struct stat ist_after;
+            if (consumed < 0 || consumed != ist.st_size || fstat(fileno(in), &ist_after) != 0 ||
+                ist_after.st_size != ist.st_size) {
+                result = BUILD_READ_ERROR;
+                error = error != 0 ? error : EIO;
+            }
+        }
+        sys_fclose(in);
         if (result != BUILD_OK) {
             status = build_failed(result, error, files[f], out_path, tmp_folder, 0);
             goto done;
@@ -1042,7 +1092,7 @@ static int cmd_build(int argc, char **argv)
 done:
     build_free(b);
     if (runs != NULL)
-        fclose(runs);
+        sys_fclose(runs);
     if (tmp.fp != NULL) {
         status = close_temp("build", &tmp, out_path, status);
         status = finish_temp("build", &tmp, out_path, status);
@@ -1139,6 +1189,47 @@ static int cmd_info(int argc, char **argv)
     }
     tilefile_close(&tf);
     return 0;
+}
+
+#define VERIFY_USAGE "usage: gpstiles verify FILE.gpt|.gpt2"
+
+/* gpstiles verify FILE: full streaming integrity check (DESIGN §12.9, step 29). */
+static int cmd_verify(int argc, char **argv)
+{
+    if (argc < 2) {
+        fputs("gpstiles verify: missing arguments (" VERIFY_USAGE ")\n", stderr);
+        return 2;
+    }
+    if (argv[1][0] == '-' || argc > 2)
+        return bad_argument("verify", "argument", first_option(argc, argv, 2), VERIFY_USAGE);
+    struct verify_result r;
+    enum verify_status st = tilefile_verify_path(argv[1], &r);
+    if (st == VERIFY_OK) {
+        if (r.format == 1) {
+            printf("ok format=1 points=%" PRIu64 " bytes=%" PRIu64 " order=sorted stats=exact%s checksums=none\n",
+                   r.count, r.file_size, r.legacy_1pct ? " view=legacy-1pct" : "");
+        } else if (r.has_time) {
+            printf("ok format=2 points=%" PRIu64 " bytes=%" PRIu64 " superblocks=%" PRIu64 " pyramid_tiles=%" PRIu64
+                   " time=yes wm_bits=%" PRIu32 " wm_chunks=%" PRIu64 " fp=%016" PRIx64 "%016" PRIx64
+                   " checksums=verified\n",
+                   r.count, r.file_size, r.superblocks, r.pyramid_tiles, r.wm_bits, r.wm_chunks, r.fp1, r.fp2);
+        } else {
+            printf("ok format=2 points=%" PRIu64 " bytes=%" PRIu64 " superblocks=%" PRIu64 " pyramid_tiles=%" PRIu64
+                   " time=no fp=%016" PRIx64 "%016" PRIx64 " checksums=verified\n",
+                   r.count, r.file_size, r.superblocks, r.pyramid_tiles, r.fp1, r.fp2);
+        }
+        return 0;
+    }
+    char detail[256];
+    if (st == VERIFY_UNFINISHED)
+        snprintf(detail, sizeof detail, "unfinished: %s", r.message);
+    else if (st == VERIFY_IO_ERROR || st == VERIFY_NOT_REGULAR)
+        snprintf(detail, sizeof detail, "I/O error: %s", r.message);
+    else if (st == VERIFY_NO_MEMORY)
+        snprintf(detail, sizeof detail, "out of memory: %s", r.message);
+    else
+        snprintf(detail, sizeof detail, "corrupt (%s): %s", r.section[0] != '\0' ? r.section : "file", r.message);
+    return file_error("verify", argv[1], detail);
 }
 
 /* Parses Z X Y for `command`: zoom 0..24, x and y below 2^zoom. Returns 0, or 2 after printing why. */
@@ -1439,7 +1530,7 @@ static int cmd_render(int argc, char **argv)
         goto render_done;
     }
     errno = 0;
-    status = fwrite(png, 1, size, tmp.fp) == size ? 0 : file_error("render", out_path, strerror(errno != 0 ? errno : EIO));
+    status = sys_fwrite(png, 1, size, tmp.fp) == size ? 0 : file_error("render", out_path, strerror(errno != 0 ? errno : EIO));
 render_done:
     blkcache_free(cache);
     status = close_temp("render", &tmp, out_path, status);
@@ -1684,7 +1775,7 @@ static int cmd_serve(int argc, char **argv)
 static int finish_output(const char *command, int status)
 {
     errno = 0;
-    if (fflush(stdout) != 0 || ferror(stdout)) {
+    if (sys_fflush(stdout) != 0 || sys_ferror(stdout)) {
         fprintf(stderr, "gpstiles %s: can't write the result: %s\n", command, strerror(errno != 0 ? errno : EIO));
         return status == 0 ? 1 : status;
     }
@@ -1701,7 +1792,8 @@ int main(int argc, char **argv)
         const char *name;
         int (*run)(int argc, char **argv);
     } commands[] = {{"where", cmd_where}, {"import", cmd_import}, {"build", cmd_build}, {"info", cmd_info},
-                    {"count", cmd_count}, {"render", cmd_render}, {"bench", cmd_bench}, {"serve", cmd_serve}};
+                    {"verify", cmd_verify}, {"count", cmd_count}, {"render", cmd_render}, {"bench", cmd_bench},
+                    {"serve", cmd_serve}};
     if (strcmp(argv[1], "help") == 0 || strcmp(argv[1], "--help") == 0) {
         print_usage();
         return finish_output("help", 0);

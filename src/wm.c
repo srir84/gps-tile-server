@@ -20,10 +20,13 @@
 
 #include "cache.h"
 #include "import.h"
+#include "sys.h"
 
 #define WM_CRC_CHUNK (16u * 1024u * 1024u)
 #define WM_STAGE_SIZE 65536u
+#ifndef WM_OPEN_STAGE_SIZE
 #define WM_OPEN_STAGE_SIZE (256u * 1024u)
+#endif
 #define WM_PREAD_MAX (1024u * 1024u * 1024u)
 
 struct wm_line {
@@ -418,7 +421,7 @@ static int pread_exact_fd(int fd, unsigned char *dst, size_t len, uint64_t off, 
             return -1;
         }
         size_t chunk = len > WM_PREAD_MAX ? WM_PREAD_MAX : len;
-        ssize_t got = pread(fd, dst, chunk, (off_t)off);
+        ssize_t got = sys_pread(fd, dst, chunk, (off_t)off);
         if (got < 0) {
             if (errno == EINTR)
                 continue;
@@ -482,7 +485,7 @@ static int emitter_flush_stage(struct level_emitter *e)
 {
     if (e->stage_used == 0)
         return 0;
-    if (fwrite(e->stage, 1, e->stage_used, e->out) != e->stage_used)
+    if (sys_fwrite(e->stage, 1, e->stage_used, e->out) != e->stage_used)
         return -1;
     e->stage_used = 0;
     return 0;
@@ -560,7 +563,7 @@ static int emitter_finish_level(struct level_emitter *e)
 static int write_u16_buf(FILE *f, unsigned char *buf, size_t *used, uint16_t v)
 {
     if (*used + 2u > WM_STAGE_SIZE) {
-        if (fwrite(buf, 1, *used, f) != *used)
+        if (sys_fwrite(buf, 1, *used, f) != *used)
             return -1;
         *used = 0;
     }
@@ -573,7 +576,7 @@ static int flush_u16_buf(FILE *f, unsigned char *buf, size_t *used)
 {
     if (*used == 0)
         return 0;
-    if (fwrite(buf, 1, *used, f) != *used)
+    if (sys_fwrite(buf, 1, *used, f) != *used)
         return -1;
     *used = 0;
     return 0;
@@ -581,10 +584,10 @@ static int flush_u16_buf(FILE *f, unsigned char *buf, size_t *used)
 
 static int rewind_truncate(FILE *f)
 {
-    if (fflush(f) != 0 || fseeko(f, 0, SEEK_SET) != 0)
+    if (sys_fflush(f) != 0 || sys_fseeko(f, 0, SEEK_SET) != 0)
         return -1;
     int fd = fileno(f);
-    if (fd < 0 || ftruncate(fd, 0) != 0)
+    if (fd < 0 || sys_ftruncate(fd, 0) != 0)
         return -1;
     clearerr(f);
     return 0;
@@ -599,9 +602,9 @@ enum build_status wm_write_section(FILE *out, FILE *spool, uint64_t n, const str
         wm_layout(n, p->wm_bits, &lpl, &cpl, &crc_off, &ones_off, &total_bytes) != 0)
         return BUILD_WRITE_ERROR;
 
-    if (fflush(out) != 0)
+    if (sys_fflush(out) != 0)
         return BUILD_WRITE_ERROR;
-    if (fflush(spool) != 0 || fseeko(spool, 0, SEEK_SET) != 0)
+    if (sys_fflush(spool) != 0 || sys_fseeko(spool, 0, SEEK_SET) != 0)
         return BUILD_TEMP_ERROR;
     off_t wm_off_signed = ftello(out);
     if (wm_off_signed < 0 || total_bytes > (uint64_t)INT64_MAX - (uint64_t)wm_off_signed)
@@ -610,9 +613,9 @@ enum build_status wm_write_section(FILE *out, FILE *spool, uint64_t n, const str
     if ((uint64_t)p->wm_bits * cpl > SIZE_MAX / sizeof(uint32_t))
         return BUILD_NO_MEMORY;
     size_t total_chunks = (size_t)((uint64_t)p->wm_bits * cpl);
-    uint32_t *chunk_crcs = calloc(total_chunks, sizeof *chunk_crcs);
-    uint16_t *chunk_ones = calloc(total_chunks, sizeof *chunk_ones);
-    unsigned char *stage = malloc(WM_STAGE_SIZE);
+    uint32_t *chunk_crcs = sys_calloc(total_chunks, sizeof *chunk_crcs);
+    uint16_t *chunk_ones = sys_calloc(total_chunks, sizeof *chunk_ones);
+    unsigned char *stage = sys_malloc(WM_STAGE_SIZE);
     if (chunk_crcs == NULL || chunk_ones == NULL || stage == NULL) {
         free(chunk_crcs);
         free(chunk_ones);
@@ -622,7 +625,7 @@ enum build_status wm_write_section(FILE *out, FILE *spool, uint64_t n, const str
 
     unsigned char hdr[WM_HEADER_SIZE];
     memset(hdr, 0, sizeof hdr);
-    if (fwrite(hdr, 1, sizeof hdr, out) != sizeof hdr) {
+    if (sys_fwrite(hdr, 1, sizeof hdr, out) != sizeof hdr) {
         int saved_err = errno;
         free(chunk_crcs);
         free(chunk_ones);
@@ -646,8 +649,8 @@ enum build_status wm_write_section(FILE *out, FILE *spool, uint64_t n, const str
     uint16_t *ram_a = NULL, *ram_b = NULL;
     int use_ram = 0;
     if (n <= SIZE_MAX / 4u && 4u * n <= mem_budget) {
-        ram_a = malloc((size_t)n * sizeof *ram_a);
-        ram_b = p->wm_bits > 1u ? malloc((size_t)n * sizeof *ram_b) : NULL;
+        ram_a = sys_malloc((size_t)n * sizeof *ram_a);
+        ram_b = p->wm_bits > 1u ? sys_malloc((size_t)n * sizeof *ram_b) : NULL;
         if (ram_a != NULL && (p->wm_bits == 1u || ram_b != NULL))
             use_ram = 1;
         else {
@@ -664,7 +667,7 @@ enum build_status wm_write_section(FILE *out, FILE *spool, uint64_t n, const str
             uint64_t rem = n - loaded;
             size_t take = rem > (WM_STAGE_SIZE / 2u) ? (WM_STAGE_SIZE / 2u) : (size_t)rem;
             errno = 0;
-            if (fread(stage, 2u, take, spool) != take) {
+            if (sys_fread(stage, 2u, take, spool) != take) {
                 saved_err = errno != 0 ? errno : EIO;
                 status = BUILD_TEMP_ERROR;
                 goto cleanup;
@@ -714,9 +717,9 @@ enum build_status wm_write_section(FILE *out, FILE *spool, uint64_t n, const str
             status = BUILD_TEMP_ERROR;
             goto cleanup;
         }
-        unsigned char *rbuf = malloc(WM_STAGE_SIZE);
-        unsigned char *wbuf0 = malloc(WM_STAGE_SIZE);
-        unsigned char *wbuf1 = malloc(WM_STAGE_SIZE);
+        unsigned char *rbuf = sys_malloc(WM_STAGE_SIZE);
+        unsigned char *wbuf0 = sys_malloc(WM_STAGE_SIZE);
+        unsigned char *wbuf1 = sys_malloc(WM_STAGE_SIZE);
         FILE *f_in0 = NULL, *f_in1 = NULL, *f_out0 = NULL, *f_out1 = NULL;
         if (rbuf == NULL || wbuf0 == NULL || wbuf1 == NULL) {
             free(rbuf);
@@ -738,13 +741,13 @@ enum build_status wm_write_section(FILE *out, FILE *spool, uint64_t n, const str
             if (f_out0 == NULL || f_out1 == NULL || (p->wm_bits > 2u && (f_in0 == NULL || f_in1 == NULL))) {
                 saved_err = errno != 0 ? errno : EIO;
                 if (f_out0)
-                    fclose(f_out0);
+                    sys_fclose(f_out0);
                 if (f_out1)
-                    fclose(f_out1);
+                    sys_fclose(f_out1);
                 if (f_in0)
-                    fclose(f_in0);
+                    sys_fclose(f_in0);
                 if (f_in1)
-                    fclose(f_in1);
+                    sys_fclose(f_in1);
                 free(rbuf);
                 free(wbuf0);
                 free(wbuf1);
@@ -775,7 +778,7 @@ enum build_status wm_write_section(FILE *out, FILE *spool, uint64_t n, const str
                 cnts[1] = in1_cnt;
                 nsrc = 2u;
                 errno = 0;
-                if (fseeko(f_in0, 0, SEEK_SET) != 0 || fseeko(f_in1, 0, SEEK_SET) != 0) {
+                if (sys_fseeko(f_in0, 0, SEEK_SET) != 0 || sys_fseeko(f_in1, 0, SEEK_SET) != 0) {
                     saved_err = errno != 0 ? errno : EIO;
                     status = BUILD_TEMP_ERROR;
                     break;
@@ -787,7 +790,7 @@ enum build_status wm_write_section(FILE *out, FILE *spool, uint64_t n, const str
                 while (rem > 0) {
                     size_t take = rem > (WM_STAGE_SIZE / 2u) ? (WM_STAGE_SIZE / 2u) : (size_t)rem;
                     errno = 0;
-                    if (fread(rbuf, 2u, take, srcs[s]) != take) {
+                    if (sys_fread(rbuf, 2u, take, srcs[s]) != take) {
                         saved_err = errno != 0 ? errno : EIO;
                         status = BUILD_TEMP_ERROR;
                         break;
@@ -858,13 +861,13 @@ enum build_status wm_write_section(FILE *out, FILE *spool, uint64_t n, const str
             }
         }
         if (f_in0)
-            fclose(f_in0);
+            sys_fclose(f_in0);
         if (f_in1)
-            fclose(f_in1);
+            sys_fclose(f_in1);
         if (f_out0)
-            fclose(f_out0);
+            sys_fclose(f_out0);
         if (f_out1)
-            fclose(f_out1);
+            sys_fclose(f_out1);
         free(rbuf);
         free(wbuf0);
         free(wbuf1);
@@ -886,7 +889,7 @@ enum build_status wm_write_section(FILE *out, FILE *spool, uint64_t n, const str
             store_le32(stage + 4u * i, chunk_crcs[idx + i]);
         size_t bytes = take * 4u;
         wm_crc = crc32_chunked(wm_crc, stage, bytes);
-        if (fwrite(stage, 1, bytes, out) != bytes) {
+        if (sys_fwrite(stage, 1, bytes, out) != bytes) {
             saved_err = errno != 0 ? errno : EIO;
             status = BUILD_WRITE_ERROR;
             goto cleanup;
@@ -903,7 +906,7 @@ enum build_status wm_write_section(FILE *out, FILE *spool, uint64_t n, const str
             store_le16(stage + 2u * i, chunk_ones[idx + i]);
         size_t bytes = take * 2u;
         wm_crc = crc32_chunked(wm_crc, stage, bytes);
-        if (fwrite(stage, 1, bytes, out) != bytes) {
+        if (sys_fwrite(stage, 1, bytes, out) != bytes) {
             saved_err = errno != 0 ? errno : EIO;
             status = BUILD_WRITE_ERROR;
             goto cleanup;
@@ -911,9 +914,9 @@ enum build_status wm_write_section(FILE *out, FILE *spool, uint64_t n, const str
         idx += take;
     }
 
-    if (fflush(out) != 0 || fseeko(out, wm_off_signed, SEEK_SET) != 0 ||
-        fwrite(hdr, 1, WM_HEADER_SIZE, out) != WM_HEADER_SIZE || fflush(out) != 0 ||
-        fseeko(out, wm_off_signed + (off_t)total_bytes, SEEK_SET) != 0) {
+    if (sys_fflush(out) != 0 || sys_fseeko(out, wm_off_signed, SEEK_SET) != 0 ||
+        sys_fwrite(hdr, 1, WM_HEADER_SIZE, out) != WM_HEADER_SIZE || sys_fflush(out) != 0 ||
+        sys_fseeko(out, wm_off_signed + (off_t)total_bytes, SEEK_SET) != 0) {
         saved_err = errno != 0 ? errno : EIO;
         status = BUILD_WRITE_ERROR;
         goto cleanup;
@@ -1242,8 +1245,8 @@ enum tilefile_status wm_open(int fd, const unsigned char *buf, uint64_t file_siz
     if (wm_bytes != expected_bytes || wm_off > file_size || wm_bytes != file_size - wm_off)
         return TILEFILE_CORRUPT;
 
-    struct wm_index *wm = calloc(1, sizeof *wm);
-    unsigned char *stage = malloc(WM_OPEN_STAGE_SIZE);
+    struct wm_index *wm = sys_calloc(1, sizeof *wm);
+    unsigned char *stage = sys_malloc(WM_OPEN_STAGE_SIZE);
     if (wm == NULL || stage == NULL) {
         free(stage);
         free(wm);
@@ -1441,9 +1444,9 @@ enum tilefile_status wm_open(int fd, const unsigned char *buf, uint64_t file_siz
         }
     }
 
-    wm->chunk_crcs = malloc(total_chunks * sizeof *wm->chunk_crcs);
-    wm->chunk_ones = malloc(total_chunks * sizeof *wm->chunk_ones);
-    wm->super_prefix1 = malloc(total_super * sizeof *wm->super_prefix1);
+    wm->chunk_crcs = sys_malloc(total_chunks * sizeof *wm->chunk_crcs);
+    wm->chunk_ones = sys_malloc(total_chunks * sizeof *wm->chunk_ones);
+    wm->super_prefix1 = sys_malloc(total_super * sizeof *wm->super_prefix1);
     if (wm->chunk_crcs == NULL || wm->chunk_ones == NULL || wm->super_prefix1 == NULL) {
         free(stage);
         wm_close(wm);
@@ -1724,7 +1727,7 @@ static int wm_ensure_io(struct wm_cursor *c)
     if (c->io != NULL)
         return 0;
     void *io_ptr = NULL;
-    if (posix_memalign(&io_ptr, 64u, WM_IO_MAX) != 0 || io_ptr == NULL) {
+    if (sys_posix_memalign(&io_ptr, 64u, WM_IO_MAX) != 0 || io_ptr == NULL) {
         tilefile_record_error("wm", "out of memory allocating aligned cursor buffer", 0, 0, ENOMEM);
         return -1;
     }
@@ -1736,7 +1739,7 @@ static struct wm_cursor *wm_cursor_alloc_internal(const struct wm_index *wm, int
 {
     if (wm == NULL)
         return NULL;
-    struct wm_cursor *c = calloc(1, sizeof *c);
+    struct wm_cursor *c = sys_calloc(1, sizeof *c);
     if (c == NULL) {
         tilefile_record_error("wm", "out of memory allocating cursor", 0, 0, ENOMEM);
         return NULL;
@@ -1906,9 +1909,9 @@ static int ensure_cursor_cap(struct wm_cursor *c, size_t need)
         wm_set_err(c, WM_E_NOMEM, 0);
         return -1;
     }
-    uint64_t *na = malloc(need * sizeof *na);
-    uint64_t *nb = malloc(need * sizeof *nb);
-    uint64_t *nr = malloc(need * sizeof *nr);
+    uint64_t *na = sys_malloc(need * sizeof *na);
+    uint64_t *nb = sys_malloc(need * sizeof *nb);
+    uint64_t *nr = sys_malloc(need * sizeof *nr);
     if (na == NULL || nb == NULL || nr == NULL) {
         free(na);
         free(nb);
@@ -1933,8 +1936,8 @@ static int ensure_iv_cap(struct wm_cursor *c, size_t need, int need_orig)
             wm_set_err(c, WM_E_NOMEM, 0);
             return -1;
         }
-        struct wm_interval *na = malloc(need * sizeof *na);
-        struct wm_interval *nb = malloc(need * sizeof *nb);
+        struct wm_interval *na = sys_malloc(need * sizeof *na);
+        struct wm_interval *nb = sys_malloc(need * sizeof *nb);
         if (na == NULL || nb == NULL) {
             free(na);
             free(nb);
@@ -1952,8 +1955,8 @@ static int ensure_iv_cap(struct wm_cursor *c, size_t need, int need_orig)
             wm_set_err(c, WM_E_NOMEM, 0);
             return -1;
         }
-        uint32_t *oa = malloc(need * sizeof *oa);
-        uint32_t *ob = malloc(need * sizeof *ob);
+        uint32_t *oa = sys_malloc(need * sizeof *oa);
+        uint32_t *ob = sys_malloc(need * sizeof *ob);
         if (oa == NULL || ob == NULL) {
             free(oa);
             free(ob);
@@ -1977,8 +1980,8 @@ static int ensure_part_cap(struct wm_cursor *c, size_t k)
     }
     size_t need_p = k + 1u;
     if (need_p > c->part_cap) {
-        uint64_t *pa = malloc(need_p * sizeof *pa);
-        uint64_t *pb = malloc(need_p * sizeof *pb);
+        uint64_t *pa = sys_malloc(need_p * sizeof *pa);
+        uint64_t *pb = sys_malloc(need_p * sizeof *pb);
         if (pa == NULL || pb == NULL) {
             free(pa);
             free(pb);
@@ -1996,8 +1999,8 @@ static int ensure_part_cap(struct wm_cursor *c, size_t k)
             wm_set_err(c, WM_E_NOMEM, 0);
             return -1;
         }
-        uint32_t *oa = malloc(k * sizeof *oa);
-        uint32_t *ob = malloc(k * sizeof *ob);
+        uint32_t *oa = sys_malloc(k * sizeof *oa);
+        uint32_t *ob = sys_malloc(k * sizeof *ob);
         if (oa == NULL || ob == NULL) {
             free(oa);
             free(ob);
@@ -2021,8 +2024,8 @@ static int ensure_u_cap(struct wm_cursor *c, size_t need)
         wm_set_err(c, WM_E_NOMEM, 0);
         return -1;
     }
-    uint64_t *np = malloc(need * sizeof *np);
-    uint64_t *nr = malloc(need * sizeof *nr);
+    uint64_t *np = sys_malloc(need * sizeof *np);
+    uint64_t *nr = sys_malloc(need * sizeof *nr);
     if (np == NULL || nr == NULL) {
         free(np);
         free(nr);
@@ -3674,9 +3677,9 @@ int wm_extract(struct wm_cursor *c, uint64_t a, uint64_t b, uint16_t *out)
     uint16_t stack_perm_cur[64], stack_perm_nxt[64];
     unsigned char stack_bits[64];
     int heap_scratch = m > 64u;
-    uint16_t *perm_cur = heap_scratch ? malloc(m * sizeof *perm_cur) : stack_perm_cur;
-    uint16_t *perm_nxt = heap_scratch ? malloc(m * sizeof *perm_nxt) : stack_perm_nxt;
-    unsigned char *bits = heap_scratch ? malloc(m) : stack_bits;
+    uint16_t *perm_cur = heap_scratch ? sys_malloc(m * sizeof *perm_cur) : stack_perm_cur;
+    uint16_t *perm_nxt = heap_scratch ? sys_malloc(m * sizeof *perm_nxt) : stack_perm_nxt;
+    unsigned char *bits = heap_scratch ? sys_malloc(m) : stack_bits;
     if (perm_cur == NULL || perm_nxt == NULL || bits == NULL) {
         if (heap_scratch) {
             free(perm_cur);
@@ -4192,7 +4195,7 @@ int wm_range_positions(struct wm_cursor *c, uint64_t a, uint64_t b, uint32_t lo,
     if (a == b || lo > hi || lo > c->wm->params.max_bucket)
         return 0;
 
-    uint16_t *batch = malloc(WM_EXTRACT_MAX * sizeof *batch);
+    uint16_t *batch = sys_malloc(WM_EXTRACT_MAX * sizeof *batch);
     if (batch == NULL) {
         wm_set_err(c, WM_E_NOMEM, 0);
         return -1;

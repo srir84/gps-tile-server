@@ -1,0 +1,4 @@
+GET /tiles/tdrive/11/1686/776.png?t0=1700000000&t1=1700000900&max=50&v=0123456789abcdef0123456789abcdef HTTP/1.1
+Host: 127.0.0.1:8080
+If-None-Match: "0123456789abcdef-fedcba9876543210"
+

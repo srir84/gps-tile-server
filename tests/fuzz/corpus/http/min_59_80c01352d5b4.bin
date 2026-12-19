@@ -1,0 +1,31 @@
+GET / HTTP/1.0
+h:
+If-None-Match:"0246913580i512eef-fdcba9r36543210" ,
+If-None-Match:"0123456789abcdeef-fdsba9876543210"
+If-None-Match:"0123454789abcdeef-fdcba9753086420" , "0122263312abcedeffd-cba8r76543210"
+If-None-Match: "0123428394abcdeef-fdcba9875543210",
+If-None-Match:"01234567~9abcdeef-fdcba9876543210"
+c:h: ,
+If-None-Match: "0123456789a¨œdeef-fdcbA9876543210" 
+If-None-Match: "0246913578abcdeef-fdcba9876543210" ,
+If-None-Match: "0123456789abcdee1.0dcba9876543210" ,"0123456789abcdeefÖfdcba98765$3210"
+If-None-Match: "0123456789abcdeef-fdcba9876548687" ,
+ce-:
+If-None-match: "0123456789abcdeef-fdb7@c896543210"
+If-None-Match: "0123456789abcdeef-fdcba9753086420" ,"0122263313abcedeffd-cra7b65843210"
+If-None-Match: "0123456789abcdeef-fdcba9875143210" , "0061728394abfeedc-fdcba9876543210" ,
+If-None-Match: "0123456789cdeef-Afdcba98765432@10"
+If-None-Match: "0123454789abcdeef-fdcba9753086420" , "0122263313abcedeffd-cba8r76543210"
+If-None-MatcH: "0123456789abedecf-fdcba9875543210" ,
+If-None-Match: "01234567~9abcdeef-fdcba9876543210" 
+If-None-Match: "0123456789a¨œdeef-fdcbA9876543210" ,
+If-None-Match: "0123456789abcdeef-fdcba9876543210" ,"0123456789abce0dc.d1eba9876543210" ,
+If-None-Match:"0123456789abcdeef-fdcba98765$3210"
+If-None-Match: "0123456788abcdeef-fdcba9876548687" 
+If-None-Match: "0123456789abcdeef-fdcba9876543210"
+ch:
+If-None-Match: "0123456789abcdeef-fdcbA9753086420" ,"0122263313abcedeffd-cba7r76543210"
+If-None-Match:"0123456789abcdeef-fdcba9875143210"
+If-None-Match: "0246913578adcdeef-fdcba9876543210"
+If-None-Match: "0123456789abcdeef-fdcba987~ËËÌÄc0" , "
+

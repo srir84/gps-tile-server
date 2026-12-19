@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include "gpt2.h"
+#include "sys.h"
 
 static _Thread_local char g_tilefile_last_err[192];
 static _Thread_local struct tilefile_explain g_tilefile_explain;
@@ -140,7 +141,7 @@ uint64_t *tilefile_counts_acquire(int *owned_out)
     if (g_tf_counts_ready) {
         struct tilefile_counts_tls *tls = pthread_getspecific(g_tf_counts_key);
         if (tls == NULL) {
-            tls = malloc(sizeof *tls);
+            tls = sys_malloc(sizeof *tls);
             if (tls != NULL) {
                 tls->in_use = 1;
                 if (pthread_setspecific(g_tf_counts_key, tls) == 0)
@@ -152,7 +153,7 @@ uint64_t *tilefile_counts_acquire(int *owned_out)
             return tls->counts;
         }
     }
-    uint64_t *fallback = malloc(256u * 256u * sizeof *fallback);
+    uint64_t *fallback = sys_malloc(256u * 256u * sizeof *fallback);
     if (fallback != NULL && owned_out != NULL)
         *owned_out = 1;
     return fallback;
@@ -355,7 +356,7 @@ enum tilefile_status tilefile_open(const char *path, struct tilefile *tf)
         size_t rem = want_probe - got_probe;
         if (rem > sizeof probe - got_probe)
             rem = sizeof probe - got_probe;
-        ssize_t r = pread(fd, probe + got_probe, rem, (off_t)got_probe);
+        ssize_t r = sys_pread(fd, probe + got_probe, rem, (off_t)got_probe);
         if (r < 0 && errno == EINTR)
             continue;
         if (r < 0)
@@ -391,7 +392,7 @@ enum tilefile_status tilefile_open(const char *path, struct tilefile *tf)
             size_t rem = want_head - got;
             if (rem > sizeof head - got)
                 rem = sizeof head - got;
-            ssize_t r = pread(fd, head + got, rem, (off_t)got);
+            ssize_t r = sys_pread(fd, head + got, rem, (off_t)got);
             if (r < 0 && errno == EINTR)
                 continue;
             if (r < 0)

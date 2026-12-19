@@ -1094,6 +1094,13 @@ static int headers_match_etag(const char *headers, size_t headers_len, const cha
     return strong_etag != NULL ? matched : 0;
 }
 
+int server_headers_match_etag(const char *headers, size_t headers_len, const char *strong_etag)
+{
+    if (headers == NULL || headers_len == 0u)
+        return 0;
+    return headers_match_etag(headers, headers_len, strong_etag);
+}
+
 /* ---- Streaming CSV export (runs exclusively on the isolated export worker pool) ---- */
 
 struct csv {
@@ -1463,21 +1470,15 @@ static void log_http_event(struct log_queue *q, int status, const struct route *
     pthread_mutex_unlock(&q->lock);
 }
 
-enum req_method {
-    RMETH_GET = 0,
-    RMETH_HEAD = 1,
-    RMETH_OTHER = 2
-};
-
 /* Lock-free SPSC enqueue called exclusively from the reactor thread: never blocks on any mutex. */
-static void log_access_event(struct log_queue *q, enum req_method m, const char *route_name, const char *dataset_id,
-                             int status, uint64_t bytes, uint64_t dur_us, int is_inline)
+static void log_access_event(struct log_queue *q, enum server_http_method m, const char *route_name,
+                             const char *dataset_id, int status, uint64_t bytes, uint64_t dur_us, int is_inline)
 {
     if (q == NULL || !q->access_enabled)
         return;
     char ts[24], line[ACCESS_LINE_MAX];
     format_iso_utc(ts);
-    const char *method = m == RMETH_HEAD ? "HEAD" : m == RMETH_GET ? "GET" : "OTHER";
+    const char *method = m == SERVER_METHOD_HEAD ? "HEAD" : m == SERVER_METHOD_GET ? "GET" : "OTHER";
     const char *rk = route_name != NULL ? route_name : "other";
     const char *ds = (dataset_id != NULL && dataset_id[0] != '\0') ? dataset_id : "-";
     int n = snprintf(line, sizeof line,
@@ -2020,7 +2021,7 @@ struct conn {
     size_t headers_len;
     int http11;
     int is_head;
-    enum req_method req_meth;
+    enum server_http_method req_meth;
     int keep_alive;
     unsigned req_count;
     int was_export;
@@ -2655,13 +2656,13 @@ static enum metric_code metric_code_of(int status)
     }
 }
 
-static enum req_method classify_method_prefix(const char *buf, size_t len)
+static enum server_http_method classify_method_prefix(const char *buf, size_t len)
 {
     if (len >= 4u && memcmp(buf, "GET ", 4u) == 0)
-        return RMETH_GET;
+        return SERVER_METHOD_GET;
     if (len >= 5u && memcmp(buf, "HEAD ", 5u) == 0)
-        return RMETH_HEAD;
-    return RMETH_OTHER;
+        return SERVER_METHOD_HEAD;
+    return SERVER_METHOD_OTHER;
 }
 
 static void reactor_record_completion(struct server_ctx *s, const struct conn *c, enum metric_route mr, int status,
@@ -3138,6 +3139,118 @@ static int has_crlf(const char *buf, size_t used)
     return 0;
 }
 
+void server_head_decide(char *buf, struct server_head_state *st, const struct dataset *datasets, size_t count,
+                        struct server_head_decision *out)
+{
+    memset(out, 0, sizeof *out);
+    if (buf == NULL || st == NULL) {
+        out->status = SERVER_HEAD_ERROR;
+        out->error_code = 400;
+        out->error_msg = "bad request";
+        out->route = error_route(ROUTE_BAD_REQUEST, "bad request");
+        return;
+    }
+    /* RFC 9112 §2.2: ignore at most one leading CRLF before the request line, even if split across reads. */
+    if (!st->skipped_leading_crlf && st->used >= 2u) {
+        st->skipped_leading_crlf = 1;
+        if (buf[0] == '\r' && buf[1] == '\n') {
+            st->used -= 2u;
+            if (st->used > 0u)
+                memmove(buf, buf + 2, st->used);
+            st->scan_pos = st->scan_pos >= 2u ? st->scan_pos - 2u : 0u;
+        }
+    }
+
+    size_t search_from = st->scan_pos >= 3u ? st->scan_pos - 3u : 0u;
+    size_t hlen = find_head_end_from(buf, search_from, st->used);
+    if (hlen == 0u) {
+        if (st->used > st->scan_pos && memchr(buf + st->scan_pos, '\0', st->used - st->scan_pos) != NULL) {
+            enum server_http_method rm = classify_method_prefix(buf, st->used);
+            out->status = SERVER_HEAD_ERROR;
+            out->error_code = 400;
+            out->error_msg = "bad request";
+            out->method_kind = rm;
+            out->is_head = (rm == SERVER_METHOD_HEAD);
+            out->route = error_route(ROUTE_BAD_REQUEST, "bad request");
+            return;
+        }
+        st->scan_pos = st->used;
+        if (st->used >= SERVER_MAX_REQUEST) {
+            enum server_http_method rm = classify_method_prefix(buf, st->used);
+            int has_line = has_crlf(buf, st->used);
+            out->status = SERVER_HEAD_ERROR;
+            out->error_code = has_line ? 431 : 414;
+            out->error_msg = has_line ? "request headers too large" : "request line too long";
+            out->method_kind = rm;
+            out->is_head = (rm == SERVER_METHOD_HEAD);
+            out->route = error_route(ROUTE_BAD_REQUEST, "too large");
+            return;
+        }
+        out->status = SERVER_HEAD_INCOMPLETE;
+        return;
+    }
+
+    enum server_http_method rm = classify_method_prefix(buf, hlen);
+    out->method_kind = rm;
+    out->is_head = (rm == SERVER_METHOD_HEAD);
+    out->route = error_route(ROUTE_BAD_REQUEST, "bad request");
+    if (hlen > st->scan_pos && memchr(buf + st->scan_pos, '\0', hlen - st->scan_pos) != NULL) {
+        out->status = SERVER_HEAD_ERROR;
+        out->error_code = 400;
+        out->error_msg = "bad request";
+        return;
+    }
+
+    struct request req;
+    const char *bad = parse_head(buf, hlen, &req);
+    if (bad != NULL) {
+        out->status = SERVER_HEAD_ERROR;
+        out->error_code = 400;
+        out->error_msg = bad;
+        return;
+    }
+    rm = strcmp(req.method, "GET") == 0    ? SERVER_METHOD_GET
+         : strcmp(req.method, "HEAD") == 0 ? SERVER_METHOD_HEAD
+                                           : SERVER_METHOD_OTHER;
+    out->method_kind = rm;
+    out->is_head = (rm == SERVER_METHOD_HEAD);
+    if (req.host != NULL && !safe_host(req.host, req.host_length)) {
+        out->status = SERVER_HEAD_ERROR;
+        out->error_code = 403;
+        out->error_msg = "this server only answers requests for localhost or an IP address";
+        return;
+    }
+
+    struct route r = server_route(req.method, req.target, datasets, count);
+    out->route = r;
+    if (r.kind == ROUTE_BAD_METHOD) {
+        out->status = SERVER_HEAD_ERROR;
+        out->error_code = 405;
+        out->error_msg = r.message;
+        return;
+    }
+    if (req.has_body) {
+        out->status = SERVER_HEAD_ERROR;
+        out->error_code = 400;
+        out->error_msg = "request body not supported";
+        out->route = error_route(ROUTE_BAD_REQUEST, "request body not supported");
+        return;
+    }
+    if (r.kind == ROUTE_BAD_REQUEST) {
+        out->status = SERVER_HEAD_ERROR;
+        out->error_code = 400;
+        out->error_msg = r.message;
+        return;
+    }
+
+    out->status = SERVER_HEAD_OK;
+    out->head_len = hlen;
+    out->headers_off = (size_t)(req.headers - buf);
+    out->headers_len = req.headers_len;
+    out->http11 = req.http11;
+    out->keep_alive = req.saw_close ? 0 : (req.http11 ? 1 : req.saw_keep_alive);
+}
+
 /* Inspects newly arrived bytes in CONN_READING in O(new bytes) time. Handles reactor-inline routes
  * (/metrics and verified non-wildcard 304s), otherwise dispatches to API / Export worker pools.
  * Sets *inline_ready = 1 when c enters CONN_WRITING_RESP inline so the caller can optimistically flush. */
@@ -3147,89 +3260,40 @@ static void reactor_try_dispatch(struct server_ctx *s, struct conn *c, size_t *a
 {
     *inline_ready = 0;
     c->pipelined_pending = 0;
-    /* RFC 9112 §2.2: ignore at most one leading CRLF before the request line, even if split across reads. */
-    if (!c->skipped_leading_crlf && c->used >= 2) {
-        c->skipped_leading_crlf = 1;
-        if (c->buf[0] == '\r' && c->buf[1] == '\n') {
-            c->used -= 2;
-            if (c->used > 0)
-                memmove(c->buf, c->buf + 2, c->used);
-            c->scan_pos = c->scan_pos >= 2 ? c->scan_pos - 2 : 0;
-        }
-    }
 
-    size_t search_from = c->scan_pos >= 3 ? c->scan_pos - 3 : 0;
-    size_t hlen = find_head_end_from(c->buf, search_from, c->used);
-    if (hlen == 0) {
-        if (c->used > c->scan_pos && memchr(c->buf + c->scan_pos, '\0', c->used - c->scan_pos) != NULL) {
-            clock_gettime(CLOCK_MONOTONIC, &c->req_start);
-            c->req_meth = classify_method_prefix(c->buf, c->used);
-            c->is_head = (c->req_meth == RMETH_HEAD);
-            c->route = error_route(ROUTE_BAD_REQUEST, "bad request");
-            reactor_start_error(s, c, 400, "bad request", !c->is_head, 1, s->timeout, active_conns);
-            return;
-        }
-        c->scan_pos = c->used;
-        if (c->used == SERVER_MAX_REQUEST) {
-            clock_gettime(CLOCK_MONOTONIC, &c->req_start);
-            c->req_meth = classify_method_prefix(c->buf, c->used);
-            c->is_head = (c->req_meth == RMETH_HEAD);
-            c->route = error_route(ROUTE_BAD_REQUEST, "too large");
-            int has_line = has_crlf(c->buf, c->used);
-            reactor_start_error(s, c, has_line ? 431 : 414,
-                                has_line ? "request headers too large" : "request line too long", !c->is_head, 1,
-                                s->timeout, active_conns);
-        }
+    struct timespec req_t0;
+    clock_gettime(CLOCK_MONOTONIC, &req_t0);
+    struct server_head_state hst = {
+        .used = c->used,
+        .scan_pos = c->scan_pos,
+        .skipped_leading_crlf = c->skipped_leading_crlf,
+    };
+    struct server_head_decision dec;
+    server_head_decide(c->buf, &hst, s->datasets, s->count, &dec);
+    c->used = hst.used;
+    c->scan_pos = hst.scan_pos;
+    c->skipped_leading_crlf = hst.skipped_leading_crlf;
+    if (dec.status == SERVER_HEAD_INCOMPLETE)
+        return;
+
+    c->req_start = req_t0;
+    c->req_meth = dec.method_kind;
+    c->is_head = dec.is_head;
+    c->route = dec.route;
+    if (dec.status == SERVER_HEAD_ERROR) {
+        reactor_start_error(s, c, dec.error_code, dec.error_msg, !c->is_head, 1, s->timeout, active_conns);
         return;
     }
 
-    clock_gettime(CLOCK_MONOTONIC, &c->req_start);
-    c->req_meth = classify_method_prefix(c->buf, hlen);
-    c->is_head = (c->req_meth == RMETH_HEAD);
-    c->route = error_route(ROUTE_BAD_REQUEST, "bad request");
-    if (hlen > c->scan_pos && memchr(c->buf + c->scan_pos, '\0', hlen - c->scan_pos) != NULL) {
-        reactor_start_error(s, c, 400, "bad request", !c->is_head, 1, s->timeout, active_conns);
-        return;
-    }
-
-    struct request req;
-    const char *bad = parse_head(c->buf, hlen, &req);
-    if (bad != NULL) {
-        reactor_start_error(s, c, 400, bad, !c->is_head, 1, s->timeout, active_conns);
-        return;
-    }
-    c->req_meth = strcmp(req.method, "GET") == 0 ? RMETH_GET : strcmp(req.method, "HEAD") == 0 ? RMETH_HEAD : RMETH_OTHER;
-    c->is_head = (c->req_meth == RMETH_HEAD);
-    if (req.host != NULL && !safe_host(req.host, req.host_length)) {
-        reactor_start_error(s, c, 403, "this server only answers requests for localhost or an IP address", !c->is_head,
-                            1, s->timeout, active_conns);
-        return;
-    }
-
-    struct route r = server_route(req.method, req.target, s->datasets, s->count);
-    c->route = r;
-    if (r.kind == ROUTE_BAD_METHOD) {
-        reactor_start_error(s, c, 405, r.message, !c->is_head, 1, s->timeout, active_conns);
-        return;
-    }
-    if (req.has_body) {
-        c->route = error_route(ROUTE_BAD_REQUEST, "request body not supported");
-        reactor_start_error(s, c, 400, "request body not supported", !c->is_head, 1, s->timeout, active_conns);
-        return;
-    }
-    if (r.kind == ROUTE_BAD_REQUEST) {
-        reactor_start_error(s, c, 400, r.message, !c->is_head, 1, s->timeout, active_conns);
-        return;
-    }
-
-    int keep = req.saw_close ? 0 : (req.http11 ? 1 : req.saw_keep_alive);
+    struct route r = dec.route;
+    int keep = dec.keep_alive;
     if (c->req_count + 1u >= SERVER_KEEPALIVE_MAX)
         keep = 0;
 
-    c->head_len = hlen;
-    c->headers_off = (size_t)(req.headers - c->buf);
-    c->headers_len = req.headers_len;
-    c->http11 = req.http11;
+    c->head_len = dec.head_len;
+    c->headers_off = dec.headers_off;
+    c->headers_len = dec.headers_len;
+    c->http11 = dec.http11;
     c->keep_alive = keep;
     c->was_export = 0;
     c->was_count = 0;
@@ -3418,7 +3482,7 @@ static void reactor_drive_conn(struct server_ctx *s, struct conn *c, size_t *act
         else if (c->read_closed) {
             clock_gettime(CLOCK_MONOTONIC, &c->req_start);
             c->req_meth = classify_method_prefix(c->buf, c->used);
-            c->is_head = (c->req_meth == RMETH_HEAD);
+            c->is_head = (c->req_meth == SERVER_METHOD_HEAD);
             c->route = error_route(ROUTE_BAD_REQUEST, "request cut short");
             reactor_start_error(s, c, 400, "request cut short", !c->is_head, 0, s->timeout, active_conns);
         }
@@ -3930,7 +3994,7 @@ int server_run_opts(const char *host, unsigned port, unsigned timeout, const str
                         } else {
                             clock_gettime(CLOCK_MONOTONIC, &c->req_start);
                             c->req_meth = classify_method_prefix(c->buf, c->used);
-                            c->is_head = (c->req_meth == RMETH_HEAD);
+                            c->is_head = (c->req_meth == SERVER_METHOD_HEAD);
                             c->route = error_route(ROUTE_BAD_REQUEST, "request cut short");
                             reactor_start_error(&s, c, 400, "request cut short", !c->is_head, 0, s.timeout,
                                                 &active_conns);
@@ -4059,7 +4123,7 @@ int server_run_opts(const char *host, unsigned port, unsigned timeout, const str
                 if (c->used > 0) {
                     clock_gettime(CLOCK_MONOTONIC, &c->req_start);
                     c->req_meth = classify_method_prefix(c->buf, c->used);
-                    c->is_head = (c->req_meth == RMETH_HEAD);
+                    c->is_head = (c->req_meth == SERVER_METHOD_HEAD);
                     c->route = error_route(ROUTE_BAD_REQUEST, "request not received in time");
                     reactor_start_error(&s, c, 408, "request not received in time", !c->is_head, 1, s.timeout,
                                         &active_conns);
