@@ -14,10 +14,10 @@ Turn billions of GPS points into an interactive heat map with time scrubbing, ex
 **Prebuilt binary** (`macos-arm64`, `linux-x86_64`, `linux-arm64` — single stripped binary from [GitHub Releases](https://github.com/srir84/gps-tile-server/releases/latest)):
 
 ```bash
-tar -xzf gpstiles-2.1.0-<os>-<arch>.tar.gz
-./gpstiles-2.1.0-<os>-<arch>/gpstiles demo   # generates 2M synthetic timed flights → http://127.0.0.1:8080
+tar -xzf gpstiles-2.2.0-<os>-<arch>.tar.gz
+./gpstiles-2.2.0-<os>-<arch>/gpstiles demo   # generates 2M synthetic timed flights → http://127.0.0.1:8080
 ```
-<sub>macOS browser download? Strip Gatekeeper quarantine first: <code>xattr -d com.apple.quarantine ./gpstiles-2.1.0-macos-arm64/gpstiles</code>.</sub>
+<sub>macOS browser download? Strip Gatekeeper quarantine first: <code>xattr -d com.apple.quarantine ./gpstiles-2.2.0-macos-arm64/gpstiles</code>.</sub>
 
 **From source** (macOS or Linux with `cc`, `make`, and `zlib`):
 
@@ -100,7 +100,7 @@ Number map squares in a "Z" pattern: two bits per zoom pick a quarter, so **ever
 - [`count_cell()` in `src/render.c`](src/render.c#L26) — 30-line implicit quadtree subdivision (v1 `.gpt` engine)
 - [`for64_encode_super()` in `src/for64.c`](src/for64.c#L116) — superblocked Frame-of-Reference delta compression
 - [`wm_range_count_many()` in `src/wm.c`](src/wm.c#L2895) — level-synchronous empty-dropping Wavelet-Matrix time engine
-- [`server_run()` in `src/server.c`](src/server.c#L3834) — non-blocking HTTP/1.1 keep-alive `poll()` reactor + isolated worker pools
+- [`server_run()` in `src/server.c`](src/server.c#L3961) — non-blocking HTTP/1.1 keep-alive `poll()` reactor + isolated worker pools
 
 ## Real-world gallery
 
@@ -140,13 +140,13 @@ Number map squares in a "Z" pattern: two bits per zoom pick a quarter, so **ever
 
 | Request | Returns |
 |---|---|
-| `GET /` | Embedded Leaflet 1.9.4 map (Time Slider + sparkline, Play/Pause + `Space`, light/dark basemap, tile latency, shareable `&box=` URL, `Copy API`, CSV export) |
+| `GET /` | Embedded Leaflet 1.9.4 map: live RSS/health pill, box-scoped time sparkline + scrub/stepping, live drag box count + area/density + CSV export, collapsible Engine Inspector (one-click warm + inline-304 proof), and Morton Z-order tile inspector |
 | `GET /healthz` | `200 {"status":"ok","datasets":N}`, or `503` immediately if any dataset is corrupt or mutated on disk |
-| `GET /metrics` | Prometheus text exposition (request counts, latency histograms, inline 304s, cache & queue gauges) |
-| `GET /api/datasets` &amp; `/api/datasets/{id}` | Dataset metadata: bounds, start view, `max_pixel`, `format`, `?v=` fingerprint, optional `time` span |
-| `GET /tiles/{id}/{z}/{x}/{y}.png[?t0=&t1=&max=&v=]` | 256×256 heat-map PNG (`X-Points`, strong `ETag`, reactor-inline `304`, `?v=` immutable cache header) |
-| `GET /api/datasets/{id}/count?bbox=w,s,e,n[&t0=&t1=]` | Exact JSON point count inside `bbox` and optional closed time interval |
-| `GET /api/datasets/{id}/histogram?bbox=w,s,e,n&bins=64\|128\|256` | Wavelet-Matrix time distribution (`Σ counts == /count`) |
+| `GET /metrics` | Prometheus text exposition (request counts, latency histograms, inline 304s, cache & queue gauges, process RSS, build info) |
+| `GET /api/datasets` &amp; `/api/datasets/{id}` | Dataset metadata: bounds, start view, `max_pixel`, `format`, `?v=` fingerprint, `.gpt2` `storage` stats, optional `time` span |
+| `GET /tiles/{id}/{z}/{x}/{y}.png[?t0=&t1=&max=&v=]` | 256×256 heat-map PNG (`X-Points`, `Server-Timing`, strong `ETag`, reactor-inline `304`, `?v=` immutable cache header) |
+| `GET /api/datasets/{id}/count?bbox=w,s,e,n[&t0=&t1=]` | Exact JSON point count inside `bbox` and optional closed time interval (`Server-Timing`) |
+| `GET /api/datasets/{id}/histogram?bbox=w,s,e,n&bins=64\|128\|256` | Wavelet-Matrix time distribution (`Σ counts == /count`, `Server-Timing`) |
 | `GET /api/datasets/{id}/export.csv?bbox=w,s,e,n[&limit=N][&t0=&t1=][&include_time=1]` | Streamed CSV (`lon,lat`, or `lon,lat,time_utc` with `&include_time=1`; headers `X-Total-Points`, `X-Rows`) |
 
 </details>

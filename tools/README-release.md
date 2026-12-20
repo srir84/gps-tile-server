@@ -38,11 +38,11 @@ Save the demo dataset without starting HTTP:
 
 | Endpoint | Description |
 |---|---|
-| `GET /` | Embedded interactive Leaflet map (time sparkline, brush, Play/Pause, shareable box, CSV export) |
+| `GET /` | Embedded interactive Leaflet map (live RSS/health, box-scoped time sparkline, adaptive windows, Engine Inspector + warm/304 benchmark, Morton Z-order inspector, CSV export) |
 | `GET /healthz` | `200 {"status":"ok","datasets":N}` or `503` if any dataset is corrupt/mutated |
-| `GET /metrics` | Prometheus metrics (`gpstiles_http_requests_total`, latency histograms, cache & queue gauges) |
-| `GET /api/datasets` | Dataset catalog (bounds, start view, time span, immutable `?v=` tag) |
-| `GET /tiles/{id}/{z}/{x}/{y}.png[?t0=&t1=&max=&v=]` | 256×256 heat-map PNG (`X-Points`, strong `ETag`, `304`) |
+| `GET /metrics` | Prometheus metrics (`gpstiles_http_requests_total`, latency histograms, cache & queue gauges, process RSS, build info) |
+| `GET /api/datasets` | Dataset catalog (bounds, start view, time span, `.gpt2` storage stats, immutable `?v=` tag) |
+| `GET /tiles/{id}/{z}/{x}/{y}.png[?t0=&t1=&max=&v=]` | 256×256 heat-map PNG (`X-Points`, `Server-Timing`, strong `ETag`, `304`) |
 | `GET /api/datasets/{id}/count?bbox=w,s,e,n[&t0=&t1=]` | Exact point count in box & optional time window |
 | `GET /api/datasets/{id}/histogram?bbox=w,s,e,n&bins=64\|128\|256` | Wavelet-matrix time distribution |
 | `GET /api/datasets/{id}/export.csv?bbox=w,s,e,n[&limit=N][&t0=&t1=][&include_time=1]` | Streaming CSV export |

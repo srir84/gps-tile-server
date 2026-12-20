@@ -285,7 +285,12 @@ def verify_docs(readme_txt, bench_readme_txt):
     p_bench = readme_txt.find("## Benchmarks")
     p_how = readme_txt.find("## How it works")
     assert 0 <= p_demo < p_bench and p_demo < p_how, (p_demo, p_bench, p_how)
-    assert "gpstiles-2.1.0-" in readme_txt[:p_bench], "README top must include prebuilt release archive quickstart"
+    df_txt = (root / "Dockerfile").read_text(encoding="utf-8")
+    m_ver = re.search(r"^ARG GPSTILES_VERSION=([0-9]+\.[0-9]+\.[0-9]+)$", df_txt, re.M)
+    assert m_ver, "Dockerfile missing ARG GPSTILES_VERSION=X.Y.Z"
+    assert f"gpstiles-{m_ver.group(1)}-" in readme_txt[:p_bench], (
+        f"README top must include prebuilt release archive quickstart for gpstiles-{m_ver.group(1)}-"
+    )
     assert "docs/images/bench-overview.svg" in readme_txt, "README missing auto-generated benchmark SVG"
 
     # Verify all src/*.c#L<N> code anchors in README.md point to exact symbol declarations!

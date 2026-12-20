@@ -15,10 +15,17 @@
 <div id="map"></div>
 
 <div id="title" class="panel">
-  <h1>gpstiles <small id="file"></small></h1>
+  <div class="title-head">
+    <h1>gpstiles <small id="file"></small></h1>
+    <button id="engine-pill" class="pill" type="button" aria-expanded="false" aria-controls="engine-details" title="Toggle live Engine Inspector"><span id="health-dot" class="dot"></span><span id="rss-pill">engine</span></button>
+  </div>
   <div id="points">–</div>
-  <div class="sub">GPS points in this dataset</div>
-  <div id="switch" aria-label="Datasets"></div>
+  <div class="sub">GPS points <span id="storage-meta"></span></div>
+  <div id="title-actions">
+    <button id="copy-link" class="tool tool-sm" type="button" title="Copy shareable map URL">Copy link</button>
+    <button id="fit-view" class="tool tool-sm" type="button" title="Fit dataset default view">Fit view</button>
+  </div>
+  <div id="switch" role="group" aria-label="Datasets"></div>
 </div>
 
 <div id="side" class="panel">
@@ -26,20 +33,27 @@
     <h2>LAYERS</h2>
     <label class="row">Heat map tiles <input type="checkbox" id="show-heat" checked></label>
     <div class="row"><span>Base map</span><span class="row-checks"><label class="inline-opt"><input type="checkbox" id="light-base"> Light</label><input type="checkbox" id="show-base" checked aria-label="Base map"></span></div>
-    <label class="row">Tile borders <input type="checkbox" id="show-borders"></label>
+    <label class="row" title="Show tile grid & click any tile to inspect its 64-bit Morton Z-order key slice">Tile borders <input type="checkbox" id="show-borders"></label>
+    <div id="morton-out" class="note mono" hidden></div>
   </section>
   <section id="time-section" hidden>
     <div class="section-head">
-      <h2>TIME</h2>
+      <h2>TIME <small id="time-scope" class="scope-tag">VIEW</small></h2>
       <button id="time-reset" class="tool tool-sm" type="button" disabled>Reset</button>
     </div>
     <div id="time-spark-wrap">
-      <canvas id="time-spark" width="232" height="54" aria-label="Activity over time"></canvas>
+      <canvas id="time-spark" width="232" height="44" role="img" aria-label="Activity over time"></canvas>
       <div id="time-brush"></div>
     </div>
     <div id="time-controls">
-      <button id="time-play" class="tool tool-sm" type="button">Play</button>
-      <label class="time-opt"><input type="checkbox" id="time-contrast"> Scale to window</label>
+      <div class="btn-group">
+        <button id="time-play" class="tool tool-sm" type="button">Play</button>
+        <button id="time-prev" class="tool tool-sm" type="button" aria-label="Step window back" title="Step window back (,)">‹</button>
+        <button id="time-next" class="tool tool-sm" type="button" aria-label="Step window forward" title="Step window forward (.)">›</button>
+        <button id="time-speed" class="tool tool-sm" type="button" title="Playback pacing (Max / 12fps / 4fps)">Max</button>
+        <button id="time-loop" class="tool tool-sm" type="button" aria-label="Loop playback" title="Loop playback" aria-pressed="false">↻</button>
+      </div>
+      <label class="time-opt" title="Scale density colors to selected time window"><input type="checkbox" id="time-contrast"> Scale</label>
     </div>
     <div class="time-row"><span>From</span><b id="time-from-label">–</b></div>
     <input id="time-from" class="time-slider" type="range" min="0" max="0" step="1" value="0" aria-label="Start time">
@@ -50,27 +64,14 @@
       <button class="tool tool-sm" type="button" data-preset="first25">First 25%</button>
       <button class="tool tool-sm" type="button" data-preset="last25">Last 25%</button>
     </div>
+    <div id="time-durations" hidden></div>
     <div id="time-meta" class="note"></div>
   </section>
-  <section>
-    <h2>POINTS PER PIXEL</h2>
-    <div id="legend-bar"></div>
-    <div id="legend-labels"><span id="legend-min">1</span><span id="legend-mid"></span><span id="legend-max"></span></div>
-    <p class="note">Log scale. Same colors on every tile at this zoom, so a bright spot means the same density everywhere.</p>
-  </section>
-  <section>
-    <h2>IN VIEW</h2>
-    <div class="row">Zoom <b id="zoom"></b></div>
-    <div class="row">One pixel <b id="pixel"></b></div>
-    <div class="row">Points on screen <b id="in-view"></b></div>
-    <div class="row">Pixel under the mouse <b id="hover">–</b></div>
-    <div class="row">Tiles on screen <b id="tiles"></b></div>
-    <div class="row">Last tile <b id="latency">–</b></div>
-  </section>
-  <section>
+  <section id="box-section">
     <h2>BOX</h2>
-    <div class="row"><button id="box-tool" class="tool" type="button">Draw a box</button> <b id="box-count"></b></div>
+    <div class="row"><button id="box-tool" class="tool" type="button">Draw a box</button> <span class="val"><b id="box-count"></b><span id="box-ms" class="ms"></span></span></div>
     <div class="row"><span id="box-text" class="note">Drag on the map to count the points inside.</span></div>
+    <div id="box-stats" class="note" hidden></div>
     <label id="export-time-wrap" class="time-opt" hidden><input type="checkbox" id="export-time"> Include timestamps (UTC)</label>
     <div id="box-actions" hidden>
       <a id="export" class="tool" hidden>Export CSV</a>
@@ -79,14 +80,50 @@
     </div>
   </section>
   <section>
+    <h2>IN VIEW</h2>
+    <div class="row">Zoom <b id="zoom"></b></div>
+    <div class="row">One pixel <b id="pixel"></b></div>
+    <div class="row">Points on screen <span class="val"><b id="in-view"></b><span id="in-view-ms" class="ms"></span></span></div>
+    <div class="row">Pixel under the mouse <span class="val"><b id="hover">–</b><span id="hover-ms" class="ms"></span></span></div>
+    <div class="row">Tiles on screen <b id="tiles"></b></div>
+    <div class="row"><span id="latency-label">Last tile</span> <span class="val"><b id="latency">–</b><span id="latency-src" class="ms"></span></span></div>
+  </section>
+  <section>
+    <h2>POINTS PER PIXEL</h2>
+    <div id="legend-bar"></div>
+    <div id="legend-labels"><span id="legend-min">1</span><span id="legend-mid"></span><span id="legend-max"></span></div>
+    <p class="note">Log scale · identical across all tiles at this zoom.</p>
+  </section>
+  <section>
     <h2>TILE REQUESTS</h2>
     <div id="requests"></div>
+  </section>
+  <section id="engine-section">
+    <details id="engine-details">
+      <summary><span>ENGINE</span><span id="engine-summary" class="ms">click to inspect</span></summary>
+      <div id="engine-body">
+        <div class="row">Health / RSS <b id="eng-health">–</b></div>
+        <div class="row">CLOCK cache <b id="eng-cache">–</b></div>
+        <div class="row">Cache hit rate <b id="eng-hit">–</b></div>
+        <div class="row">Block reads / PNGs <b id="eng-io">–</b></div>
+        <div class="row">Inline 304s <b id="eng-304">–</b></div>
+        <div class="row">Workers (api/cnt/exp) <b id="eng-workers">–</b></div>
+        <div class="row">Query <b id="eng-query">–</b></div>
+        <div class="row" id="eng-storage-row" hidden>Storage <b id="eng-storage">–</b></div>
+        <div class="eng-actions">
+          <button id="bench-btn" class="tool tool-sm" type="button">Prove it (warm + 304)</button>
+          <a class="tool tool-sm" href="/metrics" target="_blank" rel="noopener">Metrics</a>
+          <a class="tool tool-sm" href="/healthz" target="_blank" rel="noopener">Healthz</a>
+        </div>
+        <div id="bench-out" class="note mono" hidden></div>
+      </div>
+    </details>
   </section>
 </div>
 
 <button id="panel-toggle" class="panel tool" type="button" aria-expanded="false">Panel</button>
-<div id="help">Drag to pan · scroll or double-click to zoom · Space to play/pause · hover for point counts</div>
-<div id="error" class="panel"></div>
+<div id="help">Drag to pan · scroll to zoom · Space play/pause · , . step · hover for exact counts</div>
+<div id="error" class="panel" role="alert"></div>
 
 <script src="/app.js"></script>
 </body>

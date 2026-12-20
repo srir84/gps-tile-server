@@ -1,13 +1,78 @@
 // app.js: the map page (www/index.html): datasets, double-buffered heat tiles, sparkline brush + play/pause,
-// window-width contrast, hover counts, the box tool, CSV export, and URL hash state (Steps 6-28).
+// box-scoped histograms, Server-Timing diagnostics, live Engine Inspector (/metrics + /healthz), and Morton inspector.
 "use strict";
+if (performance && typeof performance.setResourceTimingBufferSize === "function") {
+  try { performance.setResourceTimingBufferSize(2000); } catch {}
+}
+
 const state = {
-  datasets: [], current: null, time: null, contrast: false, hist: null,
+  datasets: [], current: null, time: null, contrast: false, hist: null, boxHist: null,
   committedQ: "", committedWin: null, committedContrast: false,
 };
 const MAX_LAT = 85.05112877980659; // Web Mercator's edge (DESIGN §9.4)
 const $ = (id) => document.getElementById(id);
 const format = (n) => n.toLocaleString("en-US");
+
+function fmtBytes(b) {
+  if (!Number.isFinite(b) || b < 0) return "–";
+  if (b >= 1024 ** 3) return `${(b / 1024 ** 3).toFixed(2)} GiB`;
+  if (b >= 1024 ** 2) return `${(b / 1024 ** 2).toFixed(1)} MiB`;
+  if (b >= 1024) return `${(b / 1024).toFixed(1)} KiB`;
+  return `${b} B`;
+}
+function fmtMs(ms) {
+  if (!Number.isFinite(ms)) return "";
+  if (ms < 1) return `${ms.toFixed(2)} ms`;
+  if (ms < 10) return `${ms.toFixed(1)} ms`;
+  return `${Math.round(ms)} ms`;
+}
+
+// Parse W3C Server-Timing header emitted by src/server.c (`q;dur=0.41, reads;desc="0", hits;desc="4", ranks;desc="12"`).
+function parseServerTiming(hdr) {
+  if (!hdr) return null;
+  let durMs = null, reads = null, hits = null, ranks = null, isInline = false;
+  for (const part of hdr.split(",")) {
+    const segs = part.trim().split(";").map((s) => s.trim());
+    const name = segs[0];
+    if (!name) continue;
+    let dur = null, desc = null;
+    for (let i = 1; i < segs.length; i++) {
+      if (segs[i].startsWith("dur=")) dur = Number(segs[i].slice(4));
+      else if (segs[i].startsWith("desc=")) desc = segs[i].slice(5).replace(/^"|"$/g, "");
+    }
+    if ((name === "q" || name === "inline") && Number.isFinite(dur)) { durMs = dur; isInline = name === "inline"; }
+    else if (name === "reads" && desc !== null) reads = Number(desc);
+    else if (name === "hits" && desc !== null) hits = Number(desc);
+    else if (name === "ranks" && desc !== null) ranks = Number(desc);
+  }
+  if (durMs === null) return null;
+  return { durMs, reads, hits, ranks, isInline };
+}
+function mergeServerTimings(list) {
+  let durMs = 0, reads = 0, hits = 0, ranks = 0, hasSt = false;
+  for (const st of list) {
+    if (!st) continue;
+    hasSt = true;
+    durMs += st.durMs;
+    if (Number.isFinite(st.reads)) reads += st.reads;
+    if (Number.isFinite(st.hits)) hits += st.hits;
+    if (Number.isFinite(st.ranks)) ranks += st.ranks;
+  }
+  return hasSt ? { durMs, reads, hits, ranks, isInline: false } : null;
+}
+function recordServerTiming(st) {
+  if (!st) return;
+  const el = $("eng-query");
+  if (!el) return;
+  const parts = [fmtMs(st.durMs)];
+  if (st.isInline) parts.push("inline 304");
+  else {
+    if (Number.isFinite(st.reads)) parts.push(`${st.reads} rd`);
+    if (Number.isFinite(st.hits)) parts.push(`${st.hits} hit`);
+    if (Number.isFinite(st.ranks) && st.ranks > 0) parts.push(`${format(st.ranks)} WM rk`);
+  }
+  el.textContent = parts.join(" · ");
+}
 
 const map = L.map("map", { zoomControl: false, minZoom: 0, maxZoom: 24 });
 L.control.zoom({ position: "bottomleft" }).addTo(map);
@@ -71,6 +136,7 @@ function maybeRefreshVersion(ds, resp) {
       invalidateScrub();
       state.current = fresh;
       $("points").textContent = format(fresh.points);
+      updateStorageMeta(fresh);
       initTime(fresh, curHash);
       updateView();
       if (box && boxBounds) countBox(boxBounds);
@@ -95,6 +161,24 @@ function decodeBlobToImage(blob) {
   });
 }
 
+// Detect whether a completed fetch was served from the browser HTTP cache (transferSize === 0, encodedBodySize > 0).
+let resTimingCount = 0;
+function prepResourceTiming(absUrl) {
+  if (++resTimingCount > 1500 && typeof performance.clearResourceTimings === "function") {
+    resTimingCount = 0;
+    performance.clearResourceTimings();
+  }
+  return typeof performance.getEntriesByName === "function" ? performance.getEntriesByName(absUrl).length : 0;
+}
+function wasServedFromBrowserCache(absUrl, t0, prevN) {
+  if (typeof performance.getEntriesByName !== "function") return false;
+  const entries = performance.getEntriesByName(absUrl);
+  if (entries.length === 0) return false;
+  const last = entries[entries.length - 1];
+  if (entries.length <= prevN && last.startTime < t0 - 5) return false;
+  return last.transferSize === 0 && last.encodedBodySize > 0;
+}
+
 // Heat tiles are fetched so the page reads X-Points and can swap decoded images in-place without blanking.
 const Heat = L.GridLayer.extend({
   createTile(coords, done) {
@@ -107,44 +191,76 @@ const Heat = L.GridLayer.extend({
     const path = tilePathFor(ds, coords.z, coords.x, coords.y, qstr);
     tile.dataset.tile = key;
     tile.dataset.q = "";
+    tile.dataset.pendingQ = qstr;
     if ($("show-borders").checked) tile.classList.add("tile-border");
     tile.abort = new AbortController();
+    const absUrl = new URL(path, location.origin).href;
+    const prevResN = prepResourceTiming(absUrl);
     const t0 = performance.now();
     fetch(path, { signal: tile.abort.signal }).then(async (response) => {
       const points = Number(response.headers.get("X-Points") || 0);
+      const st = parseServerTiming(response.headers.get("Server-Timing"));
       const elapsed = performance.now() - t0;
       logRequest(response.status, path, `${format(points)} pts`);
-      if (response.ok) updateLatency(elapsed);
       $("error").style.display = "none";
       if (!response.ok) throw new Error(`${response.status}`);
+      if ($("health-dot").classList.contains("bad")) refreshEngine();
       maybeRefreshVersion(ds, response);
-      const url = URL.createObjectURL(await response.blob());
+      const blob = await response.blob();
+      const fromCache = wasServedFromBrowserCache(absUrl, t0, prevResN);
+      if (fromCache) {
+        updateLatency(elapsed, "Last tile", "cache");
+      } else if (st) {
+        recordServerTiming(st);
+        updateLatency(st.durMs, "Last tile", "srv");
+      } else {
+        updateLatency(elapsed, "Last tile", "");
+      }
+      const url = URL.createObjectURL(blob);
       image.onload = () => {
         URL.revokeObjectURL(url);
-        if (!tile.dataset.q) tile.dataset.q = qstr;
+        if (tile.dataset.pendingQ === qstr) delete tile.dataset.pendingQ;
+        if (tile.firstChild === image && !tile.dataset.q) {
+          tile.dataset.q = qstr;
+          tile.dataset.points = String(points);
+          refreshMortonIfVisible(key);
+        }
         done(null, tile);
+        if (playing || scrub.pending) scheduleScrubFrame();
       };
-      image.onerror = () => { URL.revokeObjectURL(url); done(new Error(`not an image: ${path}`), tile); };
+      image.onerror = () => {
+        URL.revokeObjectURL(url);
+        if (tile.dataset.pendingQ === qstr) delete tile.dataset.pendingQ;
+        done(new Error(`not an image: ${path}`), tile);
+        if (playing || scrub.pending) scheduleScrubFrame();
+      };
       image.src = url;
     }).catch((error) => {
+      if (tile.dataset.pendingQ === qstr) delete tile.dataset.pendingQ;
       if (error.name !== "AbortError" && error instanceof TypeError) {
         logRequest("ERR", path, "failed");
         showError("Tile requests fail: is the server running?");
+        $("health-dot").classList.remove("ok");
+        $("health-dot").classList.add("bad");
+        $("rss-pill").textContent = "offline";
       }
       done(error, tile);
+      if (error.name !== "AbortError" && (playing || scrub.pending)) scheduleScrubFrame();
     });
     return tile;
   },
 });
 let heat = null;
 
-function updateLatency(ms) {
-  const el = $("latency");
+function updateLatency(ms, label = "Last tile", src = "") {
+  const el = $("latency"), lbl = $("latency-label"), srcEl = $("latency-src");
   if (!el || !Number.isFinite(ms)) return;
+  if (lbl) lbl.textContent = label;
   el.textContent = ms < 10 ? `${ms.toFixed(1)} ms` : `${Math.round(ms)} ms`;
+  if (srcEl) srcEl.textContent = src;
 }
 
-// One row of "Tile requests": pure DOM + textContent (strict CSP safe, zero innerHTML).
+// One row of "Tile requests": pure DOM + textContent (strict CSP safe, zero innerHTML, exact text preserved for tests).
 function logRequest(status, path, result) {
   const row = document.createElement("div");
   const sEl = document.createElement("span"), pEl = document.createElement("span"), rEl = document.createElement("span");
@@ -175,7 +291,7 @@ function tilesOnScreen() {
   return keys;
 }
 
-// URL hash persistence (#id/z/lat/lon[?t0=S&t1=S][&contrast=1]): throttled during drag/play, pixel-exact precision.
+// URL hash persistence (#id/z/lat/lon[?t0=S&t1=S][&contrast=1][&box=w,s,e,n]): throttled during drag/play.
 let hashTimer = null, lastHashAt = 0;
 function buildAddress() {
   if (!state.current) return "";
@@ -234,6 +350,20 @@ const lonOfX = (x) => (x / WORLD) * 360 - 180;
 const latOfY = (y) => (Math.atan(Math.sinh(Math.PI * (1 - (2 * y) / WORLD))) * 180) / Math.PI;
 const bboxText = (w, s, e, n) => [w, s, e, n].map((v) => v.toFixed(9)).join(",");
 const unitBox = (x0, y0, x1, y1) => bboxText(lonOfX(x0 + 0.5), latOfY(y1 + 0.5), lonOfX(x1 + 0.5), latOfY(y0 + 0.5));
+
+function boxAreaKm2(bounds) {
+  const clamp = (v) => Math.min(Math.max(v, -MAX_LAT), MAX_LAT);
+  const s = clamp(bounds.getSouth()) * (Math.PI / 180);
+  const n = clamp(bounds.getNorth()) * (Math.PI / 180);
+  const dLon = Math.min(360, Math.abs(bounds.getEast() - bounds.getWest())) * (Math.PI / 180);
+  return 6371.0088 * 6371.0088 * dLon * Math.abs(Math.sin(n) - Math.sin(s));
+}
+function fmtArea(km2) {
+  if (km2 >= 100) return `${format(Math.round(km2))} km²`;
+  if (km2 >= 1) return `${km2.toFixed(1)} km²`;
+  if (km2 >= 0.01) return `${km2.toFixed(2)} km²`;
+  return `${Math.round(km2 * 1e6)} m²`;
+}
 
 function viewBoxes() {
   const z = map.getZoom(), size = 2 ** (24 - z), across = 256 * 2 ** z, b = map.getPixelBounds();
@@ -299,8 +429,10 @@ async function runScrubFrame() {
   const maxOv = effectiveMaxForZoom(z, win, contrastOn, ds);
   const qstr = tileQueryString(z, win, contrastOn, ds, maxOv);
   const tiles = collectCurrentTiles(z);
-  const need = tiles.filter((t) => t.el.dataset.q !== qstr);
+  const need = tiles.filter((t) => t.el.dataset.q !== qstr && t.el.dataset.pendingQ !== qstr);
+  const pendingSame = tiles.filter((t) => t.el.dataset.q !== qstr && t.el.dataset.pendingQ === qstr);
   if (need.length === 0) {
+    if (pendingSame.length > 0) return;
     updateLegend(z, maxOv, ds);
     state.committedQ = qstr;
     state.committedWin = win;
@@ -329,9 +461,16 @@ async function runScrubFrame() {
   }
 
   let committed = false;
+  const checkCache = !playing && !brushDrag;
   try {
-    let totalPts = 0, staleVersion = false;
+    let totalPts = 0, staleVersion = false, lastSt = null, liveCount = 0;
     const fetched = await Promise.all([...byPath.entries()].map(async ([path, els]) => {
+      let absUrl = "", prevResN = 0, ft0 = 0;
+      if (checkCache) {
+        absUrl = new URL(path, location.origin).href;
+        prevResN = prepResourceTiming(absUrl);
+        ft0 = performance.now();
+      }
       const resp = await fetch(path, { signal: ctrl.signal });
       if (!resp.ok) {
         const err = new Error(`${resp.status}`);
@@ -339,10 +478,21 @@ async function runScrubFrame() {
         throw err;
       }
       if (ds.v && !(resp.headers.get("Cache-Control") || "").includes("immutable")) staleVersion = true;
-      totalPts += Number(resp.headers.get("X-Points") || 0);
+      const pts = Number(resp.headers.get("X-Points") || 0);
+      totalPts += pts;
+      const st = checkCache ? parseServerTiming(resp.headers.get("Server-Timing")) : null;
       const blob = await resp.blob();
+      if (checkCache) {
+        const fromCache = wasServedFromBrowserCache(absUrl, ft0, prevResN);
+        if (!fromCache) {
+          liveCount++;
+          if (st) lastSt = st;
+        }
+      } else {
+        liveCount++;
+      }
       const imgs = await Promise.all(els.map(() => decodeBlobToImage(blob)));
-      return { path, els, imgs };
+      return { path, els, imgs, pts };
     }));
 
     if (scrub.activeRun !== myRun || epoch !== scrub.epoch || state.current !== ds || map.getZoom() !== z || ctrl.signal.aborted) return;
@@ -362,6 +512,8 @@ async function runScrubFrame() {
             if (el.firstChild) el.replaceChild(item.imgs[i], el.firstChild);
             else el.append(item.imgs[i]);
             el.dataset.q = qstr;
+            delete el.dataset.pendingQ;
+            el.dataset.points = String(item.pts);
             el.classList.remove("stale");
             el.classList.add("leaflet-tile-loaded");
             el.style.opacity = "";
@@ -373,9 +525,11 @@ async function runScrubFrame() {
         state.committedWin = win;
         state.committedContrast = contrastOn;
         committed = true;
+        refreshMortonIfVisible();
         if (playing) writeAddress(false);
         const now = performance.now();
-        updateLatency(readyMs);
+        updateLatency(readyMs, "Scrub frame", liveCount === 0 ? "cache" : `${fetched.length}t`);
+        if (lastSt && !playing) recordServerTiming(lastSt);
         if ((!playing && !brushDrag) || now - scrub.lastLogAt >= 200) {
           scrub.lastLogAt = now;
           logRequest(200, `/tiles/${ds.id}/${z}/* (${fetched.length})${qstr}`, `${format(totalPts)} pts`);
@@ -406,9 +560,16 @@ async function runScrubFrame() {
   }
 }
 
-// Time filter, sparkline histogram, brush scrubbing, and Play/Pause.
-let timeTimer = null, boxDirty = false, countsDirty = false, playing = false, playWidth = 0, playStep = 1, playRaf = 0;
-let histCtrl = null, histAsked = 0;
+// Time filter, sparkline histogram (viewport + box overlay + hover), brush scrubbing, stepping, and Play/Pause.
+let timeTimer = null, boxDirty = false, countsDirty = false;
+let playing = false, playWidth = 0, playStep = 1, playRaf = 0, playTimer = 0, playLoop = false;
+const PLAY_SPEEDS = [
+  { label: "Max", ms: 0 },
+  { label: "12fps", ms: 83 },
+  { label: "4fps", ms: 250 },
+];
+let playSpeedIdx = 0;
+let histCtrl = null, histAsked = 0, boxHistCtrl = null, boxHistAsked = 0, sparkHoverBin = -1;
 
 function formatUtc(sec) {
   if (!Number.isFinite(sec)) return "–";
@@ -417,6 +578,11 @@ function formatUtc(sec) {
     if (Number.isNaN(d.getTime())) return `${sec}s`;
     return d.toISOString().replace("T", " ").replace(".000Z", "Z");
   } catch { return `${sec}s`; }
+}
+function formatShortUtc(sec, showSec = false) {
+  const s = formatUtc(sec);
+  if (showSec) return s;
+  return s.length >= 16 ? s.slice(0, 16) + "Z" : s;
 }
 function formatStep(step) {
   if (step % 86400 === 0) return `${step / 86400}d`;
@@ -440,20 +606,28 @@ function syncBrush() {
   el.style.left = `${(t.fromIdx / span) * 100}%`;
   el.style.width = `${((t.toIdx - t.fromIdx + 1) / span) * 100}%`;
 }
-function drawSparkline() {
-  const canvas = $("time-spark"), h = state.hist, t = state.time;
-  if (!canvas) return;
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  const cssW = canvas.clientWidth || 232, cssH = canvas.clientHeight || 54;
-  const w = Math.max(1, Math.round(cssW * dpr)), ht = Math.max(1, Math.round(cssH * dpr));
-  if (canvas.width !== w || canvas.height !== ht) { canvas.width = w; canvas.height = ht; }
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return;
-  ctx.clearRect(0, 0, w, ht);
-  if (!h || !t || !h.counts || h.counts.length === 0) return;
+function defaultTimeMeta() {
+  const t = state.time;
+  if (!t) return "";
+  const bits = t.bits ? ` · WM ${t.bits}b` : "";
+  const scale = state.boxHist ? " · peak-scaled" : "";
+  return `${format(t.maxBucket + 1)} bucket${t.maxBucket === 0 ? "" : "s"} · ${formatStep(t.step)} step${bits}${scale}`;
+}
+function syncTimeScope() {
+  const el = $("time-scope");
+  if (!el) return;
+  const hasBox = !!state.boxHist;
+  el.textContent = hasBox ? "BOX + VIEW" : "VIEW";
+  el.classList.toggle("box-scope", hasBox);
+  el.title = hasBox
+    ? "Amber: box temporal shape; Teal: viewport shape (each normalized to its own peak)"
+    : "Temporal distribution for points currently in viewport";
+  if (sparkHoverBin < 0 && state.time) $("time-meta").textContent = defaultTimeMeta();
+}
+function drawHistBars(ctx, h, w, ht, dpr, fillStyle) {
+  if (!h || !h.counts || h.counts.length === 0) return;
   const activeCount = Math.min(h.counts.length, h.active_bins || h.counts.length);
   const totalBuckets = h.max_bucket + 1;
-  // Rate-normalize each bar (count / buckets_in_bin) so a partial last bin never looks artificially low.
   const rates = new Float64Array(activeCount);
   let maxRate = 0;
   for (let i = 0; i < activeCount; i++) {
@@ -465,7 +639,7 @@ function drawSparkline() {
   }
   if (maxRate <= 0) return;
   const padTop = Math.round(4 * dpr), usable = Math.max(1, ht - padTop);
-  ctx.fillStyle = "rgba(79, 209, 181, 0.72)";
+  ctx.fillStyle = fillStyle;
   for (let i = 0; i < activeCount; i++) {
     if (rates[i] <= 0) continue;
     const b0 = i * h.bin_buckets, b1 = Math.min(h.max_bucket, (i + 1) * h.bin_buckets - 1);
@@ -475,29 +649,128 @@ function drawSparkline() {
     ctx.fillRect(x0, ht - bh, Math.max(dpr, x1 - x0 - (x1 - x0 > 2 * dpr ? 0.5 * dpr : 0)), bh);
   }
 }
+function drawSparkline() {
+  const canvas = $("time-spark"), h = state.hist, bh = state.boxHist, t = state.time;
+  if (!canvas) return;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const cssW = canvas.clientWidth || 232, cssH = canvas.clientHeight || 44;
+  const w = Math.max(1, Math.round(cssW * dpr)), ht = Math.max(1, Math.round(cssH * dpr));
+  if (canvas.width !== w || canvas.height !== ht) { canvas.width = w; canvas.height = ht; }
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  ctx.clearRect(0, 0, w, ht);
+  if (!t) return;
+  if (h) drawHistBars(ctx, h, w, ht, dpr, bh ? "rgba(79, 209, 181, 0.28)" : "rgba(79, 209, 181, 0.72)");
+  if (bh) drawHistBars(ctx, bh, w, ht, dpr, "rgba(251, 191, 36, 0.90)");
+  const active = bh || h;
+  if (sparkHoverBin >= 0 && active && sparkHoverBin < (active.active_bins || active.counts.length)) {
+    const totalBuckets = active.max_bucket + 1;
+    const b0 = sparkHoverBin * active.bin_buckets;
+    const b1 = Math.min(active.max_bucket, (sparkHoverBin + 1) * active.bin_buckets - 1);
+    const x0 = (b0 / totalBuckets) * w, x1 = ((b1 + 1) / totalBuckets) * w;
+    ctx.fillStyle = "rgba(255, 255, 255, 0.20)";
+    ctx.fillRect(x0, 0, Math.max(dpr, x1 - x0), ht);
+  }
+}
+function fetchMergedHistogram(boxes, signal) {
+  const id = state.current.id;
+  return Promise.all(boxes.map((bbox) =>
+    fetch(`/api/datasets/${id}/histogram?bbox=${bbox}&bins=128`, { signal }).then(async (r) => {
+      if (!r.ok) throw r.status;
+      const st = parseServerTiming(r.headers.get("Server-Timing"));
+      return { part: await r.json(), st };
+    })
+  )).then((items) => {
+    const merged = { ...items[0].part, counts: items[0].part.counts.slice() };
+    for (let p = 1; p < items.length; p++) {
+      merged.total += items[p].part.total;
+      for (let i = 0; i < merged.counts.length; i++) merged.counts[i] += items[p].part.counts[i] || 0;
+    }
+    const mergedSt = mergeServerTimings(items.map((it) => it.st));
+    if (mergedSt) recordServerTiming(mergedSt);
+    return merged;
+  });
+}
+function updateSparkHoverText() {
+  if (!state.time) return;
+  const active = state.boxHist || state.hist;
+  if (sparkHoverBin < 0 || !active || !active.bin_buckets) {
+    $("time-meta").textContent = defaultTimeMeta();
+    return;
+  }
+  const maxBin = (active.active_bins || active.counts.length) - 1;
+  if (sparkHoverBin > maxBin) {
+    sparkHoverBin = -1;
+    $("time-meta").textContent = defaultTimeMeta();
+    return;
+  }
+  const b0 = sparkHoverBin * active.bin_buckets, b1 = Math.min(active.max_bucket, (sparkHoverBin + 1) * active.bin_buckets - 1);
+  const t0 = active.t_epoch + b0 * active.t_step;
+  const t1 = active.t_epoch + (b1 + 1) * active.t_step;
+  const showSec = active.bin_buckets * active.t_step < 60;
+  const tag = state.boxHist ? " in box" : "";
+  $("time-meta").textContent = `${format(active.counts[sparkHoverBin] || 0)} pts${tag} · ${formatShortUtc(t0, showSec)} – ${formatShortUtc(t1, showSec)}`;
+}
 function loadHistogram() {
   if (histCtrl) { histCtrl.abort(); histCtrl = null; }
   if (!state.current || !state.time) { state.hist = null; drawSparkline(); return; }
-  const boxes = viewBoxes(), id = state.current.id, ask = ++histAsked;
+  const boxes = viewBoxes(), ask = ++histAsked;
   if (boxes.length === 0) { state.hist = null; drawSparkline(); return; }
   const ctrl = new AbortController();
   histCtrl = ctrl;
-  Promise.all(boxes.map((bbox) =>
-    fetch(`/api/datasets/${id}/histogram?bbox=${bbox}&bins=128`, { signal: ctrl.signal })
-      .then((r) => (r.ok ? r.json() : Promise.reject(r.status)))
-  )).then((parts) => {
+  fetchMergedHistogram(boxes, ctrl.signal).then((merged) => {
     if (ask !== histAsked) return;
-    const merged = { ...parts[0], counts: parts[0].counts.slice() };
-    for (let p = 1; p < parts.length; p++) {
-      merged.total += parts[p].total;
-      for (let i = 0; i < merged.counts.length; i++) merged.counts[i] += parts[p].counts[i] || 0;
-    }
     state.hist = merged;
+    if (sparkHoverBin >= 0) updateSparkHoverText();
     drawSparkline();
   }).catch((e) => {
     if (e && e.name === "AbortError") return;
-    if (ask === histAsked) { state.hist = null; drawSparkline(); }
+    if (ask === histAsked) { state.hist = null; if (sparkHoverBin >= 0) updateSparkHoverText(); drawSparkline(); }
   });
+}
+function loadBoxHistogram(boxes) {
+  if (boxHistCtrl) { boxHistCtrl.abort(); boxHistCtrl = null; }
+  if (!state.current || !state.time || !boxes || boxes.length === 0) {
+    state.boxHist = null;
+    syncTimeScope();
+    if (sparkHoverBin >= 0) updateSparkHoverText();
+    drawSparkline();
+    return;
+  }
+  const ask = ++boxHistAsked, ctrl = new AbortController();
+  boxHistCtrl = ctrl;
+  fetchMergedHistogram(boxes, ctrl.signal).then((merged) => {
+    if (ask !== boxHistAsked) return;
+    state.boxHist = merged;
+    syncTimeScope();
+    if (sparkHoverBin >= 0) updateSparkHoverText();
+    drawSparkline();
+  }).catch((e) => {
+    if (e && e.name === "AbortError") return;
+    if (ask === boxHistAsked) { state.boxHist = null; syncTimeScope(); if (sparkHoverBin >= 0) updateSparkHoverText(); drawSparkline(); }
+  });
+}
+
+function buildDurationPresets(t) {
+  const host = $("time-durations");
+  if (!host) return;
+  host.replaceChildren();
+  if (!t || t.maxBucket === 0 || t.step <= 0) { host.hidden = true; return; }
+  const spanSec = (t.maxBucket + 1) * t.step;
+  const candidates = [
+    ["1h", 3600], ["6h", 21600], ["1d", 86400], ["7d", 604800], ["14d", 1209600], ["1y", 31536000], ["10y", 315360000],
+  ];
+  const picks = candidates.filter(([, sec]) => sec >= t.step && sec % t.step === 0 && sec * 2 <= spanSec).slice(-3);
+  if (picks.length === 0) { host.hidden = true; return; }
+  for (const [label, sec] of picks) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "tool tool-sm";
+    b.dataset.dur = String(sec);
+    b.textContent = label;
+    host.append(b);
+  }
+  host.hidden = false;
 }
 
 function syncTimeUI() {
@@ -512,6 +785,13 @@ function syncTimeUI() {
   $("time-play").textContent = playing ? "Pause" : "Play";
   $("time-play").classList.toggle("on", playing);
   $("time-play").disabled = t.maxBucket === 0;
+  $("time-prev").disabled = t.maxBucket === 0 || t.fromIdx === 0;
+  $("time-next").disabled = t.maxBucket === 0 || t.toIdx >= t.maxBucket;
+  $("time-speed").disabled = t.maxBucket === 0;
+  $("time-speed").textContent = PLAY_SPEEDS[playSpeedIdx].label;
+  $("time-loop").disabled = t.maxBucket === 0;
+  $("time-loop").classList.toggle("on", playLoop);
+  $("time-loop").setAttribute("aria-pressed", String(playLoop));
   $("time-contrast").checked = state.contrast;
   $("time-contrast").disabled = t.maxBucket === 0;
   syncBrush();
@@ -532,7 +812,7 @@ function applyTimeFilter(immediateHash = true) {
   const changed = state.time.fromIdx !== state.time.appliedFrom || state.time.toIdx !== state.time.appliedTo ||
     state.contrast !== state.time.appliedContrast;
   if (!changed && !countsDirty) {
-    if (boxDirty && box && boxBounds) countBox(boxBounds);
+    if (boxDirty && box && boxBounds) countBox(boxBounds, false);
     return;
   }
   state.time.appliedFrom = state.time.fromIdx;
@@ -541,7 +821,7 @@ function applyTimeFilter(immediateHash = true) {
   if (changed) scheduleScrubFrame();
   countView();
   askHover();
-  if (box && boxBounds) countBox(boxBounds);
+  if (box && boxBounds) countBox(boxBounds, false);
   writeAddress(immediateHash);
 }
 function invalidateCounts() {
@@ -559,6 +839,9 @@ function invalidateCounts() {
     $("export-time-wrap").hidden = true;
     syncBoxActions();
     $("box-count").textContent = "…";
+    $("box-ms").textContent = "";
+    $("box-stats").hidden = true;
+    $("box-stats").textContent = "";
   }
 }
 function scheduleTimeFilter() {
@@ -574,7 +857,7 @@ function scheduleTimeFilter() {
     state.time.appliedContrast = state.contrast;
     countView();
     askHover();
-    if (box && boxBounds) countBox(boxBounds);
+    if (box && boxBounds) countBox(boxBounds, false);
     writeAddress(false);
   }, 150);
 }
@@ -583,21 +866,28 @@ function stopPlay(refresh = true) {
   playing = false;
   cancelAnimationFrame(playRaf);
   playRaf = 0;
+  clearTimeout(playTimer);
+  playTimer = 0;
   syncTimeUI();
   if (refresh && state.current) {
     countView();
     askHover();
-    if (box && boxBounds) countBox(boxBounds);
+    if (box && boxBounds) countBox(boxBounds, false);
     writeAddress(true);
   }
 }
 function advancePlayWindow() {
   const t = state.time;
   if (!playing || !t) return;
-  if (t.toIdx >= t.maxBucket) { stopPlay(true); return; }
-  const nextTo = Math.min(t.maxBucket, t.toIdx + playStep);
-  t.toIdx = nextTo;
-  t.fromIdx = Math.max(0, nextTo - playWidth);
+  if (t.toIdx >= t.maxBucket) {
+    if (!playLoop) { stopPlay(true); return; }
+    t.fromIdx = 0;
+    t.toIdx = Math.min(t.maxBucket, playWidth);
+  } else {
+    const nextTo = Math.min(t.maxBucket, t.toIdx + playStep);
+    t.toIdx = nextTo;
+    t.fromIdx = Math.max(0, nextTo - playWidth);
+  }
   t.appliedFrom = t.fromIdx;
   t.appliedTo = t.toIdx;
   invalidateCounts();
@@ -611,6 +901,7 @@ function startPlay() {
   timeTimer = null;
   invalidateCounts();
   $("in-view").textContent = "…";
+  $("in-view-ms").textContent = "";
   playing = true;
   if (t.fromIdx === 0 && t.toIdx === t.maxBucket) {
     playWidth = t.maxBucket >= 12 ? Math.max(1, Math.round(t.maxBucket / 12)) : 0;
@@ -628,23 +919,51 @@ function startPlay() {
 }
 function onPlayFrameCommitted(alreadyOnVsync = true) {
   if (!playing || !state.time) return;
-  if (state.time.toIdx >= state.time.maxBucket) { stopPlay(true); return; }
+  if (state.time.toIdx >= state.time.maxBucket && !playLoop) { stopPlay(true); return; }
   cancelAnimationFrame(playRaf);
   playRaf = 0;
-  if (alreadyOnVsync) {
-    // Already aligned to the vsync that just swapped: start preparing the next frame immediately for true 60 fps!
+  clearTimeout(playTimer);
+  playTimer = 0;
+  const paceMs = PLAY_SPEEDS[playSpeedIdx].ms;
+  if (paceMs > 0) {
+    playTimer = setTimeout(() => { playTimer = 0; advancePlayWindow(); }, paceMs);
+  } else if (alreadyOnVsync) {
     advancePlayWindow();
   } else {
     playRaf = requestAnimationFrame(() => { playRaf = 0; advancePlayWindow(); });
   }
 }
+function stepWindow(dir) {
+  const t = state.time;
+  if (!t || t.maxBucket === 0) return;
+  stopPlay(false);
+  const w = t.toIdx - t.fromIdx;
+  const delta = Math.max(1, Math.round((w + 1) / 4)) * dir;
+  if (w >= t.maxBucket) {
+    const nw = Math.max(0, Math.round(t.maxBucket / 12));
+    t.fromIdx = dir > 0 ? 0 : Math.max(0, t.maxBucket - nw);
+    t.toIdx = Math.min(t.maxBucket, t.fromIdx + nw);
+  } else {
+    const lo = Math.min(Math.max(0, t.fromIdx + delta), t.maxBucket - w);
+    t.fromIdx = lo;
+    t.toIdx = lo + w;
+  }
+  applyTimeFilter(true);
+}
 
 function initTime(dataset, hashTime = null) {
   stopPlay(false);
   brushDrag = null;
+  sparkHoverBin = -1;
   clearTimeout(timeTimer);
   timeTimer = null;
+  if (histCtrl) { histCtrl.abort(); histCtrl = null; }
+  if (boxHistCtrl) { boxHistCtrl.abort(); boxHistCtrl = null; }
+  histAsked++;
+  boxHistAsked++;
   state.hist = null;
+  state.boxHist = null;
+  syncTimeScope();
   if (!dataset.time) {
     state.time = null;
     state.contrast = false;
@@ -656,7 +975,6 @@ function initTime(dataset, hashTime = null) {
   let fromIdx = 0, toIdx = maxBucket;
   let contrastOn = !!(hashTime && hashTime.contrast && maxBucket > 0);
   if (hashTime && hashTime.hasWindow && maxBucket > 0) {
-    // Apply exact server bucket rule: lo = ceil((t0 - min)/step), hi = floor((t1 - min)/step).
     const lo = hashTime.t0 <= min ? 0 : Math.ceil((hashTime.t0 - min) / step);
     const hi = Math.min(Math.floor((hashTime.t1 - min) / step), maxBucket);
     if (lo >= 0 && hi >= 0 && lo <= hi && lo <= maxBucket) { fromIdx = lo; toIdx = hi; }
@@ -671,7 +989,9 @@ function initTime(dataset, hashTime = null) {
   $("time-from").disabled = maxBucket === 0;
   $("time-to").disabled = maxBucket === 0;
   for (const btn of $("time-presets").children) btn.disabled = maxBucket === 0;
-  $("time-meta").textContent = `${format(maxBucket + 1)} bucket${maxBucket === 0 ? "" : "s"} · ${formatStep(step)} step`;
+  buildDurationPresets(state.time);
+  $("time-meta").textContent = defaultTimeMeta();
+  syncTimeScope();
   $("time-section").hidden = false;
   syncTimeUI();
   drawSparkline();
@@ -682,7 +1002,7 @@ function clampBucket(value) {
   return Math.min(Math.max(n, 0), state.time.maxBucket);
 }
 
-// Sparkline pointer brush (create new brush or drag existing window preserving width).
+// Sparkline pointer brush + hover bin readout.
 let brushDrag = null;
 function sparkBucketAt(clientX) {
   const rect = $("time-spark-wrap").getBoundingClientRect();
@@ -708,20 +1028,38 @@ $("time-spark-wrap").addEventListener("pointerdown", (e) => {
 });
 $("time-spark-wrap").addEventListener("pointermove", (e) => {
   const t = state.time;
-  if (!brushDrag || !t) return;
+  if (!t) return;
   const b = sparkBucketAt(e.clientX);
-  if (brushDrag.mode === "move") {
-    const lo = Math.min(Math.max(b - brushDrag.offset, 0), t.maxBucket - brushDrag.width);
-    if (lo === t.fromIdx && lo + brushDrag.width === t.toIdx) return;
-    t.fromIdx = lo;
-    t.toIdx = lo + brushDrag.width;
-  } else {
-    const lo = Math.min(brushDrag.anchor, b), hi = Math.max(brushDrag.anchor, b);
-    if (lo === t.fromIdx && hi === t.toIdx) return;
-    t.fromIdx = lo;
-    t.toIdx = hi;
+  if (brushDrag) {
+    if (brushDrag.mode === "move") {
+      const lo = Math.min(Math.max(b - brushDrag.offset, 0), t.maxBucket - brushDrag.width);
+      if (lo === t.fromIdx && lo + brushDrag.width === t.toIdx) return;
+      t.fromIdx = lo;
+      t.toIdx = lo + brushDrag.width;
+    } else {
+      const lo = Math.min(brushDrag.anchor, b), hi = Math.max(brushDrag.anchor, b);
+      if (lo === t.fromIdx && hi === t.toIdx) return;
+      t.fromIdx = lo;
+      t.toIdx = hi;
+    }
+    scheduleTimeFilter();
+    return;
   }
-  scheduleTimeFilter();
+  const active = state.boxHist || state.hist;
+  if (!active || !active.bin_buckets) return;
+  const idx = Math.min((active.active_bins || active.counts.length) - 1, Math.floor(b / active.bin_buckets));
+  if (idx !== sparkHoverBin) {
+    sparkHoverBin = idx;
+    updateSparkHoverText();
+    drawSparkline();
+  }
+});
+$("time-spark-wrap").addEventListener("pointerleave", () => {
+  if (sparkHoverBin >= 0) {
+    sparkHoverBin = -1;
+    $("time-meta").textContent = defaultTimeMeta();
+    drawSparkline();
+  }
 });
 function endBrushDrag(e) {
   if (!brushDrag) return;
@@ -733,6 +1071,16 @@ $("time-spark-wrap").addEventListener("pointerup", endBrushDrag);
 $("time-spark-wrap").addEventListener("pointercancel", endBrushDrag);
 
 $("time-play").addEventListener("click", () => { if (playing) stopPlay(); else startPlay(); });
+$("time-prev").addEventListener("click", () => stepWindow(-1));
+$("time-next").addEventListener("click", () => stepWindow(1));
+$("time-speed").addEventListener("click", () => {
+  playSpeedIdx = (playSpeedIdx + 1) % PLAY_SPEEDS.length;
+  syncTimeUI();
+});
+$("time-loop").addEventListener("click", () => {
+  playLoop = !playLoop;
+  syncTimeUI();
+});
 $("time-contrast").addEventListener("change", (e) => {
   state.contrast = !!e.target.checked;
   applyTimeFilter(true);
@@ -780,13 +1128,42 @@ $("time-presets").addEventListener("click", (e) => {
   else if (preset === "last25") { state.time.fromIdx = Math.ceil((max * 3) / 4); state.time.toIdx = max; }
   applyTimeFilter(true);
 });
+$("time-durations").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-dur]");
+  if (!btn || !state.time || state.time.maxBucket === 0) return;
+  stopPlay(false);
+  const t = state.time, durSec = Number(btn.dataset.dur);
+  const w = Math.max(0, Math.min(t.maxBucket, Math.round(durSec / t.step) - 1));
+  const lo = Math.min(t.fromIdx, t.maxBucket - w);
+  t.fromIdx = Math.max(0, lo);
+  t.toIdx = Math.min(t.maxBucket, t.fromIdx + w);
+  applyTimeFilter(true);
+});
 
-// Count helpers with independent AbortControllers per slot (view, hover, box) so stale counts cancel cleanly.
+// Count helpers returning exact count + merged Server-Timing, with independent AbortControllers per slot.
 function countBoxes(boxes, tq = timeQuery("&"), signal = undefined) {
   const id = state.current.id;
   return Promise.all(boxes.map((bbox) => fetch(`/api/datasets/${id}/count?bbox=${bbox}${tq}`, { signal })
-    .then((r) => (r.ok ? r.json() : Promise.reject(r.status))).then((answer) => answer.count)))
-    .then((counts) => counts.reduce((a, b) => a + b, 0));
+    .then(async (r) => {
+      if (!r.ok) throw r.status;
+      const st = parseServerTiming(r.headers.get("Server-Timing"));
+      const answer = await r.json();
+      return { count: answer.count, st };
+    }))).then((items) => {
+      let count = 0, durMs = 0, reads = 0, hits = 0, ranks = 0, hasSt = false;
+      for (const it of items) {
+        count += it.count;
+        if (it.st) {
+          hasSt = true;
+          durMs += it.st.durMs;
+          if (Number.isFinite(it.st.reads)) reads += it.st.reads;
+          if (Number.isFinite(it.st.hits)) hits += it.st.hits;
+          if (Number.isFinite(it.st.ranks)) ranks += it.st.ranks;
+        }
+      }
+      const st = hasSt ? { durMs, reads, hits, ranks, isInline: false } : null;
+      return { count, st };
+    });
 }
 
 let viewAsked = 0, viewCtrl = null;
@@ -796,10 +1173,15 @@ function countView() {
   const ask = ++viewAsked, ctrl = new AbortController();
   viewCtrl = ctrl;
   countBoxes(viewBoxes(), timeQuery("&"), ctrl.signal)
-    .then((n) => { if (ask === viewAsked) $("in-view").textContent = format(n); })
+    .then(({ count, st }) => {
+      if (ask !== viewAsked) return;
+      $("in-view").textContent = format(count);
+      $("in-view-ms").textContent = st ? fmtMs(st.durMs) : "";
+      if (st) recordServerTiming(st);
+    })
     .catch((e) => {
       if (e && e.name === "AbortError") return;
-      if (ask === viewAsked) $("in-view").textContent = "–";
+      if (ask === viewAsked) { $("in-view").textContent = "–"; $("in-view-ms").textContent = ""; }
     });
 }
 
@@ -816,6 +1198,7 @@ function forgetHover() {
   if (hoverCtrl) { hoverCtrl.abort(); hoverCtrl = null; }
   hoverAsked++;
   $("hover").textContent = "–";
+  $("hover-ms").textContent = "";
 }
 function askHover() {
   forgetHover();
@@ -826,10 +1209,15 @@ function askHover() {
     const ctrl = new AbortController();
     hoverCtrl = ctrl;
     countBoxes([bbox], timeQuery("&"), ctrl.signal)
-      .then((n) => { if (ask === hoverAsked) $("hover").textContent = `${format(n)} point${n === 1 ? "" : "s"}`; })
+      .then(({ count, st }) => {
+        if (ask !== hoverAsked) return;
+        $("hover").textContent = `${format(count)} point${count === 1 ? "" : "s"}`;
+        $("hover-ms").textContent = st ? fmtMs(st.durMs) : "";
+        if (st) recordServerTiming(st);
+      })
       .catch((e) => {
         if (e && e.name === "AbortError") return;
-        if (ask === hoverAsked) $("hover").textContent = "–";
+        if (ask === hoverAsked) { $("hover").textContent = "–"; $("hover-ms").textContent = ""; }
       });
   }, 100);
 }
@@ -839,9 +1227,9 @@ map.on("mouseout", () => { mouseAt = null; forgetHover(); });
 map.on("movestart", () => { moving = true; invalidateScrub(); forgetHover(); });
 map.on("moveend", () => { moving = false; if (switching) return; updateView(); scheduleScrubFrame(); askHover(); });
 
-// Box tool & CSV export.
-let drawing = false, corner = null, box = null, boxBounds = null, pressedAt = null;
-let boxAsked = 0, boxCtrl = null, lastExport = null, copyTimer = null;
+// Box tool, live drag preview count, box-scoped histogram overlay, and CSV export.
+let drawing = false, corner = null, box = null, boxBounds = null, pressedAt = null, justDrewBox = false;
+let boxAsked = 0, boxCtrl = null, dragCtrl = null, lastDragCountAt = 0, lastExport = null;
 function syncBoxActions() {
   $("box-actions").hidden = $("export").hidden && $("box-copy").hidden && $("box-clear").hidden;
 }
@@ -854,14 +1242,28 @@ function setDrawing(on) {
 }
 function clearBox(updateHash = false) {
   if (boxCtrl) { boxCtrl.abort(); boxCtrl = null; }
-  clearTimeout(copyTimer);
+  if (dragCtrl) { dragCtrl.abort(); dragCtrl = null; }
+  if (boxHistCtrl) { boxHistCtrl.abort(); boxHistCtrl = null; }
+  clearTimeout($("box-copy")._copyTimer);
+  lastDragCountAt = 0;
   boxAsked++;
+  boxHistAsked++;
   boxDirty = false;
   lastExport = null;
+  state.boxHist = null;
+  if (sparkHoverBin >= 0) {
+    sparkHoverBin = -1;
+    if (state.time) $("time-meta").textContent = defaultTimeMeta();
+  }
+  syncTimeScope();
+  drawSparkline();
   if (box) map.removeLayer(box);
   box = null;
   boxBounds = null;
   $("box-count").textContent = "";
+  $("box-ms").textContent = "";
+  $("box-stats").hidden = true;
+  $("box-stats").textContent = "";
   $("export").hidden = true;
   $("box-copy").hidden = true;
   $("box-copy").textContent = "Copy API";
@@ -876,14 +1278,21 @@ $("box-clear").addEventListener("click", () => clearBox(true));
 function stopDrawing() { if (corner) clearBox(true); setDrawing(false); }
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && drawing) { stopDrawing(); return; }
-  if ((e.code === "Space" || e.key === " ") && !e.metaKey && !e.ctrlKey && !e.altKey) {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  const tag = document.activeElement && document.activeElement.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || tag === "BUTTON" || tag === "A" || tag === "SUMMARY") return;
+  if (e.code === "Space" || e.key === " ") {
     if (e.repeat) return;
-    const tag = document.activeElement && document.activeElement.tagName;
-    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || tag === "BUTTON" || tag === "A") return;
     if (state.time && state.time.maxBucket > 0) {
       e.preventDefault();
       if (playing) stopPlay(); else startPlay();
     }
+  } else if (e.key === "," && state.time && state.time.maxBucket > 0) {
+    e.preventDefault();
+    stepWindow(-1);
+  } else if (e.key === "." && state.time && state.time.maxBucket > 0) {
+    e.preventDefault();
+    stepWindow(1);
   }
 });
 window.addEventListener("blur", () => { if (drawing) stopDrawing(); });
@@ -895,18 +1304,45 @@ map.on("mousedown", (event) => {
   pressedAt = event.containerPoint;
   box = L.rectangle(L.latLngBounds(corner, corner), { color: "#4fd1b5", weight: 1, fillOpacity: 0.08, interactive: false }).addTo(map);
 });
-window.addEventListener("mousemove", (e) => { if (drawing && corner) box.setBounds(L.latLngBounds(corner, map.mouseEventToLatLng(e))); });
+window.addEventListener("mousemove", (e) => {
+  if (!drawing || !corner) return;
+  if ((e.buttons & 1) === 0) { stopDrawing(); return; }
+  const b = L.latLngBounds(corner, map.mouseEventToLatLng(e));
+  box.setBounds(b);
+  const now = performance.now();
+  if (now - lastDragCountAt >= 140 && state.current) {
+    lastDragCountAt = now;
+    const boxes = boxesOf(b);
+    if (boxes.length === 0) {
+      if (dragCtrl) { dragCtrl.abort(); dragCtrl = null; }
+      $("box-count").textContent = "";
+      $("box-ms").textContent = "";
+    } else {
+      if (dragCtrl) dragCtrl.abort();
+      const ctrl = new AbortController();
+      dragCtrl = ctrl;
+      countBoxes(boxes, timeQuery("&"), ctrl.signal).then(({ count, st }) => {
+        if (!drawing || dragCtrl !== ctrl) return;
+        $("box-count").textContent = `${format(count)} point${count === 1 ? "" : "s"}`;
+        $("box-ms").textContent = st ? fmtMs(st.durMs) : "";
+      }).catch(() => {}).finally(() => { if (dragCtrl === ctrl) dragCtrl = null; });
+    }
+  }
+});
 window.addEventListener("mouseup", (e) => {
   if (!drawing || !corner) return;
+  if (dragCtrl) { dragCtrl.abort(); dragCtrl = null; }
   if (map.mouseEventToContainerPoint(e).distanceTo(pressedAt) < 3) { clearBox(true); corner = null; return; }
   const bounds = L.latLngBounds(corner, map.mouseEventToLatLng(e));
+  justDrewBox = true;
+  setTimeout(() => { justDrewBox = false; }, 0);
   setDrawing(false);
   box.setBounds(bounds);
   boxBounds = bounds;
-  countBox(bounds);
+  countBox(bounds, true);
   writeAddress(true);
 });
-function countBox(bounds) {
+function countBox(bounds, refreshHist = true) {
   if (boxCtrl) { boxCtrl.abort(); boxCtrl = null; }
   const boxes = boxesOf(bounds), ask = ++boxAsked, id = state.current.id, tq = timeQuery("&");
   const ctrl = new AbortController();
@@ -921,15 +1357,36 @@ function countBox(bounds) {
   $("box-text").textContent = boxes.length === 0 ? "The box is outside the map."
     : boxes.map((b) => `Box ${b.split(",").map((v) => Number(v).toFixed(4)).join(", ")}`).join(" + ");
   $("box-count").textContent = "…";
+  $("box-ms").textContent = "";
+  if (refreshHist && state.time) loadBoxHistogram(boxes);
   countBoxes(boxes, tq, ctrl.signal)
-    .then((n) => {
+    .then(({ count, st }) => {
       if (ask !== boxAsked) return;
-      $("box-count").textContent = `${format(n)} point${n === 1 ? "" : "s"}`;
-      exportLink(id, boxes, n, tq);
+      $("box-count").textContent = `${format(count)} point${count === 1 ? "" : "s"}`;
+      $("box-ms").textContent = st ? fmtMs(st.durMs) : "";
+      if (st) recordServerTiming(st);
+      const km2 = boxAreaKm2(bounds);
+      if (km2 > 0) {
+        const dens = count / km2;
+        const densStr = dens >= 100 ? format(Math.round(dens)) : dens >= 1 ? dens.toFixed(1) : dens.toFixed(2);
+        const pct = state.current && state.current.points > 0 ? ` · ${((count / state.current.points) * 100).toFixed(count * 1000 < state.current.points ? 2 : 1)}%` : "";
+        $("box-stats").textContent = `${fmtArea(km2)} · ${densStr} pts/km²${pct}`;
+        $("box-stats").hidden = false;
+      } else {
+        $("box-stats").hidden = true;
+      }
+      exportLink(id, boxes, count, tq);
     })
     .catch((status) => {
       if (status && status.name === "AbortError") return;
-      if (ask === boxAsked) { $("export").hidden = true; $("box-copy").hidden = true; syncBoxActions(); $("box-count").textContent = `error ${status}`; }
+      if (ask === boxAsked) {
+        $("export").hidden = true;
+        $("box-copy").hidden = true;
+        $("box-stats").hidden = true;
+        $("box-stats").textContent = "";
+        syncBoxActions();
+        $("box-count").textContent = `error ${status}`;
+      }
     });
 }
 
@@ -954,7 +1411,8 @@ function exportLink(id, boxes, n, tq) {
   link.href = exportHref(id, boxes[0], rows, tq);
   link.textContent = n > rows ? `Export CSV (the first ${format(rows)} of ${format(n)} points, in file order)`
     : `Export CSV (${format(n)} row${n === 1 ? "" : "s"})`;
-  link.title = n > rows ? "At most 1,000,000 rows, in the file's order: the box's north-west part comes first. Draw smaller boxes for the rest." : "";
+  link.title = n > rows ? "At most 1,000,000 rows, in Morton Z-order: the box's north-west part comes first. Draw smaller boxes for the rest."
+    : "Streams chunked CSV in Morton Z-order (NW-first).";
 }
 $("export-time").addEventListener("change", () => {
   if (!lastExport || lastExport.boxes.length !== 1 || lastExport.n === 0) return;
@@ -975,38 +1433,314 @@ function fallbackCopy(text) {
   ta.remove();
   return ok;
 }
+function copyWithFeedback(btn, text, origLabel) {
+  const flash = (label) => {
+    clearTimeout(btn._copyTimer);
+    btn.textContent = label;
+    btn._copyTimer = setTimeout(() => { btn.textContent = origLabel; }, 1500);
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(
+      () => flash("Copied!"),
+      () => flash(fallbackCopy(text) ? "Copied!" : "Copy failed")
+    );
+  } else {
+    flash(fallbackCopy(text) ? "Copied!" : "Copy failed");
+  }
+}
 $("box-copy").addEventListener("click", () => {
   const path = $("box-copy").dataset.url;
   if (!path) return;
-  const full = new URL(path, location.origin).href;
-  const flash = (label) => {
-    clearTimeout(copyTimer);
-    $("box-copy").textContent = label;
-    copyTimer = setTimeout(() => { $("box-copy").textContent = "Copy API"; }, 1500);
+  copyWithFeedback($("box-copy"), new URL(path, location.origin).href, "Copy API");
+});
+$("copy-link").addEventListener("click", () => {
+  writeAddress(true);
+  copyWithFeedback($("copy-link"), location.href, "Copy link");
+});
+$("fit-view").addEventListener("click", () => {
+  const d = state.current;
+  if (!d) return;
+  if (d.view) map.fitBounds([[d.view[1], d.view[0]], [d.view[3], d.view[2]]], { animate: false });
+  else map.setView([0, 0], 1, { animate: false });
+});
+
+// ---- Live Engine Inspector (/metrics + /healthz), "Prove it" warm+304 benchmark, and Morton Z-order inspector ----
+function parsePromMetrics(text) {
+  const out = {
+    rss: null, version: "", cacheUsed: 0, cacheCap: 0, cacheEntries: 0, cacheHits: 0, cacheMisses: 0,
+    chunkReads: 0, pngEncodes: 0, inline304: 0, conns: 0,
+    wApi: 0, wCnt: 0, wExp: 0, qApi: 0, qCnt: 0, qExp: 0, corrupt: 0, mutated: 0,
   };
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(full).then(
-      () => flash("Copied!"),
-      () => flash(fallbackCopy(full) ? "Copied!" : "Copy failed")
-    );
+  for (const raw of text.split("\n")) {
+    const ln = raw.trim();
+    if (!ln || ln[0] === "#") continue;
+    const sp = ln.lastIndexOf(" ");
+    if (sp < 0) continue;
+    const k = ln.slice(0, sp), v = Number(ln.slice(sp + 1));
+    if (!Number.isFinite(v)) continue;
+    if (k === "gpstiles_process_resident_bytes") out.rss = v;
+    else if (k.startsWith("gpstiles_build_info{")) {
+      const m = k.match(/version="([^"]+)"/);
+      if (m) out.version = m[1];
+    } else if (k === "gpstiles_cache_used_bytes") out.cacheUsed = v;
+    else if (k === "gpstiles_cache_capacity_bytes") out.cacheCap = v;
+    else if (k === "gpstiles_cache_entries") out.cacheEntries = v;
+    else if (k === "gpstiles_cache_hits_total") out.cacheHits = v;
+    else if (k === "gpstiles_cache_misses_total") out.cacheMisses = v;
+    else if (k === "gpstiles_chunk_reads_total") out.chunkReads = v;
+    else if (k === "gpstiles_png_encodes_total") out.pngEncodes = v;
+    else if (k === "gpstiles_tile_304_inline_total") out.inline304 = v;
+    else if (k === "gpstiles_connections_active") out.conns = v;
+    else if (k === 'gpstiles_workers_busy{pool="api"}') out.wApi = v;
+    else if (k === 'gpstiles_workers_busy{pool="count"}') out.wCnt = v;
+    else if (k === 'gpstiles_workers_busy{pool="export"}') out.wExp = v;
+    else if (k === 'gpstiles_queue_depth{queue="api"}') out.qApi = v;
+    else if (k === 'gpstiles_queue_depth{queue="count"}') out.qCnt = v;
+    else if (k === 'gpstiles_queue_depth{queue="export"}') out.qExp = v;
+    else if (k.startsWith("gpstiles_dataset_corrupt{")) out.corrupt += v;
+    else if (k.startsWith("gpstiles_dataset_mutated{")) out.mutated += v;
+  }
+  return out;
+}
+
+let engineTimer = null, engineInflight = false, engineReady = false;
+function fetchMetricsSnapshot(signal = undefined) {
+  return fetch("/metrics", { cache: "no-store", signal })
+    .then((r) => (r.ok ? r.text() : Promise.reject(r.status)))
+    .then(parsePromMetrics);
+}
+function applyEngineStats(hz, m) {
+  const ok = hz && hz.status === "ok" && m.corrupt === 0 && m.mutated === 0;
+  const dot = $("health-dot");
+  dot.classList.toggle("ok", ok);
+  dot.classList.toggle("bad", !ok);
+  const hasRss = Number.isFinite(m.rss) && m.rss > 0;
+  const hasV1 = state.datasets.some((d) => d.format !== 2);
+  const rssTxt = hasRss ? fmtBytes(m.rss) : (ok ? "ok" : "degraded");
+  $("rss-pill").textContent = ok ? (hasRss ? `${rssTxt} RAM` : "ok") : "degraded";
+  $("engine-pill").title = hasV1
+    ? "Toggle live Engine Inspector (RSS includes v1 .gpt mmap pages; auto-refreshes when open)"
+    : "Toggle live Engine Inspector (pure pread heap + CLOCK cache RSS; auto-refreshes when open)";
+  const totCache = m.cacheHits + m.cacheMisses;
+  const hitPct = totCache > 0 ? `${((m.cacheHits / totCache) * 100).toFixed(1)}%` : "–";
+  $("engine-summary").textContent = `${ok ? "ok" : "degraded"} · ${rssTxt}${totCache > 0 ? ` · ${hitPct} hit` : ""}`;
+  const ver = m.version ? `v${m.version} · ` : "";
+  $("eng-health").textContent = `${ver}${ok ? "ok" : "degraded"} · ${rssTxt}`;
+  $("eng-cache").textContent = m.cacheCap > 0
+    ? `${fmtBytes(m.cacheUsed)} / ${fmtBytes(m.cacheCap)} (${format(m.cacheEntries)})`
+    : "disabled";
+  $("eng-hit").textContent = totCache > 0 ? `${hitPct} (${format(m.cacheHits)} / ${format(totCache)})` : "–";
+  $("eng-io").textContent = `${format(m.chunkReads)} rd · ${format(m.pngEncodes)} png`;
+  $("eng-304").textContent = format(m.inline304);
+  const qSum = m.qApi + m.qCnt + m.qExp;
+  $("eng-workers").textContent = `${m.wApi}/${m.wCnt}/${m.wExp}${qSum > 0 ? ` (q:${qSum})` : ""}`;
+}
+function refreshEngine() {
+  if (engineInflight || state.datasets.length === 0) return;
+  engineInflight = true;
+  Promise.all([
+    fetch("/healthz", { cache: "no-store" }).then((r) => r.json().catch(() => ({ status: r.ok ? "ok" : "degraded" }))),
+    fetchMetricsSnapshot(),
+  ]).then(([hz, m]) => {
+    engineReady = true;
+    applyEngineStats(hz, m);
+  }).catch(() => {
+    if ($("engine-details").open) {
+      $("health-dot").classList.remove("ok");
+      $("health-dot").classList.add("bad");
+      $("rss-pill").textContent = "offline";
+      $("eng-health").textContent = "unreachable";
+    }
+  }).finally(() => { engineInflight = false; });
+}
+function syncEnginePolling() {
+  clearInterval(engineTimer);
+  engineTimer = null;
+  const open = $("engine-details").open;
+  $("engine-pill").setAttribute("aria-expanded", String(open));
+  if (open) {
+    refreshEngine();
+    engineTimer = setInterval(() => {
+      if (!document.hidden && !playing && !brushDrag && $("engine-details").open) refreshEngine();
+    }, 2000);
+  }
+}
+$("engine-details").addEventListener("toggle", syncEnginePolling);
+$("engine-pill").addEventListener("click", () => {
+  const det = $("engine-details");
+  const isMobile = window.innerWidth <= 700;
+  if (isMobile && !$("side").classList.contains("open")) {
+    $("side").classList.add("open");
+    $("panel-toggle").setAttribute("aria-expanded", "true");
+    $("panel-toggle").textContent = "Close";
+    det.open = true;
   } else {
-    flash(fallbackCopy(full) ? "Copied!" : "Copy failed");
+    det.open = !det.open;
+  }
+  if (det.open) det.scrollIntoView({ block: "end" });
+});
+
+// One-click "Prove it" benchmark: runs warm reload + conditional If-None-Match (inline 304) passes on visible tiles.
+let benchBusy = false, benchCtrl = null, benchGen = 0;
+function cancelBench() {
+  benchGen++;
+  if (benchCtrl) { benchCtrl.abort(); benchCtrl = null; }
+  benchBusy = false;
+  $("bench-btn").disabled = false;
+}
+$("bench-btn").addEventListener("click", async () => {
+  if (benchBusy || !state.current) return;
+  const wasPlaying = playing;
+  stopPlay(false);
+  const ds = state.current, z = map.getZoom(), qstr = tileQueryString(z);
+  const keys = tilesOnScreen();
+  if (keys.length === 0) {
+    if (wasPlaying) { countView(); askHover(); if (box && boxBounds) countBox(boxBounds, false); writeAddress(true); }
+    return;
+  }
+  const paths = keys.map((k) => {
+    const [tz, tx, ty] = k.split("/");
+    return tilePathFor(ds, Number(tz), Number(tx), Number(ty), qstr);
+  });
+  const gen = ++benchGen;
+  const ctrl = new AbortController();
+  benchCtrl = ctrl;
+  benchBusy = true;
+  $("bench-btn").disabled = true;
+  $("bench-out").hidden = false;
+  $("bench-out").textContent = `Running 2 passes on ${paths.length} visible tiles…`;
+  const checkFetch = (p, cacheMode) => fetch(p, { cache: cacheMode, signal: ctrl.signal }).then((r) => {
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    return r.arrayBuffer();
+  });
+  try {
+    const m0 = await fetchMetricsSnapshot(ctrl.signal);
+    const t0 = performance.now();
+    await Promise.all(paths.map((p) => checkFetch(p, "reload")));
+    const warmMs = performance.now() - t0;
+    const m1 = await fetchMetricsSnapshot(ctrl.signal);
+    const t1 = performance.now();
+    await Promise.all(paths.map((p) => checkFetch(p, "no-cache")));
+    const revalMs = performance.now() - t1;
+    const m2 = await fetchMetricsSnapshot(ctrl.signal);
+    if (gen !== benchGen || state.current !== ds) return;
+    const d1Reads = Math.max(0, m1.chunkReads - m0.chunkReads);
+    const d1Pngs = Math.max(0, m1.pngEncodes - m0.pngEncodes);
+    const d2Inline = Math.max(0, m2.inline304 - m1.inline304);
+    const d2Reads = Math.max(0, m2.chunkReads - m1.chunkReads);
+    const d2Pngs = Math.max(0, m2.pngEncodes - m1.pngEncodes);
+    const pass2 = ds.format !== 2
+      ? `Revalidate  (${paths.length}t): ${fmtMs(revalMs)} · v1 .gpt (worker 304)`
+      : d2Inline > 0
+        ? `Inline 304  (${paths.length}t): ${fmtMs(revalMs)} · +${d2Inline} 304 · +${d2Reads} rd · +${d2Pngs} png`
+        : `Revalidate  (${paths.length}t): ${fmtMs(revalMs)} · +0 inline 304 (cache bypassed?) · +${d2Reads} rd · +${d2Pngs} png`;
+    $("bench-out").textContent =
+      `Warm reload (${paths.length}t): ${fmtMs(warmMs)} · +${d1Reads} rd · +${d1Pngs} png\n` +
+      `${pass2}\n` +
+      `Server-wide /metrics deltas across visible tiles.`;
+    $("bench-out").scrollIntoView({ block: "nearest" });
+    refreshEngine();
+  } catch (err) {
+    if (gen !== benchGen || (err && err.name === "AbortError")) return;
+    $("bench-out").textContent = `Benchmark failed (${err && err.message ? err.message : "/metrics unreachable"}).`;
+  } finally {
+    if (benchCtrl === ctrl) benchCtrl = null;
+    if (gen === benchGen) {
+      benchBusy = false;
+      $("bench-btn").disabled = false;
+      if (wasPlaying && state.current === ds) {
+        countView();
+        askHover();
+        if (box && boxBounds) countBox(boxBounds, false);
+        writeAddress(true);
+      }
+    }
   }
 });
+
+// Pure BigInt 64-bit Morton Z-order interleave matching src/geo.c:geo_code(x, y).
+function part1By1(n) {
+  let x = BigInt(n >>> 0);
+  x = (x | (x << 16n)) & 0x0000FFFF0000FFFFn;
+  x = (x | (x << 8n)) & 0x00FF00FF00FF00FFn;
+  x = (x | (x << 4n)) & 0x0F0F0F0F0F0F0F0Fn;
+  x = (x | (x << 2n)) & 0x3333333333333333n;
+  x = (x | (x << 1n)) & 0x5555555555555555n;
+  return x;
+}
+function mortonRangeForTile(z, tx, ty) {
+  const shift = BigInt(32 - z);
+  const x0 = BigInt(tx) << shift, y0 = BigInt(ty) << shift;
+  const lo = part1By1(Number(x0)) | (part1By1(Number(y0)) << 1n);
+  const spanBits = BigInt(2 * (32 - z));
+  const hi = spanBits >= 64n ? 0xFFFFFFFFFFFFFFFFn : lo | ((1n << spanBits) - 1n);
+  return [lo.toString(16).padStart(16, "0"), hi.toString(16).padStart(16, "0")];
+}
+let mortonKey = null;
+function clearMortonInspector() {
+  mortonKey = null;
+  document.querySelectorAll("#map .heat-tile.morton-sel").forEach((el) => el.classList.remove("morton-sel"));
+  $("morton-out").hidden = true;
+}
+function inspectTileAt(z, tx, ty) {
+  const key = `${z}/${tx}/${ty}`;
+  mortonKey = key;
+  document.querySelectorAll("#map .heat-tile.morton-sel").forEach((el) => el.classList.remove("morton-sel"));
+  const els = document.querySelectorAll(`#map .heat-tile[data-tile="${key}"]`);
+  els.forEach((el) => el.classList.add("morton-sel"));
+  const firstEl = els[0];
+  const [lo, hi] = mortonRangeForTile(z, tx, ty);
+  const pts = firstEl && firstEl.dataset.points !== undefined ? ` · ${format(Number(firstEl.dataset.points))} pts` : "";
+  const out = $("morton-out");
+  out.textContent = `Morton Z-order tile ${key}${pts}\nKey slice [0x${lo}, 0x${hi}]`;
+  out.hidden = false;
+}
+function refreshMortonIfVisible(onlyKey = null) {
+  if (!mortonKey || $("morton-out").hidden) return;
+  if (onlyKey && onlyKey !== mortonKey) return;
+  const [z, tx, ty] = mortonKey.split("/").map(Number);
+  if ([z, tx, ty].every(Number.isFinite)) inspectTileAt(z, tx, ty);
+}
+map.on("click", (e) => {
+  if (drawing || justDrewBox || !$("show-borders").checked) return;
+  const z = map.getZoom(), n = 2 ** z;
+  const pt = map.project(e.latlng, z).divideBy(256).floor();
+  const tx = ((pt.x % n) + n) % n, ty = Math.min(Math.max(pt.y, 0), n - 1);
+  inspectTileAt(z, tx, ty);
+});
+map.on("zoomend", () => { if (!switching) clearMortonInspector(); });
+
+function updateStorageMeta(d) {
+  const sm = $("storage-meta"), row = $("eng-storage-row"), val = $("eng-storage");
+  if (d && d.storage && d.storage.bytes > 0) {
+    const bpp = d.points > 0 ? ` (${(d.storage.bytes / d.points).toFixed(1)} B/pt)` : "";
+    sm.textContent = `· ${fmtBytes(d.storage.bytes)}${bpp}`;
+    val.textContent = `${fmtBytes(d.storage.bytes)} · ${format(d.storage.superblocks)} SBs · ${format(d.storage.pyramid_tiles)} pyr`;
+    row.hidden = false;
+  } else {
+    sm.textContent = "";
+    row.hidden = true;
+  }
+}
 
 // Show a dataset: restore optional hash time/contrast/box BEFORE emitting URL/counts so first fetches match.
 function show(dataset, view, hashTime = null, hashBox = null) {
   invalidateScrub();
+  cancelBench();
   clearTimeout(hashTimer);
   hashTimer = null;
   state.current = dataset;
   $("export-time").checked = false;
+  clearMortonInspector();
+  $("bench-out").hidden = true;
+  $("bench-btn").textContent = dataset.format === 2 ? "Prove it (warm + 304)" : "Prove it (v1 reload)";
   initTime(dataset, hashTime);
   clearBox(false);
   setDrawing(false);
   forgetHover();
   $("file").textContent = `${dataset.id}.${dataset.format === 2 ? "gpt2" : "gpt"}`;
   $("points").textContent = format(dataset.points);
+  updateStorageMeta(dataset);
   for (const button of $("switch").children) button.classList.toggle("on", button.dataset.id === dataset.id);
   if (heat) map.removeLayer(heat);
   const still = { animate: false };
@@ -1018,7 +1752,7 @@ function show(dataset, view, hashTime = null, hashBox = null) {
   } finally {
     switching = false;
   }
-  heat = new Heat({ maxZoom: 24, maxNativeZoom: 24, tileSize: 256, zIndex: 2 });
+  heat = new Heat({ maxZoom: 24, maxNativeZoom: 24, tileSize: 256, zIndex: 2, className: "heat-layer" });
   heat.on("tileunload", (e) => e.tile.abort.abort());
   if ($("show-heat").checked) heat.addTo(map);
   state.committedWin = timeFilter();
@@ -1030,8 +1764,9 @@ function show(dataset, view, hashTime = null, hashBox = null) {
     boxBounds = b;
   }
   updateView();
-  if (boxBounds) countBox(boxBounds);
+  if (boxBounds) countBox(boxBounds, true);
   askHover();
+  if (engineReady) refreshEngine();
 }
 
 // Parse `#id/z/lat/lon[?t0=S&t1=S][&contrast=1][&box=w,s,e,n]` safely (split on `?` before `/`).
@@ -1074,8 +1809,10 @@ function parseHash() {
 }
 
 function syncBaseLight() {
+  const light = $("light-base").checked;
   const el = base.getContainer();
-  if (el) el.classList.toggle("base-light", $("light-base").checked);
+  if (el) el.classList.toggle("base-light", light);
+  $("map").classList.toggle("heat-light", light);
 }
 $("show-heat").addEventListener("change", (e) => {
   if (e.target.checked) { heat.addTo(map); scheduleScrubFrame(); }
@@ -1087,14 +1824,24 @@ $("show-base").addEventListener("change", (e) => {
 });
 $("light-base").addEventListener("change", syncBaseLight);
 $("show-borders").addEventListener("change", (e) => {
-  document.querySelectorAll("#map .heat-tile").forEach((t) => t.classList.toggle("tile-border", e.target.checked));
+  const on = e.target.checked;
+  document.querySelectorAll("#map .heat-tile").forEach((t) => t.classList.toggle("tile-border", on));
+  if (on && state.current) {
+    const z = map.getZoom(), n = 2 ** z;
+    const pt = map.project(map.getCenter(), z).divideBy(256).floor();
+    inspectTileAt(z, ((pt.x % n) + n) % n, Math.min(Math.max(pt.y, 0), n - 1));
+  } else {
+    clearMortonInspector();
+  }
 });
 $("panel-toggle").addEventListener("click", () => {
   const open = $("side").classList.toggle("open");
   $("panel-toggle").setAttribute("aria-expanded", String(open));
   $("panel-toggle").textContent = open ? "Close" : "Panel";
+  if (!open) $("engine-details").open = false;
   if (open && state.time) drawSparkline();
 });
+window.addEventListener("resize", () => { if (state.time) drawSparkline(); });
 window.addEventListener("hashchange", () => {
   const wanted = parseHash(), dataset = state.datasets.find((d) => d.id === wanted.id);
   if (dataset) show(dataset, wanted.view, wanted.hashTime, wanted.hashBox);
@@ -1106,14 +1853,19 @@ function start(datasets) {
     const button = document.createElement("button");
     button.dataset.id = d.id;
     button.textContent = d.id;
-    button.title = `${format(d.points)} points`;
+    if (d.time) button.classList.add("has-time");
+    const sz = d.storage && d.storage.bytes ? ` · ${fmtBytes(d.storage.bytes)}` : "";
+    const tm = d.time ? " · timed" : "";
+    button.title = `${format(d.points)} points${sz}${tm}`;
     button.addEventListener("click", () => show(state.datasets.find((x) => x.id === d.id) || d, null, null, null));
     $("switch").append(button);
   }
   const wanted = parseHash();
   const first = datasets.find((d) => d.id === wanted.id) || datasets[0];
+  if (!first) { showError("No datasets loaded."); return; }
   const same = first.id === wanted.id;
   show(first, same ? wanted.view : null, same ? wanted.hashTime : null, same ? wanted.hashBox : null);
+  refreshEngine();
 }
 fetch("/api/datasets").then((r) => (r.ok ? r.json() : Promise.reject(new Error(`the server answered ${r.status}`))))
   .then(({ datasets }) => start(datasets), (error) => showError(`Can't load the dataset list: ${error.message}`));

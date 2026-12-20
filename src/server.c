@@ -23,6 +23,9 @@
 #include <time.h>
 #include <unistd.h>
 #include <zlib.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
 
 #include "cache.h"
 #include "geo.h"
@@ -30,7 +33,7 @@
 #include "version.h"
 
 #ifndef GPSTILES_VERSION
-#define GPSTILES_VERSION "unknown"
+#define GPSTILES_VERSION "2.2.0-dev"
 #endif
 #ifndef GPSTILES_RENDER_SRC_HASH
 #define GPSTILES_RENDER_SRC_HASH "unknown"
@@ -1085,6 +1088,10 @@ static void add_dataset(struct text *t, const struct dataset *d, const char *v_t
     if (tilefile_time_info(&d->file, &tmin, &tmax, &tstep, &tbits) == 0) {
         add(t, ",\"time\":{\"min\":%" PRId64 ",\"max\":%" PRId64 ",\"step\":%" PRIu32 ",\"bits\":%" PRIu32 "}",
             tmin, tmax, tstep, tbits);
+    }
+    if (d->file.format == TILEFILE_FORMAT_V2) {
+        add(t, ",\"storage\":{\"bytes\":%" PRIu64 ",\"superblocks\":%" PRIu64 ",\"pyramid_tiles\":%" PRIu64 "}",
+            d->file.size, tilefile_superblocks(&d->file), tilefile_pyramid_tiles(&d->file));
     }
     add(t, "}");
 }
@@ -2169,6 +2176,7 @@ struct conn {
     int worker_png_encoded;
     enum export_abort_kind export_abort;
     struct tilefile_explain worker_ex;
+    double worker_dur_ms;
 
     /* API worker / reactor-inline response payload written non-blockingly in CONN_WRITING_RESP. */
     char resp_head[1536];
@@ -2206,7 +2214,7 @@ struct server_ctx {
     int timeout;
     int idle_timeout;
     int cors_enabled;
-    char cors_hdr[256];
+    char cors_hdr[320];
     int public_cache;
     const char *const *allow_hosts;
     size_t allow_host_count;
@@ -2442,22 +2450,54 @@ static void set_resp_200(struct conn *c, const struct server_ctx *s, const char 
     set_resp_status_body(c, s, 200, type, extra, body, owned_body, size);
 }
 
-static void set_resp_json(struct conn *c, struct server_ctx *s, struct text *t, const char *hdrs, size_t hlen)
+static double elapsed_ms_since(const struct timespec *start)
+{
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+        return 0.0;
+    return (double)timespec_diff_ns(start, &now) / 1e6;
+}
+
+static void format_server_timing(char *out, size_t cap, double dur_ms, const struct tilefile_explain *ex, int is_inline)
+{
+    if (out == NULL || cap == 0u)
+        return;
+    int n = 0;
+    if (is_inline) {
+        n = snprintf(out, cap, "Server-Timing: inline;dur=%.3f, reads;desc=\"0\", hits;desc=\"0\"\r\n", dur_ms);
+    } else if (ex != NULL) {
+        n = snprintf(out, cap,
+                     "Server-Timing: q;dur=%.3f, reads;desc=\"%" PRIu64 "\", hits;desc=\"%" PRIu64
+                     "\", ranks;desc=\"%" PRIu64 "\"\r\n",
+                     dur_ms, ex->chunk_reads, ex->cache_hits, ex->ranks);
+    } else {
+        n = snprintf(out, cap, "Server-Timing: q;dur=%.3f\r\n", dur_ms);
+    }
+    if (n <= 0 || (size_t)n >= cap)
+        out[0] = '\0';
+}
+
+static void set_resp_json_st(struct conn *c, struct server_ctx *s, struct text *t, const char *hdrs, size_t hlen,
+                             const char *st_hdr)
 {
     if (t->failed) {
         free(t->data);
         set_resp_error(c, s, 500, "out of memory");
         return;
     }
+    if (st_hdr == NULL)
+        st_hdr = "";
     char etag[SERVER_ETAG_SIZE];
     server_etag_compute(t->data, t->length, 0, 0, etag);
     if (headers_match_etag(hdrs, hlen, etag)) {
         free(t->data);
-        set_resp_304(c, s, etag, "private, no-cache", "");
+        set_resp_304(c, s, etag, "private, no-cache", st_hdr);
         return;
     }
-    char extra[128];
-    snprintf(extra, sizeof extra, "ETag: %s\r\nCache-Control: private, no-cache\r\n", etag);
+    char extra[320];
+    int en = snprintf(extra, sizeof extra, "ETag: %s\r\nCache-Control: private, no-cache\r\n%s", etag, st_hdr);
+    if (en <= 0 || (size_t)en >= sizeof extra)
+        snprintf(extra, sizeof extra, "ETag: %s\r\nCache-Control: private, no-cache\r\n", etag);
     set_resp_200(c, s, "application/json", extra, (const unsigned char *)t->data, (unsigned char *)t->data, t->length);
 }
 
@@ -2481,25 +2521,27 @@ int server_tile_should_downgrade(int v_match, int status, uint64_t dispatch_gen,
 }
 
 static size_t format_tile_downgrade_headers(int status, const char *date, const char *conn_hdr, const char *cors_hdr,
-                                            uint64_t tile_points, size_t tile_size, const char *etag, char *out,
-                                            size_t cap)
+                                            const char *st_hdr, uint64_t tile_points, size_t tile_size,
+                                            const char *etag, char *out, size_t cap)
 {
     if (date == NULL || conn_hdr == NULL || etag == NULL || out == NULL || cap == 0u)
         return 0u;
     if (cors_hdr == NULL)
         cors_hdr = "";
+    if (st_hdr == NULL)
+        st_hdr = "";
     int n = 0;
     if (status == 304) {
         n = snprintf(out, cap,
                      "HTTP/1.1 304 Not Modified\r\nDate: %s\r\nETag: %s\r\nCache-Control: private, no-cache\r\n"
-                     "X-Content-Type-Options: nosniff\r\n%s%s\r\n",
-                     date, etag, conn_hdr, cors_hdr);
+                     "X-Content-Type-Options: nosniff\r\n%s%s%s\r\n",
+                     date, etag, conn_hdr, cors_hdr, st_hdr);
     } else if (status == 200) {
         n = snprintf(out, cap,
                      "HTTP/1.1 200 OK\r\nDate: %s\r\nContent-Type: image/png\r\nContent-Length: %zu\r\n"
                      "X-Content-Type-Options: nosniff\r\n%s%sX-Points: %" PRIu64
-                     "\r\nETag: %s\r\nCache-Control: private, no-cache\r\n\r\n",
-                     date, tile_size, conn_hdr, cors_hdr, tile_points, etag);
+                     "\r\nETag: %s\r\nCache-Control: private, no-cache\r\n%s\r\n",
+                     date, tile_size, conn_hdr, cors_hdr, tile_points, etag, st_hdr);
     } else {
         return 0u;
     }
@@ -2509,17 +2551,20 @@ static size_t format_tile_downgrade_headers(int status, const char *date, const 
 size_t server_tile_downgrade_headers(int status, const char *date, const char *conn_hdr, uint64_t tile_points,
                                      size_t tile_size, const char *etag, char *out, size_t cap)
 {
-    return format_tile_downgrade_headers(status, date, conn_hdr, "", tile_points, tile_size, etag, out, cap);
+    return format_tile_downgrade_headers(status, date, conn_hdr, "", "", tile_points, tile_size, etag, out, cap);
 }
 
 /* Executes one non-export request purely in memory on an API worker thread. Never touches c->fd. */
 static void run_api_request(struct server_ctx *s, struct conn *c)
 {
+    struct timespec w_t0;
+    clock_gettime(CLOCK_MONOTONIC, &w_t0);
     tilefile_clear_error();
     tilefile_explain_reset();
     c->etag_verified = 0;
     c->worker_corrupt = 0;
     c->worker_png_encoded = 0;
+    c->worker_dur_ms = 0.0;
     c->resp_tile_points = 0u;
     c->export_abort = EXPORT_ABORT_NONE;
     memset(&c->worker_ex, 0, sizeof c->worker_ex);
@@ -2605,7 +2650,11 @@ static void run_api_request(struct server_ctx *s, struct conn *c)
                 break;
             }
             c->etag_verified = 1;
-            set_resp_304(c, s, c->req_etag, tile_cache_control(s, c), "");
+            tilefile_explain_get(&c->worker_ex);
+            c->worker_dur_ms = elapsed_ms_since(&w_t0);
+            char st_hdr[192];
+            format_server_timing(st_hdr, sizeof st_hdr, c->worker_dur_ms, &c->worker_ex, 0);
+            set_resp_304(c, s, c->req_etag, tile_cache_control(s, c), st_hdr);
             break;
         }
         unsigned char *png = NULL;
@@ -2629,6 +2678,10 @@ static void run_api_request(struct server_ctx *s, struct conn *c)
         c->worker_png_encoded = 1;
         c->resp_tile_points = points;
         c->resp_tile_size = size;
+        tilefile_explain_get(&c->worker_ex);
+        c->worker_dur_ms = elapsed_ms_since(&w_t0);
+        char st_hdr[192];
+        format_server_timing(st_hdr, sizeof st_hdr, c->worker_dur_ms, &c->worker_ex, 0);
         char etag_buf[SERVER_ETAG_SIZE];
         const char *etag;
         if (c->has_pre_etag) {
@@ -2640,12 +2693,16 @@ static void run_api_request(struct server_ctx *s, struct conn *c)
         }
         if (headers_match_etag(hdrs, hlen, etag)) {
             free(png);
-            set_resp_304(c, s, etag, tile_cache_control(s, c), "");
+            set_resp_304(c, s, etag, tile_cache_control(s, c), st_hdr);
             break;
         }
-        char extra[192];
-        snprintf(extra, sizeof extra, "X-Points: %" PRIu64 "\r\nETag: %s\r\nCache-Control: %s\r\n", points, etag,
-                 tile_cache_control(s, c));
+        char extra[384];
+        int en = snprintf(extra, sizeof extra, "X-Points: %" PRIu64 "\r\nETag: %s\r\nCache-Control: %s\r\n%s", points,
+                          etag, tile_cache_control(s, c), st_hdr);
+        if (en <= 0 || (size_t)en >= sizeof extra) {
+            snprintf(extra, sizeof extra, "X-Points: %" PRIu64 "\r\nETag: %s\r\nCache-Control: %s\r\n", points, etag,
+                     tile_cache_control(s, c));
+        }
         set_resp_200(c, s, "image/png", extra, png, png, size);
         break;
     }
@@ -2662,9 +2719,12 @@ static void run_api_request(struct server_ctx *s, struct conn *c)
                                                   : "corrupt dataset");
             break;
         }
+        tilefile_explain_get(&c->worker_ex);
+        char st_hdr[192];
+        format_server_timing(st_hdr, sizeof st_hdr, elapsed_ms_since(&w_t0), &c->worker_ex, 0);
         struct text t = {NULL, 0, 0, 0};
         add(&t, "{\"id\":\"%s\",\"count\":%" PRIu64 "}\n", r->dataset->id, found);
-        set_resp_json(c, s, &t, hdrs, hlen);
+        set_resp_json_st(c, s, &t, hdrs, hlen, st_hdr);
         break;
     }
     case ROUTE_HISTOGRAM: {
@@ -2679,6 +2739,9 @@ static void run_api_request(struct server_ctx *s, struct conn *c)
                                                   : "corrupt dataset");
             break;
         }
+        tilefile_explain_get(&c->worker_ex);
+        char st_hdr[192];
+        format_server_timing(st_hdr, sizeof st_hdr, elapsed_ms_since(&w_t0), &c->worker_ex, 0);
         struct text t = {NULL, 0, 0, 0};
         add(&t,
             "{\"id\":\"%s\",\"requested_bins\":%" PRIu32 ",\"bins\":%" PRIu32 ",\"active_bins\":%" PRIu32
@@ -2689,7 +2752,7 @@ static void run_api_request(struct server_ctx *s, struct conn *c)
         for (uint32_t j = 0u; j < hist.bins; j++)
             add(&t, "%s%" PRIu64, j > 0u ? "," : "", hist.counts[j]);
         add(&t, "]}\n");
-        set_resp_json(c, s, &t, hdrs, hlen);
+        set_resp_json_st(c, s, &t, hdrs, hlen, st_hdr);
         break;
     }
     case ROUTE_BAD_REQUEST:
@@ -3026,6 +3089,54 @@ static struct conn *export_wait_pop_front(struct export_wait_list *wl)
     return c;
 }
 
+static uint64_t current_rss_bytes(void)
+{
+#ifdef __APPLE__
+    struct mach_task_basic_info info;
+    mach_msg_type_number_t cnt = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &cnt) == KERN_SUCCESS)
+        return (uint64_t)info.resident_size;
+    return 0u;
+#elif defined(__linux__)
+    int fd;
+    do {
+        fd = open("/proc/self/statm", O_RDONLY | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0)
+        return 0u;
+    char buf[128];
+    ssize_t n;
+    do {
+        n = read(fd, buf, sizeof buf - 1u);
+    } while (n < 0 && errno == EINTR);
+    close(fd);
+    if (n <= 0)
+        return 0u;
+    buf[n] = '\0';
+    char *p = buf;
+    while (*p == ' ' || *p == '\t')
+        p++;
+    while (*p >= '0' && *p <= '9')
+        p++;
+    while (*p == ' ' || *p == '\t')
+        p++;
+    if (*p < '0' || *p > '9')
+        return 0u;
+    char *end = NULL;
+    errno = 0;
+    unsigned long long pages = strtoull(p, &end, 10);
+    if (errno == ERANGE || end == p)
+        return 0u;
+    long ps = sysconf(_SC_PAGESIZE);
+    if (ps <= 0)
+        return 0u;
+    uint64_t ups = (uint64_t)ps;
+    return (uint64_t)pages <= UINT64_MAX / ups ? (uint64_t)pages * ups : 0u;
+#else
+    return 0u;
+#endif
+}
+
 static void format_metrics_body(const struct server_ctx *s, size_t active_conns, size_t running_api,
                                 size_t running_counts, size_t running_exports, const struct server_api_queue *api_wait,
                                 const struct export_wait_list *export_wait, struct text *t)
@@ -3143,6 +3254,20 @@ static void format_metrics_body(const struct server_ctx *s, size_t active_conns,
     add(t, "# TYPE gpstiles_log_dropped_total counter\n");
     add(t, "gpstiles_log_dropped_total{stream=\"error\"} %" PRIu64 "\n", err_drop);
     add(t, "gpstiles_log_dropped_total{stream=\"access\"} %" PRIu64 "\n", acc_drop);
+
+    add(t, "# HELP gpstiles_process_resident_bytes Current resident set size (RSS) of the gpstiles process in bytes.\n");
+    add(t, "# TYPE gpstiles_process_resident_bytes gauge\n");
+    add(t, "gpstiles_process_resident_bytes %" PRIu64 "\n", current_rss_bytes());
+
+    char ver_safe[65];
+    log_sanitize(ver_safe, sizeof ver_safe, GPSTILES_VERSION);
+    for (char *vp = ver_safe; *vp != '\0'; vp++) {
+        if (*vp == '\\')
+            *vp = '/';
+    }
+    add(t, "# HELP gpstiles_build_info Build version metadata for the running gpstiles server.\n");
+    add(t, "# TYPE gpstiles_build_info gauge\n");
+    add(t, "gpstiles_build_info{version=\"%s\"} 1\n", ver_safe);
 }
 
 static void reactor_free_resp(struct conn *c)
@@ -3641,7 +3766,9 @@ static void reactor_try_dispatch(struct server_ctx *s, struct conn *c, size_t *a
                     s->metrics.tile_304_bypass_total[BYPASS_UNVERIFIED]++;
             } else {
                 s->metrics.tile_304_inline_total++;
-                set_resp_304(c, s, c->req_etag, tile_cache_control(s, c), "");
+                char st_hdr[128];
+                format_server_timing(st_hdr, sizeof st_hdr, elapsed_ms_since(&c->req_start), NULL, 1);
+                set_resp_304(c, s, c->req_etag, tile_cache_control(s, c), st_hdr);
                 reactor_arm_completion(c, MROUTE_TILE, c->resp_status, 1);
                 if (c->outcome == OUTCOME_WRITE_RESP) {
                     c->resp_head_sent = 0;
@@ -3905,10 +4032,10 @@ int server_run_opts(const char *host, unsigned port, unsigned timeout, const str
         int cn = strcmp(opts->cors_origin, "*") == 0
                      ? snprintf(s.cors_hdr, sizeof s.cors_hdr,
                                 "Access-Control-Allow-Origin: *\r\n"
-                                "Access-Control-Expose-Headers: X-Points, X-Rows, X-Total-Points, ETag\r\n")
+                                "Access-Control-Expose-Headers: X-Points, X-Rows, X-Total-Points, ETag, Server-Timing\r\n")
                      : snprintf(s.cors_hdr, sizeof s.cors_hdr,
                                 "Access-Control-Allow-Origin: %s\r\nVary: Origin\r\n"
-                                "Access-Control-Expose-Headers: X-Points, X-Rows, X-Total-Points, ETag\r\n",
+                                "Access-Control-Expose-Headers: X-Points, X-Rows, X-Total-Points, ETag, Server-Timing\r\n",
                                 opts->cors_origin);
         if (cn <= 0 || (size_t)cn >= sizeof s.cors_hdr) {
             fprintf(stderr, "gpstiles serve: --cors origin too long\n");
@@ -4092,11 +4219,12 @@ int server_run_opts(const char *host, unsigned port, unsigned timeout, const str
                                                  ds->corrupt, ds->mutated)) {
                     /* A ctime-only event happened mid-render: downgrade immutable -> private, no-cache. */
                     ret->v_match = 0;
-                    char date[32], conn_hdr[96];
+                    char date[32], conn_hdr[96], st_hdr[192];
                     format_http_date(date);
                     unsigned max_left = SERVER_KEEPALIVE_MAX - ret->req_count - 1u;
                     format_conn_header(ret->keep_alive, s.idle_timeout, max_left, conn_hdr);
-                    size_t hlen = format_tile_downgrade_headers(ret->resp_status, date, conn_hdr, s.cors_hdr,
+                    format_server_timing(st_hdr, sizeof st_hdr, ret->worker_dur_ms, &ret->worker_ex, 0);
+                    size_t hlen = format_tile_downgrade_headers(ret->resp_status, date, conn_hdr, s.cors_hdr, st_hdr,
                                                                 ret->resp_tile_points, ret->resp_tile_size,
                                                                 ret->req_etag, ret->resp_head, sizeof ret->resp_head);
                     if (hlen == 0u) {
