@@ -339,8 +339,10 @@ def test_interrupted_build_boundaries_and_sigkill_atomic_publish():
             assert [p.name for p in rdir.iterdir()] == ["out.gpt2"]
 
         # Production binary calibrated real SIGKILL & SIGTERM (anti-vacuity: MUST kill >= 2 runs!)
+        # Use 300k points outside sanitizers (~35ms on Apple Silicon) so build outlasts OS sleep jitter.
+        big_n = 40000 if IS_SAN else 300000
         _, big_old = import_and_build(tmp, "big_old", 40000, fmt="v2", timed=True, lon_base=115.0)
-        big_pts, big_new = import_and_build(tmp, "big_new", 40000, fmt="v2", timed=True, lon_base=116.5)
+        big_pts, big_new = import_and_build(tmp, "big_new", big_n, fmt="v2", timed=True, lon_base=116.5)
         big_old_sha = sha256_file(big_old)
         big_new_sha = sha256_file(big_new)
         t0 = time.monotonic()
@@ -348,6 +350,7 @@ def test_interrupted_build_boundaries_and_sigkill_atomic_publish():
         assert r_cal.returncode == 0
         t_med = max(0.004, time.monotonic() - t0)
         killed = 0
+        delay_scale = 1.0
         for trial in range(16):
             kdir = tmp / f"kill_{trial}"
             kdir.mkdir()
@@ -356,7 +359,7 @@ def test_interrupted_build_boundaries_and_sigkill_atomic_publish():
             sig = signal.SIGTERM if trial % 4 == 0 else signal.SIGKILL
             p = subprocess.Popen([BIN, "build", "--format", "v2", "-o", str(target), str(big_pts)],
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            time.sleep(t_med * (0.15 + 0.12 * (trial % 6)))
+            time.sleep(t_med * delay_scale * (0.08 + 0.10 * (trial % 6)))
             try:
                 p.send_signal(sig)
             except ProcessLookupError:
@@ -365,6 +368,7 @@ def test_interrupted_build_boundaries_and_sigkill_atomic_publish():
             got_sha = sha256_file(target)
             if rc == 0:
                 assert got_sha == big_new_sha, (trial, got_sha)
+                delay_scale = max(0.05, delay_scale * 0.5)
             else:
                 assert rc == -sig, (trial, sig, rc)
                 assert got_sha in (big_old_sha, big_new_sha), (trial, got_sha)
