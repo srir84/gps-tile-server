@@ -331,7 +331,8 @@ def test_the_server_does_not_grow_with_each_request():
             before = rss()
             for i in range(2000):  # a leaked tile shows as at least one 16 KB page: 32 MB over 2,000 tiles
                 assert server.get(f"/tiles/big/{i % 4}/0/0.png")[0] == 200
-            if not under_tsan:
+            # Skip raw RSS growth under ASan (256 MiB free-quarantine holds freed tile buffers) and TSan.
+            if not under_asan and not under_tsan:
                 grown = rss() - before
                 assert grown < 16 * 2**20, f"the server grew by {grown / 2**20:.0f} MB over 2,000 tiles"
             # Small leaks (a JSON or error answer) don't show in the size: macOS's leaks tool finds them, when
