@@ -6,8 +6,8 @@
 
 **Billions of timed GPS points → an interactive 60 fps heat map, exact box counts, time histograms, and streamed CSV export. One ~380 KB C11 + zlib binary, one flat file per dataset, on a laptop.**
 
-![2.7 billion GPS points from OpenStreetMap's public traces, the whole world at zoom 2: Europe brightest, every continent's roads, flight paths across the oceans](docs/images/readme-world-gps.jpg)
-<sub>OpenStreetMap's public GPS traces, 2013: **2,675,901,374 untimed points** in one `8.67 GiB` `.gpt2` file (vs `19.94 GiB` v1 `.gpt`). Timed `.gpt2` embeds a 16-level Wavelet Matrix: **1.22 billion timed NOAA AIS ship positions** compress to **`4.88 GiB`** (`4.30 B/pt`), build and verify inside a hard `4 GiB` RAM cap (`swap=0`), and serve 600 held-out spatio-temporal box queries at **`5.79 ms` p50 / `17.87 ms` p95** (`164 MiB` process `VmHWM`, `1.86 GiB` cgroup peak incl. OS page cache).</sub>
+![Interactive time scrubbing over 1.22 billion timed NOAA AIS ship positions in a single 4.88 GiB .gpt2 file: Lake Superior freezes shut in March during the Soo Locks winter closure and reopens alongside Upper Mississippi and New England spring shipping in April–May](docs/images/readme-ais-scrub.gif)
+<sub><b>1.22 billion timed NOAA AIS ship positions</b> (Jan–May 2023) in one <code>4.88 GiB</code> <code>.gpt2</code> file (<code>4.30 B/pt</code>, built &amp; verified inside a hard <code>4 GiB</code> RAM cap, <code>swap=0</code>). Scrubbing a 14-day window across the embedded 16-level Wavelet Matrix watches Lake Superior freeze shut during the Soo Locks winter closure (Feb–Mar) and reopen alongside the Upper Mississippi and New England in spring — serving 600 held-out spatio-temporal box queries at <b><code>5.79 ms</code> p50 / <code>17.87 ms</code> p95</b> (<code>164 MiB</code> process <code>VmHWM</code>, <code>1.86 GiB</code> cgroup peak incl. OS page cache).</sub>
 
 ## Try it in 30 seconds
 
@@ -22,7 +22,10 @@ make && make check
 make demo    # generates 2M synthetic timed global flights (.gpt2) → http://127.0.0.1:8080
 ```
 
-`make demo` pipes 2,000,000 synthetic timed global great-circle flight points (with a westward diurnal daylight wave, labeled synthetic) through `import --time-col` and `build` into a `.gpt2` file and opens the interactive heat map with the Time Slider, sparkline histogram, brush/play-pause scrub, hover counts, and box-draw CSV export.
+`make demo` pipes 2,000,000 synthetic timed global great-circle flight points (with a westward diurnal daylight wave, labeled synthetic) through `import --time-col` and `build` into a `.gpt2` file and opens the interactive heat map with the Time Slider, sparkline histogram, brush/play-pause scrub, hover counts, and box-draw CSV export:
+
+![make demo interactive time scrub over 2,000,000 synthetic timed global flights showing the westward daylight wave across 24 hours](docs/images/readme-demo-scrub.gif)
+<sub><code>make demo</code> running locally: 2,000,000 synthetic timed global flights built in seconds with zero downloads, scrubbing a 3-hour window across 24 hours with <b>Scale to window</b> enabled.</sub>
 
 ### Option B: Prebuilt release binary (macOS `arm64`, Linux `x86_64` / `arm64`)
 
@@ -44,6 +47,9 @@ tar -xzf gpstiles-2.0.0-<os>-<arch>.tar.gz && cd gpstiles-2.0.0-<os>-<arch>
 - **The trick:** each point becomes a 64-bit [Z-order (Morton) code](#the-key-idea-z-order), sorted once. Every map tile at every zoom is one contiguous slice found by two binary searches. `.gpt2` adds superblocked `FOR-64` delta compression with per-block CRC-32, a sparse dense-tile pyramid, a cache-line-aligned Wavelet-Matrix time index (`?t0=&t1=`, `/histogram`), reactor-inline strong `ETag`/`304`, `?v=` immutable tile caching, Prometheus `/metrics`, and `gpstiles verify`.
 - **Start reading the code at** [`count_cell()` in `src/render.c`](src/render.c#L26): about 30 lines that turned an 83-million-point world tile from 164 ms into 0.6 ms.
 - **Data included?** No. You [download datasets](#datasets-none-included) yourself.
+
+![2.7 billion GPS points from OpenStreetMap's public traces, the whole world at zoom 2: Europe brightest, every continent's roads, flight paths across the oceans](docs/images/readme-world-gps.jpg)
+<sub><b>World GPS traces:</b> OpenStreetMap's public traces, 2013 — <b>2,675,901,374 untimed points</b> in one <code>8.67 GiB</code> <code>.gpt2</code> file (vs <code>19.94 GiB</code> v1 <code>.gpt</code>).</sub>
 
 <table>
 <tr>

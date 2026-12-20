@@ -188,8 +188,15 @@ def test_a_result_that_cannot_be_written_is_an_error():
         commands = [["info", path], ["count", path, 0, 0, 0], ["where", "116.391", "39.907", "--zoom", "10"],
                     ["help"], ["import", "--lon-col", "1", "--lat-col", "2", "-o", tmp / "x.pts", tmp / "in.csv"],
                     ["build", "-o", tmp / "x.gpt", tmp / "good.pts"]]
-        for args in commands:
-            result = subprocess.run([os.environ["GPSTILES_BIN"], *map(str, args)], capture_output=False,
-                                    stderr=subprocess.PIPE, text=True, timeout=30, preexec_fn=lambda: os.close(1))
-            assert result.returncode == 1, (args[0], result)
-            assert "can't write the result" in result.stderr, (args[0], result.stderr)
+        # Keep fd 1 occupied as O_RDONLY so dynamic-loader/ASan startup (e.g. macOS 15 Clang 17) cannot hijack
+        # an empty fd 1; POSIX guarantees write(1, ...) fails with EBADF. Also test /dev/full (ENOSPC) on Linux.
+        sinks = [(os.devnull, "rb")]
+        if os.path.exists("/dev/full"):
+            sinks.append(("/dev/full", "wb"))
+        for sink_path, mode in sinks:
+            with open(sink_path, mode) as bad_out:
+                for args in commands:
+                    result = subprocess.run([os.environ["GPSTILES_BIN"], *map(str, args)], stdout=bad_out,
+                                            stderr=subprocess.PIPE, text=True, timeout=30)
+                    assert result.returncode == 1, (args[0], sink_path, result)
+                    assert "can't write the result" in result.stderr, (args[0], sink_path, result.stderr)
