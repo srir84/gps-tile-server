@@ -3161,7 +3161,7 @@ static void wm_histogram_many_all_depths_bit_order_boundaries_and_corrupt(void)
             b[0] = 0u;
             b[1] = (uint16_t)mb;
             for (uint64_t i = 2u; i < n; i++)
-                b[i] = mb == 0u ? 0u : (uint16_t)(check_rand() % ((uint64_t)mb + 1u));
+                b[i] = (uint16_t)(mb == 0u ? 0u : (check_rand() % ((uint64_t)mb + 1u)));
             struct wm_index *wm = NULL;
             unsigned char *sec = build_raw_wm_index(b, n, w, mb, 1700000000, 5u, &wm, NULL);
             CHECK(sec != NULL && wm != NULL);
