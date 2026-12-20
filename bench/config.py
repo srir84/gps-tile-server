@@ -11,6 +11,7 @@ import re
 import tempfile
 
 SCHEMA_VERSION = 1
+SCHEMA_VERSION_STEP30 = 2
 
 DEBIAN_BASE_IMAGE = "debian@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e"
 CLICKHOUSE_IMAGE = (
@@ -21,18 +22,32 @@ POSTGRES_BASE_IMAGE = "postgres@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6
 DATAMAPS_COMMIT = "76e620adabbedabd6866b23b30c145b53bae751e"
 V1_COMMIT = "2a15d228bddf0bd513bf3f0fbd8510080549ef55"
 STEP21_COMMIT = "38beeb2e8882d28111de03c3e8495135cbac1a86"
+V100_COMMIT = "28b5fc056b1c7a2d3c58fdb82ac88a5d25f654ae"
+V100_TAG = "v1.0.0"
 POSTGIS_PKG_VER = "3.7.0+dfsg-3.pgdg13+1"
 
 LOCAL_GPSTILES_V2_IMAGE = "gpstiles-bench-v2:local"
 LOCAL_GPSTILES_V1_IMAGE = f"gpstiles-bench-v1:{V1_COMMIT[:12]}"
 LOCAL_GPSTILES_S21_IMAGE = f"gpstiles-bench-s21:{STEP21_COMMIT[:12]}"
+LOCAL_GPSTILES_V100_IMAGE = f"gpstiles-bench-v100:{V100_COMMIT[:12]}"
 LOCAL_DATAMAPS_IMAGE = f"gpstiles-bench-datamaps:{DATAMAPS_COMMIT[:12]}"
 LOCAL_POSTGIS_IMAGE = "gpstiles-bench-postgis:pg16.16-p3.7.0"
 
-VALID_STATUSES = {"ok", "oom_killed", "unsupported_query", "error"}
-VALID_SUITES = {"out_of_ram", "out_of_ram_http", "time_compare", "http", "smoke"}
+VALID_STATUSES = {
+    "ok",
+    "oom_killed",
+    "memory_limit",
+    "ingest_timeout",
+    "query_timeout",
+    "disk_limit",
+    "censored",
+    "unsupported_query",
+    "error",
+}
+VALID_SUITES = {"out_of_ram", "out_of_ram_http", "time_compare", "http", "smoke", "held_out", "build_4g"}
 VALID_ENGINES = {
     "gpstiles_v2",
+    "gpstiles_v100",
     "gpstiles_v1",
     "gpstiles_s21",
     "datamaps",
@@ -367,22 +382,35 @@ def build_aligned_time_windows(t_min, t_max, t_step):
 
 
 def world_x(lon):
-    """Web Mercator 32-bit world x matching src/geo.c."""
+    """Web Mercator 32-bit box-edge world x (east edge +180.0 -> 2^32 - 1, DESIGN §9.2)."""
     if lon >= 180.0:
         return 0xFFFFFFFF
     if lon <= -180.0:
         return 0
-    return int(((lon + 180.0) / 360.0) * 4294967296.0)
+    v = int(((lon + 180.0) / 360.0) * 4294967296.0)
+    return max(0, min(0xFFFFFFFF, v))
+
+
+def point_world_x(lon):
+    """Web Mercator 32-bit point world x (+180.0 wraps to 0; lon < 180 rounding to 2^32 clamps to UINT32_MAX, matching src/geo.c)."""
+    if lon == 180.0 or lon <= -180.0:
+        return 0
+    v = int(math.floor(((lon + 180.0) / 360.0) * 4294967296.0))
+    if v < 0:
+        return 0
+    if v > 0xFFFFFFFF:
+        return 0xFFFFFFFF
+    return v
 
 
 def world_y(lat):
-    """Web Mercator 32-bit world y matching src/geo.c."""
+    """Web Mercator 32-bit world y using asinh(tan(rad)) matching src/geo.c."""
     if lat >= MAX_LAT:
         return 0
     if lat <= -MAX_LAT:
         return 0xFFFFFFFF
-    rad = math.radians(lat)
-    merc = (1.0 - math.log(math.tan(rad) + 1.0 / math.cos(rad)) / math.pi) * 0.5
+    rad = lat * (math.pi / 180.0)
+    merc = (1.0 - math.asinh(math.tan(rad)) / math.pi) * 0.5
     v = int(merc * 4294967296.0)
     return max(0, min(0xFFFFFFFF, v))
 
@@ -661,11 +689,12 @@ def _validate_lat_obj(lat, label):
 
 
 def validate_summary_json(doc):
-    """Strictly validates a benchmark summary JSON document against schema_version 1."""
+    """Strictly validates a benchmark summary JSON document against schema_version 1 or 2."""
     if not isinstance(doc, dict):
         raise ValueError("summary must be a JSON object")
-    if doc.get("schema_version") != SCHEMA_VERSION:
-        raise ValueError(f"unsupported schema_version: {doc.get('schema_version')!r}")
+    sv = doc.get("schema_version")
+    if sv not in (SCHEMA_VERSION, SCHEMA_VERSION_STEP30):
+        raise ValueError(f"unsupported schema_version: {sv!r}")
     meta = doc.get("meta")
     if not isinstance(meta, dict):
         raise ValueError("missing meta object")
@@ -691,9 +720,12 @@ def validate_summary_json(doc):
             cap_b = r.get("cap_bytes")
             if not isinstance(cap_b, int) or cap_b <= 0:
                 raise ValueError(f"runs[{idx}].cap_bytes must be positive int")
-            if r.get("swap_bytes") not in (None, 0):
+            if sv >= SCHEMA_VERSION_STEP30:
+                if r.get("swap_bytes") != 0:
+                    raise ValueError(f"runs[{idx}].swap_bytes must be 0 in schema v2, got {r.get('swap_bytes')!r}")
+            elif r.get("swap_bytes") not in (None, 0):
                 raise ValueError(f"runs[{idx}].swap_bytes must be 0, got {r.get('swap_bytes')!r}")
-            if suite in ("out_of_ram", "out_of_ram_http", "smoke", "time_compare"):
+            if suite in ("out_of_ram", "out_of_ram_http", "smoke", "time_compare", "held_out"):
                 if r.get("cold_ms") is None or r.get("warm_ms") is None:
                     raise ValueError(f"runs[{idx}] ({suite}) status=ok missing cold_ms or warm_ms")
                 _validate_lat_obj(r["cold_ms"], f"runs[{idx}].cold_ms")
@@ -709,6 +741,40 @@ def validate_summary_json(doc):
                     raise ValueError(f"runs[{idx}].parity.kind invalid: {parity.get('kind')!r}")
                 if parity.get("kind") == "unverified":
                     raise ValueError(f"runs[{idx}] ({suite}) status=ok cannot have unverified parity")
+                if suite == "held_out":
+                    if parity.get("kind") == "reference":
+                        raise ValueError(f"runs[{idx}] (held_out) parity.kind cannot be 'reference'")
+                    if r.get("oom_kill_count", 0) != 0:
+                        raise ValueError(f"runs[{idx}] (held_out) status=ok must have oom_kill_count == 0")
+                    if r["memory_peak_bytes"] > cap_b:
+                        raise ValueError(f"runs[{idx}] (held_out) memory_peak_bytes {r['memory_peak_bytes']} > cap_bytes {cap_b}")
+                    ho_obj = r.get("held_out")
+                    if isinstance(ho_obj, dict):
+                        if ho_obj.get("aggregate_warm_censored", 0) != 0 or ho_obj.get("aggregate_cold_censored", 0) != 0:
+                            raise ValueError(f"runs[{idx}] (held_out) status=ok cannot have censored queries")
+                        if ho_obj.get("aggregate_warm_ok") is not None and r["warm_ms"].get("n") != ho_obj["aggregate_warm_ok"]:
+                            raise ValueError(f"runs[{idx}] (held_out) warm_ms.n != aggregate_warm_ok")
+                    if parity.get("count_mismatches", 0) != 0:
+                        raise ValueError(f"runs[{idx}] (held_out) status=ok must have count_mismatches == 0")
+                    if parity.get("kind") == "pixels" and parity.get("pixel_mismatches", 0) != 0:
+                        raise ValueError(f"runs[{idx}] (held_out) status=ok must have pixel_mismatches == 0")
+                    if r.get("cold_resident_pages") not in (None, 0):
+                        raise ValueError(f"runs[{idx}] (held_out) cold_resident_pages must be 0")
+                    if "cold_total_pages" in r and (not isinstance(r["cold_total_pages"], int) or r["cold_total_pages"] <= 0):
+                        raise ValueError(f"runs[{idx}] (held_out) cold_total_pages must be > 0")
+            elif suite == "build_4g":
+                for mkey in ("memory_peak_bytes", "disk_bytes", "vm_hwm_bytes"):
+                    mv = r.get(mkey)
+                    if not isinstance(mv, int) or mv <= 0:
+                        raise ValueError(f"runs[{idx}].{mkey} must be positive int, got {mv!r}")
+                if r["memory_peak_bytes"] > cap_b:
+                    raise ValueError(f"runs[{idx}] (build_4g) memory_peak_bytes {r['memory_peak_bytes']} > cap_bytes {cap_b}")
+                if "verify_memory_peak_bytes" in r and r["verify_memory_peak_bytes"] > cap_b:
+                    raise ValueError(f"runs[{idx}] (build_4g) verify_memory_peak_bytes {r['verify_memory_peak_bytes']} > cap_bytes {cap_b}")
+                if r.get("oom_kill_count") != 0:
+                    raise ValueError(f"runs[{idx}] (build_4g) status=ok must have oom_kill_count == 0")
+                if "verify_line" in r and "checksums=verified" not in str(r["verify_line"]):
+                    raise ValueError(f"runs[{idx}] (build_4g) verify_line must contain checksums=verified")
             elif suite == "http":
                 if r.get("warm_ms") is None:
                     raise ValueError(f"runs[{idx}] (http) status=ok missing warm_ms")

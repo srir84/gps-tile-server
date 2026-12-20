@@ -28,11 +28,13 @@ from config import (
     LOCAL_DATAMAPS_IMAGE,
     LOCAL_GPSTILES_S21_IMAGE,
     LOCAL_GPSTILES_V1_IMAGE,
+    LOCAL_GPSTILES_V100_IMAGE,
     LOCAL_GPSTILES_V2_IMAGE,
     LOCAL_POSTGIS_IMAGE,
     POSTGIS_PKG_VER,
     STEP21_COMMIT,
     V1_COMMIT,
+    V100_COMMIT,
     box_morton_ranges,
     check_out_of_ram_gate,
     detect_oom_kill,
@@ -218,13 +220,17 @@ def _sha256_files(paths):
 
 
 def compute_bench_fingerprint():
-    """SHA-256 over all bench harness scripts, evict_check.c, and Dockerfiles for provenance."""
+    """SHA-256 over all bench harness scripts, C helpers, and Dockerfiles for provenance."""
     files = []
-    for name in ("config.py", "engines.py", "format_md.py", "run.py", "evict_check.c",
+    for name in ("config.py", "engines.py", "format_md.py", "run.py", "queries.py", "step30.py",
+                 "evict_check.c", "raw_oracle.c",
                  "Dockerfile.gpstiles", "Dockerfile.datamaps", "Dockerfile.postgis"):
         p = ROOT / "bench" / name
         if p.is_file():
             files.append(p)
+    tr = ROOT / "tests/oracle/tile_rules.py"
+    if tr.is_file():
+        files.append(tr)
     return _sha256_files(files)[:16]
 
 
@@ -285,6 +291,7 @@ def ensure_images(want_engines, rebuild_v2=False):
     for eng, commit, tag in (
         ("gpstiles_v1", V1_COMMIT, LOCAL_GPSTILES_V1_IMAGE),
         ("gpstiles_s21", STEP21_COMMIT, LOCAL_GPSTILES_S21_IMAGE),
+        ("gpstiles_v100", V100_COMMIT, LOCAL_GPSTILES_V100_IMAGE),
     ):
         if eng in want_engines:
             iid, lbls = _inspect_image_meta(tag)
@@ -457,10 +464,14 @@ def evict_volume_paths(vol_name, paths_or_subdir, run_id, v2_image, is_subdir=Fa
     if uid is not None:
         args.extend(["--user", str(uid)])
     if is_subdir:
-        sub = str(paths_or_subdir).strip("/")
-        target_dir = f"/target/{sub}" if sub else "/target"
+        import shlex as _shlex
+        subs = [paths_or_subdir] if isinstance(paths_or_subdir, (str, pathlib.Path)) else list(paths_or_subdir)
+        if not subs:
+            raise ValueError("evict_volume_paths: empty subdir list")
+        target_dirs = [f"/target/{str(s).strip('/')}" if str(s).strip("/") else "/target" for s in subs]
+        find_targets = " ".join(_shlex.quote(d) for d in target_dirs)
         cmd = (
-            f"find '{target_dir}' -type f -size +0c -print0 > /tmp/ev_list && "
+            f"find {find_targets} -type f -size +0c -print0 > /tmp/ev_list && "
             "/usr/local/bin/evict_check evict-null < /tmp/ev_list"
         )
         args.extend(["--entrypoint", "sh", v2_image, "-c", cmd])
@@ -520,7 +531,7 @@ def start_client_container(net_name, run_id, v2_image):
         "docker", "run", "-d", "--name", cname, *bench_labels(run_id),
         "--network", net_name,
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit=128",
-        "--entrypoint", "sh", v2_image, "-c", "sleep 3600",
+        "--entrypoint", "sh", v2_image, "-c", "while :; do sleep 3600; done",
     ], timeout=60, container_on_timeout=cname)
     return cname
 
@@ -544,7 +555,9 @@ def _wait_http_in_net(client_cname, host, port, path="/api/datasets", headers=No
     )
     r = run_cmd(["docker", "exec", client_cname, "python3", "-I", "-B", "-c", py], check=False, timeout=int(timeout_s) + 15)
     if r.returncode != 0:
-        raise RuntimeError(f"HTTP service {host}:{port}{path} did not become ready within {timeout_s}s")
+        err = r.stderr.decode("utf-8", errors="replace").strip()
+        extra = f" (docker exec: {err})" if err else ""
+        raise RuntimeError(f"HTTP service {host}:{port}{path} did not become ready within {timeout_s}s{extra}")
 
 
 def generate_synthetic_timed_dataset(work_dir, n_points=60000, seed=23, time_step=60):

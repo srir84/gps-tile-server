@@ -680,12 +680,26 @@ def _reproduce_cmdline(argv):
 def main(argv=None):
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     ap = argparse.ArgumentParser(description="Reproducible Dockerized 2 GiB / 4 GiB benchmark suite for gpstiles")
-    ap.add_argument("--mode", choices=["smoke", "out-of-ram", "time-compare", "http"], default="smoke")
-    ap.add_argument("--caps", default="2g,4g", help="Comma-separated memory caps (e.g. 2g,4g)")
+    ap.add_argument("--mode", choices=["smoke", "out-of-ram", "time-compare", "http", "build-4g", "held-out"], default="smoke")
+    ap.add_argument("--caps", default=None, help="Comma-separated memory caps (default: 2g,4g; 4g for build-4g/held-out)")
     ap.add_argument("--cpus", type=int, default=4, help="Equal CPU limit per container")
     ap.add_argument("--gpt1", help="Path to v1 .gpt file (for out-of-ram / http modes)")
-    ap.add_argument("--gpt2", help="Path to v2 .gpt2 file (for out-of-ram / time-compare / http modes)")
+    ap.add_argument("--gpt2", help="Path to v2 .gpt2 file (for out-of-ram / time-compare / http / held-out modes)")
     ap.add_argument("--timed-pts", help="Path to GPSTPTT timed .pts file (for time-compare mode)")
+    ap.add_argument("--pts-glob", help="Glob for timed .pts inputs (for build-4g / held-out modes)")
+    ap.add_argument("--out-gpt2", help="Output .gpt2 path (for build-4g mode)")
+    ap.add_argument("--time-step", type=int, help="Quantization step in seconds (for build-4g mode)")
+    ap.add_argument("--mem", default="1536M", help="gpstiles build --mem budget (for build-4g mode)")
+    ap.add_argument("--engine", default="gpstiles_v2", choices=["gpstiles_v2", "gpstiles_v100"], help="Engine for build-4g mode")
+    ap.add_argument("--manifest", help="Frozen held-out query manifest JSON (for held-out mode)")
+    ap.add_argument("--pixels", help="Companion raw-oracle pixel grid .bin (for held-out mode)")
+    ap.add_argument("--engines", default="gpstiles_v2,gpstiles_v100,clickhouse_morton,clickhouse_time,postgis", help="Comma-separated engines for held-out mode")
+    ap.add_argument("--cache-mibs", default="64", help="Comma-separated --cache-mib values for gpstiles_v2 in held-out mode")
+    ap.add_argument("--ingest-timeout", type=int, default=3600, help="Ingest timeout in seconds (for held-out mode)")
+    ap.add_argument("--warm-timeout", type=int, default=60, help="Warm query timeout in seconds (for held-out mode)")
+    ap.add_argument("--cold-timeout", type=int, default=180, help="Cold query timeout in seconds (for held-out mode)")
+    ap.add_argument("--ckpt-dir", help="Checkpoint directory (for held-out mode)")
+    ap.add_argument("--build-json", action="append", default=[], help="Optional build_4g JSON record(s) to embed in held-out summary")
     ap.add_argument("--oracle-pts", help="Optional .pts file for independent per-tile count oracle in out-of-ram mode")
     ap.add_argument("--expected-world-count", type=int, help="Optional DESIGN §13 independent world (0/0/0) count check")
     ap.add_argument("--preset", choices=["tdrive", "nyc"], default="tdrive", help="Box preset for time-compare")
@@ -719,21 +733,32 @@ def main(argv=None):
         if dirty:
             raise SystemExit("bench: --require-clean specified but git working tree has uncommitted changes")
 
-    # Reject output paths that alias any input file or each other BEFORE starting Docker!
+    # Expand --pts-glob and include ALL inputs (--pts-glob, --build-json, --ckpt-dir) in path-alias check!
+    import glob as _glob
+    matched_pts = sorted(_glob.glob(args.pts_glob)) if args.pts_glob else []
+    input_pairs = [
+        ("--gpt1", args.gpt1),
+        ("--gpt2", args.gpt2),
+        ("--timed-pts", args.timed_pts),
+        ("--oracle-pts", args.oracle_pts),
+        ("--datamaps-txt", args.datamaps_txt),
+        ("--manifest", args.manifest),
+        ("--pixels", args.pixels),
+        ("--ckpt-dir", args.ckpt_dir),
+    ]
+    input_pairs.extend(("--pts-glob", p) for p in matched_pts)
+    input_pairs.extend(("--build-json", bp) for bp in (args.build_json or []))
     check_paths_no_alias(
-        [("--out", args.out), ("--md", args.md)],
-        [
-            ("--gpt1", args.gpt1),
-            ("--gpt2", args.gpt2),
-            ("--timed-pts", args.timed_pts),
-            ("--oracle-pts", args.oracle_pts),
-            ("--datamaps-txt", args.datamaps_txt),
-        ],
+        [("--out", args.out), ("--md", args.md), ("--out-gpt2", args.out_gpt2)],
+        input_pairs,
     )
 
-    caps = [c.strip() for c in args.caps.split(",") if c.strip()]
+    caps_raw = args.caps if args.caps is not None else ("4g" if args.mode in ("build-4g", "held-out") else "2g,4g")
+    caps = [c.strip() for c in caps_raw.split(",") if c.strip()]
     if not caps:
         ap.error("--caps cannot be empty")
+    if args.mode in ("build-4g", "held-out") and len(caps) != 1:
+        ap.error(f"--mode {args.mode} requires exactly one --caps value (e.g. --caps 4g), got {caps!r}")
     for c in caps:
         parse_mem_cap(c)
 
@@ -770,6 +795,38 @@ def main(argv=None):
                 args.timed_pts, args.gpt2, args.dataset, args.preset, caps, args.cpus, run_id,
                 warm_repeats=args.warm_repeats, rebuild_v2=args.rebuild_v2, reproduce_cmd=repro_cmd,
             )
+        elif args.mode == "build-4g":
+            import step30 as _step30
+            if not args.pts_glob or not args.out_gpt2 or args.time_step is None:
+                ap.error("--pts-glob, --out-gpt2, and --time-step are required for --mode build-4g")
+            if not matched_pts:
+                ap.error(f"no .pts files matched --pts-glob {args.pts_glob!r}")
+            rec = _step30.run_build_4g(
+                matched_pts, args.out_gpt2, args.time_step, args.dataset,
+                mem_arg=args.mem, cap_spec=caps[0], cpus=args.cpus,
+                engine=args.engine, rebuild_v2=args.rebuild_v2,
+            )
+            doc = {
+                "schema_version": 2,
+                "meta": make_meta("build-4g", [caps[0]], args.cpus, reproduce_cmd=repro_cmd),
+                "runs": [rec],
+            }
+        elif args.mode == "held-out":
+            import step30 as _step30
+            if not args.manifest or not args.pixels or not args.gpt2 or not args.pts_glob or not args.ckpt_dir:
+                ap.error("--manifest, --pixels, --gpt2, --pts-glob, and --ckpt-dir are required for --mode held-out")
+            if not matched_pts:
+                ap.error(f"no .pts files matched --pts-glob {args.pts_glob!r}")
+            builds = _step30.load_build_records(args.build_json)
+            engs = [e.strip() for e in args.engines.split(",") if e.strip()]
+            cmibs = tuple(int(x.strip()) for x in args.cache_mibs.split(",") if x.strip())
+            doc = _step30.run_heldout_suite(
+                args.manifest, args.pixels, args.gpt2, matched_pts, args.out,
+                engines=engs, cache_mibs=cmibs, cap_spec=caps[0], cpus=args.cpus,
+                ingest_timeout=args.ingest_timeout, warm_timeout=args.warm_timeout,
+                cold_timeout=args.cold_timeout, ckpt_dir=args.ckpt_dir,
+                build_records=builds, rebuild_v2=args.rebuild_v2, reproduce_cmd=repro_cmd,
+            )
         else:
             if not args.gpt1 or not args.gpt2:
                 ap.error("--gpt1 and --gpt2 are required for --mode http")
@@ -785,6 +842,8 @@ def main(argv=None):
         if args.md:
             atomic_write_text(args.md, md)
         sys.stdout.write(md)
+        if args.mode == "build-4g" and doc["runs"][0].get("status") != "ok":
+            return 1
         return 0
     finally:
         cleanup_run_resources(run_id)

@@ -52,9 +52,81 @@ def _fmt_status(run):
         return "ok"
     if st == "oom_killed":
         return "**OOMKilled**"
+    if st in ("memory_limit", "ingest_timeout", "query_timeout", "disk_limit", "censored"):
+        return f"**{_md_esc(st)}**"
     if st == "unsupported_query":
         return "unsupported"
     return f"error ({_md_esc(run.get('error', 'failed'))})"
+
+
+def step30_engine_label(run):
+    """Canonical Step 30 engine label distinguishing cache_mib ablations and v1.0.0 baseline."""
+    eng = run["engine"]
+    if eng == "gpstiles_v2" and run.get("cache_mib") is not None:
+        return f"gpstiles_v2 (cache {int(run['cache_mib'])} MiB)"
+    if eng == "gpstiles_v100":
+        return "gpstiles_v100 (v1.0.0)"
+    return eng
+
+
+def fmt_heldout_warm(run):
+    w = run.get("warm_ms")
+    if not w:
+        return _fmt_status(run)
+    n = int(w["n"])
+    if n >= 100:
+        return f"{w['p50']:.2f} / {w['p95']:.2f} / {w['p99']:.2f} (n={n})"
+    if n >= 20:
+        return f"{w['p50']:.2f} / {w['p95']:.2f} (p95, n={n})"
+    return f"{w['p50']:.2f} / {w.get('max', w['p99']):.2f} (max, n={n})"
+
+
+def fmt_heldout_cold(run):
+    c = run.get("cold_ms")
+    if not c:
+        return _fmt_status(run)
+    n = int(c["n"])
+    if n >= 20:
+        return f"{c['p50']:.2f} / {c['p95']:.2f} (n={n})"
+    return f"{c['p50']:.2f} / {c.get('max', c['p99']):.2f} (max, n={n})"
+
+
+def fmt_heldout_parity(run):
+    par = run.get("parity")
+    if not isinstance(par, dict):
+        return "n/a"
+    if par.get("ok") is False:
+        return "FAIL"
+    if run.get("status") != "ok":
+        return "n/a (incomplete)"
+    kind = par.get("kind", "n/a")
+    if kind == "pixels" and par.get("ok") is True:
+        tv = int(par.get("tiles_verified", 0))
+        tt = int(par.get("tiles_total", tv))
+        return f"counts + {tv}/{tt} tiles OK"
+    if kind == "count" and par.get("ok") is True:
+        return "counts OK"
+    return _md_esc(kind)
+
+
+def fmt_heldout_class_cell(cls_rec):
+    if not cls_rec:
+        return "n/a"
+    w = cls_rec.get("warm_ms")
+    c = cls_rec.get("cold_ms")
+    wc = int(cls_rec.get("warm_censored", 0))
+    cc = int(cls_rec.get("cold_censored", 0))
+    if not w:
+        return "**censored**" if wc else "**timeout**"
+    wstr = f"{w['p50']:.2f} / {w['p95']:.2f}"
+    if wc > 0:
+        wstr += f" ({cls_rec.get('warm_ok', 0)}/{cls_rec.get('n_boxes', 0)})"
+    if c:
+        cstr = f"cold {c['p50']:.2f}"
+        if cc > 0:
+            cstr += f" ({cls_rec.get('cold_ok', 0)} ok)"
+        return f"{wstr} ({cstr})"
+    return f"{wstr} (cold **censored**)" if cc else f"{wstr} (cold **timeout**)"
 
 
 def _fmt_cap(cap_bytes):
@@ -126,6 +198,15 @@ def format_markdown(doc):
         mf = meta["manifest"]
         lines.append(
             f"- **Tile manifest:** `{len(mf.get('tiles', []))} tiles` (seed `{mf.get('seed')}`, sha256 `{str(mf.get('sha256', ''))[:16]}…`)"
+        )
+    if meta.get("manifest_sha256"):
+        lines.append(
+            f"- **Held-out manifest:** dataset `{_md_esc(meta.get('dataset_label', meta.get('dataset', '')))}` · "
+            f"seed sha256 `{str(meta.get('seed_sha256', ''))[:16]}…` · manifest sha256 `{str(meta['manifest_sha256'])[:16]}…`"
+        )
+    if meta.get("v100_commit"):
+        lines.append(
+            f"- **v1.0.0 baseline:** tag `{_md_esc(meta.get('v100_tag', 'v1.0.0'))}` (`{_md_esc(str(meta['v100_commit'])[:12])}`)"
         )
     if isinstance(meta.get("engine_versions"), dict) and meta["engine_versions"]:
         vparts = [f"{_md_esc(k)}=`{_md_esc(v)}`" for k, v in sorted(meta["engine_versions"].items())]
@@ -270,6 +351,67 @@ def format_markdown(doc):
                 f"{_fmt_status(r)} | {png_b} | {_fmt_lat(r.get('warm_ms'))} | {qps} | {iso} |"
             )
         lines.append("")
+
+    b4_runs = by_suite.get("build_4g")
+    if b4_runs:
+        lines.extend([
+            "#### 4 GiB (`swap=0`) Build & `gpstiles verify` Proof",
+            "",
+            "| Dataset | Engine | Cap | `--mem` | `--time-step` | Status | Output Size | Build (s) | `anon` Peak / `VmHWM` | `memory.peak` (incl. page cache) | `oom_kill` | `verify` (s) |",
+            "|---|---|---:|---|---:|---|---:|---:|---:|---:|---:|---:|",
+        ])
+        for r in b4_runs:
+            ts = f"{int(r['time_step'])}s" if r.get("time_step") is not None else "n/a"
+            el = f"{float(r['elapsed_sec']):.2f}" if isinstance(r.get("elapsed_sec"), (int, float)) else "n/a"
+            vs = f"{float(r['verify_sec']):.2f}" if isinstance(r.get("verify_sec"), (int, float)) else "n/a"
+            anon_hwm = f"{_fmt_bytes(r.get('anon_peak_bytes'))} / {_fmt_bytes(r.get('vm_hwm_bytes'))}"
+            lines.append(
+                f"| {_md_esc(r.get('dataset', ''))} | `{_md_esc(r['engine'])}` | {_fmt_cap(r.get('cap_bytes'))} | "
+                f"`{_md_esc(r.get('mem_arg', 'n/a'))}` | {ts} | {_fmt_status(r)} | {_fmt_bytes(r.get('disk_bytes'))} | "
+                f"{el} | {anon_hwm} | {_fmt_bytes(r.get('memory_peak_bytes'))} | {int(r.get('oom_kill_count', 0))} | {vs} |"
+            )
+        lines.append("")
+
+    ho_runs = by_suite.get("held_out")
+    if ho_runs:
+        ds_lbl = _md_esc(ho_runs[0].get("dataset", meta.get("dataset_label", "")))
+        cap_lbl = _fmt_cap(ho_runs[0].get("cap_bytes"))
+        lines.extend([
+            f"#### Held-Out Spatio-Temporal Benchmark ({ds_lbl}, {cap_lbl} cap, `swap=0`)",
+            "",
+            "| Engine | Status | Disk Size | Ingest (s) | `VmHWM` | `memory.peak` | Warm p50 / p95 / p99 (ms) | VM-Cold p50 / p95 (ms) | Parity |",
+            "|---|---|---:|---:|---:|---:|---:|---:|---|",
+        ])
+        for r in ho_runs:
+            ing = f"{float(r['ingest_sec']):.1f}" if isinstance(r.get("ingest_sec"), (int, float)) else "n/a"
+            lines.append(
+                f"| `{_md_esc(step30_engine_label(r))}` | {_fmt_status(r)} | {_fmt_bytes(r.get('disk_bytes'))} | "
+                f"{ing} | {_fmt_bytes(r.get('vm_hwm_bytes'))} | {_fmt_bytes(r.get('memory_peak_bytes'))} | "
+                f"{fmt_heldout_warm(r)} | {fmt_heldout_cold(r)} | {fmt_heldout_parity(r)} |"
+            )
+        lines.append("")
+
+        class_order = ("wide_1d", "wide_1h", "city_1d", "city_1h", "local_1d", "local_1h")
+        have_classes = any(isinstance((r.get("held_out") or {}).get("by_class"), dict) for r in ho_runs)
+        if have_classes:
+            hdr = ["Class"] + [f"`{_md_esc(step30_engine_label(r))}`" for r in ho_runs]
+            sep = ["---"] + ["---:"] * len(ho_runs)
+            lines.extend([
+                f"##### Per-class warm p50 / p95 (VM-cold p50) ms — {ds_lbl}",
+                "",
+                "| " + " | ".join(hdr) + " |",
+                "| " + " | ".join(sep) + " |",
+            ])
+            for cls in class_order:
+                row = [f"`{cls}`"]
+                for r in ho_runs:
+                    bc = (r.get("held_out") or {}).get("by_class") or {}
+                    if cls in bc:
+                        row.append(fmt_heldout_class_cell(bc[cls]))
+                    else:
+                        row.append(_fmt_status(r))
+                lines.append("| " + " | ".join(row) + " |")
+            lines.append("")
 
     return "\n".join(lines).rstrip() + "\n"
 

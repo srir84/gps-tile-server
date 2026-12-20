@@ -25,24 +25,28 @@ jobs:
             arch: x86_64
             chrome: /usr/bin/google-chrome
             demo_smoke: true
+            release_smoke: true
           - name: linux-x86_64-clang
             os: ubuntu-24.04
             cc: clang
             arch: x86_64
             chrome: /usr/bin/google-chrome
             demo_smoke: false
+            release_smoke: true
           - name: linux-arm64-clang
             os: ubuntu-24.04-arm
             cc: clang
             arch: arm64
             chrome: ""
             demo_smoke: true
+            release_smoke: true
           - name: macos-arm64-clang
             os: macos-15
             cc: clang
             arch: arm64
             chrome: ""
             demo_smoke: true
+            release_smoke: true
     env:
       CC: ${{ matrix.cc }}
       GPSTILES_CHROME: ${{ matrix.chrome }}
@@ -177,3 +181,24 @@ jobs:
               p.terminate()
               p.wait(timeout=10)
           PY
+      - name: Multi-arch release package & reproducibility smoke test
+        if: matrix.release_smoke
+        run: |
+          RELEASE_CC=$CC SOURCE_DATE_EPOCH=1700000000 bash tools/release.sh --package-only test build/rel-ci-1
+          RELEASE_CC=$CC SOURCE_DATE_EPOCH=1700000000 bash tools/release.sh --package-only test build/rel-ci-2
+          pkg1=$(ls build/rel-ci-1/gpstiles-test-*.tar.gz)
+          pkg2=$(ls build/rel-ci-2/gpstiles-test-*.tar.gz)
+          if command -v sha256sum >/dev/null 2>&1; then
+            h1=$(sha256sum "$pkg1" | awk '{print $1}')
+            h2=$(sha256sum "$pkg2" | awk '{print $1}')
+            (cd build/rel-ci-1 && sha256sum -c "$(basename "$pkg1").sha256")
+          else
+            h1=$(shasum -a 256 "$pkg1" | awk '{print $1}')
+            h2=$(shasum -a 256 "$pkg2" | awk '{print $1}')
+            (cd build/rel-ci-1 && shasum -a 256 -c "$(basename "$pkg1").sha256")
+          fi
+          echo "reproducible release tarball: $(basename "$pkg1") sha256=$h1"
+          test "$h1" = "$h2"
+      - name: Step 30 offline benchmark & doc integrity validation
+        if: matrix.release_smoke
+        run: STEP30_SKIP_DOCKER=1 bash tests/validate/step-30.sh
