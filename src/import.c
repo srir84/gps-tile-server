@@ -33,20 +33,176 @@ int import_delim_ok(char c)
     return c != '\0' && c != '\n' && c != '\r' && strchr(NUMBER_CHARS, c) == NULL;
 }
 
-/* Finds column `col` (1-based). Returns 0 and sets *start and *length, or -1 if the line is too short. */
-static int find_column(char *line, size_t length, char delim, unsigned col, char **start, size_t *field_length)
+/* Single-pass column extractor for up to 3 requested 1-based columns.
+ * For non-TSV lines containing '"', validates single-line CSV quotes across the ENTIRE row (rejecting
+ * unclosed or malformed quotes anywhere so multiline fields or broken quotes never shift columns).
+ * For TSV ('\t') or lines without '"', uses pure memchr(delim) scanning for speed and TSV safety. */
+static int find_row_columns(char *line, size_t length, char delim, unsigned lon_col, unsigned lat_col,
+                            unsigned time_col, char **lon_s, size_t *lon_n, char **lat_s, size_t *lat_n,
+                            char **time_s, size_t *time_n)
 {
-    char *p = line, *end = line + length;
-    for (unsigned i = 1; i < col; i++) {
-        p = memchr(p, delim, (size_t)(end - p));
-        if (p == NULL)
-            return -1;
-        p++;
+    int need_time = time_col != 0;
+    int got_lon = 0, got_lat = 0, got_time = !need_time;
+    unsigned max_col = lon_col > lat_col ? lon_col : lat_col;
+    if (time_col > max_col)
+        max_col = time_col;
+
+    if (delim == '\t' || delim == '"' || memchr(line, '"', length) == NULL) {
+        char *p = line, *end = line + length;
+        for (unsigned k = 1;; k++) {
+            char *next = memchr(p, delim, (size_t)(end - p));
+            size_t flen = (size_t)((next != NULL ? next : end) - p);
+            if (k == lon_col) {
+                *lon_s = p;
+                *lon_n = flen;
+                got_lon = 1;
+            }
+            if (k == lat_col) {
+                *lat_s = p;
+                *lat_n = flen;
+                got_lat = 1;
+            }
+            if (need_time && k == time_col) {
+                *time_s = p;
+                *time_n = flen;
+                got_time = 1;
+            }
+            if (k >= max_col)
+                return (got_lon && got_lat && got_time) ? 0 : -1;
+            if (next == NULL)
+                return -1;
+            p = next + 1;
+        }
     }
-    char *next = memchr(p, delim, (size_t)(end - p));
-    *start = p;
-    *field_length = (size_t)((next != NULL ? next : end) - p);
-    return 0;
+
+    size_t i = 0;
+    for (unsigned k = 1;; k++) {
+        size_t begin, end;
+        if (i < length && line[i] == '"') {
+            begin = ++i;
+            for (;;) {
+                char *quote = memchr(line + i, '"', length - i);
+                if (quote == NULL)
+                    return -1; /* unclosed quote (including split multiline record) */
+                i = (size_t)(quote - line);
+                if (i + 1 < length && line[i + 1] == '"') {
+                    i += 2;
+                    continue;
+                }
+                break;
+            }
+            end = i++;
+            if (i < length && line[i] != delim)
+                return -1; /* trailing text after closing quote */
+        } else {
+            begin = i;
+            char *next = memchr(line + i, delim, length - i);
+            i = next != NULL ? (size_t)(next - line) : length;
+            end = i;
+        }
+        if (k == lon_col) {
+            *lon_s = line + begin;
+            *lon_n = end - begin;
+            got_lon = 1;
+        }
+        if (k == lat_col) {
+            *lat_s = line + begin;
+            *lat_n = end - begin;
+            got_lat = 1;
+        }
+        if (need_time && k == time_col) {
+            *time_s = line + begin;
+            *time_n = end - begin;
+            got_time = 1;
+        }
+        if (i >= length)
+            return (got_lon && got_lat && got_time) ? 0 : -1;
+        i++;
+    }
+}
+
+static int ascii_lower(unsigned char c)
+{
+    return (c >= 'A' && c <= 'Z') ? (int)(c + ('a' - 'A')) : (int)c;
+}
+
+static int header_name_match(const char *field, size_t flen, int quoted, const char *want)
+{
+    char norm[256];
+    size_t n = 0;
+    for (size_t i = 0; i < flen; i++) {
+        if (quoted && field[i] == '"' && i + 1 < flen && field[i + 1] == '"')
+            i++;
+        if (n + 1 >= sizeof norm)
+            return 0;
+        norm[n++] = field[i];
+    }
+    size_t lo = 0, hi = n;
+    while (lo < hi && (norm[lo] == ' ' || norm[lo] == '\t'))
+        lo++;
+    while (hi > lo && (norm[hi - 1] == ' ' || norm[hi - 1] == '\t'))
+        hi--;
+    size_t wlen = strlen(want);
+    if (hi - lo != wlen)
+        return 0;
+    for (size_t i = 0; i < wlen; i++) {
+        if (ascii_lower((unsigned char)norm[lo + i]) != ascii_lower((unsigned char)want[i]))
+            return 0;
+    }
+    return 1;
+}
+
+int import_find_header_col(const char *line, size_t length, char delim, const char *name)
+{
+    if (line == NULL || name == NULL || name[0] == '\0')
+        return -1;
+    if (length > 0 && line[length - 1] == '\r')
+        length--;
+    if (length >= 3 && (unsigned char)line[0] == 0xEF && (unsigned char)line[1] == 0xBB &&
+        (unsigned char)line[2] == 0xBF) {
+        line += 3;
+        length -= 3;
+    }
+    if (length == 0)
+        return 0;
+    int allow_quotes = (delim != '\t' && delim != '"');
+    size_t i = 0;
+    int match = 0;
+    for (unsigned k = 1;; k++) {
+        size_t begin, end;
+        int quoted = 0;
+        if (allow_quotes && i < length && line[i] == '"') {
+            quoted = 1;
+            begin = ++i;
+            for (;;) {
+                const char *quote = memchr(line + i, '"', length - i);
+                if (quote == NULL)
+                    return -1;
+                i = (size_t)(quote - line);
+                if (i + 1 < length && line[i + 1] == '"') {
+                    i += 2;
+                    continue;
+                }
+                break;
+            }
+            end = i++;
+            if (i < length && line[i] != delim)
+                return -1;
+        } else {
+            begin = i;
+            const char *next = memchr(line + i, delim, length - i);
+            i = next != NULL ? (size_t)(next - line) : length;
+            end = i;
+        }
+        if (header_name_match(line + begin, end - begin, quoted, name)) {
+            if (k > 10000u || match != 0)
+                return -1; /* duplicate match or column index past limit */
+            match = (int)k;
+        }
+        if (i >= length)
+            return match;
+        i++;
+    }
 }
 
 enum import_result import_point(double lon, double lat, uint64_t *code)
@@ -260,9 +416,10 @@ int import_parse_timestamp(const char *text, size_t length, int64_t *out)
             return -1;
     }
 
-    /* Format B: ISO-8601 UTC YYYY-MM-DD('T'|' ')HH:MM:SS['.'<1..9 digits>]['Z'] */
+    /* Format B: ISO-8601 / RFC-3339 YYYY-MM-DD('T'|'t'|' ')HH:MM:SS['.'<1..9 digits>][('Z'|'z')|[+-]HH[:MM]|HHMM] */
     if (length >= 19u && text[4] == '-') {
-        if (text[7] != '-' || (text[10] != 'T' && text[10] != ' ') || text[13] != ':' || text[16] != ':')
+        if (text[7] != '-' || (text[10] != 'T' && text[10] != 't' && text[10] != ' ') ||
+            text[13] != ':' || text[16] != ':')
             return -1;
         unsigned year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
         if (parse_fixed_u(text + 0, 4, &year) != 0 || parse_fixed_u(text + 5, 2, &month) != 0 ||
@@ -282,8 +439,35 @@ int import_parse_timestamp(const char *text, size_t length, int64_t *out)
             if (flen == 0 || flen > 9u)
                 return -1;
         }
-        if (i < length && text[i] == 'Z')
-            i++;
+        int64_t tz_offset = 0;
+        if (i < length) {
+            if (text[i] == 'Z' || text[i] == 'z') {
+                i++;
+            } else if (text[i] == '+' || text[i] == '-') {
+                int sign = text[i] == '+' ? 1 : -1;
+                i++;
+                size_t rem = length - i;
+                unsigned oh = 0, om = 0;
+                if (rem == 2u) {
+                    if (parse_fixed_u(text + i, 2, &oh) != 0)
+                        return -1;
+                    i += 2u;
+                } else if (rem == 4u) {
+                    if (parse_fixed_u(text + i, 2, &oh) != 0 || parse_fixed_u(text + i + 2, 2, &om) != 0)
+                        return -1;
+                    i += 4u;
+                } else if (rem == 5u && text[i + 2] == ':') {
+                    if (parse_fixed_u(text + i, 2, &oh) != 0 || parse_fixed_u(text + i + 3, 2, &om) != 0)
+                        return -1;
+                    i += 5u;
+                } else {
+                    return -1;
+                }
+                if (oh > 23u || om > 59u)
+                    return -1;
+                tz_offset = (int64_t)sign * ((int64_t)oh * 3600 + (int64_t)om * 60);
+            }
+        }
         if (i != length)
             return -1;
 
@@ -295,7 +479,7 @@ int import_parse_timestamp(const char *text, size_t length, int64_t *out)
         unsigned doy = (153u * mp + 2u) / 5u + day - 1u;
         unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
         int64_t days = era * 146097 + (int64_t)doe - 719468;
-        int64_t sec = days * 86400 + (int64_t)hour * 3600 + (int64_t)minute * 60 + (int64_t)second;
+        int64_t sec = days * 86400 + (int64_t)hour * 3600 + (int64_t)minute * 60 + (int64_t)second - tz_offset;
         if (sec < IMPORT_TIME_MIN || sec > IMPORT_TIME_MAX)
             return -1;
         *out = sec;
@@ -409,16 +593,13 @@ enum import_result import_row_timed(char *line, size_t length, const struct impo
     if (length == 0)
         return IMPORT_BLANK;
 
-    char *lon_text, *lat_text, *time_text = NULL;
-    size_t lon_length, lat_length, time_length = 0;
+    char *lon_text = NULL, *lat_text = NULL, *time_text = NULL;
+    size_t lon_length = 0, lat_length = 0, time_length = 0;
     double lon, lat;
     int64_t parsed_ts = 0;
     /* Locate all column spans BEFORE writing any NUL delimiters into `line`. */
-    if (find_column(line, length, options->delim, options->lon_col, &lon_text, &lon_length) != 0 ||
-        find_column(line, length, options->delim, options->lat_col, &lat_text, &lat_length) != 0)
-        return IMPORT_MALFORMED;
-    if (options->time_col != 0 &&
-        find_column(line, length, options->delim, options->time_col, &time_text, &time_length) != 0)
+    if (find_row_columns(line, length, options->delim, options->lon_col, options->lat_col, options->time_col,
+                         &lon_text, &lon_length, &lat_text, &lat_length, &time_text, &time_length) != 0)
         return IMPORT_MALFORMED;
 
     /* End each numeric field so strtod can't read on into the delimiter (with --delim x, "0x10" is hex). */
@@ -647,6 +828,12 @@ static int gpx_stream(FILE *in, FILE *out, struct import_counts *counts)
 
 int import_stream(FILE *in, FILE *out, const struct import_options *options, struct import_counts *counts)
 {
+    return import_stream_diag(in, out, options, counts, NULL);
+}
+
+int import_stream_diag(FILE *in, FILE *out, const struct import_options *options, struct import_counts *counts,
+                       struct import_diag *diag)
+{
     if (options->gpx)
         return gpx_stream(in, out, counts);
     int polyline = options->polyline_col != 0;
@@ -673,6 +860,7 @@ int import_stream(FILE *in, FILE *out, const struct import_options *options, str
         if (++line_number <= options->skip)
             continue;
 
+        uint64_t mal_before = counts->skipped_malformed;
         if (got == LINE_TOO_LONG) {
             counts->rows++;
             status = take(IMPORT_MALFORMED, 0, options->time_col != 0, 0, out, counts);
@@ -692,6 +880,10 @@ int import_stream(FILE *in, FILE *out, const struct import_options *options, str
             counts->rows++;
             status = take(result, code, options->time_col != 0, ts, out, counts);
         }
+        if (diag != NULL && diag->first_malformed_line == 0u && counts->skipped_malformed > mal_before)
+            diag->first_malformed_line = (uint64_t)line_number;
+        if (diag != NULL && diag->on_progress != NULL && (counts->rows & 0xFFFFu) == 0u)
+            diag->on_progress(counts->rows, counts->imported, diag->progress_ctx);
         if (status != 0)
             break;
     }

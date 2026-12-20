@@ -76,6 +76,8 @@ int fuzz_import_one(const uint8_t *data, size_t size)
             char delim = (sel & 1u) ? '\t' : ',';
             unsigned col = (unsigned)((sel >> 1) & 7u) + 1u;
             (void)import_csv_column(rb, rlen, delim, col, &field, &flen);
+            (void)import_find_header_col(rb, rlen, delim, "lon");
+            (void)import_find_header_col(rb, rlen, delim, "latitude");
 
             struct import_options opt = {
                 .lon_col = (unsigned)((sel >> 1) & 3u) + 1u,
@@ -187,7 +189,7 @@ size_t LLVMFuzzerCustomMutator(uint8_t *Data, size_t Size, size_t MaxSize, unsig
     /* 50% of mutations on timed-header seeds vary the 64-bit count and repair the header CRC
      * so import_decode_timed_header() gets deep valid-CRC coverage alongside malformed headers! */
     if ((Seed & 1u) != 0u && nsz >= 1u + IMPORT_TIMED_HEADER_SIZE &&
-        memcmp(Data + 1u, "GPSTPTS1", 8) == 0) {
+        memcmp(Data + 1u, IMPORT_TIMED_MAGIC, 8) == 0) {
         uint64_t cnt = 0u;
         for (unsigned k = 0u; k < 8u; k++)
             cnt |= (uint64_t)Data[1u + 16u + k] << (8u * k);

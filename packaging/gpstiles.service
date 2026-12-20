@@ -1,0 +1,40 @@
+# Hardened systemd unit for gpstiles (Linux).
+# Install:
+#   sudo install -m 0755 gpstiles /usr/local/bin/gpstiles
+#   sudo useradd -r -s /usr/sbin/nologin gpstiles
+#   sudo install -d -m 0755 -o root -g root /var/lib/gpstiles
+#   sudo install -m 0644 my-dataset.gpt2 /var/lib/gpstiles/
+#   # Behind a reverse proxy? Add --allow-host maps.example.com --public-cache to ExecStart.
+#   sudo install -m 0644 packaging/gpstiles.service /etc/systemd/system/gpstiles.service
+#   sudo systemctl daemon-reload && sudo systemctl enable --now gpstiles
+
+[Unit]
+Description=gpstiles GPS tile and spatio-temporal query server
+After=network-online.target
+Wants=network-online.target
+ConditionDirectoryNotEmpty=/var/lib/gpstiles
+
+[Service]
+Type=simple
+User=gpstiles
+Group=gpstiles
+ExecStart=/bin/sh -c 'set -- /var/lib/gpstiles/*.gpt2; if [ ! -e "$1" ]; then echo "gpstiles: no .gpt2 files in /var/lib/gpstiles" >&2; exit 2; fi; exec /usr/local/bin/gpstiles serve --host 127.0.0.1 --port 8080 --cache-mib 64 "$@"'
+Restart=on-failure
+RestartPreventExitStatus=2
+RestartSec=2
+LimitNOFILE=65536
+MemoryMax=4G
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

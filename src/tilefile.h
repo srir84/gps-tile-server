@@ -41,6 +41,7 @@ struct tilefile {
     enum tilefile_format format;
     const unsigned char *points; /* v1 only: header.count little-endian uint64 codes (NULL for v2) */
     void *map;                   /* v1 mmap base, or NULL (tilefile_check / v2) */
+    int v1_fd_plus1;             /* v1 open fd + 1 for fstat() health checks (0 when buffer-backed or v2) */
     uint64_t size;               /* bytes in the whole file (64-bit safe on 32-bit platforms) */
     struct gpt2_file *v2;        /* v2 handle (NULL for v1); owns fd or borrows check buffer */
     struct tilefile_stat_snap open_stat;

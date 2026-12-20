@@ -132,13 +132,14 @@ static int decisions_match(const struct server_head_decision *a, const struct se
     if (a->status == SERVER_HEAD_ERROR)
         return a->error_code == b->error_code && a->is_head == b->is_head;
     if (a->status == SERVER_HEAD_OK) {
-        return a->method_kind == b->method_kind && a->is_head == b->is_head && a->http11 == b->http11 &&
-               a->keep_alive == b->keep_alive && a->head_len == b->head_len && a->headers_off == b->headers_off &&
-               a->headers_len == b->headers_len && a->route.kind == b->route.kind &&
+        return a->method_kind == b->method_kind && a->is_head == b->is_head && a->is_options == b->is_options &&
+               a->http11 == b->http11 && a->keep_alive == b->keep_alive && a->head_len == b->head_len &&
+               a->headers_off == b->headers_off && a->headers_len == b->headers_len && a->route.kind == b->route.kind &&
                a->route.dataset == b->route.dataset && a->route.zoom == b->route.zoom && a->route.x == b->route.x &&
                a->route.y == b->route.y && a->route.has_time == b->route.has_time && a->route.t0 == b->route.t0 &&
                a->route.t1 == b->route.t1 && a->route.has_max == b->route.has_max &&
                a->route.max_scale == b->route.max_scale && a->route.has_v == b->route.has_v &&
+               a->route.include_time == b->route.include_time &&
                strcmp(a->route.v_tag, b->route.v_tag) == 0 && a->route.box.x0 == b->route.box.x0 &&
                a->route.box.y0 == b->route.box.y0 && a->route.box.x1 == b->route.box.x1 &&
                a->route.box.y1 == b->route.box.y1 && a->route.file == b->route.file &&
@@ -251,6 +252,49 @@ int fuzz_http_one(const uint8_t *data, size_t size)
             fuzz_abort();
         }
         free(inc);
+    }
+
+    /* 3. Also fuzz --allow-host + --cors OPTIONS preflight via server_head_decide_opts() (one-shot vs split). */
+    {
+        static const char *const fuzz_hosts[2] = {"maps.example.com", "tiles.internal"};
+        char *opt1 = malloc(wire_len);
+        char *opt2 = malloc(wire_len);
+        if (opt1 != NULL && opt2 != NULL) {
+            memcpy(opt1, data, wire_len);
+            struct server_head_state ost1 = {.used = wire_len, .scan_pos = 0u, .skipped_leading_crlf = 0};
+            struct server_head_decision odec1;
+            server_head_decide_opts(opt1, &ost1, g_fuzz_ds, 2u, fuzz_hosts, 2u, 1, &odec1);
+
+            struct server_head_state ost2 = {.used = 0u, .scan_pos = 0u, .skipped_leading_crlf = 0};
+            struct server_head_decision odec2;
+            memset(&odec2, 0, sizeof odec2);
+            size_t osplit = wire_len > 3u ? (size_t)(data[0] % (wire_len - 2u)) + 2u : wire_len;
+            size_t ocuts[4] = {1u, 2u, osplit, wire_len};
+            size_t ofed = 0u;
+            for (size_t ci = 0u; ci < 4u && ofed < wire_len; ci++) {
+                size_t target = ocuts[ci] > wire_len ? wire_len : ocuts[ci];
+                if (target <= ofed)
+                    continue;
+                size_t add = target - ofed;
+                memcpy(opt2 + ost2.used, data + ofed, add);
+                ost2.used += add;
+                ofed = target;
+                server_head_decide_opts(opt2, &ost2, g_fuzz_ds, 2u, fuzz_hosts, 2u, 1, &odec2);
+                if (odec2.status != SERVER_HEAD_INCOMPLETE)
+                    break;
+            }
+            if (odec1.status == SERVER_HEAD_OK || odec2.status == SERVER_HEAD_OK) {
+                if (!decisions_match(&odec1, &odec2))
+                    fuzz_abort();
+            } else if (odec1.status != odec2.status) {
+                fuzz_abort();
+            } else if (odec1.status == SERVER_HEAD_ERROR &&
+                       (odec1.error_code != odec2.error_code || odec1.is_head != odec2.is_head)) {
+                fuzz_abort();
+            }
+        }
+        free(opt1);
+        free(opt2);
     }
 
     free(one);

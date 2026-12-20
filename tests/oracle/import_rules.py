@@ -34,6 +34,37 @@ def code(lon, lat):
     return spread(x) | (spread(y) << 1)
 
 
+def csv_fields(line, delim=b","):
+    """Splits a single-line CSV row supporting quoted fields ("..." with "" escapes).
+    Returns a list of unquoted field bytes, or None if any quote is unclosed or has trailing text."""
+    if delim in (b"\t", b'"') or b'"' not in line:
+        return line.split(delim)
+    fields, i, n = [], 0, len(line)
+    while True:
+        if line[i:i + 1] == b'"':
+            j = i + 1
+            while True:
+                q = line.find(b'"', j)
+                if q < 0:
+                    return None
+                if line[q + 1:q + 2] == b'"':
+                    j = q + 2
+                    continue
+                break
+            fields.append(line[i + 1:q])
+            i = q + 1
+            if i < n and line[i:i + 1] != delim:
+                return None
+        else:
+            d = line.find(delim, i)
+            end = n if d < 0 else d
+            fields.append(line[i:end])
+            i = end
+        if i >= n:
+            return fields
+        i += 1
+
+
 def classify(line, lon_col, lat_col, delim=b","):
     """One line without its '\\n' → ('blank' | 'point' | 'zero' | 'out_of_range' | 'malformed', code or None)."""
     if len(line) > MAX_LINE:
@@ -42,8 +73,8 @@ def classify(line, lon_col, lat_col, delim=b","):
         line = line[:-1]
     if line == b"":
         return "blank", None
-    fields = line.split(delim)
-    if len(fields) < max(lon_col, lat_col):
+    fields = csv_fields(line, delim)
+    if fields is None or len(fields) < max(lon_col, lat_col):
         return "malformed", None
     lon_text, lat_text = fields[lon_col - 1], fields[lat_col - 1]
     if not NUMBER.fullmatch(lon_text) or not NUMBER.fullmatch(lat_text):

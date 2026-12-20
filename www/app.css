@@ -18,17 +18,20 @@
     border-radius: 6px; padding: 6px; cursor: pointer; font: inherit; }
   #switch button.on { border-color: var(--accent); color: var(--accent); background: rgba(79, 209, 181, 0.08); }
   #side { top: 14px; right: 14px; width: 260px; max-height: calc(100% - 28px); overflow: auto; }
-  #side section { padding: 12px 14px; border-bottom: 1px solid var(--line); }
+  #side section { padding: 8px 14px; border-bottom: 1px solid var(--line); }
   #side section:last-child { border-bottom: 0; }
-  #side h2 { margin: 0 0 8px; font-size: 11px; letter-spacing: 0.08em; color: var(--muted); }
-  .row { display: flex; justify-content: space-between; align-items: center; margin: 4px 0; }
+  #side h2 { margin: 0 0 5px; font-size: 11px; letter-spacing: 0.08em; color: var(--muted); }
+  .row { display: flex; justify-content: space-between; align-items: center; margin: 2px 0; }
   .row b { font-weight: 600; font-variant-numeric: tabular-nums; }
   .row input { accent-color: var(--accent); }
+  .row-checks { display: flex; align-items: center; gap: 8px; }
+  .inline-opt { display: inline-flex; align-items: center; gap: 3px; font-size: 11px; color: var(--muted); cursor: pointer; }
+  .inline-opt input { margin: 0; }
   #legend-bar { height: 10px; border-radius: 3px;
     background: linear-gradient(90deg, #8c2981, #b73779, #de4968, #fe9f6d, #fcfdbf); }
   #legend-labels { display: flex; justify-content: space-between; color: var(--muted); margin-top: 4px;
     font: 11px var(--mono); }
-  #side .note { color: var(--muted); font-size: 11px; margin: 6px 0 0; }
+  #side .note { color: var(--muted); font-size: 11px; margin: 4px 0 0; }
   #requests { font: 11px var(--mono); }
   #requests div { display: flex; gap: 6px; white-space: nowrap; }
   #requests .status { color: var(--accent); }
@@ -38,30 +41,37 @@
   #help { position: absolute; z-index: 1000; left: 50%; transform: translateX(-50%); bottom: 8px;
     color: var(--muted); font-size: 11px; pointer-events: none; }
   .base-dark { filter: invert(1) hue-rotate(180deg) brightness(0.7) contrast(0.9) saturate(0.35); }
+  .base-dark.base-light { filter: none; }
   .tool { background: transparent; color: var(--accent); border: 1px solid var(--accent); border-radius: 6px;
     padding: 4px 10px; cursor: pointer; font: inherit; text-decoration: none; }
   .tool.on { background: var(--accent); color: var(--bg); }
   .tool-sm { padding: 2px 7px; font-size: 11px; }
   .tool:disabled { opacity: 0.4; cursor: default; }
   #time-section[hidden] { display: none; }
-  .section-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+  .section-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 5px; }
   .section-head h2 { margin: 0; }
-  #time-spark-wrap { position: relative; height: 54px; margin: 4px 0 8px; border: 1px solid var(--line);
+  #time-spark-wrap { position: relative; height: 44px; margin: 2px 0 5px; border: 1px solid var(--line);
     border-radius: 6px; background: rgba(14, 17, 23, 0.7); cursor: crosshair; touch-action: none; overflow: hidden; }
   #time-spark { display: block; width: 100%; height: 100%; }
   #time-brush { position: absolute; top: 0; bottom: 0; left: 0; width: 100%;
     background: rgba(79, 209, 181, 0.16); border-left: 2px solid var(--accent); border-right: 2px solid var(--accent);
     box-sizing: border-box; pointer-events: none; }
-  #time-controls { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin: 0 0 6px; }
+  #time-controls { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin: 0 0 4px; }
   .time-opt { display: flex; align-items: center; gap: 4px; font-size: 11px; color: var(--muted); cursor: pointer; }
   .time-opt input { accent-color: var(--accent); margin: 0; }
-  .time-row { display: flex; justify-content: space-between; align-items: center; margin: 4px 0 2px; font-size: 12px; }
+  .time-row { display: flex; justify-content: space-between; align-items: center; margin: 2px 0 1px; font-size: 12px; }
   .time-row b { font: 11px var(--mono); font-variant-numeric: tabular-nums; }
-  .time-slider { width: 100%; margin: 2px 0 6px; accent-color: var(--accent); cursor: pointer; }
-  #time-presets { display: flex; gap: 4px; margin-top: 4px; }
+  .time-slider { width: 100%; margin: 1px 0 4px; accent-color: var(--accent); cursor: pointer; }
+  #time-presets { display: flex; gap: 4px; margin-top: 3px; }
   #time-presets button { flex: 1; text-align: center; }
-  #export { display: inline-block; margin-top: 6px; }
-  #export[hidden] { display: none; }
+  #export-time-wrap { margin-top: 5px; }
+  #export-time-wrap[hidden] { display: none; }
+  #box-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-top: 5px; }
+  #box-actions[hidden] { display: none; }
+  #export { display: inline-block; padding: 2px 7px; font-size: 11px; }
+  #export[hidden], #box-copy[hidden], #box-clear[hidden] { display: none; }
+  #panel-toggle { display: none; bottom: 28px; right: 14px; padding: 6px 12px; background: var(--panel); }
+  .sr-copy { position: fixed; left: -9999px; opacity: 0; }
   .drawing, .drawing .leaflet-interactive { cursor: crosshair !important; }
   #error { display: none; top: 50%; left: 50%; transform: translate(-50%, -50%); padding: 16px 20px; }
   .heat-tile img { display: block; width: 256px; height: 256px; }
@@ -74,8 +84,10 @@
   .leaflet-control-attribution a { color: var(--accent); }
   .leaflet-bar a { background: var(--panel); color: var(--text); border-color: var(--line); }
   @media (max-width: 700px) {
-    #side { top: auto; bottom: 14px; left: 14px; right: 14px; width: auto; max-height: 45%; }
-    #side > section:not(#time-section) { display: none; }
-    #side:has(> #time-section[hidden]) { display: none; }
+    #panel-toggle { display: block; }
+    #side { top: auto; bottom: 68px; left: 14px; right: 14px; width: auto; max-height: 55%; }
+    #side:not(.open) > section:not(#time-section) { display: none; }
+    #side:not(.open):has(> #time-section[hidden]) { display: none; }
     #title { width: auto; right: 14px; }
+    #help { display: none; }
   }

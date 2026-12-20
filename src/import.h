@@ -67,9 +67,19 @@ long import_parse_polyline(const char *text, size_t length, double *lonlat, size
 enum import_result import_gpx_point(const char *text, size_t n, uint64_t *code);
 
 /* Parses a timestamp in Unix epoch seconds (signed int/decimal, negative fractional floored) or
- * ISO-8601 UTC (YYYY-MM-DD[T ]HH:MM:SS[.frac][Z]) into *out in [IMPORT_TIME_MIN, IMPORT_TIME_MAX].
- * Locale/TZ-independent. Returns 0 if ok, -1 otherwise. */
+ * ISO-8601 / RFC-3339 (YYYY-MM-DD[Tt ]HH:MM:SS[.frac][Zz|[+-]HH[:MM]|HHMM]) converted to UTC in
+ * [IMPORT_TIME_MIN, IMPORT_TIME_MAX]. Locale/TZ-independent. Returns 0 if ok, -1 otherwise. */
 int import_parse_timestamp(const char *text, size_t length, int64_t *out);
+
+/* Resolves a header column name (case-insensitive, BOM/quote/space-trimmed) in a header line.
+ * Returns 1..10000 on unique match, 0 if not found, or -1 on malformed quotes or duplicate match. */
+int import_find_header_col(const char *line, size_t length, char delim, const char *name);
+
+struct import_diag {
+    uint64_t first_malformed_line; /* 0 if none, else 1-based line number of first malformed row */
+    void (*on_progress)(uint64_t rows, uint64_t imported, void *ctx);
+    void *progress_ctx;
+};
 
 /* Encodes/decodes the 36-byte timed .pts header (magic "GPSTPTT\0", version 1, record_size 16,
  * count, header CRC-32, 8 zero reserved bytes; total size ≡ 4 mod 8, disjoint from untimed 8*N).
@@ -88,5 +98,7 @@ enum import_result import_row(char *line, size_t length, const struct import_opt
  * (untimed) or 16 little-endian bytes {code, ts} (when options->time_col != 0; caller writes and
  * backpatches the 36-byte timed header). Returns 0, or -1 on a read or write error. */
 int import_stream(FILE *in, FILE *out, const struct import_options *options, struct import_counts *counts);
+int import_stream_diag(FILE *in, FILE *out, const struct import_options *options, struct import_counts *counts,
+                       struct import_diag *diag);
 
 #endif

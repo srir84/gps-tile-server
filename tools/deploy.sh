@@ -241,11 +241,15 @@ restart() {
     return 1
 }
 
-# Stops the service. Returns 1 if it is still loaded afterwards.
+# Stops the service. Waits up to 5 s for async launchctl bootout teardown; returns 1 if still loaded.
 stop_service() {
     if loaded; then
         launchctl bootout "$DOMAIN/$LABEL" 2> /dev/null
     fi
+    for _ in $(seq 50); do
+        loaded || break
+        sleep 0.1
+    done
     ! loaded
 }
 

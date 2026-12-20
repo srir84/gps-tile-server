@@ -8,7 +8,7 @@ All committed machine-readable results live in [`bench/results/step30/`](results
 
 - **Host:** Apple M3 Max MacBook (`Darwin 27.2.0`, `arm64`, 16 cores, 128 GB RAM) running Docker Desktop `29.2.1` (Linux `6.12` VM).
 - **Strict cgroup v2 isolation:** every engine container runs sequentially with `--memory=4g --memory-swap=4g --cpus=4 --pids-limit=4096` (`swap=0`, verified via `/sys/fs/cgroup/memory.max == 4294967296` and `memory.swap.max == 0`). Build/ingest containers are stopped and removed before separate query-only containers are launched over a container-local Linux ext4 volume. HTTP/ClickHouse clients run inside a sibling container on an `--internal` Docker bridge (pure Linux loopback/bridge TCP, no macOS host proxy overhead); PostGIS runs its query client inside the PostGIS container over its local Unix socket (`--network none`), and PostGIS `VmHWM` sums live `postgres` processes (including `shared_buffers` overlap).
-- **Uniform pre-warm eviction & provenance:** before launching each measured warm container across **all 5 engines on all 3 datasets**, [`bench/evict_check.c`](evict_check.c) evicts `100%` of staged/ingested/pixel-check file pages (`total_pages > 0`, `resident_pages == 0`, recorded in `pre_warm_total_pages` / `pre_warm_resident_pages`) so NO page cached by an earlier staging, ingest, or pixel-verification container can warm-hit or understate the query container's cgroup `memory.peak`. Every build and query row across all three JSONs was produced under one locked harness fingerprint (`bench_sha = 37ef4c0540408c38`), matching `oracle_sha256`, and pinned `image_digests`.
+- **Uniform pre-warm eviction & provenance:** before launching each measured warm container across **all 5 engines on all 3 datasets**, [`bench/evict_check.c`](evict_check.c) evicts `100%` of staged/ingested/pixel-check file pages (`total_pages > 0`, `resident_pages == 0`, recorded in `pre_warm_total_pages` / `pre_warm_resident_pages`) so NO page cached by an earlier staging, ingest, or pixel-verification container can warm-hit or understate the query container's cgroup `memory.peak`. Every build and query row across all three JSONs was produced under one locked harness fingerprint (`bench_sha = 37ef4c0540408c38`), matching `oracle_sha256`, and recorded `image_digests` (`"dirty": true` in the JSONs reflects uncommitted Step 30 harness/doc files in the working tree when the benchmark ran).
 - **VM-cold (guest-cold) caveat:** before every cold trial (`120` distinct trials per dataset per engine), the server container is stopped, `evict_check` invokes `posix_fadvise(POSIX_FADV_DONTNEED)` + `mincore()` and asserts `total_pages > 0` and **`resident_pages == 0`** (`0.0%` Linux-VM resident), and the container is restarted cleanly (`gpstiles` also evicts startup metadata pages before issuing the cold query). On macOS Docker Desktop, host macOS can still cache `Docker.raw`, so cold results are explicitly labeled **VM-cold** rather than bare-metal NVMe physical-cold I/O (bare-metal Linux NVMe benchmarking is scheduled as a separate post-v2.0 run).
 - **Pre-declared frozen held-out protocol:** before running any held-out query, [`bench/queries.py`](queries.py) froze a commit-reveal seed (`seed = "gpstiles-step30-v2.0-heldout-20261219"`, `sha256 = 031ec071ee6acf9bbf07b5e5b36ec9cf5cfd8bcc036872f667c8c6c496f8fa96`) using a pure SHA-256 counter-PRNG (identical across Python versions and CPUs). Each dataset has **6 non-tile-aligned spatio-temporal classes** (`{wide, city, local} × {1d, 1h}`) × **100 distinct held-out boxes** (`n = 600` shuffled warm queries after a 20-box disjoint control warm-up; first `20` boxes per class = `n = 120` VM-cold trials) plus **18 companion timed pixel-oracle tiles** (`1,179,648` RGBA pixels per dataset). Every manifest binds both its query geometry (`manifest_sha256`) and every oracle answer, time window, and pixel-grid digest (`oracle_sha256`).
 - **Independent raw-data oracles (zero `.pts`/`.gpt2` trust for counts & pixel-count grids):**
@@ -17,7 +17,7 @@ All committed machine-readable results live in [`bench/results/step30/`](results
   - **NOAA AIS 1.2B** (`queries_ais.json`, sha256 `f1a8d21442e9058d…`, `1,216,355,854` pts, `time_step=300s`, 29 boundary nudges → `0` edge ambiguity): standalone [`bench/raw_oracle.c`](raw_oracle.c) streaming the 151 raw daily NOAA `.zip` archives. Anchors are **day-stratified** (`64` reservoir-sampled anchors per daily archive across all 151 days).
   - **RGBA pixel verification scope:** raw per-pixel count grids (`256×256` little-endian `uint64` arrays = `524,288` B/tile, `oracle_sha256`-bound) come strictly from the raw-data oracles and are verified on `gpstiles_v2` and `gpstiles_v100` (ClickHouse and PostGIS are count-only); RGB/alpha palette conversion applies `.gpt2`'s per-zoom `max_pixel[z]` (structurally checked by `gpstiles verify` plus `max(tile_pixels) <= max_pixel[z]`).
 - **Pinned baselines & images:**
-  - `gpstiles_v2`: Stage 7 `HEAD` (`src_fingerprint = 6cc5db459886+8e5e6d544563df33`, image `sha256:ecb8ef696e9e…`), default `--cache-mib 64` (plus secondary `--cache-mib 512` `DONTNEED` ablation on 668M/1.2B).
+  - `gpstiles_v2`: Stage 7 `HEAD` (`src_fingerprint = 6cc5db459886+8e5e6d544563df33`; built all 3 datasets with `sha256:35d0329ff778…`, served T-Drive 10.1M with `sha256:35d0329ff778…` and AIS 1.2B & NYC 668M with rebuilt image `sha256:cadb33ba194a…` from the exact same `src_fingerprint`), default `--cache-mib 64` (plus secondary `--cache-mib 512` `DONTNEED` ablation on 668M/1.2B).
   - `gpstiles_v100`: tag `v1.0.0` (`28b5fc056b1c7a2d3c58fdb82ac88a5d25f654ae`, image `sha256:d5bc2823b93c…`) over the exact same `.gpt2` wire format.
   - `clickhouse_morton` & `clickhouse_time`: ClickHouse `26.11.20.21` (`@sha256:666c801aabe5…`), `RowBinary` (`24 B/row`) ingest, `OPTIMIZE TABLE ... FINAL` (`1` active part verified), `max_memory_usage=3GiB`, `max_bytes_before_external_sort/group_by=1.5GiB`, `max_threads=4`, `use_query_cache=0`; `clickhouse_morton` uses up to 32 quadtree covering Morton ranges with `EXPLAIN indexes = 1` pruning verified.
   - `postgis`: native ARM64 PostgreSQL `16.16` + PostGIS `3.7.0` (`sha256:91a77a232981…`), `COPY BINARY` → zero-dead-tuple CTAS, `GiST(geom)` + `btree(ts, x, y)` + `BRIN(ts)`, `VACUUM (FREEZE, ANALYZE)`, `shared_buffers=1GB`, `effective_cache_size=3GB`, `work_mem=64MB`, `maintenance_work_mem=512MB`, `jit=off`, `max_parallel_workers_per_gather=4`.
@@ -180,6 +180,76 @@ python3 -I -B bench/run.py --mode held-out --caps 4g --cpus 4 \
 # 4. Format any committed summary JSON back into deterministic GitHub Markdown:
 python3 -I -B bench/format_md.py bench/results/step30/bench_ais.json
 
-# 5. Offline validator (verifies all JSONs, README.md, bench/README.md, and multi-arch release reproducibility):
+# 5. Offline validator (verifies all JSONs, README.md, bench/README.md, charts, and multi-arch release reproducibility):
 bash tests/validate/step-30.sh
 ```
+
+---
+
+## 8. Historical v1.0.0 Baseline Benchmarks (Step 23)
+
+All tables below were generated from [`bench/results/`](results) at `v1.0.0` on the same Apple M3 Max MacBook (`arm64`, Docker Desktop `29.2.1`, Linux `6.12` VM, 4 CPUs per container, `swap=0`, verified `resident_pages == 0` VM-cold) and are verified cell-for-cell by [`tests/validate/step-23.sh`](../tests/validate/step-23.sh). Pinned baselines: `gpstiles_v1` (`2a15d228`, pre-v2), `gpstiles_s21` (`38beeb2e`, pre-Step-22), [`e-n-f/datamaps`](https://github.com/e-n-f/datamaps) (`76e620ad`), ClickHouse `26.11.20.21` (`@sha256:666c801a…`), and native ARM64 PostgreSQL `16.16` + PostGIS `3.7.0`.
+
+### 1. Spatial tiles under `2 GiB` and `4 GiB` RAM caps (`swap=0`)
+
+Multi-zoom tile suites (world to zoom 18 on **OSM 2.68B**, 12 tiles; world to zoom 16 on **NYC 668M** and **T-Drive 10.1M**, 8 tiles).
+
+#### 1a. Persistent HTTP server (`gpstiles serve`, isolated Linux `--internal` network)
+
+| Dataset | Cap | Engine | File Size | `RssAnon` / `VmHWM` | `memory.peak` | VM-Cold p50 / tail (ms) | Warm p50 / tail (ms) | Parity |
+|---|---:|---|---:|---:|---:|---:|---:|---|
+| **OSM 2.68B** | 2 GiB | `gpstiles_v2` | **8.67 GiB** | 23.9 MiB / **25.9 MiB** | **27.6 MiB** | **3.81 / 9.79** (max, n=12) | **2.51 / 7.97** (p95, n=36) | pixels OK |
+| **OSM 2.68B** | 2 GiB | `gpstiles_v1` | 19.94 GiB | 268.0 KiB / 1.91 GiB | 2.00 GiB | 9.65 / 3568.49 (max, n=12) | 8.53 / 3102.47 (p95, n=36) | reference (v1) |
+| **OSM 2.68B** | 4 GiB | `gpstiles_v2` | **8.67 GiB** | 23.9 MiB / **25.9 MiB** | **27.7 MiB** | **4.00 / 10.03** (max, n=12) | **2.73 / 8.98** (p95, n=36) | pixels OK |
+| **OSM 2.68B** | 4 GiB | `gpstiles_v1` | 19.94 GiB | 268.0 KiB / 3.50 GiB | 4.00 GiB | 9.97 / 2605.72 (max, n=12) | 8.61 / 2640.75 (p95, n=36) | reference (v1) |
+| **NYC 668M** | 2 GiB | `gpstiles_v2` | **1.54 GiB** | 13.4 MiB / **15.4 MiB** | **16.8 MiB** | **9.39 / 13.23** (max, n=8) | **8.40 / 10.87** (p95, n=40) | pixels OK |
+| **NYC 668M** | 2 GiB | `gpstiles_v1` | 4.98 GiB | 264.0 KiB / 1.87 GiB | 2.00 GiB | 135.99 / 801.23 (max, n=8) | 11.19 / 31.57 (p95, n=40) | reference (v1) |
+| **T-Drive 10.1M** | 2 GiB | `gpstiles_v2` | **33.0 MiB** | 9.2 MiB / **11.2 MiB** | **12.5 MiB** | **4.05 / 6.30** (max, n=8) | **3.02 / 4.33** (p95, n=40) | pixels OK |
+| **T-Drive 10.1M** | 2 GiB | `gpstiles_v1` | 76.8 MiB | 268.0 KiB / 68.2 MiB | 75.1 MiB | 17.86 / 36.97 (max, n=8) | 3.80 / 8.85 (p95, n=40) | count OK |
+
+#### 1b. CLI tile render (`gpstiles render` vs `datamaps-render`, per-invocation process startup)
+
+| Dataset | Cap | Engine | File Size | CLI `VmHWM` (`ru_maxrss`) | `memory.peak` | VM-Cold p50 / tail (ms) | Warm p50 / tail (ms) | Parity |
+|---|---:|---|---:|---:|---:|---:|---:|---|
+| **OSM 2.68B** | 2 GiB | `gpstiles_v2` | **8.67 GiB** | **16.0 MiB** | **35.3 MiB** | 22.35 / **28.25** (max, n=12) | 16.40 / **21.18** (p95, n=24) | pixels OK |
+| **OSM 2.68B** | 2 GiB | `gpstiles_v1` | 19.94 GiB | 1.90 GiB | 2.00 GiB | **9.49** / 6731.63 (max, n=12) | **8.91** / 2779.99 (p95, n=24) | reference (v1) |
+| **OSM 2.68B** | 4 GiB | `gpstiles_v2` | **8.67 GiB** | **16.0 MiB** | **35.2 MiB** | 19.12 / **25.67** (max, n=12) | 16.43 / **21.66** (p95, n=24) | pixels OK |
+| **OSM 2.68B** | 4 GiB | `gpstiles_v1` | 19.94 GiB | 3.26 GiB | 4.00 GiB | **9.64** / 2619.46 (max, n=12) | **8.30** / 2531.86 (p95, n=24) | reference (v1) |
+| **NYC 668M** | 2 GiB | `gpstiles_v2` | **1.54 GiB** | **9.6 MiB** | **15.4 MiB** | **14.89 / 17.45** (max, n=8) | **12.22 / 14.87** (p95, n=24) | pixels OK |
+| **NYC 668M** | 2 GiB | `gpstiles_v1` | 4.98 GiB | 1.09 GiB | 2.00 GiB | 175.20 / 2489.77 (max, n=8) | 20.82 / 271.20 (p95, n=24) | reference (v1) |
+| **T-Drive 10.1M** | 2 GiB | `gpstiles_v2` | **33.0 MiB** | **9.6 MiB** | **8.8 MiB** | **5.02 / 8.43** (max, n=8) | **4.72 / 6.39** (p95, n=24) | pixels OK |
+| **T-Drive 10.1M** | 2 GiB | `gpstiles_v1` | 76.8 MiB | 60.8 MiB | 80.7 MiB | 17.39 / 52.49 (max, n=8) | 5.61 / 10.39 (p95, n=24) | count OK |
+| **T-Drive 10.1M** | 2 GiB | `datamaps` | 76.8 MiB | 78.7 MiB | 85.2 MiB | 37.72 / 132.55 (max, n=8) | 14.12 / 41.44 (p95, n=24) | count OK (pixel N/A) |
+
+### 2. Spatial + Time filtering head-to-head at `v1.0.0` (`4 GiB` cap, `swap=0`, before Stage 7)
+
+**Footprint (`10,064,891` timed points, `4 GiB` cap, max across all 9 queries):**
+
+| Engine | Disk Size | Max `VmHWM` | Max `memory.peak` (incl. page cache) | Ingest (s) | RSS Scope |
+|---|---:|---:|---:|---:|---|
+| `gpstiles_v2` | **54.9 MiB** | **28.6 MiB** | **57.3 MiB** | n/a | `gpstiles serve` PID 1 `/proc/1/status` |
+| `clickhouse_morton` | 74.7 MiB | 1.02 GiB | 646.5 MiB | 3.0 | all `clickhouse` processes (query-only container) |
+| `clickhouse_time` | 119.1 MiB | 1003.1 MiB | 582.6 MiB | 3.1 | all `clickhouse` processes (query-only container) |
+| `postgis` | 1.54 GiB (`28.8×`) | 755.2 MiB | 1.38 GiB (`24.7×`) | 20.9 | sum of 6 live `postgres` processes (postmaster + bg + backend; includes `shared_buffers` overlap) |
+
+| Query (3 spatial scales × 3 time windows) | `gpstiles_v2` `/count` warm (tile / VM-cold) ms | `clickhouse_morton` warm (VM-cold) ms | `clickhouse_time` warm (VM-cold) ms | `postgis` warm (VM-cold) ms | Exact Count |
+|---|---:|---:|---:|---:|---:|
+| World · Full span | **0.14** (tile 0.38 / cold 1.38, n=20) | 45.23 (cold 52.77, n=20) | 21.60 (cold 27.05, n=20) | 320.17 (cold 414.86, n=20) | 10,064,891 |
+| World · 1 Day | **2.12** (tile 5.82 / cold 23.00, n=20) | 46.38 (cold 57.28, n=20) | 5.14 (cold 9.37, n=20) | 293.99 (cold 397.34, n=20) | 1,603,706 |
+| World · 1 Hour | 2.24 (tile **1.94** / cold 47.18, n=20) | 44.95 (cold 53.37, n=20) | **1.95** (cold 5.30, n=20) | 15.04 (cold 350.39, n=20) | 89,843 |
+| Beijing Ring · Full span | **2.40** (tile 3.41 / cold 11.65, n=20) | 86.98 (cold 108.00, n=20) | 37.79 (cold 46.64, n=20) | 305.10 (cold 398.10, n=20) | 7,388,907 |
+| Beijing Ring · 1 Day | 256.02 (tile 27.44 / cold 374.73, n=20) | 86.68 (cold 105.69, n=20) | **7.47** (cold 13.34, n=20) | 282.32 (cold 377.90, n=20) | 1,132,149 |
+| Beijing Ring · 1 Hour | 217.06 (tile 20.19 / cold 301.89, n=20) | 86.84 (cold 108.00, n=20) | **2.33** (cold 5.66, n=20) | 14.52 (cold 263.26, n=20) | 78,253 |
+| Central Grid · Full span | **2.66** (tile 3.76 / cold 11.46, n=20) | 22.18 (cold 31.49, n=20) | 38.18 (cold 51.49, n=20) | 147.72 (cold 1163.44, n=20) | 1,529,625 |
+| Central Grid · 1 Day | 609.61 (tile 18.31 / cold 614.89, n=20) | 21.68 (cold 31.14, n=20) | **7.53** (cold 14.19, n=20) | 116.56 (cold 957.42, n=20) | 221,696 |
+| Central Grid · 1 Hour | 492.15 (tile 12.26 / cold 674.60, n=20) | 21.22 (cold 31.97, n=20) | **2.39** (cold 6.18, n=20) | 5.46 (cold 513.72, n=20) | 16,861 |
+
+### 3. HTTP/1.1 server, indexed PNG, `304`, and export concurrency (`2 GiB` cap)
+
+Real **T-Drive 10.1M** central Beijing tile `11/1686/776` (`1,849,140` pts, `33,090` lit pixels from [Step 22](../docs/steps/step-22.md)), measured over a Linux `--internal` Docker network from a sibling client container (`n=200` sequential, `n=200` `304`, `64` tiles 8 in flight idle & under 4 pinned exports). Note: Step 27 subsequently moved strong `304` checks inline onto the reactor (`≤ 0.1 ms` p50, 0 `pread`s, `> 20K QPS`).
+
+| Engine | PNG Bytes | Sequential p50 / p99 (ms, n=200) | Seq QPS | `If-None-Match` → `304` p50 / p99 (QPS, n=200) | 64 Tiles (8 in Flight) Idle p50 / p95 (QPS, n=64) | 64 Tiles (8 in Flight) Under 4 Exports p50 / p95 (QPS, n=64) | Isolation Ratio |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`gpstiles_v2` (keep-alive)** | **34,118 B** (`-35.0%`) | **3.10 / 3.56** | **319** | **3.07 / 3.36 ms (324 QPS)** (`0 B`) | **3.85 / 6.70 ms (1634 QPS)** | **5.64 / 12.26 ms (1146 QPS)** | **1.83×** |
+| `gpstiles_s21` (`38beeb2e`, close) | 52,467 B | 6.84 / 7.58 | 145 | unsupported | 8.15 / 13.62 ms (841 QPS) | 7.87 / 38.03 ms (597 QPS) | 2.79× |
+| `gpstiles_v1` (`2a15d228`, close) | 52,467 B | 8.17 / 9.27 | 122 | unsupported | 9.34 / 45.12 ms (508 QPS) | 9.40 / 37.34 ms (544 QPS) | 0.83× |

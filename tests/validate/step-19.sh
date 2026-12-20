@@ -25,7 +25,7 @@ done
 ok "DESIGN §12.8 and TESTING §9 match tools/review.sh for steps 19–23 (2 DESIGN rows + 1 TESTING row each)"
 
 # 2. README prior-art citations and dynamically resolved count_cell() line anchor.
-compared=$(sed -n '/^### Compared with tools you may know/,/^### /p' README.md)
+compared=$(sed -n '/^### Compared with tools you may know/,/^## /p' README.md)
 printf '%s\n' "$compared" | grep -q 'github.com/e-n-f/datamaps' || fail "README missing datamaps citation"
 printf '%s\n' "$compared" | grep -q 'github.com/ClickHouse/adsb.exposed' || fail "README missing adsb.exposed citation"
 anchor=$(sed -n 's/.*src\/render\.c#L\([0-9][0-9]*\).*/\1/p' README.md | head -n 1)

@@ -25,7 +25,7 @@
   <section>
     <h2>LAYERS</h2>
     <label class="row">Heat map tiles <input type="checkbox" id="show-heat" checked></label>
-    <label class="row">Base map <input type="checkbox" id="show-base" checked></label>
+    <div class="row"><span>Base map</span><span class="row-checks"><label class="inline-opt"><input type="checkbox" id="light-base"> Light</label><input type="checkbox" id="show-base" checked aria-label="Base map"></span></div>
     <label class="row">Tile borders <input type="checkbox" id="show-borders"></label>
   </section>
   <section id="time-section" hidden>
@@ -65,12 +65,18 @@
     <div class="row">Points on screen <b id="in-view"></b></div>
     <div class="row">Pixel under the mouse <b id="hover">–</b></div>
     <div class="row">Tiles on screen <b id="tiles"></b></div>
+    <div class="row">Last tile <b id="latency">–</b></div>
   </section>
   <section>
     <h2>BOX</h2>
-    <div class="row"><button id="box-tool" class="tool">Draw a box</button> <b id="box-count"></b></div>
+    <div class="row"><button id="box-tool" class="tool" type="button">Draw a box</button> <b id="box-count"></b></div>
     <div class="row"><span id="box-text" class="note">Drag on the map to count the points inside.</span></div>
-    <a id="export" class="tool" hidden>Export CSV</a>
+    <label id="export-time-wrap" class="time-opt" hidden><input type="checkbox" id="export-time"> Include timestamps (UTC)</label>
+    <div id="box-actions" hidden>
+      <a id="export" class="tool" hidden>Export CSV</a>
+      <button id="box-copy" class="tool tool-sm" type="button" hidden>Copy API</button>
+      <button id="box-clear" class="tool tool-sm" type="button" hidden>Clear</button>
+    </div>
   </section>
   <section>
     <h2>TILE REQUESTS</h2>
@@ -78,7 +84,8 @@
   </section>
 </div>
 
-<div id="help">Drag to pan · scroll or double-click to zoom · hover for point counts</div>
+<button id="panel-toggle" class="panel tool" type="button" aria-expanded="false">Panel</button>
+<div id="help">Drag to pan · scroll or double-click to zoom · Space to play/pause · hover for point counts</div>
 <div id="error" class="panel"></div>
 
 <script src="/app.js"></script>

@@ -247,22 +247,46 @@ def verify_granule_table(text, heading):
             assert int(gp[cls]["total"]) == tot
             assert row[idx] == f"{int(gp[cls]['selected']):,}", (ds_lbl, cls, row[idx], gp[cls])
 
+def verify_readme_summary_table(readme_txt):
+    _, rows = parse_table_after(readme_txt, "## Benchmarks")
+    assert len(rows) == 12, (len(rows), rows)
+    cur_ds = None
+    seen = {}
+    for r in rows:
+        if r[0]:
+            for ds_key, ds_lbl in DATASETS:
+                if r[0].startswith(ds_lbl):
+                    cur_ds = ds_key
+                    break
+            else:
+                raise AssertionError(f"unexpected dataset cell in README summary: {r[0]}")
+        assert cur_ds is not None, r
+        seen[(cur_ds, r[1])] = r
+    for ds_key, _ in DATASETS:
+        ho = {format_md.step30_engine_label(x): x for x in docs[ds_key]["runs"] if x["suite"] == "held_out"}
+        for elbl in ("gpstiles_v2 (cache 64 MiB)", "clickhouse_time", "clickhouse_morton", "postgis"):
+            assert (ds_key, elbl) in seen, (ds_key, elbl)
+            row = seen[(ds_key, elbl)]
+            rec = ho[elbl]
+            assert row[2] == format_md._fmt_bytes(rec["disk_bytes"]), (ds_key, elbl, row[2])
+            assert row[3] == format_md._fmt_bytes(rec["vm_hwm_bytes"]), (ds_key, elbl, row[3])
+            assert row[4] == format_md._fmt_bytes(rec["memory_peak_bytes"]), (ds_key, elbl, row[4])
+            exp_warm = f"{rec['warm_ms']['p50']:.2f} / {rec['warm_ms']['p95']:.2f}"
+            assert row[5] == exp_warm, (ds_key, elbl, row[5], exp_warm)
+            exp_cold = f"{rec['cold_ms']['p50']:.2f}"
+            assert row[6] == exp_cold, (ds_key, elbl, row[6], exp_cold)
+
 def verify_docs(readme_txt, bench_readme_txt):
     assert "/Users/" not in readme_txt and "/home/" not in readme_txt, "leaked host path in README.md"
     assert "/Users/" not in bench_readme_txt and "/home/" not in bench_readme_txt, "leaked host path in bench/README.md"
 
-    # Demo-first README ordering + Step 23 literal guards before <details>
-    p_demo = readme_txt.find("make demo")
+    # Demo-first README ordering + prebuilt release archive quickstart + auto-generated chart embedded
+    p_demo = readme_txt.find("gpstiles demo")
     p_bench = readme_txt.find("## Benchmarks")
     p_how = readme_txt.find("## How it works")
     assert 0 <= p_demo < p_bench and p_demo < p_how, (p_demo, p_bench, p_how)
-    assert "gpstiles-2.0.0-" in readme_txt[:p_bench], "README top must include prebuilt release archive quickstart"
-
-    p_det = readme_txt.find("#### 1a. Persistent HTTP server")
-    assert p_det > 0, "README missing collapsed Step 23 historical section"
-    pre_s23 = readme_txt[:p_det]
-    for lit in ("13.23", "28.8×", "| **OSM 2.68B** | 2 GiB | `gpstiles_v2` |"):
-        assert lit not in pre_s23, f"Step 23 negative-test literal {lit!r} appeared above Step 23 tables!"
+    assert "gpstiles-2.1.0-" in readme_txt[:p_bench], "README top must include prebuilt release archive quickstart"
+    assert "docs/images/bench-overview.svg" in readme_txt, "README missing auto-generated benchmark SVG"
 
     # Verify all src/*.c#L<N> code anchors in README.md point to exact symbol declarations!
     anchor_checks = {
@@ -279,18 +303,17 @@ def verify_docs(readme_txt, bench_readme_txt):
         src_lines = (root / rel).read_text(encoding="utf-8").splitlines()
         assert 1 <= ln <= len(src_lines) and sym in src_lines[ln - 1], f"{rel}:{ln} missing {sym}"
 
-    # Verify Stage 7 tables in README.md cell-for-cell
-    verify_build4g_table(readme_txt, "### 4 GiB (`swap=0`) build & `gpstiles verify` proof")
-    verify_headline_table(readme_txt, "#### NOAA AIS 1.2B", "ais")
-    verify_headline_table(readme_txt, "#### NYC Taxi 668M", "nyc")
-    verify_headline_table(readme_txt, "#### T-Drive 10.1M", "tdrive")
+    # Verify README compact benchmark summary table cell-for-cell against bench/results/step30/bench_*.json
+    verify_readme_summary_table(readme_txt)
 
-    # Verify ALL tables in bench/README.md cell-for-cell (build_4g + 3 headline + 3 per-class + granule pruning!)
+    # Verify ALL tables + exact per-dataset gpstiles_v2 image digests in bench/README.md cell-for-cell!
     verify_build4g_table(bench_readme_txt, "## 1. 4 GiB (`swap=0`) Build & `gpstiles verify` Proof")
     for ds_key, ds_lbl in DATASETS:
         verify_headline_table(bench_readme_txt, f"### Headline ({ds_lbl})", ds_key)
         verify_per_class_table(bench_readme_txt, f"### Per-class breakdown ({ds_lbl})", ds_key)
         assert manifests[ds_key]["manifest_sha256"][:16] in bench_readme_txt
+        v2_dig = docs[ds_key]["meta"]["image_digests"]["gpstiles_v2"]
+        assert v2_dig[:19] in bench_readme_txt, f"bench/README.md missing exact gpstiles_v2 digest {v2_dig[:19]} for {ds_key}"
     verify_granule_table(bench_readme_txt, "## 5. ClickHouse Morton Granule Pruning (`EXPLAIN indexes = 1`)")
     assert EXPECTED_SEED_SHA in bench_readme_txt
 
@@ -300,18 +323,20 @@ verify_docs(readme_txt, bench_readme_txt)
 
 # Built-in negative tampering regressions (must mutate non-vacuously and MUST fail!)
 ais_g64 = [r for r in docs["ais"]["runs"] if r["suite"] == "held_out" and r["engine"] == "gpstiles_v2" and r.get("cache_mib") == 64][0]
-ais_warm_str = format_md.fmt_heldout_warm(ais_g64)
+ais_warm_pair = f"{ais_g64['warm_ms']['p50']:.2f} / {ais_g64['warm_ms']['p95']:.2f}"
 ais_wide_str = format_md.fmt_heldout_class_cell(ais_g64["held_out"]["by_class"]["wide_1d"])
 ais_b4 = [r for r in docs["ais"]["runs"] if r["suite"] == "build_4g"][0]
 ais_b4_sec = f"{float(ais_b4['elapsed_sec']):.2f}s"
 ais_chm = [r for r in docs["ais"]["runs"] if r["suite"] == "held_out" and r["engine"] == "clickhouse_morton"][0]
 ais_gp_tot = f"{int(ais_chm['granule_pruning']['wide_1d']['total']):,}"
+ais_v2_dig = docs["ais"]["meta"]["image_digests"]["gpstiles_v2"][:19]
 
 muts = [
-    ("readme_ais_warm", readme_txt.replace(ais_warm_str, "99.99 / 99.99 / 99.99 (n=600)", 1), bench_readme_txt),
-    ("readme_ais_build_sec", readme_txt.replace(ais_b4_sec, "1.00s", 1), bench_readme_txt),
+    ("readme_ais_warm", readme_txt.replace(ais_warm_pair, "99.99 / 99.99", 1), bench_readme_txt),
+    ("bench_readme_ais_build_sec", readme_txt, bench_readme_txt.replace(ais_b4_sec, "1.00s", 1)),
     ("bench_readme_per_class", readme_txt, bench_readme_txt.replace(ais_wide_str, "0.01 / 0.02 (cold 0.03)", 1)),
     ("bench_readme_granules", readme_txt, bench_readme_txt.replace(ais_gp_tot, "999,999", 1)),
+    ("bench_readme_v2_digest", readme_txt, bench_readme_txt.replace(ais_v2_dig, "sha256:000000000000", 1)),
     ("readme_swap_v2_ch", readme_txt.replace("`gpstiles_v2 (cache 64 MiB)`", "`__SWAP__`", 1)
                                      .replace("`clickhouse_time`", "`gpstiles_v2 (cache 64 MiB)`", 1)
                                      .replace("`__SWAP__`", "`clickhouse_time`", 1), bench_readme_txt),
@@ -325,7 +350,8 @@ for mname, mr, mb in muts:
         caught = True
     assert caught, f"Step 30 doc verifier failed to reject {mname}!"
 PY
-ok "Step 30 manifests, 4 GiB 5-engine JSONs (T-Drive/NYC/AIS), README.md, and bench/README.md verified cell-for-cell (+ 5 tampering regressions rejected)"
+python3 -I -B "$ROOT/tools/gen_bench_chart.py" --check || fail "docs/images/bench-overview.svg is out of sync with bench/results/step30/*.json"
+ok "Step 30 manifests, 4 GiB 5-engine JSONs (T-Drive/NYC/AIS), bench-overview.svg, README.md, and bench/README.md verified cell-for-cell (+ 6 tampering regressions rejected)"
 
 # Portable SHA-256 helper (works on both macOS and Linux CI).
 sha256_file() {

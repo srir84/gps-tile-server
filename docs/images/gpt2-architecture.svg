@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="470" viewBox="0 0 1200 470" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <!-- .gpt2 on-disk layout & Wavelet Matrix spatio-temporal query architecture -->
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1e293b"/>
+    </marker>
+  </defs>
+  <rect width="1200" height="470" rx="14" fill="#ffffff"/>
+
+  <text x="28" y="38" font-size="19" font-weight="700" fill="#111827">Inside a Single .gpt2 File: Space-Sorted FOR-64 + Embedded Wavelet Matrix</text>
+  <text x="28" y="58" font-size="12.5" fill="#4b5563">All points stay in Morton Z-order; every section carries CRC-32 checksums and is read via pread() through a bounded CLOCK cache</text>
+
+  <!-- TOP: On-disk binary layout -->
+  <rect x="20" y="76" width="1160" height="148" rx="10" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.5"/>
+  <text x="36" y="100" font-size="12" font-weight="700" letter-spacing="0.06em" fill="#64748b">ON-DISK BINARY LAYOUT (IMMUTABLE, CRC-32 PROTECTED)</text>
+
+  <!-- Header -->
+  <rect x="36" y="114" width="136" height="92" rx="6" fill="#dbeafe" stroke="#2563eb" stroke-width="1.8"/>
+  <text x="104" y="138" font-size="13.5" font-weight="700" fill="#1e3a8a" text-anchor="middle">Header (512 B)</text>
+  <text x="104" y="158" font-size="11.5" fill="#1e40af" text-anchor="middle">GPSTILE2 magic</text>
+  <text x="104" y="174" font-size="11.5" fill="#1e40af" text-anchor="middle">bounds · max_pixel[25]</text>
+  <text x="104" y="192" font-size="11" fill="#2563eb" text-anchor="middle">header CRC-32</text>
+
+  <!-- FOR-64 Superblocks -->
+  <rect x="184" y="114" width="318" height="92" rx="6" fill="#ccfbf1" stroke="#0d9488" stroke-width="1.8"/>
+  <text x="343" y="138" font-size="13.5" font-weight="700" fill="#134e4a" text-anchor="middle">FOR-64 Compressed Superblocks</text>
+  <text x="343" y="158" font-size="11.5" fill="#115e59" text-anchor="middle">4,096 sorted Morton codes (64 × 64-pt blocks)</text>
+  <text x="343" y="174" font-size="11.5" fill="#115e59" text-anchor="middle">bit-packed Δ-codes → 3.5 B/pt (vs 8 B/pt raw)</text>
+  <text x="343" y="192" font-size="11" fill="#0f766e" text-anchor="middle">per-superblock CRC-32 verified on cache miss</text>
+
+  <!-- Sparse Pyramid -->
+  <rect x="514" y="114" width="212" height="92" rx="6" fill="#fef3c7" stroke="#d97706" stroke-width="1.8"/>
+  <text x="620" y="138" font-size="13.5" font-weight="700" fill="#78350f" text-anchor="middle">Sparse Dense Pyramid</text>
+  <text x="620" y="158" font-size="11.5" fill="#92400e" text-anchor="middle">pre-aggregated 256×256</text>
+  <text x="620" y="174" font-size="11.5" fill="#92400e" text-anchor="middle">pixel grids for dense tiles</text>
+  <text x="620" y="192" font-size="11" fill="#b45309" text-anchor="middle">O(1) world/overview PNGs</text>
+
+  <!-- Wavelet Matrix -->
+  <rect x="738" y="114" width="302" height="92" rx="6" fill="#ede9fe" stroke="#7c3aed" stroke-width="1.8"/>
+  <text x="889" y="138" font-size="13.5" font-weight="700" fill="#4c1d95" text-anchor="middle">Wavelet Matrix (GPSTWM1\0)</text>
+  <text x="889" y="158" font-size="11.5" fill="#5b21b6" text-anchor="middle">optional ≤16-bit quantized time index in Morton order</text>
+  <text x="889" y="174" font-size="11.5" fill="#5b21b6" text-anchor="middle">64B cache-line-aligned rank1 blocks (HW popcnt)</text>
+  <text x="889" y="192" font-size="11" fill="#6d28d9" text-anchor="middle">~2 B/pt · per-chunk CRC-32 · O(log B) range count</text>
+
+  <!-- Footer -->
+  <rect x="1052" y="114" width="112" height="92" rx="6" fill="#f1f5f9" stroke="#64748b" stroke-width="1.8"/>
+  <text x="1108" y="142" font-size="13.5" font-weight="700" fill="#1e293b" text-anchor="middle">Footer</text>
+  <text x="1108" y="162" font-size="11.5" fill="#475569" text-anchor="middle">section table</text>
+  <text x="1108" y="178" font-size="11.5" fill="#475569" text-anchor="middle">128-bit ?v= fp</text>
+  <text x="1108" y="194" font-size="11" fill="#475569" text-anchor="middle">footer CRC-32</text>
+
+  <!-- BOTTOM: Query Path -->
+  <rect x="20" y="242" width="1160" height="214" rx="10" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.5"/>
+  <text x="36" y="266" font-size="12" font-weight="700" letter-spacing="0.06em" fill="#64748b">HOW A SPATIO-TEMPORAL QUERY ANSWERS IN MILLISECONDS (1.2B POINTS IN 4 GiB RAM)</text>
+
+  <!-- Step 1 -->
+  <rect x="36" y="284" width="236" height="154" rx="8" fill="#ffffff" stroke="#0d9488" stroke-width="1.8"/>
+  <text x="52" y="308" font-size="13" font-weight="700" fill="#0f766e">1. Spatial Range Lookup</text>
+  <text x="52" y="330" font-size="12" fill="#334155">Box or tile decomposes into</text>
+  <text x="52" y="348" font-size="12" fill="#334155">sorted Morton slices [L, R)</text>
+  <text x="52" y="366" font-size="12" fill="#334155">via bounded binary search</text>
+  <text x="52" y="384" font-size="12" fill="#334155">over superblock min-keys.</text>
+  <text x="52" y="416" font-size="11.5" font-weight="600" fill="#0f766e">Space-only tile? Done in ~1 ms.</text>
+
+  <line x1="272" y1="360" x2="306" y2="360" stroke="#1e293b" stroke-width="2" marker-end="url(#arr)"/>
+
+  <!-- Step 2 -->
+  <rect x="310" y="284" width="388" height="154" rx="8" fill="#ffffff" stroke="#7c3aed" stroke-width="1.8"/>
+  <text x="326" y="308" font-size="13" font-weight="700" fill="#5b21b6">2. Level-Synchronous Wavelet Matrix Descent</text>
+  <text x="326" y="330" font-size="12" fill="#334155">For [t0, t1], descend bits MSB → LSB across all K slices at once:</text>
+  <text x="326" y="348" font-size="12" fill="#334155">• One hardware popcnt rank1() per slice boundary maps [L, R)</text>
+  <text x="326" y="366" font-size="12" fill="#334155">  into left (bit=0) and right (bit=1) time-partitioned children.</text>
+  <text x="326" y="384" font-size="12" fill="#334155">• Empty intervals drop immediately; subtrees fully inside [t0, t1]</text>
+  <text x="326" y="402" font-size="12" fill="#334155">  add (R − L) in O(1) without touching individual points.</text>
+  <text x="326" y="424" font-size="11.5" font-weight="600" fill="#5b21b6">Top 6–8 levels also give /histogram directly in one pass.</text>
+
+  <line x1="698" y1="360" x2="732" y2="360" stroke="#1e293b" stroke-width="2" marker-end="url(#arr)"/>
+
+  <!-- Step 3 -->
+  <rect x="736" y="284" width="428" height="154" rx="8" fill="#ffffff" stroke="#2563eb" stroke-width="1.8"/>
+  <text x="752" y="308" font-size="13" font-weight="700" fill="#1d4ed8">3. Bounded Cache + Exact Output</text>
+  <text x="752" y="330" font-size="12" fill="#334155">• Sharded CLOCK cache (--cache-mib 64) holds CRC-verified</text>
+  <text x="752" y="348" font-size="12" fill="#334155">  superblocks &amp; WM chunks — warm hits skip CRC &amp; disk I/O.</text>
+  <text x="752" y="366" font-size="12" fill="#334155">• Reactor-inline strong ETag returns 304 in &lt;0.1 ms (0 preads).</text>
+  <text x="752" y="384" font-size="12" fill="#334155">• Export streams exact (lon, lat[, time_utc]) via isolated</text>
+  <text x="752" y="402" font-size="12" fill="#334155">  4-worker pool so slow downloads never stall live map tiles.</text>
+</svg>

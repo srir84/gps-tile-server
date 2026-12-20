@@ -49,3 +49,65 @@ def test_control_characters_in_name_stay_on_one_line():
     lines = result.stderr.splitlines()
     assert len(lines) == 1, lines
     assert "unknown command 'bad?command?[31m'" in lines[0], lines[0]
+
+
+def test_subcommand_help_and_version_work():
+    """catches: `gpstiles <cmd> --help` or `-h` failing with exit 2, or `--version` stuck on stale hardcoded version"""
+    assert run("-h").returncode == 0
+    assert run("--help").stdout.startswith("usage: gpstiles")
+    for cmd in ("demo", "where", "import", "build", "info", "verify", "count", "render", "bench", "serve", "version"):
+        for flag in ("--help", "-h"):
+            r = run(cmd, flag)
+            assert r.returncode == 0 and r.stderr == "", (cmd, flag, r)
+            assert f"usage: gpstiles {cmd}" in r.stdout, (cmd, flag, r.stdout)
+    r_help = run("help", "import")
+    assert r_help.returncode == 0 and "--strict" in r_help.stdout, r_help
+    r_ver = run("--version")
+    assert r_ver.returncode == 0 and r_ver.stdout.startswith("gpstiles "), r_ver
+    assert "1.1.0-dev" not in r_ver.stdout, r_ver.stdout
+
+
+def test_demo_command_builds_verified_gpt2_and_serves():
+    """catches: `gpstiles demo` producing invalid .gpt2, failing to serve tiles/API, or leaking temp .gpt2 on SIGTERM"""
+    import json
+    import pathlib
+    import re
+    import signal
+    import tempfile
+    import urllib.request
+
+    with tempfile.TemporaryDirectory() as tmp:
+        out = pathlib.Path(tmp) / "flights.gpt2"
+        r = run("demo", "--count", "4000", "--seed", "42", "--no-serve", "-o", str(out))
+        assert r.returncode == 0 and "points=4000 " in r.stdout, r
+        rv = run("verify", str(out))
+        assert rv.returncode == 0 and "time=yes" in rv.stdout, rv
+
+        assert run("demo", "--no-serve").returncode == 2
+        assert run("demo", "--count", "0", "--no-serve", "-o", str(out)).returncode == 2
+        assert run("demo", "--seed", "0", "--no-serve", "-o", str(out)).returncode == 2
+
+        tdir = pathlib.Path(tmp) / "ephem"
+        tdir.mkdir()
+        env = dict(os.environ, TMPDIR=str(tdir))
+        proc = subprocess.Popen(
+            [os.environ["GPSTILES_BIN"], "demo", "--count", "2000", "--port", "0"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+        )
+        try:
+            line = proc.stdout.readline()
+            m = re.search(r"http://127\.0\.0\.1:(\d+)/", line)
+            assert m, f"expected listen URL, got {line!r} (stderr={proc.stderr.read()!r})"
+            port = int(m.group(1))
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/datasets", timeout=5) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            assert len(data["datasets"]) == 1 and data["datasets"][0]["id"] == "demo", data
+            assert data["datasets"][0]["points"] == 2000 and data["datasets"][0]["time"]["min"] > 0, data
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/tiles/demo/0/0/0.png", timeout=5) as resp:
+                png = resp.read()
+            assert resp.status == 200 and png[:8] == b"\x89PNG\r\n\x1a\n", len(png)
+        finally:
+            proc.send_signal(signal.SIGTERM)
+            proc.wait(timeout=5)
+        leftover = list(tdir.iterdir())
+        assert leftover == [], f"ephemeral demo .gpt2 leaked after SIGTERM: {leftover}"

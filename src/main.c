@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -19,6 +20,7 @@
 #include "area.h"
 #include "build.h"
 #include "cache.h"
+#include "demo.h"
 #include "geo.h"
 #include "import.h"
 #include "render.h"
@@ -29,7 +31,7 @@
 #include "sys.h"
 
 #ifndef GPSTILES_VERSION
-#define GPSTILES_VERSION "1.1.0-dev"
+#define GPSTILES_VERSION "2.1.0-dev"
 #endif
 
 /* Copies at most size-1 bytes of an untrusted argument, replacing control characters with '?',
@@ -51,14 +53,14 @@ static void print_usage(void)
           "commands:\n"
           "  help                     show this message\n"
           "  version, --version       print the gpstiles version\n"
+          "  demo [--count N] [--port 8080] [--host 127.0.0.1] [-o OUT.gpt2] [--no-serve]\n"
+          "                           generate 2M synthetic timed global flights (.gpt2) and open the map\n"
           "  where LON LAT --zoom Z   print the map tile zoom/x/y for a place\n"
-          "  import (--lon-col C --lat-col C | --polyline C | --gpx) [--time-col C] [--delim D] [--skip N] -o OUT.pts FILE...\n"
-          "                           read CSV/TSV rows, polylines or GPX track points into a .pts file\n"
-          "                           and print what was kept and skipped\n"
+          "  import (--lon-col C --lat-col C | --polyline C | --gpx) [--time-col C] [--delim D] [--skip N] [--strict] -o OUT.pts FILE...\n"
+          "                           read CSV/TSV rows (column number or header name), polylines or GPX into .pts\n"
           "  build [--mem SIZE] [--tmp DIR] [--format v1|v2] [--time-step S] -o OUT.gpt|.gpt2 IN.pts...\n"
           "                           sort the points into a .gpt (v1) or compressed .gpt2 (v2) file\n"
-          "  info FILE.gpt|.gpt2      print the point count, file size, bounds and start view\n"
-          "                           (west,south,east,north) and the densest pixel per zoom\n"
+          "  info FILE.gpt|.gpt2      print the point count, file size, bounds, start view and densest pixel per zoom\n"
           "  verify FILE.gpt|.gpt2    verify every checksum, block, pyramid tile, and time index\n"
           "  count FILE.gpt|.gpt2 (Z X Y | --bbox W,S,E,N) [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain]\n"
           "                           print the number of points in map tile Z/X/Y or bounding box\n"
@@ -66,8 +68,11 @@ static void print_usage(void)
           "                           draw map tile Z/X/Y as a 256 x 256 heat-map PNG\n"
           "  bench FILE.gpt|.gpt2 [--t0 SEC --t1 SEC] [--cache-mib 64]\n"
           "                           time drawing tiles at each zoom: render only, no HTTP (p50/p99 in ms)\n"
-          "  serve [--host 127.0.0.1] [--port 8080] [--timeout 10] [--cache-mib 64] [--access-log] FILE.gpt|.gpt2...\n"
-          "                           serve the datasets' tiles and info over HTTP (--port 0: any free port)\n",
+          "  serve [--host 127.0.0.1] [--port 8080] [--timeout 10] [--cache-mib 64] [--access-log]\n"
+          "        [--cors ORIGIN] [--allow-host HOST] [--public-cache] FILE.gpt|.gpt2...\n"
+          "                           serve the datasets' tiles and info over HTTP (--port 0: any free port)\n"
+          "\n"
+          "Run 'gpstiles <command> --help' for command options.\n",
           stdout);
 }
 
@@ -81,6 +86,25 @@ static int parse_whole(const char *text, unsigned long max, unsigned long *out)
     for (size_t i = 0; i < length; i++)
         value = value * 10 + (unsigned long)(text[i] - '0');
     if (value > max)
+        return -1;
+    *out = value;
+    return 0;
+}
+
+/* Parses an unsigned 64-bit integer in [1, max]. Returns 0 if ok. */
+static int parse_u64_pos(const char *text, uint64_t max, uint64_t *out)
+{
+    size_t length = strlen(text);
+    if (length == 0 || length > 20 || strspn(text, "0123456789") != length)
+        return -1;
+    uint64_t value = 0;
+    for (size_t i = 0; i < length; i++) {
+        uint64_t d = (uint64_t)(text[i] - '0');
+        if (value > (max - d) / 10u)
+            return -1;
+        value = value * 10u + d;
+    }
+    if (value == 0u || value > max)
         return -1;
     *out = value;
     return 0;
@@ -181,7 +205,8 @@ static int cmd_where(int argc, char **argv)
     return 0;
 }
 
-#define IMPORT_USAGE "usage: gpstiles import (--lon-col C --lat-col C | --polyline C | --gpx) [--time-col C] [--delim D] [--skip N] -o OUT.pts FILE..."
+#define IMPORT_USAGE \
+    "usage: gpstiles import (--lon-col C --lat-col C | --polyline C | --gpx) [--time-col C] [--delim D] [--skip N] [--strict] -o OUT.pts FILE..."
 #define MAX_COLUMN 10000
 
 static int import_error(const char *what, const char *arg, const char *want)
@@ -211,6 +236,113 @@ static int parse_column(const char *option, const char *text, unsigned *out)
     return 0;
 }
 
+static int parse_col_or_name(const char *option, const char *text, unsigned *num_out, const char **name_out)
+{
+    size_t len = strlen(text);
+    if (len == 0 || len > 128)
+        return import_error(option, text, "want a column number (1..10000) or header name");
+    if (strspn(text, "0123456789") == len) {
+        *name_out = NULL;
+        return parse_column(option, text, num_out);
+    }
+    if (text[0] == '-')
+        return import_error(option, text, "want a column number (1..10000) or header name");
+    *num_out = 0;
+    *name_out = text;
+    return 0;
+}
+
+static int ascii_eq_ci(const char *a, const char *b)
+{
+    for (; *a != '\0' && *b != '\0'; a++, b++) {
+        unsigned char ca = (unsigned char)*a, cb = (unsigned char)*b;
+        if (ca >= 'A' && ca <= 'Z')
+            ca = (unsigned char)(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z')
+            cb = (unsigned char)(cb + ('a' - 'A'));
+        if (ca != cb)
+            return 0;
+    }
+    return *a == *b;
+}
+
+/* Reads one '\n'-terminated header line (up to cap - 1 bytes) from an open stream.
+ * Returns 0 on success with *len_out set, 1 on EOF (empty), -1 on oversized header, or -2 on I/O error. */
+static int read_header_line(FILE *in, char *buf, size_t cap, size_t *len_out)
+{
+    size_t n = 0;
+    errno = 0;
+    for (;;) {
+        int c = fgetc(in);
+        if (c == EOF) {
+            if (sys_ferror(in))
+                return -2;
+            if (n == 0)
+                return 1;
+            break;
+        }
+        if (c == '\n')
+            break;
+        if (n >= cap - 1u)
+            return -1;
+        buf[n++] = (char)c;
+    }
+    buf[n] = '\0';
+    *len_out = n;
+    return 0;
+}
+
+struct import_names {
+    const char *lon_name;
+    const char *lat_name;
+    const char *time_name;
+};
+
+struct tty_progress {
+    int enabled;
+    int shown;
+    struct timespec start;
+    struct timespec last;
+};
+
+static double mono_elapsed_sec(const struct timespec *a, const struct timespec *b)
+{
+    return (double)(b->tv_sec - a->tv_sec) + (double)(b->tv_nsec - a->tv_nsec) * 1e-9;
+}
+
+static void tty_progress_init(struct tty_progress *p)
+{
+    memset(p, 0, sizeof *p);
+    p->enabled = isatty(STDERR_FILENO) != 0;
+    if (p->enabled) {
+        clock_gettime(CLOCK_MONOTONIC, &p->start);
+        p->last = p->start;
+    }
+}
+
+static void on_import_progress(uint64_t rows, uint64_t imported, void *uctx)
+{
+    struct tty_progress *p = uctx;
+    if (!p->enabled)
+        return;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (mono_elapsed_sec(&p->last, &now) < 0.25)
+        return;
+    p->last = now;
+    p->shown = 1;
+    fprintf(stderr, "\rgpstiles import: %" PRIu64 " rows (%" PRIu64 " kept, %.1fs)...",
+            rows, imported, mono_elapsed_sec(&p->start, &now));
+}
+
+static void tty_progress_clear(struct tty_progress *p)
+{
+    if (p->shown) {
+        fputs("\r\033[K", stderr);
+        p->shown = 0;
+    }
+}
+
 /* 1 if both paths name the same existing file, so writing one would wipe out the other. */
 static int same_file(const char *a, const char *b)
 {
@@ -226,23 +358,99 @@ static int same_file_at(const char *a, int dir_fd, const char *out_name)
            sa.st_ino == sb.st_ino;
 }
 
-/* Imports every file into `out`. Returns 0, or 1 after printing which file failed. */
+/* Imports every file into `out`. Returns 0, 1 on file I/O error, or 2 on header column mismatch. */
 static int import_files(char **files, int count, const char *out_path, FILE *out,
-                        const struct import_options *options, struct import_counts *counts)
+                        const struct import_options *options, const struct import_names *names,
+                        struct import_counts *counts, struct import_diag *diag, const char **first_malformed_file)
 {
+    int any_named = (names != NULL &&
+                     (names->lon_name != NULL || names->lat_name != NULL || names->time_name != NULL));
+    char *hdr_buf = any_named ? sys_malloc(IMPORT_MAX_LINE + 1u) : NULL;
+    if (any_named && hdr_buf == NULL) {
+        fputs("gpstiles import: out of memory\n", stderr);
+        return 1;
+    }
+    int rc = 0;
     for (int i = 0; i < count; i++) {
         FILE *in = fopen(files[i], "rb");
-        if (in == NULL)
-            return file_error("import", files[i], strerror(errno));
+        if (in == NULL) {
+            rc = file_error("import", files[i], strerror(errno));
+            break;
+        }
+        struct import_options fopt = *options;
+        uint64_t line_offset = 0;
+        if (any_named) {
+            size_t hlen = 0;
+            int hrc = read_header_line(in, hdr_buf, IMPORT_MAX_LINE + 1u, &hlen);
+            if (hrc != 0) {
+                int herr = errno != 0 ? errno : EIO;
+                sys_fclose(in);
+                if (hrc == -2) {
+                    rc = file_error("import", files[i], strerror(herr));
+                } else {
+                    rc = import_error(
+                        names->lon_name != NULL ? "--lon-col" : names->lat_name != NULL ? "--lat-col" : "--time-col",
+                        names->lon_name != NULL ? names->lon_name : names->lat_name != NULL ? names->lat_name : names->time_name,
+                        hrc < 0 ? "header row exceeds maximum line length" : "empty file has no header row");
+                }
+                break;
+            }
+            const struct {
+                const char *opt;
+                const char *name;
+                unsigned *dst;
+            } lookups[3] = {
+                {"--lon-col", names->lon_name, &fopt.lon_col},
+                {"--lat-col", names->lat_name, &fopt.lat_col},
+                {"--time-col", names->time_name, &fopt.time_col},
+            };
+            for (int k = 0; k < 3; k++) {
+                if (lookups[k].name == NULL)
+                    continue;
+                int col = import_find_header_col(hdr_buf, hlen, fopt.delim, lookups[k].name);
+                if (col <= 0) {
+                    sys_fclose(in);
+                    rc = import_error(lookups[k].opt, lookups[k].name,
+                                      col < 0 ? "duplicate or malformed header column" : "not found in header");
+                    goto out_loop;
+                }
+                *lookups[k].dst = (unsigned)col;
+            }
+            if (fopt.lon_col == fopt.lat_col) {
+                sys_fclose(in);
+                fputs("gpstiles import: --lon-col and --lat-col resolved to the same header column\n", stderr);
+                rc = 2;
+                break;
+            }
+            if (fopt.time_col != 0 && (fopt.time_col == fopt.lon_col || fopt.time_col == fopt.lat_col)) {
+                sys_fclose(in);
+                fputs("gpstiles import: --time-col resolved to the same header column as coordinates\n", stderr);
+                rc = 2;
+                break;
+            }
+            fopt.skip = fopt.skip > 1 ? fopt.skip - 1 : 0;
+            line_offset = 1;
+        }
+        struct import_diag fdiag = {0, diag != NULL ? diag->on_progress : NULL,
+                                    diag != NULL ? diag->progress_ctx : NULL};
         errno = 0;
-        int status = import_stream(in, out, options, counts);
+        int status = import_stream_diag(in, out, &fopt, counts, &fdiag);
         int error = errno != 0 ? errno : EIO;
         int read_failed = sys_ferror(in);
         sys_fclose(in);
-        if (status != 0)
-            return file_error("import", read_failed ? files[i] : out_path, strerror(error));
+        if (diag != NULL && diag->first_malformed_line == 0 && fdiag.first_malformed_line > 0) {
+            diag->first_malformed_line = fdiag.first_malformed_line + line_offset;
+            if (first_malformed_file != NULL)
+                *first_malformed_file = files[i];
+        }
+        if (status != 0) {
+            rc = file_error("import", read_failed ? files[i] : out_path, strerror(error));
+            break;
+        }
     }
-    return 0;
+out_loop:
+    free(hdr_buf);
+    return rc;
 }
 
 /* The temp output being written, if any, pinned to its opened parent directory fd so renaming or
@@ -256,7 +464,9 @@ static void on_fatal_signal(int sig)
     int dfd = temp_dir_fd;
     const char *name = temp_name;
     if (dfd >= 0 && name != NULL)
-        unlinkat(dfd, name, 0); /* unlinkat, signal and raise are async-signal-safe (POSIX.1-2008) */
+        unlinkat(dfd, name, 0); /* unlinkat, signal, raise and _exit are async-signal-safe (POSIX.1-2008) */
+    if (getpid() == 1)
+        _exit(128 + sig);       /* Linux PID 1 ignores SIG_DFL; terminate cleanly on container stop */
     signal(sig, SIG_DFL);
     raise(sig);                 /* delivered once this handler returns: die as the signal intended */
 }
@@ -571,28 +781,33 @@ static int finish_temp(const char *command, struct temp_output *tmp, const char 
 static int cmd_import(int argc, char **argv)
 {
     struct import_options options = {0, 0, ',', 0, 0, 0, 0};
+    struct import_names names = {NULL, NULL, NULL};
     const char *out_path = NULL;
-    int i = 1, delim_given = 0, skip_given = 0;
+    int i = 1, delim_given = 0, skip_given = 0, strict = 0;
     for (; i < argc && argv[i][0] == '-'; i++) {
         const char *option = argv[i];
         if (strcmp(option, "--gpx") == 0) { /* takes no value */
             options.gpx = 1;
             continue;
         }
+        if (strcmp(option, "--strict") == 0) {
+            strict = 1;
+            continue;
+        }
         if (i + 1 >= argc)
             return import_error("argument", option, IMPORT_USAGE);
         const char *value = argv[++i];
         if (strcmp(option, "--lon-col") == 0) {
-            if (parse_column(option, value, &options.lon_col) != 0)
+            if (parse_col_or_name(option, value, &options.lon_col, &names.lon_name) != 0)
                 return 2;
         } else if (strcmp(option, "--lat-col") == 0) {
-            if (parse_column(option, value, &options.lat_col) != 0)
+            if (parse_col_or_name(option, value, &options.lat_col, &names.lat_name) != 0)
                 return 2;
         } else if (strcmp(option, "--polyline") == 0) {
             if (parse_column(option, value, &options.polyline_col) != 0)
                 return 2;
         } else if (strcmp(option, "--time-col") == 0) {
-            if (parse_column(option, value, &options.time_col) != 0)
+            if (parse_col_or_name(option, value, &options.time_col, &names.time_name) != 0)
                 return 2;
         } else if (strcmp(option, "--delim") == 0) {
             delim_given = 1;
@@ -613,31 +828,49 @@ static int cmd_import(int argc, char **argv)
     }
     char **files = argv + i; /* everything after the options */
     int file_count = argc - i;
-    if (options.gpx && (options.lon_col != 0 || options.lat_col != 0 || options.polyline_col != 0 ||
-                        options.time_col != 0 || delim_given || skip_given)) {
+    int has_lon = (options.lon_col != 0 || names.lon_name != NULL);
+    int has_lat = (options.lat_col != 0 || names.lat_name != NULL);
+    int has_time = (options.time_col != 0 || names.time_name != NULL);
+    int any_named = (names.lon_name != NULL || names.lat_name != NULL || names.time_name != NULL);
+    if (options.gpx && (has_lon || has_lat || options.polyline_col != 0 || has_time || delim_given || skip_given)) {
         fputs("gpstiles import: --gpx reads <trkpt> tags: not with column, --time-col, --delim or --skip options\n", stderr);
         return 2;
     }
-    if (options.polyline_col != 0 && (options.lon_col != 0 || options.lat_col != 0)) {
+    if (options.polyline_col != 0 && (has_lon || has_lat)) {
         fputs("gpstiles import: --polyline reads both places from one column: not with --lon-col or --lat-col\n", stderr);
+        return 2;
+    }
+    if (options.polyline_col != 0 && names.time_name != NULL) {
+        fputs("gpstiles import: --polyline requires a numeric --time-col\n", stderr);
         return 2;
     }
     if (options.polyline_col != 0 && strchr("\"[]", options.delim) != NULL)
         return import_error("--delim", options.delim == '"' ? "\"" : options.delim == '[' ? "[" : "]",
                             "with --polyline, want a character that isn't a quote or a bracket");
-    if (((options.lon_col == 0 || options.lat_col == 0) && options.polyline_col == 0 && !options.gpx) || out_path == NULL ||
-        file_count == 0) {
+    if (((!has_lon || !has_lat) && options.polyline_col == 0 && !options.gpx) || out_path == NULL || file_count == 0) {
         fputs("gpstiles import: missing arguments (" IMPORT_USAGE ")\n", stderr);
         return 2;
     }
-    if (options.polyline_col == 0 && !options.gpx && options.lon_col == options.lat_col) {
-        fputs("gpstiles import: --lon-col and --lat-col are the same column\n", stderr);
-        return 2;
+    if (options.polyline_col == 0 && !options.gpx) {
+        if ((options.lon_col != 0 && options.lon_col == options.lat_col) ||
+            (names.lon_name != NULL && names.lat_name != NULL && ascii_eq_ci(names.lon_name, names.lat_name))) {
+            fputs("gpstiles import: --lon-col and --lat-col are the same column\n", stderr);
+            return 2;
+        }
     }
-    if (options.time_col != 0 &&
-        (options.time_col == options.lon_col || options.time_col == options.lat_col ||
-         options.time_col == options.polyline_col)) {
-        fputs("gpstiles import: --time-col must differ from coordinate columns\n", stderr);
+    if (has_time) {
+        if ((options.time_col != 0 &&
+             (options.time_col == options.lon_col || options.time_col == options.lat_col ||
+              options.time_col == options.polyline_col)) ||
+            (names.time_name != NULL &&
+             ((names.lon_name != NULL && ascii_eq_ci(names.time_name, names.lon_name)) ||
+              (names.lat_name != NULL && ascii_eq_ci(names.time_name, names.lat_name))))) {
+            fputs("gpstiles import: --time-col must differ from coordinate columns\n", stderr);
+            return 2;
+        }
+    }
+    if (any_named && skip_given && options.skip == 0) {
+        fputs("gpstiles import: --skip cannot be 0 when selecting columns by header name\n", stderr);
         return 2;
     }
     for (int f = 0; f < file_count; f++) {
@@ -656,8 +889,12 @@ static int cmd_import(int argc, char **argv)
         }
     }
     struct import_counts counts = {0, 0, 0, 0, 0, 0};
+    struct tty_progress prog;
+    tty_progress_init(&prog);
+    struct import_diag diag = {0, on_import_progress, &prog};
+    const char *first_malformed_file = NULL;
     int status = 0;
-    if (options.time_col != 0) {
+    if (has_time) {
         unsigned char thdr[IMPORT_TIMED_HEADER_SIZE];
         import_encode_timed_header(thdr, 0u);
         errno = 0;
@@ -665,8 +902,21 @@ static int cmd_import(int argc, char **argv)
             status = file_error("import", out_path, strerror(errno != 0 ? errno : EIO));
     }
     if (status == 0)
-        status = import_files(files, file_count, out_path, tmp.fp, &options, &counts);
-    if (status == 0 && options.time_col != 0) {
+        status = import_files(files, file_count, out_path, tmp.fp, &options, &names, &counts, &diag,
+                              &first_malformed_file);
+    tty_progress_clear(&prog);
+    if (status == 0 && strict && counts.skipped_malformed > 0) {
+        if (diag.first_malformed_line > 0 && first_malformed_file != NULL && file_count > 1)
+            fprintf(stderr, "gpstiles import: --strict: %" PRIu64 " malformed row(s) (first at %s:%" PRIu64 ")\n",
+                    counts.skipped_malformed, first_malformed_file, diag.first_malformed_line);
+        else if (diag.first_malformed_line > 0)
+            fprintf(stderr, "gpstiles import: --strict: %" PRIu64 " malformed row(s) (first at line %" PRIu64 ")\n",
+                    counts.skipped_malformed, diag.first_malformed_line);
+        else
+            fprintf(stderr, "gpstiles import: --strict: %" PRIu64 " malformed row(s)\n", counts.skipped_malformed);
+        status = 1;
+    }
+    if (status == 0 && has_time) {
         unsigned char thdr[IMPORT_TIMED_HEADER_SIZE];
         import_encode_timed_header(thdr, counts.imported);
         errno = 0;
@@ -1670,11 +1920,38 @@ static int cmd_bench(int argc, char **argv)
 }
 
 #define SERVE_USAGE \
-    "usage: gpstiles serve [--host 127.0.0.1] [--port 8080] [--timeout 10] [--cache-mib 64] [--access-log] FILE.gpt|.gpt2..."
+    "usage: gpstiles serve [--host 127.0.0.1] [--port 8080] [--timeout 10] [--cache-mib 64] [--access-log] [--cors ORIGIN] [--allow-host HOST] [--public-cache] FILE.gpt|.gpt2..."
 
 static int serve_error(const char *what, const char *arg, const char *want)
 {
     return bad_argument("serve", what, arg, want);
+}
+
+static int valid_cors_origin(const char *s)
+{
+    size_t len = strlen(s);
+    if (len == 0u || len > SERVER_MAX_CORS_ORIGIN)
+        return 0;
+    for (size_t i = 0u; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c <= 0x20u || c >= 0x7fu || c == ',')
+            return 0;
+    }
+    return 1;
+}
+
+static int valid_allow_host(const char *s)
+{
+    size_t len = strlen(s);
+    if (len == 0u || len > 128u || s[0] == '.' || s[0] == '-' || s[len - 1u] == '.' || s[len - 1u] == '-')
+        return 0;
+    for (size_t i = 0u; i < len; i++) {
+        char c = s[i];
+        int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-';
+        if (!ok || (c == '.' && i > 0u && s[i - 1u] == '.'))
+            return 0;
+    }
+    return 1;
 }
 
 /* gpstiles serve ...: opens every .gpt and serves them until killed (DESIGN §9.1, §9.2). A dataset's
@@ -1684,12 +1961,19 @@ static int cmd_serve(int argc, char **argv)
     const char *host = "127.0.0.1";
     unsigned long port = 8080, timeout = SERVER_TIMEOUT_SECONDS;
     unsigned cache_mib = BLKCACHE_DEFAULT_MIB;
-    int access_log = 0;
+    int access_log = 0, public_cache = 0;
+    const char *cors_origin = NULL;
+    const char *allow_hosts[SERVER_MAX_ALLOW_HOSTS];
+    size_t allow_host_count = 0u;
     int i = 1;
     for (; i < argc && argv[i][0] == '-'; i++) {
         const char *option = argv[i];
         if (strcmp(option, "--access-log") == 0) {
             access_log = 1;
+            continue;
+        }
+        if (strcmp(option, "--public-cache") == 0) {
+            public_cache = 1;
             continue;
         }
         if (i + 1 >= argc)
@@ -1709,6 +1993,16 @@ static int cmd_serve(int argc, char **argv)
         } else if (strcmp(option, "--cache-mib") == 0) {
             if (parse_cache_mib("serve", value, &cache_mib) != 0)
                 return 2;
+        } else if (strcmp(option, "--cors") == 0) {
+            if (!valid_cors_origin(value))
+                return serve_error("--cors", value, "want '*' or an origin such as https://example.com (<= 128 chars)");
+            cors_origin = value;
+        } else if (strcmp(option, "--allow-host") == 0) {
+            if (!valid_allow_host(value))
+                return serve_error("--allow-host", value, "want a hostname such as maps.example.com (no port)");
+            if (allow_host_count >= SERVER_MAX_ALLOW_HOSTS)
+                return serve_error("--allow-host", value, "at most 16 allowed hosts");
+            allow_hosts[allow_host_count++] = value;
         } else {
             return serve_error("argument", option, SERVE_USAGE);
         }
@@ -1762,11 +2056,334 @@ static int cmd_serve(int argc, char **argv)
         }
         tilefile_set_cache(&datasets[d].file, cache);
     }
-    struct server_opts sopts = {.cache = cache, .access_log = access_log};
+    struct server_opts sopts = {
+        .cache = cache,
+        .access_log = access_log,
+        .cors_origin = cors_origin,
+        .allow_hosts = allow_host_count > 0u ? allow_hosts : NULL,
+        .allow_host_count = allow_host_count,
+        .public_cache = public_cache,
+    };
     int rc = server_run_opts(host, (unsigned)port, (unsigned)timeout, datasets, (size_t)count, &sopts);
     for (int d = 0; d < count; d++)
         tilefile_close(&datasets[d].file);
     blkcache_free(cache);
+    return rc;
+}
+
+#define DEMO_USAGE \
+    "usage: gpstiles demo [--count N] [--seed S] [--host 127.0.0.1] [--port 8080] [--cache-mib 64] [-o OUT.gpt2] [--no-serve]"
+
+static int demo_error(const char *what, const char *arg, const char *want)
+{
+    return bad_argument("demo", what, arg, want);
+}
+
+/* Returns 1 iff binding `host:port` currently fails with EADDRINUSE. */
+static int port_is_busy(const char *host, unsigned port)
+{
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    if (inet_pton(AF_INET, host, &addr.sin_addr) != 1)
+        return 0;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0)
+        return 0;
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    int busy = (bind(fd, (struct sockaddr *)&addr, sizeof addr) != 0 && errno == EADDRINUSE);
+    close(fd);
+    return busy;
+}
+
+/* gpstiles demo: builds synthetic timed global flights (.gpt2) with zero downloads and serves them. */
+static int cmd_demo(int argc, char **argv)
+{
+    uint64_t count = DEMO_DEFAULT_COUNT;
+    uint64_t seed = DEMO_DEFAULT_SEED;
+    const char *host = "127.0.0.1";
+    unsigned long port = 8080;
+    unsigned cache_mib = BLKCACHE_DEFAULT_MIB;
+    const char *out_path = NULL;
+    int port_explicit = 0, no_serve = 0;
+
+    for (int i = 1; i < argc; i++) {
+        const char *option = argv[i];
+        if (strcmp(option, "--no-serve") == 0) {
+            no_serve = 1;
+            continue;
+        }
+        if (option[0] != '-' || i + 1 >= argc)
+            return demo_error("argument", option, DEMO_USAGE);
+        const char *value = argv[++i];
+        if (strcmp(option, "--count") == 0) {
+            if (parse_u64_pos(value, DEMO_MAX_COUNT, &count) != 0)
+                return demo_error("--count", value, "want a whole number from 1 to 20000000");
+        } else if (strcmp(option, "--seed") == 0) {
+            if (parse_u64_pos(value, UINT64_MAX, &seed) != 0)
+                return demo_error("--seed", value, "want a positive integer seed");
+        } else if (strcmp(option, "--host") == 0) {
+            struct in_addr addr;
+            if (inet_pton(AF_INET, value, &addr) != 1)
+                return demo_error("--host", value, "want an IPv4 address such as 127.0.0.1");
+            host = value;
+        } else if (strcmp(option, "--port") == 0) {
+            if (parse_whole(value, 65535, &port) != 0)
+                return demo_error("--port", value, "want a port number from 0 to 65535 (0: any free port)");
+            port_explicit = 1;
+        } else if (strcmp(option, "--cache-mib") == 0) {
+            if (parse_cache_mib("demo", value, &cache_mib) != 0)
+                return 2;
+        } else if (strcmp(option, "-o") == 0) {
+            if (value[0] == '\0')
+                return demo_error("-o", value, "want a file name");
+            out_path = value;
+        } else {
+            return demo_error("argument", option, DEMO_USAGE);
+        }
+    }
+    if (no_serve && out_path == NULL) {
+        fputs("gpstiles demo: --no-serve requires -o OUT.gpt2 (" DEMO_USAGE ")\n", stderr);
+        return 2;
+    }
+
+    struct timespec t_start, t_built;
+    clock_gettime(CLOCK_MONOTONIC, &t_start);
+
+    struct temp_output tmp = {0};
+    tmp.dir_fd = -1;
+    char *owned_dir = NULL;
+    char *ephemeral_path = NULL;
+    int ephemeral_dir_fd = -1;
+    const char *ephemeral_name = NULL;
+    const char *tmp_folder = NULL;
+    int run_dir_fd = -1;
+
+    if (out_path != NULL) {
+        if (open_temp_beside("demo", out_path, &tmp) != 0)
+            return 1;
+        owned_dir = folder_of(out_path);
+        if (owned_dir == NULL) {
+            int st = close_temp("demo", &tmp, out_path, 1);
+            finish_temp("demo", &tmp, out_path, st);
+            return file_error("demo", out_path, strerror(ENOMEM));
+        }
+        tmp_folder = owned_dir;
+        run_dir_fd = tmp.dir_fd;
+    } else {
+        const char *env_tmp = getenv("TMPDIR");
+        const char *base_tmp = (env_tmp != NULL && env_tmp[0] != '\0') ? env_tmp : "/tmp";
+        size_t blen = strlen(base_tmp);
+        while (blen > 1 && base_tmp[blen - 1] == '/')
+            blen--;
+        owned_dir = sys_malloc(blen + 1u);
+        if (owned_dir == NULL) {
+            fputs("gpstiles demo: out of memory\n", stderr);
+            return 1;
+        }
+        memcpy(owned_dir, base_tmp, blen);
+        owned_dir[blen] = '\0';
+        tmp_folder = owned_dir;
+
+        int dfd;
+        while ((dfd = open(tmp_folder, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0 && errno == EINTR)
+            ;
+        if (dfd < 0) {
+            int err = errno;
+            file_error("demo", tmp_folder, strerror(err));
+            free(owned_dir);
+            return 1;
+        }
+        static const char pat[] = "/gpstiles-demo-XXXXXX.gpt2";
+        ephemeral_path = sys_malloc(blen + sizeof pat);
+        if (ephemeral_path == NULL) {
+            close(dfd);
+            free(owned_dir);
+            fputs("gpstiles demo: out of memory\n", stderr);
+            return 1;
+        }
+        memcpy(ephemeral_path, tmp_folder, blen);
+        memcpy(ephemeral_path + blen, pat, sizeof pat);
+        const char *rel = ephemeral_path + blen + 1u;
+        char *xs = ephemeral_path + blen + 15u; /* points at "XXXXXX" */
+        install_signal_handlers();
+        int open_err = 0;
+        int fd = create_unique_in(dfd, rel, xs, 1, &open_err);
+        FILE *fp = NULL;
+        if (fd >= 0) {
+            fp = sys_fdopen(fd, "w+b");
+            if (fp == NULL)
+                open_err = errno;
+        }
+        if (fp == NULL) {
+            if (fd >= 0) {
+                close(fd);
+                sigset_t saved;
+                block_fatal_signals(&saved);
+                (void)unlinkat(dfd, rel, 0);
+                temp_dir_fd = -1;
+                temp_name = NULL;
+                restore_signals(&saved);
+            }
+            close(dfd);
+            file_error("demo", ephemeral_path, strerror(open_err != 0 ? open_err : EIO));
+            free(ephemeral_path);
+            free(owned_dir);
+            return 1;
+        }
+        tmp.fp = fp;
+        ephemeral_dir_fd = dfd;
+        ephemeral_name = rel;
+        run_dir_fd = dfd;
+    }
+
+    const char *out_display = out_path != NULL ? out_path : ephemeral_path;
+    FILE *pts_fp = NULL, *runs_fp = NULL;
+    struct build *b = NULL;
+    struct build_header header;
+    memset(&header, 0, sizeof header);
+    size_t runs_used = 0;
+    int status = 1;
+
+    if (!no_serve) {
+        fprintf(stderr, "gpstiles demo: generating %" PRIu64 " synthetic timed global flights (.gpt2)...\n", count);
+    }
+    pts_fp = open_run_file(run_dir_fd, tmp_folder);
+    if (pts_fp == NULL)
+        goto build_cleanup;
+    runs_fp = open_run_file(run_dir_fd, tmp_folder);
+    if (runs_fp == NULL)
+        goto build_cleanup;
+
+    errno = 0;
+    if (demo_write_timed_pts(pts_fp, count, seed) != 0 || sys_fflush(pts_fp) != 0 ||
+        sys_fseeko(pts_fp, 0, SEEK_SET) != 0) {
+        status = file_error("demo", tmp_folder, strerror(errno != 0 ? errno : EIO));
+        goto build_cleanup;
+    }
+
+    uint64_t sort_bytes = count * IMPORT_TIMED_RECORD_SIZE;
+    if (sort_bytes < 64u * 1024u)
+        sort_bytes = 64u * 1024u;
+    if (sort_bytes > 512u * MIB)
+        sort_bytes = 512u * MIB;
+    b = build_start((size_t)(sort_bytes / sizeof(uint64_t)), runs_fp);
+    if (b == NULL) {
+        status = build_failed(BUILD_NO_MEMORY, 0, NULL, out_display, tmp_folder, 0);
+        goto build_cleanup;
+    }
+    errno = 0;
+    enum build_status br = build_add_mode(b, pts_fp, 2);
+    if (br != BUILD_OK) {
+        status = build_failed(br, errno, NULL, out_display, tmp_folder, 0);
+        goto build_cleanup;
+    }
+    uint32_t min_step = 0u;
+    struct build_tmp_ctx tctx = {.dir_fd = run_dir_fd, .folder = tmp_folder};
+    struct build_finish_opts fopts = {
+        .format = BUILD_FORMAT_V2,
+        .pyr_thresh = 0,
+        .time_step = 60u,
+        .min_time_step_out = &min_step,
+        .open_tmp = open_build_tmp,
+        .tmp_ctx = &tctx,
+    };
+    errno = 0;
+    br = build_finish_opts(b, tmp.fp, &fopts, &header, &runs_used);
+    status = br == BUILD_OK ? 0 : build_failed(br, errno, NULL, out_display, tmp_folder, min_step);
+
+build_cleanup:
+    build_free(b);
+    if (pts_fp != NULL)
+        sys_fclose(pts_fp);
+    if (runs_fp != NULL)
+        sys_fclose(runs_fp);
+    if (tmp.fp != NULL)
+        status = close_temp("demo", &tmp, out_display, status);
+    if (out_path != NULL) {
+        status = finish_temp("demo", &tmp, out_path, status);
+    } else if (status != 0 && ephemeral_dir_fd >= 0) {
+        sigset_t saved;
+        block_fatal_signals(&saved);
+        (void)unlinkat(ephemeral_dir_fd, ephemeral_name, 0);
+        temp_dir_fd = -1;
+        temp_name = NULL;
+        restore_signals(&saved);
+        close(ephemeral_dir_fd);
+        ephemeral_dir_fd = -1;
+    }
+    free(owned_dir);
+    owned_dir = NULL;
+    if (status != 0) {
+        free(ephemeral_path);
+        return status;
+    }
+
+    const char *serve_path = out_path != NULL ? out_path : ephemeral_path;
+    struct stat dst;
+    uint64_t fbytes = (stat(serve_path, &dst) == 0 && dst.st_size >= 0) ? (uint64_t)dst.st_size : 0u;
+    clock_gettime(CLOCK_MONOTONIC, &t_built);
+
+    if (no_serve) {
+        printf("points=%" PRIu64 " bytes=%" PRIu64 "\n", header.count, fbytes);
+        free(ephemeral_path);
+        return 0;
+    }
+
+    fprintf(stderr, "gpstiles demo: built %" PRIu64 " points (%.1f MB) in %.2fs — press Ctrl-C to stop\n",
+            header.count, (double)fbytes / (1024.0 * 1024.0), mono_elapsed_sec(&t_start, &t_built));
+
+    static struct dataset ds;
+    memset(&ds, 0, sizeof ds);
+    strcpy(ds.id, "demo");
+    if (out_path != NULL) {
+        const char *slash = strrchr(out_path, '/');
+        const char *base = slash != NULL ? slash + 1 : out_path;
+        size_t blen = strlen(base);
+        if (blen >= 6 && strcmp(base + blen - 5, ".gpt2") == 0 && blen - 5 <= SERVER_MAX_ID) {
+            char cand[SERVER_MAX_ID + 1];
+            memcpy(cand, base, blen - 5);
+            cand[blen - 5] = '\0';
+            if (server_valid_id(cand))
+                strcpy(ds.id, cand);
+        }
+    }
+
+    int rc = 1;
+    struct blkcache *cache = NULL;
+    if (open_gpt("demo", serve_path, &ds.file) == 0) {
+        if (cache_mib > 0u) {
+            cache = blkcache_new(cache_mib);
+            if (cache == NULL) {
+                fputs("gpstiles demo: out of memory allocating block cache\n", stderr);
+                tilefile_close(&ds.file);
+                goto serve_cleanup;
+            }
+            tilefile_set_cache(&ds.file, cache);
+        }
+        if (!port_explicit && port != 0 && port_is_busy(host, (unsigned)port)) {
+            fprintf(stderr, "gpstiles demo: port %lu is in use; picking a free port\n", port);
+            port = 0;
+        }
+        struct server_opts sopts = {.cache = cache, .access_log = 0};
+        rc = server_run_opts(host, (unsigned)port, SERVER_TIMEOUT_SECONDS, &ds, 1u, &sopts);
+        tilefile_close(&ds.file);
+        blkcache_free(cache);
+    }
+
+serve_cleanup:
+    if (ephemeral_dir_fd >= 0) {
+        sigset_t saved;
+        block_fatal_signals(&saved);
+        (void)unlinkat(ephemeral_dir_fd, ephemeral_name, 0);
+        temp_dir_fd = -1;
+        temp_name = NULL;
+        restore_signals(&saved);
+        close(ephemeral_dir_fd);
+    }
+    free(ephemeral_path);
     return rc;
 }
 
@@ -1782,6 +2399,11 @@ static int finish_output(const char *command, int status)
     return status;
 }
 
+static int is_help_flag(const char *arg)
+{
+    return strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
@@ -1791,14 +2413,89 @@ int main(int argc, char **argv)
     static const struct {
         const char *name;
         int (*run)(int argc, char **argv);
-    } commands[] = {{"where", cmd_where}, {"import", cmd_import}, {"build", cmd_build}, {"info", cmd_info},
-                    {"verify", cmd_verify}, {"count", cmd_count}, {"render", cmd_render}, {"bench", cmd_bench},
-                    {"serve", cmd_serve}};
-    if (strcmp(argv[1], "help") == 0 || strcmp(argv[1], "--help") == 0) {
+        const char *help;
+    } commands[] = {
+        {"demo", cmd_demo,
+         DEMO_USAGE "\n"
+         "\nGenerate synthetic timed global flights (.gpt2) and start the local map server.\n"
+         "Options:\n"
+         "  --count N        number of points (1..20000000, default 2000000)\n"
+         "  --seed S         positive RNG seed (default 20240101)\n"
+         "  --host IP        IPv4 address to listen on (default 127.0.0.1)\n"
+         "  --port P         TCP port, or 0 for any free port (default 8080; auto-fallback if busy)\n"
+         "  --cache-mib M    decompressed block cache MiB (0..4096, default 64)\n"
+         "  -o OUT.gpt2      save the generated .gpt2 instead of deleting it on exit\n"
+         "  --no-serve       generate -o OUT.gpt2 and exit without starting HTTP\n"},
+        {"where", cmd_where,
+         WHERE_USAGE "\n"
+         "\nPrint the Slippy Map tile Z/X/Y containing (LON, LAT) at zoom Z (0..24).\n"},
+        {"import", cmd_import,
+         IMPORT_USAGE "\n"
+         "\nConvert CSV/TSV, JSON coordinate polylines, or GPX files into binary .pts records.\n"
+         "Options:\n"
+         "  --lon-col C      1-based column number or CSV header name for longitude\n"
+         "  --lat-col C      1-based column number or CSV header name for latitude\n"
+         "  --time-col C     optional 1-based column number or header name (Unix sec or ISO-8601 UTC/offset)\n"
+         "  --polyline C     1-based column holding JSON [[lon,lat],...] coordinate lists\n"
+         "  --gpx            read <trkpt lat=... lon=...> elements from GPX files\n"
+         "  --delim D        field separator character, or 'tab' (default ',')\n"
+         "  --skip N         header lines to skip per file (default 0; 1 when header names are used)\n"
+         "  --strict         fail (exit 1) without replacing -o if any malformed row is encountered\n"
+         "  -o OUT.pts       output .pts file (written atomically)\n"},
+        {"build", cmd_build,
+         BUILD_USAGE "\n"
+         "\nSort .pts records into a v1 .gpt or compressed v2 .gpt2 dataset file.\n"
+         "Options:\n"
+         "  --mem SIZE       sort memory budget, 1M..64G (default 1024M)\n"
+         "  --tmp DIR        directory for temporary sorted runs (default: beside -o)\n"
+         "  --format v1|v2   output format (auto-selected as v2 when -o ends in .gpt2)\n"
+         "  --time-step S    quantization step in seconds for timed .gpt2 builds (default auto)\n"
+         "  -o OUT           output .gpt or .gpt2 file (written atomically)\n"},
+        {"info", cmd_info,
+         INFO_USAGE "\n"
+         "\nPrint point count, byte size, geographic bounds, default start view, max pixel counts, and v2/time metadata.\n"},
+        {"verify", cmd_verify,
+         VERIFY_USAGE "\n"
+         "\nStream-verify sort order, header stats, CRC-32 checksums, pyramid tiles, and wavelet time index.\n"},
+        {"count", cmd_count,
+         COUNT_USAGE "\n"
+         "\nCount points inside tile Z X Y or bounding box --bbox W,S,E,N, optionally filtered by --t0/--t1.\n"},
+        {"render", cmd_render,
+         RENDER_USAGE "\n"
+         "\nRender tile Z X Y as a 256x256 heat-map PNG to -o OUT.png.\n"},
+        {"bench", cmd_bench,
+         BENCH_USAGE "\n"
+         "\nBenchmark pure tile rendering (p50/p99/max ms) across zooms 0..24.\n"},
+        {"serve", cmd_serve,
+         SERVE_USAGE "\n"
+         "\nServe up to 32 .gpt/.gpt2 datasets over HTTP/1.1 with embedded map UI and REST API.\n"
+         "Options:\n"
+         "  --host IP          IPv4 address to listen on (default 127.0.0.1)\n"
+         "  --port P           TCP port, or 0 for any free port (default 8080)\n"
+         "  --timeout SEC      request timeout in seconds, 1..3600 (default 10)\n"
+         "  --cache-mib M      shared decompressed block cache MiB, 0..4096 (default 64)\n"
+         "  --access-log       emit one-line JSON access logs on stderr\n"
+         "  --cors ORIGIN      send Access-Control-Allow-Origin: ORIGIN and answer OPTIONS preflight\n"
+         "  --allow-host HOST  allow extra HTTP Host header hostname (repeatable, up to 16)\n"
+         "  --public-cache     send Cache-Control: public instead of private on versioned (?v=) tiles\n"},
+    };
+    if (strcmp(argv[1], "help") == 0 || is_help_flag(argv[1])) {
+        if (strcmp(argv[1], "help") == 0 && argc == 3) {
+            for (size_t i = 0; i < sizeof commands / sizeof commands[0]; i++) {
+                if (strcmp(argv[2], commands[i].name) == 0) {
+                    fputs(commands[i].help, stdout);
+                    return finish_output("help", 0);
+                }
+            }
+        }
         print_usage();
         return finish_output("help", 0);
     }
     if (strcmp(argv[1], "version") == 0 || strcmp(argv[1], "--version") == 0) {
+        if (argc == 3 && is_help_flag(argv[2])) {
+            fputs("usage: gpstiles version | --version\n\nPrint the gpstiles build version.\n", stdout);
+            return finish_output("version", 0);
+        }
         if (argc > 2) {
             char bad[65];
             printable_copy(bad, sizeof bad, argv[2]);
@@ -1809,8 +2506,13 @@ int main(int argc, char **argv)
         return finish_output("version", 0);
     }
     for (size_t i = 0; i < sizeof commands / sizeof commands[0]; i++) {
-        if (strcmp(argv[1], commands[i].name) == 0)
+        if (strcmp(argv[1], commands[i].name) == 0) {
+            if (argc == 3 && is_help_flag(argv[2])) {
+                fputs(commands[i].help, stdout);
+                return finish_output(commands[i].name, 0);
+            }
             return finish_output(commands[i].name, commands[i].run(argc - 1, argv + 1));
+        }
     }
     char name[65];
     printable_copy(name, sizeof name, argv[1]);

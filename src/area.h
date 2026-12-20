@@ -60,6 +60,10 @@ enum area_points_status area_points_checked_time(const struct tilefile *tf, cons
                                                  int64_t t0, int64_t t1, uint64_t limit,
                                                  int (*emit)(uint32_t x, uint32_t y, void *context), void *context,
                                                  uint64_t *emitted_out);
+enum area_points_status area_points_checked_time_bkt(const struct tilefile *tf, const struct area_box *box,
+                                                     int has_time, int64_t t0, int64_t t1, uint64_t limit,
+                                                     int (*emit)(uint32_t x, uint32_t y, uint16_t bkt, void *context),
+                                                     void *context, uint64_t *emitted_out);
 
 /* Wavelet-Matrix time histogram for a spatial box (Step 28): req_bins must be 64, 128, or 256.
  * Always emits exact `bins == req_bins` entries (power-of-two shape), with `active_bins = (max_bucket >> shift) + 1`

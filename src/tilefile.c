@@ -409,13 +409,13 @@ enum tilefile_status tilefile_open(const char *path, struct tilefile *tf)
     void *map = mmap(NULL, (size_t)size, PROT_READ, MAP_PRIVATE, fd, 0);
     if (map == MAP_FAILED)
         return close_with(fd, TILEFILE_OPEN_ERROR);
-    close(fd); /* the mapping stays valid */
     enum tilefile_status status = tilefile_check(map, (size_t)size, tf);
     if (status != TILEFILE_OK) {
         munmap(map, (size_t)size);
-        return status;
+        return close_with(fd, status);
     }
     tf->map = map;
+    tf->v1_fd_plus1 = fd + 1; /* kept open for fstat() mutation detection in /healthz */
     stat_to_snap(&st, &tf->open_stat);
     return TILEFILE_OK;
 }
@@ -426,6 +426,10 @@ void tilefile_close(struct tilefile *tf)
         return;
     if (tf->map != NULL)
         munmap(tf->map, (size_t)tf->size);
+    if (tf->v1_fd_plus1 > 0) {
+        close(tf->v1_fd_plus1 - 1);
+        tf->v1_fd_plus1 = 0;
+    }
     if (tf->v2 != NULL)
         gpt2_close(tf->v2);
     tf->map = NULL;
@@ -511,9 +515,13 @@ enum tilefile_stat_cmp tilefile_check_stat_against(const struct tilefile *tf,
                                                    const struct tilefile_stat_snap *base,
                                                    struct tilefile_stat_snap *cur_out)
 {
-    if (tf == NULL || tf->format != TILEFILE_FORMAT_V2 || tf->v2 == NULL || base == NULL || !base->valid)
+    if (tf == NULL || base == NULL || !base->valid)
         return TILEFILE_STAT_NO_FD;
-    int fd = gpt2_fd(tf->v2);
+    int fd = -1;
+    if (tf->format == TILEFILE_FORMAT_V2 && tf->v2 != NULL)
+        fd = gpt2_fd(tf->v2);
+    else if (tf->format == TILEFILE_FORMAT_V1 && tf->v1_fd_plus1 > 0)
+        fd = tf->v1_fd_plus1 - 1;
     if (fd < 0)
         return TILEFILE_STAT_NO_FD;
     struct stat st;

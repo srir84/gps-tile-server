@@ -1110,6 +1110,7 @@ static void *quad_par_caller(void *arg)
 
 struct export_check_ctx {
     const uint64_t *want_codes;
+    const uint16_t *want_bkts;
     size_t want_n;
     size_t got_n;
     size_t stop_after;
@@ -1121,6 +1122,18 @@ static int export_check_cb(uint32_t x, uint32_t y, void *ctx)
     struct export_check_ctx *c = ctx;
     uint64_t code = geo_code(x, y);
     if (c->got_n >= c->want_n || c->want_codes[c->got_n] != code) {
+        c->mismatch = 1;
+        return 1;
+    }
+    c->got_n++;
+    return (c->stop_after > 0 && c->got_n >= c->stop_after) ? 1 : 0;
+}
+
+static int export_check_bkt_cb(uint32_t x, uint32_t y, uint16_t bkt, void *ctx)
+{
+    struct export_check_ctx *c = ctx;
+    uint64_t code = geo_code(x, y);
+    if (c->got_n >= c->want_n || c->want_codes[c->got_n] != code || c->want_bkts[c->got_n] != bkt) {
         c->mismatch = 1;
         return 1;
     }
@@ -1253,8 +1266,36 @@ static void timed_gpt2_render_area_and_export_match_brute_force_oracle(void)
         {.x0 = UINT32_MAX - 1000u, .y0 = UINT32_MAX - 1000u, .x1 = UINT32_MAX, .y1 = UINT32_MAX},
     };
     uint64_t *want_exp = malloc(n * sizeof *want_exp);
-    CHECK(want_exp != NULL);
+    uint16_t *want_bkts = malloc(n * sizeof *want_bkts);
+    CHECK(want_exp != NULL && want_bkts != NULL);
     for (size_t bi = 0; bi < sizeof boxes / sizeof boxes[0]; bi++) {
+        /* Full-span bucket extraction (has_time = 0) must still emit exact WM buckets! */
+        size_t full_n = 0;
+        for (size_t i = 0; i < n; i++) {
+            uint32_t wx, wy;
+            geo_split(sorted[i].code, &wx, &wy);
+            if (wx < boxes[bi].x0 || wx > boxes[bi].x1 || wy < boxes[bi].y0 || wy > boxes[bi].y1)
+                continue;
+            int64_t raw_ts = (int64_t)(sorted[i].tkey ^ (UINT64_C(1) << 63));
+            want_exp[full_n] = sorted[i].code;
+            want_bkts[full_n] = wm_bucket_of(wp, raw_ts);
+            full_n++;
+        }
+        struct export_check_ctx fctx = {want_exp, want_bkts, full_n, 0, 0, 0};
+        uint64_t f_emitted = 0;
+        CHECK(area_points_checked_time_bkt(&tf, &boxes[bi], 0, 0, 0, UINT64_MAX, export_check_bkt_cb, &fctx,
+                                           &f_emitted) == AREA_POINTS_OK);
+        CHECK(fctx.mismatch == 0);
+        CHECK_EQ_U64(full_n, fctx.got_n);
+        CHECK_EQ_U64(full_n, f_emitted);
+
+        /* limit == 0 must emit 0 points. */
+        struct export_check_ctx zctx = {want_exp, want_bkts, full_n, 0, 0, 0};
+        uint64_t z_emitted = 99u;
+        CHECK(area_points_checked_time_bkt(&tf, &boxes[bi], 0, 0, 0, 0u, export_check_bkt_cb, &zctx, &z_emitted) ==
+              AREA_POINTS_OK);
+        CHECK(zctx.got_n == 0u && z_emitted == 0u);
+
         for (size_t wi = 0; wi < sizeof windows / sizeof windows[0]; wi++) {
             int64_t t0 = windows[wi].t0, t1 = windows[wi].t1;
             struct wm_time_filter flt;
@@ -1267,8 +1308,11 @@ static void timed_gpt2_render_area_and_export_match_brute_force_oracle(void)
                     continue;
                 int64_t raw_ts = (int64_t)(sorted[i].tkey ^ (UINT64_C(1) << 63));
                 uint16_t b = wm_bucket_of(wp, raw_ts);
-                if (!flt.empty && b >= flt.lo && b <= flt.hi)
-                    want_exp[wn++] = sorted[i].code;
+                if (!flt.empty && b >= flt.lo && b <= flt.hi) {
+                    want_exp[wn] = sorted[i].code;
+                    want_bkts[wn] = b;
+                    wn++;
+                }
             }
             uint64_t got_ac = UINT64_MAX;
             CHECK(area_count_checked_time(&tf, &boxes[bi], t0, t1, &got_ac, NULL) == 0);
@@ -1280,7 +1324,7 @@ static void timed_gpt2_render_area_and_export_match_brute_force_oracle(void)
                   AREA_POINTS_OK);
             CHECK_EQ_U64(wn, count_only);
 
-            struct export_check_ctx ectx = {want_exp, wn, 0, 0, 0};
+            struct export_check_ctx ectx = {want_exp, want_bkts, wn, 0, 0, 0};
             uint64_t emitted = 0;
             CHECK(area_points_checked_time(&tf, &boxes[bi], t0, t1, UINT64_MAX, export_check_cb, &ectx, &emitted) ==
                   AREA_POINTS_OK);
@@ -1288,17 +1332,34 @@ static void timed_gpt2_render_area_and_export_match_brute_force_oracle(void)
             CHECK_EQ_U64(wn, ectx.got_n);
             CHECK_EQ_U64(wn, emitted);
 
+            struct export_check_ctx bctx = {want_exp, want_bkts, wn, 0, 0, 0};
+            uint64_t b_emitted = 0;
+            CHECK(area_points_checked_time_bkt(&tf, &boxes[bi], 1, t0, t1, UINT64_MAX, export_check_bkt_cb, &bctx,
+                                               &b_emitted) == AREA_POINTS_OK);
+            CHECK(bctx.mismatch == 0);
+            CHECK_EQ_U64(wn, bctx.got_n);
+            CHECK_EQ_U64(wn, b_emitted);
+
             if (wn >= 5u) {
-                struct export_check_ctx lim = {want_exp, wn, 0, 0, 0};
+                struct export_check_ctx lim = {want_exp, want_bkts, wn, 0, 0, 0};
                 uint64_t lim_emitted = 0;
                 CHECK(area_points_checked_time(&tf, &boxes[bi], t0, t1, 5u, export_check_cb, &lim, &lim_emitted) ==
                       AREA_POINTS_OK);
                 CHECK(lim.mismatch == 0);
                 CHECK_EQ_U64(5u, lim.got_n);
                 CHECK_EQ_U64(5u, lim_emitted);
+
+                struct export_check_ctx blim = {want_exp, want_bkts, wn, 0, 0, 0};
+                uint64_t blim_emitted = 0;
+                CHECK(area_points_checked_time_bkt(&tf, &boxes[bi], 1, t0, t1, 5u, export_check_bkt_cb, &blim,
+                                                   &blim_emitted) == AREA_POINTS_OK);
+                CHECK(blim.mismatch == 0);
+                CHECK_EQ_U64(5u, blim.got_n);
+                CHECK_EQ_U64(5u, blim_emitted);
             }
         }
     }
+    free(want_bkts);
     free(want_exp);
     free(sorted);
     tilefile_close(&tf);

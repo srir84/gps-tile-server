@@ -109,9 +109,12 @@ const Heat = L.GridLayer.extend({
     tile.dataset.q = "";
     if ($("show-borders").checked) tile.classList.add("tile-border");
     tile.abort = new AbortController();
+    const t0 = performance.now();
     fetch(path, { signal: tile.abort.signal }).then(async (response) => {
       const points = Number(response.headers.get("X-Points") || 0);
+      const elapsed = performance.now() - t0;
       logRequest(response.status, path, `${format(points)} pts`);
+      if (response.ok) updateLatency(elapsed);
       $("error").style.display = "none";
       if (!response.ok) throw new Error(`${response.status}`);
       maybeRefreshVersion(ds, response);
@@ -134,6 +137,12 @@ const Heat = L.GridLayer.extend({
   },
 });
 let heat = null;
+
+function updateLatency(ms) {
+  const el = $("latency");
+  if (!el || !Number.isFinite(ms)) return;
+  el.textContent = ms < 10 ? `${ms.toFixed(1)} ms` : `${Math.round(ms)} ms`;
+}
 
 // One row of "Tile requests": pure DOM + textContent (strict CSP safe, zero innerHTML).
 function logRequest(status, path, result) {
@@ -178,6 +187,10 @@ function buildAddress() {
   const q = [];
   if (f) q.push(`t0=${f.t0}`, `t1=${f.t1}`);
   if (state.time && contrastOn) q.push("contrast=1");
+  if (boxBounds) {
+    const bs = boxesOf(boxBounds);
+    if (bs.length === 1) q.push(`box=${bs[0]}`);
+  }
   if (q.length) addr += `?${q.join("&")}`;
   return addr;
 }
@@ -362,6 +375,7 @@ async function runScrubFrame() {
         committed = true;
         if (playing) writeAddress(false);
         const now = performance.now();
+        updateLatency(readyMs);
         if ((!playing && !brushDrag) || now - scrub.lastLogAt >= 200) {
           scrub.lastLogAt = now;
           logRequest(200, `/tiles/${ds.id}/${z}/* (${fetched.length})${qstr}`, `${format(totalPts)} pts`);
@@ -539,7 +553,11 @@ function invalidateCounts() {
     if (boxCtrl) { boxCtrl.abort(); boxCtrl = null; }
     boxDirty = true;
     boxAsked++;
+    lastExport = null;
     $("export").hidden = true;
+    $("box-copy").hidden = true;
+    $("export-time-wrap").hidden = true;
+    syncBoxActions();
     $("box-count").textContent = "…";
   }
 }
@@ -815,14 +833,18 @@ function askHover() {
       });
   }, 100);
 }
+let switching = false;
 map.on("mousemove", (event) => { mouseAt = event.containerPoint; askHover(); });
 map.on("mouseout", () => { mouseAt = null; forgetHover(); });
 map.on("movestart", () => { moving = true; invalidateScrub(); forgetHover(); });
-map.on("moveend", () => { moving = false; updateView(); scheduleScrubFrame(); askHover(); });
+map.on("moveend", () => { moving = false; if (switching) return; updateView(); scheduleScrubFrame(); askHover(); });
 
 // Box tool & CSV export.
 let drawing = false, corner = null, box = null, boxBounds = null, pressedAt = null;
-let boxAsked = 0, boxCtrl = null;
+let boxAsked = 0, boxCtrl = null, lastExport = null, copyTimer = null;
+function syncBoxActions() {
+  $("box-actions").hidden = $("export").hidden && $("box-copy").hidden && $("box-clear").hidden;
+}
 function setDrawing(on) {
   drawing = on;
   corner = null;
@@ -830,25 +852,45 @@ function setDrawing(on) {
   $("map").classList.toggle("drawing", on);
   if (on) map.dragging.disable(); else map.dragging.enable();
 }
-function clearBox() {
+function clearBox(updateHash = false) {
   if (boxCtrl) { boxCtrl.abort(); boxCtrl = null; }
+  clearTimeout(copyTimer);
   boxAsked++;
   boxDirty = false;
+  lastExport = null;
   if (box) map.removeLayer(box);
   box = null;
   boxBounds = null;
   $("box-count").textContent = "";
   $("export").hidden = true;
+  $("box-copy").hidden = true;
+  $("box-copy").textContent = "Copy API";
+  $("box-clear").hidden = true;
+  $("export-time-wrap").hidden = true;
+  syncBoxActions();
   $("box-text").textContent = "Drag on the map to count the points inside.";
+  if (updateHash) writeAddress(true);
 }
 $("box-tool").addEventListener("click", () => setDrawing(!drawing));
-function stopDrawing() { if (corner) clearBox(); setDrawing(false); }
-document.addEventListener("keydown", (e) => { if (e.key === "Escape" && drawing) stopDrawing(); });
+$("box-clear").addEventListener("click", () => clearBox(true));
+function stopDrawing() { if (corner) clearBox(true); setDrawing(false); }
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && drawing) { stopDrawing(); return; }
+  if ((e.code === "Space" || e.key === " ") && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    if (e.repeat) return;
+    const tag = document.activeElement && document.activeElement.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || tag === "BUTTON" || tag === "A") return;
+    if (state.time && state.time.maxBucket > 0) {
+      e.preventDefault();
+      if (playing) stopPlay(); else startPlay();
+    }
+  }
+});
 window.addEventListener("blur", () => { if (drawing) stopDrawing(); });
 map.on("mousedown", (event) => {
   if (!drawing) return;
   L.DomEvent.preventDefault(event.originalEvent);
-  clearBox();
+  clearBox(false);
   corner = event.latlng;
   pressedAt = event.containerPoint;
   box = L.rectangle(L.latLngBounds(corner, corner), { color: "#4fd1b5", weight: 1, fillOpacity: 0.08, interactive: false }).addTo(map);
@@ -856,12 +898,13 @@ map.on("mousedown", (event) => {
 window.addEventListener("mousemove", (e) => { if (drawing && corner) box.setBounds(L.latLngBounds(corner, map.mouseEventToLatLng(e))); });
 window.addEventListener("mouseup", (e) => {
   if (!drawing || !corner) return;
-  if (map.mouseEventToContainerPoint(e).distanceTo(pressedAt) < 3) { clearBox(); corner = null; return; }
+  if (map.mouseEventToContainerPoint(e).distanceTo(pressedAt) < 3) { clearBox(true); corner = null; return; }
   const bounds = L.latLngBounds(corner, map.mouseEventToLatLng(e));
   setDrawing(false);
   box.setBounds(bounds);
   boxBounds = bounds;
   countBox(bounds);
+  writeAddress(true);
 });
 function countBox(bounds) {
   if (boxCtrl) { boxCtrl.abort(); boxCtrl = null; }
@@ -869,7 +912,12 @@ function countBox(bounds) {
   const ctrl = new AbortController();
   boxCtrl = ctrl;
   boxDirty = false;
+  lastExport = null;
   $("export").hidden = true;
+  $("box-copy").hidden = true;
+  $("box-clear").hidden = false;
+  $("export-time-wrap").hidden = true;
+  syncBoxActions();
   $("box-text").textContent = boxes.length === 0 ? "The box is outside the map."
     : boxes.map((b) => `Box ${b.split(",").map((v) => Number(v).toFixed(4)).join(", ")}`).join(" + ");
   $("box-count").textContent = "…";
@@ -881,30 +929,80 @@ function countBox(bounds) {
     })
     .catch((status) => {
       if (status && status.name === "AbortError") return;
-      if (ask === boxAsked) { $("export").hidden = true; $("box-count").textContent = `error ${status}`; }
+      if (ask === boxAsked) { $("export").hidden = true; $("box-copy").hidden = true; syncBoxActions(); $("box-count").textContent = `error ${status}`; }
     });
 }
 
 const MAX_EXPORT = 1000000;
+function exportHref(id, bbox, rows, tq) {
+  const it = state.time && $("export-time").checked ? "&include_time=1" : "";
+  return `/api/datasets/${id}/export.csv?bbox=${bbox}&limit=${rows}${tq}${it}`;
+}
 function exportLink(id, boxes, n, tq) {
-  const link = $("export"), rows = Math.min(n, MAX_EXPORT);
+  const link = $("export"), copyBtn = $("box-copy"), rows = Math.min(n, MAX_EXPORT);
+  lastExport = { id, boxes, n, tq };
   link.hidden = n === 0 || boxes.length !== 1;
+  copyBtn.hidden = boxes.length !== 1;
+  $("export-time-wrap").hidden = link.hidden || !state.time;
+  syncBoxActions();
   if (boxes.length === 2) $("box-text").textContent += " · across the 180° line: draw one box on each side to export";
+  if (boxes.length === 1) {
+    const apiPath = n > 0 ? exportHref(id, boxes[0], rows, tq) : `/api/datasets/${id}/count?bbox=${boxes[0]}${tq}`;
+    copyBtn.dataset.url = apiPath;
+  }
   if (link.hidden) return;
-  link.href = `/api/datasets/${id}/export.csv?bbox=${boxes[0]}&limit=${rows}${tq}`;
+  link.href = exportHref(id, boxes[0], rows, tq);
   link.textContent = n > rows ? `Export CSV (the first ${format(rows)} of ${format(n)} points, in file order)`
     : `Export CSV (${format(n)} row${n === 1 ? "" : "s"})`;
   link.title = n > rows ? "At most 1,000,000 rows, in the file's order: the box's north-west part comes first. Draw smaller boxes for the rest." : "";
 }
+$("export-time").addEventListener("change", () => {
+  if (!lastExport || lastExport.boxes.length !== 1 || lastExport.n === 0) return;
+  const rows = Math.min(lastExport.n, MAX_EXPORT);
+  const href = exportHref(lastExport.id, lastExport.boxes[0], rows, lastExport.tq);
+  $("export").href = href;
+  $("box-copy").dataset.url = href;
+});
+function fallbackCopy(text) {
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.className = "sr-copy";
+  ta.setAttribute("readonly", "");
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch {}
+  ta.remove();
+  return ok;
+}
+$("box-copy").addEventListener("click", () => {
+  const path = $("box-copy").dataset.url;
+  if (!path) return;
+  const full = new URL(path, location.origin).href;
+  const flash = (label) => {
+    clearTimeout(copyTimer);
+    $("box-copy").textContent = label;
+    copyTimer = setTimeout(() => { $("box-copy").textContent = "Copy API"; }, 1500);
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(full).then(
+      () => flash("Copied!"),
+      () => flash(fallbackCopy(full) ? "Copied!" : "Copy failed")
+    );
+  } else {
+    flash(fallbackCopy(full) ? "Copied!" : "Copy failed");
+  }
+});
 
-// Show a dataset: restore optional hash time/contrast BEFORE setView & heat layer creation so first tiles match.
-function show(dataset, view, hashTime = null) {
+// Show a dataset: restore optional hash time/contrast/box BEFORE emitting URL/counts so first fetches match.
+function show(dataset, view, hashTime = null, hashBox = null) {
   invalidateScrub();
   clearTimeout(hashTimer);
   hashTimer = null;
   state.current = dataset;
+  $("export-time").checked = false;
   initTime(dataset, hashTime);
-  clearBox();
+  clearBox(false);
   setDrawing(false);
   forgetHover();
   $("file").textContent = `${dataset.id}.${dataset.format === 2 ? "gpt2" : "gpt"}`;
@@ -912,20 +1010,31 @@ function show(dataset, view, hashTime = null) {
   for (const button of $("switch").children) button.classList.toggle("on", button.dataset.id === dataset.id);
   if (heat) map.removeLayer(heat);
   const still = { animate: false };
-  if (view) map.setView([view.lat, view.lon], view.zoom, still);
-  else if (dataset.view) map.fitBounds([[dataset.view[1], dataset.view[0]], [dataset.view[3], dataset.view[2]]], still);
-  else map.setView([0, 0], 1, still);
+  switching = true;
+  try {
+    if (view) map.setView([view.lat, view.lon], view.zoom, still);
+    else if (dataset.view) map.fitBounds([[dataset.view[1], dataset.view[0]], [dataset.view[3], dataset.view[2]]], still);
+    else map.setView([0, 0], 1, still);
+  } finally {
+    switching = false;
+  }
   heat = new Heat({ maxZoom: 24, maxNativeZoom: 24, tileSize: 256, zIndex: 2 });
   heat.on("tileunload", (e) => e.tile.abort.abort());
   if ($("show-heat").checked) heat.addTo(map);
   state.committedWin = timeFilter();
   state.committedContrast = state.contrast;
   state.committedQ = tileQueryString(map.getZoom());
+  if (hashBox) {
+    const b = L.latLngBounds([[hashBox[1], hashBox[0]], [hashBox[3], hashBox[2]]]);
+    box = L.rectangle(b, { color: "#4fd1b5", weight: 1, fillOpacity: 0.08, interactive: false }).addTo(map);
+    boxBounds = b;
+  }
   updateView();
+  if (boxBounds) countBox(boxBounds);
   askHover();
 }
 
-// Parse `#id/z/lat/lon[?t0=S&t1=S][&contrast=1]` safely (split on `?` before `/`).
+// Parse `#id/z/lat/lon[?t0=S&t1=S][&contrast=1][&box=w,s,e,n]` safely (split on `?` before `/`).
 function parseHash() {
   const raw = location.hash.slice(1);
   const qIdx = raw.indexOf("?");
@@ -938,10 +1047,10 @@ function parseHash() {
     const clamp = (v, low, high) => Math.min(Math.max(v, low), high);
     view = { zoom: clamp(Math.round(z), 0, 24), lat: clamp(y, -MAX_LAT, MAX_LAT), lon: ((x + 180) % 360 + 360) % 360 - 180 };
   }
-  let hashTime = null;
+  let hashTime = null, hashBox = null;
   if (queryPart) {
     const p = new URLSearchParams(queryPart);
-    const t0s = p.getAll("t0"), t1s = p.getAll("t1"), cs = p.getAll("contrast");
+    const t0s = p.getAll("t0"), t1s = p.getAll("t1"), cs = p.getAll("contrast"), bs = p.getAll("box");
     const isInt = (s) => /^-?(0|[1-9][0-9]*)$/.test(s);
     let hasWindow = false, t0 = 0, t1 = 0;
     if (t0s.length === 1 && t1s.length === 1 && isInt(t0s[0]) && isInt(t1s[0])) {
@@ -951,21 +1060,44 @@ function parseHash() {
     }
     const contrast = cs.length === 1 && cs[0] === "1";
     if (hasWindow || contrast) hashTime = { hasWindow, t0, t1, contrast };
+    if (bs.length === 1) {
+      const rawParts = bs[0].split(",");
+      const parts = rawParts.map(Number);
+      if (rawParts.length === 4 && rawParts.every((s) => s.trim() !== "") && parts.every(Number.isFinite) &&
+          parts[0] >= -180 && parts[2] <= 180 && parts[0] <= parts[2] &&
+          parts[1] >= -MAX_LAT && parts[3] <= MAX_LAT && parts[1] <= parts[3]) {
+        hashBox = parts;
+      }
+    }
   }
-  return { id, view, hashTime };
+  return { id, view, hashTime, hashBox };
 }
 
+function syncBaseLight() {
+  const el = base.getContainer();
+  if (el) el.classList.toggle("base-light", $("light-base").checked);
+}
 $("show-heat").addEventListener("change", (e) => {
   if (e.target.checked) { heat.addTo(map); scheduleScrubFrame(); }
   else { invalidateScrub(); map.removeLayer(heat); if (playing) onPlayFrameCommitted(false); }
 });
-$("show-base").addEventListener("change", (e) => { if (e.target.checked) base.addTo(map); else map.removeLayer(base); });
+$("show-base").addEventListener("change", (e) => {
+  if (e.target.checked) { base.addTo(map); syncBaseLight(); }
+  else map.removeLayer(base);
+});
+$("light-base").addEventListener("change", syncBaseLight);
 $("show-borders").addEventListener("change", (e) => {
   document.querySelectorAll("#map .heat-tile").forEach((t) => t.classList.toggle("tile-border", e.target.checked));
 });
+$("panel-toggle").addEventListener("click", () => {
+  const open = $("side").classList.toggle("open");
+  $("panel-toggle").setAttribute("aria-expanded", String(open));
+  $("panel-toggle").textContent = open ? "Close" : "Panel";
+  if (open && state.time) drawSparkline();
+});
 window.addEventListener("hashchange", () => {
   const wanted = parseHash(), dataset = state.datasets.find((d) => d.id === wanted.id);
-  if (dataset) show(dataset, wanted.view, wanted.hashTime);
+  if (dataset) show(dataset, wanted.view, wanted.hashTime, wanted.hashBox);
 });
 
 function start(datasets) {
@@ -975,12 +1107,13 @@ function start(datasets) {
     button.dataset.id = d.id;
     button.textContent = d.id;
     button.title = `${format(d.points)} points`;
-    button.addEventListener("click", () => show(state.datasets.find((x) => x.id === d.id) || d, null, null));
+    button.addEventListener("click", () => show(state.datasets.find((x) => x.id === d.id) || d, null, null, null));
     $("switch").append(button);
   }
   const wanted = parseHash();
   const first = datasets.find((d) => d.id === wanted.id) || datasets[0];
-  show(first, first.id === wanted.id ? wanted.view : null, first.id === wanted.id ? wanted.hashTime : null);
+  const same = first.id === wanted.id;
+  show(first, same ? wanted.view : null, same ? wanted.hashTime : null, same ? wanted.hashBox : null);
 }
 fetch("/api/datasets").then((r) => (r.ok ? r.json() : Promise.reject(new Error(`the server answered ${r.status}`))))
   .then(({ datasets }) => start(datasets), (error) => showError(`Can't load the dataset list: ${error.message}`));

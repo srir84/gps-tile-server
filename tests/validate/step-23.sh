@@ -78,17 +78,18 @@ def fmt_pair(lat):
         return f"{lat['p50']:.2f} / {lat['p95']:.2f} (p95, n={n})"
     return f"{lat['p50']:.2f} / {lat['max']:.2f} (max, n={n})"
 
-def verify_readme_against_results(readme, render_c_lines, docs):
-    # Preserve step-19.sh anchors
+def verify_readme_against_results(readme, bench_readme, render_c_lines, docs):
+    # Preserve step-19.sh anchors in README.md
     m = re.search(r"src/render\.c#L(\d+)", readme)
     assert m, "README.md missing src/render.c#L... link"
     ln = int(m.group(1))
     assert "count_cell(" in render_c_lines[ln - 1], f"src/render.c:{ln} does not declare count_cell("
-    sec = readme.split("### Compared with tools you may know", 1)[1].split("\n### ", 1)[0]
+    sec = readme.split("### Compared with tools you may know", 1)[1].split("\n## ", 1)[0]
     assert "github.com/e-n-f/datamaps" in sec and "github.com/ClickHouse/adsb.exposed" in sec
 
+    # Historical Step 23 baseline tables live in bench/README.md §8
     # 1a. Persistent HTTP server table (exact 8 rows keyed by (dataset, cap, engine))
-    _, rows_1a = parse_table_after(readme, "#### 1a. Persistent HTTP server")
+    _, rows_1a = parse_table_after(bench_readme, "#### 1a. Persistent HTTP server")
     map_1a = {(r[0], r[1], r[2]): r for r in rows_1a}
     exp_1a = []
     for fn in ("oor_osm.json", "oor_nyc.json", "datamaps_tdrive.json"):
@@ -111,7 +112,7 @@ def verify_readme_against_results(readme, render_c_lines, docs):
         assert row[8] == exp_par, (key, row[8], exp_par)
 
     # 1b. CLI tile render table (exact 9 rows keyed by (dataset, cap, engine))
-    _, rows_1b = parse_table_after(readme, "#### 1b. CLI tile render")
+    _, rows_1b = parse_table_after(bench_readme, "#### 1b. CLI tile render")
     map_1b = {(r[0], r[1], r[2]): r for r in rows_1b}
     exp_1b = []
     for fn in ("oor_osm.json", "oor_nyc.json", "datamaps_tdrive.json"):
@@ -138,7 +139,7 @@ def verify_readme_against_results(readme, render_c_lines, docs):
     # 2. Spatial + Time Footprint (max across all 9 queries) + exact 9 query rows + ratios!
     tc_doc = docs["time_tdrive.json"]
     fps = {fp["engine"]: fp for fp in format_md.summarize_time_footprints(tc_doc["runs"])}
-    _, rows_fp = parse_table_after(readme, "**Footprint (`10,064,891` timed points")
+    _, rows_fp = parse_table_after(bench_readme, "**Footprint (`10,064,891` timed points")
     map_fp = {r[0]: r for r in rows_fp}
     assert set(map_fp) == set(fps) == {"gpstiles_v2", "clickhouse_morton", "clickhouse_time", "postgis"}
     disk_ratio = f"{fps['postgis']['disk_bytes'] / fps['gpstiles_v2']['disk_bytes']:.1f}×"
@@ -156,7 +157,7 @@ def verify_readme_against_results(readme, render_c_lines, docs):
         exp_ing = "n/a" if fp["ingest_sec"] is None else f"{fp['ingest_sec']:.1f}"
         assert row[4] == exp_ing, (eng, row[4], exp_ing)
 
-    _, rows_q = parse_table_after(readme, "| Query (3 spatial scales")
+    _, rows_q = parse_table_after(bench_readme, "| Query (3 spatial scales")
     map_q = {r[0]: r for r in rows_q}
     by_q = {}
     for r in tc_doc["runs"]:
@@ -178,7 +179,7 @@ def verify_readme_against_results(readme, render_c_lines, docs):
     assert gp["selected_granules"] < gp["total_granules"], gp
 
     # 3. HTTP/1.1 table (exact 3 engine rows: PNG bytes, seq p50/p99/QPS, 304, idle 64, under-4-exports 64, isolation ratio)
-    _, rows_http = parse_table_after(readme, "### 3. HTTP/1.1 server")
+    _, rows_http = parse_table_after(bench_readme, "### 3. HTTP/1.1 server")
     by_eng = {}
     for r in docs["http_tdrive.json"]["runs"]:
         by_eng.setdefault(r["engine"], []).append(r)
@@ -203,6 +204,7 @@ def verify_readme_against_results(readme, render_c_lines, docs):
         assert row[7] == f"{iso['isolation_ratio']:.2f}×", (eng, row[7])
 
 readme_txt = (root / "README.md").read_text(encoding="utf-8")
+bench_readme_txt = (root / "bench/README.md").read_text(encoding="utf-8")
 render_c = (root / "src/render.c").read_text(encoding="utf-8").splitlines()
 docs = {}
 for fn in ("oor_osm.json", "oor_nyc.json", "datamaps_tdrive.json", "time_tdrive.json", "http_tdrive.json"):
@@ -212,18 +214,19 @@ for fn in ("oor_osm.json", "oor_nyc.json", "datamaps_tdrive.json", "time_tdrive.
     config.validate_summary_json(d)
     docs[fn] = d
 
-verify_readme_against_results(readme_txt, render_c, docs)
+verify_readme_against_results(readme_txt, bench_readme_txt, render_c, docs)
 
 # Built-in Codex New H1 / Opus M2 negative regressions: swapped labels, fabricated tail, and bad ratio MUST fail!
-mut_swap = readme_txt.replace("| **OSM 2.68B** | 2 GiB | `gpstiles_v2` |", "| **OSM 2.68B** | 2 GiB | `__TMP__` |", 1)
+mut_swap = bench_readme_txt.replace("| **OSM 2.68B** | 2 GiB | `gpstiles_v2` |", "| **OSM 2.68B** | 2 GiB | `__TMP__` |", 1)
 mut_swap = mut_swap.replace("| **OSM 2.68B** | 2 GiB | `gpstiles_v1` |", "| **OSM 2.68B** | 2 GiB | `gpstiles_v2` |", 1)
 mut_swap = mut_swap.replace("| **OSM 2.68B** | 2 GiB | `__TMP__` |", "| **OSM 2.68B** | 2 GiB | `gpstiles_v1` |", 1)
-mut_tail = readme_txt.replace("13.23", "999.99", 1)
-mut_ratio = readme_txt.replace("28.8×", "28.7×", 1)
+mut_tail = bench_readme_txt.replace("13.23", "999.99", 1)
+mut_ratio = bench_readme_txt.replace("28.8×", "28.7×", 1)
 for mname, mtxt in (("swap_osm_v1_v2", mut_swap), ("fake_nyc_tail", mut_tail), ("wrong_postgis_ratio", mut_ratio)):
+    assert mtxt != bench_readme_txt, f"vacuous mutation {mname}"
     caught = False
     try:
-        verify_readme_against_results(mtxt, render_c, docs)
+        verify_readme_against_results(readme_txt, mtxt, render_c, docs)
     except AssertionError:
         caught = True
     assert caught, f"README verifier failed to reject {mname}!"

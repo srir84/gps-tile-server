@@ -26,6 +26,8 @@
 #define SERVER_MAX_EXPORT 1000000  /* rows in one export */
 #define SERVER_ETAG_SIZE 40        /* "\"<16hex>-<16hex>\"" (35 chars + NUL) */
 #define SERVER_VTAG_LEN 32         /* 32-char lowercase hex dataset+render version token (Step 28) */
+#define SERVER_MAX_ALLOW_HOSTS 16  /* max --allow-host entries */
+#define SERVER_MAX_CORS_ORIGIN 128 /* max --cors ORIGIN length */
 
 struct blkcache;
 
@@ -104,8 +106,9 @@ enum route_kind {
     ROUTE_TILE,      /* GET /tiles/{id}/{z}/{x}/{y}.png[?t0=&t1=&max=&v=] */
     ROUTE_COUNT,     /* GET /api/datasets/{id}/count?bbox=w,s,e,n[&t0=&t1=] */
     ROUTE_HISTOGRAM, /* GET /api/datasets/{id}/histogram?bbox=w,s,e,n&bins=64|128|256 */
-    ROUTE_EXPORT,    /* GET /api/datasets/{id}/export.csv?bbox=w,s,e,n[&limit=N][&t0=&t1=] */
+    ROUTE_EXPORT,    /* GET /api/datasets/{id}/export.csv?bbox=w,s,e,n[&limit=N][&t0=&t1=][&include_time=1] */
     ROUTE_METRICS,   /* GET /metrics (Prometheus text exposition, reactor-inline) */
+    ROUTE_HEALTHZ,   /* GET /healthz (JSON readiness/health probe, reactor-inline) */
     ROUTE_NOT_FOUND,
     ROUTE_BAD_REQUEST,
     ROUTE_BAD_METHOD
@@ -127,6 +130,7 @@ struct route {
     uint64_t max_scale;          /* positive explicit log-scale maximum (>= 1) */
     int has_v;                   /* 1 when ?v=<token> is set on TILE */
     char v_tag[SERVER_VTAG_LEN + 1];
+    int include_time;            /* 1 when opt-in &include_time=1 is set on ROUTE_EXPORT */
 };
 
 struct route server_route(const char *method, const char *target, const struct dataset *datasets, size_t count);
@@ -155,6 +159,7 @@ struct server_head_decision {
     const char *error_msg; /* error detail on SERVER_HEAD_ERROR */
     enum server_http_method method_kind;
     int is_head;
+    int is_options;        /* 1 when OPTIONS preflight allowed via --cors */
     int http11;
     int keep_alive;        /* negotiated keep-alive before SERVER_KEEPALIVE_MAX cap */
     size_t head_len;       /* bytes consumed (preserves buf[head_len..used) pipelined suffix) */
@@ -167,11 +172,18 @@ struct server_head_decision {
  * decision (called directly by the poll() reactor and fuzzed directly by fuzz_http, step 29). */
 void server_head_decide(char *buf, struct server_head_state *st, const struct dataset *datasets, size_t count,
                         struct server_head_decision *out);
+void server_head_decide_opts(char *buf, struct server_head_state *st, const struct dataset *datasets, size_t count,
+                             const char *const *allow_hosts, size_t allow_host_count, int allow_cors,
+                             struct server_head_decision *out);
 int server_headers_match_etag(const char *headers, size_t headers_len, const char *strong_etag);
 
 struct server_opts {
-    const struct blkcache *cache; /* optional shared cache handle for lock-free /metrics gauges */
-    int access_log;               /* 1 when --access-log is enabled */
+    const struct blkcache *cache;   /* optional shared cache handle for lock-free /metrics gauges */
+    int access_log;                 /* 1 when --access-log is enabled */
+    const char *cors_origin;        /* optional --cors ORIGIN (<= 128 printable ASCII, no spaces/controls) */
+    const char *const *allow_hosts; /* optional extra allowed Host header hostnames (up to 16) */
+    size_t allow_host_count;
+    int public_cache;               /* 1 when --public-cache switches versioned (?v=) tiles to public */
 };
 
 /* Listens on host:port (port 0: any free port) and serves until killed. A client has `timeout` seconds

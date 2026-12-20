@@ -673,11 +673,12 @@ static struct route histogram_route(const struct dataset *d, const char *query)
 static struct route box_route(enum route_kind kind, const struct dataset *d, const char *query)
 {
     static const char *const count_names[] = {"bbox", "t0", "t1", NULL};
-    static const char *const export_names[] = {"bbox", "limit", "t0", "t1", NULL};
+    static const char *const export_names[] = {"bbox", "limit", "t0", "t1", "include_time", NULL};
     if (!known_parameters(query, kind == ROUTE_COUNT ? count_names : export_names))
         return error_route(ROUTE_BAD_REQUEST,
-                           kind == ROUTE_COUNT ? "unknown parameter: count takes bbox and optional t0, t1"
-                                               : "unknown parameter: export takes bbox, optional limit, t0, t1");
+                           kind == ROUTE_COUNT
+                               ? "unknown parameter: count takes bbox and optional t0, t1"
+                               : "unknown parameter: export takes bbox, optional limit, t0, t1, include_time");
     char text[128];
     const char *why = "bbox=west,south,east,north is required";
     struct route r = {.kind = kind, .dataset = d, .limit = SERVER_MAX_EXPORT};
@@ -699,6 +700,24 @@ static struct route box_route(enum route_kind kind, const struct dataset *d, con
         r.limit = limit;
     if (parse_time_query(query, d, &r.has_time, &r.t0, &r.t1, &why) != 0)
         return error_route(ROUTE_BAD_REQUEST, why);
+    if (kind == ROUTE_EXPORT) {
+        int has_it = query_value(query, "include_time", text, sizeof text);
+        if (has_it == QUERY_TWICE)
+            return error_route(ROUTE_BAD_REQUEST, "include_time is given more than once");
+        if (has_it < 0)
+            return error_route(ROUTE_BAD_REQUEST,
+                               has_it == QUERY_BAD_ESCAPE ? "include_time has a bad %-escape"
+                                                          : "include_time must be 0 or 1");
+        if (has_it > 0) {
+            if (strcmp(text, "1") == 0) {
+                if (!tilefile_has_time(&d->file))
+                    return error_route(ROUTE_BAD_REQUEST, "dataset has no time index");
+                r.include_time = 1;
+            } else if (strcmp(text, "0") != 0) {
+                return error_route(ROUTE_BAD_REQUEST, "include_time must be 0 or 1");
+            }
+        }
+    }
     return r;
 }
 
@@ -708,9 +727,11 @@ struct route server_route(const char *method, const char *target, const struct d
         return error_route(ROUTE_BAD_METHOD, "only GET and HEAD are supported");
     size_t length = strcspn(target, "?");
     const char *end = target + length, *query = target[length] == '?' ? target + length + 1 : "";
-    static const char api[] = "/api/datasets", tiles[] = "/tiles/", metrics[] = "/metrics";
+    static const char api[] = "/api/datasets", tiles[] = "/tiles/", metrics[] = "/metrics", healthz[] = "/healthz";
     if (length == sizeof metrics - 1 && memcmp(target, metrics, length) == 0)
         return (struct route){.kind = ROUTE_METRICS};
+    if (length == sizeof healthz - 1 && memcmp(target, healthz, length) == 0)
+        return (struct route){.kind = ROUTE_HEALTHZ};
     for (size_t i = 0; i < www_file_count; i++) {
         if (strlen(www_files[i].path) == length && memcmp(www_files[i].path, target, length) == 0)
             return (struct route){.kind = ROUTE_FILE, .file = &www_files[i]};
@@ -953,7 +974,9 @@ static const char *status_reason(int status)
     static const struct {
         int status;
         const char *reason;
-    } reasons[] = {{400, "Bad Request"},
+    } reasons[] = {{200, "OK"},
+                   {204, "No Content"},
+                   {400, "Bad Request"},
                    {403, "Forbidden"},
                    {404, "Not Found"},
                    {405, "Method Not Allowed"},
@@ -971,22 +994,27 @@ static const char *status_reason(int status)
 
 /* Formats a complete plain-text error response (with Date & Cache-Control: no-store) into `out[cap]`. */
 static size_t format_error_response(char *out, size_t cap, int status, const char *message, int send_body,
-                                    int keep_alive, int idle_timeout, unsigned max_left)
+                                    int keep_alive, int idle_timeout, unsigned max_left, const char *cors_hdr,
+                                    int allow_options)
 {
     if (status != 404)
         keep_alive = 0;
+    if (cors_hdr == NULL)
+        cors_hdr = "";
     char date[32], conn_hdr[96], body[160];
     format_http_date(date);
     format_conn_header(keep_alive, idle_timeout, max_left, conn_hdr);
     int bn = snprintf(body, sizeof body, "%d %s\n", status, message);
     size_t blen = bn < 0 ? 0 : (size_t)bn < sizeof body ? (size_t)bn : sizeof body - 1;
-    const char *extra = status == 405   ? "Allow: GET, HEAD\r\nCache-Control: no-store\r\n"
+    const char *extra = status == 405
+                            ? (allow_options ? "Allow: GET, HEAD, OPTIONS\r\nCache-Control: no-store\r\n"
+                                             : "Allow: GET, HEAD\r\nCache-Control: no-store\r\n")
                         : status == 503 ? "Retry-After: 1\r\nCache-Control: no-store\r\n"
                                         : "Cache-Control: no-store\r\n";
     int hn = snprintf(out, cap,
                       "HTTP/1.1 %d %s\r\nDate: %s\r\nContent-Type: text/plain; charset=utf-8\r\n"
-                      "Content-Length: %zu\r\nX-Content-Type-Options: nosniff\r\n%s%s\r\n",
-                      status, status_reason(status), date, blen, conn_hdr, extra);
+                      "Content-Length: %zu\r\nX-Content-Type-Options: nosniff\r\n%s%s%s\r\n",
+                      status, status_reason(status), date, blen, conn_hdr, extra, cors_hdr);
     if (hn <= 0 || (size_t)hn >= cap)
         return 0;
     size_t total = (size_t)hn;
@@ -1106,11 +1134,43 @@ int server_headers_match_etag(const char *headers, size_t headers_len, const cha
 struct csv {
     struct client *client;
     const struct area_box *box;
+    int64_t t_epoch;
+    uint32_t t_step;
     int chunked;
     int failed;
     size_t used;
     char data[65536];
 };
+
+/* Formats signed Unix seconds into ISO-8601 UTC YYYY-MM-DDTHH:MM:SSZ (pre-1970 & INT64_MIN safe, Hinnant). */
+static int format_utc_sec(int64_t ts, char *out, size_t cap)
+{
+    int64_t days, sod;
+    if (ts >= 0) {
+        days = ts / 86400;
+        sod = ts % 86400;
+    } else {
+        uint64_t mag = (uint64_t)(-(ts + 1)) + 1u;
+        uint64_t udays = (mag - 1u) / 86400u + 1u;
+        days = -(int64_t)udays;
+        uint64_t rem = mag % 86400u;
+        sod = rem == 0u ? 0 : (int64_t)(86400u - rem);
+    }
+    int64_t z = days + 719468;
+    int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    unsigned doe = (unsigned)(z - era * 146097);
+    unsigned yoe = (doe - doe / 1460u + doe / 36524u - doe / 146096u) / 365u;
+    int64_t y = (int64_t)yoe + era * 400;
+    unsigned doy = doe - (365u * yoe + yoe / 4u - yoe / 100u);
+    unsigned mp = (5u * doy + 2u) / 153u;
+    unsigned d = doy - (153u * mp + 2u) / 5u + 1u;
+    unsigned m = mp < 10u ? mp + 3u : mp - 9u;
+    y += (m <= 2u);
+    unsigned hh = (unsigned)(sod / 3600);
+    unsigned mm = (unsigned)((sod % 3600) / 60);
+    unsigned ss = (unsigned)(sod % 60);
+    return snprintf(out, cap, "%04" PRId64 "-%02u-%02uT%02u:%02u:%02uZ", y, m, d, hh, mm, ss);
+}
 
 static int flush_csv(struct csv *c)
 {
@@ -1155,10 +1215,35 @@ static int add_row(uint32_t x, uint32_t y, void *context)
     return 0;
 }
 
-static int export_send_error(struct client *client, int status, const char *message)
+static int add_row_timed(uint32_t x, uint32_t y, uint16_t bkt, void *context)
 {
-    char buf[512];
-    size_t n = format_error_response(buf, sizeof buf, status, message, client->body, 0, 0, 0);
+    struct csv *c = context;
+    const struct area_box *b = c->box;
+    if (sizeof c->data - c->used < 144 && flush_csv(c) != 0)
+        return 1;
+    char *row = c->data + c->used;
+    size_t room = sizeof c->data - c->used;
+    double west = b->west == 180.0 ? -180.0 : b->west;
+    int n = put_degrees(row, room, geo_lon(x + 0.5), west, b->east, x, geo_world_x);
+    row[n] = ',';
+    n += 1 + put_degrees(row + n + 1, room - (size_t)n - 1, geo_lat(y + 0.5), b->south, b->north, y, geo_world_y);
+    row[n] = ',';
+    int64_t ts = c->t_epoch + (int64_t)bkt * (int64_t)c->t_step;
+    size_t tcap = room - (size_t)n - 2u;
+    int tn = format_utc_sec(ts, row + n + 1, tcap);
+    if (tn <= 0 || (size_t)tn >= tcap)
+        return 1;
+    n += 1 + tn;
+    row[n] = '\n';
+    c->used += (size_t)n + 1;
+    return 0;
+}
+
+static int export_send_error(struct client *client, int status, const char *message, const char *cors_hdr,
+                             int allow_options)
+{
+    char buf[1024];
+    size_t n = format_error_response(buf, sizeof buf, status, message, client->body, 0, 0, 0, cors_hdr, allow_options);
     if (n == 0)
         return -1;
     return send_all(client, buf, n);
@@ -1183,6 +1268,8 @@ static const char *route_kind_name(enum route_kind k)
         return "export";
     case ROUTE_METRICS:
         return "metrics";
+    case ROUTE_HEALTHZ:
+        return "healthz";
     case ROUTE_NOT_FOUND:
         return "not_found";
     case ROUTE_BAD_REQUEST:
@@ -1517,13 +1604,15 @@ enum export_abort_kind {
 };
 
 static int export_csv(struct log_queue *log_q, struct client *client, const struct route *r, const char *headers,
-                      size_t headers_len, int timeout, const _Atomic int *ds_corrupt, const _Atomic int *ds_mutated,
-                      _Atomic uint64_t *ds_purge_id, _Atomic int *ds_hdr_check, int *status_out, int *corrupt_out,
-                      enum export_abort_kind *abort_out)
+                      size_t headers_len, int timeout, const char *cors_hdr, int allow_options,
+                      const _Atomic int *ds_corrupt, const _Atomic int *ds_mutated, _Atomic uint64_t *ds_purge_id,
+                      _Atomic int *ds_hdr_check, int *status_out, int *corrupt_out, enum export_abort_kind *abort_out)
 {
     *status_out = 500;
     *corrupt_out = 0;
     *abort_out = EXPORT_ABORT_NONE;
+    if (cors_hdr == NULL)
+        cors_hdr = "";
     tilefile_clear_error();
     if (ds_purge_id != NULL) {
         uint64_t pid = atomic_exchange_explicit(ds_purge_id, 0u, memory_order_acq_rel);
@@ -1534,7 +1623,7 @@ static int export_csv(struct log_queue *log_q, struct client *client, const stru
         if (tilefile_verify_open_header(&r->dataset->file) != 0) {
             *corrupt_out = 1;
             log_http_event(log_q, 500, r, "corrupt dataset", tilefile_last_error());
-            (void)export_send_error(client, 500, "corrupt dataset");
+            (void)export_send_error(client, 500, "corrupt dataset", cors_hdr, allow_options);
             return -1;
         }
         atomic_store_explicit(ds_hdr_check, 0, memory_order_release);
@@ -1542,7 +1631,7 @@ static int export_csv(struct log_queue *log_q, struct client *client, const stru
     struct csv *c = malloc(sizeof *c);
     if (c == NULL) {
         log_http_event(log_q, 500, r, "out of memory", "export buffer allocation failed");
-        (void)export_send_error(client, 500, "out of memory");
+        (void)export_send_error(client, 500, "out of memory", cors_hdr, allow_options);
         return -1;
     }
     uint64_t total = 0;
@@ -1556,7 +1645,7 @@ static int export_csv(struct log_queue *log_q, struct client *client, const stru
             *corrupt_out = 1;
         log_http_event(log_q, 500, r, reason, tilefile_last_error());
         free(c);
-        (void)export_send_error(client, 500, reason);
+        (void)export_send_error(client, 500, reason, cors_hdr, allow_options);
         return -1;
     }
     int ds_bad_pre = (ds_corrupt != NULL && atomic_load_explicit(ds_corrupt, memory_order_acquire) != 0) ||
@@ -1570,7 +1659,7 @@ static int export_csv(struct log_queue *log_q, struct client *client, const stru
                                  : "mutated dataset";
         log_http_event(log_q, 500, r, reason, NULL);
         free(c);
-        (void)export_send_error(client, 500, reason);
+        (void)export_send_error(client, 500, reason, cors_hdr, allow_options);
         return -1;
     }
     char date[32];
@@ -1579,11 +1668,11 @@ static int export_csv(struct log_queue *log_q, struct client *client, const stru
     if (is_wildcard) {
         free(c);
         *status_out = 304;
-        char head304[256];
+        char head304[1024];
         int m = snprintf(head304, sizeof head304,
                          "HTTP/1.1 304 Not Modified\r\nDate: %s\r\nCache-Control: no-store\r\n"
-                         "X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
-                         date);
+                         "X-Content-Type-Options: nosniff\r\n%sConnection: close\r\n\r\n",
+                         date, cors_hdr);
         return m > 0 && (size_t)m < sizeof head304 && send_all(client, head304, (size_t)m) == 0 ? 0 : -1;
     }
     uint64_t rows = total < r->limit ? total : r->limit;
@@ -1594,15 +1683,24 @@ static int export_csv(struct log_queue *log_q, struct client *client, const stru
         grace_ms = 3000LL;
     if (grace_ms > 30000LL)
         grace_ms = 30000LL;
-    char head[512];
+    char head[1024];
     int n = snprintf(head, sizeof head,
                      "HTTP/1.1 200 OK\r\nDate: %s\r\nContent-Type: text/csv; charset=utf-8\r\n"
                      "Content-Disposition: attachment; filename=\"%s-export.csv\"\r\n"
                      "Cache-Control: no-store\r\n"
-                     "X-Total-Points: %" PRIu64 "\r\nX-Rows: %" PRIu64 "\r\n%s"
+                     "X-Total-Points: %" PRIu64 "\r\nX-Rows: %" PRIu64 "\r\n%s%s"
                      "X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
-                     date, r->dataset->id, total, rows, client->http11 ? "Transfer-Encoding: chunked\r\n" : "");
-    *c = (struct csv){.client = client, .box = &r->box, .chunked = client->http11};
+                     date, r->dataset->id, total, rows, client->http11 ? "Transfer-Encoding: chunked\r\n" : "",
+                     cors_hdr);
+    int64_t t_epoch = 0;
+    uint32_t t_step = 0;
+    if (r->include_time && tilefile_time_info(&r->dataset->file, &t_epoch, NULL, &t_step, NULL) != 0) {
+        log_http_event(log_q, 500, r, "corrupt dataset", "missing time metadata");
+        free(c);
+        (void)export_send_error(client, 500, "corrupt dataset", cors_hdr, allow_options);
+        return -1;
+    }
+    *c = (struct csv){.client = client, .box = &r->box, .t_epoch = t_epoch, .t_step = t_step, .chunked = client->http11};
     int ok = 0;
     *status_out = 200;
     if (n > 0 && (size_t)n < sizeof head && send_all(client, head, (size_t)n) == 0) {
@@ -1615,11 +1713,19 @@ static int export_csv(struct log_queue *log_q, struct client *client, const stru
             client->rate_rem_ns = 0;
             client->rate_rem_bms = 0u;
             client->slow_abort = 0;
-            memcpy(c->data, "lon,lat\n", 8);
-            c->used = 8;
-            enum area_points_status st =
-                r->has_time ? area_points_checked_time(&r->dataset->file, &r->box, r->t0, r->t1, rows, add_row, c, NULL)
-                            : area_points_checked(&r->dataset->file, &r->box, rows, add_row, c, NULL);
+            enum area_points_status st;
+            if (r->include_time) {
+                memcpy(c->data, "lon,lat,time_utc\n", 17);
+                c->used = 17;
+                st = area_points_checked_time_bkt(&r->dataset->file, &r->box, r->has_time, r->t0, r->t1, rows,
+                                                  add_row_timed, c, NULL);
+            } else {
+                memcpy(c->data, "lon,lat\n", 8);
+                c->used = 8;
+                st = r->has_time ? area_points_checked_time(&r->dataset->file, &r->box, r->t0, r->t1, rows, add_row, c,
+                                                            NULL)
+                                 : area_points_checked(&r->dataset->file, &r->box, rows, add_row, c, NULL);
+            }
             int ds_bad = (ds_corrupt != NULL && atomic_load_explicit(ds_corrupt, memory_order_acquire) != 0) ||
                          (ds_mutated != NULL && atomic_load_explicit(ds_mutated, memory_order_acquire) != 0);
             if (st < 0) {
@@ -1655,9 +1761,9 @@ static int export_csv(struct log_queue *log_q, struct client *client, const stru
 
 /* ---- Request head parsing (RFC 9112, smuggling-safe, pipelining-safe) ---- */
 
-static int safe_host(const char *value, size_t length)
+static int safe_host_ex(const char *value, size_t length, const char *const *allow_hosts, size_t allow_host_count)
 {
-    char name[64];
+    char name[140];
     if (length == 0 || length >= sizeof name)
         return 0;
     memcpy(name, value, length);
@@ -1671,7 +1777,13 @@ static int safe_host(const char *value, size_t length)
         *port = '\0';
     }
     struct in_addr address;
-    return strcasecmp(name, "localhost") == 0 || strcmp(name, "[::1]") == 0 || inet_pton(AF_INET, name, &address) == 1;
+    if (strcasecmp(name, "localhost") == 0 || strcmp(name, "[::1]") == 0 || inet_pton(AF_INET, name, &address) == 1)
+        return 1;
+    for (size_t i = 0u; i < allow_host_count; i++) {
+        if (allow_hosts[i] != NULL && strcasecmp(name, allow_hosts[i]) == 0)
+            return 1;
+    }
+    return 0;
 }
 
 struct request {
@@ -1899,12 +2011,15 @@ enum metric_route {
     MROUTE_HISTOGRAM,
     MROUTE_EXPORT,
     MROUTE_METRICS,
+    MROUTE_HEALTHZ,
+    MROUTE_OPTIONS,
     MROUTE_ERROR,
     MROUTE_N
 };
 
 enum metric_code {
     MCODE_200 = 0,
+    MCODE_204,
     MCODE_304,
     MCODE_400,
     MCODE_403,
@@ -1930,11 +2045,11 @@ enum metric_bypass {
 #define MBUCKET_N 10u
 
 static const char *const MROUTE_NAMES[MROUTE_N] = {
-    "file", "datasets", "dataset", "tile", "count", "histogram", "export", "metrics", "error"
+    "file", "datasets", "dataset", "tile", "count", "histogram", "export", "metrics", "healthz", "options", "error"
 };
 
 static const char *const MCODE_NAMES[MCODE_N] = {
-    "200", "304", "400", "403", "404", "405", "408", "414", "431", "500", "503"
+    "200", "204", "304", "400", "403", "404", "405", "408", "414", "431", "500", "503"
 };
 
 static const char *const MBYPASS_NAMES[BYPASS_N] = {
@@ -2056,7 +2171,7 @@ struct conn {
     struct tilefile_explain worker_ex;
 
     /* API worker / reactor-inline response payload written non-blockingly in CONN_WRITING_RESP. */
-    char resp_head[1024];
+    char resp_head[1536];
     size_t resp_head_len;
     size_t resp_head_sent;
     const unsigned char *resp_body;
@@ -2066,7 +2181,7 @@ struct conn {
     int resp_keep_alive;
 
     /* Reactor-only non-blocking error / linger / wait state. */
-    char err_buf[512];
+    char err_buf[1024];
     size_t err_len;
     size_t err_sent;
     int linger_after_err;
@@ -2090,6 +2205,11 @@ struct server_ctx {
     const struct blkcache *cache;
     int timeout;
     int idle_timeout;
+    int cors_enabled;
+    char cors_hdr[256];
+    int public_cache;
+    const char *const *allow_hosts;
+    size_t allow_host_count;
     uint64_t render_fp1;
     uint64_t render_fp2;
     char (*www_etags)[SERVER_ETAG_SIZE];
@@ -2215,7 +2335,7 @@ static void set_resp_error(struct conn *c, struct server_ctx *s, int status, con
     int keep = status == 404 ? c->keep_alive : 0;
     unsigned max_left = SERVER_KEEPALIVE_MAX - c->req_count - 1u;
     size_t n = format_error_response(c->resp_head, sizeof c->resp_head, status, message, !c->is_head, keep,
-                                     s->idle_timeout, max_left);
+                                     s->idle_timeout, max_left, s->cors_hdr, s->cors_enabled);
     c->resp_head_len = n;
     c->resp_body = NULL;
     c->resp_owned_body = NULL;
@@ -2236,12 +2356,12 @@ static void set_resp_304(struct conn *c, const struct server_ctx *s, const char 
     int n = etag != NULL
                 ? snprintf(c->resp_head, sizeof c->resp_head,
                            "HTTP/1.1 304 Not Modified\r\nDate: %s\r\nETag: %s\r\nCache-Control: %s\r\n"
-                           "X-Content-Type-Options: nosniff\r\n%s%s\r\n",
-                           date, etag, cache_control, conn_hdr, extra)
+                           "X-Content-Type-Options: nosniff\r\n%s%s%s\r\n",
+                           date, etag, cache_control, conn_hdr, extra, s->cors_hdr)
                 : snprintf(c->resp_head, sizeof c->resp_head,
                            "HTTP/1.1 304 Not Modified\r\nDate: %s\r\nCache-Control: %s\r\n"
-                           "X-Content-Type-Options: nosniff\r\n%s%s\r\n",
-                           date, cache_control, conn_hdr, extra);
+                           "X-Content-Type-Options: nosniff\r\n%s%s%s\r\n",
+                           date, cache_control, conn_hdr, extra, s->cors_hdr);
     c->resp_head_len = (n > 0 && (size_t)n < sizeof c->resp_head) ? (size_t)n : 0;
     c->resp_body = NULL;
     c->resp_owned_body = NULL;
@@ -2252,18 +2372,41 @@ static void set_resp_304(struct conn *c, const struct server_ctx *s, const char 
     c->outcome = c->resp_head_len > 0 ? OUTCOME_WRITE_RESP : OUTCOME_CLOSE_NOW;
 }
 
-/* Takes ownership of `owned_body` (if non-NULL) and prepares a 200 response for the reactor to write. */
-static void set_resp_200(struct conn *c, const struct server_ctx *s, const char *type, const char *extra,
-                         const unsigned char *body, unsigned char *owned_body, size_t size)
+static void set_resp_204_options(struct conn *c, const struct server_ctx *s)
 {
     char date[32], conn_hdr[96];
     format_http_date(date);
     unsigned max_left = SERVER_KEEPALIVE_MAX - c->req_count - 1u;
     format_conn_header(c->keep_alive, s->idle_timeout, max_left, conn_hdr);
     int n = snprintf(c->resp_head, sizeof c->resp_head,
-                     "HTTP/1.1 200 OK\r\nDate: %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
-                     "X-Content-Type-Options: nosniff\r\n%s%s\r\n",
-                     date, type, size, conn_hdr, extra);
+                     "HTTP/1.1 204 No Content\r\nDate: %s\r\n%s"
+                     "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n"
+                     "Access-Control-Allow-Headers: If-None-Match\r\n"
+                     "Access-Control-Max-Age: 86400\r\n"
+                     "X-Content-Type-Options: nosniff\r\n%s\r\n",
+                     date, s->cors_hdr, conn_hdr);
+    c->resp_head_len = (n > 0 && (size_t)n < sizeof c->resp_head) ? (size_t)n : 0;
+    c->resp_body = NULL;
+    c->resp_owned_body = NULL;
+    c->resp_body_len = 0;
+    c->resp_keep_alive = c->keep_alive;
+    c->resp_status = 204;
+    c->resp_bytes = 0u;
+    c->outcome = c->resp_head_len > 0 ? OUTCOME_WRITE_RESP : OUTCOME_CLOSE_NOW;
+}
+
+/* Takes ownership of `owned_body` (if non-NULL) and prepares a `status` response for the reactor to write. */
+static void set_resp_status_body(struct conn *c, const struct server_ctx *s, int status, const char *type,
+                                 const char *extra, const unsigned char *body, unsigned char *owned_body, size_t size)
+{
+    char date[32], conn_hdr[96];
+    format_http_date(date);
+    unsigned max_left = SERVER_KEEPALIVE_MAX - c->req_count - 1u;
+    format_conn_header(c->keep_alive, s->idle_timeout, max_left, conn_hdr);
+    int n = snprintf(c->resp_head, sizeof c->resp_head,
+                     "HTTP/1.1 %d %s\r\nDate: %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
+                     "X-Content-Type-Options: nosniff\r\n%s%s%s\r\n",
+                     status, status_reason(status), date, type, size, conn_hdr, extra, s->cors_hdr);
     if (n <= 0 || (size_t)n >= sizeof c->resp_head) {
         free(owned_body);
         c->resp_head_len = 0;
@@ -2289,8 +2432,14 @@ static void set_resp_200(struct conn *c, const struct server_ctx *s, const char 
         c->resp_bytes = (uint64_t)size;
     }
     c->resp_keep_alive = c->keep_alive;
-    c->resp_status = 200;
+    c->resp_status = status;
     c->outcome = OUTCOME_WRITE_RESP;
+}
+
+static void set_resp_200(struct conn *c, const struct server_ctx *s, const char *type, const char *extra,
+                         const unsigned char *body, unsigned char *owned_body, size_t size)
+{
+    set_resp_status_body(c, s, 200, type, extra, body, owned_body, size);
 }
 
 static void set_resp_json(struct conn *c, struct server_ctx *s, struct text *t, const char *hdrs, size_t hlen)
@@ -2317,9 +2466,12 @@ static int route_is_box_query(enum route_kind k)
     return k == ROUTE_COUNT || k == ROUTE_HISTOGRAM;
 }
 
-static const char *tile_cache_control(const struct conn *c)
+static const char *tile_cache_control(const struct server_ctx *s, const struct conn *c)
 {
-    return c->v_match ? "private, max-age=31536000, immutable" : "private, no-cache";
+    if (!c->v_match)
+        return "private, no-cache";
+    return (s != NULL && s->public_cache) ? "public, max-age=31536000, immutable"
+                                          : "private, max-age=31536000, immutable";
 }
 
 int server_tile_should_downgrade(int v_match, int status, uint64_t dispatch_gen, uint64_t ds_gen, int corrupt,
@@ -2328,27 +2480,36 @@ int server_tile_should_downgrade(int v_match, int status, uint64_t dispatch_gen,
     return v_match != 0 && (status == 200 || status == 304) && !corrupt && !mutated && dispatch_gen != ds_gen;
 }
 
-size_t server_tile_downgrade_headers(int status, const char *date, const char *conn_hdr, uint64_t tile_points,
-                                     size_t tile_size, const char *etag, char *out, size_t cap)
+static size_t format_tile_downgrade_headers(int status, const char *date, const char *conn_hdr, const char *cors_hdr,
+                                            uint64_t tile_points, size_t tile_size, const char *etag, char *out,
+                                            size_t cap)
 {
     if (date == NULL || conn_hdr == NULL || etag == NULL || out == NULL || cap == 0u)
         return 0u;
+    if (cors_hdr == NULL)
+        cors_hdr = "";
     int n = 0;
     if (status == 304) {
         n = snprintf(out, cap,
                      "HTTP/1.1 304 Not Modified\r\nDate: %s\r\nETag: %s\r\nCache-Control: private, no-cache\r\n"
-                     "X-Content-Type-Options: nosniff\r\n%s\r\n",
-                     date, etag, conn_hdr);
+                     "X-Content-Type-Options: nosniff\r\n%s%s\r\n",
+                     date, etag, conn_hdr, cors_hdr);
     } else if (status == 200) {
         n = snprintf(out, cap,
                      "HTTP/1.1 200 OK\r\nDate: %s\r\nContent-Type: image/png\r\nContent-Length: %zu\r\n"
-                     "X-Content-Type-Options: nosniff\r\n%sX-Points: %" PRIu64
+                     "X-Content-Type-Options: nosniff\r\n%s%sX-Points: %" PRIu64
                      "\r\nETag: %s\r\nCache-Control: private, no-cache\r\n\r\n",
-                     date, tile_size, conn_hdr, tile_points, etag);
+                     date, tile_size, conn_hdr, cors_hdr, tile_points, etag);
     } else {
         return 0u;
     }
     return (n > 0 && (size_t)n < cap) ? (size_t)n : 0u;
+}
+
+size_t server_tile_downgrade_headers(int status, const char *date, const char *conn_hdr, uint64_t tile_points,
+                                     size_t tile_size, const char *etag, char *out, size_t cap)
+{
+    return format_tile_downgrade_headers(status, date, conn_hdr, "", tile_points, tile_size, etag, out, cap);
 }
 
 /* Executes one non-export request purely in memory on an API worker thread. Never touches c->fd. */
@@ -2444,7 +2605,7 @@ static void run_api_request(struct server_ctx *s, struct conn *c)
                 break;
             }
             c->etag_verified = 1;
-            set_resp_304(c, s, c->req_etag, tile_cache_control(c), "");
+            set_resp_304(c, s, c->req_etag, tile_cache_control(s, c), "");
             break;
         }
         unsigned char *png = NULL;
@@ -2479,12 +2640,12 @@ static void run_api_request(struct server_ctx *s, struct conn *c)
         }
         if (headers_match_etag(hdrs, hlen, etag)) {
             free(png);
-            set_resp_304(c, s, etag, tile_cache_control(c), "");
+            set_resp_304(c, s, etag, tile_cache_control(s, c), "");
             break;
         }
         char extra[192];
         snprintf(extra, sizeof extra, "X-Points: %" PRIu64 "\r\nETag: %s\r\nCache-Control: %s\r\n", points, etag,
-                 tile_cache_control(c));
+                 tile_cache_control(s, c));
         set_resp_200(c, s, "image/png", extra, png, png, size);
         break;
     }
@@ -2542,6 +2703,7 @@ static void run_api_request(struct server_ctx *s, struct conn *c)
         break;
     case ROUTE_EXPORT:
     case ROUTE_METRICS:
+    case ROUTE_HEALTHZ:
         set_resp_error(c, s, 500, "internal dispatch error");
         break;
     }
@@ -2583,8 +2745,8 @@ static void *export_worker_main(void *arg)
         const _Atomic int *ds_mut = c->ds_idx < s->count ? &s->ds[c->ds_idx].mutated_latch : NULL;
         _Atomic uint64_t *ds_prg = c->ds_idx < s->count ? &s->ds[c->ds_idx].purge_ds_id : NULL;
         _Atomic int *ds_hdr = c->ds_idx < s->count ? &s->ds[c->ds_idx].need_hdr_check : NULL;
-        int rc = export_csv(&s->log_q, &cl, &c->route, c->buf + c->headers_off, c->headers_len, s->timeout, ds_cor,
-                            ds_mut, ds_prg, ds_hdr, &status, &corrupt, &abort_k);
+        int rc = export_csv(&s->log_q, &cl, &c->route, c->buf + c->headers_off, c->headers_len, s->timeout,
+                            s->cors_hdr, s->cors_enabled, ds_cor, ds_mut, ds_prg, ds_hdr, &status, &corrupt, &abort_k);
         c->resp_status = status;
         c->resp_bytes = cl.bytes_written;
         c->worker_corrupt = corrupt;
@@ -2620,6 +2782,8 @@ static enum metric_route metric_route_of(enum route_kind k)
         return MROUTE_EXPORT;
     case ROUTE_METRICS:
         return MROUTE_METRICS;
+    case ROUTE_HEALTHZ:
+        return MROUTE_HEALTHZ;
     case ROUTE_NOT_FOUND:
     case ROUTE_BAD_REQUEST:
     case ROUTE_BAD_METHOD:
@@ -2633,6 +2797,8 @@ static enum metric_code metric_code_of(int status)
     switch (status) {
     case 200:
         return MCODE_200;
+    case 204:
+        return MCODE_204;
     case 304:
         return MCODE_304;
     case 400:
@@ -2755,31 +2921,35 @@ static void etag_cache_insert(struct server_ctx *s, size_t ds_idx, uint64_t gen,
 static void reactor_check_dataset_stat(struct server_ctx *s, size_t ds_idx)
 {
     struct ds_state *ds = &s->ds[ds_idx];
-    if (!ds->is_v2)
-        return;
     struct tilefile_stat_snap cur;
     memset(&cur, 0, sizeof cur);
     enum tilefile_stat_cmp sc = tilefile_check_stat_against(&s->datasets[ds_idx].file, &ds->last_stat, &cur);
+    if (sc == TILEFILE_STAT_NO_FD)
+        return;
     if (sc == TILEFILE_STAT_MUTATED) {
         if (!ds->mutated) {
             ds->mutated = 1;
             atomic_store_explicit(&ds->mutated_latch, 1, memory_order_release);
             ds->gen++;
-            tilefile_set_bypass_cache(&s->datasets[ds_idx].file, 1);
-            atomic_store_explicit(&ds->purge_ds_id, tilefile_dataset_id(&s->datasets[ds_idx].file),
-                                  memory_order_release);
+            if (ds->is_v2) {
+                tilefile_set_bypass_cache(&s->datasets[ds_idx].file, 1);
+                atomic_store_explicit(&ds->purge_ds_id, tilefile_dataset_id(&s->datasets[ds_idx].file),
+                                      memory_order_release);
+            }
         }
     } else if (sc == TILEFILE_STAT_CTIME_ONLY) {
         ds->last_stat = cur;
         ds->gen++;
         ds->ctime_gen = ds->gen;
-        /* Rotate cache epoch to a fresh dataset_id (and require on-disk 512B header revalidation on worker):
-         * stale pre-ctime blocks are unreachable and purged on worker (defeating write+utimes tampering),
-         * while healthy chmod/rename keeps the checked-data cache active under the new epoch! */
-        uint64_t old_id = tilefile_rotate_cache_epoch(&s->datasets[ds_idx].file);
-        if (old_id != 0u)
-            atomic_store_explicit(&ds->purge_ds_id, old_id, memory_order_release);
-        atomic_store_explicit(&ds->need_hdr_check, 1, memory_order_release);
+        if (ds->is_v2) {
+            /* Rotate cache epoch to a fresh dataset_id (and require on-disk 512B header revalidation on worker):
+             * stale pre-ctime blocks are unreachable and purged on worker (defeating write+utimes tampering),
+             * while healthy chmod/rename keeps the checked-data cache active under the new epoch! */
+            uint64_t old_id = tilefile_rotate_cache_epoch(&s->datasets[ds_idx].file);
+            if (old_id != 0u)
+                atomic_store_explicit(&ds->purge_ds_id, old_id, memory_order_release);
+            atomic_store_explicit(&ds->need_hdr_check, 1, memory_order_release);
+        }
     }
 }
 
@@ -2865,7 +3035,8 @@ static void format_metrics_body(const struct server_ctx *s, size_t active_conns,
     for (size_t r = 0u; r < MROUTE_N; r++) {
         for (size_t c = 0u; c < MCODE_N; c++) {
             uint64_t v = s->metrics.requests_total[r][c];
-            int baseline = (r != MROUTE_ERROR && c == MCODE_200) || (r == MROUTE_TILE && c == MCODE_304);
+            int baseline = (r != MROUTE_ERROR && r != MROUTE_OPTIONS && c == MCODE_200) ||
+                           (r == MROUTE_TILE && c == MCODE_304);
             if (v > 0u || baseline)
                 add(t, "gpstiles_http_requests_total{route=\"%s\",code=\"%s\"} %" PRIu64 "\n", MROUTE_NAMES[r],
                     MCODE_NAMES[c], v);
@@ -3039,7 +3210,8 @@ static void reactor_start_error(struct server_ctx *s, struct conn *c, int status
     if (status >= 500)
         log_http_event(&s->log_q, status, &c->route, message, NULL);
     reactor_free_resp(c);
-    c->err_len = format_error_response(c->err_buf, sizeof c->err_buf, status, message, send_body, 0, 0, 0);
+    c->err_len = format_error_response(c->err_buf, sizeof c->err_buf, status, message, send_body, 0, 0, 0, s->cors_hdr,
+                                       s->cors_enabled);
     c->err_sent = 0;
     c->linger_after_err = linger;
     reactor_arm_completion(c, metric_route_of(c->route.kind), status, 1);
@@ -3139,8 +3311,9 @@ static int has_crlf(const char *buf, size_t used)
     return 0;
 }
 
-void server_head_decide(char *buf, struct server_head_state *st, const struct dataset *datasets, size_t count,
-                        struct server_head_decision *out)
+void server_head_decide_opts(char *buf, struct server_head_state *st, const struct dataset *datasets,
+                             size_t count, const char *const *allow_hosts, size_t allow_host_count, int allow_cors,
+                             struct server_head_decision *out)
 {
     memset(out, 0, sizeof *out);
     if (buf == NULL || st == NULL) {
@@ -3214,10 +3387,28 @@ void server_head_decide(char *buf, struct server_head_state *st, const struct da
                                            : SERVER_METHOD_OTHER;
     out->method_kind = rm;
     out->is_head = (rm == SERVER_METHOD_HEAD);
-    if (req.host != NULL && !safe_host(req.host, req.host_length)) {
+    if (req.host != NULL && !safe_host_ex(req.host, req.host_length, allow_hosts, allow_host_count)) {
         out->status = SERVER_HEAD_ERROR;
         out->error_code = 403;
-        out->error_msg = "this server only answers requests for localhost or an IP address";
+        out->error_msg = "this server only answers requests for localhost, an IP address, or an allowed host";
+        return;
+    }
+    if (allow_cors && strcmp(req.method, "OPTIONS") == 0) {
+        if (req.has_body) {
+            out->status = SERVER_HEAD_ERROR;
+            out->error_code = 400;
+            out->error_msg = "request body not supported";
+            out->route = error_route(ROUTE_BAD_REQUEST, "request body not supported");
+            return;
+        }
+        out->route = server_route("GET", req.target, datasets, count);
+        out->is_options = 1;
+        out->status = SERVER_HEAD_OK;
+        out->head_len = hlen;
+        out->headers_off = (size_t)(req.headers - buf);
+        out->headers_len = req.headers_len;
+        out->http11 = req.http11;
+        out->keep_alive = req.saw_close ? 0 : (req.http11 ? 1 : req.saw_keep_alive);
         return;
     }
 
@@ -3251,6 +3442,12 @@ void server_head_decide(char *buf, struct server_head_state *st, const struct da
     out->keep_alive = req.saw_close ? 0 : (req.http11 ? 1 : req.saw_keep_alive);
 }
 
+void server_head_decide(char *buf, struct server_head_state *st, const struct dataset *datasets, size_t count,
+                        struct server_head_decision *out)
+{
+    server_head_decide_opts(buf, st, datasets, count, NULL, 0u, 0, out);
+}
+
 /* Inspects newly arrived bytes in CONN_READING in O(new bytes) time. Handles reactor-inline routes
  * (/metrics and verified non-wildcard 304s), otherwise dispatches to API / Export worker pools.
  * Sets *inline_ready = 1 when c enters CONN_WRITING_RESP inline so the caller can optimistically flush. */
@@ -3269,7 +3466,8 @@ static void reactor_try_dispatch(struct server_ctx *s, struct conn *c, size_t *a
         .skipped_leading_crlf = c->skipped_leading_crlf,
     };
     struct server_head_decision dec;
-    server_head_decide(c->buf, &hst, s->datasets, s->count, &dec);
+    server_head_decide_opts(c->buf, &hst, s->datasets, s->count, s->allow_hosts, s->allow_host_count, s->cors_enabled,
+                            &dec);
     c->used = hst.used;
     c->scan_pos = hst.scan_pos;
     c->skipped_leading_crlf = hst.skipped_leading_crlf;
@@ -3302,7 +3500,56 @@ static void reactor_try_dispatch(struct server_ctx *s, struct conn *c, size_t *a
     const char *hdrs = c->buf + c->headers_off;
     size_t hdrs_len = c->headers_len;
 
-    /* 1. Reactor-inline Prometheus /metrics (never queued behind API or export workers). */
+    /* 0. Reactor-inline CORS preflight OPTIONS 204 (only reachable when --cors is enabled). */
+    if (dec.is_options) {
+        set_resp_204_options(c, s);
+        reactor_arm_completion(c, MROUTE_OPTIONS, c->resp_status, 1);
+        if (c->outcome == OUTCOME_WRITE_RESP) {
+            c->resp_head_sent = 0;
+            c->resp_body_sent = 0;
+            c->state = CONN_WRITING_RESP;
+            c->deadline = seconds_from_now(6 * s->timeout);
+            *inline_ready = 1;
+        } else {
+            reactor_close_conn(s, c, active_conns);
+        }
+        return;
+    }
+
+    /* 1. Reactor-inline /healthz readiness & corruption/mutation probe (never queued behind workers). */
+    if (r.kind == ROUTE_HEALTHZ) {
+        size_t unhealthy = 0u;
+        for (size_t i = 0u; i < s->count; i++) {
+            reactor_check_dataset_stat(s, i);
+            if (s->ds[i].corrupt || s->ds[i].mutated)
+                unhealthy++;
+        }
+        struct text t = {NULL, 0, 0, 0};
+        if (unhealthy > 0u)
+            add(&t, "{\"status\":\"degraded\",\"datasets\":%zu,\"unhealthy\":%zu}\n", s->count, unhealthy);
+        else
+            add(&t, "{\"status\":\"ok\",\"datasets\":%zu}\n", s->count);
+        if (t.failed) {
+            free(t.data);
+            set_resp_error(c, s, 500, "out of memory");
+        } else {
+            set_resp_status_body(c, s, unhealthy > 0u ? 503 : 200, "application/json", "Cache-Control: no-store\r\n",
+                                 (const unsigned char *)t.data, (unsigned char *)t.data, t.length);
+        }
+        reactor_arm_completion(c, MROUTE_HEALTHZ, c->resp_status, 1);
+        if (c->outcome == OUTCOME_WRITE_RESP) {
+            c->resp_head_sent = 0;
+            c->resp_body_sent = 0;
+            c->state = CONN_WRITING_RESP;
+            c->deadline = seconds_from_now(6 * s->timeout);
+            *inline_ready = 1;
+        } else {
+            reactor_close_conn(s, c, active_conns);
+        }
+        return;
+    }
+
+    /* 1b. Reactor-inline Prometheus /metrics (never queued behind API or export workers). */
     if (r.kind == ROUTE_METRICS) {
         if (headers_match_etag(hdrs, hdrs_len, NULL)) {
             set_resp_304(c, s, NULL, "no-store", "");
@@ -3394,7 +3641,7 @@ static void reactor_try_dispatch(struct server_ctx *s, struct conn *c, size_t *a
                     s->metrics.tile_304_bypass_total[BYPASS_UNVERIFIED]++;
             } else {
                 s->metrics.tile_304_inline_total++;
-                set_resp_304(c, s, c->req_etag, tile_cache_control(c), "");
+                set_resp_304(c, s, c->req_etag, tile_cache_control(s, c), "");
                 reactor_arm_completion(c, MROUTE_TILE, c->resp_status, 1);
                 if (c->outcome == OUTCOME_WRITE_RESP) {
                     c->resp_head_sent = 0;
@@ -3589,6 +3836,28 @@ int server_run(const char *host, unsigned port, unsigned timeout, const struct d
     return server_run_opts(host, port, timeout, datasets, count, NULL);
 }
 
+static void on_pid1_stop(int sig)
+{
+    _exit(128 + sig);
+}
+
+static void install_pid1_signal_handlers(void)
+{
+    if (getpid() != 1)
+        return;
+    static const int sigs[] = {SIGINT, SIGTERM};
+    for (size_t i = 0; i < sizeof sigs / sizeof sigs[0]; i++) {
+        struct sigaction old_sa;
+        if (sigaction(sigs[i], NULL, &old_sa) == 0 && old_sa.sa_handler == SIG_DFL) {
+            struct sigaction sa;
+            memset(&sa, 0, sizeof sa);
+            sa.sa_handler = on_pid1_stop;
+            sigemptyset(&sa.sa_mask);
+            (void)sigaction(sigs[i], &sa, NULL);
+        }
+    }
+}
+
 int server_run_opts(const char *host, unsigned port, unsigned timeout, const struct dataset *datasets, size_t count,
                     const struct server_opts *opts)
 {
@@ -3605,6 +3874,7 @@ int server_run_opts(const char *host, unsigned port, unsigned timeout, const str
         return 2;
     }
     signal(SIGPIPE, SIG_IGN);
+    install_pid1_signal_handlers();
     int listener = socket(AF_INET, SOCK_STREAM, 0);
     int one = 1;
     if (listener < 0 || setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) != 0 ||
@@ -3625,6 +3895,27 @@ int server_run_opts(const char *host, unsigned port, unsigned timeout, const str
     s.idle_timeout = (int)(timeout < 2u ? timeout : 2u);
     s.wake_pipe[0] = s.wake_pipe[1] = -1;
     int access_log = opts != NULL ? opts->access_log : 0;
+    s.public_cache = (opts != NULL && opts->public_cache != 0);
+    s.allow_hosts = (opts != NULL && opts->allow_host_count > 0u) ? opts->allow_hosts : NULL;
+    s.allow_host_count = (opts != NULL && opts->allow_hosts != NULL) ? opts->allow_host_count : 0u;
+    if (s.allow_host_count > SERVER_MAX_ALLOW_HOSTS)
+        s.allow_host_count = SERVER_MAX_ALLOW_HOSTS;
+    if (opts != NULL && opts->cors_origin != NULL && opts->cors_origin[0] != '\0') {
+        s.cors_enabled = 1;
+        int cn = strcmp(opts->cors_origin, "*") == 0
+                     ? snprintf(s.cors_hdr, sizeof s.cors_hdr,
+                                "Access-Control-Allow-Origin: *\r\n"
+                                "Access-Control-Expose-Headers: X-Points, X-Rows, X-Total-Points, ETag\r\n")
+                     : snprintf(s.cors_hdr, sizeof s.cors_hdr,
+                                "Access-Control-Allow-Origin: %s\r\nVary: Origin\r\n"
+                                "Access-Control-Expose-Headers: X-Points, X-Rows, X-Total-Points, ETag\r\n",
+                                opts->cors_origin);
+        if (cn <= 0 || (size_t)cn >= sizeof s.cors_hdr) {
+            fprintf(stderr, "gpstiles serve: --cors origin too long\n");
+            close(listener);
+            return 2;
+        }
+    }
 
     struct conn *conns = calloc(SERVER_MAX_CONNECTIONS, sizeof *conns);
     size_t www_n = www_file_count > 0 ? www_file_count : 1u;
@@ -3805,9 +4096,9 @@ int server_run_opts(const char *host, unsigned port, unsigned timeout, const str
                     format_http_date(date);
                     unsigned max_left = SERVER_KEEPALIVE_MAX - ret->req_count - 1u;
                     format_conn_header(ret->keep_alive, s.idle_timeout, max_left, conn_hdr);
-                    size_t hlen = server_tile_downgrade_headers(ret->resp_status, date, conn_hdr, ret->resp_tile_points,
-                                                                ret->resp_tile_size, ret->req_etag, ret->resp_head,
-                                                                sizeof ret->resp_head);
+                    size_t hlen = format_tile_downgrade_headers(ret->resp_status, date, conn_hdr, s.cors_hdr,
+                                                                ret->resp_tile_points, ret->resp_tile_size,
+                                                                ret->req_etag, ret->resp_head, sizeof ret->resp_head);
                     if (hlen == 0u) {
                         reactor_free_resp(ret);
                         ret->resp_status = 500;

@@ -139,6 +139,8 @@ def test_row_counts_awk_gives_the_python_rules_counts():
     with tempfile.TemporaryDirectory() as tmp:
         edges = [b"1,x,180,85.05112877980659", b"1,x,-180,-85.05112877980659", b"1,x,0,85.0511287798066",
                  b"1,x,180.0000001,0", b"1,x,1e999,0", b"1,x,-0,0", b"1,x,.5,1.", b"1,x,+1e1,-1E-1", b"",
+                 b'1,"a,b",116.5,39.9', b'1,"q""q","-73.98","40.75"', b'1,"unclosed,116.5,39.9',
+                 b'1,"ok"junk,116.5,39.9',
                  b"1,x,116.5,1e999", b"1,x,-1e999,39.9", b"1,x,1e-400,39.9", b"1,x,116.5,-1e999", b"1,x,1e-400,1e-400",
                  b"1,x,116.5,39.9," + b"9" * (rules.MAX_LINE - 15), b"1,x,116.5,39.9," + b"9" * (rules.MAX_LINE - 14)]
         cases = [("tdrive_small.txt", 3, 4, 0), ("bad_rows.txt", 3, 4, 0), ("geolife_small.plt", 2, 1, 6),
@@ -343,7 +345,8 @@ def test_random_rows_match_the_python_rules():
     seed = int(os.environ.get("TEST_SEED") or 1)
     rng = random.Random(seed)
     pieces = [b"116.5", b"39.9", b"-74.006", b"0", b"0.0", b"193", b"95", b"-85.06", b"1e3", b"abc", b"", b"nan",
-              b" 1", b"1.2.3", b"180", b"-180", b"85.05112877980659", b".5", b"5.", b"+3", b"--1", b"\r", b"\t"]
+              b" 1", b"1.2.3", b"180", b"-180", b"85.05112877980659", b".5", b"5.", b"+3", b"--1", b"\r", b"\t",
+              b'"116.5"', b'"39.9"', b'"a,b"', b'"q""q"', b'"unclosed', b'"ok"x']
     with tempfile.TemporaryDirectory() as tmp:
         lines = []
         for _ in range(60000):  # ≈ 1.3 MB, so lines cross the 1 MiB read buffer
@@ -464,3 +467,77 @@ def test_delimiter_x_does_not_turn_fields_into_hex():
         counts = assert_matches_oracle(tmp, [write(tmp, "x.txt", b"0x10\n0X10\n116.5x39.9\n")], cols=(1, 2),
                                        delim=b"x", extra=["--delim", "x"])
         assert counts["imported"] == 2 and counts["skipped_malformed"] == 1, counts  # "0X10" has no x delimiter
+
+
+def test_quoted_csv_and_iso8601_offsets_do_not_corrupt_coordinates_or_time():
+    """catches: quoted CSV commas shifting lon/lat into the wrong hemisphere, unclosed quotes passing, or ISO-8601 timezone offsets rejected/miscomputed"""
+    with tempfile.TemporaryDirectory() as tmp:
+        csv_data = (
+            b'place,id,lon,lat,ts\n'
+            b'"Pier, West",42,-73.9857,40.7484,2024-01-01T02:00:00+02:00\n'
+            b'"Station ""A, B""",43,"-73.9857","40.7484",2023-12-31T19:00:00-05:00\n'
+            b'"Unclosed, multiline,44,-73.9857,40.7484,2024-01-01T00:00:00Z\n'
+        )
+        src = write(tmp, "quoted.csv", csv_data)
+        pts = pathlib.Path(tmp) / "out.pts"
+        gpt2 = pathlib.Path(tmp) / "out.gpt2"
+        r = subprocess.run([
+            os.environ["GPSTILES_BIN"], "import",
+            "--lon-col", "3", "--lat-col", "4", "--time-col", "5", "--skip", "1",
+            "-o", str(pts), str(src),
+        ], capture_output=True, text=True, timeout=10)
+        assert r.returncode == 0 and "rows=3 imported=2 skipped_zero=0 skipped_out_of_range=0 skipped_malformed=1" in r.stdout, r
+        rb = subprocess.run([os.environ["GPSTILES_BIN"], "build", "-o", str(gpt2), str(pts)],
+                            capture_output=True, text=True, timeout=10)
+        assert rb.returncode == 0, rb
+        ri = subprocess.run([os.environ["GPSTILES_BIN"], "info", str(gpt2)],
+                            capture_output=True, text=True, timeout=10)
+        assert ri.returncode == 0, ri
+        # Both timestamps equal 2024-01-01T00:00:00Z (1704067200) and coordinates stay in NYC (-73.9857, 40.7484).
+        assert "time_min=1704067200" in ri.stdout and "time_max=1704067200" in ri.stdout, ri.stdout
+        rc_ny = subprocess.run([os.environ["GPSTILES_BIN"], "count", str(gpt2), "--bbox", "-74.1,40.6,-73.8,40.9"],
+                               capture_output=True, text=True, timeout=10)
+        assert rc_ny.returncode == 0 and rc_ny.stdout.strip() == "points=2", rc_ny
+
+
+def test_header_name_columns_and_strict_mode():
+    """catches: named CSV columns failing across reordered/BOM headers, colliding with numeric columns, or --strict clobbering existing -o on malformed rows"""
+    with tempfile.TemporaryDirectory() as tmp:
+        f1 = write(tmp, "a.csv", b'\xef\xbb\xbf"Note, 1",Longitude,Latitude,Timestamp\n"a,b",-73.98,40.75,2024-01-01T00:00:00Z\n')
+        f2 = write(tmp, "b.csv", b'timestamp,lat,lon\n2024-01-01T01:00:00+00,40.76,-73.99\n')
+        pts = pathlib.Path(tmp) / "named.pts"
+        r = subprocess.run([
+            os.environ["GPSTILES_BIN"], "import",
+            "--lon-col", "longitude", "--lat-col", "LATITUDE", "--time-col", "timestamp",
+            "-o", str(pts), str(f1), str(f2),
+        ], capture_output=True, text=True, timeout=10)
+        # f2 has 'lon'/'lat' instead of 'longitude'/'latitude' -> exit 2 without creating pts.
+        assert r.returncode == 2 and "not found in header" in r.stderr and not pts.exists(), r
+
+        f2_ok = write(tmp, "b_ok.csv", b'timestamp,latitude,longitude\n2024-01-01T01:00:00+00,40.76,-73.99\n')
+        r_ok = subprocess.run([
+            os.environ["GPSTILES_BIN"], "import",
+            "--lon-col", "longitude", "--lat-col", "LATITUDE", "--time-col", "timestamp",
+            "-o", str(pts), str(f1), str(f2_ok),
+        ], capture_output=True, text=True, timeout=10)
+        assert r_ok.returncode == 0 and "rows=2 imported=2 " in r_ok.stdout, r_ok
+
+        # --strict must fail (exit 1) and keep previous output untouched when any row is malformed.
+        sentinel = b"KEEP-EXISTING-PTS"
+        pts.write_bytes(sentinel)
+        bad = write(tmp, "bad.csv", b'lon,lat\n-73.98,40.75\nnot_a_num,40.76\n')
+        r_strict = subprocess.run([
+            os.environ["GPSTILES_BIN"], "import", "--strict",
+            "--lon-col", "lon", "--lat-col", "lat", "-o", str(pts), str(bad),
+        ], capture_output=True, text=True, timeout=10)
+        assert r_strict.returncode == 1 and "line 3" in r_strict.stderr, r_strict
+        assert pts.read_bytes() == sentinel, "--strict overwrote existing output on failure"
+
+        # Multi-file --strict must name the offending file AND its line number.
+        good_only = write(tmp, "good_only.csv", b'lon,lat\n-73.98,40.75\n')
+        r_multi = subprocess.run([
+            os.environ["GPSTILES_BIN"], "import", "--strict",
+            "--lon-col", "lon", "--lat-col", "lat", "-o", str(pts), str(good_only), str(bad),
+        ], capture_output=True, text=True, timeout=10)
+        assert r_multi.returncode == 1 and f"{bad}:3" in r_multi.stderr, r_multi
+        assert pts.read_bytes() == sentinel, "--strict overwrote existing output on multi-file failure"

@@ -396,14 +396,26 @@ static void timestamps_parse_iso8601_and_signed_unix_strictly(void)
     CHECK(parse_ts_ok("-62135596800.000", IMPORT_TIME_MIN));
     CHECK(parse_ts_ok("253402300799", IMPORT_TIME_MAX));
     CHECK(parse_ts_ok("253402300799.999", IMPORT_TIME_MAX));
-    /* Invalid dates, timezone offsets, leap seconds, out-of-range Unix, junk, NUL. */
+    /* ISO-8601 timezone offsets and lowercase t/z (converted to UTC). */
+    CHECK(parse_ts_ok("2020-01-01t00:00:00z", INT64_C(1577836800)));
+    CHECK(parse_ts_ok("2020-01-01T00:00:00z", INT64_C(1577836800)));
+    CHECK(parse_ts_ok("2020-01-01T00:00:00+02:00", INT64_C(1577829600)));
+    CHECK(parse_ts_ok("2020-01-01T00:00:00-05:00", INT64_C(1577854800)));
+    CHECK(parse_ts_ok("2020-01-01T05:30:00+0530", INT64_C(1577836800)));
+    CHECK(parse_ts_ok("2020-01-01 00:00:00+00", INT64_C(1577836800)));
+    CHECK(parse_ts_ok("2020-01-01 02:00:00+02", INT64_C(1577836800)));
+    CHECK(parse_ts_ok("2020-01-01T00:00:00.500-05:00", INT64_C(1577854800)));
+    CHECK(parse_ts_ok("0001-01-01T02:00:00+02:00", IMPORT_TIME_MIN));
+    CHECK(parse_ts_ok("9999-12-31T21:59:59-02:00", IMPORT_TIME_MAX));
+    /* Invalid dates, invalid timezone offsets, leap seconds, out-of-range Unix, junk, NUL. */
     const char *bad[] = {
         "", " ", "abc", "1e9", "NaN", "100.", ".5", "100.5.5",
-        "2020-01-01t00:00:00z", "2020-01-01T00:00:00z",
         "1900-02-29T00:00:00Z", "2023-02-29T00:00:00Z", "2020-04-31T00:00:00Z",
         "0000-01-01T00:00:00Z", "2020-00-01T00:00:00Z", "2020-13-01T00:00:00Z",
         "2020-01-01T24:00:00Z", "2020-01-01T00:60:00Z", "2020-01-01T00:00:60Z",
-        "2020-01-01T00:00:00+02:00", "2020-01-01T00:00:00-05:00", "2020-01-01T00:00:00.Z",
+        "2020-01-01T00:00:00+24:00", "2020-01-01T00:00:00-05:60", "2020-01-01T00:00:00+2:00",
+        "2020-01-01T00:00:00+02:00Z", "2020-01-01T00:00:00+02:", "2020-01-01T00:00:00.Z",
+        "0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00",
         " 2020-01-01T00:00:00Z", "2020-01-01T00:00:00Z ", "2020-01-01",
         "-62135596801", "-62135596800.1", "253402300800", "99999999999999999999999"
     };
@@ -472,6 +484,46 @@ static void timed_rows_polylines_and_pts_header_follow_strict_rules(void)
     fclose(out);
 }
 
+static void plain_csv_quotes_and_header_names_work_safely(void)
+{
+    /* Quoted field with embedded comma before lon/lat must not shift columns into wrong hemisphere. */
+    struct import_options opt = {3, 4, ',', 0, 0, 0, 0};
+    uint64_t code = 0;
+    char row1[] = "\"Pier, West\",42,-73.9857,40.7484";
+    CHECK(import_row(row1, strlen(row1), &opt, &code) == IMPORT_POINT);
+    CHECK_EQ_U64(geo_code(geo_world_x(-73.9857), geo_world_y(40.7484)), code);
+
+    /* Quoted numeric fields and escaped quotes inside earlier text columns are valid. */
+    char row2[] = "\"He said \"\"hi, there\"\"\",99,\"-73.9857\",\"40.7484\"";
+    CHECK(import_row(row2, strlen(row2), &opt, &code) == IMPORT_POINT);
+    CHECK_EQ_U64(geo_code(geo_world_x(-73.9857), geo_world_y(40.7484)), code);
+
+    /* Unclosed quote or trailing junk after quote rejects the entire row (fail closed). */
+    char bad1[] = "\"Pier, West,42,-73.9857,40.7484";
+    char bad2[] = "\"Pier, West\"junk,42,-73.9857,40.7484";
+    char bad3[] = "ok,42,-73.9857,40.7484,\"unclosed";
+    CHECK(import_row(bad1, strlen(bad1), &opt, &code) == IMPORT_MALFORMED);
+    CHECK(import_row(bad2, strlen(bad2), &opt, &code) == IMPORT_MALFORMED);
+    CHECK(import_row(bad3, strlen(bad3), &opt, &code) == IMPORT_MALFORMED);
+
+    /* TSV keeps literal '"' without CSV quote parsing so unclosed quote in a description field is preserved. */
+    struct import_options tsv = {3, 4, '\t', 0, 0, 0, 0};
+    char tsv_row[] = "1\t\"5 inch pipe\t-73.9857\t40.7484";
+    CHECK(import_row(tsv_row, strlen(tsv_row), &tsv, &code) == IMPORT_POINT);
+    CHECK_EQ_U64(geo_code(geo_world_x(-73.9857), geo_world_y(40.7484)), code);
+
+    /* Header name lookup: BOM, quotes, whitespace, case-insensitive, duplicate/malformed rejection. */
+    const char *hdr = "\xEF\xBB\xBF\"Place, Name\", Longitude ,\"Latitude\",Timestamp\r";
+    CHECK_EQ_U64(2u, (uint64_t)import_find_header_col(hdr, strlen(hdr), ',', "longitude"));
+    CHECK_EQ_U64(3u, (uint64_t)import_find_header_col(hdr, strlen(hdr), ',', "LATITUDE"));
+    CHECK_EQ_U64(4u, (uint64_t)import_find_header_col(hdr, strlen(hdr), ',', "timestamp"));
+    CHECK(import_find_header_col(hdr, strlen(hdr), ',', "missing") == 0);
+    const char *dup = "lon,lat,LON";
+    CHECK(import_find_header_col(dup, strlen(dup), ',', "lon") == -1);
+    const char *bad_hdr = "\"unclosed,lon,lat";
+    CHECK(import_find_header_col(bad_hdr, strlen(bad_hdr), ',', "lon") == -1);
+}
+
 const struct check_case import_cases[] = {
     {"plain_decimals_parse_and_nothing_else_does",
      "nan, inf, hex, spaces or trailing junk accepted as a coordinate, or a NUL byte hiding junk",
@@ -506,10 +558,13 @@ const struct check_case import_cases[] = {
      "a GPX place read from the wrong attribute (plat, ele), a doubled or missing lat kept, a broken tag taken, or a number with spaces or hex taken (step 16)",
      gpx_tags_need_one_good_lat_and_lon},
     {"timestamps_parse_iso8601_and_signed_unix_strictly",
-     "broken UTC calendar math (pre-1970, leap years), truncation instead of floor on negative fractional Unix seconds, timezone offsets or leap seconds accepted, or NUL/out-of-range timestamps accepted (step 21)",
+     "broken UTC calendar math (pre-1970, leap years), truncation instead of floor on negative fractional Unix seconds, wrong timezone offset conversion or invalid offsets/leap seconds accepted, or NUL/out-of-range timestamps accepted",
      timestamps_parse_iso8601_and_signed_unix_strictly},
     {"timed_rows_polylines_and_pts_header_follow_strict_rules",
      "corrupt GPSTPTT header accepted, bad timestamp misclassified as skipped_zero/out_of_range instead of malformed, or timed polyline records dropping/shifting timestamps (step 21)",
      timed_rows_polylines_and_pts_header_follow_strict_rules},
+    {"plain_csv_quotes_and_header_names_work_safely",
+     "quoted CSV commas shifting coordinates into the wrong hemisphere, unclosed quotes silently accepted, TSV descriptions with quotes broken, or BOM/case/duplicate CSV header lookup broken",
+     plain_csv_quotes_and_header_names_work_safely},
 };
 const size_t import_cases_count = sizeof import_cases / sizeof import_cases[0];

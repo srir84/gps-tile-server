@@ -6,7 +6,14 @@ PYTHON ?= python3
 WARN   := -std=c11 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror
 CFLAGS ?= -O2 -g
 LDLIBS += -lm -lz
-GPSTILES_VERSION ?= 1.1.0-dev
+ifeq ($(origin GPSTILES_VERSION),undefined)
+_git_ver := $(shell git describe --tags --dirty --always 2>/dev/null | sed 's/^v//')
+ifneq ($(_git_ver),)
+GPSTILES_VERSION := $(_git_ver)
+else
+GPSTILES_VERSION := 2.1.0-dev
+endif
+endif
 SANITIZE_FLAGS := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
 TSAN_FLAGS     := -O2 -g -fsanitize=thread -fno-omit-frame-pointer
 
@@ -226,6 +233,12 @@ hooks:
 	fi; \
 	ln -sf "$(CURDIR)/tools/pre-commit" "$$hook" && echo "make hooks: $$hook -> tools/pre-commit"
 
+PREFIX ?= /usr/local
+
+install: $(BIN)
+	install -d "$(DESTDIR)$(PREFIX)/bin"
+	install -m 0755 $(BIN) "$(DESTDIR)$(PREFIX)/bin/gpstiles"
+
 clean:
 	rm -rf build
 
@@ -242,4 +255,4 @@ demo: demo-build
 
 -include $(patsubst %.c,$(B)/obj/%.d,$(SRC) $(UNIT_SRC) $(FUZZ_SRC) tests/fuzz/replay.c tests/fault/fault_inject.c tests/selftest/always_fails.c) $(patsubst %.c,$(B)/obj/fi/%.d,$(SRC) tests/fault/test_fault.c)
 
-.PHONY: all check sanitize tsan check-data verify hooks clean demo-build demo deploy-test deploy rollback undeploy status release-test release
+.PHONY: all check sanitize tsan check-data verify hooks install clean demo-build demo deploy-test deploy rollback undeploy status release-test release

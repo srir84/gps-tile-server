@@ -255,7 +255,7 @@ stripped_bytes=$(python3 -I -B -c 'import os, sys; print(os.path.getsize(sys.arg
 [ "$stripped_bytes" -gt 0 ] && [ "$stripped_bytes" -le "$MAX_STRIPPED_BYTES" ] ||
     die "stripped binary size ${stripped_bytes} B exceeds ${MAX_STRIPPED_BYTES} B limit"
 
-cp "$src/README.md" "$stage/" || exit 1
+cp "$src/tools/README-release.md" "$stage/README.md" || exit 1
 cp "$src/www/leaflet/LICENSE" "$stage/LEAFLET-LICENSE" || exit 1
 if [ -f "$src/LICENSE" ]; then
     cp "$src/LICENSE" "$stage/" || exit 1
@@ -352,12 +352,16 @@ run_clean import --lon-col 1 --lat-col 2 --skip 1 -o "$smoke/ten.pts" "$smoke/te
 grep -q "imported=10 " "$smoke/import.out" || die "import said: $(cat "$smoke/import.out")"
 run_clean build -o "$smoke/ten.gpt" "$smoke/ten.pts" > /dev/null || die "the packaged gpstiles can't build"
 
-printf 'lon,lat,ts\n116.39,39.90,1700000000\n116.40,39.91,1700000100\n116.41,39.92,1700000200\n116.42,39.93,1700000300\n116.43,39.94,1700000400\n116.44,39.95,1700000500\n116.45,39.96,1700000600\n116.46,39.97,1700000700\n116.47,39.98,1700000800\n116.48,39.99,1700000900\n' > "$smoke/ten_timed.csv"
-run_clean import --lon-col 1 --lat-col 2 --time-col 3 --skip 1 -o "$smoke/ten_timed.pts" "$smoke/ten_timed.csv" > "$smoke/import_t.out" ||
-    die "the packaged gpstiles can't import timed CSV"
+printf 'place,lon,lat,ts\n"Pier, West",116.39,39.90,2023-11-14T22:13:20Z\n"Dock ""A, 2""",116.40,39.91,2023-11-15T00:15:00+02:00\nplain,116.41,39.92,1700000200\nplain,116.42,39.93,1700000300\nplain,116.43,39.94,1700000400\nplain,116.44,39.95,1700000500\nplain,116.45,39.96,1700000600\nplain,116.46,39.97,1700000700\nplain,116.47,39.98,1700000800\nplain,116.48,39.99,1700000900\n' > "$smoke/ten_timed.csv"
+run_clean import --lon-col lon --lat-col lat --time-col ts --strict -o "$smoke/ten_timed.pts" "$smoke/ten_timed.csv" > "$smoke/import_t.out" ||
+    die "the packaged gpstiles can't import timed quoted CSV by header name"
 grep -q "imported=10 " "$smoke/import_t.out" || die "timed import said: $(cat "$smoke/import_t.out")"
 run_clean build --time-step 100 -o "$smoke/ten_timed.gpt2" "$smoke/ten_timed.pts" > /dev/null ||
     die "the packaged gpstiles can't build timed .gpt2"
+run_clean demo --count 1000 --no-serve -o "$smoke/demo_smoke.gpt2" > "$smoke/demo.out" ||
+    die "the packaged gpstiles demo --no-serve failed"
+grep -q "points=1000 " "$smoke/demo.out" || die "demo said: $(cat "$smoke/demo.out")"
+run_clean verify "$smoke/demo_smoke.gpt2" > /dev/null || die "packaged demo .gpt2 failed verify"
 
 v1_ver=$(run_clean verify "$smoke/ten.gpt") || die "smoke: gpstiles verify failed on v1 .gpt"
 echo "$v1_ver" | grep -q "ok format=1 points=10 .*checksums=none" || die "smoke: unexpected v1 verify: $v1_ver"
@@ -468,6 +472,13 @@ assert req("/api/datasets/ten/count?bbox=117,39,116,40")[0] == 400
 st_m, hm, bm = req("/metrics")
 assert st_m == 200 and "text/plain" in hm.get("content-type", "") and hm.get("cache-control") == "no-store", (st_m, hm)
 assert b"gpstiles_http_requests_total" in bm, bm[:200]
+st_hz, _, b_hz = req("/healthz")
+assert st_hz == 200 and json.loads(b_hz) == {"status": "ok", "datasets": 2}, (st_hz, b_hz)
+st_eit, _, b_eit = req("/api/datasets/ten_timed/export.csv?bbox=116,39,117,40&t0=1700000000&t1=1700000100&include_time=1")
+eit_lines = b_eit.decode("utf-8").splitlines()
+assert st_eit == 200 and eit_lines[0] == "lon,lat,time_utc" and len(eit_lines) == 3, (st_eit, eit_lines)
+eit_times = sorted(ln.split(",")[2] for ln in eit_lines[1:])
+assert eit_times == ["2023-11-14T22:13:20Z", "2023-11-14T22:15:00Z"], eit_lines
 PY
 
 echo "release: smoke test green on the unpacked package ($url, $os_tag-$arch_tag, stripped=${stripped_bytes} B)"
