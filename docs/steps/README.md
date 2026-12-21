@@ -42,6 +42,7 @@ gpstiles is being built in small, reviewed steps across seven stages (v1 in stag
 | | [32](step-32.md) | Frozen `docs/FORMAT.md`, 41 golden conformance vectors, Python 3.9+ reference reader `tools/format_ref.py`, `import --raw 16\|24` binary streaming, Step 28 CI flake fixes |
 | | [33](step-33.md) | Compressed numerical `.counts` tiles (`GPSCNT1`, `src/countswire.{h,c}`), TileJSON 3.0.0 (`/tilejson.json`), opt-in `--allow-frame-origin`, 16 golden `.counts` vectors, libFuzzer target 6 (`counts`) |
 | | [34](step-34.md) | `pip install gpstiles` platform wheels (`python/`), NumPy/PyArrow/GeoParquet/DuckDB streaming bridge, Jupyter `show()`, MapLibre GL JS 4.7.1 & deck.gl 9.0.34 `examples/`, `wheels.yml`, `VERIFY.md`, `SECURITY.md` (`0 B` C growth) |
+| | [35](step-35.md) | Zero-code NYC 668M monthly-vs-monolith ABBA proof (`3,292` DuckDB-verified checks: `1.93×–3.58×` faster on timed classes, `5.60×` slower on `wide_full` → monolith stays default) + Sans-I/O `ReadBatch` (`src/read_batch.h`, `src/wm.c`, `src/gpt2.c`, opt-in `WILLNEED`, `445,008 B` x86_64) |
 
 ## Where the evidence is
 

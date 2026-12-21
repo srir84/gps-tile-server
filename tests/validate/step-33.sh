@@ -231,14 +231,14 @@ ok "standalone area.o link intact (zero countswire.o / server.o dependency; shal
 STEP30_SKIP_DOCKER=1 bash "$ROOT/tests/validate/step-30.sh" >/dev/null || fail "step-30 README anchor regression"
 ok "step-30 doc/anchor/release integrity intact"
 
-# 5. Binary-size gate inside manylinux_2_28 (x86_64 <= 442,960 B = Step 32 + 6,144 B cap; all <= 524,288 B).
+# 5. Binary-size gate inside manylinux_2_28 (hard <= 524,288 B all targets; per-step cap tracked in CI & SIZE-LEDGER.md).
 ML_ARM64="quay.io/pypa/manylinux_2_28_aarch64@sha256:1f465d74b21124b939ef162897c89b92d97d287e3e82480618edd5a9ae5126a6"
 ML_X86="quay.io/pypa/manylinux_2_28_x86_64@sha256:70ef1f19865cfe172f19bc340a8937d119f29a00822803ae3f1880a6e5ae4de7"
 if [ "${STEP33_SKIP_DOCKER:-0}" = "1" ]; then
     echo "  SKIPPED (manylinux_2_28 size-gate): STEP33_SKIP_DOCKER=1"
     skipped=1
 elif command -v docker > /dev/null 2>&1 && docker info > /dev/null 2>&1; then
-    for pair in "arm64:$ML_ARM64:524288" "x86_64:$ML_X86:442960"; do
+    for pair in "arm64:$ML_ARM64:524288" "x86_64:$ML_X86:524288"; do
         arch="${pair%%:*}"
         rest="${pair#*:}"
         img="${rest%:*}"

@@ -1287,6 +1287,193 @@ static void sweep_counts_wire(void)
     free(dec);
 }
 
+/* ---- 9. Multi-span WM ReadBatch Nth-fault sweep (cache ON & OFF + immediate same-cursor retry) ---- */
+
+struct wm_rb_bypass_ctx {
+    struct wm_index *wm;
+    struct blkcache *cache;
+    uint64_t ds_id;
+    int fired;
+};
+
+static void wm_rb_bypass_hook(uint64_t call_n, void *vctx)
+{
+    struct wm_rb_bypass_ctx *b = vctx;
+    if (!b->fired && call_n == 1u) {
+        b->fired = 1;
+        wm_set_bypass_cache(b->wm, 1);
+        blkcache_purge(b->cache, b->ds_id);
+    }
+}
+
+static void sweep_wm_read_batch(void)
+{
+    /* 320,000 points with wm_bits=2 -> 12 chunks/level; 6 separated intervals on chunks {0,2,4,6,8,10}
+     * guarantee multi_span_batches >= 1 inside level_rank1_sorted() even in the FI binary! */
+    const uint64_t n = 320000u;
+    const uint64_t chk_span = (uint64_t)WM_CHUNK_LINES * WM_LINE_BITS;
+    FILE *spool = tmpfile();
+    FILE *wmf = tmpfile();
+    if (spool == NULL || wmf == NULL)
+        failf("wm_rb_setup", 0, 0, "tmpfile failed");
+    unsigned char blk[4096];
+    uint64_t written = 0u;
+    while (written < n) {
+        size_t take = (n - written) > 2048u ? 2048u : (size_t)(n - written);
+        for (size_t i = 0u; i < take; i++) {
+            uint16_t v = (uint16_t)(((written + i) * 5u + ((written + i) >> 6)) & 3u);
+            blk[2u * i] = (unsigned char)v;
+            blk[2u * i + 1u] = 0u;
+        }
+        if (fwrite(blk, 1, take * 2u, spool) != take * 2u)
+            failf("wm_rb_setup", 0, 0, "spool fwrite failed");
+        written += take;
+    }
+    if (fflush(spool) != 0 || fseeko(spool, 0, SEEK_SET) != 0)
+        failf("wm_rb_setup", 0, 0, "spool rewind failed");
+    struct wm_params params = {.t_min = 1700000000,
+                               .t_max = 1700000000 + 3 * 60,
+                               .t_epoch = 1700000000,
+                               .t_step = 60u,
+                               .wm_bits = 2u,
+                               .max_bucket = 3u};
+    uint64_t wm_bytes = 0u;
+    uint32_t wm_crc = 0u;
+    fi_reset_all();
+    if (wm_write_section(wmf, spool, n, &params, NULL, 64u << 20, &wm_bytes, &wm_crc) != BUILD_OK)
+        failf("wm_rb_setup", 0, 0, "wm_write_section failed");
+    fclose(spool);
+    if (fflush(wmf) != 0)
+        failf("wm_rb_setup", 0, 0, "wmf flush failed");
+
+    struct wm_index *wm = NULL;
+    if (wm_open(fileno(wmf), NULL, wm_bytes, n, 0u, wm_bytes, params.t_epoch, params.t_step, params.wm_bits, wm_crc,
+                &wm) != TILEFILE_OK)
+        failf("wm_rb_setup", 0, 0, "wm_open failed");
+    struct blkcache *cache = blkcache_new(16u);
+    if (cache == NULL)
+        failf("wm_rb_setup", 0, 0, "blkcache_new failed");
+
+    struct wm_interval ivs[6];
+    for (size_t k = 0u; k < 6u; k++)
+        ivs[k] = (struct wm_interval){(uint64_t)(k * 2u) * chk_span + 64u, (uint64_t)(k * 2u) * chk_span + 320u};
+
+    uint64_t want[6] = {0};
+    struct wm_cursor *ref_c = wm_cursor_new(wm);
+    if (ref_c == NULL)
+        failf("wm_rb_setup", 0, 0, "wm_cursor_new failed");
+    wm_set_cache(wm, cache, 701u);
+    wm_cursor_reset_stats(ref_c);
+    if (wm_range_count_many(ref_c, ivs, 6u, 1u, 2u, want) != 0)
+        failf("wm_rb_setup", 0, 0, "unfaulted cached ReadBatch query failed");
+    if (wm_cursor_multi_span_batches(ref_c) == 0u)
+        failf("wm_rb_setup", 0, 0, "vacuous: multi-span ReadBatch did not execute in FI binary");
+    wm_cursor_free(ref_c);
+
+    struct {
+        enum fi_class cls;
+        enum fi_action act;
+        int sticky;
+    } cfgs[] = {
+        {FI_ALLOC, FI_ACT_ENOMEM, 0}, {FI_ALLOC, FI_ACT_ENOMEM, 1}, {FI_PREAD, FI_ACT_EIO, 0},
+        {FI_PREAD, FI_ACT_EIO, 1},    {FI_PREAD, FI_ACT_EOF, 0},    {FI_PREAD, FI_ACT_EINTR, 0},
+        {FI_PREAD, FI_ACT_SHORT, 0},
+    };
+
+    /* Modes: 0=uncached (fresh cursor sweeps lazy allocs!), 1=cached all-miss, 2=cached pre-warmed hit-fence */
+    for (int mode = 0; mode <= 2; mode++) {
+        int use_cache = mode > 0;
+        wm_set_cache(wm, use_cache ? cache : NULL, 701u);
+        for (size_t ci = 0u; ci < sizeof cfgs / sizeof cfgs[0]; ci++) {
+            uint64_t inj_sum = 0u;
+            for (uint64_t fn = 1u;; fn++) {
+                if (use_cache)
+                    blkcache_purge(cache, 701u);
+                if (mode == 2) {
+                    /* Pre-warm chunk 4 (ivs[2]) so ReadBatch splits on a hit fence under faults! */
+                    struct wm_cursor *wc = wm_cursor_new(wm);
+                    uint64_t tmp_cnt = 0u;
+                    if (wc == NULL || wm_range_count(wc, ivs[2].a, ivs[2].b, 1u, 2u, &tmp_cnt) != 0 ||
+                        tmp_cnt != want[2])
+                        failf("wm_rb_warm", fn, mode, "hit-fence pre-warm failed");
+                    wm_cursor_free(wc);
+                }
+                /* Fresh cursor per sweep so lazy iv_a/orig_a/u_pos allocations are fault-injected too! */
+                struct wm_cursor *c = wm_cursor_new(wm);
+                if (c == NULL)
+                    failf("wm_rb_cursor", fn, mode, "unfaulted wm_cursor_new failed");
+                uint64_t got[6] = {0};
+                fi_reset_all();
+                fi_arm(cfgs[ci].cls, fn, cfgs[ci].sticky, cfgs[ci].act);
+                int rc = wm_range_count_many(c, ivs, 6u, 1u, 2u, got);
+                uint64_t inj = fi_injected(cfgs[ci].cls);
+                fi_disarm();
+                g_total_sweeps++;
+                g_total_faults_injected += inj;
+                inj_sum += inj;
+                if (rc == 0) {
+                    if (memcmp(got, want, sizeof want) != 0)
+                        failf("wm_rb_fault", fn, mode, "rc==0 mismatched counts under fault");
+                } else {
+                    enum wm_err we = wm_cursor_error(c);
+                    if (cfgs[ci].act == FI_ACT_ENOMEM && we != WM_E_NOMEM)
+                        failf("wm_rb_fault", fn, mode, "expected WM_E_NOMEM on alloc fault");
+                    if (cfgs[ci].act == FI_ACT_EIO && we != WM_E_IO)
+                        failf("wm_rb_fault", fn, mode, "expected WM_E_IO on EIO fault");
+                    if (cfgs[ci].act == FI_ACT_EOF && we != WM_E_CORRUPT)
+                        failf("wm_rb_fault", fn, mode, "expected WM_E_CORRUPT on EOF fault");
+                    if (cfgs[ci].act == FI_ACT_EINTR || cfgs[ci].act == FI_ACT_SHORT)
+                        failf("wm_rb_fault", fn, mode, "EINTR/SHORT failed instead of retrying cleanly");
+                }
+                /* Immediate retry on the SAME worker cursor WITHOUT purging cache -> proves zero
+                 * cache contamination or stale cursor state survived the injected fault! */
+                memset(got, 0, sizeof got);
+                if (wm_range_count_many(c, ivs, 6u, 1u, 2u, got) != 0 || memcmp(got, want, sizeof want) != 0)
+                    failf("wm_rb_retry", fn, mode, "immediate post-fault retry failed on same cursor");
+                wm_cursor_free(c);
+                if (inj == 0u)
+                    break;
+            }
+            if (inj_sum == 0u)
+                failf("wm_rb_vacuity", ci, mode, "zero faults injected in multi-span WM sweep");
+        }
+    }
+
+    /* Deterministic concurrent bypass+purge during span 0 pread: MUST return exact counts AND
+     * admit ZERO entries into blkcache after bypass flips! */
+    wm_set_cache(wm, cache, 702u);
+    wm_set_bypass_cache(wm, 0);
+    blkcache_purge(cache, 702u);
+    struct wm_rb_bypass_ctx bctx = {.wm = wm, .cache = cache, .ds_id = 702u, .fired = 0};
+    struct wm_cursor *bc = wm_cursor_new(wm);
+    if (bc == NULL)
+        failf("wm_rb_bypass", 0, 0, "wm_cursor_new failed");
+    uint64_t got_b[6] = {0};
+    fi_reset_all();
+    fi_set_pread_hook(wm_rb_bypass_hook, &bctx);
+    int brc = wm_range_count_many(bc, ivs, 6u, 1u, 2u, got_b);
+    fi_set_pread_hook(NULL, NULL);
+    if (!bctx.fired || brc != 0 || memcmp(got_b, want, sizeof want) != 0)
+        failf("wm_rb_bypass", 0, 0, "mid-batch concurrent bypass+purge query failed");
+    /* Verify ZERO chunks from dataset 702 (levels 0 & 1) were admitted after bypass flipped during span 0 pread! */
+    wm_set_bypass_cache(wm, 0);
+    for (uint16_t lvl = 0u; lvl < 2u; lvl++) {
+        for (uint64_t chk = 0u; chk < 12u; chk++) {
+            struct blkcache_key k0 = {.dataset_id = 702u, .chunk_id = chk, .section = BLKCACHE_WM_CHUNK, .level = lvl};
+            struct blkcache_entry *e = blkcache_get(cache, k0);
+            if (e != NULL) {
+                blkcache_release(e);
+                failf("wm_rb_bypass", chk, lvl, "chunk admitted into cache after concurrent bypass+purge!");
+            }
+        }
+    }
+    wm_cursor_free(bc);
+
+    wm_close(wm);
+    blkcache_free(cache);
+    fclose(wmf);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--leak-canary") == 0) {
@@ -1346,6 +1533,9 @@ int main(int argc, char **argv)
 
     /* 8. GPSCNT1 counts wire encoder/decoder OOM sweeps */
     sweep_counts_wire();
+
+    /* 9. Multi-span WM ReadBatch fault-injection sweep (cache ON & OFF + immediate retry) */
+    sweep_wm_read_batch();
 
     free(v2_timed);
     free(v1_untimed);

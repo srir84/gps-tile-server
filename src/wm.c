@@ -20,6 +20,7 @@
 
 #include "cache.h"
 #include "import.h"
+#include "read_batch.h"
 #include "sys.h"
 
 #define WM_CRC_CHUNK (16u * 1024u * 1024u)
@@ -970,14 +971,19 @@ static struct blkcache *wm_active_cache(const struct wm_index *wm)
     return wm->cache;
 }
 
-static struct blkcache_key wm_cache_key(const struct wm_index *wm, unsigned d, uint64_t chk)
+static struct blkcache_key wm_cache_key_id(uint64_t dataset_id, unsigned d, uint64_t chk)
 {
     return (struct blkcache_key){
-        .dataset_id = atomic_load_explicit(&wm->dataset_id, memory_order_acquire),
+        .dataset_id = dataset_id,
         .chunk_id = chk,
         .section = BLKCACHE_WM_CHUNK,
         .level = (uint16_t)d,
     };
+}
+
+static struct blkcache_key wm_cache_key(const struct wm_index *wm, unsigned d, uint64_t chk)
+{
+    return wm_cache_key_id(atomic_load_explicit(&wm->dataset_id, memory_order_acquire), d, chk);
 }
 
 #ifdef __linux__
@@ -1016,6 +1022,23 @@ static void wm_fadvise_dontneed(const struct wm_index *wm, uint64_t off, size_t 
 #endif
 }
 
+/* Optional Linux readahead hint for multi-span ReadBatch windows. Disabled by default until
+ * bare-metal Linux NVMe / EBS gp3 benchmarks (Step 39) confirm physical-cold gains without
+ * warm OS-page-cache syscall regression; enable via -DGPSTILES_ENABLE_WILLNEED. */
+static void wm_fadvise_willneed(const struct wm_index *wm, const ReadBatch *rb)
+{
+#if defined(__linux__) && defined(POSIX_FADV_WILLNEED) && !defined(__wasm__) && defined(GPSTILES_ENABLE_WILLNEED)
+    if (wm->fd < 0 || wm->buf != NULL || rb == NULL || rb->n < 2u || wm_active_cache(wm) == NULL)
+        return;
+    /* Start at s = 1: v[0] is issued immediately via demand pread on si = 0. */
+    for (uint32_t s = 1u; s < rb->n; s++)
+        (void)posix_fadvise(wm->fd, (off_t)rb->v[s].off, (off_t)rb->v[s].len, POSIX_FADV_WILLNEED);
+#else
+    (void)wm;
+    (void)rb;
+#endif
+}
+
 static uint64_t chunk_prefix1(const struct wm_index *wm, unsigned d, uint64_t chk)
 {
     uint64_t super_idx = chk >> 6;
@@ -1046,6 +1069,11 @@ static int wm_read_src(const struct wm_index *wm, unsigned char *dst, size_t len
         return -1;
     }
     if (wm->buf != NULL) {
+        if (off > (uint64_t)SIZE_MAX || (uint64_t)len > (uint64_t)SIZE_MAX - off) {
+            if (err_out != NULL && *err_out == WM_OK)
+                *err_out = WM_E_CORRUPT;
+            return -1;
+        }
         memcpy(dst, wm->buf + (size_t)off, len);
         return 0;
     }
@@ -1670,9 +1698,14 @@ struct wm_cursor {
     int sys_errno;
     uint64_t io_reads;
     uint64_t level_regressions;
+    uint64_t multi_span_batches;
+    uint64_t byte_cap_carries;
     int last_level;
     /* Per-request 2-slot-per-level pin cache (lo + hi dual-path branches, used only when cache >= 8 MiB);
-     * ALWAYS released in wm_cursor_release / wm_cursor_free so zero pins ever outlive a query. */
+     * tagged with (lvl_pin_cache, lvl_pin_ds_id) so reused cursors invalidate immediately on epoch rotation
+     * or cache swap, and ALWAYS released in wm_cursor_release / wm_cursor_free. */
+    const struct blkcache *lvl_pin_cache;
+    uint64_t lvl_pin_ds_id;
     struct blkcache_entry *lvl_pin[WM_MAX_BITS][2];
     uint64_t lvl_pin_chk[WM_MAX_BITS][2];
     uint8_t lvl_pin_next[WM_MAX_BITS];
@@ -1692,6 +1725,8 @@ static void wm_cursor_unpin_all(struct wm_cursor *c)
         }
         c->lvl_pin_next[d] = 0u;
     }
+    c->lvl_pin_cache = NULL;
+    c->lvl_pin_ds_id = 0u;
 }
 
 static pthread_once_t g_wm_tls_once = PTHREAD_ONCE_INIT;
@@ -1823,6 +1858,8 @@ struct wm_cursor *wm_cursor_acquire(const struct wm_index *wm)
             c->sys_errno = 0;
             c->io_reads = 0u;
             c->level_regressions = 0u;
+            c->multi_span_batches = 0u;
+            c->byte_cap_carries = 0u;
             c->last_level = -1;
             c->in_use = 1;
             return c;
@@ -1868,6 +1905,8 @@ void wm_cursor_reset_stats(struct wm_cursor *c)
         return;
     c->io_reads = 0u;
     c->level_regressions = 0u;
+    c->multi_span_batches = 0u;
+    c->byte_cap_carries = 0u;
     c->last_level = -1;
 }
 
@@ -1879,6 +1918,16 @@ uint64_t wm_cursor_io_reads(const struct wm_cursor *c)
 uint64_t wm_cursor_level_regressions(const struct wm_cursor *c)
 {
     return c != NULL ? c->level_regressions : 0u;
+}
+
+uint64_t wm_cursor_multi_span_batches(const struct wm_cursor *c)
+{
+    return c != NULL ? c->multi_span_batches : 0u;
+}
+
+uint64_t wm_cursor_byte_cap_carries(const struct wm_cursor *c)
+{
+    return c != NULL ? c->byte_cap_carries : 0u;
 }
 
 static void wm_set_err_at(struct wm_cursor *c, enum wm_err err, int sys_errno, const char *what,
@@ -2212,228 +2261,389 @@ static int wm_fetch_chunk_cached(struct wm_cursor *c, struct blkcache *cache, un
     return 0;
 }
 
+struct wm_miss_span {
+    uint64_t chk_lo;
+    uint64_t chk_hi;
+    uint64_t rd_lo;
+    uint64_t rd_off;
+    size_t bytes;
+    size_t ep_start;
+    size_t ep_end;
+};
+
+/* Builds one maximal coalesced missing-chunk run starting at known-missing endpoint `start`
+ * (chunk `chk = pos[start] / chk_span`), stopping on WM_GAP_LINES, max_lines, or the first
+ * level-pin / CLOCK cache hit (saved in *prefetched_io so we never double-probe or look past hits). */
+static int wm_build_miss_run(struct wm_cursor *c, struct blkcache *cache, uint64_t snap_ds_id, unsigned d,
+                             int use_lpin, const uint64_t *pos, size_t start, size_t m, uint64_t max_lines,
+                             struct blkcache_entry **prefetched_io, uint64_t *prefetched_chk_io,
+                             struct wm_miss_span *out, int *hit_fence_out)
+{
+    const struct wm_index *wm = c->wm;
+    const uint64_t chk_span = (uint64_t)WM_CHUNK_LINES * WM_LINE_BITS;
+    uint64_t chk = pos[start] / chk_span;
+    uint64_t chk_hi_bit = (chk + 1u) * chk_span;
+    *hit_fence_out = 0;
+
+    size_t chunk_end = start + 1u;
+    while (chunk_end < m) {
+        uint64_t pj = pos[chunk_end];
+        if (pj > wm->n || pj < pos[chunk_end - 1u]) {
+            wm_set_err(c, WM_E_CORRUPT, 0);
+            return -1;
+        }
+        if (pj >= chk_hi_bit)
+            break;
+        chunk_end++;
+    }
+
+    uint64_t chk_lo = chk;
+    uint64_t chk_hi = chk;
+    uint64_t batch_hi = (pos[chunk_end - 1u] / WM_LINE_BITS) + 1u;
+    uint64_t aligned_lo = chk_lo * WM_CHUNK_LINES;
+    size_t j = chunk_end;
+    while (j < m) {
+        if (pos[j] > wm->n || pos[j] < pos[j - 1u]) {
+            wm_set_err(c, WM_E_CORRUPT, 0);
+            return -1;
+        }
+        uint64_t ln = pos[j] / WM_LINE_BITS;
+        uint64_t nchk = ln / WM_CHUNK_LINES;
+        if (nchk > chk_hi && ln > batch_hi + WM_GAP_LINES)
+            break;
+        uint64_t cand_hi = ln >= batch_hi ? ln + 1u : batch_hi;
+        uint64_t aligned_hi = ((cand_hi + WM_CHUNK_LINES - 1u) / WM_CHUNK_LINES) * WM_CHUNK_LINES;
+        if (aligned_hi > wm->lpl)
+            aligned_hi = wm->lpl;
+        if (aligned_hi - aligned_lo > max_lines)
+            break;
+        if (nchk > chk_hi) {
+            if (use_lpin &&
+                ((c->lvl_pin[d][0] != NULL && c->lvl_pin_chk[d][0] == nchk) ||
+                 (c->lvl_pin[d][1] != NULL && c->lvl_pin_chk[d][1] == nchk))) {
+                *hit_fence_out = 1;
+                break;
+            }
+            struct blkcache_entry *probe = blkcache_get(cache, wm_cache_key_id(snap_ds_id, d, nchk));
+            if (probe != NULL) {
+                blkcache_release(*prefetched_io);
+                *prefetched_io = probe;
+                *prefetched_chk_io = nchk;
+                *hit_fence_out = 1;
+                break;
+            }
+            chk_hi = nchk;
+        }
+        batch_hi = cand_hi;
+        j++;
+    }
+
+    uint64_t rd_lo = chk_lo * WM_CHUNK_LINES;
+    uint64_t rd_end = (chk_hi + 1u) * WM_CHUNK_LINES;
+    uint64_t rd_hi = rd_end < wm->lpl ? rd_end : wm->lpl;
+    uint64_t bytes64 = (rd_hi - rd_lo) * WM_LINE_BYTES;
+    if (bytes64 == 0u || bytes64 > WM_IO_MAX) {
+        wm_set_err_at(c, WM_E_CORRUPT, 0, "chunk read exceeds WM_IO_MAX", (uint64_t)d * wm->cpl + chk_lo, 1);
+        return -1;
+    }
+    out->chk_lo = chk_lo;
+    out->chk_hi = chk_hi;
+    out->rd_lo = rd_lo;
+    out->rd_off = wm->lvl_off[d] + rd_lo * WM_LINE_BYTES;
+    out->bytes = (size_t)bytes64;
+    out->ep_start = start;
+    out->ep_end = j;
+    return 0;
+}
+
 /* Computes rank1(level d, pos[i]) for a non-decreasing array pos[0..m) using the checked-data
- * CLOCK cache (when attached) or coalesced bounded pread()s (each <= WM_IO_MAX). Stores results
- * into out_r1[0..m). Enforces strict per-line anti-underflow checks and monotonic rank results. */
+ * CLOCK cache (when attached) with bounded ReadBatch readahead or coalesced bounded pread()s
+ * (each <= WM_IO_MAX). Stores results into out_r1[0..m). Enforces strict per-line anti-underflow
+ * checks and monotonic rank results. */
 static int level_rank1_sorted(struct wm_cursor *c, unsigned d, const uint64_t *pos, size_t m, uint64_t *out_r1)
 {
     const struct wm_index *wm = c->wm;
-    struct blkcache *cache = wm_active_cache(wm);
     const uint64_t max_lines = (WM_IO_MAX / WM_LINE_BYTES) - WM_CHUNK_LINES; /* leave headroom for chunk widening */
     uint64_t ones = wm->n - wm->zeros[d];
+    uint64_t ranks_done = 0u;
+    size_t i = 0;
 
+restart_policy:;
+    struct blkcache *cache = wm_active_cache(wm);
     if (cache != NULL) {
         const uint64_t chk_span = (uint64_t)WM_CHUNK_LINES * WM_LINE_BITS;
+        uint64_t snap_ds_id = atomic_load_explicit(&wm->dataset_id, memory_order_acquire);
         int use_lpin = blkcache_capacity_bytes(cache) >= WM_LEVEL_PIN_MIN_CACHE;
-        uint64_t ranks_done = 0u;
+        if (c->lvl_pin_cache != cache || c->lvl_pin_ds_id != snap_ds_id) {
+            wm_cursor_unpin_all(c);
+            c->lvl_pin_cache = cache;
+            c->lvl_pin_ds_id = snap_ds_id;
+        }
         struct blkcache_entry *prefetched = NULL;
         uint64_t prefetched_chk = UINT64_MAX;
-        size_t i = 0;
+        struct wm_miss_span carry = {0};
+        int carry_valid = 0;
+        int carry_hit_fence = 0;
+
         while (i < m) {
+            if (atomic_load_explicit(&wm->dataset_id, memory_order_acquire) != snap_ds_id ||
+                wm_active_cache(wm) != cache) {
+                blkcache_release(prefetched);
+                prefetched = NULL;
+                prefetched_chk = UINT64_MAX;
+                carry_valid = 0;
+                wm_cursor_unpin_all(c);
+                goto restart_policy;
+            }
             if (pos[i] > wm->n || (i > 0u && pos[i] < pos[i - 1u])) {
                 blkcache_release(prefetched);
                 wm_set_err(c, WM_E_CORRUPT, 0);
                 return -1;
             }
-            uint64_t chk = pos[i] / chk_span;
-            uint64_t chk_lo_bit = chk * chk_span;
-            uint64_t chk_hi_bit = chk_lo_bit + chk_span;
 
-            struct blkcache_entry *local_pin = NULL;
-            if (use_lpin) {
-                if (c->lvl_pin[d][0] != NULL && c->lvl_pin_chk[d][0] == chk)
-                    local_pin = c->lvl_pin[d][0];
-                else if (c->lvl_pin[d][1] != NULL && c->lvl_pin_chk[d][1] == chk)
-                    local_pin = c->lvl_pin[d][1];
-            }
-            if (local_pin != NULL) {
-                tilefile_explain_inc_cache_hits(1u);
-                const struct wm_line *lines = (const struct wm_line *)blkcache_data(local_pin);
-                size_t chunk_end = i;
-                if (eval_chunk_ranks(lines, chk_lo_bit, chk_hi_bit, wm->n, ones, wm->zeros[d], pos, i, m, out_r1,
-                                     &ranks_done, &chunk_end) != 0) {
-                    blkcache_release(prefetched);
-                    wm_set_err(c, WM_E_CORRUPT, 0);
-                    return -1;
-                }
-                i = chunk_end;
-                continue;
-            }
+            struct wm_miss_span spans[RB_MAX];
+            ReadBatch rb = {0};
+            size_t win_origin = i;
+            int hit_fence = 0;
 
-            struct blkcache_entry *ent = NULL;
-            if (prefetched != NULL && prefetched_chk == chk) {
-                ent = prefetched;
-                prefetched = NULL;
-                prefetched_chk = UINT64_MAX;
+            if (carry_valid) {
+                spans[0] = carry;
+                hit_fence = carry_hit_fence;
+                carry_valid = 0;
+                carry_hit_fence = 0;
             } else {
-                ent = blkcache_get(cache, wm_cache_key(wm, d, chk));
-            }
-            if (ent != NULL) {
-                tilefile_explain_inc_cache_hits(1u);
-                const struct wm_line *lines = (const struct wm_line *)blkcache_data(ent);
-                size_t chunk_end = i;
-                if (eval_chunk_ranks(lines, chk_lo_bit, chk_hi_bit, wm->n, ones, wm->zeros[d], pos, i, m, out_r1,
-                                     &ranks_done, &chunk_end) != 0) {
-                    blkcache_release(ent);
-                    blkcache_release(prefetched);
-                    wm_set_err(c, WM_E_CORRUPT, 0);
-                    return -1;
-                }
+                uint64_t chk = pos[i] / chk_span;
+                uint64_t chk_lo_bit = chk * chk_span;
+                uint64_t chk_hi_bit = chk_lo_bit + chk_span;
+
+                struct blkcache_entry *local_pin = NULL;
                 if (use_lpin) {
-                    unsigned slot = c->lvl_pin_next[d] & 1u;
-                    c->lvl_pin_next[d] ^= 1u;
-                    blkcache_release(c->lvl_pin[d][slot]);
-                    c->lvl_pin[d][slot] = ent;
-                    c->lvl_pin_chk[d][slot] = chk;
-                } else {
-                    blkcache_release(ent);
+                    if (c->lvl_pin[d][0] != NULL && c->lvl_pin_chk[d][0] == chk)
+                        local_pin = c->lvl_pin[d][0];
+                    else if (c->lvl_pin[d][1] != NULL && c->lvl_pin_chk[d][1] == chk)
+                        local_pin = c->lvl_pin[d][1];
                 }
-                i = chunk_end;
-                continue;
-            }
-
-            /* Cache miss: scan to chunk_end, then coalesce contiguous missing chunks within WM_GAP_LINES. */
-            size_t chunk_end = i + 1u;
-            while (chunk_end < m) {
-                uint64_t pj = pos[chunk_end];
-                if (pj > wm->n || pj < pos[chunk_end - 1u]) {
-                    blkcache_release(prefetched);
-                    wm_set_err(c, WM_E_CORRUPT, 0);
-                    return -1;
-                }
-                if (pj >= chk_hi_bit)
-                    break;
-                chunk_end++;
-            }
-            uint64_t chk_lo = chk;
-            uint64_t chk_hi = chk;
-            uint64_t batch_hi = (pos[chunk_end - 1u] / WM_LINE_BITS) + 1u;
-            uint64_t aligned_lo = chk_lo * WM_CHUNK_LINES;
-            size_t j = chunk_end;
-            while (j < m) {
-                if (pos[j] > wm->n || pos[j] < pos[j - 1u]) {
-                    blkcache_release(prefetched);
-                    wm_set_err(c, WM_E_CORRUPT, 0);
-                    return -1;
-                }
-                uint64_t ln = pos[j] / WM_LINE_BITS;
-                uint64_t nchk = ln / WM_CHUNK_LINES;
-                if (nchk > chk_hi && ln > batch_hi + WM_GAP_LINES)
-                    break;
-                uint64_t cand_hi = ln >= batch_hi ? ln + 1u : batch_hi;
-                uint64_t aligned_hi = ((cand_hi + WM_CHUNK_LINES - 1u) / WM_CHUNK_LINES) * WM_CHUNK_LINES;
-                if (aligned_hi > wm->lpl)
-                    aligned_hi = wm->lpl;
-                if (aligned_hi - aligned_lo > max_lines)
-                    break;
-                if (nchk > chk_hi) {
-                    struct blkcache_entry *probe = blkcache_get(cache, wm_cache_key(wm, d, nchk));
-                    if (probe != NULL) {
+                if (local_pin != NULL) {
+                    tilefile_explain_inc_cache_hits(1u);
+                    const struct wm_line *lines = (const struct wm_line *)blkcache_data(local_pin);
+                    size_t chunk_end = i;
+                    if (eval_chunk_ranks(lines, chk_lo_bit, chk_hi_bit, wm->n, ones, wm->zeros[d], pos, i, m, out_r1,
+                                         &ranks_done, &chunk_end) != 0) {
                         blkcache_release(prefetched);
-                        prefetched = probe;
-                        prefetched_chk = nchk;
-                        break;
+                        wm_set_err(c, WM_E_CORRUPT, 0);
+                        return -1;
                     }
-                    chk_hi = nchk;
+                    i = chunk_end;
+                    continue;
                 }
-                batch_hi = cand_hi;
-                j++;
+
+                struct blkcache_entry *ent = NULL;
+                if (prefetched != NULL && prefetched_chk == chk) {
+                    ent = prefetched;
+                    prefetched = NULL;
+                    prefetched_chk = UINT64_MAX;
+                } else {
+                    ent = blkcache_get(cache, wm_cache_key_id(snap_ds_id, d, chk));
+                }
+                if (ent != NULL) {
+                    tilefile_explain_inc_cache_hits(1u);
+                    const struct wm_line *lines = (const struct wm_line *)blkcache_data(ent);
+                    size_t chunk_end = i;
+                    if (eval_chunk_ranks(lines, chk_lo_bit, chk_hi_bit, wm->n, ones, wm->zeros[d], pos, i, m, out_r1,
+                                         &ranks_done, &chunk_end) != 0) {
+                        blkcache_release(ent);
+                        blkcache_release(prefetched);
+                        wm_set_err(c, WM_E_CORRUPT, 0);
+                        return -1;
+                    }
+                    if (use_lpin) {
+                        unsigned slot = c->lvl_pin_next[d] & 1u;
+                        c->lvl_pin_next[d] ^= 1u;
+                        blkcache_release(c->lvl_pin[d][slot]);
+                        c->lvl_pin[d][slot] = ent;
+                        c->lvl_pin_chk[d][slot] = chk;
+                    } else {
+                        blkcache_release(ent);
+                    }
+                    i = chunk_end;
+                    continue;
+                }
+
+                if (wm_build_miss_run(c, cache, snap_ds_id, d, use_lpin, pos, i, m, max_lines, &prefetched,
+                                      &prefetched_chk, &spans[0], &hit_fence) != 0) {
+                    blkcache_release(prefetched);
+                    return -1;
+                }
             }
 
-            uint64_t rd_lo = chk_lo * WM_CHUNK_LINES;
-            uint64_t rd_end = (chk_hi + 1u) * WM_CHUNK_LINES;
-            uint64_t rd_hi = rd_end < wm->lpl ? rd_end : wm->lpl;
-            size_t bytes = (size_t)(rd_hi - rd_lo) * WM_LINE_BYTES;
-            if (bytes > WM_IO_MAX) {
+            if (
+#if SIZE_MAX > UINT32_MAX
+                spans[0].ep_end - win_origin > (size_t)UINT32_MAX ||
+#endif
+                rb_push(&rb, wm->file_size, WM_IO_MAX, spans[0].rd_off, spans[0].bytes,
+                        (uint32_t)(spans[0].ep_end - win_origin)) != RB_OK) {
                 blkcache_release(prefetched);
-                wm_set_err_at(c, WM_E_CORRUPT, 0, "chunk read exceeds WM_IO_MAX", (uint64_t)d * wm->cpl + chk_lo, 1);
+                wm_set_err_at(c, WM_E_CORRUPT, 0, "invalid wavelet-matrix read span", spans[0].rd_off, 1);
                 return -1;
             }
+
+            size_t cur = spans[0].ep_end;
+            while (!hit_fence && cur < m && rb.n < RB_MAX && rb.used < WM_IO_MAX) {
+                if (pos[cur] > wm->n || pos[cur] < pos[cur - 1u]) {
+                    blkcache_release(prefetched);
+                    wm_set_err(c, WM_E_CORRUPT, 0);
+                    return -1;
+                }
+                uint64_t next_chk = pos[cur] / chk_span;
+                if (use_lpin &&
+                    ((c->lvl_pin[d][0] != NULL && c->lvl_pin_chk[d][0] == next_chk) ||
+                     (c->lvl_pin[d][1] != NULL && c->lvl_pin_chk[d][1] == next_chk))) {
+                    hit_fence = 1;
+                    break;
+                }
+                struct blkcache_entry *probe = blkcache_get(cache, wm_cache_key_id(snap_ds_id, d, next_chk));
+                if (probe != NULL) {
+                    blkcache_release(prefetched);
+                    prefetched = probe;
+                    prefetched_chk = next_chk;
+                    hit_fence = 1;
+                    break;
+                }
+                struct wm_miss_span cand = {0};
+                int cand_hit_fence = 0;
+                if (wm_build_miss_run(c, cache, snap_ds_id, d, use_lpin, pos, cur, m, max_lines, &prefetched,
+                                      &prefetched_chk, &cand, &cand_hit_fence) != 0) {
+                    blkcache_release(prefetched);
+                    return -1;
+                }
+#if SIZE_MAX > UINT32_MAX
+                if (cand.ep_end - win_origin > (size_t)UINT32_MAX) {
+                    carry = cand;
+                    carry_valid = 1;
+                    carry_hit_fence = cand_hit_fence;
+                    break;
+                }
+#endif
+                enum rb_rc prc = rb_push(&rb, wm->file_size, WM_IO_MAX, cand.rd_off, cand.bytes,
+                                         (uint32_t)(cand.ep_end - win_origin));
+                if (prc == RB_OK) {
+                    spans[rb.n - 1u] = cand;
+                    cur = cand.ep_end;
+                    if (cand_hit_fence)
+                        hit_fence = 1;
+                } else if (prc == RB_FULL) {
+                    carry = cand;
+                    carry_valid = 1;
+                    carry_hit_fence = cand_hit_fence;
+                    c->byte_cap_carries++;
+                    break;
+                } else {
+                    blkcache_release(prefetched);
+                    wm_set_err_at(c, WM_E_CORRUPT, 0, "invalid wavelet-matrix read span", cand.rd_off, 1);
+                    return -1;
+                }
+            }
+
             if (wm_ensure_io(c) != 0) {
                 blkcache_release(prefetched);
                 wm_set_err(c, WM_E_NOMEM, ENOMEM);
                 return -1;
             }
-            enum wm_err read_err = WM_OK;
-            int read_errno = 0;
-            uint64_t rd_off = wm->lvl_off[d] + rd_lo * WM_LINE_BYTES;
-            if (wm_read_src(wm, c->io, bytes, rd_off, &read_err, &read_errno) != 0) {
-                blkcache_release(prefetched);
-                wm_set_err_at(c, read_err, read_errno,
-                              read_err == WM_E_IO ? "pread I/O error" : "truncated wavelet-matrix read", rd_off, 1);
-                return -1;
+            if (rb.n >= 2u) {
+                wm_fadvise_willneed(wm, &rb);
+                c->multi_span_batches++;
             }
-            c->io_reads++;
-            tilefile_explain_inc_chunk_reads(1u);
-            if (c->last_level >= 0 && (int)d < c->last_level)
-                c->level_regressions++;
-            c->last_level = (int)d;
 
-            uint64_t running = chunk_prefix1(wm, d, chk_lo);
-            uint64_t adv_off = 0u, adv_end = 0u;
-            size_t k = i;
-            for (uint64_t cidx = chk_lo; cidx <= chk_hi; cidx++) {
-                uint64_t cl0 = cidx * WM_CHUNK_LINES;
-                uint64_t cl1 = cl0 + WM_CHUNK_LINES;
-                if (cl1 > wm->lpl)
-                    cl1 = wm->lpl;
-                size_t nlines = (size_t)(cl1 - cl0);
-                struct blkcache_entry *ce = blkcache_alloc(nlines * sizeof(struct wm_line));
-                if (ce == NULL) {
+            for (uint32_t si = 0u; si < rb.n; si++) {
+                const struct wm_miss_span *sp = &spans[si];
+                const ReadSpan *rs = &rb.v[si];
+                enum wm_err read_err = WM_OK;
+                int read_errno = 0;
+                if (wm_read_src(wm, c->io, rs->len, rs->off, &read_err, &read_errno) != 0) {
                     blkcache_release(prefetched);
-                    wm_set_err(c, WM_E_NOMEM, ENOMEM);
+                    wm_set_err_at(c, read_err, read_errno,
+                                  read_err == WM_E_IO ? "pread I/O error" : "truncated wavelet-matrix read", rs->off,
+                                  1);
                     return -1;
                 }
-                struct wm_line *lines = (struct wm_line *)blkcache_data_mut(ce);
-                const unsigned char *raw_chunk = c->io + (size_t)(cl0 - rd_lo) * WM_LINE_BYTES;
-                if (wm_verify_chunk_into(c, d, cidx, raw_chunk, lines, &running) != 0) {
-                    blkcache_release(ce);
-                    blkcache_release(prefetched);
-                    return -1;
-                }
-                if (k < j && (pos[k] / WM_LINE_BITS) < cl1) {
-                    size_t k_end = k;
-                    if (eval_chunk_ranks(lines, cl0 * WM_LINE_BITS, cl1 * WM_LINE_BITS, wm->n, ones, wm->zeros[d], pos,
-                                         k, j, out_r1, &ranks_done, &k_end) != 0) {
-                        blkcache_release(ce);
+                c->io_reads++;
+                tilefile_explain_inc_chunk_reads(1u);
+                if (c->last_level >= 0 && (int)d < c->last_level)
+                    c->level_regressions++;
+                c->last_level = (int)d;
+
+                uint64_t running = chunk_prefix1(wm, d, sp->chk_lo);
+                uint64_t adv_off = 0u, adv_end = 0u;
+                size_t k = sp->ep_start;
+                for (uint64_t cidx = sp->chk_lo; cidx <= sp->chk_hi; cidx++) {
+                    uint64_t cl0 = cidx * WM_CHUNK_LINES;
+                    uint64_t cl1 = cl0 + WM_CHUNK_LINES;
+                    if (cl1 > wm->lpl)
+                        cl1 = wm->lpl;
+                    size_t nlines = (size_t)(cl1 - cl0);
+                    struct blkcache_entry *ce = blkcache_alloc(nlines * sizeof(struct wm_line));
+                    if (ce == NULL) {
                         blkcache_release(prefetched);
-                        wm_set_err(c, WM_E_CORRUPT, 0);
+                        wm_set_err(c, WM_E_NOMEM, ENOMEM);
                         return -1;
                     }
-                    k = k_end;
-                }
-                int admitted = 0;
-                (void)blkcache_put(cache, wm_cache_key(wm, d, cidx), ce, 0, &admitted);
-                uint64_t c_off = wm->lvl_off[d] + cl0 * WM_LINE_BYTES;
-                uint64_t c_end = c_off + (uint64_t)nlines * WM_LINE_BYTES;
-                if (admitted) {
-                    if (adv_end == c_off && adv_end > adv_off) {
-                        adv_end = c_end;
-                    } else {
-                        if (adv_end > adv_off)
-                            wm_fadvise_dontneed(wm, adv_off, (size_t)(adv_end - adv_off));
-                        adv_off = c_off;
-                        adv_end = c_end;
+                    struct wm_line *lines = (struct wm_line *)blkcache_data_mut(ce);
+                    const unsigned char *raw_chunk = c->io + (size_t)(cl0 - sp->rd_lo) * WM_LINE_BYTES;
+                    if (wm_verify_chunk_into(c, d, cidx, raw_chunk, lines, &running) != 0) {
+                        blkcache_release(ce);
+                        blkcache_release(prefetched);
+                        return -1;
                     }
-                } else if (adv_end > adv_off) {
-                    wm_fadvise_dontneed(wm, adv_off, (size_t)(adv_end - adv_off));
-                    adv_off = 0u;
-                    adv_end = 0u;
+                    if (k < sp->ep_end && (pos[k] / WM_LINE_BITS) < cl1) {
+                        size_t k_end = k;
+                        if (eval_chunk_ranks(lines, cl0 * WM_LINE_BITS, cl1 * WM_LINE_BITS, wm->n, ones, wm->zeros[d],
+                                             pos, k, sp->ep_end, out_r1, &ranks_done, &k_end) != 0) {
+                            blkcache_release(ce);
+                            blkcache_release(prefetched);
+                            wm_set_err(c, WM_E_CORRUPT, 0);
+                            return -1;
+                        }
+                        k = k_end;
+                    }
+                    int admitted = 0;
+                    if (wm_active_cache(wm) == cache &&
+                        atomic_load_explicit(&wm->dataset_id, memory_order_acquire) == snap_ds_id) {
+                        (void)blkcache_put(cache, wm_cache_key_id(snap_ds_id, d, cidx), ce, 0, &admitted);
+                    } else {
+                        blkcache_release(ce);
+                    }
+                    uint64_t c_off = wm->lvl_off[d] + cl0 * WM_LINE_BYTES;
+                    uint64_t c_end = c_off + (uint64_t)nlines * WM_LINE_BYTES;
+                    if (admitted) {
+                        if (adv_end == c_off && adv_end > adv_off) {
+                            adv_end = c_end;
+                        } else {
+                            if (adv_end > adv_off)
+                                wm_fadvise_dontneed(wm, adv_off, (size_t)(adv_end - adv_off));
+                            adv_off = c_off;
+                            adv_end = c_end;
+                        }
+                    } else if (adv_end > adv_off) {
+                        wm_fadvise_dontneed(wm, adv_off, (size_t)(adv_end - adv_off));
+                        adv_off = 0u;
+                        adv_end = 0u;
+                    }
                 }
+                if (adv_end > adv_off)
+                    wm_fadvise_dontneed(wm, adv_off, (size_t)(adv_end - adv_off));
             }
-            if (adv_end > adv_off)
-                wm_fadvise_dontneed(wm, adv_off, (size_t)(adv_end - adv_off));
-            i = j;
+            i = win_origin + (size_t)rb.v[rb.n - 1u].end;
         }
         blkcache_release(prefetched);
         tilefile_explain_inc_ranks(ranks_done);
         return 0;
     }
 
-    uint64_t uncached_ranks = 0u;
-    size_t i = 0;
+    if (c->lvl_pin_cache != NULL)
+        wm_cursor_unpin_all(c);
+    uint64_t uncached_ranks = ranks_done;
     while (i < m) {
-        if (pos[i] > wm->n) {
+        if (pos[i] > wm->n || (i > 0u && pos[i] < pos[i - 1u])) {
             wm_set_err(c, WM_E_CORRUPT, 0);
             return -1;
         }
@@ -2646,6 +2856,10 @@ static int bfs_one_branch(struct wm_cursor *c, struct wm_interval *iv, uint32_t 
 static int wm_range_count_core(struct wm_cursor *c, const struct wm_interval *iv, size_t k, uint32_t lo,
                                uint32_t hi, uint64_t *counts, uint64_t *total_out)
 {
+    if (c != NULL) {
+        c->err = WM_OK;
+        c->sys_errno = 0;
+    }
     if (c == NULL || (counts == NULL) == (total_out == NULL) || (k > 0u && iv == NULL)) {
         if (c != NULL)
             wm_set_err(c, WM_E_ARG, 0);
@@ -2911,13 +3125,15 @@ int wm_range_count_total(struct wm_cursor *c, const struct wm_interval *iv, size
 int wm_histogram_many(struct wm_cursor *c, const struct wm_interval *iv, size_t k, uint32_t depth,
                       uint64_t *counts)
 {
+    if (c != NULL) {
+        c->err = WM_OK;
+        c->sys_errno = 0;
+    }
     if (c == NULL || c->wm == NULL || counts == NULL || (k > 0u && iv == NULL)) {
         if (c != NULL)
             wm_set_err(c, WM_E_ARG, 0);
         return -1;
     }
-    c->err = WM_OK;
-    c->sys_errno = 0;
 
     const struct wm_index *wm = c->wm;
     const unsigned wm_bits = wm->params.wm_bits;
@@ -3292,6 +3508,10 @@ int wm_range_count_partition(struct wm_cursor *c, const uint64_t *pts, size_t k,
 {
     if (sum_out != NULL)
         *sum_out = 0u;
+    if (c != NULL) {
+        c->err = WM_OK;
+        c->sys_errno = 0;
+    }
     if (c == NULL || counts == NULL || (k > 0u && pts == NULL)) {
         if (c != NULL)
             wm_set_err(c, WM_E_ARG, 0);
@@ -3587,6 +3807,10 @@ int wm_range_count_partition(struct wm_cursor *c, const uint64_t *pts, size_t k,
 
 int wm_range_count(struct wm_cursor *c, uint64_t a, uint64_t b, uint32_t lo, uint32_t hi, uint64_t *out)
 {
+    if (c != NULL) {
+        c->err = WM_OK;
+        c->sys_errno = 0;
+    }
     if (out == NULL) {
         if (c != NULL)
             wm_set_err(c, WM_E_ARG, 0);
@@ -3598,6 +3822,10 @@ int wm_range_count(struct wm_cursor *c, uint64_t a, uint64_t b, uint32_t lo, uin
 
 int wm_access(struct wm_cursor *c, uint64_t pos, uint16_t *bucket_out)
 {
+    if (c != NULL) {
+        c->err = WM_OK;
+        c->sys_errno = 0;
+    }
     if (c == NULL || bucket_out == NULL || pos >= c->wm->n) {
         if (c != NULL)
             wm_set_err(c, WM_E_ARG, 0);
@@ -3661,6 +3889,10 @@ int wm_access(struct wm_cursor *c, uint64_t pos, uint16_t *bucket_out)
  * cur_pos order across ALL elements, so level d reads coalesced sorted lines! */
 int wm_extract(struct wm_cursor *c, uint64_t a, uint64_t b, uint16_t *out)
 {
+    if (c != NULL) {
+        c->err = WM_OK;
+        c->sys_errno = 0;
+    }
     if (c == NULL || (b > a && out == NULL) || a > b || b > c->wm->n || b - a > WM_EXTRACT_MAX) {
         if (c != NULL)
             wm_set_err(c, WM_E_ARG, 0);
@@ -3708,6 +3940,7 @@ int wm_extract(struct wm_cursor *c, uint64_t a, uint64_t b, uint16_t *out)
 
         struct blkcache *cache = wm_active_cache(wm);
         if (cache != NULL) {
+            uint64_t snap_ds_id = atomic_load_explicit(&wm->dataset_id, memory_order_acquire);
             struct blkcache_entry *prefetched = NULL;
             uint64_t prefetched_chk = UINT64_MAX;
             size_t i = 0;
@@ -3737,8 +3970,9 @@ int wm_extract(struct wm_cursor *c, uint64_t a, uint64_t b, uint16_t *out)
                     ent = prefetched;
                     prefetched = NULL;
                     prefetched_chk = UINT64_MAX;
-                } else {
-                    ent = blkcache_get(cache, wm_cache_key(wm, d, chk));
+                } else if (wm_active_cache(wm) == cache &&
+                           atomic_load_explicit(&wm->dataset_id, memory_order_acquire) == snap_ds_id) {
+                    ent = blkcache_get(cache, wm_cache_key_id(snap_ds_id, d, chk));
                 }
                 if (ent != NULL) {
                     tilefile_explain_inc_cache_hits(1u);
@@ -3794,12 +4028,15 @@ int wm_extract(struct wm_cursor *c, uint64_t a, uint64_t b, uint16_t *out)
                     if (aligned_hi - aligned_lo > max_lines)
                         break;
                     if (nchk > chk_hi) {
-                        struct blkcache_entry *probe = blkcache_get(cache, wm_cache_key(wm, d, nchk));
-                        if (probe != NULL) {
-                            blkcache_release(prefetched);
-                            prefetched = probe;
-                            prefetched_chk = nchk;
-                            break;
+                        if (wm_active_cache(wm) == cache &&
+                            atomic_load_explicit(&wm->dataset_id, memory_order_acquire) == snap_ds_id) {
+                            struct blkcache_entry *probe = blkcache_get(cache, wm_cache_key_id(snap_ds_id, d, nchk));
+                            if (probe != NULL) {
+                                blkcache_release(prefetched);
+                                prefetched = probe;
+                                prefetched_chk = nchk;
+                                break;
+                            }
                         }
                         chk_hi = nchk;
                     }
@@ -3889,7 +4126,12 @@ int wm_extract(struct wm_cursor *c, uint64_t a, uint64_t b, uint16_t *out)
                         k++;
                     }
                     int admitted = 0;
-                    (void)blkcache_put(cache, wm_cache_key(wm, d, cidx), ce, 0, &admitted);
+                    if (wm_active_cache(wm) == cache &&
+                        atomic_load_explicit(&wm->dataset_id, memory_order_acquire) == snap_ds_id) {
+                        (void)blkcache_put(cache, wm_cache_key_id(snap_ds_id, d, cidx), ce, 0, &admitted);
+                    } else {
+                        blkcache_release(ce);
+                    }
                     uint64_t c_off = wm->lvl_off[d] + cl0 * WM_LINE_BYTES;
                     uint64_t c_end = c_off + (uint64_t)nlines * WM_LINE_BYTES;
                     if (admitted) {
@@ -4038,6 +4280,10 @@ static unsigned select_bit_in_u64(uint64_t word, unsigned kth)
 
 int wm_select(struct wm_cursor *c, uint16_t bucket, uint64_t kth, int *found_out, uint64_t *pos_out)
 {
+    if (c != NULL) {
+        c->err = WM_OK;
+        c->sys_errno = 0;
+    }
     if (c == NULL || found_out == NULL || pos_out == NULL) {
         if (c != NULL)
             wm_set_err(c, WM_E_ARG, 0);
@@ -4187,6 +4433,10 @@ int wm_select(struct wm_cursor *c, uint16_t bucket, uint64_t kth, int *found_out
 int wm_range_positions(struct wm_cursor *c, uint64_t a, uint64_t b, uint32_t lo, uint32_t hi,
                        int (*fn)(uint64_t pos, uint16_t bucket, void *ctx), void *ctx)
 {
+    if (c != NULL) {
+        c->err = WM_OK;
+        c->sys_errno = 0;
+    }
     if (c == NULL || fn == NULL || a > b || b > c->wm->n) {
         if (c != NULL)
             wm_set_err(c, WM_E_ARG, 0);

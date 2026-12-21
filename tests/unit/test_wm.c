@@ -22,6 +22,7 @@
 #include "gpt2.h"
 #include "import.h"
 #include "radix.h"
+#include "read_batch.h"
 #include "render.h"
 #include "tilefile.h"
 #include "wm.h"
@@ -3609,6 +3610,316 @@ static void area_histogram_matches_oracle_trims_bins_flushes_batches_and_is_thre
     free(codes);
 }
 
+/* Step 35: ReadBatch planner contract, 8-run batch + 9th-run + byte-cap carry, tail sentinel,
+ * hit fence, warm 0-read repeat, epoch rotation & bypass, mid-batch CRC/prefix1 corruption,
+ * and wasm32-safe buffer copy. */
+static void wm_read_batch_spans_carry_hit_fence_generation_and_corrupt(void)
+{
+    /* 1. Direct ReadBatch contract (RB_MAX=8, byte cap, ordering, overlap, overflow, rb_copy_buf). */
+    ReadBatch rb = {0};
+    for (uint32_t i = 0u; i < RB_MAX; i++)
+        CHECK(rb_push(&rb, 1000000u, 100000u, (uint64_t)i * 8192u, 4096u, i + 1u) == RB_OK);
+    CHECK(rb.n == RB_MAX && rb.used == RB_MAX * 4096u);
+    /* 9th span -> RB_FULL leaving batch intact */
+    CHECK(rb_push(&rb, 1000000u, 100000u, (uint64_t)RB_MAX * 8192u, 4096u, RB_MAX + 1u) == RB_FULL);
+    CHECK(rb.n == RB_MAX && rb.used == RB_MAX * 4096u);
+    /* Invalid candidates -> RB_BAD */
+    ReadBatch bad = {0};
+    CHECK(rb_push(NULL, 100u, 100u, 0u, 10u, 1u) == RB_BAD);
+    CHECK(rb_push(&bad, 100u, 100u, 0u, 0u, 1u) == RB_BAD);
+    CHECK(rb_push(&bad, 100u, 50u, 0u, 60u, 1u) == RB_BAD);
+    CHECK(rb_push(&bad, 100u, 100u, 90u, 20u, 1u) == RB_BAD);
+    CHECK(rb_push(&bad, UINT64_MAX, 100u, (uint64_t)INT64_MAX + 1u, 10u, 1u) == RB_BAD);
+    CHECK(rb_push(&bad, 100u, 100u, 0u, 10u, 0u) == RB_BAD);
+    CHECK(rb_push(&bad, 1000u, 100u, 100u, 60u, 2u) == RB_OK);
+    CHECK(rb_push(&bad, 1000u, 100u, 150u, 10u, 3u) == RB_BAD); /* overlap */
+    CHECK(rb_push(&bad, 1000u, 100u, 200u, 10u, 2u) == RB_BAD); /* non-increasing end */
+    CHECK(rb_push(&bad, 1000u, 100u, 200u, 50u, 3u) == RB_FULL); /* 60 + 50 > cap 100 */
+    CHECK(rb_push(&bad, 1000u, 100u, 160u, 40u, 3u) == RB_OK);   /* adjacent non-overlapping */
+    CHECK(bad.n == 2u && bad.used == 100u);
+    ReadBatch corrupt_b = {0};
+    corrupt_b.n = RB_MAX + 1u;
+    CHECK(rb_push(&corrupt_b, 1000u, 100u, 0u, 10u, 1u) == RB_BAD);
+
+    unsigned char src_b[32], dst_b[32];
+    for (size_t i = 0u; i < sizeof src_b; i++)
+        src_b[i] = (unsigned char)(i * 7u + 3u);
+    ReadSpan ok_sp = {8u, 12u, 1u};
+    CHECK(rb_copy_buf(src_b, sizeof src_b, &ok_sp, dst_b) == 0);
+    CHECK(memcmp(dst_b, src_b + 8, 12u) == 0);
+    ReadSpan oob_sp = {24u, 12u, 1u};
+    CHECK(rb_copy_buf(src_b, sizeof src_b, &oob_sp, dst_b) != 0);
+    ReadSpan z_sp = {0u, 0u, 1u};
+    CHECK(rb_copy_buf(src_b, sizeof src_b, &z_sp, dst_b) != 0);
+    CHECK(rb_copy_buf(NULL, sizeof src_b, &ok_sp, dst_b) != 0);
+    CHECK(rb_copy_buf(src_b, sizeof src_b, NULL, dst_b) != 0);
+    CHECK(rb_copy_buf(src_b, sizeof src_b, &ok_sp, NULL) != 0);
+    ReadSpan wrap_sp = {UINT64_MAX - 4u, 16u, 1u};
+    CHECK(rb_copy_buf(src_b, UINT64_MAX, &wrap_sp, dst_b) != 0);
+    ReadSpan huge_sp = {(uint64_t)SIZE_MAX, 8u, 1u};
+    CHECK(rb_copy_buf(src_b, UINT64_MAX, &huge_sp, dst_b) != 0);
+
+    /* 2. Build a 550,000-point WM (wm_bits=4 -> 20 chunks/level) for 10 noncontiguous spans! */
+    const uint64_t n = 550000u;
+    const uint64_t chk_span = (uint64_t)WM_CHUNK_LINES * WM_LINE_BITS; /* 28,672 */
+    uint16_t *bkt = malloc((size_t)n * sizeof *bkt);
+    CHECK(bkt != NULL);
+    FILE *spool = tmpfile();
+    FILE *wmf = tmpfile();
+    CHECK(spool != NULL && wmf != NULL);
+    for (uint64_t i = 0u; i < n; i++) {
+        uint16_t v = (uint16_t)((i * 13u + (i >> 7)) & 15u);
+        bkt[i] = v;
+        unsigned char le[2] = {(unsigned char)(v & 0xFFu), (unsigned char)(v >> 8)};
+        CHECK(fwrite(le, 1, 2, spool) == 2u);
+    }
+    CHECK(fflush(spool) == 0 && fseeko(spool, 0, SEEK_SET) == 0);
+    struct wm_params params = {.t_min = 1700000000,
+                               .t_max = 1700000000 + 15 * 60,
+                               .t_epoch = 1700000000,
+                               .t_step = 60u,
+                               .wm_bits = 4u,
+                               .max_bucket = 15u};
+    uint64_t wm_bytes = 0u;
+    uint32_t wm_crc = 0u;
+    CHECK(wm_write_section(wmf, spool, n, &params, NULL, 64u << 20, &wm_bytes, &wm_crc) == BUILD_OK);
+    fclose(spool);
+
+    size_t wm_sz = 0u;
+    unsigned char *wm_raw = slurp_file(wmf, &wm_sz);
+    CHECK(wm_raw != NULL && (uint64_t)wm_sz == wm_bytes);
+
+    /* 10 separated intervals landing in chunks 0,2,4,6,8,10,12,14,16,18..19 (last ends at sentinel n). */
+    struct wm_interval ivs[10];
+    uint64_t want[10] = {0};
+    for (size_t k = 0u; k < 10u; k++) {
+        uint64_t a = (uint64_t)(k * 2u) * chk_span + 100u;
+        uint64_t b = (k == 9u) ? n : (a + 500u);
+        ivs[k] = (struct wm_interval){a, b};
+        uint64_t cnt = 0u;
+        for (uint64_t p = a; p < b; p++) {
+            if (bkt[p] >= 3u && bkt[p] <= 11u)
+                cnt++;
+        }
+        want[k] = cnt;
+    }
+
+    struct blkcache *cache = blkcache_new(16u);
+    CHECK(cache != NULL);
+    struct wm_index *wm = NULL;
+    CHECK(wm_open(fileno(wmf), NULL, wm_bytes, n, 0u, wm_bytes, params.t_epoch, params.t_step, params.wm_bits,
+                  wm_crc, &wm) == TILEFILE_OK);
+    wm_set_cache(wm, cache, 101u);
+
+    /* 2a. Cold 10-span query: MUST trigger multi-span ReadBatch (RB_MAX=8 + remaining spans + tail)! */
+    struct wm_cursor *c = wm_cursor_new(wm);
+    CHECK(c != NULL);
+    uint64_t got[10] = {0};
+    wm_cursor_reset_stats(c);
+    CHECK(wm_range_count_many(c, ivs, 10u, 3u, 11u, got) == 0);
+    CHECK(memcmp(got, want, sizeof want) == 0);
+    CHECK(wm_cursor_multi_span_batches(c) >= 1u);
+    CHECK(wm_cursor_io_reads(c) >= 10u);
+
+    /* 2b. Warm repeat: 0 demand reads & 0 multi-span batches! */
+    wm_cursor_reset_stats(c);
+    memset(got, 0, sizeof got);
+    CHECK(wm_range_count_many(c, ivs, 10u, 3u, 11u, got) == 0);
+    CHECK(memcmp(got, want, sizeof want) == 0);
+    CHECK(wm_cursor_io_reads(c) == 0u);
+    CHECK(wm_cursor_multi_span_batches(c) == 0u);
+
+    /* 2c. Hit fence: purge, warm chunk 6 only, then query all 10 intervals -> splits batch around chunk 6! */
+    blkcache_purge(cache, 101u);
+    wm_cursor_free(c);
+    c = wm_cursor_new(wm);
+    CHECK(c != NULL);
+    uint64_t single_cnt = 0u;
+    CHECK(wm_range_count(c, ivs[3].a, ivs[3].b, 3u, 11u, &single_cnt) == 0);
+    CHECK(single_cnt == want[3]);
+    wm_cursor_reset_stats(c);
+    memset(got, 0, sizeof got);
+    CHECK(wm_range_count_many(c, ivs, 10u, 3u, 11u, got) == 0);
+    CHECK(memcmp(got, want, sizeof want) == 0);
+    CHECK(wm_cursor_multi_span_batches(c) >= 2u);
+
+    /* 2d. Epoch rotation on the SAME reused cursor with 16 MiB lvl_pin active!
+     *     Warm chunk 0 twice on epoch 101 so chunk 0 is pinned in c->lvl_pin[0][0], rotate
+     *     101 -> 102 WITHOUT freeing c, and assert a single-level [0, 7] query on chunk 0
+     *     MUST re-read from disk (io_reads == 1u, NOT 0u from stale lvl_pin)! */
+    {
+        uint64_t pin_cnt = 0u;
+        CHECK(wm_range_count(c, ivs[0].a, ivs[0].b, 0u, 7u, &pin_cnt) == 0);
+        CHECK(wm_range_count(c, ivs[0].a, ivs[0].b, 0u, 7u, &pin_cnt) == 0); /* hits cache -> pins lvl_pin[0][0] */
+        wm_set_dataset_id(wm, 102u);
+        wm_cursor_reset_stats(c);
+        CHECK(wm_range_count(c, ivs[0].a, ivs[0].b, 0u, 7u, &pin_cnt) == 0);
+        CHECK(wm_cursor_io_reads(c) == 1u);
+    }
+    wm_cursor_reset_stats(c);
+    memset(got, 0, sizeof got);
+    CHECK(wm_range_count_many(c, ivs, 10u, 3u, 11u, got) == 0);
+    CHECK(memcmp(got, want, sizeof want) == 0);
+    CHECK(wm_cursor_io_reads(c) >= 9u);
+    CHECK(wm_cursor_multi_span_batches(c) >= 1u);
+
+    /* Bypass cache mode on the SAME reused cursor MUST unpin lvl_pin, read from disk, and skip ReadBatch. */
+    wm_set_bypass_cache(wm, 1);
+    wm_cursor_reset_stats(c);
+    memset(got, 0, sizeof got);
+    CHECK(wm_range_count_many(c, ivs, 10u, 3u, 11u, got) == 0);
+    CHECK(memcmp(got, want, sizeof want) == 0);
+    CHECK(wm_cursor_io_reads(c) >= 10u);
+    CHECK(wm_cursor_multi_span_batches(c) == 0u);
+    wm_set_bypass_cache(wm, 0);
+
+    /* Stale error reset before NULL-arg validation in wm_range_count & wm_histogram_many:
+     * seed WM_E_ARG/WM_E_CORRUPT on a bad call first (tested via corrupt handle below too). */
+    CHECK(wm_range_count(c, 0u, 10u, 0u, 1u, NULL) != 0 && wm_cursor_error(c) == WM_E_ARG);
+    CHECK(wm_histogram_many(c, ivs, 1u, 1u, NULL) != 0 && wm_cursor_error(c) == WM_E_ARG);
+
+    wm_cursor_free(c);
+    wm_close(wm);
+
+    /* 2e. Buffer-mode multi-span ReadBatch parity! */
+    struct wm_index *wm_buf = NULL;
+    CHECK(wm_open(-1, wm_raw, wm_bytes, n, 0u, wm_bytes, params.t_epoch, params.t_step, params.wm_bits, wm_crc,
+                  &wm_buf) == TILEFILE_OK);
+    wm_set_cache(wm_buf, cache, 103u);
+    c = wm_cursor_new(wm_buf);
+    CHECK(c != NULL);
+    wm_cursor_reset_stats(c);
+    CHECK(wm_range_count_many(c, ivs, 10u, 3u, 11u, got) == 0);
+    CHECK(memcmp(got, want, sizeof want) == 0);
+    CHECK(wm_cursor_multi_span_batches(c) >= 1u);
+    wm_cursor_free(c);
+    wm_close(wm_buf);
+
+    /* 2f. Mid-batch CRC corruption (span 4 = chunk 8 of level 0): MUST fail closed & stop later reads! */
+    unsigned char *corrupt_raw = malloc(wm_sz);
+    CHECK(corrupt_raw != NULL);
+    memcpy(corrupt_raw, wm_raw, wm_sz);
+    uint64_t lpl = n / WM_LINE_BITS + 1u;
+    uint64_t cpl = (lpl + WM_CHUNK_LINES - 1u) / WM_CHUNK_LINES;
+    size_t chk8_off = WM_HEADER_SIZE + (size_t)(8u * WM_CHUNK_LINES * WM_LINE_BYTES);
+    corrupt_raw[chk8_off + 12u] ^= 0x55u;
+    CHECK(wm_open(-1, corrupt_raw, wm_bytes, n, 0u, wm_bytes, params.t_epoch, params.t_step, params.wm_bits, wm_crc,
+                  &wm_buf) == TILEFILE_OK);
+    wm_set_cache(wm_buf, cache, 104u);
+    c = wm_cursor_new(wm_buf);
+    CHECK(c != NULL);
+    wm_cursor_reset_stats(c);
+    CHECK(wm_range_count_many(c, ivs, 10u, 3u, 11u, got) != 0);
+    CHECK(wm_cursor_error(c) == WM_E_CORRUPT);
+    CHECK(wm_cursor_io_reads(c) == 5u); /* stopped right at span 4 (chunks 0,2,4,6,8); NEVER read 10,12,14! */
+    /* Reusing c after WM_E_CORRUPT with NULL out MUST reset c->err to WM_E_ARG (not stay WM_E_CORRUPT)! */
+    CHECK(wm_range_count(c, 0u, 10u, 0u, 1u, NULL) != 0 && wm_cursor_error(c) == WM_E_ARG);
+    CHECK(wm_range_count_many(c, ivs, 10u, 3u, 11u, got) != 0 && wm_cursor_error(c) == WM_E_CORRUPT);
+    CHECK(wm_histogram_many(c, ivs, 1u, 1u, NULL) != 0 && wm_cursor_error(c) == WM_E_ARG);
+    wm_cursor_free(c);
+    wm_close(wm_buf);
+
+    /* 2g. Mid-batch FORGED valid CRC with corrupted interior prefix1 on span 4 -> caught & stopped! */
+    memcpy(corrupt_raw, wm_raw, wm_sz);
+    uint64_t p1 = load_le64(corrupt_raw + chk8_off + WM_LINE_BYTES);
+    store_le64(corrupt_raw + chk8_off + WM_LINE_BYTES, p1 + 1u);
+    uint64_t crc_off = WM_HEADER_SIZE + (uint64_t)params.wm_bits * lpl * WM_LINE_BYTES;
+    uint32_t new_cc = crc32_all(corrupt_raw + chk8_off, WM_CHUNK_LINES * WM_LINE_BYTES);
+    store_le32(corrupt_raw + crc_off + 8u * 4u, new_cc);
+    uint32_t new_sec_crc = crc32_all(corrupt_raw, WM_HEADER_SIZE);
+    new_sec_crc = (uint32_t)crc32(new_sec_crc, corrupt_raw + crc_off, (uInt)((uint64_t)params.wm_bits * cpl * 6u));
+    CHECK(wm_open(-1, corrupt_raw, wm_bytes, n, 0u, wm_bytes, params.t_epoch, params.t_step, params.wm_bits,
+                  new_sec_crc, &wm_buf) == TILEFILE_OK);
+    wm_set_cache(wm_buf, cache, 105u);
+    c = wm_cursor_new(wm_buf);
+    CHECK(c != NULL);
+    wm_cursor_reset_stats(c);
+    CHECK(wm_range_count_many(c, ivs, 10u, 3u, 11u, got) != 0);
+    CHECK(wm_cursor_error(c) == WM_E_CORRUPT);
+    CHECK(wm_cursor_io_reads(c) == 5u);
+    wm_cursor_free(c);
+    wm_close(wm_buf);
+    free(corrupt_raw);
+    free(wm_raw);
+    fclose(wmf);
+    free(bkt);
+
+    /* 3. Byte-cap RB_FULL carry + carried hit fence (2,100,000 pts, wm_bits=2 -> 74 chunks/level):
+     *    span 0 covers 50 chunks (200 KiB), gap 2 chunks, span 1 covers 20 chunks (80 KiB -> 280 KiB > 256 KiB)! */
+    const uint64_t n2 = 2100000u;
+    FILE *spool2 = tmpfile();
+    FILE *wmf2 = tmpfile();
+    CHECK(spool2 != NULL && wmf2 != NULL);
+    unsigned char blk[4096];
+    uint64_t written = 0u;
+    while (written < n2) {
+        size_t take = (n2 - written) > 2048u ? 2048u : (size_t)(n2 - written);
+        for (size_t i = 0u; i < take; i++) {
+            uint16_t v = (uint16_t)(((written + i) * 3u + ((written + i) >> 5)) & 3u);
+            blk[2u * i] = (unsigned char)v;
+            blk[2u * i + 1u] = 0u;
+        }
+        CHECK(fwrite(blk, 1, take * 2u, spool2) == take * 2u);
+        written += take;
+    }
+    CHECK(fflush(spool2) == 0 && fseeko(spool2, 0, SEEK_SET) == 0);
+    struct wm_params p2 = {.t_min = 1700000000,
+                           .t_max = 1700000000 + 3 * 60,
+                           .t_epoch = 1700000000,
+                           .t_step = 60u,
+                           .wm_bits = 2u,
+                           .max_bucket = 3u};
+    uint64_t wm2_bytes = 0u;
+    uint32_t wm2_crc = 0u;
+    CHECK(wm_write_section(wmf2, spool2, n2, &p2, NULL, 64u << 20, &wm2_bytes, &wm2_crc) == BUILD_OK);
+    fclose(spool2);
+
+    struct wm_index *wm2 = NULL;
+    CHECK(wm_open(fileno(wmf2), NULL, wm2_bytes, n2, 0u, wm2_bytes, p2.t_epoch, p2.t_step, p2.wm_bits, wm2_crc,
+                  &wm2) == TILEFILE_OK);
+    /* Build 71 intervals whose endpoints span nearly full chunks so consecutive chunks stay within
+     * WM_GAP_LINES (<= 8 lines): chunks 0..49 coalesce into ONE 200 KiB span, gap of 2 chunks (50..51),
+     * chunks 52..71 coalesce into ONE 80 KiB span (200 + 80 = 280 KiB > 256 KiB WM_IO_MAX -> RB_FULL
+     * byte-cap carry!), followed by pre-warmed chunk 72 (so the carried span ALSO carries a hit fence!). */
+    struct wm_interval iv2[71];
+    size_t m2 = 0u;
+    for (uint64_t ch = 0u; ch < 50u; ch++)
+        iv2[m2++] = (struct wm_interval){ch * chk_span + 10u, (ch + 1u) * chk_span - 10u};
+    for (uint64_t ch = 52u; ch < 72u; ch++)
+        iv2[m2++] = (struct wm_interval){ch * chk_span + 10u, (ch + 1u) * chk_span - 10u};
+    iv2[m2++] = (struct wm_interval){72u * chk_span + 10u, 72u * chk_span + 200u};
+    CHECK(m2 == 71u);
+
+    uint64_t ref2[71] = {0}, got2[71] = {0};
+    struct wm_cursor *c2 = wm_cursor_new(wm2);
+    CHECK(c2 != NULL);
+    /* Oracle via uncached path: [0, 1] on wm_bits=2 touches level 0 ONLY (exact 2-read proof!) */
+    CHECK(wm_range_count_many(c2, iv2, m2, 0u, 1u, ref2) == 0);
+    /* Cached path: pre-warm chunk 72 so the carried 80 KiB span ALSO carries a hit fence! */
+    wm_set_cache(wm2, cache, 106u);
+    uint64_t w72 = 0u;
+    CHECK(wm_range_count(c2, iv2[70].a, iv2[70].b, 0u, 1u, &w72) == 0);
+    CHECK(w72 == ref2[70]);
+    wm_cursor_reset_stats(c2);
+    CHECK(wm_range_count_many(c2, iv2, m2, 0u, 1u, got2) == 0);
+    CHECK(memcmp(got2, ref2, sizeof ref2) == 0);
+    /* Exact non-vacuity proof: 200 KiB + 80 KiB > 256 KiB triggers 1 byte-cap carry AND
+     * level 0 issues EXACTLY 2 demand reads (chunks 0..49 and 52..71; chunk 72 served from cache)! */
+    CHECK(wm_cursor_byte_cap_carries(c2) == 1u);
+    CHECK(wm_cursor_io_reads(c2) == 2u);
+    /* Also cross-check full 2-level dual-path [1, 2] against uncached oracle! */
+    wm_set_cache(wm2, NULL, 106u);
+    CHECK(wm_range_count_many(c2, iv2, m2, 1u, 2u, ref2) == 0);
+    wm_set_cache(wm2, cache, 107u);
+    CHECK(wm_range_count_many(c2, iv2, m2, 1u, 2u, got2) == 0);
+    CHECK(memcmp(got2, ref2, sizeof ref2) == 0);
+
+    wm_cursor_free(c2);
+    wm_close(wm2);
+    fclose(wmf2);
+    blkcache_free(cache);
+}
+
 const struct check_case wm_cases[] = {
     {"wm_popcount_dispatch_matches_scalar_swar",
      "broken x86-64 popcnt dispatch, wrong SWAR bitmask, untested software fallback, unsafe error sanitization, or first-use pthread_once data race across threads (step 24)",
@@ -3655,5 +3966,8 @@ const struct check_case wm_cases[] = {
     {"area_histogram_matches_oracle_trims_bins_flushes_batches_and_is_thread_safe",
      "wrong bin trimming past max_bucket, sum(counts) != /count, multi-batch edge-leaf flush loss, untimed/bad-bins acceptance, corrupt WM bypass, or TSan cursor race in area_histogram_checked (step 28)",
      area_histogram_matches_oracle_trims_bins_flushes_batches_and_is_thread_safe},
+    {"wm_read_batch_spans_carry_hit_fence_generation_and_corrupt",
+     "ReadBatch rb_push/rb_copy_buf overflow or overlap bug, scalar fallback skipping multi-span ReadBatch, broken 9th-run or byte-cap carry across WM_IO_MAX, wrong hit-fence handling, stale cache epoch after rotation, or mid-batch CRC/prefix1 corruption failing to halt remaining demand reads (step 35)",
+     wm_read_batch_spans_carry_hit_fence_generation_and_corrupt},
 };
 const size_t wm_cases_count = sizeof wm_cases / sizeof wm_cases[0];

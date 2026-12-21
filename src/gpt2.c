@@ -19,6 +19,7 @@
 
 #include "cache.h"
 #include "geo.h"
+#include "read_batch.h"
 #include "sys.h"
 
 #define GPT2_CRC_CHUNK (16u * 1024u * 1024u)
@@ -1269,6 +1270,13 @@ static int gpt2_read_source(const struct gpt2_file *g, unsigned char *dst, size_
         return -1;
     }
     if (g->buf != NULL) {
+        if (off > (uint64_t)SIZE_MAX || (uint64_t)len > (uint64_t)SIZE_MAX - off) {
+            if (err != NULL && err->code == GPT2_OK) {
+                *err = (struct gpt2_error){GPT2_E_CORRUPT, 0, what, where};
+                tilefile_record_error("gpt2", what, where, 1, 0);
+            }
+            return -1;
+        }
         memcpy(dst, g->buf + (size_t)off, len);
         return 0;
     }
@@ -2390,14 +2398,19 @@ static unsigned pick_lru_slot(const struct gpt2_cursor *c)
     return victim;
 }
 
-static struct blkcache_key sb_cache_key(const struct gpt2_file *g, uint64_t b)
+static struct blkcache_key sb_cache_key_id(uint64_t dataset_id, uint64_t b)
 {
     return (struct blkcache_key){
-        .dataset_id = atomic_load_explicit(&g->dataset_id, memory_order_acquire),
+        .dataset_id = dataset_id,
         .chunk_id = b,
         .section = BLKCACHE_GPT2_SB,
         .level = 0u,
     };
+}
+
+static struct blkcache_key sb_cache_key(const struct gpt2_file *g, uint64_t b)
+{
+    return sb_cache_key_id(atomic_load_explicit(&g->dataset_id, memory_order_acquire), b);
 }
 
 static struct blkcache_key pyr_cache_key(const struct gpt2_file *g, size_t pe_idx)
@@ -3090,6 +3103,7 @@ int gpt2_tile_counts(struct gpt2_cursor *c, unsigned zoom, uint32_t x, uint32_t 
     uint64_t total = 0;
     struct blkcache *cache = gpt2_active_cache(g);
     if (cache != NULL) {
+        uint64_t snap_ds_id = atomic_load_explicit(&g->dataset_id, memory_order_acquire);
         struct blkcache_entry *prefetched = NULL;
         uint64_t prefetched_b = UINT64_MAX;
         uint64_t b = s_lo;
@@ -3099,8 +3113,9 @@ int gpt2_tile_counts(struct gpt2_cursor *c, unsigned zoom, uint32_t x, uint32_t 
                 ent = prefetched;
                 prefetched = NULL;
                 prefetched_b = UINT64_MAX;
-            } else {
-                ent = blkcache_get(cache, sb_cache_key(g, b));
+            } else if (gpt2_active_cache(g) == cache &&
+                       atomic_load_explicit(&g->dataset_id, memory_order_acquire) == snap_ds_id) {
+                ent = blkcache_get(cache, sb_cache_key_id(snap_ds_id, b));
             }
             if (ent != NULL) {
                 size_t want_clen = (size_t)(g->block_offs[b + 1u] - g->block_offs[b]);
@@ -3162,25 +3177,34 @@ int gpt2_tile_counts(struct gpt2_cursor *c, unsigned zoom, uint32_t x, uint32_t 
             }
             uint64_t batch_off = g->block_offs[b];
             uint64_t b_end = b + 1u;
-            while (b_end <= s_hi && g->block_offs[b_end + 1u] - batch_off <= c->io_cap) {
-                struct blkcache_entry *probe = blkcache_get(cache, sb_cache_key(g, b_end));
-                if (probe != NULL) {
-                    blkcache_release(prefetched);
-                    prefetched = probe;
-                    prefetched_b = b_end;
-                    break;
+            while (b_end <= s_hi && b_end - b < (uint64_t)UINT32_MAX &&
+                   g->block_offs[b_end + 1u] - batch_off <= c->io_cap) {
+                if (gpt2_active_cache(g) == cache &&
+                    atomic_load_explicit(&g->dataset_id, memory_order_acquire) == snap_ds_id) {
+                    struct blkcache_entry *probe = blkcache_get(cache, sb_cache_key_id(snap_ds_id, b_end));
+                    if (probe != NULL) {
+                        blkcache_release(prefetched);
+                        prefetched = probe;
+                        prefetched_b = b_end;
+                        break;
+                    }
                 }
                 b_end++;
             }
+            ReadBatch rb = {0};
             uint64_t batch_len = g->block_offs[b_end] - batch_off;
-            if (batch_len == 0u || batch_len > c->io_cap) {
+            if (
+#if SIZE_MAX > UINT32_MAX
+                c->io_cap > (size_t)UINT32_MAX ||
+#endif
+                rb_push(&rb, g->file_size, (uint32_t)c->io_cap, batch_off, batch_len, (uint32_t)(b_end - b)) !=
+                    RB_OK) {
                 blkcache_release(prefetched);
                 memset(counts, 0, GPT2_TILE_PIXELS * sizeof counts[0]);
                 cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock batch length invalid", b);
                 return -1;
             }
-            if (gpt2_read_source(g, c->io, (size_t)batch_len, batch_off, &c->err, b,
-                                 "sparse tile read failed") != 0) {
+            if (gpt2_read_source(g, c->io, rb.v[0].len, rb.v[0].off, &c->err, b, "sparse tile read failed") != 0) {
                 blkcache_release(prefetched);
                 memset(counts, 0, GPT2_TILE_PIXELS * sizeof counts[0]);
                 return -1;
@@ -3205,10 +3229,13 @@ int gpt2_tile_counts(struct gpt2_cursor *c, unsigned zoom, uint32_t x, uint32_t 
                     return -1;
                 }
                 int admitted = 0;
-                struct blkcache_entry *ce = blkcache_alloc((size_t)clen);
-                if (ce != NULL) {
-                    memcpy(blkcache_data_mut(ce), raw_k, (size_t)clen);
-                    (void)blkcache_put(cache, sb_cache_key(g, k), ce, 0, &admitted);
+                if (gpt2_active_cache(g) == cache &&
+                    atomic_load_explicit(&g->dataset_id, memory_order_acquire) == snap_ds_id) {
+                    struct blkcache_entry *ce = blkcache_alloc((size_t)clen);
+                    if (ce != NULL) {
+                        memcpy(blkcache_data_mut(ce), raw_k, (size_t)clen);
+                        (void)blkcache_put(cache, sb_cache_key_id(snap_ds_id, k), ce, 0, &admitted);
+                    }
                 }
                 if (admitted) {
                     uint64_t s_off = g->block_offs[k];
@@ -3251,15 +3278,21 @@ int gpt2_tile_counts(struct gpt2_cursor *c, unsigned zoom, uint32_t x, uint32_t 
         while (b <= s_hi) {
             uint64_t batch_off = g->block_offs[b];
             uint64_t b_end = b + 1u;
-            while (b_end <= s_hi && g->block_offs[b_end + 1u] - batch_off <= c->io_cap)
+            while (b_end <= s_hi && b_end - b < (uint64_t)UINT32_MAX &&
+                   g->block_offs[b_end + 1u] - batch_off <= c->io_cap)
                 b_end++;
+            ReadBatch rb = {0};
             uint64_t batch_len = g->block_offs[b_end] - batch_off;
-            if (batch_len == 0 || batch_len > c->io_cap) {
+            if (
+#if SIZE_MAX > UINT32_MAX
+                c->io_cap > (size_t)UINT32_MAX ||
+#endif
+                rb_push(&rb, g->file_size, (uint32_t)c->io_cap, batch_off, batch_len, (uint32_t)(b_end - b)) !=
+                    RB_OK) {
                 cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock batch length invalid", b);
                 return -1;
             }
-            if (gpt2_read_source(g, c->io, (size_t)batch_len, batch_off, &c->err, b,
-                                 "sparse tile read failed") != 0)
+            if (gpt2_read_source(g, c->io, rb.v[0].len, rb.v[0].off, &c->err, b, "sparse tile read failed") != 0)
                 return -1;
             tilefile_explain_inc_chunk_reads(1u);
 

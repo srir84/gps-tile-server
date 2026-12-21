@@ -1,0 +1,72 @@
+{
+  "experiment": "step35_read_batch_abc_nyc_668m_4gib_swap0",
+  "dataset": "nyc-taxi-timed (668,475,278 pts, 3.0 GiB .gpt2, cache=64 MiB)",
+  "methodology": "cold_* runs one verified evict_check full-file eviction followed by 120 distinct cold_sample queries on a shared 64 MiB server (post-eviction cold-start sequence, not per-query isolated eviction); warm_* runs 600 queries after controls + 1 full warm pass. Physical-cold per-query verification is deferred to bare-metal Linux NVMe/EBS gp3 in Step 39.",
+  "mismatches": 0,
+  "decision": "Ship Sans-I/O ReadBatch active by default (-5.6% post-eviction sequence p50, +0.6% warm p50 flat); keep POSIX_FADV_WILLNEED behind -DGPSTILES_ENABLE_WILLNEED until bare-metal Linux NVMe/EBS gp3 Step 39 proof because default WILLNEED caused +11.5% warm OS-page-cache syscall overhead in Docker Desktop.",
+  "runs": [
+    {
+      "label": "base_21a98f0",
+      "cold_agg_p50_ms": 20.188,
+      "warm_agg_p50_ms": 9.3,
+      "cold": {
+        "city_1d": {"n": 20, "p50": 44.489, "p95": 71.989},
+        "city_1h": {"n": 20, "p50": 29.236, "p95": 53.947},
+        "local_1d": {"n": 20, "p50": 18.203, "p95": 29.809},
+        "local_1h": {"n": 20, "p50": 16.992, "p95": 29.623},
+        "wide_1d": {"n": 20, "p50": 18.007, "p95": 63.486},
+        "wide_1h": {"n": 20, "p50": 7.691, "p95": 23.222}
+      },
+      "warm": {
+        "city_1d": {"n": 100, "p50": 16.777, "p95": 28.931},
+        "city_1h": {"n": 100, "p50": 16.221, "p95": 27.775},
+        "local_1d": {"n": 100, "p50": 8.342, "p95": 15.82},
+        "local_1h": {"n": 100, "p50": 7.925, "p95": 14.96},
+        "wide_1d": {"n": 100, "p50": 3.769, "p95": 17.115},
+        "wide_1h": {"n": 100, "p50": 4.33, "p95": 15.213}
+      }
+    },
+    {
+      "label": "read_batch_default",
+      "cold_agg_p50_ms": 19.066,
+      "warm_agg_p50_ms": 9.355,
+      "cold": {
+        "city_1d": {"n": 20, "p50": 41.83, "p95": 67.791},
+        "city_1h": {"n": 20, "p50": 28.132, "p95": 54.367},
+        "local_1d": {"n": 20, "p50": 15.372, "p95": 29.327},
+        "local_1h": {"n": 20, "p50": 14.692, "p95": 26.516},
+        "wide_1d": {"n": 20, "p50": 14.384, "p95": 65.485},
+        "wide_1h": {"n": 20, "p50": 5.762, "p95": 24.486}
+      },
+      "warm": {
+        "city_1d": {"n": 100, "p50": 16.562, "p95": 28.436},
+        "city_1h": {"n": 100, "p50": 15.704, "p95": 26.975},
+        "local_1d": {"n": 100, "p50": 8.095, "p95": 15.352},
+        "local_1h": {"n": 100, "p50": 8.411, "p95": 16.067},
+        "wide_1d": {"n": 100, "p50": 3.731, "p95": 16.823},
+        "wide_1h": {"n": 100, "p50": 4.004, "p95": 14.786}
+      }
+    },
+    {
+      "label": "read_batch_willneed_optin",
+      "cold_agg_p50_ms": 18.965,
+      "warm_agg_p50_ms": 10.369,
+      "cold": {
+        "city_1d": {"n": 20, "p50": 43.249, "p95": 62.8},
+        "city_1h": {"n": 20, "p50": 28.844, "p95": 50.508},
+        "local_1d": {"n": 20, "p50": 16.184, "p95": 28.961},
+        "local_1h": {"n": 20, "p50": 14.449, "p95": 25.018},
+        "wide_1d": {"n": 20, "p50": 15.123, "p95": 63.52},
+        "wide_1h": {"n": 20, "p50": 5.886, "p95": 21.948}
+      },
+      "warm": {
+        "city_1d": {"n": 100, "p50": 18.511, "p95": 32.646},
+        "city_1h": {"n": 100, "p50": 17.586, "p95": 29.922},
+        "local_1d": {"n": 100, "p50": 9.23, "p95": 17.858},
+        "local_1h": {"n": 100, "p50": 8.612, "p95": 16.068},
+        "wide_1d": {"n": 100, "p50": 3.904, "p95": 17.046},
+        "wide_1h": {"n": 100, "p50": 4.818, "p95": 16.617}
+      }
+    }
+  ]
+}

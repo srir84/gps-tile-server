@@ -129,6 +129,8 @@ int wm_cursor_is_aligned(const struct wm_cursor *c);
 void wm_cursor_reset_stats(struct wm_cursor *c);
 uint64_t wm_cursor_io_reads(const struct wm_cursor *c);
 uint64_t wm_cursor_level_regressions(const struct wm_cursor *c);
+uint64_t wm_cursor_multi_span_batches(const struct wm_cursor *c);
+uint64_t wm_cursor_byte_cap_carries(const struct wm_cursor *c);
 
 /* Exact count of positions j in [a, b) with lo <= bucket[j] <= hi. Returns 0 or -1 on error. */
 int wm_range_count(struct wm_cursor *c, uint64_t a, uint64_t b, uint32_t lo, uint32_t hi, uint64_t *out);

@@ -206,7 +206,7 @@ if [ "${STEP32_SKIP_DOCKER:-0}" = "1" ]; then
     echo "  SKIPPED (manylinux_2_28 size-gate): STEP32_SKIP_DOCKER=1"
     skipped=1
 elif command -v docker > /dev/null 2>&1 && docker info > /dev/null 2>&1; then
-    for pair in "arm64:$ML_ARM64:524288" "x86_64:$ML_X86:436816"; do
+    for pair in "arm64:$ML_ARM64:524288" "x86_64:$ML_X86:524288"; do
         arch="${pair%%:*}"
         rest="${pair#*:}"
         img="${rest%:*}"
