@@ -196,12 +196,12 @@ static void countswire_decode_rejects_all_invalid_wire_cases(void)
     w = make_custom_wire(0u, 0u, 0u, 0u, 0u, 0, 0, 2u, 1u, two_b, 2u, two_b, 2u, &wlen);
     CHECK(w != NULL && counts_wire_decode(w, wlen, &hdr, NULL) == -1);
     free(w);
-    w = make_custom_wire(1u, 0u, 0u, 0u, 0u, 0, 0, 0u, 0u, empty_tok, COUNTSWIRE_MAX_RAW + 1u, empty_tok, 3u, &wlen);
+    w = make_custom_wire(1u, 0u, 0u, 0u, 0u, 0, 0, 0u, 0u, NULL, COUNTSWIRE_MAX_RAW + 1u, empty_tok, 3u, &wlen);
     CHECK(w != NULL && counts_wire_decode(w, wlen, &hdr, NULL) == -1);
     free(w);
     unsigned char *big_body = calloc(1u, COUNTSWIRE_MAX_BODY + 1u);
     CHECK(big_body != NULL);
-    w = make_custom_wire(1u, 0u, 0u, 0u, 0u, 0, 0, 0u, 0u, empty_tok, 65u, big_body, COUNTSWIRE_MAX_BODY + 1u, &wlen);
+    w = make_custom_wire(1u, 0u, 0u, 0u, 0u, 0, 0, 0u, 0u, NULL, 65u, big_body, COUNTSWIRE_MAX_BODY + 1u, &wlen);
     free(big_body);
     CHECK(w != NULL && counts_wire_decode(w, wlen, &hdr, NULL) == -1);
     free(w);

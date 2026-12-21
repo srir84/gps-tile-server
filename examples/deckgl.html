@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>gpstiles + deck.gl — TileLayer + Compressed .counts Tiles, Zero-Refetch Recolor &amp; Share</title>
+  <style>
+    html, body { margin: 0; height: 100%; background: #0d1117; color: #e6edf3; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    #app { display: flex; flex-direction: column; height: 100%; }
+    header { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 10px 14px; background: #161b22; border-bottom: 1px solid #30363d; font-size: 13px; }
+    header strong { font-size: 14px; color: #7ee787; }
+    select, button { background: #21262d; color: #e6edf3; border: 1px solid #30363d; border-radius: 6px; padding: 4px 10px; font-size: 13px; cursor: pointer; }
+    button.active { background: #238636; border-color: #2ea043; }
+    #stats { margin-left: auto; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12px; color: #8b949e; }
+    #deck-wrap { position: relative; flex: 1; }
+    #deck-container, #fallback-canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+    #hover-pill { position: absolute; left: 12px; bottom: 12px; z-index: 10; background: rgba(13,17,23,0.9); border: 1px solid #30363d; border-radius: 6px; padding: 6px 10px; font-family: ui-monospace, monospace; font-size: 12px; pointer-events: none; }
+  </style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <strong>gpstiles + deck.gl</strong>
+    <label>Palette:
+      <select id="palette">
+        <option value="heat" selected>Heat</option>
+        <option value="ice">Ice</option>
+        <option value="viridis">Viridis</option>
+      </select>
+    </label>
+    <button id="mode-single" class="active" type="button">Single Dataset</button>
+    <button id="mode-share" type="button" disabled>2-Dataset Share (A vs B)</button>
+    <span id="stats">loading TileJSON...</span>
+  </header>
+  <div id="deck-wrap">
+    <div id="deck-container"></div>
+    <canvas id="fallback-canvas" width="512" height="512" style="display:none;object-fit:contain;background:#0d1117;"></canvas>
+    <div id="hover-pill">Hover map for zero-HTTP exact cell count</div>
+  </div>
+</div>
+
+<script src="./gpstiles-counts.js"></script>
+<script>
+(async function () {
+  "use strict";
+  const DECK_JS = "https://unpkg.com/deck.gl@9.0.34/dist.min.js";
+  const DECK_JS_SRI = "sha384-Gl4Hi4KoUnWtMGNMdTSB9P+T+IuQprpsyVqmkgZZxFXEnG+O5YG131uFebxkeco0";
+
+  const params = new URLSearchParams(location.search);
+  const API = GpstilesCounts.validateHttpUrl(params.get("api") || "http://127.0.0.1:8080", "api").replace(/\/+$/, "");
+  const cache = new GpstilesCounts.CountsTileCache();
+
+  if (params.get("offline") !== "1") {
+    await new Promise((resolve) => {
+      const s = document.createElement("script");
+      s.src = DECK_JS;
+      s.integrity = DECK_JS_SRI;
+      s.crossOrigin = "anonymous";
+      s.onload = resolve;
+      s.onerror = resolve;
+      document.head.appendChild(s);
+    });
+  }
+
+  const dsList = (await (await fetch(`${API}/api/datasets`)).json()).datasets;
+  const dsA = params.get("dataset") || (dsList[0] && dsList[0].id);
+  const dsB = params.get("compare") || (dsList[1] && dsList[1].id) || null;
+  if (!dsA) throw new Error("No datasets served by " + API);
+
+  const tjA = await (await fetch(`${API}/api/datasets/${encodeURIComponent(dsA)}/tilejson.json`)).json();
+  const tjB = dsB ? await (await fetch(`${API}/api/datasets/${encodeURIComponent(dsB)}/tilejson.json`)).json() : null;
+  const countsTplA = GpstilesCounts.validateTileTemplate(tjA.gpstiles.counts, "tilejson.gpstiles.counts", `${API}/`);
+  const countsTplB = tjB ? GpstilesCounts.validateTileTemplate(tjB.gpstiles.counts, "tilejson.gpstiles.counts", `${API}/`) : null;
+
+  let palette = "heat";
+  let mode = "single";
+  let currentZoom = Math.min(4, tjA.center[2] || 0);
+  // Decoded grids live exclusively inside bounded LRU `cache` (no duplicate unbounded Map!).
+  let renderedNonEmptyPixels = 0;
+  let lastRenderedZoom = 0;
+  let datasetBLoaded = false;
+
+  const palSel = document.getElementById("palette");
+  const btnSingle = document.getElementById("mode-single");
+  const btnShare = document.getElementById("mode-share");
+  const statsEl = document.getElementById("stats");
+  const hoverEl = document.getElementById("hover-pill");
+  if (tjB) btnShare.disabled = false;
+
+  function tileUrl(tpl, z, x, y) {
+    return tpl.replace("{z}", z).replace("{x}", x).replace("{y}", y);
+  }
+
+  function updateStats() {
+    statsEl.textContent =
+      `dataset=${dsA}${mode === "share" && dsB ? `+${dsB}` : ""} palette=${palette} ` +
+      `fetches=${cache.networkFetches} cache_hits=${cache.cacheHits}`;
+  }
+
+  function syncModeButtons() {
+    btnSingle.classList.toggle("active", mode === "single");
+    btnShare.classList.toggle("active", mode === "share");
+  }
+
+  // Lazy-fetch dataset B only when share mode is active (avoids 2x HTTP calls in single mode!).
+  async function loadTileData(z, x, y, signal) {
+    const tileA = await cache.fetch(tileUrl(countsTplA, z, x, y), signal);
+    const tileB = (mode === "share" && countsTplB) ? await cache.fetch(tileUrl(countsTplB, z, x, y), signal) : null;
+    lastRenderedZoom = z;
+    if (tileB !== null) datasetBLoaded = true;
+    updateStats();
+    return { z, x, y, tileA, tileB };
+  }
+
+  function colorizeTileData(data) {
+    const maxA = (tjA.gpstiles.max_pixel_count && tjA.gpstiles.max_pixel_count[data.z]) || Number(data.tileA.maxCell) || 1;
+    let img;
+    if (mode === "share" && data.tileB) {
+      const maxB = (tjB.gpstiles.max_pixel_count && tjB.gpstiles.max_pixel_count[data.z]) || Number(data.tileB.maxCell) || 1;
+      img = GpstilesCounts.composeShare(data.tileA.grid, data.tileB.grid, Math.max(maxA, maxB));
+    } else {
+      img = GpstilesCounts.colorizeCounts(data.tileA.grid, palette, maxA);
+    }
+    const lit = GpstilesCounts.countNonEmptyPixels(img);
+    if (lit > renderedNonEmptyPixels) renderedNonEmptyPixels = lit;
+    return img;
+  }
+
+  function lookupHoverAtZoom(lon, lat, z) {
+    if (!Number.isFinite(lon) || !Number.isFinite(lat)) return null;
+    const n = Math.pow(2, z);
+    const normLon = lon === 180 ? -180 : lon;
+    const fx = ((normLon + 180) / 360) * n;
+    const clampedLat = Math.max(-85.05112877980659, Math.min(85.05112877980659, lat));
+    const rad = clampedLat * Math.PI / 180;
+    const fy = (1 - Math.asinh(Math.tan(rad)) / Math.PI) / 2 * n;
+    const tx = Math.max(0, Math.min(n - 1, Math.floor(fx)));
+    const ty = Math.max(0, Math.min(n - 1, Math.floor(fy)));
+    const px = Math.max(0, Math.min(255, Math.floor((fx - tx) * 256)));
+    const py = Math.max(0, Math.min(255, Math.floor((fy - ty) * 256)));
+    const tileA = cache.peek(tileUrl(countsTplA, z, tx, ty));
+    if (!tileA) return null;
+    const tileB = (mode === "share" && countsTplB) ? cache.peek(tileUrl(countsTplB, z, tx, ty)) : null;
+    const idx = py * 256 + px;
+    return {
+      z, tx, ty, px, py,
+      countA: tileA.grid[idx].toString(),
+      countB: tileB ? tileB.grid[idx].toString() : null,
+    };
+  }
+
+  // deck.gl TileLayer with tileSize=256 (vs 512 base) loads tile zoom ceil(viewZoom + 1) / round(viewZoom + 1);
+  // check the exact loaded tile zoom first so hover always matches the visible 256px tile!
+  function lookupHoverCount(lon, lat, viewZoom) {
+    const ideal = Math.max(0, Math.min(18, Math.round(viewZoom + 1)));
+    const first = (lastRenderedZoom >= 0 && lastRenderedZoom <= 18 && Math.abs(lastRenderedZoom - ideal) <= 1)
+      ? lastRenderedZoom : ideal;
+    const hit0 = lookupHoverAtZoom(lon, lat, first);
+    if (hit0) return hit0;
+    const hit1 = first !== ideal ? lookupHoverAtZoom(lon, lat, ideal) : null;
+    if (hit1) return hit1;
+    for (let d = 1; d <= 18; d++) {
+      if (ideal - d >= 0) {
+        const h1 = lookupHoverAtZoom(lon, lat, ideal - d);
+        if (h1) return h1;
+      }
+      if (ideal + d <= 18) {
+        const h2 = lookupHoverAtZoom(lon, lat, ideal + d);
+        if (h2) return h2;
+      }
+    }
+    return null;
+  }
+
+  let deckgl = null;
+  let activeRenderer = "canvas-fallback";
+  const fallbackCanvas = document.getElementById("fallback-canvas");
+
+  async function renderFallback() {
+    renderedNonEmptyPixels = 0;
+    const data = await loadTileData(0, 0, 0);
+    const img = colorizeTileData(data);
+    const tmp = document.createElement("canvas");
+    tmp.width = 256; tmp.height = 256;
+    tmp.getContext("2d").putImageData(img, 0, 0);
+    const ctx = fallbackCanvas.getContext("2d");
+    ctx.clearRect(0, 0, 512, 512);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(tmp, 0, 0, 512, 512);
+    const painted = ctx.getImageData(0, 0, 512, 512);
+    renderedNonEmptyPixels = GpstilesCounts.countNonEmptyPixels(painted);
+    updateStats();
+  }
+
+  function buildDeckLayer() {
+    return new deck.TileLayer({
+      id: "gpstiles-counts-layer",
+      minZoom: 0,
+      maxZoom: 18,
+      tileSize: 256,
+      getTileData: ({ index: { x, y, z }, signal }) => loadTileData(z, x, y, signal),
+      renderSubLayers: (props) => {
+        const { data, tile } = props;
+        if (!data) return null;
+        const { west, south, east, north } = tile.bbox;
+        return new deck.BitmapLayer(props, {
+          data: null,
+          image: colorizeTileData(data),
+          bounds: [west, south, east, north],
+          textureParameters: { minFilter: "nearest", magFilter: "nearest" },
+        });
+      },
+      // Switching palette re-runs renderSubLayers on cached tile.data with ZERO HTTP refetches;
+      // switching to share mode triggers getTileData to lazily fetch dataset B (hitting cache for dataset A)!
+      updateTriggers: { getTileData: [mode], renderSubLayers: [palette, mode] },
+    });
+  }
+
+  async function recolor() {
+    renderedNonEmptyPixels = 0;
+    if (deckgl) {
+      deckgl.setProps({ layers: [buildDeckLayer()] });
+      await new Promise((r) => setTimeout(r, 150));
+      updateStats();
+    } else {
+      await renderFallback();
+    }
+  }
+
+  const useDeck = typeof window.deck !== "undefined" && params.get("offline") !== "1";
+  if (useDeck) {
+    try {
+      deckgl = new deck.Deck({
+        parent: document.getElementById("deck-container"),
+        initialViewState: {
+          longitude: tjA.center[0],
+          latitude: tjA.center[1],
+          zoom: currentZoom,
+        },
+        controller: true,
+        onViewStateChange: ({ viewState }) => { currentZoom = viewState.zoom; },
+        layers: [buildDeckLayer()],
+        onHover: (info) => {
+          if (!info.coordinate) return;
+          const hit = lookupHoverCount(info.coordinate[0], info.coordinate[1], currentZoom);
+          if (hit) {
+            hoverEl.textContent = hit.countB !== null
+              ? `z${hit.z}/${hit.tx}/${hit.ty} px(${hit.px},${hit.py}): ${dsA}=${hit.countA} ${dsB}=${hit.countB} (0 HTTP calls)`
+              : `z${hit.z}/${hit.tx}/${hit.ty} px(${hit.px},${hit.py}): ${hit.countA} pts (0 HTTP calls)`;
+          }
+        },
+      });
+      await new Promise((r) => setTimeout(r, 500));
+      activeRenderer = "deckgl";
+    } catch (_) {
+      deckgl = null;
+    }
+  }
+
+  if (!deckgl) {
+    document.getElementById("deck-container").style.display = "none";
+    fallbackCanvas.style.display = "block";
+    await renderFallback();
+    fallbackCanvas.addEventListener("mousemove", (e) => {
+      const r = fallbackCanvas.getBoundingClientRect();
+      const px = Math.max(0, Math.min(255, Math.floor(((e.clientX - r.left) / r.width) * 256)));
+      const py = Math.max(0, Math.min(255, Math.floor(((e.clientY - r.top) / r.height) * 256)));
+      const tileA = cache.peek(tileUrl(countsTplA, 0, 0, 0));
+      if (tileA) {
+        hoverEl.textContent = `z0/0/0 px(${px},${py}): ${tileA.grid[py * 256 + px].toString()} pts (0 HTTP calls)`;
+      }
+    });
+  }
+
+  palSel.addEventListener("change", async () => {
+    if (!GpstilesCounts.RAMPS[palSel.value]) return;
+    palette = palSel.value;
+    await recolor();
+  });
+  btnSingle.addEventListener("click", async () => {
+    mode = "single";
+    syncModeButtons();
+    await recolor();
+  });
+  btnShare.addEventListener("click", async () => {
+    if (!tjB) return;
+    mode = "share";
+    syncModeButtons();
+    await recolor();
+  });
+
+  window.__gpstilesExample = {
+    engine: activeRenderer,
+    tilejson: tjA,
+    getStats: () => ({
+      engine: activeRenderer,
+      palette,
+      mode,
+      networkFetches: cache.networkFetches,
+      cacheHits: cache.cacheHits,
+      loadedTiles: cache.size(),
+      lastRenderedZoom,
+      renderedNonEmptyPixels,
+      hasNonEmptyPixel: renderedNonEmptyPixels > 0,
+      hasDatasetBLoaded: datasetBLoaded,
+    }),
+    setPalette: async (p) => {
+      if (!GpstilesCounts.RAMPS[p]) throw new Error(`unknown palette: ${p}`);
+      palSel.value = p;
+      palette = p;
+      await recolor();
+    },
+    setMode: async (m) => {
+      if (m !== "single" && m !== "share") throw new Error(`unknown mode: ${m}`);
+      if (m === "share" && !tjB) throw new Error("share mode requires a second dataset");
+      mode = m;
+      syncModeButtons();
+      await recolor();
+    },
+    hoverCount: lookupHoverCount,
+  };
+})();
+</script>
+</body>
+</html>

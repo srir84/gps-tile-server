@@ -1,0 +1,331 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>gpstiles + MapLibre GL JS — Compressed .counts Tiles, Instant Recolor &amp; Category Share</title>
+  <style>
+    html, body { margin: 0; height: 100%; background: #0d1117; color: #e6edf3; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    #app { display: flex; flex-direction: column; height: 100%; }
+    header { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 10px 14px; background: #161b22; border-bottom: 1px solid #30363d; font-size: 13px; }
+    header strong { font-size: 14px; color: #58a6ff; }
+    select, button { background: #21262d; color: #e6edf3; border: 1px solid #30363d; border-radius: 6px; padding: 4px 10px; font-size: 13px; cursor: pointer; }
+    button.active { background: #1f6feb; border-color: #388bfd; }
+    #stats { margin-left: auto; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12px; color: #8b949e; }
+    #map-wrap { position: relative; flex: 1; }
+    #map, #fallback-canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+    #hover-pill { position: absolute; left: 12px; bottom: 12px; z-index: 10; background: rgba(13,17,23,0.9); border: 1px solid #30363d; border-radius: 6px; padding: 6px 10px; font-family: ui-monospace, monospace; font-size: 12px; pointer-events: none; }
+  </style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <strong>gpstiles + MapLibre</strong>
+    <label>Palette:
+      <select id="palette">
+        <option value="heat" selected>Heat</option>
+        <option value="ice">Ice</option>
+        <option value="viridis">Viridis</option>
+      </select>
+    </label>
+    <button id="mode-single" class="active" type="button">Single Dataset</button>
+    <button id="mode-share" type="button" disabled>2-Dataset Share (A vs B)</button>
+    <span id="stats">loading TileJSON...</span>
+  </header>
+  <div id="map-wrap">
+    <div id="map"></div>
+    <canvas id="fallback-canvas" width="512" height="512" style="display:none;object-fit:contain;background:#0d1117;"></canvas>
+    <div id="hover-pill">Hover map for zero-HTTP exact cell count</div>
+  </div>
+</div>
+
+<script src="./gpstiles-counts.js"></script>
+<script>
+(async function () {
+  "use strict";
+  const MAPLIBRE_CSS = "https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css";
+  const MAPLIBRE_CSS_SRI = "sha384-MinO0mNliZ3vwppuPOUnGa+iq619pfMhLVUXfC4LHwSCvF9H+6P/KO4Q7qBOYV5V";
+  const MAPLIBRE_JS = "https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js";
+  const MAPLIBRE_JS_SRI = "sha384-SYKAG6cglRMN0RVvhNeBY0r3FYKNOJtznwA0v7B5Vp9tr31xAHsZC0DqkQ/pZDmj";
+
+  const params = new URLSearchParams(location.search);
+  const API = GpstilesCounts.validateHttpUrl(params.get("api") || "http://127.0.0.1:8080", "api").replace(/\/+$/, "");
+  const cache = new GpstilesCounts.CountsTileCache();
+
+  if (params.get("offline") !== "1") {
+    const link = document.createElement("link");
+    link.rel = "stylesheet";
+    link.href = MAPLIBRE_CSS;
+    link.integrity = MAPLIBRE_CSS_SRI;
+    link.crossOrigin = "anonymous";
+    document.head.appendChild(link);
+    await new Promise((resolve) => {
+      const s = document.createElement("script");
+      s.src = MAPLIBRE_JS;
+      s.integrity = MAPLIBRE_JS_SRI;
+      s.crossOrigin = "anonymous";
+      s.onload = resolve;
+      s.onerror = resolve;
+      document.head.appendChild(s);
+    });
+  }
+
+  const dsList = (await (await fetch(`${API}/api/datasets`)).json()).datasets;
+  const dsA = params.get("dataset") || (dsList[0] && dsList[0].id);
+  const dsB = params.get("compare") || (dsList[1] && dsList[1].id) || null;
+  if (!dsA) throw new Error("No datasets served by " + API);
+
+  const tjA = await (await fetch(`${API}/api/datasets/${encodeURIComponent(dsA)}/tilejson.json`)).json();
+  const tjB = dsB ? await (await fetch(`${API}/api/datasets/${encodeURIComponent(dsB)}/tilejson.json`)).json() : null;
+  const countsTplA = GpstilesCounts.validateTileTemplate(tjA.gpstiles.counts, "tilejson.gpstiles.counts", `${API}/`);
+  const countsTplB = tjB ? GpstilesCounts.validateTileTemplate(tjB.gpstiles.counts, "tilejson.gpstiles.counts", `${API}/`) : null;
+
+  let palette = "heat";
+  let mode = "single";
+  const currentZoom = Math.min(4, tjA.center[2] || 0);
+  // Decoded grids live exclusively inside bounded LRU `cache` (no duplicate unbounded Map!).
+  let renderedNonEmptyPixels = 0;
+  let lastRenderedZoom = 0;
+  let datasetBLoaded = false;
+
+  const palSel = document.getElementById("palette");
+  const btnSingle = document.getElementById("mode-single");
+  const btnShare = document.getElementById("mode-share");
+  const statsEl = document.getElementById("stats");
+  const hoverEl = document.getElementById("hover-pill");
+  if (tjB) btnShare.disabled = false;
+
+  function tileUrl(tpl, z, x, y) {
+    return tpl.replace("{z}", z).replace("{x}", x).replace("{y}", y);
+  }
+
+  function updateStats() {
+    statsEl.textContent =
+      `dataset=${dsA}${mode === "share" && dsB ? `+${dsB}` : ""} palette=${palette} ` +
+      `fetches=${cache.networkFetches} cache_hits=${cache.cacheHits}`;
+  }
+
+  function syncModeButtons() {
+    btnSingle.classList.toggle("active", mode === "single");
+    btnShare.classList.toggle("active", mode === "share");
+  }
+
+  async function renderCountsImageData(z, x, y, signal) {
+    const tA = await cache.fetch(tileUrl(countsTplA, z, x, y), signal);
+    const maxZ = (tjA.gpstiles.max_pixel_count && tjA.gpstiles.max_pixel_count[z]) || Number(tA.maxCell) || 1;
+    let tB = null;
+    let img;
+    if (mode === "share" && countsTplB) {
+      tB = await cache.fetch(tileUrl(countsTplB, z, x, y), signal);
+      const maxB = (tjB.gpstiles.max_pixel_count && tjB.gpstiles.max_pixel_count[z]) || Number(tB.maxCell) || 1;
+      img = GpstilesCounts.composeShare(tA.grid, tB.grid, Math.max(maxZ, maxB));
+    } else {
+      img = GpstilesCounts.colorizeCounts(tA.grid, palette, maxZ);
+    }
+    const lit = GpstilesCounts.countNonEmptyPixels(img);
+    if (lit > renderedNonEmptyPixels) renderedNonEmptyPixels = lit;
+    lastRenderedZoom = z;
+    if (tB !== null) datasetBLoaded = true;
+    updateStats();
+    return img;
+  }
+
+  function imageDataToPngBytes(img) {
+    const c = document.createElement("canvas");
+    c.width = 256;
+    c.height = 256;
+    c.getContext("2d").putImageData(img, 0, 0);
+    return new Promise((resolve, reject) => {
+      c.toBlob((blob) => {
+        if (!blob) return reject(new Error("toBlob failed"));
+        blob.arrayBuffer().then((ab) => resolve(new Uint8Array(ab)), reject);
+      }, "image/png");
+    });
+  }
+
+  function lookupHoverAtZoom(lon, lat, z) {
+    if (!Number.isFinite(lon) || !Number.isFinite(lat)) return null;
+    const n = Math.pow(2, z);
+    const normLon = lon === 180 ? -180 : lon;
+    const fx = ((normLon + 180) / 360) * n;
+    const clampedLat = Math.max(-85.05112877980659, Math.min(85.05112877980659, lat));
+    const rad = clampedLat * Math.PI / 180;
+    const fy = (1 - Math.asinh(Math.tan(rad)) / Math.PI) / 2 * n;
+    const tx = Math.max(0, Math.min(n - 1, Math.floor(fx)));
+    const ty = Math.max(0, Math.min(n - 1, Math.floor(fy)));
+    const px = Math.max(0, Math.min(255, Math.floor((fx - tx) * 256)));
+    const py = Math.max(0, Math.min(255, Math.floor((fy - ty) * 256)));
+    const tileA = cache.peek(tileUrl(countsTplA, z, tx, ty));
+    if (!tileA) return null;
+    const tileB = (mode === "share" && countsTplB) ? cache.peek(tileUrl(countsTplB, z, tx, ty)) : null;
+    const idx = py * 256 + px;
+    return {
+      z, tx, ty, px, py,
+      countA: tileA.grid[idx].toString(),
+      countB: tileB ? tileB.grid[idx].toString() : null,
+    };
+  }
+
+  // MapLibre 256px raster source zooms map to round(mapZoom + 1); search best matching loaded zoom!
+  function lookupHoverCount(lon, lat, mapZoom) {
+    const ideal = Math.max(0, Math.min(18, Math.round(mapZoom + 1)));
+    const hit = lookupHoverAtZoom(lon, lat, ideal);
+    if (hit) return hit;
+    for (let d = 1; d <= 18; d++) {
+      if (ideal - d >= 0) {
+        const h1 = lookupHoverAtZoom(lon, lat, ideal - d);
+        if (h1) return h1;
+      }
+      if (ideal + d <= 18) {
+        const h2 = lookupHoverAtZoom(lon, lat, ideal + d);
+        if (h2) return h2;
+      }
+    }
+    return null;
+  }
+
+  let map = null;
+  const fallbackCanvas = document.getElementById("fallback-canvas");
+  let activeRenderer = "canvas-fallback";
+
+  async function renderFallback() {
+    renderedNonEmptyPixels = 0;
+    const img = await renderCountsImageData(0, 0, 0);
+    const ctx = fallbackCanvas.getContext("2d");
+    const tmp = document.createElement("canvas");
+    tmp.width = 256; tmp.height = 256;
+    tmp.getContext("2d").putImageData(img, 0, 0);
+    ctx.clearRect(0, 0, 512, 512);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(tmp, 0, 0, 512, 512);
+    // Read back ACTUAL painted canvas pixels to verify real rendering!
+    const painted = ctx.getImageData(0, 0, 512, 512);
+    renderedNonEmptyPixels = GpstilesCounts.countNonEmptyPixels(painted);
+  }
+
+  function gpsTemplate() {
+    return `gps://${mode}/${palette}/{z}/{x}/{y}`;
+  }
+
+  async function recolor() {
+    renderedNonEmptyPixels = 0;
+    if (map) {
+      map.getSource("gpstiles-counts").setTiles([gpsTemplate()]);
+      await new Promise((r) => setTimeout(r, 150));
+    } else {
+      await renderFallback();
+    }
+    updateStats();
+  }
+
+  const useMapLibre = typeof window.maplibregl !== "undefined" && params.get("offline") !== "1";
+  if (useMapLibre) {
+    try {
+      maplibregl.addProtocol("gps", async (reqParams, abortController) => {
+        const parts = reqParams.url.slice(6).split("/");
+        const z = Number(parts[2]), x = Number(parts[3]), y = Number(parts[4]);
+        const img = await renderCountsImageData(z, x, y, abortController && abortController.signal);
+        return { data: await imageDataToPngBytes(img) };
+      });
+      map = new maplibregl.Map({
+        container: "map",
+        preserveDrawingBuffer: true,
+        style: {
+          version: 8,
+          sources: {
+            "gpstiles-counts": { type: "raster", tiles: [gpsTemplate()], tileSize: 256, maxzoom: 18 },
+          },
+          layers: [
+            { id: "bg", type: "background", paint: { "background-color": "#0d1117" } },
+            { id: "counts", type: "raster", source: "gpstiles-counts", paint: { "raster-resampling": "nearest" } },
+          ],
+        },
+        center: [tjA.center[0], tjA.center[1]],
+        zoom: currentZoom,
+      });
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 4000);
+        map.once("idle", () => { clearTimeout(timer); resolve(); });
+        map.once("error", () => { clearTimeout(timer); resolve(); });
+      });
+      map.on("mousemove", (e) => {
+        const hit = lookupHoverCount(e.lngLat.lng, e.lngLat.lat, map.getZoom());
+        if (hit) {
+          hoverEl.textContent = hit.countB !== null
+            ? `z${hit.z}/${hit.tx}/${hit.ty} px(${hit.px},${hit.py}): ${dsA}=${hit.countA} ${dsB}=${hit.countB} (0 HTTP calls)`
+            : `z${hit.z}/${hit.tx}/${hit.ty} px(${hit.px},${hit.py}): ${hit.countA} pts (0 HTTP calls)`;
+        }
+      });
+      activeRenderer = "maplibre";
+    } catch (_) {
+      map = null;
+    }
+  }
+
+  if (!map) {
+    document.getElementById("map").style.display = "none";
+    fallbackCanvas.style.display = "block";
+    await renderFallback();
+    fallbackCanvas.addEventListener("mousemove", (e) => {
+      const r = fallbackCanvas.getBoundingClientRect();
+      const px = Math.max(0, Math.min(255, Math.floor(((e.clientX - r.left) / r.width) * 256)));
+      const py = Math.max(0, Math.min(255, Math.floor(((e.clientY - r.top) / r.height) * 256)));
+      const tileA = cache.peek(tileUrl(countsTplA, 0, 0, 0));
+      if (tileA) {
+        const cA = tileA.grid[py * 256 + px].toString();
+        hoverEl.textContent = `z0/0/0 px(${px},${py}): ${cA} pts (0 HTTP calls)`;
+      }
+    });
+  }
+
+  palSel.addEventListener("change", async () => {
+    if (!GpstilesCounts.RAMPS[palSel.value]) return;
+    palette = palSel.value;
+    await recolor();
+  });
+  btnSingle.addEventListener("click", async () => {
+    mode = "single";
+    syncModeButtons();
+    await recolor();
+  });
+  btnShare.addEventListener("click", async () => {
+    if (!tjB) return;
+    mode = "share";
+    syncModeButtons();
+    await recolor();
+  });
+
+  window.__gpstilesExample = {
+    engine: activeRenderer,
+    tilejson: tjA,
+    getStats: () => ({
+      engine: activeRenderer,
+      palette,
+      mode,
+      networkFetches: cache.networkFetches,
+      cacheHits: cache.cacheHits,
+      loadedTiles: cache.size(),
+      lastRenderedZoom,
+      renderedNonEmptyPixels,
+      hasNonEmptyPixel: renderedNonEmptyPixels > 0,
+      hasDatasetBLoaded: datasetBLoaded,
+    }),
+    setPalette: async (p) => {
+      if (!GpstilesCounts.RAMPS[p]) throw new Error(`unknown palette: ${p}`);
+      palSel.value = p;
+      palette = p;
+      await recolor();
+    },
+    setMode: async (m) => {
+      if (m !== "single" && m !== "share") throw new Error(`unknown mode: ${m}`);
+      if (m === "share" && !tjB) throw new Error("share mode requires a second dataset");
+      mode = m;
+      syncModeButtons();
+      await recolor();
+    },
+    hoverCount: lookupHoverCount,
+  };
+})();
+</script>
+</body>
+</html>

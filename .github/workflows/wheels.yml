@@ -1,0 +1,260 @@
+# wheels.yml: builds, verifies, and publishes py3-none-{macosx_13_0_arm64,manylinux_2_28_x86_64,manylinux_2_28_aarch64}
+# Python wheels bundling the exact stripped gpstiles binary (< 512 KiB, glibc <= 2.28 on Linux).
+name: Wheels
+
+on:
+  push:
+    tags:
+      - 'v*'
+  pull_request:
+    paths:
+      - 'python/**'
+      - 'src/**'
+      - 'tools/release.sh'
+      - '.github/workflows/wheels.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux-wheels:
+    name: wheel-${{ matrix.plat }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - plat: manylinux_2_28_x86_64
+            os: ubuntu-24.04
+            image: quay.io/pypa/manylinux_2_28_x86_64@sha256:70ef1f19865cfe172f19bc340a8937d119f29a00822803ae3f1880a6e5ae4de7
+            max_bytes: 524288
+          - plat: manylinux_2_28_aarch64
+            os: ubuntu-24.04-arm
+            image: quay.io/pypa/manylinux_2_28_aarch64@sha256:1f465d74b21124b939ef162897c89b92d97d287e3e82480618edd5a9ae5126a6
+            max_bytes: 524288
+    container:
+      image: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Build stripped release binary & wheel (${{ matrix.plat }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$PWD"
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+            if [[ ! "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(rc[1-9][0-9]*)?$ ]]; then
+              echo "ERROR: invalid release tag '${GITHUB_REF_NAME}' (expected vX.Y.Z or vX.Y.ZrcN)" >&2
+              exit 1
+            fi
+            REL_VER="$VER"
+          else
+            VER="2.4.0.dev0"
+            REL_VER="test"
+          fi
+          RELEASE_MAX_GLIBC=2.28 SOURCE_DATE_EPOCH=1700000000 bash tools/release.sh --package-only "$REL_VER" build/rel-whl
+          pkg=$(ls build/rel-whl/gpstiles-${REL_VER}-*.tar.gz)
+          bash tools/size-gate.sh --candidate "$pkg" --max-bytes ${{ matrix.max_bytes }} --min-arm64-gap 8192 --label "wheel-${{ matrix.plat }}"
+          mkdir -p build/rel-unpacked dist-wheels
+          tar -xzf "$pkg" -C build/rel-unpacked
+          BIN=$(realpath "$(find build/rel-unpacked -maxdepth 2 -name gpstiles -type f)")
+          printf '__version__ = "%s"\n' "$VER" > python/src/gpstiles/_version.py
+          /opt/python/cp312-cp312/bin/python -m pip install --quiet hatchling==1.27.0 build==1.2.2.post1
+          GPSTILES_BIN="$BIN" GPSTILES_PLAT="${{ matrix.plat }}" \
+            /opt/python/cp312-cp312/bin/python -m build --wheel --no-isolation --outdir dist-wheels python
+          WHL=$(ls dist-wheels/gpstiles-*-py3-none-${{ matrix.plat }}.whl)
+          /opt/python/cp312-cp312/bin/python - "$BIN" "$WHL" "$REL_VER" <<'PY'
+          import hashlib, pathlib, stat, subprocess, sys, zipfile
+          bin_p, whl_p, rel_ver = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
+          bin_h = hashlib.sha256(bin_p.read_bytes()).hexdigest()
+          with zipfile.ZipFile(whl_p) as zf:
+              info = zf.getinfo("gpstiles/_bin/gpstiles")
+              mode = (info.external_attr >> 16) & 0o777
+              assert mode & stat.S_IXUSR, f"missing +x mode: {oct(mode)}"
+              whl_h = hashlib.sha256(zf.read(info)).hexdigest()
+              assert any(n.endswith("/licenses/LICENSE") for n in zf.namelist()), "MIT LICENSE missing from wheel"
+              assert any(n.endswith("/licenses/LEAFLET-LICENSE") for n in zf.namelist()), "LEAFLET-LICENSE missing from wheel"
+          assert bin_h == whl_h, (bin_h, whl_h)
+          ver_out = subprocess.check_output([str(bin_p), "--version"], text=True).strip()
+          assert ver_out == f"gpstiles {rel_ver}", (ver_out, rel_ver)
+          print(f"wheel verified: {whl_p.name} mode={oct(mode)} sha256={whl_h} ver='{ver_out}'")
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: wheel-${{ matrix.plat }}
+          path: dist-wheels/*.whl
+
+  build-macos-wheel:
+    name: wheel-macosx_13_0_arm64
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Build stripped release binary & wheel (macosx_13_0_arm64)
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+            if [[ ! "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(rc[1-9][0-9]*)?$ ]]; then
+              echo "ERROR: invalid release tag '${GITHUB_REF_NAME}' (expected vX.Y.Z or vX.Y.ZrcN)" >&2
+              exit 1
+            fi
+            REL_VER="$VER"
+          else
+            VER="2.4.0.dev0"
+            REL_VER="test"
+          fi
+          SOURCE_DATE_EPOCH=1700000000 bash tools/release.sh --package-only "$REL_VER" build/rel-whl
+          pkg=$(ls build/rel-whl/gpstiles-${REL_VER}-*.tar.gz)
+          bash tools/size-gate.sh --candidate "$pkg" --max-bytes 524288 --min-arm64-gap 8192 --label "wheel-macos-arm64"
+          mkdir -p build/rel-unpacked dist-wheels
+          tar -xzf "$pkg" -C build/rel-unpacked
+          BIN=$(python -c 'import os, glob; print(os.path.realpath(glob.glob("build/rel-unpacked/*/gpstiles")[0]))')
+          printf '__version__ = "%s"\n' "$VER" > python/src/gpstiles/_version.py
+          python -m pip install --quiet hatchling==1.27.0 build==1.2.2.post1
+          GPSTILES_BIN="$BIN" GPSTILES_PLAT="macosx_13_0_arm64" \
+            python -m build --wheel --no-isolation --outdir dist-wheels python
+          WHL=$(ls dist-wheels/gpstiles-*-py3-none-macosx_13_0_arm64.whl)
+          python - "$BIN" "$WHL" "$REL_VER" <<'PY'
+          import hashlib, pathlib, stat, subprocess, sys, zipfile
+          bin_p, whl_p, rel_ver = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
+          bin_h = hashlib.sha256(bin_p.read_bytes()).hexdigest()
+          with zipfile.ZipFile(whl_p) as zf:
+              info = zf.getinfo("gpstiles/_bin/gpstiles")
+              mode = (info.external_attr >> 16) & 0o777
+              assert mode & stat.S_IXUSR, f"missing +x mode: {oct(mode)}"
+              whl_h = hashlib.sha256(zf.read(info)).hexdigest()
+              assert any(n.endswith("/licenses/LICENSE") for n in zf.namelist()), "MIT LICENSE missing from wheel"
+              assert any(n.endswith("/licenses/LEAFLET-LICENSE") for n in zf.namelist()), "LEAFLET-LICENSE missing from wheel"
+          assert bin_h == whl_h, (bin_h, whl_h)
+          ver_out = subprocess.check_output([str(bin_p), "--version"], text=True).strip()
+          assert ver_out == f"gpstiles {rel_ver}", (ver_out, rel_ver)
+          print(f"wheel verified: {whl_p.name} mode={oct(mode)} sha256={whl_h} ver='{ver_out}'")
+          PY
+      - name: Run full Python test suite on installed wheel (macOS)
+        run: |
+          python -m pip install --quiet dist-wheels/*.whl numpy pyarrow duckdb pytest
+          gpstiles --version
+          out=$(pytest -v -rs python/tests 2>&1)
+          echo "$out"
+          ! echo "$out" | grep -q " skipped"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: wheel-macosx_13_0_arm64
+          path: dist-wheels/*.whl
+
+  test-linux-wheels:
+    name: test-${{ matrix.distro }}-${{ matrix.plat }}
+    needs: build-linux-wheels
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - distro: almalinux-8
+            os: ubuntu-24.04
+            plat: manylinux_2_28_x86_64
+            image: almalinux:8
+            py_cmd: dnf install -y -q python3.11 python3.11-pip && ln -sf /usr/bin/python3.11 /usr/local/bin/pytest-py
+            pip_flags: ""
+          - distro: ubuntu-22.04
+            os: ubuntu-24.04
+            plat: manylinux_2_28_x86_64
+            image: ubuntu:22.04
+            py_cmd: apt-get update -qq && apt-get install -y -qq python3 python3-pip && ln -sf /usr/bin/python3 /usr/local/bin/pytest-py
+            pip_flags: ""
+          - distro: debian-12
+            os: ubuntu-24.04
+            plat: manylinux_2_28_x86_64
+            image: debian:12
+            py_cmd: apt-get update -qq && apt-get install -y -qq python3 python3-pip && ln -sf /usr/bin/python3 /usr/local/bin/pytest-py
+            pip_flags: "--break-system-packages"
+          - distro: ubuntu-22.04-arm64
+            os: ubuntu-24.04-arm
+            plat: manylinux_2_28_aarch64
+            image: ubuntu:22.04
+            py_cmd: apt-get update -qq && apt-get install -y -qq python3 python3-pip && ln -sf /usr/bin/python3 /usr/local/bin/pytest-py
+            pip_flags: ""
+    container:
+      image: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: wheel-${{ matrix.plat }}
+          path: dist-wheels
+      - name: Install wheel & run python/tests inside ${{ matrix.distro }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ${{ matrix.py_cmd }}
+          /usr/local/bin/pytest-py -m pip install ${{ matrix.pip_flags }} --quiet dist-wheels/*.whl numpy pyarrow duckdb pytest
+          gpstiles --version
+          out=$(/usr/local/bin/pytest-py -m pytest -v -rs python/tests 2>&1)
+          echo "$out"
+          ! echo "$out" | grep -q " skipped"
+
+  publish-testpypi:
+    name: publish-testpypi
+    if: startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, 'rc')
+    needs: [build-linux-wheels, build-macos-wheel, test-linux-wheels]
+    runs-on: ubuntu-24.04
+    environment:
+      name: testpypi
+    permissions:
+      id-token: write
+      attestations: write
+      contents: read
+    steps:
+      - name: Validate RC tag format
+        run: |
+          [[ "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+rc[1-9][0-9]*$ ]]
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: wheel-*
+          merge-multiple: true
+          path: dist-wheels
+      - name: Attest wheel build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: dist-wheels/*.whl
+      - name: Publish RC wheel to TestPyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+        with:
+          packages-dir: dist-wheels
+          repository-url: https://test.pypi.org/legacy/
+
+  publish-pypi:
+    name: publish-pypi
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, 'rc')
+    needs: [build-linux-wheels, build-macos-wheel, test-linux-wheels]
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+    permissions:
+      id-token: write
+      attestations: write
+      contents: read
+    steps:
+      - name: Validate final release tag format
+        run: |
+          [[ "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: wheel-*
+          merge-multiple: true
+          path: dist-wheels
+      - name: Attest wheel build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: dist-wheels/*.whl
+      - name: Publish release wheel to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+        with:
+          packages-dir: dist-wheels

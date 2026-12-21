@@ -1,0 +1,519 @@
+"""Dataset & managed local HTTP Server wrappers (bounded startup timeout, async stderr drain, Jupyter show())."""
+from __future__ import annotations
+
+import atexit
+from collections import deque
+import html
+import http.client
+import json
+import os
+import pathlib
+import select
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+import weakref
+from typing import Any, Sequence
+
+from ._binary import GpstilesError, ImportStats, find_binary, run_cli
+from ._counts import CountsTile, decode_counts
+
+# Race-free, multithread-safe Linux parent-death wrapper: spawned via posix_spawn (NO preexec_fn!),
+# arms PR_SET_PDEATHSIG=SIGTERM in a fresh single-threaded process, verifies parent PID, then execv()s
+# gpstiles in place (preserving PID/PPID with zero resident wrapper process).
+_LINUX_PDEATH_EXEC = (
+    "import ctypes, os, signal, sys\n"
+    "ppid = int(sys.argv[1])\n"
+    "try:\n"
+    "    ctypes.CDLL(None).prctl(1, int(signal.SIGTERM), 0, 0, 0)\n"
+    "except Exception:\n"
+    "    pass\n"
+    "if os.getppid() != ppid:\n"
+    "    os._exit(0)\n"
+    "os.execv(sys.argv[2], sys.argv[2:])\n"
+)
+
+_SHOW_RETENTION: list[tuple[Dataset, Server]] = []
+
+
+def _cleanup_show_retention() -> None:
+    for ds, srv in list(_SHOW_RETENTION):
+        try:
+            srv.stop()
+        except Exception:
+            pass
+        try:
+            ds.close()
+        except Exception:
+            pass
+    _SHOW_RETENTION.clear()
+
+
+atexit.register(_cleanup_show_retention)
+
+
+def _terminate_proc(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except OSError:
+                pass
+    for stream in (proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
+class _HtmlFrame:
+    """Minimal notebook-compatible HTML iframe wrapper (strictly HTML-escaped) when IPython is absent."""
+
+    def __init__(self, src: str, width: str | int, height: str | int, server: Server) -> None:
+        if not (src.startswith("http://") or src.startswith("https://")):
+            raise ValueError(f"iframe src must use http:// or https:// (got {src!r})")
+        self.src = src
+        self.width = width
+        self.height = height
+        self.server = server
+
+    def _repr_html_(self) -> str:
+        e_src = html.escape(self.src, quote=True)
+        e_w = html.escape(str(self.width), quote=True)
+        e_h = html.escape(str(self.height), quote=True)
+        return (
+            f'<iframe src="{e_src}" width="{e_w}" height="{e_h}" '
+            f'referrerpolicy="no-referrer" frameborder="0" '
+            f'style="border:1px solid #2b3340;border-radius:8px;"></iframe>'
+        )
+
+    def __repr__(self) -> str:
+        return f"GpstilesFrame(src={self.src!r}, width={self.width!r}, height={self.height!r})"
+
+
+class Server:
+    """Managed `gpstiles serve` subprocess (context manager with typed HTTP helpers)."""
+
+    def __init__(
+        self,
+        paths: Sequence[str | os.PathLike[str] | Dataset],
+        *,
+        port: int = 0,
+        host: str = "127.0.0.1",
+        cache_mib: int = 64,
+        timeout: int = 10,
+        start_timeout: float = 15.0,
+        cors: str | None = None,
+        allow_host: Sequence[str] | str | None = None,
+        allow_frame_origin: str | None = None,
+        public_cache: bool = False,
+    ) -> None:
+        if not paths:
+            raise ValueError("serve() requires at least one dataset")
+        if len(paths) > 32:
+            raise ValueError("gpstiles serve supports at most 32 datasets at once")
+
+        resolved: list[str] = []
+        for p in paths:
+            if isinstance(p, Dataset):
+                resolved.append(str(p.path))
+            else:
+                resolved.append(os.fspath(p))
+
+        cmd = [
+            str(find_binary()),
+            "serve",
+            "--host",
+            host,
+            "--port",
+            str(int(port)),
+            "--timeout",
+            str(int(timeout)),
+            "--cache-mib",
+            str(int(cache_mib)),
+        ]
+        if cors is not None:
+            cmd.extend(["--cors", cors])
+        if allow_host is not None:
+            hosts = [allow_host] if isinstance(allow_host, str) else list(allow_host)
+            for h in hosts:
+                cmd.extend(["--allow-host", h])
+        if allow_frame_origin is not None:
+            cmd.extend(["--allow-frame-origin", allow_frame_origin])
+        if public_cache:
+            cmd.append("--public-cache")
+        cmd.extend(resolved)
+
+        # Never use preexec_fn (unsafe after fork in multithreaded Jupyter/NumPy/PyArrow processes);
+        # on Linux, posix_spawn a tiny single-threaded execv trampoline that sets PR_SET_PDEATHSIG=SIGTERM
+        # and immediately replaces itself with gpstiles so abrupt SIGKILL of Python cleans up the server.
+        spawn_cmd = (
+            [sys.executable, "-I", "-B", "-c", _LINUX_PDEATH_EXEC, str(os.getpid()), *cmd]
+            if sys.platform.startswith("linux")
+            else cmd
+        )
+        proc = subprocess.Popen(
+            spawn_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc.stdout is not None and proc.stderr is not None
+
+        stderr_tail: deque[str] = deque(maxlen=64)
+
+        def _drain_stderr() -> None:
+            try:
+                for ln in proc.stderr:  # type: ignore[union-attr]
+                    stderr_tail.append(ln)
+            except (OSError, ValueError):
+                pass
+
+        err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        err_thread.start()
+
+        try:
+            deadline = time.monotonic() + max(0.5, float(start_timeout))
+            line = ""
+            fd = proc.stdout.fileno()
+            buf = bytearray()
+            while True:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise GpstilesError(
+                        f"gpstiles serve timed out after {start_timeout:.1f}s waiting for startup banner",
+                        stderr="".join(stderr_tail),
+                        cmd=cmd,
+                    )
+                rlist, _, _ = select.select([fd], [], [], min(0.25, rem))
+                if not rlist:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                ch = os.read(fd, 1)
+                if not ch:
+                    break
+                if ch == b"\n":
+                    line = buf.decode("utf-8", errors="replace").strip()
+                    break
+                buf.extend(ch)
+                if len(buf) > 4096:
+                    break
+
+            if not line.startswith("gpstiles serve: http://"):
+                _terminate_proc(proc)
+                err_thread.join(timeout=2)
+                err = "".join(stderr_tail)
+                raise GpstilesError(
+                    f"gpstiles serve failed to start: {err.strip() or line}",
+                    returncode=proc.returncode,
+                    stderr=err,
+                    stdout=line,
+                    cmd=cmd,
+                )
+
+            self._proc = proc
+            self._cmd = tuple(cmd)
+            self._connect_host = "127.0.0.1" if host == "0.0.0.0" else host
+            self.port = int(line.rsplit(":", 1)[1].rstrip("/"))
+            self.url = f"http://{self._connect_host}:{self.port}"
+            self.allow_frame_origin = allow_frame_origin
+            self._requested_port = int(port)
+            self._dataset_ids = [pathlib.Path(p).stem for p in resolved]
+            self._finalizer = weakref.finalize(self, _terminate_proc, proc)
+        except BaseException:
+            _terminate_proc(proc)
+            err_thread.join(timeout=2)
+            raise
+
+    def is_running(self) -> bool:
+        return self._proc.poll() is None
+
+    def stop(self) -> None:
+        """Stop the gpstiles serve process (idempotent)."""
+        if self._finalizer.alive:
+            self._finalizer()
+
+    def __enter__(self) -> Server:
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.stop()
+
+    def _resolve_id(self, dataset_id: str | None) -> str:
+        if dataset_id is not None:
+            return dataset_id
+        if len(self._dataset_ids) == 1:
+            return self._dataset_ids[0]
+        raise ValueError(f"dataset_id is required when serving multiple datasets ({self._dataset_ids})")
+
+    def _request(
+        self,
+        path: str,
+        *,
+        method: str = "GET",
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        conn = http.client.HTTPConnection(self._connect_host, self.port, timeout=30)
+        try:
+            conn.request(method, path, headers=headers or {})
+            resp = conn.getresponse()
+            body = resp.read()
+            hdrs = {k.lower(): v for k, v in resp.getheaders()}
+            return resp.status, hdrs, body
+        finally:
+            conn.close()
+
+    def _get_json(self, path: str) -> Any:
+        st, _, body = self._request(path)
+        if st != 200:
+            raise GpstilesError(f"HTTP {st} for {path}: {body.decode('utf-8', errors='replace').strip()}")
+        return json.loads(body)
+
+    def datasets(self) -> list[dict[str, Any]]:
+        return list(self._get_json("/api/datasets")["datasets"])
+
+    def dataset(self, dataset_id: str | None = None) -> dict[str, Any]:
+        ds_id = self._resolve_id(dataset_id)
+        return dict(self._get_json(f"/api/datasets/{urllib.parse.quote(ds_id, safe='')}"))
+
+    def tilejson(self, dataset_id: str | None = None) -> dict[str, Any]:
+        ds_id = self._resolve_id(dataset_id)
+        return dict(self._get_json(f"/api/datasets/{urllib.parse.quote(ds_id, safe='')}/tilejson.json"))
+
+    def count(
+        self,
+        bbox: tuple[float, float, float, float] | Sequence[float],
+        *,
+        t0: int | None = None,
+        t1: int | None = None,
+        dataset_id: str | None = None,
+    ) -> int:
+        if len(bbox) != 4:
+            raise ValueError("bbox must be a 4-tuple (west, south, east, north)")
+        ds_id = self._resolve_id(dataset_id)
+        params: dict[str, str] = {"bbox": f"{bbox[0]},{bbox[1]},{bbox[2]},{bbox[3]}"}
+        if (t0 is None) != (t1 is None):
+            raise ValueError("t0 and t1 must both be provided or both omitted")
+        if t0 is not None and t1 is not None:
+            params["t0"] = str(int(t0))
+            params["t1"] = str(int(t1))
+        q = urllib.parse.urlencode(params)
+        return int(self._get_json(f"/api/datasets/{urllib.parse.quote(ds_id, safe='')}/count?{q}")["count"])
+
+    def histogram(
+        self,
+        bbox: tuple[float, float, float, float] | Sequence[float],
+        *,
+        bins: int = 64,
+        dataset_id: str | None = None,
+    ) -> dict[str, Any]:
+        if len(bbox) != 4:
+            raise ValueError("bbox must be a 4-tuple (west, south, east, north)")
+        ds_id = self._resolve_id(dataset_id)
+        q = urllib.parse.urlencode({"bbox": f"{bbox[0]},{bbox[1]},{bbox[2]},{bbox[3]}", "bins": str(int(bins))})
+        return dict(self._get_json(f"/api/datasets/{urllib.parse.quote(ds_id, safe='')}/histogram?{q}"))
+
+    def counts_tile(
+        self,
+        z: int,
+        x: int,
+        y: int,
+        *,
+        t0: int | None = None,
+        t1: int | None = None,
+        v: str | None = None,
+        dataset_id: str | None = None,
+    ) -> CountsTile:
+        ds_id = self._resolve_id(dataset_id)
+        if (t0 is None) != (t1 is None):
+            raise ValueError("t0 and t1 must both be provided or both omitted")
+        params: dict[str, str] = {}
+        if t0 is not None and t1 is not None:
+            params["t0"] = str(int(t0))
+            params["t1"] = str(int(t1))
+        if v is not None:
+            params["v"] = v
+        qs = ("?" + urllib.parse.urlencode(params)) if params else ""
+        path = f"/tiles/{urllib.parse.quote(ds_id, safe='')}/{int(z)}/{int(x)}/{int(y)}.counts{qs}"
+        st, _, body = self._request(path)
+        if st != 200:
+            raise GpstilesError(f"HTTP {st} for {path}: {body.decode('utf-8', errors='replace').strip()}")
+        return decode_counts(body)
+
+    def export_csv(
+        self,
+        bbox: tuple[float, float, float, float] | Sequence[float],
+        *,
+        limit: int = 100000,
+        t0: int | None = None,
+        t1: int | None = None,
+        include_time: bool = False,
+        dataset_id: str | None = None,
+    ) -> str:
+        if len(bbox) != 4:
+            raise ValueError("bbox must be a 4-tuple (west, south, east, north)")
+        if (t0 is None) != (t1 is None):
+            raise ValueError("t0 and t1 must both be provided or both omitted")
+        ds_id = self._resolve_id(dataset_id)
+        params: dict[str, str] = {
+            "bbox": f"{bbox[0]},{bbox[1]},{bbox[2]},{bbox[3]}",
+            "limit": str(int(limit)),
+        }
+        if t0 is not None and t1 is not None:
+            params["t0"] = str(int(t0))
+            params["t1"] = str(int(t1))
+        if include_time:
+            params["include_time"] = "1"
+        q = urllib.parse.urlencode(params)
+        path = f"/api/datasets/{urllib.parse.quote(ds_id, safe='')}/export.csv?{q}"
+        st, _, body = self._request(path)
+        if st != 200:
+            raise GpstilesError(f"HTTP {st} for {path}: {body.decode('utf-8', errors='replace').strip()}")
+        return body.decode("utf-8")
+
+
+class Dataset:
+    """Handle to a local `.gpt` or `.gpt2` dataset file (with optional owned temp directory)."""
+
+    def __init__(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        stats: ImportStats | None = None,
+        _owned_tmpdir: tempfile.TemporaryDirectory[str] | None = None,
+    ) -> None:
+        self.path = pathlib.Path(path).resolve()
+        if not self.path.is_file():
+            raise FileNotFoundError(f"dataset file not found: {self.path}")
+        self.id = self.path.stem
+        self.stats = stats
+        self._owned_tmpdir = _owned_tmpdir
+        self._show_server: Server | None = None
+        if _owned_tmpdir is not None:
+            self._tmp_finalizer: weakref.finalize | None = weakref.finalize(self, _owned_tmpdir.cleanup)
+        else:
+            self._tmp_finalizer = None
+
+    def verify(self) -> str:
+        """Run `gpstiles verify` on the dataset and return its summary line, or raise GpstilesError."""
+        return run_cli(["verify", str(self.path)]).stdout.strip()
+
+    def serve(
+        self,
+        *,
+        port: int = 0,
+        host: str = "127.0.0.1",
+        cache_mib: int = 64,
+        timeout: int = 10,
+        cors: str | None = None,
+        allow_host: Sequence[str] | str | None = None,
+        allow_frame_origin: str | None = None,
+        public_cache: bool = False,
+    ) -> Server:
+        """Start a managed `gpstiles serve` process serving this dataset."""
+        return Server(
+            [self],
+            port=port,
+            host=host,
+            cache_mib=cache_mib,
+            timeout=timeout,
+            cors=cors,
+            allow_host=allow_host,
+            allow_frame_origin=allow_frame_origin,
+            public_cache=public_cache,
+        )
+
+    def show(
+        self,
+        *,
+        height: int | str = 600,
+        width: int | str = "100%",
+        allow_frame_origin: str | None = "http://localhost:8888",
+        port: int = 0,
+    ) -> Any:
+        """Display the interactive map in a Jupyter / VS Code notebook via an opt-in loopback iframe."""
+        need_restart = (
+            self._show_server is None
+            or not self._show_server.is_running()
+            or self._show_server.allow_frame_origin != allow_frame_origin
+            or (port != 0 and self._show_server.port != port)
+        )
+        if need_restart:
+            if self._show_server is not None:
+                self._show_server.stop()
+            self._show_server = self.serve(port=port, allow_frame_origin=allow_frame_origin)
+
+        assert self._show_server is not None
+        # Retain (self, server) so one-liner `gt.from_numpy(...).show()` in Jupyter keeps the preview
+        # server alive until ds.close() or interpreter exit (even when IPython's IFrame drops references).
+        _SHOW_RETENTION[:] = [(d, s) for (d, s) in _SHOW_RETENTION if s.is_running() and d is not self]
+        _SHOW_RETENTION.append((self, self._show_server))
+        src = f"{self._show_server.url}/"
+        try:
+            from IPython.display import IFrame
+
+            frame = IFrame(src=src, width=width, height=height)
+            frame._gpstiles_owner = (self, self._show_server)  # type: ignore[attr-defined]
+            return frame
+        except ImportError:
+            return _HtmlFrame(src=src, width=width, height=height, server=self._show_server)
+
+    def close(self) -> None:
+        """Stop any notebook preview server and clean up any temporary directory owned by this Dataset."""
+        _SHOW_RETENTION[:] = [(d, s) for (d, s) in _SHOW_RETENTION if d is not self]
+        if self._show_server is not None:
+            self._show_server.stop()
+            self._show_server = None
+        if self._tmp_finalizer is not None and self._tmp_finalizer.alive:
+            self._tmp_finalizer()
+
+    def __enter__(self) -> Dataset:
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
+    def __repr__(self) -> str:
+        return f"Dataset(path={str(self.path)!r}, id={self.id!r})"
+
+
+def open(path: str | os.PathLike[str]) -> Dataset:  # noqa: A001
+    """Open an existing `.gpt` or `.gpt2` dataset file."""
+    return Dataset(path)
+
+
+def serve(
+    *datasets: str | os.PathLike[str] | Dataset,
+    port: int = 0,
+    host: str = "127.0.0.1",
+    cache_mib: int = 64,
+    timeout: int = 10,
+    cors: str | None = None,
+    allow_host: Sequence[str] | str | None = None,
+    allow_frame_origin: str | None = None,
+    public_cache: bool = False,
+) -> Server:
+    """Serve up to 32 datasets together on one managed local `gpstiles serve` port."""
+    return Server(
+        datasets,
+        port=port,
+        host=host,
+        cache_mib=cache_mib,
+        timeout=timeout,
+        cors=cors,
+        allow_host=allow_host,
+        allow_frame_origin=allow_frame_origin,
+        public_cache=public_cache,
+    )

@@ -1,0 +1,56 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "gpstiles"
+dynamic = ["version"]
+description = "Interactive billion-point spatiotemporal tile engine — single <512 KiB C11 binary with Python, NumPy, PyArrow, GeoParquet, and DuckDB bindings"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE", "LEAFLET-LICENSE"]
+requires-python = ">=3.10"
+authors = [
+    { name = "gpstiles contributors" },
+]
+keywords = ["geospatial", "gps", "tiles", "heatmap", "spatiotemporal", "duckdb", "geoparquet", "maplibre", "deckgl"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS :: MacOS X",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: C",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: GIS",
+]
+dependencies = [
+    "numpy>=1.23",
+]
+
+[project.optional-dependencies]
+arrow = ["pyarrow>=14"]
+duckdb = ["duckdb>=1.0", "pyarrow>=14"]
+all = ["duckdb>=1.0", "pyarrow>=14"]
+
+[project.scripts]
+gpstiles = "gpstiles.__main__:main"
+
+[project.urls]
+Homepage = "https://github.com/srir84/gps-tile-server"
+Repository = "https://github.com/srir84/gps-tile-server"
+Documentation = "https://github.com/srir84/gps-tile-server/blob/main/docs/FORMAT.md"
+
+[tool.hatch.version]
+path = "src/gpstiles/_version.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/gpstiles"]
+
+[tool.hatch.build.targets.wheel.hooks.custom]
+path = "hatch_build.py"
