@@ -1,0 +1,4 @@
+HEAD /api/datasets/tdrive/export.csv?poly=-74.02,40.70,-73.96,40.70,-73.99,40.78&include_time=1&limit=500 HTTP/1.1
+Host: localhost
+If-None-Match: *
+

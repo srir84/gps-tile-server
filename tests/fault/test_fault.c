@@ -1474,6 +1474,174 @@ static void sweep_wm_read_batch(void)
     fclose(wmf);
 }
 
+/* ---- 10. Step 37 Polygon Query Nth-Malloc & Nth-Pread Fault-Injection Sweeps ---- */
+
+static int poly_res_equal(const struct area_poly_request *req, const struct area_poly_result *a,
+                          const struct area_poly_result *b)
+{
+    if (a->total != b->total || a->nrows != b->nrows)
+        return 0;
+    if (req->bins != 0u) {
+        if (a->hist.requested_bins != b->hist.requested_bins || a->hist.bins != b->hist.bins ||
+            a->hist.active_bins != b->hist.active_bins || a->hist.t_epoch != b->hist.t_epoch ||
+            a->hist.t_step != b->hist.t_step || a->hist.t_max != b->hist.t_max ||
+            a->hist.max_bucket != b->hist.max_bucket || a->hist.bin_buckets != b->hist.bin_buckets ||
+            a->hist.bin_seconds != b->hist.bin_seconds || a->hist.total != b->hist.total)
+            return 0;
+        for (uint32_t i = 0u; i < b->hist.bins; i++) {
+            if (a->hist.counts[i] != b->hist.counts[i])
+                return 0;
+        }
+    }
+    if (req->export_rows) {
+        for (uint32_t i = 0u; i < b->nrows; i++) {
+            if (a->rows[i].x != b->rows[i].x || a->rows[i].y != b->rows[i].y ||
+                a->rows[i].bucket != b->rows[i].bucket)
+                return 0;
+        }
+    }
+    return 1;
+}
+
+static void sweep_poly_queries(const unsigned char *v2_timed, size_t v2_len)
+{
+    fi_disarm();
+    int fd = write_temp_fd(v2_timed, v2_len);
+    if (fd < 0)
+        failf("poly_fi", 0, 0, "write_temp_fd failed");
+    struct tilefile tf;
+    memset(&tf, 0, sizeof tf);
+    if (gpt2_open_fd(fd, (uint64_t)v2_len, &tf.v2, &tf.header) != TILEFILE_OK) {
+        close(fd);
+        failf("poly_fi", 0, 0, "gpt2_open_fd failed");
+    }
+    tf.format = TILEFILE_FORMAT_V2;
+    tf.size = (uint64_t)v2_len;
+
+    struct area_polygon poly;
+    memset(&poly, 0, sizeof poly);
+    poly.n = 4u;
+    poly.v[0] = (struct area_xy){UINT32_C(0x10800000), UINT32_C(0x10100000)};
+    poly.v[1] = (struct area_xy){UINT32_C(0x10F00000), UINT32_C(0x10800000)};
+    poly.v[2] = (struct area_xy){UINT32_C(0x10800000), UINT32_C(0x10F00000)};
+    poly.v[3] = (struct area_xy){UINT32_C(0x10100000), UINT32_C(0x10800000)};
+    poly.bounds = (struct area_box){.x0 = UINT32_C(0x10100000), .y0 = UINT32_C(0x10100000),
+                                    .x1 = UINT32_C(0x10F00000), .y1 = UINT32_C(0x10F00000)};
+
+    int64_t t_min = 0, t_max = 0;
+    uint32_t t_step = 0u, t_bits = 0u;
+    if (tilefile_time_info(&tf, &t_min, &t_max, &t_step, &t_bits) != 0)
+        failf("poly_fi", 0, 0, "tilefile_time_info failed");
+    int64_t mid_t = t_min + (t_max - t_min) / 2;
+
+    struct area_poly_request reqs[3] = {
+        {.has_time = 1, .t0 = t_min, .t1 = mid_t},
+        {.bins = 128u},
+        {.has_time = 1, .export_rows = 1, .include_time = 1, .t0 = t_min, .t1 = mid_t, .limit = 200u},
+    };
+    struct area_poly_result want[3];
+    for (int q = 0; q < 3; q++) {
+        if (area_poly_query(&tf, &poly, &reqs[q], &want[q]) != AREA_OK || want[q].total == 0u)
+            failf("poly_fi", (uint64_t)q, 0, "baseline polygon query failed");
+    }
+
+    struct blkcache *cache = blkcache_new_bytes(2u * 1024u * 1024u);
+    if (cache == NULL)
+        failf("poly_fi", 0, 0, "blkcache_new failed");
+
+    static const enum fi_action pread_acts[4] = {FI_ACT_SHORT, FI_ACT_EINTR, FI_ACT_EOF, FI_ACT_EIO};
+    for (int with_cache = 0; with_cache < 2; with_cache++) {
+        tilefile_set_cache(&tf, with_cache ? cache : NULL);
+        for (int q = 0; q < 3; q++) {
+            /* Alloc fault sweep */
+            for (uint64_t n = 1u; n <= 40u; n++) {
+                if (with_cache)
+                    blkcache_purge(cache, tilefile_dataset_id(&tf));
+                fi_reset_all();
+                fi_arm(FI_ALLOC, n, 0, FI_ACT_ENOMEM);
+                struct area_poly_result got;
+                enum area_status st = area_poly_query(&tf, &poly, &reqs[q], &got);
+                uint64_t inj = fi_injected(FI_ALLOC);
+                fi_disarm();
+                g_total_sweeps++;
+                g_total_faults_injected += inj;
+                if (st == AREA_OK) {
+                    if (!poly_res_equal(&reqs[q], &got, &want[q])) {
+                        free(got.rows);
+                        failf("poly_fi_alloc", n, with_cache, "wrong result after alloc fault");
+                    }
+                    free(got.rows);
+                } else {
+                    if (st != AREA_NO_MEMORY || got.rows != NULL || got.total != 0u || got.nrows != 0u) {
+                        free(got.rows);
+                        failf("poly_fi_alloc", n, with_cache, "bad status or leaked rows on alloc fault");
+                    }
+                }
+                /* Immediate retry on same worker MUST return exact answer (incl. hist bins & rows)! */
+                struct area_poly_result retry;
+                if (area_poly_query(&tf, &poly, &reqs[q], &retry) != AREA_OK ||
+                    !poly_res_equal(&reqs[q], &retry, &want[q])) {
+                    free(retry.rows);
+                    failf("poly_fi_alloc_retry", n, with_cache, "post-fault retry failed");
+                }
+                free(retry.rows);
+                if (inj == 0u)
+                    break;
+            }
+            /* Pread fault sweep (SHORT, EINTR, EOF, EIO) */
+            for (int ai = 0; ai < 4; ai++) {
+                enum fi_action act = pread_acts[ai];
+                for (uint64_t n = 1u; n <= 30u; n++) {
+                    if (with_cache)
+                        blkcache_purge(cache, tilefile_dataset_id(&tf));
+                    fi_reset_all();
+                    fi_arm(FI_PREAD, n, 0, act);
+                    struct area_poly_result got;
+                    enum area_status st = area_poly_query(&tf, &poly, &reqs[q], &got);
+                    uint64_t inj = fi_injected(FI_PREAD);
+                    fi_disarm();
+                    g_total_sweeps++;
+                    g_total_faults_injected += inj;
+                    if (act == FI_ACT_SHORT || act == FI_ACT_EINTR) {
+                        if (st != AREA_OK || !poly_res_equal(&reqs[q], &got, &want[q])) {
+                            free(got.rows);
+                            failf("poly_fi_pread_retryable", n, (int)act, "short/EINTR did not recover exactly");
+                        }
+                        free(got.rows);
+                    } else if (st == AREA_OK) {
+                        if (!poly_res_equal(&reqs[q], &got, &want[q])) {
+                            free(got.rows);
+                            failf("poly_fi_pread", n, (int)act, "wrong result");
+                        }
+                        free(got.rows);
+                    } else {
+                        enum area_status exp_err = act == FI_ACT_EOF ? AREA_DATA_ERROR : AREA_IO_ERROR;
+                        if (st != exp_err || got.rows != NULL || got.total != 0u || got.nrows != 0u) {
+                            free(got.rows);
+                            failf("poly_fi_pread", n, (int)act, "wrong error code or partial result");
+                        }
+                    }
+                    struct area_poly_result retry;
+                    if (area_poly_query(&tf, &poly, &reqs[q], &retry) != AREA_OK ||
+                        !poly_res_equal(&reqs[q], &retry, &want[q])) {
+                        free(retry.rows);
+                        failf("poly_fi_pread_retry", n, (int)act, "post-fault retry failed");
+                    }
+                    free(retry.rows);
+                    if (inj == 0u)
+                        break;
+                }
+            }
+        }
+    }
+
+    for (int q = 0; q < 3; q++)
+        free(want[q].rows);
+    tilefile_set_cache(&tf, NULL);
+    blkcache_free(cache);
+    tilefile_close(&tf);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--leak-canary") == 0) {
@@ -1536,6 +1704,9 @@ int main(int argc, char **argv)
 
     /* 9. Multi-span WM ReadBatch fault-injection sweep (cache ON & OFF + immediate retry) */
     sweep_wm_read_batch();
+
+    /* 10. Step 37 Polygon query Nth-alloc & Nth-pread sweeps (cache ON & OFF + immediate retry) */
+    sweep_poly_queries(v2_timed, v2_len);
 
     free(v2_timed);
     free(v1_untimed);

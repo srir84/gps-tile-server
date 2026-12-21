@@ -1,4 +1,5 @@
 /* Unit tests for src/server.c ETag computation and RFC 9110 If-None-Match matching (TESTING.md §9, step 22). */
+#define _POSIX_C_SOURCE 200809L
 #include "suites.h"
 
 #include <stdio.h>
@@ -9,6 +10,7 @@
 #include "build.h"
 #include "geo.h"
 #include "gpt2.h"
+#include "import.h"
 #include "server.h"
 #include "wm.h"
 
@@ -611,6 +613,103 @@ static void www_prepare_file_handles_compressed_uncompressed_and_root_check(void
     CHECK(server_www_prepare_file(NULL, &body, &owned) == -1);
 }
 
+static void server_route_poly_selection_and_422_size_cap(void)
+{
+    struct dataset ds[2];
+    memset(ds, 0, sizeof ds);
+    snprintf(ds[0].id, sizeof ds[0].id, "untimed");
+    snprintf(ds[1].id, sizeof ds[1].id, "timed");
+    /* Build minimal timed v2 dataset for ds[1] so histogram/t0/include_time routing works. */
+    FILE *in = tmpfile(), *runs = tmpfile(), *out = tmpfile();
+    CHECK(in != NULL && runs != NULL && out != NULL);
+    unsigned char thdr[IMPORT_TIMED_HEADER_SIZE];
+    import_encode_timed_header(thdr, 1u);
+    CHECK(fwrite(thdr, 1, sizeof thdr, in) == sizeof thdr);
+    uint64_t code = geo_code(geo_world_x(0.0), geo_world_y(0.0));
+    uint64_t ts = (uint64_t)INT64_C(1700000000);
+    unsigned char rec[16];
+    for (unsigned k = 0u; k < 8u; k++) {
+        rec[k] = (unsigned char)(code >> (8u * k));
+        rec[8u + k] = (unsigned char)(ts >> (8u * k));
+    }
+    CHECK(fwrite(rec, 1, sizeof rec, in) == sizeof rec);
+    CHECK(fflush(in) == 0 && fseeko(in, 0, SEEK_SET) == 0);
+    struct build *b = build_start(1024u, runs);
+    CHECK(b != NULL && build_add_mode(b, in, 2) == BUILD_OK);
+    struct build_finish_opts opts = {.format = BUILD_FORMAT_V2, .time_step = 60u};
+    struct build_header hdr;
+    size_t ru = 0u;
+    CHECK(build_finish_opts(b, out, &opts, &hdr, &ru) == BUILD_OK);
+    build_free(b);
+    CHECK(fseeko(out, 0, SEEK_END) == 0);
+    off_t sz = ftello(out);
+    CHECK(sz > 0 && fseeko(out, 0, SEEK_SET) == 0);
+    unsigned char *v2buf = malloc((size_t)sz);
+    CHECK(v2buf != NULL && fread(v2buf, 1, (size_t)sz, out) == (size_t)sz);
+    fclose(in);
+    fclose(runs);
+    fclose(out);
+    CHECK(tilefile_check(v2buf, (size_t)sz, &ds[1].file) == TILEFILE_OK);
+
+    /* Accepted poly on count, histogram, export (literal commas and %2C), plus HEAD. */
+    struct route r = server_route("GET", "/api/datasets/timed/count?poly=-1,0,1,0,0,1&t0=1&t1=2", ds, 2);
+    CHECK(r.kind == ROUTE_COUNT && r.has_poly == 1 && strcmp(r.poly_text, "-1,0,1,0,0,1") == 0 && r.has_time == 1);
+    r = server_route("HEAD", "/api/datasets/timed/histogram?poly=-1%2C0%2C1%2C0%2C0%2C1&bins=128", ds, 2);
+    CHECK(r.kind == ROUTE_HISTOGRAM && r.has_poly == 1 && strcmp(r.poly_text, "-1,0,1,0,0,1") == 0 && r.hist_bins == 128u);
+    r = server_route("GET", "/api/datasets/timed/export.csv?poly=-1,0,1,0,0,1&limit=50&include_time=1", ds, 2);
+    CHECK(r.kind == ROUTE_EXPORT && r.has_poly == 1 && r.limit == 50u && r.include_time == 1);
+
+    /* Exact 3199 decoded bytes accepted into route; 3200 decoded bytes -> ROUTE_UNPROCESSABLE (422);
+     * malformed trailing %00 or %ZZ past byte 3199 still returns 400 (ROUTE_BAD_REQUEST) over 422! */
+    char url[4096];
+    size_t p = (size_t)snprintf(url, sizeof url, "/api/datasets/timed/count?poly=");
+    memset(url + p, '1', 3199u);
+    url[p + 3199u] = '\0';
+    r = server_route("GET", url, ds, 2);
+    CHECK(r.kind == ROUTE_COUNT && r.has_poly == 1 && strlen(r.poly_text) == 3199u);
+    url[p + 3199u] = '1';
+    url[p + 3200u] = '\0';
+    r = server_route("GET", url, ds, 2);
+    CHECK(r.kind == ROUTE_UNPROCESSABLE && r.dataset == &ds[1]);
+    memcpy(url + p + 3200u, "%00", 4u);
+    CHECK(server_route("GET", url, ds, 2).kind == ROUTE_BAD_REQUEST);
+    memcpy(url + p + 3200u, "%ZZ", 4u);
+    CHECK(server_route("GET", url, ds, 2).kind == ROUTE_BAD_REQUEST);
+    url[p + 3200u] = '\0';
+
+    /* Reject mixed bbox+poly, missing both, duplicate poly, encoded NUL, bare/empty poly, hotspots/tile poly, POST. */
+    CHECK(server_route("GET", "/api/datasets/timed/count?bbox=0,0,1,1&poly=0,0,1,0,0,1", ds, 2).kind == ROUTE_BAD_REQUEST);
+    CHECK(server_route("GET", "/api/datasets/timed/count?t0=1&t1=2", ds, 2).kind == ROUTE_BAD_REQUEST);
+    CHECK(server_route("GET", "/api/datasets/timed/count?poly=0,0,1,0,0,1&poly=0,0,1,0,0,1", ds, 2).kind == ROUTE_BAD_REQUEST);
+    CHECK(server_route("GET", "/api/datasets/timed/count?poly=0%00,0,1,0,0,1", ds, 2).kind == ROUTE_BAD_REQUEST);
+    CHECK(server_route("GET", "/api/datasets/timed/count?poly=", ds, 2).kind == ROUTE_BAD_REQUEST);
+    CHECK(server_route("GET", "/api/datasets/timed/histogram?poly=0,0,1,0,0,1&bins=128&t0=1&t1=2", ds, 2).kind == ROUTE_BAD_REQUEST);
+    CHECK(server_route("GET", "/api/datasets/untimed/histogram?poly=0,0,1,0,0,1&bins=128", ds, 2).kind == ROUTE_BAD_REQUEST);
+    CHECK(server_route("GET", "/api/datasets/timed/hotspots?poly=0,0,1,0,0,1", ds, 2).kind == ROUTE_BAD_REQUEST);
+    CHECK(server_route("GET", "/tiles/timed/0/0/0.png?poly=0,0,1,0,0,1", ds, 2).kind == ROUTE_BAD_REQUEST);
+    CHECK(server_route("GET", "/tiles/timed/0/0/0.counts?poly=0,0,1,0,0,1", ds, 2).kind == ROUTE_BAD_REQUEST);
+    CHECK(server_route("POST", "/api/datasets/timed/count?poly=0,0,1,0,0,1", ds, 2).kind == ROUTE_BAD_METHOD);
+
+    /* server_head_decide reports 422 for >3199 decoded bytes while keeping 414 for >=8192 request lines. */
+    char head_buf[4096];
+    int hn = snprintf(head_buf, sizeof head_buf, "GET %s HTTP/1.1\r\nHost: localhost\r\n\r\n", url);
+    CHECK(hn > 0 && (size_t)hn < sizeof head_buf);
+    struct server_head_state st = {.used = (size_t)hn};
+    struct server_head_decision dec;
+    server_head_decide(head_buf, &st, ds, 2, &dec);
+    CHECK(dec.status == SERVER_HEAD_ERROR && dec.error_code == 422 && dec.route.dataset == &ds[1]);
+
+    char big_head[SERVER_MAX_REQUEST + 1];
+    size_t bp = (size_t)snprintf(big_head, sizeof big_head, "GET /api/datasets/timed/count?poly=");
+    memset(big_head + bp, '1', SERVER_MAX_REQUEST - bp);
+    struct server_head_state bst = {.used = SERVER_MAX_REQUEST};
+    server_head_decide(big_head, &bst, ds, 2, &dec);
+    CHECK(dec.status == SERVER_HEAD_ERROR && dec.error_code == 414);
+
+    tilefile_close(&ds[1].file);
+    free(v2buf);
+}
+
 const struct check_case server_cases[] = {
     {"etag_compute_is_deterministic_and_sensitive_to_bytes_and_points",
      "non-deterministic ETag, missing byte sensitivity, or identical PNG bytes with different X-Points sharing an ETag (step 22)",
@@ -642,5 +741,8 @@ const struct check_case server_cases[] = {
     {"www_prepare_file_handles_compressed_uncompressed_and_root_check",
      "compressed www/index.html failing to inflate, uncompressed zsize==0 fallback breaking, corrupt zlib payload crashing/leaking, or root page missing src=\"/app.js\" passing startup check (step 31)",
      www_prepare_file_handles_compressed_uncompressed_and_root_check},
+    {"server_route_poly_selection_and_422_size_cap",
+     "?poly= accepted with bbox, duplicate poly, encoded NUL, >3199B returning 400 instead of 422, poly accepted on hotspots/tiles, or POST bypassing 405 (step 37)",
+     server_route_poly_selection_and_422_size_cap},
 };
 const size_t server_cases_count = sizeof server_cases / sizeof server_cases[0];

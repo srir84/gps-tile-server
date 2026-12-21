@@ -2194,6 +2194,7 @@ struct gpt2_cursor {
     struct gpt2_error err; /* first error sticks */
     int tls_pooled;
     int in_use;
+    struct wm_work_budget *budget; /* optional borrowed work cap (NULL = unlimited) */
 };
 
 static void gpt2_cursor_unpin_all(struct gpt2_cursor *c)
@@ -2303,6 +2304,7 @@ struct gpt2_cursor *gpt2_cursor_acquire(const struct gpt2_file *g)
                 c->slot[i].n = 0;
                 c->slot[i].raw_len = 0;
             }
+            c->budget = NULL;
             c->in_use = 1;
             return c;
         }
@@ -2314,6 +2316,7 @@ void gpt2_cursor_release(struct gpt2_cursor *c)
 {
     if (c == NULL)
         return;
+    c->budget = NULL;
     gpt2_cursor_unpin_all(c);
     if (c->tls_pooled) {
         time_sc_free_sparse(c->time_sc);
@@ -2323,6 +2326,12 @@ void gpt2_cursor_release(struct gpt2_cursor *c)
         return;
     }
     gpt2_cursor_free(c);
+}
+
+void gpt2_cursor_set_budget(struct gpt2_cursor *c, struct wm_work_budget *budget)
+{
+    if (c != NULL)
+        c->budget = budget;
 }
 
 const struct gpt2_error *gpt2_cursor_error(const struct gpt2_cursor *c)
@@ -2335,8 +2344,21 @@ static void cursor_set_err(struct gpt2_cursor *c, enum gpt2_err_code code, int s
 {
     if (c->err.code == GPT2_OK) {
         c->err = (struct gpt2_error){code, sys_errno, what, where};
-        tilefile_record_error("gpt2", what, where, 1, sys_errno);
+        if (code != GPT2_E_LIMIT)
+            tilefile_record_error("gpt2", what, where, 1, sys_errno);
     }
+}
+
+static int gpt2_charge_payload(struct gpt2_cursor *c, uint64_t bytes, uint64_t where)
+{
+    if (c->budget == NULL)
+        return 0;
+    if (bytes > c->budget->payload_bytes_left) {
+        cursor_set_err(c, GPT2_E_LIMIT, 0, "superblock payload read budget exceeded", where);
+        return -1;
+    }
+    c->budget->payload_bytes_left -= bytes;
+    return 0;
 }
 
 static int cursor_ensure_raw_pool(struct gpt2_cursor *c)
@@ -2500,6 +2522,8 @@ static int sb_fetch_verified(struct gpt2_cursor *c, uint64_t b, int allow_cursor
             cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock length out of bounds", b);
             return -1;
         }
+        if (gpt2_charge_payload(c, clen, b) != 0)
+            return -1;
         ent = blkcache_alloc((size_t)clen);
         if (ent == NULL) {
             cursor_set_err(c, GPT2_E_NOMEM, ENOMEM, "out of memory allocating superblock cache entry", b);
@@ -2565,12 +2589,14 @@ static int sb_fetch_verified(struct gpt2_cursor *c, uint64_t b, int allow_cursor
             return 0;
         }
     }
-    if (cursor_ensure_raw_pool(c) != 0)
-        return -1;
     if (clen == 0u || clen > FOR64_MAX_SUPER_BYTES) {
         cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock length out of bounds", b);
         return -1;
     }
+    if (gpt2_charge_payload(c, clen, b) != 0)
+        return -1;
+    if (cursor_ensure_raw_pool(c) != 0)
+        return -1;
     unsigned victim = pick_lru_slot(c);
     struct sb_slot *s = &c->slot[victim];
     ++c->clock; /* bump before clobbering slot so re-entrant gpt2_scan detects even a failed fetch */

@@ -26,7 +26,16 @@ enum wm_err {
     WM_E_ARG = -1,
     WM_E_IO = -2,
     WM_E_CORRUPT = -3,
-    WM_E_NOMEM = -4
+    WM_E_NOMEM = -4,
+    WM_E_LIMIT = -5
+};
+
+/* Optional per-request work budget borrowed by wm_cursor / gpt2_cursor during bounded queries
+ * (step 37). NULL means unlimited (all bbox/tile paths). payload_bytes_left counts demand-read
+ * bytes on misses only; wm_positions_left applies equally on cache hits and misses. */
+struct wm_work_budget {
+    uint64_t wm_positions_left;
+    uint64_t payload_bytes_left;
 };
 
 struct wm_params {
@@ -121,6 +130,7 @@ struct wm_cursor *wm_cursor_new(const struct wm_index *wm);
 void wm_cursor_free(struct wm_cursor *c);
 struct wm_cursor *wm_cursor_acquire(const struct wm_index *wm);
 void wm_cursor_release(struct wm_cursor *c);
+void wm_cursor_set_budget(struct wm_cursor *c, struct wm_work_budget *budget);
 enum wm_err wm_cursor_error(const struct wm_cursor *c);
 int wm_cursor_errno(const struct wm_cursor *c);
 /* 1 if the cursor's pread I/O buffer is 64-byte cache-line aligned. */

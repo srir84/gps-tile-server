@@ -1,6 +1,6 @@
 # Step reports
 
-gpstiles is being built in small, reviewed steps across seven stages (v1 in stages 1–5; v2 in stage 6; world-class hardening & optimization in stage 7). Each report has the real command output, the bugs planted to prove the tests, and what the reviewers found.
+gpstiles is being built in small, reviewed steps across nine stages (v1 in stages 1–5; v2 in stage 6; world-class hardening & optimization in stage 7; v2.4.0 ecosystem & WASM in stage 8; v3.0.0 spatial/epoch moat in stage 9). Each report has the real command output, the bugs planted to prove the tests, and what the reviewers found.
 
 | Stage | Step | Built |
 |---|---|---|
@@ -44,6 +44,7 @@ gpstiles is being built in small, reviewed steps across seven stages (v1 in stag
 | | [34](step-34.md) | `pip install gpstiles` platform wheels (`python/`), NumPy/PyArrow/GeoParquet/DuckDB streaming bridge, Jupyter `show()`, MapLibre GL JS 4.7.1 & deck.gl 9.0.34 `examples/`, `wheels.yml`, `VERIFY.md`, `SECURITY.md` (`0 B` C growth) |
 | | [35](step-35.md) | Zero-code NYC 668M monthly-vs-monolith ABBA proof (`3,292` DuckDB-verified checks: `1.93×–3.58×` faster on timed classes, `5.60×` slower on `wide_full` → monolith stays default) + Sans-I/O `ReadBatch` (`src/read_batch.h`, `src/wm.c`, `src/gpt2.c`, opt-in `WILLNEED`, `445,008 B` x86_64) |
 | | [36](step-36.md) | Browser-local WASM reader (`make wasm`, `231 KiB` `.wasm`, `0 B` net native growth): synchronous `FileReaderSync` + persistent OPFS + multi-tab Service Worker driving unmodified `www/`, verified on 45 golden vectors, 2,000 live queries, 100 bit-flips, and headless Chrome (`v2.4.0` complete) |
+| 9 · v3.0.0 spatial & epochs | [37](step-37.md) | Exact single-polygon `GET ?poly=` (`/count`, `/histogram`, `/export.csv`, `0 B` `.gpt2` format change): exact C11 integer `ST_Covers` kernel (`<= 64` vertices), 9 hard work budgets + HTTP `422`, PostGIS SRID-0 40/40 differential, `461,392 B` x86_64 (`+62,896 B` headroom) |
 
 ## Where the evidence is
 

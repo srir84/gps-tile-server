@@ -1711,6 +1711,7 @@ struct wm_cursor {
     uint8_t lvl_pin_next[WM_MAX_BITS];
     int tls_pooled;
     int in_use;
+    struct wm_work_budget *budget; /* optional borrowed work cap (NULL = unlimited) */
 };
 
 static void wm_cursor_unpin_all(struct wm_cursor *c)
@@ -1861,6 +1862,7 @@ struct wm_cursor *wm_cursor_acquire(const struct wm_index *wm)
             c->multi_span_batches = 0u;
             c->byte_cap_carries = 0u;
             c->last_level = -1;
+            c->budget = NULL;
             c->in_use = 1;
             return c;
         }
@@ -1872,6 +1874,7 @@ void wm_cursor_release(struct wm_cursor *c)
 {
     if (c == NULL)
         return;
+    c->budget = NULL;
     wm_cursor_unpin_all(c);
     if (c->tls_pooled) {
         if (c->iv_cap > WM_CURSOR_RETAIN_IV_CAP || c->part_cap > WM_CURSOR_RETAIN_IV_CAP + 1u ||
@@ -1882,6 +1885,12 @@ void wm_cursor_release(struct wm_cursor *c)
         return;
     }
     wm_cursor_free(c);
+}
+
+void wm_cursor_set_budget(struct wm_cursor *c, struct wm_work_budget *budget)
+{
+    if (c != NULL)
+        c->budget = budget;
 }
 
 enum wm_err wm_cursor_error(const struct wm_cursor *c)
@@ -1936,6 +1945,8 @@ static void wm_set_err_at(struct wm_cursor *c, enum wm_err err, int sys_errno, c
     if (c->err == WM_OK) {
         c->err = err;
         c->sys_errno = sys_errno;
+        if (err == WM_E_LIMIT)
+            return;
         const char *msg = what != NULL ? what
                         : err == WM_E_IO      ? "pread I/O error"
                         : err == WM_E_NOMEM   ? "out of memory"
@@ -1943,6 +1954,30 @@ static void wm_set_err_at(struct wm_cursor *c, enum wm_err err, int sys_errno, c
                                               : "invalid wavelet-matrix argument";
         tilefile_record_error("wm", msg, where, has_where, sys_errno);
     }
+}
+
+static int wm_charge_positions(struct wm_cursor *c, uint64_t cost)
+{
+    if (c->budget == NULL)
+        return 0;
+    if (cost > c->budget->wm_positions_left) {
+        wm_set_err_at(c, WM_E_LIMIT, 0, "WM position work budget exceeded", cost, 0);
+        return -1;
+    }
+    c->budget->wm_positions_left -= cost;
+    return 0;
+}
+
+static int wm_charge_payload(struct wm_cursor *c, uint64_t bytes)
+{
+    if (c->budget == NULL)
+        return 0;
+    if (bytes > c->budget->payload_bytes_left) {
+        wm_set_err_at(c, WM_E_LIMIT, 0, "WM payload read budget exceeded", bytes, 0);
+        return -1;
+    }
+    c->budget->payload_bytes_left -= bytes;
+    return 0;
 }
 
 static void wm_set_err(struct wm_cursor *c, enum wm_err err, int sys_errno)
@@ -2110,6 +2145,8 @@ static int read_verified_lines(struct wm_cursor *c, unsigned d, uint64_t want_lo
         wm_set_err_at(c, WM_E_CORRUPT, 0, "chunk read exceeds WM_IO_MAX", base_chk + chk_lo, 1);
         return -1;
     }
+    if (wm_charge_payload(c, (uint64_t)bytes) != 0)
+        return -1;
     if (wm_ensure_io(c) != 0) {
         wm_set_err(c, WM_E_NOMEM, ENOMEM);
         return -1;
@@ -2227,6 +2264,8 @@ static int wm_fetch_chunk_cached(struct wm_cursor *c, struct blkcache *cache, un
     size_t nlines = (size_t)(cl1 - cl0);
     size_t clen = nlines * WM_LINE_BYTES;
     uint64_t rd_off = wm->lvl_off[d] + cl0 * WM_LINE_BYTES;
+    if (wm_charge_payload(c, (uint64_t)clen) != 0)
+        return -1;
     if (wm_ensure_io(c) != 0) {
         wm_set_err(c, WM_E_NOMEM, ENOMEM);
         return -1;
@@ -2367,6 +2406,8 @@ static int level_rank1_sorted(struct wm_cursor *c, unsigned d, const uint64_t *p
     uint64_t ones = wm->n - wm->zeros[d];
     uint64_t ranks_done = 0u;
     size_t i = 0;
+    if (wm_charge_positions(c, (uint64_t)m) != 0)
+        return -1;
 
 restart_policy:;
     struct blkcache *cache = wm_active_cache(wm);
@@ -2544,6 +2585,10 @@ restart_policy:;
                 }
             }
 
+            if (wm_charge_payload(c, (uint64_t)rb.used) != 0) {
+                blkcache_release(prefetched);
+                return -1;
+            }
             if (wm_ensure_io(c) != 0) {
                 blkcache_release(prefetched);
                 wm_set_err(c, WM_E_NOMEM, ENOMEM);
@@ -3901,8 +3946,10 @@ int wm_extract(struct wm_cursor *c, uint64_t a, uint64_t b, uint16_t *out)
     size_t m = (size_t)(b - a);
     if (m == 0u)
         return 0;
-    tilefile_explain_inc_wm_extracts(1u);
     const struct wm_index *wm = c->wm;
+    if (wm_charge_positions(c, (uint64_t)m * (uint64_t)wm->params.wm_bits) != 0)
+        return -1;
+    tilefile_explain_inc_wm_extracts(1u);
     if (ensure_cursor_cap(c, m) != 0)
         return -1;
 
@@ -4052,6 +4099,11 @@ int wm_extract(struct wm_cursor *c, uint64_t a, uint64_t b, uint16_t *out)
                     blkcache_release(prefetched);
                     wm_set_err_at(c, WM_E_CORRUPT, 0, "chunk read exceeds WM_IO_MAX",
                                   (uint64_t)d * wm->cpl + chk_lo, 1);
+                    rc = -1;
+                    goto done;
+                }
+                if (wm_charge_payload(c, (uint64_t)bytes) != 0) {
+                    blkcache_release(prefetched);
                     rc = -1;
                     goto done;
                 }

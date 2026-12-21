@@ -1,0 +1,3 @@
+GET /api/datasets/tdrive/histogram?poly=-74.02%2C40.70%2C-73.96%2C40.70%2C-73.99%2C40.78&bins=128 HTTP/1.1
+Host: localhost
+

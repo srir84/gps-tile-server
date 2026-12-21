@@ -96,11 +96,11 @@ Number map squares in a "Z" pattern: two bits per zoom pick a quarter, so **ever
 
 **Start reading the C code at:**
 - [`geo_code()` in `src/geo.c`](src/geo.c#L74) — 64-bit Morton Z-order bit interleaving
-- [`gpt2_tile_counts()` in `src/gpt2.c`](src/gpt2.c#L3001) — `.gpt2` sparse-pyramid + superblock tile renderer
+- [`gpt2_tile_counts()` in `src/gpt2.c`](src/gpt2.c#L3027) — `.gpt2` sparse-pyramid + superblock tile renderer
 - [`count_cell()` in `src/render.c`](src/render.c#L26) — 30-line implicit quadtree subdivision (v1 `.gpt` engine)
 - [`for64_encode_super()` in `src/for64.c`](src/for64.c#L116) — superblocked Frame-of-Reference delta compression
-- [`wm_range_count_many()` in `src/wm.c`](src/wm.c#L3109) — level-synchronous empty-dropping Wavelet-Matrix time engine
-- [`server_run()` in `src/server.c`](src/server.c#L4449) — non-blocking HTTP/1.1 keep-alive `poll()` reactor + isolated worker pools
+- [`wm_range_count_many()` in `src/wm.c`](src/wm.c#L3154) — level-synchronous empty-dropping Wavelet-Matrix time engine
+- [`server_run()` in `src/server.c`](src/server.c#L4778) — non-blocking HTTP/1.1 keep-alive `poll()` reactor + isolated worker pools
 
 ## Real-world gallery
 
@@ -145,10 +145,10 @@ Number map squares in a "Z" pattern: two bits per zoom pick a quarter, so **ever
 | `GET /metrics` | Prometheus text exposition (request counts, latency histograms, inline 304s, cache & queue gauges, process RSS, build info) |
 | `GET /api/datasets` &amp; `/api/datasets/{id}` | Dataset metadata: bounds, start view, `max_pixel`, `format`, `?v=` fingerprint, `.gpt2` `storage` stats, optional `time` span |
 | `GET /tiles/{id}/{z}/{x}/{y}.png[?t0=&t1=[&t0b=&t1b=]&max=&v=]` | 256×256 heat-map PNG (`X-Points`, reactor-inline `304`, `?v=` immutable), or exact diverging Blue/Red `B − A` diff PNG with `&t0b=&t1b=` (`t0/t1` = A, `t0b/t1b` = B; `X-Points`, `X-Points-A/B`, worker-side `304`, `?v=` immutable) |
-| `GET /api/datasets/{id}/count?bbox=w,s,e,n[&t0=&t1=]` | Exact JSON point count inside `bbox` and optional closed time interval (`Server-Timing`) |
-| `GET /api/datasets/{id}/histogram?bbox=w,s,e,n&bins=64\|128\|256` | Wavelet-Matrix time distribution (`Σ counts == /count`, `Server-Timing`) |
+| `GET /api/datasets/{id}/count?(bbox=w,s,e,n\|poly=lon0,lat0,...)[&t0=&t1=]` | Exact JSON point count inside `bbox` or a simple non-self-intersecting polygon (`3..64` vertices, implicit closure, `ST_Covers` boundary inclusion, `<= 3,199` decoded bytes, HTTP `422` work budgets) and optional closed time interval (`Server-Timing`) |
+| `GET /api/datasets/{id}/histogram?(bbox=w,s,e,n\|poly=lon0,lat0,...)&bins=64\|128\|256` | Wavelet-Matrix time distribution (`Σ counts == /count`, `Server-Timing`) |
 | `GET /api/datasets/{id}/hotspots[?bbox=w,s,e,n][&t0=&t1=][&t0b=&t1b=][&k=1..8][&v=]` | Spatially separated top-K clusters (or surges & drops in diff mode) with exact boundary clipping inside `bbox` (`Server-Timing`, `ETag`, `?v=` immutable) |
-| `GET /api/datasets/{id}/export.csv?bbox=w,s,e,n[&limit=N][&t0=&t1=][&include_time=1]` | Streamed CSV (`lon,lat`, or `lon,lat,time_utc` with `&include_time=1`; headers `X-Total-Points`, `X-Rows`) |
+| `GET /api/datasets/{id}/export.csv?(bbox=w,s,e,n\|poly=lon0,lat0,...)[&limit=N][&t0=&t1=][&include_time=1]` | Streamed CSV (`lon,lat`, or `lon,lat,time_utc` with `&include_time=1`; headers `X-Total-Points`, `X-Rows`; polygon exports stage up to `65,536` rows pre-header) |
 
 </details>
 

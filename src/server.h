@@ -28,6 +28,7 @@
 #define SERVER_VTAG_LEN 32         /* 32-char lowercase hex dataset+render version token (Step 28) */
 #define SERVER_MAX_ALLOW_HOSTS 16  /* max --allow-host entries */
 #define SERVER_MAX_CORS_ORIGIN 128 /* max --cors ORIGIN length */
+#define SERVER_MAX_POLY_TEXT AREA_POLY_MAX_TEXT /* max decoded bytes of ?poly= (3199) */
 
 struct blkcache;
 
@@ -112,15 +113,16 @@ enum route_kind {
     ROUTE_DATASET,   /* GET /api/datasets/{id} */
     ROUTE_TILEJSON,  /* GET /api/datasets/{id}/tilejson.json (TileJSON 3.0.0, reactor-inline) */
     ROUTE_TILE,      /* GET /tiles/{id}/{z}/{x}/{y}.{png|counts}[?t0=&t1=[&t0b=&t1b=]&max=&v=] */
-    ROUTE_COUNT,     /* GET /api/datasets/{id}/count?bbox=w,s,e,n[&t0=&t1=] */
-    ROUTE_HISTOGRAM, /* GET /api/datasets/{id}/histogram?bbox=w,s,e,n&bins=64|128|256 */
+    ROUTE_COUNT,     /* GET /api/datasets/{id}/count?(bbox=w,s,e,n|poly=lon0,lat0,...)[&t0=&t1=] */
+    ROUTE_HISTOGRAM, /* GET /api/datasets/{id}/histogram?(bbox=w,s,e,n|poly=lon0,lat0,...)&bins=64|128|256 */
     ROUTE_HOTSPOTS,  /* GET /api/datasets/{id}/hotspots[?bbox=w,s,e,n][&t0=&t1=][&t0b=&t1b=][&k=1..8][&v=] */
-    ROUTE_EXPORT,    /* GET /api/datasets/{id}/export.csv?bbox=w,s,e,n[&limit=N][&t0=&t1=][&include_time=1] */
+    ROUTE_EXPORT,    /* GET /api/datasets/{id}/export.csv?(bbox=...|poly=...)[&limit=N][&t0=&t1=][&include_time=1] */
     ROUTE_METRICS,   /* GET /metrics (Prometheus text exposition, reactor-inline) */
     ROUTE_HEALTHZ,   /* GET /healthz (JSON readiness/health probe, reactor-inline) */
     ROUTE_NOT_FOUND,
     ROUTE_BAD_REQUEST,
-    ROUTE_BAD_METHOD
+    ROUTE_BAD_METHOD,
+    ROUTE_UNPROCESSABLE
 };
 
 struct route {
@@ -144,14 +146,18 @@ struct route {
     int has_v;                   /* 1 when ?v=<token> is set on TILE or HOTSPOTS */
     char v_tag[SERVER_VTAG_LEN + 1];
     int include_time;            /* 1 when opt-in &include_time=1 is set on ROUTE_EXPORT */
+    int has_poly;                /* 1 when ?poly= replaces ?bbox= on COUNT, HISTOGRAM, or EXPORT */
+    const char *poly_text;       /* bounded decoded ?poly= (in conn::poly_buf or standalone TLS); validated on workers */
 };
 
+/* Standalone helpers borrow thread-local polygon text storage until the next call on that thread;
+ * production server_run*() stores decoded ?poly= text in per-connection conn::poly_buf. */
 struct route server_route(const char *method, const char *target, const struct dataset *datasets, size_t count);
 
 enum server_head_status {
     SERVER_HEAD_INCOMPLETE = 0, /* need more bytes */
     SERVER_HEAD_OK = 1,         /* parsed & routed cleanly */
-    SERVER_HEAD_ERROR = 2       /* immediate HTTP error (400/403/405/414/431) */
+    SERVER_HEAD_ERROR = 2       /* immediate HTTP error (400/403/405/414/422/431) */
 };
 
 struct server_head_state {
@@ -168,7 +174,7 @@ enum server_http_method {
 
 struct server_head_decision {
     enum server_head_status status;
-    int error_code;        /* 400, 403, 405, 414, 431 on SERVER_HEAD_ERROR */
+    int error_code;        /* 400, 403, 405, 414, 422, 431 on SERVER_HEAD_ERROR */
     const char *error_msg; /* error detail on SERVER_HEAD_ERROR */
     enum server_http_method method_kind;
     int is_head;

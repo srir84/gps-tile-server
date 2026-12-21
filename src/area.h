@@ -30,7 +30,9 @@ enum area_status {
     AREA_OK = 0,
     AREA_NO_MEMORY = -1,
     AREA_IO_ERROR = -2,
-    AREA_DATA_ERROR = -3
+    AREA_DATA_ERROR = -3,
+    AREA_LIMIT = -4,
+    AREA_BAD_POLY = -5
 };
 
 enum area_points_status {
@@ -125,6 +127,64 @@ int area_render_diff_png(const uint64_t counts_a[256 * 256], const uint64_t coun
  * when non-NULL. Exposed so .counts tiles work uniformly for both v1 .gpt and v2 .gpt2 (step 33). */
 void area_v1_tile_counts(const struct tilefile *tf, unsigned z, uint32_t tx, uint32_t ty,
                          uint64_t counts[256 * 256], uint64_t *points_out);
+
+/* Exact single-polygon queries (step 37): 3..64 snapped world-unit vertices, <= 3199 decoded bytes,
+ * exact C11 integer ST_Covers predicates (boundary-inclusive, zero float/int128), fixed interval
+ * buffer, and hard per-request CPU/IO/export budgets returning AREA_LIMIT (HTTP 422). */
+#define AREA_POLY_MIN_VERTS 3u
+#define AREA_POLY_MAX_VERTS 64u
+#define AREA_POLY_MAX_TEXT 3199u
+
+struct area_xy {
+    uint32_t x, y;
+};
+
+struct area_polygon {
+    struct area_box bounds;
+    struct area_xy v[AREA_POLY_MAX_VERTS];
+    uint32_t n;
+};
+
+struct area_poly_row {
+    uint32_t x, y;
+    uint16_t bucket;
+};
+
+struct area_poly_request {
+    int has_time, export_rows, include_time;
+    int64_t t0, t1;
+    uint32_t bins;  /* zero except histogram (64, 128, or 256) */
+    uint32_t limit; /* zero except export */
+};
+
+struct area_poly_result {
+    uint64_t total;
+    struct area_histogram hist;
+    struct area_poly_row *rows;
+    uint32_t nrows;
+};
+
+struct area_poly_limits {
+    uint64_t max_cells;
+    uint64_t max_lower_bounds;
+    uint64_t max_geom_ops;
+    uint64_t max_partial_pts;
+    uint32_t max_intervals;
+    uint64_t max_wm_positions;
+    uint64_t max_payload_bytes;
+    uint64_t max_export_considered;
+    uint32_t max_export_rows;
+};
+
+void area_poly_default_limits(struct area_poly_limits *out);
+enum area_status area_parse_poly(const char *s, struct area_polygon *out);
+enum area_status area_parse_poly_msg(const char *s, struct area_polygon *out, const char **why_out);
+enum area_status area_poly_query(const struct tilefile *tf, const struct area_polygon *poly,
+                                 const struct area_poly_request *req, struct area_poly_result *out);
+enum area_status area_poly_query_limits(const struct tilefile *tf, const struct area_polygon *poly,
+                                        const struct area_poly_request *req,
+                                        const struct area_poly_limits *limits,
+                                        struct area_poly_result *out, const char **why_out);
 
 /* Unchecked v1-compatible wrappers. */
 uint64_t area_count(const struct tilefile *tf, const struct area_box *box);

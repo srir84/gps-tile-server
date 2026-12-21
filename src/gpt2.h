@@ -34,7 +34,8 @@ enum gpt2_err_code {
     GPT2_E_ARG,
     GPT2_E_IO,
     GPT2_E_CORRUPT,
-    GPT2_E_NOMEM
+    GPT2_E_NOMEM,
+    GPT2_E_LIMIT
 };
 
 struct gpt2_error {
@@ -115,6 +116,7 @@ void gpt2_cursor_free(struct gpt2_cursor *c);
  * atexit() on the main thread). Always resets sticky errors and private slots on acquire. */
 struct gpt2_cursor *gpt2_cursor_acquire(const struct gpt2_file *g);
 void gpt2_cursor_release(struct gpt2_cursor *c);
+void gpt2_cursor_set_budget(struct gpt2_cursor *c, struct wm_work_budget *budget);
 const struct gpt2_error *gpt2_cursor_error(const struct gpt2_cursor *c);
 
 /* Reads keys[i] (i < count) into *code_out, checking superblock CRC-32 and canonical encoding. */

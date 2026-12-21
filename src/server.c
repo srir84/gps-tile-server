@@ -519,6 +519,7 @@ static int query_value(const char *query, const char *name, char *out, size_t si
         if (found++)
             return QUERY_TWICE;
         size_t n = 0;
+        int too_long = 0;
         for (const char *v = p + name_length + 1; v < p + length; v++) {
             int c = (unsigned char)*v;
             if (c == '%') {
@@ -531,9 +532,12 @@ static int query_value(const char *query, const char *name, char *out, size_t si
             if (c == '\0')
                 return QUERY_BAD_ESCAPE;
             if (n + 1 >= size)
-                return QUERY_TOO_LONG;
-            out[n++] = (char)c;
+                too_long = 1;
+            else
+                out[n++] = (char)c;
         }
+        if (too_long)
+            return QUERY_TOO_LONG;
         out[n] = '\0';
     }
     return found;
@@ -696,21 +700,70 @@ static int valid_v_token(const char *s)
     return 1;
 }
 
-static struct route histogram_route(const struct dataset *d, const char *query)
+/* Shared shape-parameter selector for /count, /histogram, and /export.csv (step 37):
+ * requires exactly one of bbox or poly. Bbox is parsed inline (unchanged); poly is decoded once
+ * into caller-provided `poly_buf[0..poly_cap)` and validated on workers, never on the reactor. */
+static int parse_shape_param(const char *query, struct route *r, char *poly_buf, size_t poly_cap,
+                             const char **why_out, int *is_422_out)
 {
-    static const char *const hist_names[] = {"bbox", "bins", NULL};
+    *is_422_out = 0;
+    int bare_b = 0, bare_p = 0;
+    int mb = query_mentions_name(query, "bbox", &bare_b);
+    int mp = query_mentions_name(query, "poly", &bare_p);
+    if (mb > 0 && mp > 0) {
+        *why_out = "specify only one of bbox or poly";
+        return -1;
+    }
+    if (mb == 0 && mp == 0) {
+        *why_out = "bbox=west,south,east,north is required";
+        return -1;
+    }
+    if (mb > 0) {
+        char text[128];
+        int found = query_value(query, "bbox", text, sizeof text);
+        if (found < 0) {
+            *why_out = found == QUERY_TWICE    ? "bbox is given more than once"
+                     : found == QUERY_TOO_LONG ? "bbox is too long (127 characters at most)"
+                                               : "bbox has a bad %-escape";
+            return -1;
+        }
+        if (found == 0 || area_parse_bbox(text, &r->box, why_out) != 0)
+            return -1;
+        return 0;
+    }
+    if (mp > 1) {
+        *why_out = "poly is given more than once";
+        return -1;
+    }
+    if (bare_p) {
+        *why_out = "poly must list 3 to 64 lon,lat vertices";
+        return -1;
+    }
+    int found = query_value(query, "poly", poly_buf, poly_cap);
+    if (found < 0) {
+        if (found == QUERY_TOO_LONG) {
+            *why_out = "poly exceeds 3199 decoded bytes";
+            *is_422_out = 1;
+            return -1;
+        }
+        *why_out = found == QUERY_TWICE ? "poly is given more than once" : "poly has a bad %-escape";
+        return -1;
+    }
+    if (found == 0 || poly_buf[0] == '\0') {
+        *why_out = "poly must list 3 to 64 lon,lat vertices";
+        return -1;
+    }
+    r->has_poly = 1;
+    r->poly_text = poly_buf;
+    return 0;
+}
+
+static struct route histogram_route(const struct dataset *d, const char *query, char *poly_buf, size_t poly_cap)
+{
+    static const char *const hist_names[] = {"bbox", "poly", "bins", NULL};
     if (!known_parameters(query, hist_names))
-        return error_route(ROUTE_BAD_REQUEST, "unknown parameter: histogram takes bbox and bins");
-    char text[128];
-    const char *why = "bbox=west,south,east,north is required";
+        return error_route(ROUTE_BAD_REQUEST, "unknown parameter: histogram takes bbox or poly and bins");
     struct route r = {.kind = ROUTE_HISTOGRAM, .dataset = d};
-    int found = query_value(query, "bbox", text, sizeof text);
-    if (found < 0)
-        return error_route(ROUTE_BAD_REQUEST, found == QUERY_TWICE      ? "bbox is given more than once"
-                                              : found == QUERY_TOO_LONG ? "bbox is too long (127 characters at most)"
-                                                                        : "bbox has a bad %-escape");
-    if (found == 0 || area_parse_bbox(text, &r.box, &why) != 0)
-        return error_route(ROUTE_BAD_REQUEST, why);
 
     char btext[32];
     int fb = query_value(query, "bins", btext, sizeof btext);
@@ -730,6 +783,11 @@ static struct route histogram_route(const struct dataset *d, const char *query)
 
     if (!tilefile_has_time(&d->file))
         return error_route(ROUTE_BAD_REQUEST, "dataset has no time index");
+
+    const char *why = "bbox=west,south,east,north is required";
+    int is_422 = 0;
+    if (parse_shape_param(query, &r, poly_buf, poly_cap, &why, &is_422) != 0)
+        return (struct route){.kind = is_422 ? ROUTE_UNPROCESSABLE : ROUTE_BAD_REQUEST, .dataset = d, .message = why};
     return r;
 }
 
@@ -790,25 +848,19 @@ static struct route hotspots_route(const struct dataset *d, const char *query)
     return r;
 }
 
-static struct route box_route(enum route_kind kind, const struct dataset *d, const char *query)
+static struct route box_route(enum route_kind kind, const struct dataset *d, const char *query,
+                              char *poly_buf, size_t poly_cap)
 {
-    static const char *const count_names[] = {"bbox", "t0", "t1", NULL};
-    static const char *const export_names[] = {"bbox", "limit", "t0", "t1", "include_time", NULL};
+    static const char *const count_names[] = {"bbox", "poly", "t0", "t1", NULL};
+    static const char *const export_names[] = {"bbox", "poly", "limit", "t0", "t1", "include_time", NULL};
     if (!known_parameters(query, kind == ROUTE_COUNT ? count_names : export_names))
         return error_route(ROUTE_BAD_REQUEST,
                            kind == ROUTE_COUNT
-                               ? "unknown parameter: count takes bbox and optional t0, t1"
-                               : "unknown parameter: export takes bbox, optional limit, t0, t1, include_time");
+                               ? "unknown parameter: count takes bbox or poly and optional t0, t1"
+                               : "unknown parameter: export takes bbox or poly, optional limit, t0, t1, include_time");
     char text[128];
     const char *why = "bbox=west,south,east,north is required";
     struct route r = {.kind = kind, .dataset = d, .limit = SERVER_MAX_EXPORT};
-    int found = query_value(query, "bbox", text, sizeof text);
-    if (found < 0)
-        return error_route(ROUTE_BAD_REQUEST, found == QUERY_TWICE      ? "bbox is given more than once"
-                                              : found == QUERY_TOO_LONG ? "bbox is too long (127 characters at most)"
-                                                                        : "bbox has a bad %-escape");
-    if (found == 0 || area_parse_bbox(text, &r.box, &why) != 0)
-        return error_route(ROUTE_BAD_REQUEST, why);
     int has_limit = query_value(query, "limit", text, sizeof text);
     uint32_t limit;
     if (has_limit == QUERY_TWICE)
@@ -838,11 +890,28 @@ static struct route box_route(enum route_kind kind, const struct dataset *d, con
             }
         }
     }
+    int is_422 = 0;
+    if (parse_shape_param(query, &r, poly_buf, poly_cap, &why, &is_422) != 0)
+        return (struct route){.kind = is_422 ? ROUTE_UNPROCESSABLE : ROUTE_BAD_REQUEST, .dataset = d, .message = why};
     return r;
 }
 
-struct route server_route(const char *method, const char *target, const struct dataset *datasets, size_t count)
+#if defined(__GNUC__) || defined(__clang__)
+#define SERVER_NOINLINE __attribute__((noinline))
+#else
+#define SERVER_NOINLINE
+#endif
+
+static _Thread_local char tls_poly_buf[SERVER_MAX_POLY_TEXT + 1];
+
+static SERVER_NOINLINE struct route server_route_into(const char *method, const char *target,
+                                                      const struct dataset *datasets, size_t count, char *poly_buf,
+                                                      size_t poly_cap)
 {
+    if (poly_buf == NULL || poly_cap == 0u) {
+        poly_buf = tls_poly_buf;
+        poly_cap = sizeof tls_poly_buf;
+    }
     if (strcmp(method, "GET") != 0 && strcmp(method, "HEAD") != 0)
         return error_route(ROUTE_BAD_METHOD, "only GET and HEAD are supported");
     size_t length = strcspn(target, "?");
@@ -882,10 +951,10 @@ struct route server_route(const char *method, const char *target, const struct d
             return (struct route){.kind = ROUTE_TILEJSON, .dataset = d};
         }
         if (kind == ROUTE_HISTOGRAM)
-            return histogram_route(d, query);
+            return histogram_route(d, query, poly_buf, poly_cap);
         if (kind == ROUTE_HOTSPOTS)
             return hotspots_route(d, query);
-        return box_route(kind, d, query);
+        return box_route(kind, d, query, poly_buf, poly_cap);
     }
     if (length > sizeof tiles - 1 && memcmp(target, tiles, sizeof tiles - 1) == 0) {
         const char *part[4], *p = target + sizeof tiles - 1;
@@ -968,6 +1037,11 @@ struct route server_route(const char *method, const char *target, const struct d
         return r;
     }
     return error_route(ROUTE_NOT_FOUND, "not found");
+}
+
+struct route server_route(const char *method, const char *target, const struct dataset *datasets, size_t count)
+{
+    return server_route_into(method, target, datasets, count, NULL, 0u);
 }
 
 /* ---- Timing, HTTP Date, and Export-Writer Helpers ---- */
@@ -1132,6 +1206,7 @@ static const char *status_reason(int status)
                    {405, "Method Not Allowed"},
                    {408, "Request Timeout"},
                    {414, "URI Too Long"},
+                   {422, "Unprocessable Content"},
                    {431, "Request Header Fields Too Large"},
                    {500, "Internal Server Error"},
                    {503, "Service Unavailable"}};
@@ -1530,6 +1605,8 @@ static const char *route_kind_name(enum route_kind k)
         return "bad_request";
     case ROUTE_BAD_METHOD:
         return "bad_method";
+    case ROUTE_UNPROCESSABLE:
+        return "unprocessable";
     }
     return "other";
 }
@@ -1857,10 +1934,62 @@ enum export_abort_kind {
     EXPORT_ABORT_ERR = 2
 };
 
+static const char *ds_latch_reason(const _Atomic int *ds_corrupt, const _Atomic int *ds_mutated)
+{
+    if (ds_corrupt != NULL && atomic_load_explicit(ds_corrupt, memory_order_acquire) != 0)
+        return "corrupt dataset";
+    if (ds_mutated != NULL && atomic_load_explicit(ds_mutated, memory_order_acquire) != 0)
+        return "mutated dataset";
+    return NULL;
+}
+
+/* Generation-stamped ctime header verification: advances hdr_ok_gen monotonically via CAS up to the
+ * specific generation verified so an older check can never clear a newer concurrent ctime event. */
+static int verify_pending_hdr(const struct tilefile *tf, _Atomic uint64_t *need_gen, _Atomic uint64_t *ok_gen)
+{
+    if (need_gen == NULL || ok_gen == NULL)
+        return 0;
+    uint64_t need = atomic_load_explicit(need_gen, memory_order_acquire);
+    if (need <= atomic_load_explicit(ok_gen, memory_order_acquire))
+        return 0;
+    if (tilefile_verify_open_header(tf) != 0)
+        return -1;
+    uint64_t cur = atomic_load_explicit(ok_gen, memory_order_relaxed);
+    while (cur < need &&
+           !atomic_compare_exchange_weak_explicit(ok_gen, &cur, need, memory_order_release, memory_order_relaxed)) {
+    }
+    return 0;
+}
+
+/* Direct open-fd health recheck used by export workers before committing polygon statuses or the
+ * final chunked terminator (detects in-flight mutations & ctime header tampers without /healthz). */
+static const char *export_recheck_file(const struct route *r, const _Atomic int *ds_corrupt,
+                                       const _Atomic int *ds_mutated, _Atomic uint64_t *ds_hdr_need,
+                                       _Atomic uint64_t *ds_hdr_ok, int *corrupt_out)
+{
+    const char *bad = ds_latch_reason(ds_corrupt, ds_mutated);
+    if (bad != NULL)
+        return bad;
+    if (verify_pending_hdr(&r->dataset->file, ds_hdr_need, ds_hdr_ok) != 0) {
+        *corrupt_out = 1;
+        return "corrupt dataset";
+    }
+    enum tilefile_stat_cmp sc = tilefile_check_stat(&r->dataset->file);
+    if (sc == TILEFILE_STAT_MUTATED)
+        return "mutated dataset";
+    if (sc == TILEFILE_STAT_CTIME_ONLY && r->dataset->file.format == TILEFILE_FORMAT_V2 &&
+        tilefile_verify_open_header(&r->dataset->file) != 0) {
+        *corrupt_out = 1;
+        return "corrupt dataset";
+    }
+    return NULL;
+}
+
 static int export_csv(struct log_queue *log_q, struct client *client, const struct route *r, const char *headers,
                       size_t headers_len, int timeout, const char *cors_hdr, int allow_options,
                       const _Atomic int *ds_corrupt, const _Atomic int *ds_mutated, _Atomic uint64_t *ds_purge_id,
-                      _Atomic int *ds_hdr_check, int *status_out, int *corrupt_out, enum export_abort_kind *abort_out)
+                      _Atomic uint64_t *ds_hdr_need, _Atomic uint64_t *ds_hdr_ok, int *status_out, int *corrupt_out,
+                      enum export_abort_kind *abort_out)
 {
     *status_out = 500;
     *corrupt_out = 0;
@@ -1873,14 +2002,11 @@ static int export_csv(struct log_queue *log_q, struct client *client, const stru
         if (pid != 0u)
             tilefile_purge_cache_id(&r->dataset->file, pid);
     }
-    if (ds_hdr_check != NULL && atomic_load_explicit(ds_hdr_check, memory_order_acquire) != 0) {
-        if (tilefile_verify_open_header(&r->dataset->file) != 0) {
-            *corrupt_out = 1;
-            log_http_event(log_q, 500, r, "corrupt dataset", tilefile_last_error());
-            (void)export_send_error(client, 500, "corrupt dataset", cors_hdr, allow_options);
-            return -1;
-        }
-        atomic_store_explicit(ds_hdr_check, 0, memory_order_release);
+    if (verify_pending_hdr(&r->dataset->file, ds_hdr_need, ds_hdr_ok) != 0) {
+        *corrupt_out = 1;
+        log_http_event(log_q, 500, r, "corrupt dataset", tilefile_last_error());
+        (void)export_send_error(client, 500, "corrupt dataset", cors_hdr, allow_options);
+        return -1;
     }
     struct csv *c = malloc(sizeof *c);
     if (c == NULL) {
@@ -1888,38 +2014,110 @@ static int export_csv(struct log_queue *log_q, struct client *client, const stru
         (void)export_send_error(client, 500, "out of memory", cors_hdr, allow_options);
         return -1;
     }
-    uint64_t total = 0;
-    int area_rc = r->has_time ? area_count_checked_time(&r->dataset->file, &r->box, r->t0, r->t1, &total, NULL)
-                              : area_count_checked(&r->dataset->file, &r->box, &total, NULL);
-    if (area_rc != AREA_OK) {
-        const char *reason = area_rc == AREA_NO_MEMORY  ? "out of memory"
-                           : area_rc == AREA_IO_ERROR ? "read error"
-                                                      : "corrupt dataset";
-        if (area_rc == AREA_DATA_ERROR)
-            *corrupt_out = 1;
-        log_http_event(log_q, 500, r, reason, tilefile_last_error());
+    int64_t t_epoch = 0;
+    uint32_t t_step = 0;
+    if (r->include_time && tilefile_time_info(&r->dataset->file, &t_epoch, NULL, &t_step, NULL) != 0) {
+        log_http_event(log_q, 500, r, "corrupt dataset", "missing time metadata");
         free(c);
-        (void)export_send_error(client, 500, reason, cors_hdr, allow_options);
+        (void)export_send_error(client, 500, "corrupt dataset", cors_hdr, allow_options);
         return -1;
     }
-    int ds_bad_pre = (ds_corrupt != NULL && atomic_load_explicit(ds_corrupt, memory_order_acquire) != 0) ||
-                     (ds_mutated != NULL && atomic_load_explicit(ds_mutated, memory_order_acquire) != 0);
+
     int is_wildcard = headers_match_etag(headers, headers_len, NULL);
-    /* Fail closed before committing headers on HEAD, If-None-Match: *, or empty/out-of-range exports
-     * once a dataset is latched corrupt or mutated (non-empty GET still hits mid-stream abort below). */
-    if (ds_bad_pre && (is_wildcard || !client->body || total == 0u)) {
-        const char *reason = (ds_corrupt != NULL && atomic_load_explicit(ds_corrupt, memory_order_acquire) != 0)
-                                 ? "corrupt dataset"
-                                 : "mutated dataset";
-        log_http_event(log_q, 500, r, reason, NULL);
-        free(c);
-        (void)export_send_error(client, 500, reason, cors_hdr, allow_options);
-        return -1;
+    struct area_poly_result pres;
+    memset(&pres, 0, sizeof pres);
+    uint64_t total = 0u, rows = 0u;
+    const char *bad_reason = ds_latch_reason(ds_corrupt, ds_mutated);
+
+    if (r->has_poly) {
+        if (bad_reason != NULL) {
+            log_http_event(log_q, 500, r, bad_reason, NULL);
+            free(c);
+            (void)export_send_error(client, 500, bad_reason, cors_hdr, allow_options);
+            return -1;
+        }
+        struct area_polygon poly;
+        const char *why = NULL;
+        enum area_status pst = area_parse_poly_msg(r->poly_text, &poly, &why);
+        if (pst == AREA_OK) {
+            struct area_poly_request preq = {
+                .has_time = r->has_time,
+                .export_rows = 1,
+                .include_time = r->include_time,
+                .t0 = r->t0,
+                .t1 = r->t1,
+                .bins = 0u,
+                .limit = r->limit > UINT32_MAX ? UINT32_MAX : (uint32_t)r->limit,
+            };
+            pst = area_poly_query_limits(&r->dataset->file, &poly, &preq, NULL, &pres, &why);
+        }
+        /* Direct open-fd + latch recheck BEFORE emitting 400/422/304/200 (keeps forensic 500 on AREA_DATA_ERROR). */
+        bad_reason = export_recheck_file(r, ds_corrupt, ds_mutated, ds_hdr_need, ds_hdr_ok, corrupt_out);
+        if (pst != AREA_DATA_ERROR && bad_reason != NULL) {
+            log_http_event(log_q, 500, r, bad_reason, NULL);
+            free(pres.rows);
+            free(c);
+            (void)export_send_error(client, 500, bad_reason, cors_hdr, allow_options);
+            return -1;
+        }
+        if (pst != AREA_OK) {
+            free(pres.rows);
+            free(c);
+            if (pst == AREA_LIMIT || pst == AREA_BAD_POLY) {
+                int scode = pst == AREA_LIMIT ? 422 : 400;
+                *status_out = scode;
+                (void)export_send_error(client, scode, why != NULL ? why : "invalid polygon", cors_hdr, allow_options);
+                return -1;
+            }
+            const char *reason = pst == AREA_NO_MEMORY ? "out of memory"
+                               : pst == AREA_IO_ERROR  ? "read error"
+                                                       : "corrupt dataset";
+            if (pst == AREA_DATA_ERROR)
+                *corrupt_out = 1;
+            log_http_event(log_q, 500, r, reason, tilefile_last_error());
+            (void)export_send_error(client, 500, reason, cors_hdr, allow_options);
+            return -1;
+        }
+        total = pres.total;
+        rows = pres.nrows;
+    } else {
+        /* Guard v1 mmap against SIGBUS if the backing file was truncated/mutated before export starts. */
+        if (r->dataset->file.format != TILEFILE_FORMAT_V2 && bad_reason != NULL) {
+            log_http_event(log_q, 500, r, bad_reason, NULL);
+            free(c);
+            (void)export_send_error(client, 500, bad_reason, cors_hdr, allow_options);
+            return -1;
+        }
+        int area_rc = r->has_time ? area_count_checked_time(&r->dataset->file, &r->box, r->t0, r->t1, &total, NULL)
+                                  : area_count_checked(&r->dataset->file, &r->box, &total, NULL);
+        if (area_rc != AREA_OK) {
+            const char *reason = area_rc == AREA_NO_MEMORY  ? "out of memory"
+                               : area_rc == AREA_IO_ERROR ? "read error"
+                                                          : "corrupt dataset";
+            if (area_rc == AREA_DATA_ERROR)
+                *corrupt_out = 1;
+            log_http_event(log_q, 500, r, reason, tilefile_last_error());
+            free(c);
+            (void)export_send_error(client, 500, reason, cors_hdr, allow_options);
+            return -1;
+        }
+        bad_reason = ds_latch_reason(ds_corrupt, ds_mutated);
+        /* Fail closed before committing headers on HEAD, If-None-Match: *, or empty/out-of-range exports
+         * once a dataset is latched corrupt or mutated (non-empty GET still hits mid-stream abort below). */
+        if (bad_reason != NULL && (is_wildcard || !client->body || total == 0u)) {
+            log_http_event(log_q, 500, r, bad_reason, NULL);
+            free(c);
+            (void)export_send_error(client, 500, bad_reason, cors_hdr, allow_options);
+            return -1;
+        }
+        rows = total < r->limit ? total : r->limit;
     }
+
     char date[32];
     format_http_date(date);
     /* RFC 9110 §13.1.2: If-None-Match: * matches any existing representation even without an ETag. */
     if (is_wildcard) {
+        free(pres.rows);
         free(c);
         *status_out = 304;
         char head304[1024];
@@ -1929,7 +2127,7 @@ static int export_csv(struct log_queue *log_q, struct client *client, const stru
                          date, cors_hdr);
         return m > 0 && (size_t)m < sizeof head304 && send_all(client, head304, (size_t)m) == 0 ? 0 : -1;
     }
-    uint64_t rows = total < r->limit ? total : r->limit;
+
     client->idle = 3 * timeout;
     client->write_deadline = seconds_from_now(client->idle);
     int64_t grace_ms = (int64_t)client->idle * 1000LL;
@@ -1946,15 +2144,17 @@ static int export_csv(struct log_queue *log_q, struct client *client, const stru
                      "X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
                      date, r->dataset->id, total, rows, client->http11 ? "Transfer-Encoding: chunked\r\n" : "",
                      cors_hdr);
-    int64_t t_epoch = 0;
-    uint32_t t_step = 0;
-    if (r->include_time && tilefile_time_info(&r->dataset->file, &t_epoch, NULL, &t_step, NULL) != 0) {
-        log_http_event(log_q, 500, r, "corrupt dataset", "missing time metadata");
-        free(c);
-        (void)export_send_error(client, 500, "corrupt dataset", cors_hdr, allow_options);
-        return -1;
-    }
-    *c = (struct csv){.client = client, .box = &r->box, .t_epoch = t_epoch, .t_step = t_step, .chunked = client->http11};
+    static const struct area_box POLY_CSV_BOUNDS = {
+        .x0 = 0u, .y0 = 0u, .x1 = UINT32_MAX, .y1 = UINT32_MAX,
+        .west = -180.0, .south = -GEO_MAX_LAT, .east = 180.0, .north = GEO_MAX_LAT,
+    };
+    *c = (struct csv){
+        .client = client,
+        .box = r->has_poly ? &POLY_CSV_BOUNDS : &r->box,
+        .t_epoch = t_epoch,
+        .t_step = t_step,
+        .chunked = client->http11,
+    };
     int ok = 0;
     *status_out = 200;
     if (n > 0 && (size_t)n < sizeof head && send_all(client, head, (size_t)n) == 0) {
@@ -1967,21 +2167,37 @@ static int export_csv(struct log_queue *log_q, struct client *client, const stru
             client->rate_rem_ns = 0;
             client->rate_rem_bms = 0u;
             client->slow_abort = 0;
-            enum area_points_status st;
             if (r->include_time) {
                 memcpy(c->data, "lon,lat,time_utc\n", 17);
                 c->used = 17;
-                st = area_points_checked_time_bkt(&r->dataset->file, &r->box, r->has_time, r->t0, r->t1, rows,
-                                                  add_row_timed, c, NULL);
             } else {
                 memcpy(c->data, "lon,lat\n", 8);
                 c->used = 8;
+            }
+            enum area_points_status st = AREA_POINTS_OK;
+            int ds_bad = 0;
+            if (r->has_poly) {
+                for (uint32_t i = 0u; i < pres.nrows; i++) {
+                    if ((i & 1023u) == 0u && ds_latch_reason(ds_corrupt, ds_mutated) != NULL) {
+                        ds_bad = 1;
+                        break;
+                    }
+                    int rc_row = r->include_time
+                                     ? add_row_timed(pres.rows[i].x, pres.rows[i].y, pres.rows[i].bucket, c)
+                                     : add_row(pres.rows[i].x, pres.rows[i].y, c);
+                    if (rc_row != 0)
+                        break;
+                }
+            } else if (r->include_time) {
+                st = area_points_checked_time_bkt(&r->dataset->file, &r->box, r->has_time, r->t0, r->t1, rows,
+                                                  add_row_timed, c, NULL);
+            } else {
                 st = r->has_time ? area_points_checked_time(&r->dataset->file, &r->box, r->t0, r->t1, rows, add_row, c,
                                                             NULL)
                                  : area_points_checked(&r->dataset->file, &r->box, rows, add_row, c, NULL);
             }
-            int ds_bad = (ds_corrupt != NULL && atomic_load_explicit(ds_corrupt, memory_order_acquire) != 0) ||
-                         (ds_mutated != NULL && atomic_load_explicit(ds_mutated, memory_order_acquire) != 0);
+            if (!ds_bad && ds_latch_reason(ds_corrupt, ds_mutated) != NULL)
+                ds_bad = 1;
             if (st < 0) {
                 if (st == AREA_POINTS_DATA_ERROR)
                     *corrupt_out = 1;
@@ -1989,12 +2205,10 @@ static int export_csv(struct log_queue *log_q, struct client *client, const stru
                 log_http_event(log_q, 200, r, "stream_aborted", tilefile_last_error());
                 ok = 0;
             } else if (ds_bad) {
-                /* Fail closed: never emit final chunked terminator for a corrupt or mutated dataset. */
                 *abort_out = EXPORT_ABORT_ERR;
                 log_http_event(log_q, 200, r, "stream_aborted", "dataset marked corrupt or mutated");
                 ok = 0;
-            } else if (c->failed || flush_csv(c) != 0 ||
-                       (c->chunked && send_all_ex(client, "0\r\n\r\n", 5, 0) != 0)) {
+            } else if (c->failed || flush_csv(c) != 0) {
                 if (client->slow_abort) {
                     char msg[64];
                     snprintf(msg, sizeof msg, "export rate below %u B/s floor", (unsigned)SERVER_EXPORT_MIN_BPS);
@@ -2004,11 +2218,20 @@ static int export_csv(struct log_queue *log_q, struct client *client, const stru
                     *abort_out = EXPORT_ABORT_ERR;
                 }
                 ok = 0;
+            } else if (export_recheck_file(r, ds_corrupt, ds_mutated, ds_hdr_need, ds_hdr_ok, corrupt_out) != NULL) {
+                /* Direct open-fd + latch recheck after final blocking flush so mid-flush mutations never get 0\r\n\r\n. */
+                *abort_out = EXPORT_ABORT_ERR;
+                log_http_event(log_q, 200, r, "stream_aborted", "dataset marked corrupt or mutated");
+                ok = 0;
+            } else if (c->chunked && send_all_ex(client, "0\r\n\r\n", 5, 0) != 0) {
+                *abort_out = client->slow_abort ? EXPORT_ABORT_SLOW : EXPORT_ABORT_ERR;
+                ok = 0;
             }
         }
     } else {
         *abort_out = EXPORT_ABORT_ERR;
     }
+    free(pres.rows);
     free(c);
     return ok ? 0 : -1;
 }
@@ -2284,6 +2507,7 @@ enum metric_code {
     MCODE_405,
     MCODE_408,
     MCODE_414,
+    MCODE_422,
     MCODE_431,
     MCODE_500,
     MCODE_503,
@@ -2307,7 +2531,7 @@ static const char *const MROUTE_NAMES[MROUTE_N] = {
 };
 
 static const char *const MCODE_NAMES[MCODE_N] = {
-    "200", "204", "304", "400", "403", "404", "405", "408", "414", "431", "500", "503"
+    "200", "204", "304", "400", "403", "404", "405", "408", "414", "422", "431", "500", "503"
 };
 
 static const char *const MBYPASS_NAMES[BYPASS_N] = {
@@ -2354,7 +2578,8 @@ struct ds_state {
     _Atomic int corrupt_latch; /* cross-thread mirror read by export workers before sending headers/0-chunk */
     _Atomic int mutated_latch; /* cross-thread mirror read by export workers before sending headers/0-chunk */
     _Atomic uint64_t purge_ds_id; /* previous dataset_id queued for worker blkcache_purge_id */
-    _Atomic int need_hdr_check;   /* set on ctime-only: worker verifies on-disk 512B header before trusting */
+    _Atomic uint64_t hdr_need_gen; /* generation of latest ctime-only event requiring 512B header re-verification */
+    _Atomic uint64_t hdr_ok_gen;   /* highest generation whose 512B open header has been re-verified by a worker */
     char *json;          /* startup-precomputed /api/datasets/{id} JSON */
     size_t json_len;
     char json_etag[SERVER_ETAG_SIZE];
@@ -2390,6 +2615,7 @@ struct conn {
 
     /* Request context captured by reactor before dispatch to worker. */
     struct route route;
+    char poly_buf[SERVER_MAX_POLY_TEXT + 1]; /* per-conn decoded ?poly= storage (untouched on non-poly requests) */
     size_t headers_off;
     size_t headers_len;
     int http11;
@@ -2906,6 +3132,35 @@ static void finish_tile_resp(struct conn *c, struct server_ctx *s, const struct 
     set_resp_200(c, s, ctype, extra, body, body, size);
 }
 
+static void set_area_error(struct conn *c, struct server_ctx *s, int arc, const char *why)
+{
+    if (arc == AREA_LIMIT || arc == AREA_BAD_POLY) {
+        set_resp_error(c, s, arc == AREA_LIMIT ? 422 : 400, why != NULL ? why : "invalid polygon");
+        return;
+    }
+    if (arc == AREA_DATA_ERROR)
+        c->worker_corrupt = 1;
+    set_resp_error(c, s, 500,
+                   arc == AREA_NO_MEMORY  ? "out of memory"
+                   : arc == AREA_IO_ERROR ? "read error"
+                                          : "corrupt dataset");
+}
+
+static int run_poly_api(struct conn *c, struct server_ctx *s, const struct route *r,
+                        const struct area_poly_request *preq, struct area_poly_result *pres)
+{
+    struct area_polygon poly;
+    const char *why = NULL;
+    enum area_status pst = area_parse_poly_msg(r->poly_text, &poly, &why);
+    if (pst == AREA_OK)
+        pst = area_poly_query_limits(&r->dataset->file, &poly, preq, NULL, pres, &why);
+    if (pst != AREA_OK) {
+        set_area_error(c, s, pst, why);
+        return -1;
+    }
+    return 0;
+}
+
 /* Executes one non-export request purely in memory on an API worker thread. Never touches c->fd. */
 static void run_api_request(struct server_ctx *s, struct conn *c)
 {
@@ -2932,15 +3187,23 @@ static void run_api_request(struct server_ctx *s, struct conn *c)
         uint64_t pid = atomic_exchange_explicit(&s->ds[c->ds_idx].purge_ds_id, 0u, memory_order_acq_rel);
         if (pid != 0u)
             tilefile_purge_cache_id(&r->dataset->file, pid);
-        if ((r->kind == ROUTE_TILE || route_is_box_query(r->kind)) &&
-            atomic_load_explicit(&s->ds[c->ds_idx].need_hdr_check, memory_order_acquire) != 0) {
-            if (tilefile_verify_open_header(&r->dataset->file) != 0) {
-                c->worker_corrupt = 1;
-                set_resp_error(c, s, 500, "corrupt dataset");
-                tilefile_explain_get(&c->worker_ex);
+        int is_data_route = (r->kind == ROUTE_TILE || route_is_box_query(r->kind) || r->kind == ROUTE_UNPROCESSABLE);
+        if (is_data_route &&
+            verify_pending_hdr(&r->dataset->file, &s->ds[c->ds_idx].hdr_need_gen, &s->ds[c->ds_idx].hdr_ok_gen) != 0) {
+            c->worker_corrupt = 1;
+            set_resp_error(c, s, 500, "corrupt dataset");
+            tilefile_explain_get(&c->worker_ex);
+            return;
+        }
+        /* Fail closed before traversing a mutated/corrupt v1 mmap or polygon/422 route while preserving
+         * per-request forensic CRC/truncation details on repeated v2 tile/bbox checks (test_step24). */
+        if (is_data_route && (!s->ds[c->ds_idx].is_v2 || r->has_poly || r->kind == ROUTE_UNPROCESSABLE)) {
+            const char *bad_reason =
+                ds_latch_reason(&s->ds[c->ds_idx].corrupt_latch, &s->ds[c->ds_idx].mutated_latch);
+            if (bad_reason != NULL) {
+                set_resp_error(c, s, 500, bad_reason);
                 return;
             }
-            atomic_store_explicit(&s->ds[c->ds_idx].need_hdr_check, 0, memory_order_release);
         }
     }
 
@@ -3124,16 +3387,19 @@ static void run_api_request(struct server_ctx *s, struct conn *c)
     }
     case ROUTE_COUNT: {
         uint64_t found = 0;
-        int arc = r->has_time ? area_count_checked_time(&r->dataset->file, &r->box, r->t0, r->t1, &found, NULL)
-                              : area_count_checked(&r->dataset->file, &r->box, &found, NULL);
-        if (arc != AREA_OK) {
-            if (arc == AREA_DATA_ERROR)
-                c->worker_corrupt = 1;
-            set_resp_error(c, s, 500,
-                           arc == AREA_NO_MEMORY  ? "out of memory"
-                           : arc == AREA_IO_ERROR ? "read error"
-                                                  : "corrupt dataset");
-            break;
+        if (r->has_poly) {
+            struct area_poly_request preq = {.has_time = r->has_time, .t0 = r->t0, .t1 = r->t1};
+            struct area_poly_result pres;
+            if (run_poly_api(c, s, r, &preq, &pres) != 0)
+                break;
+            found = pres.total;
+        } else {
+            int arc = r->has_time ? area_count_checked_time(&r->dataset->file, &r->box, r->t0, r->t1, &found, NULL)
+                                  : area_count_checked(&r->dataset->file, &r->box, &found, NULL);
+            if (arc != AREA_OK) {
+                set_area_error(c, s, arc, NULL);
+                break;
+            }
         }
         tilefile_explain_get(&c->worker_ex);
         char st_hdr[192];
@@ -3145,15 +3411,18 @@ static void run_api_request(struct server_ctx *s, struct conn *c)
     }
     case ROUTE_HISTOGRAM: {
         struct area_histogram hist;
-        int arc = area_histogram_checked(&r->dataset->file, &r->box, r->hist_bins, &hist, NULL);
-        if (arc != AREA_OK) {
-            if (arc == AREA_DATA_ERROR)
-                c->worker_corrupt = 1;
-            set_resp_error(c, s, 500,
-                           arc == AREA_NO_MEMORY  ? "out of memory"
-                           : arc == AREA_IO_ERROR ? "read error"
-                                                  : "corrupt dataset");
-            break;
+        if (r->has_poly) {
+            struct area_poly_request preq = {.bins = r->hist_bins};
+            struct area_poly_result pres;
+            if (run_poly_api(c, s, r, &preq, &pres) != 0)
+                break;
+            hist = pres.hist;
+        } else {
+            int arc = area_histogram_checked(&r->dataset->file, &r->box, r->hist_bins, &hist, NULL);
+            if (arc != AREA_OK) {
+                set_area_error(c, s, arc, NULL);
+                break;
+            }
         }
         tilefile_explain_get(&c->worker_ex);
         char st_hdr[192];
@@ -3176,12 +3445,7 @@ static void run_api_request(struct server_ctx *s, struct conn *c)
         int arc = area_hotspots_checked(&r->dataset->file, &r->box, r->has_time, r->t0, r->t1, r->has_diff, r->t0b,
                                         r->t1b, r->hotspot_k, &res);
         if (arc != AREA_OK) {
-            if (arc == AREA_DATA_ERROR)
-                c->worker_corrupt = 1;
-            set_resp_error(c, s, 500,
-                           arc == AREA_NO_MEMORY  ? "out of memory"
-                           : arc == AREA_IO_ERROR ? "read error"
-                                                  : "corrupt dataset");
+            set_area_error(c, s, arc, NULL);
             break;
         }
         tilefile_explain_get(&c->worker_ex);
@@ -3242,6 +3506,9 @@ static void run_api_request(struct server_ctx *s, struct conn *c)
     case ROUTE_NOT_FOUND:
         set_resp_error(c, s, 404, r->message);
         break;
+    case ROUTE_UNPROCESSABLE:
+        set_resp_error(c, s, 422, r->message);
+        break;
     case ROUTE_EXPORT:
     case ROUTE_METRICS:
     case ROUTE_HEALTHZ:
@@ -3286,9 +3553,11 @@ static void *export_worker_main(void *arg)
         const _Atomic int *ds_cor = c->ds_idx < s->count ? &s->ds[c->ds_idx].corrupt_latch : NULL;
         const _Atomic int *ds_mut = c->ds_idx < s->count ? &s->ds[c->ds_idx].mutated_latch : NULL;
         _Atomic uint64_t *ds_prg = c->ds_idx < s->count ? &s->ds[c->ds_idx].purge_ds_id : NULL;
-        _Atomic int *ds_hdr = c->ds_idx < s->count ? &s->ds[c->ds_idx].need_hdr_check : NULL;
+        _Atomic uint64_t *ds_hn = c->ds_idx < s->count ? &s->ds[c->ds_idx].hdr_need_gen : NULL;
+        _Atomic uint64_t *ds_ho = c->ds_idx < s->count ? &s->ds[c->ds_idx].hdr_ok_gen : NULL;
         int rc = export_csv(&s->log_q, &cl, &c->route, c->buf + c->headers_off, c->headers_len, s->timeout,
-                            s->cors_hdr, s->cors_enabled, ds_cor, ds_mut, ds_prg, ds_hdr, &status, &corrupt, &abort_k);
+                            s->cors_hdr, s->cors_enabled, ds_cor, ds_mut, ds_prg, ds_hn, ds_ho, &status, &corrupt,
+                            &abort_k);
         c->resp_status = status;
         c->resp_bytes = cl.bytes_written;
         c->worker_corrupt = corrupt;
@@ -3335,6 +3604,7 @@ static enum metric_route metric_route_of_route(const struct route *r)
     case ROUTE_NOT_FOUND:
     case ROUTE_BAD_REQUEST:
     case ROUTE_BAD_METHOD:
+    case ROUTE_UNPROCESSABLE:
         return MROUTE_ERROR;
     }
     return MROUTE_ERROR;
@@ -3361,6 +3631,8 @@ static enum metric_code metric_code_of(int status)
         return MCODE_408;
     case 414:
         return MCODE_414;
+    case 422:
+        return MCODE_422;
     case 431:
         return MCODE_431;
     case 503:
@@ -3498,7 +3770,7 @@ static void reactor_check_dataset_stat(struct server_ctx *s, size_t ds_idx)
             uint64_t old_id = tilefile_rotate_cache_epoch(&s->datasets[ds_idx].file);
             if (old_id != 0u)
                 atomic_store_explicit(&ds->purge_ds_id, old_id, memory_order_release);
-            atomic_store_explicit(&ds->need_hdr_check, 1, memory_order_release);
+            atomic_store_explicit(&ds->hdr_need_gen, ds->gen, memory_order_release);
         }
     }
 }
@@ -3923,9 +4195,10 @@ static int has_crlf(const char *buf, size_t used)
     return 0;
 }
 
-void server_head_decide_opts(char *buf, struct server_head_state *st, const struct dataset *datasets,
-                             size_t count, const char *const *allow_hosts, size_t allow_host_count, int allow_cors,
-                             struct server_head_decision *out)
+static SERVER_NOINLINE void head_decide_into(char *buf, struct server_head_state *st, const struct dataset *datasets,
+                                             size_t count, const char *const *allow_hosts, size_t allow_host_count,
+                                             int allow_cors, char *poly_buf, size_t poly_cap,
+                                             struct server_head_decision *out)
 {
     memset(out, 0, sizeof *out);
     if (buf == NULL || st == NULL) {
@@ -4013,7 +4286,7 @@ void server_head_decide_opts(char *buf, struct server_head_state *st, const stru
             out->route = error_route(ROUTE_BAD_REQUEST, "request body not supported");
             return;
         }
-        out->route = server_route("GET", req.target, datasets, count);
+        out->route = server_route_into("GET", req.target, datasets, count, poly_buf, poly_cap);
         out->is_options = 1;
         out->status = SERVER_HEAD_OK;
         out->head_len = hlen;
@@ -4024,7 +4297,7 @@ void server_head_decide_opts(char *buf, struct server_head_state *st, const stru
         return;
     }
 
-    struct route r = server_route(req.method, req.target, datasets, count);
+    struct route r = server_route_into(req.method, req.target, datasets, count, poly_buf, poly_cap);
     out->route = r;
     if (r.kind == ROUTE_BAD_METHOD) {
         out->status = SERVER_HEAD_ERROR;
@@ -4045,6 +4318,16 @@ void server_head_decide_opts(char *buf, struct server_head_state *st, const stru
         out->error_msg = r.message;
         return;
     }
+    if (r.kind == ROUTE_UNPROCESSABLE) {
+        out->status = SERVER_HEAD_ERROR;
+        out->error_code = 422;
+        out->error_msg = r.message;
+        out->head_len = hlen;
+        out->headers_off = (size_t)(req.headers - buf);
+        out->headers_len = req.headers_len;
+        out->http11 = req.http11;
+        return;
+    }
 
     out->status = SERVER_HEAD_OK;
     out->head_len = hlen;
@@ -4054,6 +4337,13 @@ void server_head_decide_opts(char *buf, struct server_head_state *st, const stru
     out->host_len = req.host != NULL ? req.host_length : 0u;
     out->http11 = req.http11;
     out->keep_alive = req.saw_close ? 0 : (req.http11 ? 1 : req.saw_keep_alive);
+}
+
+void server_head_decide_opts(char *buf, struct server_head_state *st, const struct dataset *datasets,
+                             size_t count, const char *const *allow_hosts, size_t allow_host_count, int allow_cors,
+                             struct server_head_decision *out)
+{
+    head_decide_into(buf, st, datasets, count, allow_hosts, allow_host_count, allow_cors, NULL, 0u, out);
 }
 
 void server_head_decide(char *buf, struct server_head_state *st, const struct dataset *datasets, size_t count,
@@ -4077,6 +4367,37 @@ static void reactor_finish_inline(struct server_ctx *s, struct conn *c, enum met
     }
 }
 
+static SERVER_NOINLINE void reactor_enqueue_api(struct server_ctx *s, struct conn *c, size_t *active_conns,
+                                                size_t *running_api, size_t *running_counts,
+                                                struct server_api_queue *api_wait)
+{
+    int is_count = route_is_box_query(c->route.kind);
+    int can_run = (*running_api < SERVER_API_WORKERS) && (!is_count || *running_counts < SERVER_MAX_COUNTS);
+    if (can_run) {
+        c->state = CONN_IN_API;
+        c->was_count = is_count;
+        (*running_api)++;
+        if (is_count)
+            (*running_counts)++;
+        if (queue_push(&s->api_q, c, 1) != 0) {
+            (*running_api)--;
+            if (is_count)
+                (*running_counts)--;
+            c->was_count = 0;
+            reactor_start_error(s, c, 503, "server busy", !c->is_head, 1, s->timeout, active_conns);
+        }
+        return;
+    }
+    if (api_wait_add(api_wait, c) == 0) {
+        c->state = CONN_API_WAIT;
+        c->read_closed = 0;
+        c->deadline = seconds_from_now(6 * s->timeout);
+        return;
+    }
+    reactor_start_error(s, c, 503, is_count ? "too many concurrent counts" : "server busy", !c->is_head, 1, s->timeout,
+                        active_conns);
+}
+
 /* Inspects newly arrived bytes in CONN_READING in O(new bytes) time. Handles reactor-inline routes
  * (/metrics and verified non-wildcard 304s), otherwise dispatches to API / Export worker pools.
  * Sets *inline_ready = 1 when c enters CONN_WRITING_RESP inline so the caller can optimistically flush. */
@@ -4095,8 +4416,8 @@ static void reactor_try_dispatch(struct server_ctx *s, struct conn *c, size_t *a
         .skipped_leading_crlf = c->skipped_leading_crlf,
     };
     struct server_head_decision dec;
-    server_head_decide_opts(c->buf, &hst, s->datasets, s->count, s->allow_hosts, s->allow_host_count, s->cors_enabled,
-                            &dec);
+    head_decide_into(c->buf, &hst, s->datasets, s->count, s->allow_hosts, s->allow_host_count, s->cors_enabled,
+                     c->poly_buf, sizeof c->poly_buf, &dec);
     c->used = hst.used;
     c->scan_pos = hst.scan_pos;
     c->skipped_leading_crlf = hst.skipped_leading_crlf;
@@ -4108,7 +4429,34 @@ static void reactor_try_dispatch(struct server_ctx *s, struct conn *c, size_t *a
     c->is_head = dec.is_head;
     c->route = dec.route;
     if (dec.status == SERVER_HEAD_ERROR) {
-        reactor_start_error(s, c, dec.error_code, dec.error_msg, !c->is_head, 1, s->timeout, active_conns);
+        int err_code = dec.error_code;
+        const char *err_msg = dec.error_msg;
+        if (err_code == 422 && dec.route.dataset != NULL) {
+            size_t di = (size_t)(dec.route.dataset - s->datasets);
+            if (di < s->count) {
+                reactor_check_dataset_stat(s, di);
+                if (s->ds[di].corrupt || s->ds[di].mutated) {
+                    err_code = 500;
+                    err_msg = s->ds[di].corrupt ? "corrupt dataset" : "mutated dataset";
+                } else if (atomic_load_explicit(&s->ds[di].hdr_need_gen, memory_order_acquire) >
+                           atomic_load_explicit(&s->ds[di].hdr_ok_gen, memory_order_acquire)) {
+                    /* Defer ctime-only header re-verification to an API worker (zero reactor disk I/O). */
+                    c->ds_idx = di;
+                    c->head_len = dec.head_len;
+                    c->headers_off = dec.headers_off;
+                    c->headers_len = dec.headers_len;
+                    c->http11 = dec.http11;
+                    c->keep_alive = 0;
+                    c->was_export = 0;
+                    c->was_count = 0;
+                    c->has_pre_etag = 0;
+                    c->v_match = 0;
+                    reactor_enqueue_api(s, c, active_conns, running_api, running_counts, api_wait);
+                    return;
+                }
+            }
+        }
+        reactor_start_error(s, c, err_code, err_msg, !c->is_head, 1, s->timeout, active_conns);
         return;
     }
 
@@ -4296,31 +4644,7 @@ static void reactor_try_dispatch(struct server_ctx *s, struct conn *c, size_t *a
         return;
     }
 
-    int is_count = route_is_box_query(r.kind);
-    int can_run = (*running_api < SERVER_API_WORKERS) && (!is_count || *running_counts < SERVER_MAX_COUNTS);
-    if (can_run) {
-        c->state = CONN_IN_API;
-        c->was_count = is_count;
-        (*running_api)++;
-        if (is_count)
-            (*running_counts)++;
-        if (queue_push(&s->api_q, c, 1) != 0) {
-            (*running_api)--;
-            if (is_count)
-                (*running_counts)--;
-            c->was_count = 0;
-            reactor_start_error(s, c, 503, "server busy", !c->is_head, 1, s->timeout, active_conns);
-        }
-        return;
-    }
-    if (api_wait_add(api_wait, c) == 0) {
-        c->state = CONN_API_WAIT;
-        c->read_closed = 0;
-        c->deadline = seconds_from_now(6 * s->timeout);
-        return;
-    }
-    reactor_start_error(s, c, 503, is_count ? "too many concurrent counts" : "server busy", !c->is_head, 1, s->timeout,
-                        active_conns);
+    reactor_enqueue_api(s, c, active_conns, running_api, running_counts, api_wait);
 }
 
 /* Iteratively dispatches and optimistically flushes up to 8 inline responses per reactor tick so
@@ -4362,6 +4686,9 @@ static void reactor_promote_api_waiters(struct server_ctx *s, size_t *active_con
             reactor_close_conn(s, w, active_conns);
             continue;
         }
+        if (w->route.dataset != NULL && w->ds_idx < s->count &&
+            (w->route.kind == ROUTE_TILE || route_is_box_query(w->route.kind) || w->route.kind == ROUTE_UNPROCESSABLE))
+            reactor_check_dataset_stat(s, w->ds_idx);
         int is_count = route_is_box_query(w->route.kind);
         w->was_export = 0;
         w->was_count = is_count;
@@ -4388,6 +4715,8 @@ static void reactor_promote_export_waiters(struct server_ctx *s, size_t *active_
             reactor_close_conn(s, w, active_conns);
             continue;
         }
+        if (w->route.dataset != NULL && w->ds_idx < s->count)
+            reactor_check_dataset_stat(s, w->ds_idx);
         w->was_export = 1;
         w->state = CONN_IN_EXPORT;
         (*running_exports)++;
@@ -4789,10 +5118,13 @@ int server_run_opts(const char *host, unsigned port, unsigned timeout, const str
                     }
                 }
             }
-            /* Fail closed across ALL tile/count/histogram routes once a dataset latches corrupt or mutated,
-             * while preserving any forensic 500 already generated by the worker. */
-            if ((ret->route.kind == ROUTE_TILE || route_is_box_query(ret->route.kind)) &&
+            /* Fail closed across ALL tile/count/histogram/422 routes once a dataset latches corrupt or mutated,
+             * re-stating right before committing polygon/422 responses so in-flight mutations never return 200/422. */
+            if ((ret->route.kind == ROUTE_TILE || route_is_box_query(ret->route.kind) ||
+                 ret->route.kind == ROUTE_UNPROCESSABLE) &&
                 ret->route.dataset != NULL && ret->ds_idx < s.count) {
+                if ((ret->route.has_poly || ret->route.kind == ROUTE_UNPROCESSABLE) && ret->resp_status < 500)
+                    reactor_check_dataset_stat(&s, ret->ds_idx);
                 struct ds_state *ds = &s.ds[ret->ds_idx];
                 if ((ds->corrupt || ds->mutated) && ret->resp_status < 500) {
                     reactor_free_resp(ret);

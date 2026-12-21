@@ -125,7 +125,8 @@ static void fuzz_http_init(void)
     g_fuzz_http_ready = 1;
 }
 
-static int decisions_match(const struct server_head_decision *a, const struct server_head_decision *b)
+static int decisions_match(const struct server_head_decision *a, const char *poly_a,
+                           const struct server_head_decision *b, const char *poly_b)
 {
     if (a->status != b->status)
         return 0;
@@ -141,13 +142,25 @@ static int decisions_match(const struct server_head_decision *a, const struct se
                a->route.y == b->route.y && a->route.has_time == b->route.has_time && a->route.t0 == b->route.t0 &&
                a->route.t1 == b->route.t1 && a->route.has_max == b->route.has_max &&
                a->route.max_scale == b->route.max_scale && a->route.has_v == b->route.has_v &&
-               a->route.include_time == b->route.include_time &&
+               a->route.include_time == b->route.include_time && a->route.has_poly == b->route.has_poly &&
+               (!a->route.has_poly || strcmp(poly_a, poly_b) == 0) &&
                strcmp(a->route.v_tag, b->route.v_tag) == 0 && a->route.box.x0 == b->route.box.x0 &&
                a->route.box.y0 == b->route.box.y0 && a->route.box.x1 == b->route.box.x1 &&
                a->route.box.y1 == b->route.box.y1 && a->route.file == b->route.file &&
                a->route.hist_bins == b->route.hist_bins && a->route.limit == b->route.limit;
     }
     return 1;
+}
+
+static void fuzz_copy_poly(const struct server_head_decision *d, char out[SERVER_MAX_POLY_TEXT + 1])
+{
+    out[0] = '\0';
+    if (d->status == SERVER_HEAD_OK && d->route.has_poly && d->route.poly_text != NULL) {
+        size_t len = strlen(d->route.poly_text);
+        if (len > SERVER_MAX_POLY_TEXT)
+            fuzz_abort();
+        memcpy(out, d->route.poly_text, len + 1u);
+    }
 }
 
 int fuzz_http_one(const uint8_t *data, size_t size)
@@ -176,7 +189,9 @@ int fuzz_http_one(const uint8_t *data, size_t size)
     memcpy(one, data, wire_len);
     struct server_head_state st1 = {.used = wire_len, .scan_pos = 0u, .skipped_leading_crlf = 0};
     struct server_head_decision dec1;
+    char poly1[SERVER_MAX_POLY_TEXT + 1];
     server_head_decide(one, &st1, g_fuzz_ds, 2u, &dec1);
+    fuzz_copy_poly(&dec1, poly1);
 
     /* Verify pipelined suffix bytes after head_len are strictly preserved untouched! */
     if (dec1.status == SERVER_HEAD_OK) {
@@ -187,6 +202,12 @@ int fuzz_http_one(const uint8_t *data, size_t size)
         size_t suf_len = st1.used - dec1.head_len;
         if (suf_len > 0u && memcmp(one + dec1.head_len, data + lead + dec1.head_len, suf_len) != 0)
             fuzz_abort();
+        /* Fuzz worker-side polygon grammar & topology validation on accepted ?poly= routes (Step 37). */
+        if (dec1.route.has_poly) {
+            struct area_polygon fpoly;
+            const char *fwhy = NULL;
+            (void)area_parse_poly_msg(poly1, &fpoly, &fwhy);
+        }
         /* Fuzz exact-sized non-NUL headers slice through server_headers_match_etag(). */
         char *hcopy = malloc(dec1.headers_len > 0u ? dec1.headers_len : 1u);
         if (hcopy != NULL) {
@@ -222,7 +243,9 @@ int fuzz_http_one(const uint8_t *data, size_t size)
         /* Note: if an early chunk ended at NUL BEFORE a later \r\n\r\n, both one-shot and incremental
          * return 400 (with is_head matching prefix at error time). Compare status/code when complete. */
         if (dec1.status == SERVER_HEAD_OK || dec2.status == SERVER_HEAD_OK) {
-            if (!decisions_match(&dec1, &dec2))
+            char poly2[SERVER_MAX_POLY_TEXT + 1];
+            fuzz_copy_poly(&dec2, poly2);
+            if (!decisions_match(&dec1, poly1, &dec2, poly2))
                 fuzz_abort();
             /* Mirror reactor pipelined keep-alive compaction (src/server.c:3103): feed suffix into 2nd decide! */
             if (dec1.status == SERVER_HEAD_OK && dec1.head_len < st1.used) {
@@ -230,7 +253,9 @@ int fuzz_http_one(const uint8_t *data, size_t size)
                 memmove(one, one + dec1.head_len, rem1);
                 struct server_head_state p1 = {.used = rem1, .scan_pos = 0u, .skipped_leading_crlf = 0};
                 struct server_head_decision d1b;
+                char p1b[SERVER_MAX_POLY_TEXT + 1];
                 server_head_decide(one, &p1, g_fuzz_ds, 2u, &d1b);
+                fuzz_copy_poly(&d1b, p1b);
 
                 /* Ensure inc also holds the full pipelined tail after its first request head. */
                 if (fed < wire_len) {
@@ -243,8 +268,10 @@ int fuzz_http_one(const uint8_t *data, size_t size)
                 memmove(inc, inc + dec2.head_len, rem2);
                 struct server_head_state p2 = {.used = rem2, .scan_pos = 0u, .skipped_leading_crlf = 0};
                 struct server_head_decision d2b;
+                char p2b[SERVER_MAX_POLY_TEXT + 1];
                 server_head_decide(inc, &p2, g_fuzz_ds, 2u, &d2b);
-                if (!decisions_match(&d1b, &d2b))
+                fuzz_copy_poly(&d2b, p2b);
+                if (!decisions_match(&d1b, p1b, &d2b, p2b))
                     fuzz_abort();
             }
         } else if (dec1.status != dec2.status) {
@@ -265,7 +292,9 @@ int fuzz_http_one(const uint8_t *data, size_t size)
             memcpy(opt1, data, wire_len);
             struct server_head_state ost1 = {.used = wire_len, .scan_pos = 0u, .skipped_leading_crlf = 0};
             struct server_head_decision odec1;
+            char op1[SERVER_MAX_POLY_TEXT + 1];
             server_head_decide_opts(opt1, &ost1, g_fuzz_ds, 2u, fuzz_hosts, 2u, 1, &odec1);
+            fuzz_copy_poly(&odec1, op1);
 
             struct server_head_state ost2 = {.used = 0u, .scan_pos = 0u, .skipped_leading_crlf = 0};
             struct server_head_decision odec2;
@@ -286,7 +315,9 @@ int fuzz_http_one(const uint8_t *data, size_t size)
                     break;
             }
             if (odec1.status == SERVER_HEAD_OK || odec2.status == SERVER_HEAD_OK) {
-                if (!decisions_match(&odec1, &odec2))
+                char op2[SERVER_MAX_POLY_TEXT + 1];
+                fuzz_copy_poly(&odec2, op2);
+                if (!decisions_match(&odec1, op1, &odec2, op2))
                     fuzz_abort();
             } else if (odec1.status != odec2.status) {
                 fuzz_abort();
