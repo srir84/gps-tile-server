@@ -103,9 +103,10 @@ enum route_kind {
     ROUTE_FILE,      /* GET / (the map page) or one of its files (www/) */
     ROUTE_DATASETS,  /* GET /api/datasets */
     ROUTE_DATASET,   /* GET /api/datasets/{id} */
-    ROUTE_TILE,      /* GET /tiles/{id}/{z}/{x}/{y}.png[?t0=&t1=&max=&v=] */
+    ROUTE_TILE,      /* GET /tiles/{id}/{z}/{x}/{y}.png[?t0=&t1=[&t0b=&t1b=]&max=&v=] */
     ROUTE_COUNT,     /* GET /api/datasets/{id}/count?bbox=w,s,e,n[&t0=&t1=] */
     ROUTE_HISTOGRAM, /* GET /api/datasets/{id}/histogram?bbox=w,s,e,n&bins=64|128|256 */
+    ROUTE_HOTSPOTS,  /* GET /api/datasets/{id}/hotspots[?bbox=w,s,e,n][&t0=&t1=][&t0b=&t1b=][&k=1..8][&v=] */
     ROUTE_EXPORT,    /* GET /api/datasets/{id}/export.csv?bbox=w,s,e,n[&limit=N][&t0=&t1=][&include_time=1] */
     ROUTE_METRICS,   /* GET /metrics (Prometheus text exposition, reactor-inline) */
     ROUTE_HEALTHZ,   /* GET /healthz (JSON readiness/health probe, reactor-inline) */
@@ -116,19 +117,22 @@ enum route_kind {
 
 struct route {
     enum route_kind kind;
-    const struct dataset *dataset; /* ROUTE_DATASET, ROUTE_TILE, ROUTE_COUNT, ROUTE_HISTOGRAM, ROUTE_EXPORT */
+    const struct dataset *dataset; /* ROUTE_DATASET, ROUTE_TILE, ROUTE_COUNT, ROUTE_HISTOGRAM, ROUTE_HOTSPOTS, ROUTE_EXPORT */
     unsigned zoom;                 /* ROUTE_TILE */
     uint32_t x, y;
     const char *message;         /* why, for the error kinds */
     const struct www_file *file; /* ROUTE_FILE */
-    struct area_box box;         /* ROUTE_COUNT, ROUTE_HISTOGRAM, ROUTE_EXPORT */
+    struct area_box box;         /* ROUTE_COUNT, ROUTE_HISTOGRAM, ROUTE_HOTSPOTS, ROUTE_EXPORT */
     uint64_t limit;              /* ROUTE_EXPORT: at most this many rows */
     uint32_t hist_bins;          /* ROUTE_HISTOGRAM: requested bins (64, 128, or 256) */
-    int has_time;                /* 1 when ?t0=...&t1=... is set on TILE, COUNT or EXPORT */
+    uint32_t hotspot_k;          /* ROUTE_HOTSPOTS: requested top-K (1..8, default 5) */
+    int has_time;                /* 1 when ?t0=...&t1=... is set on TILE, COUNT, HOTSPOTS, or EXPORT */
     int64_t t0, t1;              /* inclusive closed Unix-second interval [t0, t1] */
+    int has_diff;                /* 1 when ?t0b=...&t1b=... is set on TILE or HOTSPOTS (requires has_time) */
+    int64_t t0b, t1b;            /* second inclusive closed Unix-second interval [t0b, t1b] for B - A diff */
     int has_max;                 /* 1 when opt-in ?max=N is set on TILE */
     uint64_t max_scale;          /* positive explicit log-scale maximum (>= 1) */
-    int has_v;                   /* 1 when ?v=<token> is set on TILE */
+    int has_v;                   /* 1 when ?v=<token> is set on TILE or HOTSPOTS */
     char v_tag[SERVER_VTAG_LEN + 1];
     int include_time;            /* 1 when opt-in &include_time=1 is set on ROUTE_EXPORT */
 };

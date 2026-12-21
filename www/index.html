@@ -1,5 +1,5 @@
 <!doctype html>
-<!-- index.html: the gpstiles map page (DESIGN §1, step 6). Compiled into the program and served at /.
+<!-- index.html: the gpstiles map page (DESIGN §1, v2.3). Compiled into the program and served at /.
      Heat tiles, data and Leaflet come from this server; only the base map (OpenStreetMap) loads from the internet. -->
 <html lang="en">
 <head>
@@ -13,92 +13,150 @@
 </head>
 <body>
 <div id="map"></div>
+<div id="map-tip" hidden aria-hidden="true"></div>
 
 <div id="title" class="panel">
   <div class="title-head">
-    <h1>gpstiles <small id="file"></small></h1>
-    <button id="engine-pill" class="pill" type="button" aria-expanded="false" aria-controls="engine-details" title="Toggle live Engine Inspector"><span id="health-dot" class="dot"></span><span id="rss-pill">engine</span></button>
+    <h1 id="dataset-title">gpstiles</h1>
+    <div class="head-pills">
+      <button id="engine-pill" class="pill" type="button" aria-expanded="false" aria-controls="engine-details" title="Toggle Engine Inspector & developer telemetry"><span id="health-dot" class="dot"></span><span id="rss-pill">engine</span></button>
+      <button id="guide-btn" class="pill pill-icon" type="button" aria-expanded="false" aria-controls="guide-modal" aria-label="Guide and use with your own data" title="Guide &amp; use with your own data">?</button>
+    </div>
   </div>
   <div id="points">–</div>
-  <div class="sub">GPS points <span id="storage-meta"></span></div>
+  <div class="sub"><span id="dataset-sub">GPS points</span> <small id="file" class="dev-only"></small> <span id="storage-meta" class="dev-only"></span></div>
+  <div id="insight-line" class="insight" hidden></div>
   <div id="title-actions">
     <button id="copy-link" class="tool tool-sm" type="button" title="Copy shareable map URL">Copy link</button>
-    <button id="fit-view" class="tool tool-sm" type="button" title="Fit dataset default view">Fit view</button>
+    <button id="fit-view" class="tool tool-sm" type="button" title="Fit dataset overview">Overview</button>
   </div>
   <div id="switch" role="group" aria-label="Datasets"></div>
 </div>
 
-<div id="side" class="panel">
-  <section>
-    <h2>LAYERS</h2>
-    <label class="row">Heat map tiles <input type="checkbox" id="show-heat" checked></label>
-    <div class="row"><span>Base map</span><span class="row-checks"><label class="inline-opt"><input type="checkbox" id="light-base"> Light</label><input type="checkbox" id="show-base" checked aria-label="Base map"></span></div>
-    <label class="row" title="Show tile grid & click any tile to inspect its 64-bit Morton Z-order key slice">Tile borders <input type="checkbox" id="show-borders"></label>
-    <div id="morton-out" class="note mono" hidden></div>
-  </section>
-  <section id="time-section" hidden>
-    <div class="section-head">
+<section id="time-section" class="panel" hidden aria-label="Timeline">
+  <div class="dock-head">
+    <div class="dock-title">
       <h2>TIME <small id="time-scope" class="scope-tag">VIEW</small></h2>
+      <span class="dock-range"><b id="time-from-label">–</b><span class="sep">→</span><b id="time-to-label">–</b></span>
+    </div>
+    <div class="dock-head-actions">
+      <button id="time-peak" class="tool tool-sm" type="button" title="Jump to the busiest interval on this timeline" disabled>Peak</button>
+      <button id="time-compare" class="tool tool-sm" type="button" aria-pressed="false" title="Compare two time periods (Blue = drop, Red = surge)" disabled>Compare</button>
+      <button id="time-hist-mode" class="tool tool-sm" type="button" hidden title="Switch box vs view histogram scaling (Shape vs Absolute)">Shape</button>
       <button id="time-reset" class="tool tool-sm" type="button" disabled>Reset</button>
     </div>
-    <div id="time-spark-wrap">
-      <canvas id="time-spark" width="232" height="44" role="img" aria-label="Activity over time"></canvas>
-      <div id="time-brush"></div>
+  </div>
+  <div id="time-spark-wrap">
+    <canvas id="time-spark" width="800" height="44" role="img" aria-label="Activity over time"></canvas>
+    <div id="time-brush-a" hidden></div>
+    <div id="time-brush"></div>
+  </div>
+  <div id="compare-bar" hidden>
+    <span id="compare-a-lbl" class="cmp-tag">A: –</span>
+    <div class="btn-group">
+      <button id="cmp-prev" class="tool tool-sm" type="button" title="Set Window A to previous equal period">Prev</button>
+      <button id="cmp-swap" class="tool tool-sm" type="button" title="Swap Window A and Window B">Swap</button>
+      <button id="cmp-pin-a" class="tool tool-sm" type="button" title="Set Window A from current brush">Set A</button>
     </div>
-    <div id="time-controls">
-      <div class="btn-group">
-        <button id="time-play" class="tool tool-sm" type="button">Play</button>
-        <button id="time-prev" class="tool tool-sm" type="button" aria-label="Step window back" title="Step window back (,)">‹</button>
-        <button id="time-next" class="tool tool-sm" type="button" aria-label="Step window forward" title="Step window forward (.)">›</button>
-        <button id="time-speed" class="tool tool-sm" type="button" title="Playback pacing (Max / 12fps / 4fps)">Max</button>
-        <button id="time-loop" class="tool tool-sm" type="button" aria-label="Loop playback" title="Loop playback" aria-pressed="false">↻</button>
-      </div>
+  </div>
+  <div id="time-controls">
+    <div class="btn-group">
+      <button id="time-play" class="tool tool-sm" type="button">Play</button>
+      <button id="time-prev" class="tool tool-sm" type="button" aria-label="Step window back" title="Step window back (,)">‹</button>
+      <button id="time-next" class="tool tool-sm" type="button" aria-label="Step window forward" title="Step window forward (.)">›</button>
+      <button id="time-speed" class="tool tool-sm" type="button" title="Playback pacing (Max / 12fps / 4fps)">Max</button>
+      <button id="time-loop" class="tool tool-sm" type="button" aria-label="Loop playback" title="Loop playback" aria-pressed="false">↻</button>
       <label class="time-opt" title="Scale density colors to selected time window"><input type="checkbox" id="time-contrast"> Scale</label>
     </div>
-    <div class="time-row"><span>From</span><b id="time-from-label">–</b></div>
-    <input id="time-from" class="time-slider" type="range" min="0" max="0" step="1" value="0" aria-label="Start time">
-    <div class="time-row"><span>To</span><b id="time-to-label">–</b></div>
-    <input id="time-to" class="time-slider" type="range" min="0" max="0" step="1" value="0" aria-label="End time">
-    <div id="time-presets">
-      <button class="tool tool-sm" type="button" data-preset="all">All</button>
-      <button class="tool tool-sm" type="button" data-preset="first25">First 25%</button>
-      <button class="tool tool-sm" type="button" data-preset="last25">Last 25%</button>
+    <div class="preset-wrap">
+      <div id="time-presets">
+        <button class="tool tool-sm" type="button" data-preset="all">All</button>
+        <button class="tool tool-sm" type="button" data-preset="first25">First 25%</button>
+        <button class="tool tool-sm" type="button" data-preset="last25">Last 25%</button>
+      </div>
+      <div id="time-durations" hidden></div>
     </div>
-    <div id="time-durations" hidden></div>
+  </div>
+  <div class="dock-foot">
+    <div class="dock-sliders">
+      <input id="time-from" class="time-slider" type="range" min="0" max="0" step="1" value="0" aria-label="Start time">
+      <input id="time-to" class="time-slider" type="range" min="0" max="0" step="1" value="0" aria-label="End time">
+    </div>
     <div id="time-meta" class="note"></div>
+  </div>
+</section>
+
+<div id="side" class="panel">
+  <section id="hotspots-section">
+    <div class="section-head">
+      <h2 id="hotspots-title">WHERE TO LOOK</h2>
+      <label class="inline-opt" title="Show numbered hotspot rings on the map"><input type="checkbox" id="show-rings" checked> Rings</label>
+    </div>
+    <div id="hotspots-list" class="hs-list" aria-live="polite"></div>
+    <form id="jump-form" class="jump-row" autocomplete="off">
+      <input id="jump-input" type="text" placeholder="Jump to lat, lon (e.g. 40.71, -74.01)" aria-label="Jump to latitude and longitude">
+      <button class="tool tool-sm" type="submit">Go</button>
+    </form>
   </section>
+
   <section id="box-section">
-    <h2>BOX</h2>
-    <div class="row"><button id="box-tool" class="tool" type="button">Draw a box</button> <span class="val"><b id="box-count"></b><span id="box-ms" class="ms"></span></span></div>
-    <div class="row"><span id="box-text" class="note">Drag on the map to count the points inside.</span></div>
+    <h2>SELECT &amp; COMPARE</h2>
+    <div class="row"><button id="box-tool" class="tool" type="button">Draw a box</button> <span class="val"><b id="box-count"></b><span id="box-ms" class="ms dev-only"></span></span></div>
+    <div class="row"><span id="box-text" class="note">Drag on the map to measure or export an area.</span></div>
+    <div id="box-diff" class="note diff-note" hidden></div>
     <div id="box-stats" class="note" hidden></div>
     <label id="export-time-wrap" class="time-opt" hidden><input type="checkbox" id="export-time"> Include timestamps (UTC)</label>
     <div id="box-actions" hidden>
+      <button id="box-pin-a" class="tool tool-sm" type="button" hidden title="Pin this area as Area A to compare against a second area">Pin Area A</button>
       <a id="export" class="tool" hidden>Export CSV</a>
       <button id="box-copy" class="tool tool-sm" type="button" hidden>Copy API</button>
       <button id="box-clear" class="tool tool-sm" type="button" hidden>Clear</button>
     </div>
+    <div id="ab-card" class="ab-card" hidden>
+      <div class="ab-head"><span>AREA A vs AREA B</span><button id="ab-clear" class="tool tool-sm" type="button">Clear A</button></div>
+      <div id="ab-body" class="ab-body"></div>
+    </div>
   </section>
-  <section>
-    <h2>IN VIEW</h2>
-    <div class="row">Zoom <b id="zoom"></b></div>
-    <div class="row">One pixel <b id="pixel"></b></div>
-    <div class="row">Points on screen <span class="val"><b id="in-view"></b><span id="in-view-ms" class="ms"></span></span></div>
-    <div class="row">Pixel under the mouse <span class="val"><b id="hover">–</b><span id="hover-ms" class="ms"></span></span></div>
-    <div class="row">Tiles on screen <b id="tiles"></b></div>
-    <div class="row"><span id="latency-label">Last tile</span> <span class="val"><b id="latency">–</b><span id="latency-src" class="ms"></span></span></div>
+
+  <section id="layers-section">
+    <h2>MAP STYLE</h2>
+    <div class="chip-row">
+      <label class="chip"><input type="checkbox" id="show-heat" checked> Heat</label>
+      <label class="chip"><input type="checkbox" id="show-base" checked> Base</label>
+      <label class="chip"><input type="checkbox" id="light-base"> Light</label>
+      <label class="chip" title="Show tile grid &amp; click any tile to inspect its 64-bit Morton Z-order key slice"><input type="checkbox" id="show-borders"> Grid</label>
+    </div>
+    <div class="row opacity-row">
+      <span>Heat opacity</span>
+      <input id="heat-opacity" type="range" min="25" max="100" step="5" value="90" aria-label="Heat map opacity">
+      <b id="heat-opacity-val">90%</b>
+    </div>
+    <div id="morton-out" class="note mono" hidden></div>
   </section>
-  <section>
-    <h2>POINTS PER PIXEL</h2>
+
+  <section id="legend-section">
+    <h2 id="legend-title">POINTS PER PIXEL</h2>
     <div id="legend-bar"></div>
     <div id="legend-labels"><span id="legend-min">1</span><span id="legend-mid"></span><span id="legend-max"></span></div>
-    <p class="note">Log scale · identical across all tiles at this zoom.</p>
+    <p id="legend-note" class="note">Log scale · identical across all tiles at this zoom.</p>
   </section>
-  <section>
+
+  <section id="in-view-section">
+    <h2>IN VIEW</h2>
+    <div class="row"><span id="in-view-label">Points on screen</span> <span class="val"><b id="in-view"></b><span id="in-view-ms" class="ms dev-only"></span></span></div>
+    <div class="row">Under cursor <span class="val"><b id="hover">–</b><span id="hover-ms" class="ms dev-only"></span></span></div>
+    <div class="row dev-only">Zoom <b id="zoom"></b></div>
+    <div class="row dev-only">One pixel <b id="pixel"></b></div>
+    <div class="row dev-only">Tiles on screen <b id="tiles"></b></div>
+    <div class="row dev-only"><span id="latency-label">Last tile</span> <span class="val"><b id="latency">–</b><span id="latency-src" class="ms"></span></span></div>
+  </section>
+
+  <section id="requests-section" class="dev-only">
     <h2>TILE REQUESTS</h2>
     <div id="requests"></div>
   </section>
-  <section id="engine-section">
+
+  <section id="engine-section" class="dev-only">
     <details id="engine-details">
       <summary><span>ENGINE</span><span id="engine-summary" class="ms">click to inspect</span></summary>
       <div id="engine-body">
@@ -121,8 +179,31 @@
   </section>
 </div>
 
+<div id="guide-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="guide-heading">
+  <div class="panel modal-card">
+    <div class="section-head">
+      <h2 id="guide-heading">EXPLORE &amp; USE YOUR OWN DATA</h2>
+      <button id="guide-close" class="tool tool-sm" type="button">Close</button>
+    </div>
+    <p id="guide-scale" class="guide-lead">Single C binary · zero database cluster · runs locally on your files.</p>
+    <ul class="guide-tips">
+      <li><b>Where to look:</b> click any numbered hotspot ring (auto-discovered from your current view).</li>
+      <li><b>What changed:</b> click <b>Compare</b> on the timeline to render exact Blue (drop) / Red (surge) change maps.</li>
+      <li><b>Compare two places:</b> draw a box, click <b>Pin Area A</b>, then draw Area B for side-by-side density.</li>
+      <li><b>Shortcuts:</b> <code>Space</code> play/pause · <code>,</code> <code>.</code> step window · <code>Esc</code> cancel · click the RAM pill for Engine benchmarks.</li>
+    </ul>
+    <h3>Load your own CSV, TSV, or GPX locally</h3>
+    <pre id="guide-snippet" class="code-box">gpstiles import --lon-col lon --lat-col lat --time-col ts -o data.pts trips.csv
+gpstiles build -o data.gpt2 data.pts
+gpstiles serve data.gpt2</pre>
+    <div class="guide-actions">
+      <button id="guide-copy" class="tool tool-sm" type="button">Copy commands</button>
+      <span class="note">Your GPS files stay local; only optional OSM base tiles fetch externally.</span>
+    </div>
+  </div>
+</div>
+
 <button id="panel-toggle" class="panel tool" type="button" aria-expanded="false">Panel</button>
-<div id="help">Drag to pan · scroll to zoom · Space play/pause · , . step · hover for exact counts</div>
 <div id="error" class="panel" role="alert"></div>
 
 <script src="/app.js"></script>

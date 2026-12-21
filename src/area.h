@@ -86,6 +86,41 @@ struct area_histogram {
 int area_histogram_checked(const struct tilefile *tf, const struct area_box *box, uint32_t req_bins,
                            struct area_histogram *out, struct area_stats *stats);
 
+/* Spatially separated top-K hotspots (normal mode) or biggest surges & drops (diff mode) inside `box`.
+ * Evaluates at most 2x2=4 tiles at the tightest covering zoom (1..20) via checked count paths, with exact
+ * boundary-cell clipping via area_count_checked so no out-of-box points are ever counted and every returned
+ * cell bbox/center lies strictly within `box`. */
+#define AREA_HOTSPOTS_MAX 8u
+
+struct area_hotspot {
+    double lon, lat;
+    double west, south, east, north;
+    unsigned zoom;         /* tile zoom used for evaluation (1..20) */
+    unsigned zoom_suggest; /* suggested map zoom to frame this cluster */
+    uint64_t count;        /* count in normal mode, or count_b in diff mode */
+    uint64_t count_a;      /* diff mode Window A count (0 in normal mode) */
+    uint64_t count_b;      /* diff mode Window B count (0 in normal mode) */
+    int64_t delta;         /* diff mode signed (B - A), clamped to INT64_MIN..INT64_MAX */
+    int kind;              /* 0 = hotspot, 1 = surge (B > A), -1 = drop (A > B) */
+};
+
+struct area_hotspots_result {
+    unsigned eval_zoom;
+    uint32_t count;       /* total items populated (surges first, then drops in diff mode) */
+    uint32_t surge_count; /* diff mode surge count */
+    uint32_t drop_count;  /* diff mode drop count */
+    struct area_hotspot items[AREA_HOTSPOTS_MAX * 2u];
+};
+
+int area_hotspots_checked(const struct tilefile *tf, const struct area_box *box, int has_time, int64_t t0, int64_t t1,
+                          int has_diff, int64_t t0b, int64_t t1b, uint32_t max_k, struct area_hotspots_result *out);
+
+/* Exact diverging 8-bit indexed PNG encoder for Time Diff tiles (B - A on symmetric log scale):
+ * transparent for A == B, blue/cyan for drops (B < A), crimson/orange/yellow for surges (B > A).
+ * Lives in area.c so Step 13 cross-builds against Step 12's src/render.c remain untouched. */
+int area_render_diff_png(const uint64_t counts_a[256 * 256], const uint64_t counts_b[256 * 256], uint64_t max_scale,
+                         unsigned char **png_out, size_t *size_out);
+
 /* Unchecked v1-compatible wrappers. */
 uint64_t area_count(const struct tilefile *tf, const struct area_box *box);
 uint64_t area_count_stats(const struct tilefile *tf, const struct area_box *box, struct area_stats *stats);

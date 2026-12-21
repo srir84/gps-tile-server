@@ -11,7 +11,7 @@ _git_ver := $(shell git describe --tags --dirty --always 2>/dev/null | sed 's/^v
 ifneq ($(_git_ver),)
 GPSTILES_VERSION := $(_git_ver)
 else
-GPSTILES_VERSION := 2.2.0-dev
+GPSTILES_VERSION := 2.3.0-dev
 endif
 endif
 SANITIZE_FLAGS := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer

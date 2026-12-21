@@ -2,13 +2,16 @@
 #include "area.h"
 
 #include <errno.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <zlib.h>
 
 #include "geo.h"
 #include "gpt2.h"
 #include "import.h"
+#include "render.h"
 #include "wm.h"
 #include "sys.h"
 
@@ -1054,4 +1057,568 @@ enum area_points_status area_points_checked_time_bkt(const struct tilefile *tf, 
                : w.err_status == AREA_IO_ERROR ? AREA_POINTS_IO_ERROR
                                                : AREA_POINTS_DATA_ERROR;
     return w.emit_stopped ? AREA_POINTS_STOPPED : AREA_POINTS_OK;
+}
+
+/* ---- Spatially separated Top-K Hotspots & Exact Diverging Time-Diff PNG Renderer (v2.3) ---- */
+
+/* Self-contained v1 tile pixel counter so area.c never depends on linking render.o (preserves step-19 standalone builds). */
+static void hotspot_v1_count_cell(const struct tilefile *tf, unsigned zoom, uint64_t first, uint64_t end,
+                                  unsigned depth, unsigned px, unsigned py, uint64_t start,
+                                  uint64_t counts[RENDER_PIXELS])
+{
+    uint64_t n = end - first;
+    unsigned side = (unsigned)RENDER_SIDE >> depth;
+    if (n == 0u)
+        return;
+    if (side == 1u) {
+        counts[(py << 8) | px] += n;
+        return;
+    }
+    if (n <= (uint64_t)side * (uint64_t)side * 4u) {
+        unsigned shift = 24u - zoom;
+        for (uint64_t i = first; i < end; i++) {
+            uint32_t wx = 0u, wy = 0u;
+            geo_split(tilefile_code(tf, i), &wx, &wy);
+            counts[(((wy >> shift) & 0xFFu) << 8) | ((wx >> shift) & 0xFFu)]++;
+        }
+        return;
+    }
+    uint64_t quarter = UINT64_C(1) << (2u * (31u - zoom - depth));
+    uint64_t cut[5] = {first, 0u, 0u, 0u, end};
+    for (unsigned k = 1u; k < 4u; k++)
+        cut[k] = tilefile_lower_bound(tf, cut[k - 1u], end, start + (uint64_t)k * quarter);
+    unsigned half = side / 2u;
+    for (unsigned k = 0u; k < 4u; k++)
+        hotspot_v1_count_cell(tf, zoom, cut[k], cut[k + 1u], depth + 1u, px + (k & 1u) * half, py + (k >> 1) * half,
+                              start + (uint64_t)k * quarter, counts);
+}
+
+static void hotspot_v1_tile_counts(const struct tilefile *tf, unsigned z, uint32_t tx, uint32_t ty,
+                                   uint64_t counts[RENDER_PIXELS])
+{
+    memset(counts, 0, RENDER_PIXELS * sizeof *counts);
+    if (tf->header.count == 0u || z > GEO_MAX_ZOOM)
+        return;
+    uint64_t start = z == 0u ? 0u : geo_code(tx << (32u - z), ty << (32u - z));
+    uint64_t first = z == 0u ? 0u : tilefile_lower_bound(tf, 0u, tf->header.count, start);
+    uint64_t end = tf->header.count;
+    if (z > 0u) {
+        uint64_t span = UINT64_C(1) << (2u * (32u - z));
+        if (start <= UINT64_MAX - span)
+            end = tilefile_lower_bound(tf, first, tf->header.count, start + span);
+    }
+    hotspot_v1_count_cell(tf, z, first, end, 0u, 0u, 0u, start, counts);
+}
+
+static int hotspot_tile_counts(const struct tilefile *tf, unsigned z, uint32_t tx, uint32_t ty, int has_time,
+                               int64_t t0, int64_t t1, uint64_t counts[RENDER_PIXELS])
+{
+    uint64_t pts = 0u;
+    int rc = 0;
+    if (has_time) {
+        rc = tilefile_tile_counts_time(tf, z, tx, ty, t0, t1, counts, &pts);
+    } else if (tf->format == TILEFILE_FORMAT_V2) {
+        rc = tilefile_tile_counts_v2(tf, z, tx, ty, counts, &pts);
+    } else {
+        hotspot_v1_tile_counts(tf, z, tx, ty, counts);
+        return AREA_OK;
+    }
+    if (rc == 0)
+        return AREA_OK;
+    return rc == -2 ? AREA_NO_MEMORY : rc == -4 ? AREA_IO_ERROR : AREA_DATA_ERROR;
+}
+
+static int64_t diff_u64_clamped(uint64_t b, uint64_t a)
+{
+    if (b >= a) {
+        uint64_t d = b - a;
+        return d > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)d;
+    }
+    uint64_t d = a - b;
+    return d > (uint64_t)INT64_MAX ? INT64_MIN : -(int64_t)d;
+}
+
+static void pick_top_cells(const struct area_box *box, const uint64_t *cell_a, const uint64_t *cell_b,
+                           const uint8_t *peak_sub, uint32_t gw, uint32_t gh, uint32_t tx0, uint32_t ty0, unsigned z,
+                           uint32_t sup_r, uint32_t max_k, int kind, uint8_t *used, struct area_hotspots_result *out)
+{
+    uint32_t gcells = gw * gh;
+    memset(used, 0, gcells);
+    uint64_t pix_w = UINT64_C(1) << (24u - z);
+    uint64_t cspan = UINT64_C(4) * pix_w;
+    unsigned z_sug = z <= 2u ? (z + 6u) : z <= 8u ? (z + 4u) : z <= 14u ? (z + 3u) : 18u;
+    if (z_sug > 18u)
+        z_sug = 18u;
+
+    for (uint32_t pick = 0u; pick < max_k; pick++) {
+        uint64_t best = 0u;
+        uint32_t best_i = 0u;
+        for (uint32_t i = 0u; i < gcells; i++) {
+            if (used[i])
+                continue;
+            uint64_t score = 0u;
+            if (kind == 0) {
+                score = cell_a[i];
+            } else if (kind > 0) {
+                score = cell_b[i] > cell_a[i] ? (cell_b[i] - cell_a[i]) : 0u;
+            } else {
+                score = cell_a[i] > cell_b[i] ? (cell_a[i] - cell_b[i]) : 0u;
+            }
+            if (score > best) {
+                best = score;
+                best_i = i;
+            }
+        }
+        if (best == 0u)
+            break;
+
+        uint32_t gx = best_i % gw;
+        uint32_t gy = best_i / gw;
+        uint32_t x_lo = gx > sup_r ? gx - sup_r : 0u;
+        uint32_t x_hi = gx + sup_r < gw ? gx + sup_r : gw - 1u;
+        uint32_t y_lo = gy > sup_r ? gy - sup_r : 0u;
+        uint32_t y_hi = gy + sup_r < gh ? gy + sup_r : gh - 1u;
+        for (uint32_t yy = y_lo; yy <= y_hi; yy++) {
+            for (uint32_t xx = x_lo; xx <= x_hi; xx++)
+                used[yy * gw + xx] = 1u;
+        }
+
+        uint32_t p_tx = tx0 + (gx / 64u);
+        uint32_t p_ty = ty0 + (gy / 64u);
+        uint8_t sub = peak_sub[best_i];
+        uint32_t sub_x = (uint32_t)(sub & 3u);
+        uint32_t sub_y = (uint32_t)((sub >> 2) & 3u);
+        uint32_t cell_px = (gx % 64u) * 4u;
+        uint32_t cell_py = (gy % 64u) * 4u;
+        uint64_t tile_x0 = (uint64_t)p_tx << (32u - z);
+        uint64_t tile_y0 = (uint64_t)p_ty << (32u - z);
+        uint64_t cx0 = tile_x0 + (uint64_t)cell_px * pix_w;
+        uint64_t cy0 = tile_y0 + (uint64_t)cell_py * pix_w;
+        uint64_t cx1_inc = cx0 + cspan - 1u;
+        uint64_t cy1_inc = cy0 + cspan - 1u;
+
+        /* Clip cell geometry to exact requested bbox so returned bbox & center never escape `box`,
+         * and midpoint-encoded interior edges round-trip identically through area_parse_bbox(). */
+        uint64_t ix0 = cx0 > (uint64_t)box->x0 ? cx0 : (uint64_t)box->x0;
+        uint64_t ix1 = cx1_inc < (uint64_t)box->x1 ? cx1_inc : (uint64_t)box->x1;
+        uint64_t iy0 = cy0 > (uint64_t)box->y0 ? cy0 : (uint64_t)box->y0;
+        uint64_t iy1 = cy1_inc < (uint64_t)box->y1 ? cy1_inc : (uint64_t)box->y1;
+        if (ix0 > ix1)
+            ix0 = ix1;
+        if (iy0 > iy1)
+            iy0 = iy1;
+
+        double wx = (double)(cx0 + (uint64_t)sub_x * pix_w) + 0.5 * (double)pix_w;
+        double wy = (double)(cy0 + (uint64_t)sub_y * pix_w) + 0.5 * (double)pix_w;
+        double min_wx = (double)ix0 + 0.5, max_wx = (double)ix1 + 0.5;
+        double min_wy = (double)iy0 + 0.5, max_wy = (double)iy1 + 0.5;
+        if (wx < min_wx)
+            wx = min_wx;
+        else if (wx > max_wx)
+            wx = max_wx;
+        if (wy < min_wy)
+            wy = min_wy;
+        else if (wy > max_wy)
+            wy = max_wy;
+
+        struct area_hotspot *h = &out->items[out->count++];
+        h->west = ix0 == (uint64_t)box->x0 ? box->west : geo_lon(min_wx);
+        h->east = ix1 == (uint64_t)box->x1 ? box->east : geo_lon(max_wx);
+        h->north = iy0 == (uint64_t)box->y0 ? box->north : geo_lat(min_wy);
+        h->south = iy1 == (uint64_t)box->y1 ? box->south : geo_lat(max_wy);
+        h->lon = geo_lon(wx);
+        h->lat = geo_lat(wy);
+        if (h->lon < h->west)
+            h->lon = h->west;
+        else if (h->lon > h->east)
+            h->lon = h->east;
+        if (h->lat < h->south)
+            h->lat = h->south;
+        else if (h->lat > h->north)
+            h->lat = h->north;
+        h->zoom = z;
+        h->zoom_suggest = z_sug;
+        h->kind = kind;
+        if (kind == 0) {
+            h->count = cell_a[best_i];
+            h->count_a = 0u;
+            h->count_b = 0u;
+            h->delta = 0;
+        } else {
+            h->count = cell_b[best_i];
+            h->count_a = cell_a[best_i];
+            h->count_b = cell_b[best_i];
+            h->delta = diff_u64_clamped(cell_b[best_i], cell_a[best_i]);
+            if (kind > 0)
+                out->surge_count++;
+            else
+                out->drop_count++;
+        }
+    }
+}
+
+int area_hotspots_checked(const struct tilefile *tf, const struct area_box *box, int has_time, int64_t t0, int64_t t1,
+                          int has_diff, int64_t t0b, int64_t t1b, uint32_t max_k, struct area_hotspots_result *out)
+{
+    if (out != NULL)
+        memset(out, 0, sizeof *out);
+    if (tf == NULL || box == NULL || out == NULL)
+        return AREA_DATA_ERROR;
+    if (box->x0 > box->x1 || box->y0 > box->y1)
+        return AREA_DATA_ERROR;
+    if (has_diff && !has_time)
+        return AREA_DATA_ERROR;
+    if (has_time && !tilefile_has_time(tf))
+        return AREA_DATA_ERROR;
+    if (has_time && t0 > t1)
+        return AREA_DATA_ERROR;
+    if (has_diff && t0b > t1b)
+        return AREA_DATA_ERROR;
+    if (max_k == 0u)
+        max_k = 5u;
+    if (max_k > AREA_HOTSPOTS_MAX)
+        max_k = AREA_HOTSPOTS_MAX;
+
+    /* Pick tightest tile zoom (1..20) covering `box` in at most 2x2=4 tiles (z=1 always fits in 2x2). */
+    unsigned z = 1u;
+    for (unsigned try_z = 20u; try_z > 1u; try_z--) {
+        unsigned sh_try = 32u - try_z;
+        uint32_t tx_a = box->x0 >> sh_try, tx_b = box->x1 >> sh_try;
+        uint32_t ty_a = box->y0 >> sh_try, ty_b = box->y1 >> sh_try;
+        if (tx_b - tx_a <= 1u && ty_b - ty_a <= 1u) {
+            z = try_z;
+            break;
+        }
+    }
+    out->eval_zoom = z;
+    if (tf->header.count == 0u)
+        return AREA_OK;
+
+    unsigned sh = 32u - z;
+    uint32_t tx0 = box->x0 >> sh, tx1 = box->x1 >> sh;
+    uint32_t ty0 = box->y0 >> sh, ty1 = box->y1 >> sh;
+    uint32_t nx = tx1 - tx0 + 1u, ny = ty1 - ty0 + 1u;
+    uint32_t gw = nx * 64u, gh = ny * 64u;
+    uint32_t gcells = gw * gh;
+
+    int owned_a = 0;
+    uint64_t *counts_a = tilefile_counts_acquire(&owned_a);
+    uint64_t *counts_b = has_diff ? sys_malloc(RENDER_PIXELS * sizeof *counts_b) : NULL;
+    uint64_t *cell_a = sys_calloc(gcells, sizeof *cell_a);
+    uint64_t *cell_b = has_diff ? sys_calloc(gcells, sizeof *cell_b) : NULL;
+    uint64_t *peak_a = sys_calloc(gcells, sizeof *peak_a);
+    uint64_t *peak_b = has_diff ? sys_calloc(gcells, sizeof *peak_b) : NULL;
+    uint8_t *sub_a = sys_calloc(gcells, sizeof *sub_a);
+    uint8_t *sub_b = has_diff ? sys_calloc(gcells, sizeof *sub_b) : NULL;
+    uint8_t *used = sys_calloc(gcells, sizeof *used);
+
+    int rc = AREA_OK;
+    if (counts_a == NULL || cell_a == NULL || peak_a == NULL || sub_a == NULL || used == NULL ||
+        (has_diff && (counts_b == NULL || cell_b == NULL || peak_b == NULL || sub_b == NULL))) {
+        rc = AREA_NO_MEMORY;
+        goto cleanup;
+    }
+
+    uint64_t tile_span = UINT64_C(1) << sh;
+    unsigned pix_sh = 24u - z;
+    uint64_t pix_w = UINT64_C(1) << pix_sh;
+    uint64_t cspan = UINT64_C(4) * pix_w;
+
+    for (uint32_t ty = ty0; ty <= ty1; ty++) {
+        uint64_t tile_y0 = (uint64_t)ty << sh;
+        uint64_t tile_y1 = tile_y0 + tile_span - 1u;
+        if ((uint64_t)box->y0 > tile_y1 || (uint64_t)box->y1 < tile_y0)
+            continue;
+        uint32_t py_lo = (uint64_t)box->y0 > tile_y0 ? (uint32_t)(((uint64_t)box->y0 - tile_y0) >> pix_sh) : 0u;
+        uint32_t py_hi = (uint64_t)box->y1 < tile_y1 ? (uint32_t)(((uint64_t)box->y1 - tile_y0) >> pix_sh) : 255u;
+        if (py_hi > 255u)
+            py_hi = 255u;
+
+        for (uint32_t tx = tx0; tx <= tx1; tx++) {
+            uint64_t tile_x0 = (uint64_t)tx << sh;
+            uint64_t tile_x1 = tile_x0 + tile_span - 1u;
+            if ((uint64_t)box->x0 > tile_x1 || (uint64_t)box->x1 < tile_x0)
+                continue;
+            uint32_t px_lo = (uint64_t)box->x0 > tile_x0 ? (uint32_t)(((uint64_t)box->x0 - tile_x0) >> pix_sh) : 0u;
+            uint32_t px_hi = (uint64_t)box->x1 < tile_x1 ? (uint32_t)(((uint64_t)box->x1 - tile_x0) >> pix_sh) : 255u;
+            if (px_hi > 255u)
+                px_hi = 255u;
+
+            rc = hotspot_tile_counts(tf, z, tx, ty, has_time, t0, t1, counts_a);
+            if (rc != AREA_OK)
+                goto cleanup;
+            if (has_diff) {
+                rc = hotspot_tile_counts(tf, z, tx, ty, 1, t0b, t1b, counts_b);
+                if (rc != AREA_OK)
+                    goto cleanup;
+            }
+
+            uint32_t ox = (tx - tx0) * 64u;
+            uint32_t oy = (ty - ty0) * 64u;
+            for (uint32_t py = py_lo; py <= py_hi; py++) {
+                uint32_t gy = oy + (py >> 2);
+                uint32_t row_off = py << 8;
+                uint32_t cell_row = gy * gw;
+                uint8_t sy_bits = (uint8_t)((py & 3u) << 2);
+                for (uint32_t px = px_lo; px <= px_hi; px++) {
+                    uint64_t va = counts_a[row_off | px];
+                    uint64_t vb = has_diff ? counts_b[row_off | px] : 0u;
+                    if (va == 0u && vb == 0u)
+                        continue;
+                    uint32_t gx = ox + (px >> 2);
+                    uint32_t ci = cell_row + gx;
+                    uint8_t sub = (uint8_t)(sy_bits | (px & 3u));
+                    cell_a[ci] += va;
+                    if (!has_diff) {
+                        if (va > peak_a[ci]) {
+                            peak_a[ci] = va;
+                            sub_a[ci] = sub;
+                        }
+                    } else {
+                        cell_b[ci] += vb;
+                        if (vb > va && (vb - va) > peak_a[ci]) {
+                            peak_a[ci] = vb - va;
+                            sub_a[ci] = sub;
+                        }
+                        if (va > vb && (va - vb) > peak_b[ci]) {
+                            peak_b[ci] = va - vb;
+                            sub_b[ci] = sub;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* Exact boundary-cell clipping: interior cells already equal exact /count; only non-empty cells that
+     * straddle box->x0/x1/y0/y1 are recounted against their exact world-unit intersection with `box`. */
+    uint32_t min_gx = gw, max_gx = 0u, min_gy = gh, max_gy = 0u;
+    int any_pix = 0;
+    for (uint32_t gy = 0u; gy < gh; gy++) {
+        uint32_t p_ty = ty0 + (gy / 64u);
+        uint64_t cy0 = ((uint64_t)p_ty << sh) + (uint64_t)((gy % 64u) * 4u) * pix_w;
+        uint64_t cy1_inc = cy0 + cspan - 1u;
+        int y_straddle = cy0 < (uint64_t)box->y0 || cy1_inc > (uint64_t)box->y1;
+        uint32_t cell_row = gy * gw;
+        for (uint32_t gx = 0u; gx < gw; gx++) {
+            uint32_t ci = cell_row + gx;
+            if (cell_a[ci] == 0u && (!has_diff || cell_b[ci] == 0u))
+                continue;
+            uint32_t p_tx = tx0 + (gx / 64u);
+            uint64_t cx0 = ((uint64_t)p_tx << sh) + (uint64_t)((gx % 64u) * 4u) * pix_w;
+            uint64_t cx1_inc = cx0 + cspan - 1u;
+            int straddle = y_straddle || cx0 < (uint64_t)box->x0 || cx1_inc > (uint64_t)box->x1;
+            if (straddle) {
+                uint64_t ix0 = cx0 > (uint64_t)box->x0 ? cx0 : (uint64_t)box->x0;
+                uint64_t ix1 = cx1_inc < (uint64_t)box->x1 ? cx1_inc : (uint64_t)box->x1;
+                uint64_t iy0 = cy0 > (uint64_t)box->y0 ? cy0 : (uint64_t)box->y0;
+                uint64_t iy1 = cy1_inc < (uint64_t)box->y1 ? cy1_inc : (uint64_t)box->y1;
+                if (ix0 > ix1 || iy0 > iy1) {
+                    cell_a[ci] = 0u;
+                    if (has_diff)
+                        cell_b[ci] = 0u;
+                } else {
+                    struct area_box cbox = {
+                        .x0 = (uint32_t)ix0,
+                        .y0 = (uint32_t)iy0,
+                        .x1 = (uint32_t)ix1,
+                        .y1 = (uint32_t)iy1,
+                        .west = 0.0,
+                        .south = 0.0,
+                        .east = 0.0,
+                        .north = 0.0,
+                    };
+                    uint64_t exact_a = 0u;
+                    rc = has_time ? area_count_checked_time(tf, &cbox, t0, t1, &exact_a, NULL)
+                                  : area_count_checked(tf, &cbox, &exact_a, NULL);
+                    if (rc != AREA_OK)
+                        goto cleanup;
+                    cell_a[ci] = exact_a;
+                    if (has_diff) {
+                        uint64_t exact_b = 0u;
+                        rc = area_count_checked_time(tf, &cbox, t0b, t1b, &exact_b, NULL);
+                        if (rc != AREA_OK)
+                            goto cleanup;
+                        cell_b[ci] = exact_b;
+                    }
+                }
+            }
+            if (cell_a[ci] == 0u && (!has_diff || cell_b[ci] == 0u))
+                continue;
+            if (!any_pix) {
+                min_gx = max_gx = gx;
+                min_gy = max_gy = gy;
+                any_pix = 1;
+            } else {
+                if (gx < min_gx)
+                    min_gx = gx;
+                if (gx > max_gx)
+                    max_gx = gx;
+                if (gy < min_gy)
+                    min_gy = gy;
+                if (gy > max_gy)
+                    max_gy = gy;
+            }
+        }
+    }
+
+    if (any_pix) {
+        uint32_t span_x = max_gx - min_gx + 1u;
+        uint32_t span_y = max_gy - min_gy + 1u;
+        uint32_t span_m = span_x > span_y ? span_x : span_y;
+        uint32_t sup_r = span_m / 12u;
+        if (sup_r < 2u)
+            sup_r = 2u;
+        if (sup_r > 4u)
+            sup_r = 4u;
+
+        if (!has_diff) {
+            pick_top_cells(box, cell_a, NULL, sub_a, gw, gh, tx0, ty0, z, sup_r, max_k, 0, used, out);
+        } else {
+            pick_top_cells(box, cell_a, cell_b, sub_a, gw, gh, tx0, ty0, z, sup_r, max_k, 1, used, out);
+            pick_top_cells(box, cell_a, cell_b, sub_b, gw, gh, tx0, ty0, z, sup_r, max_k, -1, used, out);
+        }
+    }
+
+cleanup:
+    free(used);
+    free(sub_b);
+    free(sub_a);
+    free(peak_b);
+    free(peak_a);
+    free(cell_b);
+    free(cell_a);
+    free(counts_b);
+    tilefile_counts_release(counts_a, owned_a);
+    return rc;
+}
+
+static void diff_store_be32(unsigned char *p, uint32_t v)
+{
+    p[0] = (unsigned char)(v >> 24);
+    p[1] = (unsigned char)(v >> 16);
+    p[2] = (unsigned char)(v >> 8);
+    p[3] = (unsigned char)v;
+}
+
+static size_t diff_put_chunk(unsigned char *p, const char *type, const unsigned char *data, uint32_t len)
+{
+    diff_store_be32(p, len);
+    memcpy(p + 4, type, 4);
+    if (len > 0u)
+        memcpy(p + 8, data, len);
+    diff_store_be32(p + 8 + len, (uint32_t)crc32(0u, p + 4, len + 4u));
+    return 12u + (size_t)len;
+}
+
+static void diff_interp_stop(const unsigned char stops[3][3], double t, unsigned char out[3])
+{
+    double pos = t * 2.0;
+    int s = pos >= 2.0 ? 1 : (int)pos;
+    double f = pos - (double)s;
+    for (int k = 0; k < 3; k++)
+        out[k] = (unsigned char)lround((double)stops[s][k] + ((double)stops[s + 1][k] - (double)stops[s][k]) * f);
+}
+
+int area_render_diff_png(const uint64_t counts_a[RENDER_PIXELS], const uint64_t counts_b[RENDER_PIXELS],
+                         uint64_t max_scale, unsigned char **png_out, size_t *size_out)
+{
+    if (counts_a == NULL || counts_b == NULL || png_out == NULL || size_out == NULL)
+        return -1;
+    *png_out = NULL;
+    *size_out = 0u;
+
+    /* 65-color indexed diverging palette: 0 = transparent (B == A),
+     * 1..32 = Royal Blue -> Sky Cyan -> Ice Cyan (drops, B < A),
+     * 33..64 = Crimson Red -> Vivid Orange -> Hot Yellow (surges, B > A). */
+    static const unsigned char DROP_STOPS[3][3] = {{0x1d, 0x4e, 0xd8}, {0x38, 0xbd, 0xf8}, {0xe0, 0xf2, 0xfe}};
+    static const unsigned char SURGE_STOPS[3][3] = {{0xb9, 0x1c, 0x1c}, {0xf9, 0x73, 0x16}, {0xfe, 0xf0, 0x8a}};
+    unsigned char plte[65 * 3];
+    plte[0] = plte[1] = plte[2] = 0u;
+    for (unsigned i = 0u; i < 32u; i++) {
+        double t = (double)i / 31.0;
+        diff_interp_stop(DROP_STOPS, t, &plte[(1u + i) * 3u]);
+        diff_interp_stop(SURGE_STOPS, t, &plte[(33u + i) * 3u]);
+    }
+
+    const size_t raw_size = (size_t)RENDER_SIDE * (1u + (size_t)RENDER_SIDE);
+    unsigned char *raw = sys_malloc(raw_size);
+    if (raw == NULL)
+        return -1;
+
+    double inv_log_max = max_scale <= 1u ? 0.0 : 1.0 / log((double)max_scale);
+    for (size_t y = 0u; y < (size_t)RENDER_SIDE; y++) {
+        unsigned char *row = raw + y * (1u + (size_t)RENDER_SIDE);
+        row[0] = 0u;
+        const size_t off = y * (size_t)RENDER_SIDE;
+        for (size_t x = 0u; x < (size_t)RENDER_SIDE; x++) {
+            uint64_t a = counts_a[off + x];
+            uint64_t b = counts_b[off + x];
+            if (a == b) {
+                row[1u + x] = 0u;
+            } else {
+                int surge = b > a;
+                uint64_t mag = surge ? (b - a) : (a - b);
+                double t = max_scale <= 1u ? 1.0 : log((double)mag) * inv_log_max;
+                if (t < 0.0)
+                    t = 0.0;
+                else if (t > 1.0)
+                    t = 1.0;
+                unsigned lvl = (unsigned)lround(t * 31.0);
+                if (lvl > 31u)
+                    lvl = 31u;
+                row[1u + x] = (unsigned char)((surge ? 33u : 1u) + lvl);
+            }
+        }
+    }
+
+    z_stream zs;
+    memset(&zs, 0, sizeof zs);
+    if (deflateInit2(&zs, 1, Z_DEFLATED, 15, 8, Z_RLE) != Z_OK) {
+        free(raw);
+        return -1;
+    }
+    uLong zcap = deflateBound(&zs, (uLong)raw_size);
+    unsigned char *zbuf = sys_malloc((size_t)zcap);
+    if (zbuf == NULL) {
+        deflateEnd(&zs);
+        free(raw);
+        return -1;
+    }
+    zs.next_in = raw;
+    zs.avail_in = (uInt)raw_size;
+    zs.next_out = zbuf;
+    zs.avail_out = (uInt)zcap;
+    int zrc = deflate(&zs, Z_FINISH);
+    size_t zlen = (size_t)zs.total_out;
+    deflateEnd(&zs);
+    free(raw);
+    if (zrc != Z_STREAM_END) {
+        free(zbuf);
+        return -1;
+    }
+
+    static const unsigned char SIG[8] = {0x89u, 'P', 'N', 'G', 0x0du, 0x0au, 0x1au, 0x0au};
+    static const unsigned char IHDR[13] = {0, 0, 1, 0, 0, 0, 1, 0, 8, 3, 0, 0, 0};
+    static const unsigned char TRNS[1] = {0u};
+    size_t total = sizeof SIG + (12u + sizeof IHDR) + (12u + sizeof plte) + (12u + sizeof TRNS) + (12u + zlen) + 12u;
+    unsigned char *out = sys_malloc(total);
+    if (out == NULL) {
+        free(zbuf);
+        return -1;
+    }
+    unsigned char *p = out;
+    memcpy(p, SIG, sizeof SIG);
+    p += sizeof SIG;
+    p += diff_put_chunk(p, "IHDR", IHDR, (uint32_t)sizeof IHDR);
+    p += diff_put_chunk(p, "PLTE", plte, (uint32_t)sizeof plte);
+    p += diff_put_chunk(p, "tRNS", TRNS, (uint32_t)sizeof TRNS);
+    p += diff_put_chunk(p, "IDAT", zbuf, (uint32_t)zlen);
+    p += diff_put_chunk(p, "IEND", NULL, 0u);
+    free(zbuf);
+
+    tilefile_inc_png_encodes(1u);
+    *png_out = out;
+    *size_out = (size_t)(p - out);
+    return 0;
 }

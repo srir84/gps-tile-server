@@ -31,7 +31,7 @@
 #include "sys.h"
 
 #ifndef GPSTILES_VERSION
-#define GPSTILES_VERSION "2.2.0-dev"
+#define GPSTILES_VERSION "2.3.0-dev"
 #endif
 
 /* Copies at most size-1 bytes of an untrusted argument, replacing control characters with '?',
