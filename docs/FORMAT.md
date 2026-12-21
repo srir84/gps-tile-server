@@ -1,0 +1,209 @@
+# `gpstiles` Binary File Formats (Frozen Specification)
+
+This document is the authoritative byte-level specification for all `gpstiles` binary formats: `.pts`, `.gpt` (v1), `.gpt2` (v2, including `FOR-64`, sparse Morton pyramid, and the `GPSTWM1\0` Wavelet Matrix), and the headerless `import --raw 16|24` stream.
+
+Independent reference decoder: [`tools/format_ref.py`](../tools/format_ref.py) (stdlib-only Python 3).  
+Golden conformance vectors: [`tests/golden/format/`](../tests/golden/format/).
+
+---
+
+## 0. Freeze & Compatibility Policy
+
+1. **Byte order:** Every multi-byte integer and IEEE-754 binary64 floating-point value is **little-endian**.
+2. **Checksums:** Every CRC-32 is standard IEEE 802.3 / zlib `crc32(0, data, len)`.
+3. **Immutability of frozen layouts:** Any breaking change to a frozen layout requires a new magic string or format version. Additive extensions use previously zero reserved bits/fields only under an explicit feature flag bit documented in this file.
+4. **Fail-closed reader rules:** Conformant readers MUST reject:
+   - Unknown magic strings or unsupported version numbers.
+   - Unknown flag bits (any bit not defined for that format version).
+   - Non-zero reserved bytes or non-zero alignment padding bytes.
+   - Non-canonical encodings (non-minimal `FOR-64` bit widths, non-zero trailing padding bits, non-canonical LEB128 varints, adjacent zero-run tokens, zero-length runs, non-monotonic keys/entries).
+   - Any CRC-32 mismatch, size mismatch, integer overflow, or out-of-bounds offset.
+
+---
+
+## 1. Point Encoding & Time Domain
+
+- **Valid coordinates:** `-180.0 <= lon <= 180.0` and `-85.05112877980659 <= lat <= 85.05112877980659` (both endpoints inclusive; `NaN` and `±Inf` are invalid).
+- **Null-island rule:** Exact `(0.0, 0.0)` (including `-0.0` on either axis) is classified as `skipped_zero` (no GPS fix). Single-axis zeros such as `(0.0, 39.9)` or `(-74.0, 0.0)` are valid points.
+- **Web Mercator 32-bit world coordinates** (`WORLD = 2^32 = 4294967296.0`, `PI = 3.14159265358979323846`):
+  - `x`: if `lon == 180.0`, `x = 0`; else `x = min(UINT32_MAX, floor((lon + 180.0) / 360.0 * WORLD))`.
+  - `y`: `y = clamp(floor((1.0 - asinh(tan(lat * (PI / 180.0))) / PI) / 2.0 * WORLD), 0, UINT32_MAX)` (`0` = north edge; parenthesization `lat * (PI / 180.0)` is significant for exact boundary rounding).
+- **64-bit Morton (Z-order) code:** Bit `i` of `x` maps to bit `2*i`; bit `i` of `y` maps to bit `2*i + 1`.
+  - At zoom `z` (`0 <= z <= 24`), tile `(tx, ty)` owns the top `2*z` bits (`code >> (64 - 2*z)`), and the pixel inside that tile owns the next `16` bits (`(code >> (48 - 2*z)) & 0xFFFF`), where even bits are pixel `px` (`0..255`) and odd bits are pixel `py` (`0..255`, north-to-south).
+- **Valid UTC Unix-second timestamp range:** `IMPORT_TIME_MIN = -62135596800` (`0001-01-01T00:00:00Z`) through `IMPORT_TIME_MAX = 253402300799` (`9999-12-31T23:59:59Z`), signed `int64`.
+
+---
+
+## 2. Intermediate `.pts` Format & `import --raw 16|24`
+
+### 2.1 Untimed `.pts`
+- Headerless stream of `N` little-endian `uint64` Morton codes (unsorted).
+- Exact byte length: `8 * N` (`size % 8 == 0`).
+
+### 2.2 Timed `.pts` (`GPSTPTT\0`)
+- Exact byte length: `36 + 16 * N` (`size % 8 == 4`, strictly disjoint from untimed `.pts`).
+- 36-byte header followed by `N` little-endian 16-byte records `(uint64 code, int64 ts)`:
+
+| Offset | Size | Type | Field | Rule |
+|---:|---:|---|---|---|
+| 0 | 8 | bytes | `magic` | `"GPSTPTT\0"` (`47 50 53 54 50 54 54 00`) |
+| 8 | 4 | `u32` | `version` | `1` |
+| 12 | 4 | `u32` | `record_size` | `16` |
+| 16 | 8 | `u64` | `count` | Exact record count `N`; file size MUST equal `36 + 16 * N` |
+| 24 | 4 | `u32` | `header_crc32` | `crc32(0, hdr[0..24))` |
+| 28 | 8 | bytes | `reserved` | All `0x00` |
+
+- Each record (`16` bytes): `uint64 code` (offset 0), `int64 ts` (offset 8, MUST lie in `[IMPORT_TIME_MIN, IMPORT_TIME_MAX]`).
+- **Auto-detection (untimed vs timed `.pts`):** Regular files classify by exact file length (`size % 8 == 4` → timed; `size % 8 == 0` → untimed). Stream readers probe 40 bytes and recognize a timed stream iff the full 36-byte header validates AND `(count > 0 || total_length == 36)`, so a valid `8*N` untimed `.pts` (e.g., 40 bytes) whose first 36 bytes happen to form a `0`-count timed header is unambiguously read as untimed.
+- A `0`-record timed `.pts` (`36` bytes) builds a valid empty untimed `.gpt2` (`flags = 0`, no WM section).
+
+### 2.3 Headerless Binary Input Stream (`gpstiles import --raw 16|24`)
+- `--raw 16`: contiguous headerless 16-byte little-endian records `(f64 lon, f64 lat)` → writes untimed `.pts`.
+- `--raw 24`: contiguous headerless 24-byte little-endian records `(f64 lon, f64 lat, i64 ts)` → writes timed `.pts`.
+- Duplicate `--raw` flags on the CLI are rejected with exit code `2`.
+- Classification precedence (note: non-finite IEEE-754 `±Inf` is classified as `skipped_malformed` in `--raw`, unlike decimal overflow such as `1e999` in CSV which parses as `±Inf` and lands in `skipped_out_of_range`; all finite coordinates match CSV identically):
+  1. Non-finite `lon`/`lat` (`NaN`, `+Inf`, `-Inf`) → `skipped_malformed`.
+  2. (`--raw 24`) `ts` outside `[IMPORT_TIME_MIN, IMPORT_TIME_MAX]` (e.g. `INT64_MIN` null sentinel) → `skipped_malformed`.
+  3. `(0.0, 0.0)` / `(-0.0, 0.0)` → `skipped_zero`.
+  4. Coordinates outside `[-180, 180] × [-85.05112877980659, 85.05112877980659]` → `skipped_out_of_range`.
+  5. Otherwise projected via C `geo_world_x/y` → `imported`.
+- Any trailing `1..raw_bytes-1` bytes at EOF count as `1` `skipped_malformed` row (causing `--strict` to fail atomically with exit `1`).
+- Regular-file inputs also verify `ftello(in) == st_size` and unchanged `st_size` after streaming so premature EOF or concurrent truncation never publishes an empty/partial `.pts`.
+
+---
+
+## 3. Legacy Flat Format `.gpt` (v1)
+
+File size MUST equal `256 + 8 * count`.
+
+| Offset | Size | Type | Field | Rule |
+|---:|---:|---|---|---|
+| 0 | 8 | bytes | `magic` | `"GPSTILE\0"` (`47 50 53 54 49 4C 45 00`) |
+| 8 | 4 | `u32` | `version` | `1` (`0` = unfinished placeholder) |
+| 12 | 4 | `u32` | `header_size` | `256` |
+| 16 | 8 | `u64` | `count` | Number of points `N` |
+| 24 | 16 | `4 × u32` | `bounds` | `min_x, min_y, max_x, max_y` (all `0` when `N == 0`; else exact `(min(x), min(y), max(x), max(y))` with `min <= max`, which can be all `0` if every point maps to `(0, 0)`) |
+| 40 | 200 | `25 × u64` | `max_pixel_count` | Densest pixel count at zooms `0..24` (all `0` iff `N == 0`; else exact per-zoom maximum `1 <= m[z] <= N` and `m[z] >= m[z+1]`) |
+| 240 | 16 | `4 × u32` | `view_box` | 5%-trimmed opening box (`cut = N // 20`, widened to 65,536-unit `x>>16`/`y>>16` buckets; all `0` when `N == 0`; v1 verifier also accepts legacy 1% `cut = N // 100`) |
+| 256 | `8 * N` | `N × u64` | `points` | Morton Z-order codes sorted non-decreasing (`codes[i] <= codes[i+1]`) |
+
+---
+
+## 4. Out-of-RAM Compressed Format `.gpt2` (v2)
+
+Exact section order and adjacency (no hidden gaps; `0..63` verified `0x00` alignment bytes ONLY before `wm_off` when bit 0 of `flags` is set):
+
+```text
+[0 .. 512)           512-byte Header
+[512 .. pyr_off)     FOR-64 Superblocks (B blocks)
+[pyr_off .. dir_off) Sparse Dense-Tile Pyramid Blobs (P blobs, z = 24..0)
+[dir_off .. pidx_off)Directory (20*B + 8 bytes)
+[pidx_off .. pidx_end)Pyramid Index (32*P bytes; pidx_end = pidx_off + 32*P)
+[pidx_end .. wm_off) 0..63 zero pad bytes (only when flags & 1; wm_off = (pidx_end + 63) & ~63)
+[wm_off .. file_size)Optional Wavelet Matrix section GPSTWM1\0 (only when flags & 1)
+```
+
+### 4.1 512-Byte Header
+
+| Offset | Size | Type | Field | Rule |
+|---:|---:|---|---|---|
+| 0 | 8 | bytes | `magic` | `"GPSTILE2"` (`47 50 53 54 49 4C 45 32`) |
+| 8 | 4 | `u32` | `version` | `2` (`0` = unfinished placeholder) |
+| 12 | 4 | `u32` | `header_size` | `512` |
+| 16 | 4 | `u32` | `header_crc32` | `crc32(0, hdr_with_16_19_zeroed, 512)` |
+| 20 | 4 | `u32` | `flags` | Bit 0 (`GPT2_FLAG_WM_TIME = 1`): WM present (requires `N > 0`). All other bits MUST be `0` |
+| 24 | 8 | `u64` | `count` | Number of points `N` |
+| 32 | 16 | `4 × u32` | `bounds` | `min_x, min_y, max_x, max_y` (all `0` when `N == 0`; else exact point bounds) |
+| 48 | 16 | `4 × u32` | `view_box` | `view_min_x, view_min_y, view_max_x, view_max_y` (exact 5%-trimmed `cut = N // 20` 65,536-unit bucket box; all `0` when `N == 0`) |
+| 64 | 200 | `25 × u64` | `max_pixel_count` | Densest pixel count for zooms `0..24` (all `0` iff `N == 0`; else exact per-zoom maximum) |
+| 264 | 4 | `u32` | `sb_keys` | `4096` |
+| 268 | 4 | `u32` | `sub_keys` | `64` |
+| 272 | 8 | `u64` | `pyr_thresh` | Dense-tile threshold (`4096 <= pyr_thresh <= 131072`; default `131072`) |
+| 280 | 8 | `u64` | `block_count` | `B = ceil(N / 4096)` (`0` iff `N == 0`) |
+| 288 | 8 | `u64` | `pidx_count` | `P` (`0` iff `N < pyr_thresh`) |
+| 296 | 8 | `u64` | `sb_off` | `512` |
+| 304 | 8 | `u64` | `pyr_off` | End of superblocks (`== block_offs[B]`), `>= 512` |
+| 312 | 8 | `u64` | `dir_off` | End of pyramid blobs, `>= pyr_off` |
+| 320 | 8 | `u64` | `pidx_off` | `dir_off + 20 * B + 8` |
+| 328 | 8 | `u64` | `file_size` | Exact total file size (`<= INT64_MAX`) |
+| 336 | 4 | `u32` | `dir_crc32` | `crc32(0, file[dir_off .. pidx_off))` |
+| 340 | 4 | `u32` | `pidx_crc32` | `crc32(0, file[pidx_off .. pidx_off + 32 * P))` (`0` when `P == 0`) |
+| 344 | 8 | `u64` | `wm_off` | `0` if `!(flags & 1)`, else `align64(pidx_off + 32 * P)` |
+| 352 | 8 | `u64` | `wm_bytes` | `0` if `!(flags & 1)`, else `file_size - wm_off == wm_section_bytes(N, wm_bits)` |
+| 360 | 8 | `i64` | `t_epoch` | `0` if `!(flags & 1)`, else `t_min` in `[IMPORT_TIME_MIN, IMPORT_TIME_MAX]` |
+| 368 | 4 | `u32` | `t_step` | `0` if `!(flags & 1)`, else `>= 1` |
+| 372 | 4 | `u32` | `wm_crc32` | `0` if `!(flags & 1)`, else `crc32(hdr192 \|\| chunk_crcs \|\| chunk_ones)` |
+| 376 | 4 | `u32` | `wm_bits` | `0` if `!(flags & 1)`, else canonical minimal width `max(1, bit_width(max_bucket))` in `1..16` |
+| 380 | 132 | bytes | `reserved` | All `0x00` |
+
+### 4.2 `FOR-64` Superblocks (`[512 .. pyr_off)`)
+Superblock `b` (`0 <= b < B`) stores `n = min(4096, N - 4096*b)` sorted `uint64` codes across `nsb = ceil(n / 64)` sub-blocks (`1 <= nsb <= 64`):
+1. `rel_offs[nsb]` (`nsb × u16` LE): byte offsets of each sub-block from the start of the superblock (`rel_offs[0] == 2 * nsb`, strictly increasing, final sub-block ends at exact superblock byte length `block_offs[b+1] - block_offs[b]`).
+2. Sub-block `s` holding `m = min(64, n - 64*s)` sorted keys `k[0..m)`:
+   - `base` (`u64` LE): `k[0]`.
+   - `bw` (`u8`): exact minimal bit width `bit_width(k[m-1] - k[0])` (`0..64`; `0` iff `m == 1` or all keys equal `base`).
+   - `packed` (`ceil((m - 1) * bw / 8)` bytes): `m - 1` deltas `k[j] - base` (`j = 1..m-1`), LSB-first packed; any unused high bits in the final byte MUST be `0`.
+   - Canonical checks: `k[0] >= prev_subblock_last`, `k[j] >= k[j-1]`, no `base + delta` wraparound, `max_delta` actually requires `bw` bits (`bw == 0` or `max_delta >= 2^(bw-1)`), and `crc32(0, sb_bytes) == block_crcs[b]`.
+
+### 4.3 Directory (`[dir_off .. pidx_off)`, `20*B + 8` bytes)
+Three contiguous little-endian arrays:
+1. `first_keys[B]` (`8 * B` bytes, `u64`): first key of superblock `b` (non-decreasing).
+2. `block_offs[B + 1]` (`8 * (B + 1)` bytes, `u64`): byte offsets of superblocks (`block_offs[0] == 512`, `block_offs[B] == pyr_off`, each block length in `[for64_min_bytes(n), for64_max_bytes(n)]`).
+3. `block_crcs[B]` (`4 * B` bytes, `u32`): CRC-32 of each superblock.
+
+### 4.4 Sparse Dense-Tile Pyramid & Pyramid Index (`[pyr_off .. dir_off)` and `[pidx_off .. pidx_end)`)
+- Every tile `(z, tx, ty)` with `count >= pyr_thresh` (and no other tile) MUST have an entry in `pidx` (`32` bytes each, sorted strictly ascending by `tile_key`; when `P > 0`, `pidx[0]` MUST be root tile `0/0/0` with `tile_key == 0` and `tile_points == N`, and `P <= floor(N / pyr_thresh) * 25`):
+  - `tile_key` (`u64` at +0): `(uint64(z) << 48) | interleave_2z(tx, ty)` where `(tile_key >> 53) == 0`, `z ∈ [0, 24]`, and `prefix < 4^z`.
+  - `file_off` (`u64` at +8): byte offset inside `[pyr_off, dir_off)`.
+  - `tile_points` (`u64` at +16): exact total point count (`pyr_thresh <= tile_points <= N`).
+  - `comp_len` (`u32` at +24): compressed blob byte length (`1 <= comp_len <= 655360`).
+  - `blob_crc32` (`u32` at +28): `crc32(0, blob)`.
+- **Blob physical layout:** Blobs in `[pyr_off, dir_off)` MUST be stored contiguously in **zoom-descending (`z = 24` down to `0`), prefix-ascending** order, starting at exact `pyr_off` and ending at exact `dir_off` with zero gaps and zero overlaps.
+- **Blob token stream** (covers all `65,536` pixels of the tile in **16-bit Morton cell order** `c = 0..65535`):
+  - Sequence of canonical unsigned LEB128 varints (no trailing `0x00` continuation bytes; `<= 10` bytes, value `<= UINT64_MAX`):
+    - Even `t = count << 1` (`count >= 1`): emits 1 non-zero cell of value `count` (`t == 0` is forbidden, `count <= max_pixel_count[z]`).
+    - Odd `t = (zrun << 1) | 1` (`zrun >= 1`): emits a **maximal** run of `zrun` consecutive zero cells (two odd tokens MUST NOT be adjacent).
+  - Total cells emitted MUST equal `65,536`, every cell MUST equal the exact count of superblock codes falling in that pixel, total sum MUST equal `tile_points`, and all `comp_len` bytes MUST be consumed cleanly.
+
+### 4.5 Optional Wavelet Matrix (`GPSTWM1\0`, `[wm_off .. file_size)`)
+Present iff `(flags & 1) != 0` (which requires `N > 0`, `wm_bits ∈ [1, 16]`, `t_step >= 1`). `wm_off = (pidx_off + 32 * P + 63) & ~63` with all bytes in `[pidx_end .. wm_off)` equal to `0x00`.
+
+Let `L = floor(N / 448) + 1` (`lines_per_level`) and `C = ceil(L / 64)` (`chunks_per_level`):
+
+1. **192-byte WM Header (`[wm_off .. wm_off + 192)`):**
+
+| Offset | Size | Type | Field | Rule |
+|---:|---:|---|---|---|
+| 0 | 8 | bytes | `magic` | `"GPSTWM1\0"` (`47 50 53 54 57 4D 31 00`) |
+| 8 | 4 | `u32` | `line_bits` | `448` |
+| 12 | 4 | `u32` | `chunk_lines` | `64` |
+| 16 | 8 | `u64` | `n` | Must equal `.gpt2` `count` (`N > 0`) |
+| 24 | 8 | `u64` | `lines_per_level` | `floor(N / 448) + 1` |
+| 32 | 8 | `i64` | `t_min` | Must equal header `t_epoch` and lie in `[IMPORT_TIME_MIN, IMPORT_TIME_MAX]` |
+| 40 | 8 | `i64` | `t_max` | `t_min <= t_max <= IMPORT_TIME_MAX` |
+| 48 | 4 | `u32` | `max_bucket` | `floor((t_max - t_epoch) / t_step)`; MUST satisfy `max_bucket <= 65535`, `max_bucket < 2^wm_bits`, AND canonical minimal `wm_bits == max(1, bit_width(max_bucket))` (`1` when `max_bucket == 0`) |
+| 52 | 12 | bytes | `reserved` | All `0x00` |
+| 64 | 128 | `16 × u64` | `zeros[16]` | `zeros[lv] <= N` for `0 <= lv < wm_bits`; `0` for `lv >= wm_bits` |
+
+2. **Point ordering & level permutation algorithm:**
+   - Input points `(code, ts)` are sorted ascending by `(code, ts)` (equal Morton codes tie-break ascending by raw `int64` timestamp). Each point `i ∈ [0, N)` receives quantized bucket `b_0[i] = floor((ts[i] - t_epoch) / t_step) ∈ [0, max_bucket]`.
+   - At level `lv` (`0` = MSB bit `wm_bits - 1` down to `wm_bits - 1` = LSB bit `0`), bit `i` of bitvector `lv` is `(b_lv[i] >> (wm_bits - 1 - lv)) & 1`.
+   - `zeros[lv]` is the count of `0`-bits in level `lv`. After emitting level `lv`, sequence `b_{lv+1}` is formed by **stable-partitioning** all entries with bit `0` (in original relative order, positions `[0 .. zeros[lv])`) before all entries with bit `1` (in original relative order, positions `[zeros[lv] .. N)`).
+   - **Domain & endpoint invariants:** Every encoded symbol MUST satisfy `0 <= b <= max_bucket`, AND both endpoint buckets `0` and `max_bucket` MUST appear at least once in `[0, N)` (matching `t_min` and `t_max`).
+3. **Bitvector levels (`wm_bits * L * 64` bytes):**
+   - Level `lv` contains `L` 64-byte `wm_line` structs:
+     - `prefix1` (`u64` LE): cumulative count of `1`-bits in positions `[0 .. 448 * li)`.
+     - `w[7]` (`7 × u64` LE): `448` packed bits (bit `k` of line `li` is `(w[k >> 6] >> (k & 63)) & 1`).
+     - Any padding bits at positions `>= N` in the final line MUST be `0`.
+     - For `li == 0`: `prefix1 == 0`. For the sentinel position `N`: `rank1(lv, N) == N - zeros[lv]`.
+4. **`chunk_crcs` (`wm_bits * C * 4` bytes, `u32` LE):** CRC-32 of each 64-line (4 KiB; last chunk may have fewer lines) chunk.
+5. **`chunk_ones` (`wm_bits * C * 2` bytes, `u16` LE):** Exact sum of `1`-bits inside each chunk; for every chunk `ci` in level `lv`, `line[ci*64].prefix1` MUST equal `sum_{j < ci} chunk_ones[lv][j]`, and the chunk's actual `popcount` MUST equal `chunk_ones[lv][ci]`.
+6. **Metadata integrity:** `header.wm_crc32` MUST equal `crc32(hdr192 || chunk_crcs || chunk_ones)`.
+
+---
+
+## 5. Golden Conformance Vectors
+
+Committed under [`tests/golden/format/`](../tests/golden/format/) with JSON expectations (`manifest.json`), verified independently by both:
+- `python3 -I -B tools/format_ref.py test tests/golden/format`
+- C unit suite `tests/unit/test_format_golden.c` (part of `make check` / `make sanitize` / `make tsan`).

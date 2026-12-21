@@ -56,8 +56,8 @@ static void print_usage(void)
           "  demo [--count N] [--port 8080] [--host 127.0.0.1] [-o OUT.gpt2] [--no-serve]\n"
           "                           generate 2M synthetic timed global flights (.gpt2) and open the map\n"
           "  where LON LAT --zoom Z   print the map tile zoom/x/y for a place\n"
-          "  import (--lon-col C --lat-col C | --polyline C | --gpx) [--time-col C] [--delim D] [--skip N] [--strict] -o OUT.pts FILE...\n"
-          "                           read CSV/TSV rows (column number or header name), polylines or GPX into .pts\n"
+          "  import (--lon-col C --lat-col C | --polyline C | --gpx | --raw 16|24) [--time-col C] [--delim D] [--skip N] [--strict] -o OUT.pts FILE...\n"
+          "                           read CSV/TSV rows (column number or header name), polylines, GPX, or raw LE f64/i64 into .pts\n"
           "  build [--mem SIZE] [--tmp DIR] [--format v1|v2] [--time-step S] -o OUT.gpt|.gpt2 IN.pts...\n"
           "                           sort the points into a .gpt (v1) or compressed .gpt2 (v2) file\n"
           "  info FILE.gpt|.gpt2      print the point count, file size, bounds, start view and densest pixel per zoom\n"
@@ -206,7 +206,7 @@ static int cmd_where(int argc, char **argv)
 }
 
 #define IMPORT_USAGE \
-    "usage: gpstiles import (--lon-col C --lat-col C | --polyline C | --gpx) [--time-col C] [--delim D] [--skip N] [--strict] -o OUT.pts FILE..."
+    "usage: gpstiles import (--lon-col C --lat-col C | --polyline C | --gpx | --raw 16|24) [--time-col C] [--delim D] [--skip N] [--strict] -o OUT.pts FILE..."
 #define MAX_COLUMN 10000
 
 static int import_error(const char *what, const char *arg, const char *want)
@@ -377,6 +377,10 @@ static int import_files(char **files, int count, const char *out_path, FILE *out
             rc = file_error("import", files[i], strerror(errno));
             break;
         }
+        int is_reg = 0;
+        struct stat ist;
+        if (fstat(fileno(in), &ist) == 0 && S_ISREG(ist.st_mode))
+            is_reg = 1;
         struct import_options fopt = *options;
         uint64_t line_offset = 0;
         if (any_named) {
@@ -437,6 +441,19 @@ static int import_files(char **files, int count, const char *out_path, FILE *out
         int status = import_stream_diag(in, out, &fopt, counts, &fdiag);
         int error = errno != 0 ? errno : EIO;
         int read_failed = sys_ferror(in);
+        int size_mismatch = 0;
+        if (status == 0 && is_reg) {
+            /* Guard against premature EOF or concurrent truncation silently publishing an
+             * empty/partial .pts over an existing destination (matching cmd_build, step 32). */
+            off_t consumed = ftello(in);
+            struct stat ist_after;
+            if (consumed < 0 || consumed != ist.st_size || fstat(fileno(in), &ist_after) != 0 ||
+                ist_after.st_size != ist.st_size) {
+                status = -1;
+                read_failed = 1;
+                size_mismatch = 1;
+            }
+        }
         sys_fclose(in);
         if (diag != NULL && diag->first_malformed_line == 0 && fdiag.first_malformed_line > 0) {
             diag->first_malformed_line = fdiag.first_malformed_line + line_offset;
@@ -444,7 +461,8 @@ static int import_files(char **files, int count, const char *out_path, FILE *out
                 *first_malformed_file = files[i];
         }
         if (status != 0) {
-            rc = file_error("import", read_failed ? files[i] : out_path, strerror(error));
+            rc = file_error("import", read_failed ? files[i] : out_path,
+                            size_mismatch ? "premature EOF or input changed size while reading" : strerror(error));
             break;
         }
     }
@@ -780,7 +798,7 @@ static int finish_temp(const char *command, struct temp_output *tmp, const char 
  * error leaves an existing output unchanged; a post-rename directory fsync failure still exits 1). */
 static int cmd_import(int argc, char **argv)
 {
-    struct import_options options = {0, 0, ',', 0, 0, 0, 0};
+    struct import_options options = {0, 0, ',', 0, 0, 0, 0, 0};
     struct import_names names = {NULL, NULL, NULL};
     const char *out_path = NULL;
     int i = 1, delim_given = 0, skip_given = 0, strict = 0;
@@ -809,6 +827,15 @@ static int cmd_import(int argc, char **argv)
         } else if (strcmp(option, "--time-col") == 0) {
             if (parse_col_or_name(option, value, &options.time_col, &names.time_name) != 0)
                 return 2;
+        } else if (strcmp(option, "--raw") == 0) {
+            if (options.raw_bytes != 0u)
+                return import_error("--raw", value, "given more than once");
+            if (strcmp(value, "16") == 0)
+                options.raw_bytes = 16u;
+            else if (strcmp(value, "24") == 0)
+                options.raw_bytes = 24u;
+            else
+                return import_error("--raw", value, "want 16 or 24");
         } else if (strcmp(option, "--delim") == 0) {
             delim_given = 1;
             options.delim = strcmp(value, "tab") == 0 ? '\t' : value[0];
@@ -830,9 +857,16 @@ static int cmd_import(int argc, char **argv)
     int file_count = argc - i;
     int has_lon = (options.lon_col != 0 || names.lon_name != NULL);
     int has_lat = (options.lat_col != 0 || names.lat_name != NULL);
-    int has_time = (options.time_col != 0 || names.time_name != NULL);
+    int has_time_col = (options.time_col != 0 || names.time_name != NULL);
+    int has_time = (has_time_col || options.raw_bytes == 24u);
     int any_named = (names.lon_name != NULL || names.lat_name != NULL || names.time_name != NULL);
-    if (options.gpx && (has_lon || has_lat || options.polyline_col != 0 || has_time || delim_given || skip_given)) {
+    if (options.raw_bytes != 0u &&
+        (has_lon || has_lat || options.polyline_col != 0 || options.gpx || has_time_col || delim_given || skip_given)) {
+        fputs("gpstiles import: --raw reads binary records: not with column, --gpx, --time-col, --delim or --skip options\n",
+              stderr);
+        return 2;
+    }
+    if (options.gpx && (has_lon || has_lat || options.polyline_col != 0 || has_time_col || delim_given || skip_given)) {
         fputs("gpstiles import: --gpx reads <trkpt> tags: not with column, --time-col, --delim or --skip options\n", stderr);
         return 2;
     }
@@ -847,18 +881,19 @@ static int cmd_import(int argc, char **argv)
     if (options.polyline_col != 0 && strchr("\"[]", options.delim) != NULL)
         return import_error("--delim", options.delim == '"' ? "\"" : options.delim == '[' ? "[" : "]",
                             "with --polyline, want a character that isn't a quote or a bracket");
-    if (((!has_lon || !has_lat) && options.polyline_col == 0 && !options.gpx) || out_path == NULL || file_count == 0) {
+    if (((!has_lon || !has_lat) && options.polyline_col == 0 && !options.gpx && options.raw_bytes == 0u) ||
+        out_path == NULL || file_count == 0) {
         fputs("gpstiles import: missing arguments (" IMPORT_USAGE ")\n", stderr);
         return 2;
     }
-    if (options.polyline_col == 0 && !options.gpx) {
+    if (options.polyline_col == 0 && !options.gpx && options.raw_bytes == 0u) {
         if ((options.lon_col != 0 && options.lon_col == options.lat_col) ||
             (names.lon_name != NULL && names.lat_name != NULL && ascii_eq_ci(names.lon_name, names.lat_name))) {
             fputs("gpstiles import: --lon-col and --lat-col are the same column\n", stderr);
             return 2;
         }
     }
-    if (has_time) {
+    if (has_time_col) {
         if ((options.time_col != 0 &&
              (options.time_col == options.lon_col || options.time_col == options.lat_col ||
               options.time_col == options.polyline_col)) ||
@@ -906,12 +941,17 @@ static int cmd_import(int argc, char **argv)
                               &first_malformed_file);
     tty_progress_clear(&prog);
     if (status == 0 && strict && counts.skipped_malformed > 0) {
-        if (diag.first_malformed_line > 0 && first_malformed_file != NULL && file_count > 1)
-            fprintf(stderr, "gpstiles import: --strict: %" PRIu64 " malformed row(s) (first at %s:%" PRIu64 ")\n",
-                    counts.skipped_malformed, first_malformed_file, diag.first_malformed_line);
-        else if (diag.first_malformed_line > 0)
-            fprintf(stderr, "gpstiles import: --strict: %" PRIu64 " malformed row(s) (first at line %" PRIu64 ")\n",
-                    counts.skipped_malformed, diag.first_malformed_line);
+        const char *unit = options.raw_bytes != 0u ? "record" : "line";
+        if (diag.first_malformed_line > 0 && first_malformed_file != NULL && file_count > 1) {
+            if (options.raw_bytes != 0u)
+                fprintf(stderr, "gpstiles import: --strict: %" PRIu64 " malformed row(s) (first at %s record %" PRIu64 ")\n",
+                        counts.skipped_malformed, first_malformed_file, diag.first_malformed_line);
+            else
+                fprintf(stderr, "gpstiles import: --strict: %" PRIu64 " malformed row(s) (first at %s:%" PRIu64 ")\n",
+                        counts.skipped_malformed, first_malformed_file, diag.first_malformed_line);
+        } else if (diag.first_malformed_line > 0)
+            fprintf(stderr, "gpstiles import: --strict: %" PRIu64 " malformed row(s) (first at %s %" PRIu64 ")\n",
+                    counts.skipped_malformed, unit, diag.first_malformed_line);
         else
             fprintf(stderr, "gpstiles import: --strict: %" PRIu64 " malformed row(s)\n", counts.skipped_malformed);
         status = 1;
@@ -2438,6 +2478,7 @@ int main(int argc, char **argv)
          "  --time-col C     optional 1-based column number or header name (Unix sec or ISO-8601 UTC/offset)\n"
          "  --polyline C     1-based column holding JSON [[lon,lat],...] coordinate lists\n"
          "  --gpx            read <trkpt lat=... lon=...> elements from GPX files\n"
+         "  --raw 16|24      read headerless LE binary records: 16 (f64 lon, f64 lat) or 24 (+ i64 ts)\n"
          "  --delim D        field separator character, or 'tab' (default ',')\n"
          "  --skip N         header lines to skip per file (default 0; 1 when header names are used)\n"
          "  --strict         fail (exit 1) without replacing -o if any malformed row is encountered\n"

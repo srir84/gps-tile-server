@@ -26,6 +26,7 @@ struct import_options {
     unsigned polyline_col;     /* 0, or the 1-based column (CSV, maybe quoted) holding [[lon,lat],...] */
     int gpx;                   /* 1: the input is GPX (XML), not rows of columns */
     unsigned time_col;         /* 0, or 1-based timestamp column (Unix seconds or ISO-8601 UTC) */
+    unsigned raw_bytes;        /* 0, or raw binary LE record width: 16 (f64 lon, f64 lat) or 24 (+ i64 ts) */
 };
 
 struct import_counts {
@@ -94,9 +95,15 @@ enum import_result import_row_timed(char *line, size_t length, const struct impo
                                     int64_t *ts);
 enum import_result import_row(char *line, size_t length, const struct import_options *options, uint64_t *code);
 
+/* Decodes and classifies one headerless little-endian raw record: 16 bytes (f64 lon, f64 lat) or
+ * 24 bytes (f64 lon, f64 lat, i64 ts). NaN, ±Inf, or ts outside [IMPORT_TIME_MIN, IMPORT_TIME_MAX]
+ * return IMPORT_MALFORMED; (0,0)/(-0,0) returns IMPORT_ZERO; out-of-range coords return
+ * IMPORT_OUT_OF_RANGE; valid points return IMPORT_POINT with *code (and *ts when raw_bytes == 24). */
+enum import_result import_raw_record(const unsigned char *rec, unsigned raw_bytes, uint64_t *code, int64_t *ts);
+
 /* Reads every line of `in`, adds to *counts, and appends each point to `out` as 8 little-endian bytes
- * (untimed) or 16 little-endian bytes {code, ts} (when options->time_col != 0; caller writes and
- * backpatches the 36-byte timed header). Returns 0, or -1 on a read or write error. */
+ * (untimed) or 16 little-endian bytes {code, ts} (when options->time_col != 0 or options->raw_bytes == 24;
+ * caller writes and backpatches the 36-byte timed header). Returns 0, or -1 on a read or write error. */
 int import_stream(FILE *in, FILE *out, const struct import_options *options, struct import_counts *counts);
 int import_stream_diag(FILE *in, FILE *out, const struct import_options *options, struct import_counts *counts,
                        struct import_diag *diag);

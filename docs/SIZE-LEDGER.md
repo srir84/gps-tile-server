@@ -16,6 +16,7 @@ Hard invariant: the stripped `gpstiles` release binary must remain **`<= 524,288
 |---|---:|---:|---:|---:|---|
 | `v2.3.0` (`88bd7e0`, Ubuntu 24.04) | `473,384 B` | `460,864 B` | `447,176 B` | `27,772 B` | Historical pre-`manylinux_2_28` baseline (`GLIBC <= 2.39`) |
 | **Step 31 (`manylinux_2_28` + HTML zlib + Linux PIE/RELRO)** | **`432,720 B`** (`+91,568 B` free) | **`395,856 B`** (`+128,432 B` free) | **`447,240 B`** (`+77,048 B` free) | **`74,008 B`** (`next_step=8,472 B`, 2 `LOAD`s `Align=0x10000`) | Compresses `www/index.html` (`12,155 B -> 3,761 B`), hardens Linux release binaries (`-fPIE -pie -Wl,-z,relro,-z,now`), strips unused C++ `.eh_frame` unwind tables from stripped C11 release builds, matches Ubuntu 24.04's 2-`LOAD` `0x10000` layout on `arm64` (`-Wl,-z,noseparate-code`), and enforces `GLIBC <= 2.28` + no post-2.35 `DT_RELR` |
+| **Step 32 (`FORMAT.md` + `import --raw 16\|24`)** | **`436,816 B`** (`+87,472 B` free) | **`395,856 B`** (`+128,432 B` free) | **`447,304 B`** (`+76,984 B` free) | **`72,008 B`** (`next_step=6,472 B`, 2 `LOAD`s `Align=0x10000`) | Adds `import --raw 16\|24` (64 KiB output-batched stream = **5.0× faster** than CSV on 1M timed rows) + regular-file premature-EOF guard + frozen `docs/FORMAT.md` + 41 golden vectors (`tools/format_ref.py` Python 3.9+ & C). Real code/rodata growth `~2.0 KiB` (crossed one 4 KiB x86_64 page boundary; `+0 B` arm64 file size; `+64 B` macOS) |
 
 ## Step Budgets (v2.4.0 & v3.0.0)
 

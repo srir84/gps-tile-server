@@ -775,6 +775,8 @@ def test_chrome_sparkline_brush_play_contrast_abort_and_url_hash():
             # 8c. Switching from playing timed dataset -> untimed dataset MUST NOT send bogus ?t0= to untimed dataset!
             chrome.open(f"http://127.0.0.1:{srv.port}/#u-timed/10/39.90/116.36")
             chrome.wait(loaded)
+            chrome.wait("!document.getElementById('time-peak').disabled")
+            chrome.click("#time-loop")
             chrome.click("#time-play")
             chrome.wait("document.getElementById('time-play').textContent === 'Pause'")
             chrome.click('#switch button[data-id="u-plain"]')
@@ -782,6 +784,7 @@ def test_chrome_sparkline_brush_play_contrast_abort_and_url_hash():
             # And Play with heat layer hidden MUST continue advancing without sticking!
             chrome.click('#switch button[data-id="u-timed"]')
             chrome.wait("!document.getElementById('time-section').hidden")
+            chrome.click("#time-loop")
             chrome.click("#show-heat")
             chrome.click("#time-play")
             chrome.wait("Number(document.getElementById('time-to').value) >= 4")
@@ -1017,6 +1020,7 @@ def test_chrome_60fps_double_buffered_scrub_zero_blank_and_no_leaks():
                     seenQ.add(detail.q);
                 }
                 const scrubWallMs = performance.now() - scrubWallStart;
+                const replaceDuringScrubOnly = window.__replaceCalls - replaceBefore;
                 wrap.dispatchEvent(new PointerEvent('pointerup', {
                     bubbles: true, button: 0, pointerId: 1, clientX: xOfBucket(60), clientY: cy
                 }));
@@ -1051,6 +1055,7 @@ def test_chrome_60fps_double_buffered_scrub_zero_blank_and_no_leaks():
                 const playPausedTo = Number(toEl.value);
 
                 sampling = false;
+                const totalWallMs = performance.now() - scrubWallStart;
                 mo.disconnect();
                 await new Promise((r) => setTimeout(r, 25));
                 readyList.sort((a, b) => a - b);
@@ -1074,7 +1079,10 @@ def test_chrome_60fps_double_buffered_scrub_zero_blank_and_no_leaks():
                     rafSamples,
                     blobCreated: window.__blobCreated,
                     blobRevoked: window.__blobRevoked,
-                    replaceDuringScrub: window.__replaceCalls - replaceBefore,
+                    replaceDuringScrub: replaceDuringScrubOnly,
+                    replaceTotal: window.__replaceCalls - replaceBefore,
+                    scrubWallMs,
+                    totalWallMs,
                     freshTileFetches: freshUrls.size,
                     primedSpan,
                     playWindowSpan,
@@ -1098,7 +1106,11 @@ def test_chrome_60fps_double_buffered_scrub_zero_blank_and_no_leaks():
             assert stats["tileRemovals"] == 0, stats
             assert stats["rafSamples"] >= 10, stats
             assert stats["blobCreated"] >= 60 * 12 and stats["blobCreated"] == stats["blobRevoked"], stats
-            assert stats["replaceDuringScrub"] <= 10, stats
+            # history.replaceState is throttled at >= 200 ms (5 Hz): bound by actual elapsed wall time, never unthrottled 60/120.
+            scrub_replace_cap = max(10, int(math.ceil(stats["scrubWallMs"] / 200.0)) + 2)
+            total_replace_cap = max(14, int(math.ceil(stats["totalWallMs"] / 200.0)) + 4)
+            assert stats["replaceDuringScrub"] <= scrub_replace_cap and stats["replaceDuringScrub"] < 30, stats
+            assert stats["replaceTotal"] <= total_replace_cap and stats["replaceTotal"] < 45, stats
             assert stats["freshTileFetches"] >= 60 * 12, stats
             assert stats["primedSpan"] == 10 * step and stats["playWindowSpan"] == 10 * step, stats
             assert stats["playPausedTo"] < 79, stats

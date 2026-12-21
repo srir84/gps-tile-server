@@ -87,6 +87,7 @@ int fuzz_import_one(const uint8_t *data, size_t size)
                 .polyline_col = 0u,
                 .gpx = 0,
                 .time_col = (sel & 0x80u) ? ((unsigned)((sel >> 5) & 3u) + 1u) : 0u,
+                .raw_bytes = 0u,
             };
             uint64_t code = 0u;
             int64_t ts = 0;
@@ -109,6 +110,22 @@ int fuzz_import_one(const uint8_t *data, size_t size)
             if (np > 256)
                 fuzz_abort();
             free(pb);
+        }
+    }
+
+    /* 4b. Direct import_raw_record() on exact-sized heap buffer (ASan catches any 1-byte over-read). */
+    for (unsigned rw = 16u; rw <= 24u; rw += 8u) {
+        if (pay_len >= rw) {
+            unsigned char *rb = malloc(rw);
+            if (rb != NULL) {
+                memcpy(rb, pay, rw);
+                uint64_t rcode = 0u;
+                int64_t rts = 0;
+                enum import_result rres = import_raw_record(rb, rw, &rcode, rw == 24u ? &rts : NULL);
+                if (rres == IMPORT_POINT && rw == 24u && (rts < IMPORT_TIME_MIN || rts > IMPORT_TIME_MAX))
+                    fuzz_abort();
+                free(rb);
+            }
         }
     }
 
@@ -144,11 +161,7 @@ int fuzz_import_one(const uint8_t *data, size_t size)
                     opt.polyline_col = 1u;
                     opt.delim = ',';
                 } else {
-                    fclose(out);
-                    fclose(in);
-                    free(sb);
-                    free(out_buf);
-                    return 0;
+                    opt.raw_bytes = (sel & 1u) ? 24u : 16u;
                 }
                 struct import_counts c;
                 memset(&c, 0, sizeof c);
@@ -163,9 +176,35 @@ int fuzz_import_one(const uint8_t *data, size_t size)
                     if (fflush(out) != 0)
                         fuzz_abort();
                     off_t pos = ftello(out);
-                    uint64_t rec_sz = opt.time_col != 0u ? IMPORT_TIMED_RECORD_SIZE : 8u;
+                    uint64_t rec_sz = (opt.time_col != 0u || opt.raw_bytes == 24u) ? IMPORT_TIMED_RECORD_SIZE : 8u;
                     if (pos < 0 || (uint64_t)pos != c.imported * rec_sz)
                         fuzz_abort();
+                    if (opt.raw_bytes != 0u) {
+                        size_t nrec = slen / opt.raw_bytes;
+                        size_t off = 0u;
+                        for (size_t ri = 0u; ri < nrec; ri++) {
+                            uint64_t oc = 0u;
+                            int64_t ots = 0;
+                            if (import_raw_record(sb + ri * opt.raw_bytes, opt.raw_bytes, &oc, &ots) == IMPORT_POINT) {
+                                uint64_t got_c = 0u;
+                                for (unsigned k = 0u; k < 8u; k++)
+                                    got_c |= (uint64_t)out_buf[off + k] << (8u * k);
+                                if (got_c != oc)
+                                    fuzz_abort();
+                                off += 8u;
+                                if (opt.raw_bytes == 24u) {
+                                    uint64_t got_tu = 0u;
+                                    for (unsigned k = 0u; k < 8u; k++)
+                                        got_tu |= (uint64_t)out_buf[off + k] << (8u * k);
+                                    if ((int64_t)got_tu != ots)
+                                        fuzz_abort();
+                                    off += 8u;
+                                }
+                            }
+                        }
+                        if (off != (size_t)pos)
+                            fuzz_abort();
+                    }
                 }
             }
             if (out != NULL)

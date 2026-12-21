@@ -32,5 +32,7 @@ extern const struct check_case server_cases[];
 extern const size_t server_cases_count;
 extern const struct check_case verify_cases[];
 extern const size_t verify_cases_count;
+extern const struct check_case format_golden_cases[];
+extern const size_t format_golden_cases_count;
 
 #endif

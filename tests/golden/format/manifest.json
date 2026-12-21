@@ -1,0 +1,428 @@
+{
+  "cases": [
+    {
+      "name": "pts_untimed_empty",
+      "file": "pts_untimed_empty.pts",
+      "kind": "pts",
+      "expect": "ok",
+      "format": "pts_untimed",
+      "count": 0,
+      "codes": []
+    },
+    {
+      "name": "pts_untimed_3pts",
+      "file": "pts_untimed_3pts.pts",
+      "kind": "pts",
+      "expect": "ok",
+      "format": "pts_untimed",
+      "count": 3,
+      "codes": [
+        4054701282294634064,
+        8720745763414686704,
+        7098031831747442485
+      ]
+    },
+    {
+      "name": "pts_untimed_40b_magic",
+      "file": "pts_untimed_40b_magic.pts",
+      "kind": "pts",
+      "expect": "ok",
+      "format": "pts_untimed",
+      "count": 5,
+      "codes": [
+        23736602032558151,
+        68719476737,
+        0,
+        409620766,
+        4914309074801131520
+      ]
+    },
+    {
+      "name": "pts_untimed_bad_len",
+      "file": "pts_untimed_bad_len.pts",
+      "kind": "pts",
+      "expect": "err",
+      "error_match": "neither 8*N"
+    },
+    {
+      "name": "pts_timed_empty",
+      "file": "pts_timed_empty.pts",
+      "kind": "pts",
+      "expect": "ok",
+      "format": "pts_timed",
+      "count": 0,
+      "codes": [],
+      "times": []
+    },
+    {
+      "name": "pts_timed_3pts",
+      "file": "pts_timed_3pts.pts",
+      "kind": "pts",
+      "expect": "ok",
+      "format": "pts_timed",
+      "count": 3,
+      "codes": [
+        4054701282294634064,
+        8720745763414686704,
+        7098031831747442485
+      ],
+      "times": [
+        -2208574800,
+        0,
+        1704067200
+      ]
+    },
+    {
+      "name": "pts_bad_magic",
+      "file": "pts_bad_magic.pts",
+      "kind": "pts_timed",
+      "expect": "err",
+      "error_match": "magic"
+    },
+    {
+      "name": "pts_bad_version",
+      "file": "pts_bad_version.pts",
+      "kind": "pts_timed",
+      "expect": "err",
+      "error_match": "version"
+    },
+    {
+      "name": "pts_bad_crc",
+      "file": "pts_bad_crc.pts",
+      "kind": "pts_timed",
+      "expect": "err",
+      "error_match": "CRC-32"
+    },
+    {
+      "name": "pts_bad_reserved",
+      "file": "pts_bad_reserved.pts",
+      "kind": "pts_timed",
+      "expect": "err",
+      "error_match": "reserved"
+    },
+    {
+      "name": "pts_truncated",
+      "file": "pts_truncated.pts",
+      "kind": "pts_timed",
+      "expect": "err",
+      "error_match": "does not match file size"
+    },
+    {
+      "name": "pts_timed_bad_ts",
+      "file": "pts_timed_bad_ts.pts",
+      "kind": "pts_timed",
+      "expect": "err",
+      "error_match": "timestamp"
+    },
+    {
+      "name": "gpt_v1_empty",
+      "file": "gpt_v1_empty.gpt",
+      "kind": "gpt",
+      "expect": "ok",
+      "format": "gpt_v1",
+      "count": 0,
+      "codes": []
+    },
+    {
+      "name": "gpt_v1_4pts",
+      "file": "gpt_v1_4pts.gpt",
+      "kind": "gpt",
+      "expect": "ok",
+      "format": "gpt_v1",
+      "count": 4,
+      "codes": [
+        4054701282294634064,
+        4054701282294634064,
+        7098031831747442485,
+        8720745763414686704
+      ]
+    },
+    {
+      "name": "gpt_bad_magic",
+      "file": "gpt_bad_magic.gpt",
+      "kind": "gpt",
+      "expect": "err",
+      "error_match": "magic"
+    },
+    {
+      "name": "gpt_bad_version",
+      "file": "gpt_bad_version.gpt",
+      "kind": "gpt",
+      "expect": "err",
+      "error_match": "version"
+    },
+    {
+      "name": "gpt_bad_stats",
+      "file": "gpt_bad_stats.gpt",
+      "kind": "gpt",
+      "expect": "err",
+      "error_match": "max_pixel_count"
+    },
+    {
+      "name": "gpt_unsorted",
+      "file": "gpt_unsorted.gpt",
+      "kind": "gpt",
+      "expect": "err",
+      "error_match": "not sorted"
+    },
+    {
+      "name": "gpt2_empty",
+      "file": "gpt2_empty.gpt2",
+      "kind": "gpt2",
+      "expect": "ok",
+      "format": "gpt2",
+      "count": 0,
+      "codes": []
+    },
+    {
+      "name": "gpt2_untimed_65pts",
+      "file": "gpt2_untimed_65pts.gpt2",
+      "kind": "gpt2",
+      "expect": "ok",
+      "format": "gpt2",
+      "count": 65,
+      "codes": [
+        4054680462650770909,
+        4054680486359475484,
+        4054680677163740249,
+        4054680798168755355,
+        4054680817587463152,
+        4054681392317871373,
+        4054681539881997773,
+        4054681754931838028,
+        4054681830302301323,
+        4054681852405887969,
+        4054682177925966302,
+        4054682197342577585,
+        4054704235232234296,
+        4054704258809244357,
+        4054704582316399400,
+        4054704605896030869,
+        4054705649303874192,
+        4054705660084505209,
+        4054728606087799901,
+        4054728616705279432,
+        4054728968701242397,
+        4054729324914834445,
+        4054729420239303588,
+        4054729434642938318,
+        4054729648839349656,
+        4054729683855373400,
+        4054730005052458377,
+        4054730028794717256,
+        4054730317081420532,
+        4054730357046324232,
+        4054730469461404063,
+        4054733238357267673,
+        4054733262633776153,
+        4054733453449050456,
+        4054733563179252111,
+        4054733593872773861,
+        4054734168066319369,
+        4054734316122752204,
+        4054734530679761225,
+        4054734606587619722,
+        4054734625995842229,
+        4054734953629841627,
+        4054734973619499696,
+        4054746198000496988,
+        4054746205934146716,
+        4054746542939971916,
+        4054746560614463769,
+        4054746905553938700,
+        4054747011607437984,
+        4054747026514389195,
+        4054747240752743565,
+        4054752723487357568,
+        4054752871706417769,
+        4054753758294769617,
+        4054753769085930044,
+        4054757010801891884,
+        4054757034549292996,
+        4054757355741192061,
+        4054757382172426132,
+        4054758390559100781,
+        4054758414306504581,
+        4054770315389566677,
+        4054770462906605416,
+        4054771349671292624,
+        4054771360286248760
+      ]
+    },
+    {
+      "name": "gpt2_timed_wm",
+      "file": "gpt2_timed_wm.gpt2",
+      "kind": "gpt2",
+      "expect": "ok",
+      "format": "gpt2",
+      "count": 10,
+      "codes": [
+        4054680677163740249,
+        4054680817587463152,
+        4054681113920287648,
+        4054681703643102217,
+        4054682034302118169,
+        4054682140231885488,
+        4054704258809244357,
+        4054704555144163285,
+        4054705444140531589,
+        4054752640813690517
+      ],
+      "buckets": [
+        2,
+        1,
+        4,
+        5,
+        8,
+        7,
+        0,
+        3,
+        6,
+        0
+      ]
+    },
+    {
+      "name": "gpt2_pyr_131072",
+      "file": "gpt2_pyr_131072.gpt2",
+      "kind": "gpt2",
+      "expect": "ok",
+      "format": "gpt2",
+      "count": 131072,
+      "pidx_count": 25,
+      "constant_code": 8720745763414686704
+    },
+    {
+      "name": "gpt2_bad_magic",
+      "file": "gpt2_bad_magic.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "magic"
+    },
+    {
+      "name": "gpt2_bad_version",
+      "file": "gpt2_bad_version.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "version"
+    },
+    {
+      "name": "gpt2_unknown_flag",
+      "file": "gpt2_unknown_flag.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "unknown .gpt2 flag"
+    },
+    {
+      "name": "gpt2_bad_reserved",
+      "file": "gpt2_bad_reserved.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "reserved"
+    },
+    {
+      "name": "gpt2_bad_hdr_crc",
+      "file": "gpt2_bad_hdr_crc.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "header CRC-32"
+    },
+    {
+      "name": "gpt2_bad_dir_crc",
+      "file": "gpt2_bad_dir_crc.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "directory CRC-32"
+    },
+    {
+      "name": "gpt2_bad_sb_crc",
+      "file": "gpt2_bad_sb_crc.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "superblock 0 CRC-32"
+    },
+    {
+      "name": "gpt2_bad_for64_pad",
+      "file": "gpt2_bad_for64_pad.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "trailing padding bits"
+    },
+    {
+      "name": "gpt2_bad_for64_bw",
+      "file": "gpt2_bad_for64_bw.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "non-canonical FOR-64 bit width"
+    },
+    {
+      "name": "gpt2_bad_pidx_crc",
+      "file": "gpt2_bad_pidx_crc.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "pyramid index CRC-32"
+    },
+    {
+      "name": "gpt2_pyr_bad_leb128",
+      "file": "gpt2_pyr_bad_leb128.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "non-canonical LEB128"
+    },
+    {
+      "name": "gpt2_pyr_adj_zrun",
+      "file": "gpt2_pyr_adj_zrun.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "adjacent zero-run"
+    },
+    {
+      "name": "gpt2_pyr_overlap",
+      "file": "gpt2_pyr_overlap.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "gap or overlap"
+    },
+    {
+      "name": "gpt2_pyr_missing_tile",
+      "file": "gpt2_pyr_missing_tile.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "missing dense pyramid"
+    },
+    {
+      "name": "gpt2_bad_wm_crc",
+      "file": "gpt2_bad_wm_crc.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "WM chunk CRC-32"
+    },
+    {
+      "name": "gpt2_bad_wm_pad",
+      "file": "gpt2_bad_wm_pad.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "alignment padding before WM"
+    },
+    {
+      "name": "gpt2_bad_wm_bits",
+      "file": "gpt2_bad_wm_bits.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "max_bucket/wm_bits inconsistent"
+    },
+    {
+      "name": "gpt2_bad_wm_endpoint",
+      "file": "gpt2_bad_wm_endpoint.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "0 points in max_bucket"
+    },
+    {
+      "name": "gpt2_bad_wm_prefix",
+      "file": "gpt2_bad_wm_prefix.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "prefix1 discontinuity"
+    }
+  ]
+}

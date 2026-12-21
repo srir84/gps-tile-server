@@ -4,13 +4,14 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "geo.h"
 #include "import.h"
 
-static const struct import_options TDRIVE = {3, 4, ',', 0, 0, 0, 0};
-static const struct import_options PORTO = {0, 0, ',', 1, 9, 0, 0};
+static const struct import_options TDRIVE = {3, 4, ',', 0, 0, 0, 0, 0};
+static const struct import_options PORTO = {0, 0, ',', 1, 9, 0, 0, 0};
 
 static int parses(const char *text, double expected)
 {
@@ -73,12 +74,12 @@ static void rows_are_sorted_into_the_right_bucket(void)
     CHECK(row("1,t,abc,39.9", &code) == IMPORT_MALFORMED && row(" ", &code) == IMPORT_MALFORMED);
     CHECK(row("1,t,116.5,39.9,extra,columns", &code) == IMPORT_POINT);
 
-    struct import_options x_delim = {1, 2, 'x', 0, 0, 0, 0};
+    struct import_options x_delim = {1, 2, 'x', 0, 0, 0, 0, 0};
     char hex_looking[] = "0x10"; /* lon 0, lat 10: strtod must not read "0x10" as one hex number */
     CHECK(import_row(hex_looking, strlen(hex_looking), &x_delim, &code) == IMPORT_POINT);
     CHECK_EQ_U64(geo_code(geo_world_x(0.0), geo_world_y(10.0)), code);
 
-    struct import_options lat_first = {2, 1, '\t', 0, 0, 0, 0};
+    struct import_options lat_first = {2, 1, '\t', 0, 0, 0, 0, 0};
     char line[] = "39.907\t116.391";
     CHECK(import_row(line, strlen(line), &lat_first, &code) == IMPORT_POINT);
     CHECK_EQ_U64(843, geo_tile_of(code, 10).x);
@@ -440,7 +441,7 @@ static void timed_rows_polylines_and_pts_header_follow_strict_rules(void)
     CHECK(import_decode_timed_header(hdr, &decoded) != 0);
 
     /* Plain timed rows: malformed time precedes (0,0) and out-of-range. */
-    struct import_options opt = {3, 4, ',', 0, 0, 0, 2};
+    struct import_options opt = {3, 4, ',', 0, 0, 0, 2, 0};
     uint64_t code = 0;
     int64_t ts = 0;
     char r1[] = "1,bad-time,0,0";
@@ -460,7 +461,7 @@ static void timed_rows_polylines_and_pts_header_follow_strict_rules(void)
         "1,2008-02-02 15:36:08,\"[[116.391,39.907],[-74.006,40.7128]]\"\n"
         "2,not-a-time,\"[[116.391,39.907]]\"\n"
         "3,-1.5,\"[[0,0],[116.391,39.907]]\"\n";
-    struct import_options popt = {0, 0, ',', 1, 3, 0, 2};
+    struct import_options popt = {0, 0, ',', 1, 3, 0, 2, 0};
     struct import_counts counts;
     FILE *out = NULL;
     CHECK(import_with(&popt, csv, sizeof csv - 1, 1, &counts, &out) == 0);
@@ -487,7 +488,7 @@ static void timed_rows_polylines_and_pts_header_follow_strict_rules(void)
 static void plain_csv_quotes_and_header_names_work_safely(void)
 {
     /* Quoted field with embedded comma before lon/lat must not shift columns into wrong hemisphere. */
-    struct import_options opt = {3, 4, ',', 0, 0, 0, 0};
+    struct import_options opt = {3, 4, ',', 0, 0, 0, 0, 0};
     uint64_t code = 0;
     char row1[] = "\"Pier, West\",42,-73.9857,40.7484";
     CHECK(import_row(row1, strlen(row1), &opt, &code) == IMPORT_POINT);
@@ -507,7 +508,7 @@ static void plain_csv_quotes_and_header_names_work_safely(void)
     CHECK(import_row(bad3, strlen(bad3), &opt, &code) == IMPORT_MALFORMED);
 
     /* TSV keeps literal '"' without CSV quote parsing so unclosed quote in a description field is preserved. */
-    struct import_options tsv = {3, 4, '\t', 0, 0, 0, 0};
+    struct import_options tsv = {3, 4, '\t', 0, 0, 0, 0, 0};
     char tsv_row[] = "1\t\"5 inch pipe\t-73.9857\t40.7484";
     CHECK(import_row(tsv_row, strlen(tsv_row), &tsv, &code) == IMPORT_POINT);
     CHECK_EQ_U64(geo_code(geo_world_x(-73.9857), geo_world_y(40.7484)), code);
@@ -522,6 +523,169 @@ static void plain_csv_quotes_and_header_names_work_safely(void)
     CHECK(import_find_header_col(dup, strlen(dup), ',', "lon") == -1);
     const char *bad_hdr = "\"unclosed,lon,lat";
     CHECK(import_find_header_col(bad_hdr, strlen(bad_hdr), ',', "lon") == -1);
+}
+
+static void pack_le64_u(unsigned char *p, uint64_t v)
+{
+    for (unsigned k = 0u; k < 8u; k++)
+        p[k] = (unsigned char)(v >> (8u * k));
+}
+
+static void pack_raw_rec(unsigned char *p, double lon, double lat, int with_time, int64_t ts)
+{
+    uint64_t blon = 0u, blat = 0u, bts = 0u;
+    memcpy(&blon, &lon, sizeof blon);
+    memcpy(&blat, &lat, sizeof blat);
+    pack_le64_u(p, blon);
+    pack_le64_u(p + 8u, blat);
+    if (with_time) {
+        memcpy(&bts, &ts, sizeof bts);
+        pack_le64_u(p + 16u, bts);
+    }
+}
+
+static void raw_binary_records_classify_and_stream_identically_to_csv(void)
+{
+    unsigned char rec[24];
+    uint64_t code = 0u;
+    int64_t ts = 0;
+
+    /* Valid 16-byte and 24-byte records (including single-axis zero and boundary lon/lat/ts). */
+    pack_raw_rec(rec, 116.391, 39.907, 1, INT64_C(-2208574800));
+    CHECK(import_raw_record(rec, 16u, &code, NULL) == IMPORT_POINT);
+    CHECK_EQ_U64(geo_code(geo_world_x(116.391), geo_world_y(39.907)), code);
+    CHECK(import_raw_record(rec, 24u, &code, &ts) == IMPORT_POINT);
+    CHECK(ts == INT64_C(-2208574800));
+
+    pack_raw_rec(rec, 0.0, 39.907, 1, IMPORT_TIME_MIN);
+    CHECK(import_raw_record(rec, 24u, &code, &ts) == IMPORT_POINT && ts == IMPORT_TIME_MIN);
+    pack_raw_rec(rec, -180.0, -85.05112877980659, 1, IMPORT_TIME_MAX);
+    CHECK(import_raw_record(rec, 24u, &code, &ts) == IMPORT_POINT && ts == IMPORT_TIME_MAX);
+
+    /* (0,0) and (-0.0, 0.0) -> IMPORT_ZERO; out-of-range -> IMPORT_OUT_OF_RANGE. */
+    pack_raw_rec(rec, -0.0, 0.0, 1, 0);
+    CHECK(import_raw_record(rec, 16u, &code, NULL) == IMPORT_ZERO);
+    CHECK(import_raw_record(rec, 24u, &code, &ts) == IMPORT_ZERO);
+    pack_raw_rec(rec, 180.01, 0.0, 1, 0);
+    CHECK(import_raw_record(rec, 24u, &code, &ts) == IMPORT_OUT_OF_RANGE);
+    pack_raw_rec(rec, 0.0, 86.0, 1, 0);
+    CHECK(import_raw_record(rec, 24u, &code, &ts) == IMPORT_OUT_OF_RANGE);
+
+    /* NaN, +Inf, -Inf, and out-of-range timestamps -> IMPORT_MALFORMED (even when coords are (0,0)!). */
+    pack_raw_rec(rec, (double)NAN, 39.9, 1, 0);
+    CHECK(import_raw_record(rec, 16u, &code, NULL) == IMPORT_MALFORMED);
+    CHECK(import_raw_record(rec, 24u, &code, &ts) == IMPORT_MALFORMED);
+    pack_raw_rec(rec, (double)INFINITY, 0.0, 1, 0);
+    CHECK(import_raw_record(rec, 16u, &code, NULL) == IMPORT_MALFORMED);
+    pack_raw_rec(rec, 0.0, -(double)INFINITY, 1, 0);
+    CHECK(import_raw_record(rec, 24u, &code, &ts) == IMPORT_MALFORMED);
+    pack_raw_rec(rec, 0.0, 0.0, 1, INT64_MIN);
+    CHECK(import_raw_record(rec, 24u, &code, &ts) == IMPORT_MALFORMED);
+    pack_raw_rec(rec, 116.391, 39.907, 1, IMPORT_TIME_MIN - 1);
+    CHECK(import_raw_record(rec, 24u, &code, &ts) == IMPORT_MALFORMED);
+    pack_raw_rec(rec, 116.391, 39.907, 1, IMPORT_TIME_MAX + 1);
+    CHECK(import_raw_record(rec, 24u, &code, &ts) == IMPORT_MALFORMED);
+    CHECK(import_raw_record(rec, 8u, &code, &ts) == IMPORT_MALFORMED);
+
+    /* Stream test across READ_SIZE (>1 MiB) boundary + trailing partial tail (7 bytes). */
+    const size_t n_valid = 45000u; /* 45000 * 24 = 1,080,000 B > 1 MiB READ_SIZE! */
+    const size_t n_total = n_valid + 3u;
+    unsigned char *raw24 = malloc(n_total * 24u + 7u);
+    CHECK(raw24 != NULL);
+    for (size_t i = 0u; i < n_valid; i++) {
+        double lon = -120.0 + 0.001 * (double)(i % 1000u);
+        double lat = 35.0 + 0.001 * (double)(i / 1000u);
+        pack_raw_rec(raw24 + i * 24u, lon, lat, 1, INT64_C(1700000000) + (int64_t)i);
+    }
+    pack_raw_rec(raw24 + n_valid * 24u, 0.0, 0.0, 1, 1700000000);
+    pack_raw_rec(raw24 + (n_valid + 1u) * 24u, 200.0, 10.0, 1, 1700000000);
+    pack_raw_rec(raw24 + (n_valid + 2u) * 24u, (double)NAN, 10.0, 1, 1700000000);
+    memset(raw24 + n_total * 24u, 0xAB, 7u); /* truncated 7-byte tail -> 1 malformed row */
+
+    struct import_options ropt = {0, 0, ',', 0, 0, 0, 0, 24u};
+    struct import_counts counts;
+    struct import_diag diag;
+    memset(&counts, 0, sizeof counts);
+    memset(&diag, 0, sizeof diag);
+    FILE *in = tmpfile();
+    FILE *out = tmpfile();
+    CHECK(in != NULL && out != NULL);
+    CHECK(fwrite(raw24, 1u, n_total * 24u + 7u, in) == n_total * 24u + 7u);
+    rewind(in);
+    CHECK(import_stream_diag(in, out, &ropt, &counts, &diag) == 0);
+    CHECK_EQ_U64(n_total + 1u, counts.rows);
+    CHECK_EQ_U64(n_valid, counts.imported);
+    CHECK_EQ_U64(1u, counts.skipped_zero);
+    CHECK_EQ_U64(1u, counts.skipped_out_of_range);
+    CHECK_EQ_U64(2u, counts.skipped_malformed); /* NaN + 7-byte partial tail */
+    CHECK_EQ_U64(n_valid + 3u, diag.first_malformed_line);
+
+    rewind(out);
+    for (size_t i = 0u; i < n_valid; i++) {
+        double lon = -120.0 + 0.001 * (double)(i % 1000u);
+        double lat = 35.0 + 0.001 * (double)(i / 1000u);
+        uint64_t want_c = geo_code(geo_world_x(lon), geo_world_y(lat));
+        CHECK_EQ_U64(want_c, read_code(out));
+        CHECK((int64_t)read_code(out) == INT64_C(1700000000) + (int64_t)i);
+    }
+    CHECK(fgetc(out) == EOF);
+    fclose(in);
+    fclose(out);
+    free(raw24);
+
+    /* Empty input, input shorter than 1 record, --raw 16 stream, and multi-file carry isolation. */
+    {
+        struct import_options opt16 = {0, 0, ',', 0, 0, 0, 0, 16u};
+        struct import_counts c16;
+        memset(&c16, 0, sizeof c16);
+        FILE *empty_in = tmpfile(), *empty_out = tmpfile();
+        CHECK(empty_in != NULL && empty_out != NULL);
+        CHECK(import_stream(empty_in, empty_out, &opt16, &c16) == 0);
+        CHECK_EQ_U64(0u, c16.rows);
+        CHECK_EQ_U64(0u, c16.imported);
+        CHECK(fgetc(empty_out) == EOF);
+        fclose(empty_in);
+        fclose(empty_out);
+
+        /* Input shorter than 1 record (5 bytes < 16) -> 1 malformed row, 0 imported. */
+        memset(&c16, 0, sizeof c16);
+        FILE *short_in = tmpfile(), *short_out = tmpfile();
+        CHECK(short_in != NULL && short_out != NULL);
+        CHECK(fwrite("12345", 1u, 5u, short_in) == 5u);
+        rewind(short_in);
+        CHECK(import_stream(short_in, short_out, &opt16, &c16) == 0);
+        CHECK_EQ_U64(1u, c16.rows);
+        CHECK_EQ_U64(1u, c16.skipped_malformed);
+        CHECK_EQ_U64(0u, c16.imported);
+        fclose(short_in);
+        fclose(short_out);
+
+        /* Multi-file carry isolation (--raw 16): file 1 has 1 valid record + 5-byte tail,
+         * file 2 has 1 valid record -> carry MUST reset between streams (2 imported, 1 malformed). */
+        unsigned char f1[21], f2[16];
+        pack_raw_rec(f1, -74.006, 40.7128, 0, 0);
+        memset(f1 + 16u, 0xEE, 5u);
+        pack_raw_rec(f2, 116.397, 39.908, 0, 0);
+        memset(&c16, 0, sizeof c16);
+        FILE *in1 = tmpfile(), *in2 = tmpfile(), *mout = tmpfile();
+        CHECK(in1 != NULL && in2 != NULL && mout != NULL);
+        CHECK(fwrite(f1, 1u, sizeof f1, in1) == sizeof f1);
+        CHECK(fwrite(f2, 1u, sizeof f2, in2) == sizeof f2);
+        rewind(in1);
+        rewind(in2);
+        CHECK(import_stream(in1, mout, &opt16, &c16) == 0);
+        CHECK(import_stream(in2, mout, &opt16, &c16) == 0);
+        CHECK_EQ_U64(3u, c16.rows);
+        CHECK_EQ_U64(2u, c16.imported);
+        CHECK_EQ_U64(1u, c16.skipped_malformed);
+        rewind(mout);
+        CHECK_EQ_U64(geo_code(geo_world_x(-74.006), geo_world_y(40.7128)), read_code(mout));
+        CHECK_EQ_U64(geo_code(geo_world_x(116.397), geo_world_y(39.908)), read_code(mout));
+        CHECK(fgetc(mout) == EOF);
+        fclose(in1);
+        fclose(in2);
+        fclose(mout);
+    }
 }
 
 const struct check_case import_cases[] = {
@@ -566,5 +730,8 @@ const struct check_case import_cases[] = {
     {"plain_csv_quotes_and_header_names_work_safely",
      "quoted CSV commas shifting coordinates into the wrong hemisphere, unclosed quotes silently accepted, TSV descriptions with quotes broken, or BOM/case/duplicate CSV header lookup broken",
      plain_csv_quotes_and_header_names_work_safely},
+    {"raw_binary_records_classify_and_stream_identically_to_csv",
+     "import --raw 16|24 misclassifying NaN/Inf/INT64_MIN/null-island/trailing-partial bytes, dropping records across the 1 MiB chunk carry boundary, or drifting from CSV Web Mercator projection (step 32)",
+     raw_binary_records_classify_and_stream_identically_to_csv},
 };
 const size_t import_cases_count = sizeof import_cases / sizeof import_cases[0];

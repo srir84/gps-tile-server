@@ -1105,6 +1105,103 @@ static void test_verify_concurrent_mutation(const unsigned char *v2_buf, size_t 
     }
 }
 
+/* ---- 7. Raw binary import (--raw 16/24) fault sweeps (alloc OOM, short/EIO/EINTR fread, ENOSPC fwrite) ---- */
+
+static void sweep_raw_import_width(unsigned raw_bytes)
+{
+    const size_t nrec = raw_bytes == 24u ? 4200u : 8300u; /* > RAW_OUT_BUF/out_rec so full-batch + tail flushes sweep */
+    const size_t raw_len = nrec * raw_bytes + 5u;
+    unsigned char *raw = malloc(raw_len);
+    if (raw == NULL)
+        failf("raw_import", 0, (int)raw_bytes, "host malloc failed");
+    for (size_t i = 0u; i < nrec; i++) {
+        double lon = -74.0 + 0.0001 * (double)(i % 500u);
+        double lat = 40.7 + 0.0001 * (double)(i / 500u);
+        int64_t ts = INT64_C(1700000000) + (int64_t)i;
+        uint64_t blon = 0u, blat = 0u, bts = 0u;
+        memcpy(&blon, &lon, sizeof blon);
+        memcpy(&blat, &lat, sizeof blat);
+        memcpy(&bts, &ts, sizeof bts);
+        for (unsigned k = 0u; k < 8u; k++) {
+            raw[i * raw_bytes + k] = (unsigned char)(blon >> (8u * k));
+            raw[i * raw_bytes + 8u + k] = (unsigned char)(blat >> (8u * k));
+            if (raw_bytes == 24u)
+                raw[i * raw_bytes + 16u + k] = (unsigned char)(bts >> (8u * k));
+        }
+    }
+    memset(raw + nrec * raw_bytes, 0xCC, 5u);
+
+    /* Unfaulted reference bytes & counts. */
+    struct import_options opt = {0, 0, ',', 0, 0, 0, 0, raw_bytes};
+    size_t out_rec = raw_bytes == 24u ? IMPORT_TIMED_RECORD_SIZE : 8u;
+    size_t ref_len = 0u;
+    unsigned char *ref = NULL;
+    {
+        fi_reset_all();
+        FILE *in = fmemopen(raw, raw_len, "rb");
+        FILE *out = tmpfile();
+        struct import_counts c;
+        memset(&c, 0, sizeof c);
+        if (in == NULL || out == NULL || import_stream(in, out, &opt, &c) != 0 || c.imported != nrec ||
+            c.skipped_malformed != 1u || c.rows != nrec + 1u)
+            failf("raw_import_ref", 0, (int)raw_bytes, "unfaulted raw_stream failed");
+        ref = read_stream_all(out, &ref_len);
+        fclose(in);
+        fclose(out);
+        if (ref == NULL || ref_len != nrec * out_rec)
+            failf("raw_import_ref", 0, (int)raw_bytes, "unexpected ref length");
+    }
+
+    const enum fi_class classes[5] = {FI_ALLOC, FI_WRITE, FI_PREAD, FI_PREAD, FI_PREAD};
+    const enum fi_action acts[5] = {FI_ACT_ENOMEM, FI_ACT_ENOSPC, FI_ACT_EIO, FI_ACT_SHORT, FI_ACT_EINTR};
+    for (size_t ci = 0u; ci < 5u; ci++) {
+        uint64_t class_inj = 0u;
+        for (uint64_t n = 1u;; n++) {
+            FILE *in = fmemopen(raw, raw_len, "rb");
+            FILE *out = tmpfile();
+            if (in == NULL || out == NULL)
+                failf("raw_import", n, (int)ci, "host fmemopen/tmpfile failed");
+            fi_reset_all();
+            fi_arm(classes[ci], n, 0, acts[ci]);
+            struct import_counts c;
+            memset(&c, 0, sizeof c);
+            int rc = import_stream(in, out, &opt, &c);
+            uint64_t inj = fi_injected(classes[ci]);
+            fi_disarm();
+            g_total_sweeps++;
+            g_total_faults_injected += inj;
+            class_inj += inj;
+            if (rc == 0) {
+                if (c.rows != nrec + 1u || c.imported != nrec || c.skipped_zero != 0u || c.skipped_out_of_range != 0u ||
+                    c.skipped_malformed != 1u)
+                    failf("raw_import", n, (int)ci, "rc==0 produced mismatched counts after fault");
+                size_t got_len = 0u;
+                unsigned char *got = read_stream_all(out, &got_len);
+                if (got == NULL || got_len != ref_len || memcmp(got, ref, ref_len) != 0)
+                    failf("raw_import", n, (int)ci, "rc==0 produced mismatched bytes after fault");
+                free(got);
+            }
+            sys_fclose(in);
+            sys_fclose(out);
+            if (inj == 0u) {
+                if (rc != 0)
+                    failf("raw_import", n, (int)ci, "unfaulted raw_stream failed");
+                break;
+            }
+        }
+        if (class_inj == 0u)
+            failf("raw_import_vacuity", 0, (int)ci, "zero faults injected for raw_import class");
+    }
+    free(ref);
+    free(raw);
+}
+
+static void sweep_raw_import(void)
+{
+    sweep_raw_import_width(16u);
+    sweep_raw_import_width(24u);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--leak-canary") == 0) {
@@ -1158,6 +1255,9 @@ int main(int argc, char **argv)
 
     /* 6. Deterministic mid-verify concurrent mutation guard (ctime-only, rename-swap, truncate) */
     test_verify_concurrent_mutation(v2_timed, v2_len);
+
+    /* 7. Raw binary import (--raw 24) Nth-fault sweep (OOM, ENOSPC, EIO) */
+    sweep_raw_import();
 
     free(v2_timed);
     free(v1_untimed);

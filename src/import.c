@@ -1,6 +1,7 @@
 /* import.c: text rows → Z-order codes, declared in import.h (DESIGN §8). */
 #include "import.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <zlib.h>
@@ -826,6 +827,124 @@ static int gpx_stream(FILE *in, FILE *out, struct import_counts *counts)
     return status;
 }
 
+static double get_le_f64(const unsigned char *p)
+{
+    uint64_t bits = get_le64(p);
+    double v;
+    memcpy(&v, &bits, sizeof v);
+    return v;
+}
+
+static int64_t get_le_i64(const unsigned char *p)
+{
+    uint64_t bits = get_le64(p);
+    int64_t v;
+    memcpy(&v, &bits, sizeof v);
+    return v;
+}
+
+enum import_result import_raw_record(const unsigned char *rec, unsigned raw_bytes, uint64_t *code, int64_t *ts)
+{
+    if (rec == NULL || code == NULL || (raw_bytes != 16u && raw_bytes != 24u))
+        return IMPORT_MALFORMED;
+    double lon = get_le_f64(rec);
+    double lat = get_le_f64(rec + 8u);
+    if (!isfinite(lon) || !isfinite(lat))
+        return IMPORT_MALFORMED;
+    int64_t parsed_ts = 0;
+    if (raw_bytes == 24u) {
+        parsed_ts = get_le_i64(rec + 16u);
+        if (parsed_ts < IMPORT_TIME_MIN || parsed_ts > IMPORT_TIME_MAX)
+            return IMPORT_MALFORMED;
+    }
+    enum import_result res = import_point(lon, lat, code);
+    if (res == IMPORT_POINT && raw_bytes == 24u && ts != NULL)
+        *ts = parsed_ts;
+    return res;
+}
+
+#define RAW_OUT_BUF 65536u /* divisible by both 8 (untimed) and 16 (timed) output record sizes */
+
+static int raw_stream(FILE *in, FILE *out, unsigned raw_bytes, struct import_counts *counts, struct import_diag *diag)
+{
+    if (raw_bytes != 16u && raw_bytes != 24u)
+        return -1;
+    unsigned char *buf = sys_malloc(READ_SIZE);
+    unsigned char *obuf = sys_malloc(RAW_OUT_BUF);
+    if (buf == NULL || obuf == NULL) {
+        free(buf);
+        free(obuf);
+        return -1;
+    }
+    int has_time = (raw_bytes == 24u);
+    size_t out_rec = has_time ? IMPORT_TIMED_RECORD_SIZE : 8u;
+    size_t carry = 0u, oused = 0u;
+    uint64_t file_rec = 0u;
+    int status = 0;
+
+    for (;;) {
+        size_t want = READ_SIZE - carry;
+        size_t got = sys_fread(buf + carry, 1u, want, in);
+        if (got < want && sys_ferror(in)) {
+            status = -1;
+            break;
+        }
+        size_t avail = carry + got;
+        size_t nrec = avail / raw_bytes;
+        for (size_t i = 0u; i < nrec; i++) {
+            uint64_t code = 0u;
+            int64_t ts = 0;
+            enum import_result res = import_raw_record(buf + i * raw_bytes, raw_bytes, &code, &ts);
+            file_rec++;
+            counts->rows++;
+            if (res == IMPORT_POINT) {
+                put_le64(obuf + oused, code);
+                if (has_time)
+                    put_le64(obuf + oused + 8u, (uint64_t)ts);
+                oused += out_rec;
+                counts->imported++;
+                if (oused == RAW_OUT_BUF) {
+                    if (sys_fwrite(obuf, 1u, oused, out) != oused) {
+                        status = -1;
+                        break;
+                    }
+                    oused = 0u;
+                }
+            } else if (res == IMPORT_ZERO) {
+                counts->skipped_zero++;
+            } else if (res == IMPORT_OUT_OF_RANGE) {
+                counts->skipped_out_of_range++;
+            } else {
+                counts->skipped_malformed++;
+                if (diag != NULL && diag->first_malformed_line == 0u)
+                    diag->first_malformed_line = file_rec;
+            }
+            if (diag != NULL && diag->on_progress != NULL && (counts->rows & 0xFFFFu) == 0u)
+                diag->on_progress(counts->rows, counts->imported, diag->progress_ctx);
+        }
+        if (status != 0)
+            break;
+        carry = avail - nrec * raw_bytes;
+        if (got == 0u) {
+            if (carry > 0u) {
+                file_rec++;
+                counts->rows++;
+                counts->skipped_malformed++;
+                if (diag != NULL && diag->first_malformed_line == 0u)
+                    diag->first_malformed_line = file_rec;
+            }
+            if (oused > 0u && sys_fwrite(obuf, 1u, oused, out) != oused)
+                status = -1;
+            break;
+        }
+        if (carry > 0u)
+            memmove(buf, buf + nrec * raw_bytes, carry);
+    }
+    free(obuf);
+    free(buf);
+    return status;
+}
+
 int import_stream(FILE *in, FILE *out, const struct import_options *options, struct import_counts *counts)
 {
     return import_stream_diag(in, out, options, counts, NULL);
@@ -834,6 +953,8 @@ int import_stream(FILE *in, FILE *out, const struct import_options *options, str
 int import_stream_diag(FILE *in, FILE *out, const struct import_options *options, struct import_counts *counts,
                        struct import_diag *diag)
 {
+    if (options->raw_bytes != 0u)
+        return raw_stream(in, out, options->raw_bytes, counts, diag);
     if (options->gpx)
         return gpx_stream(in, out, counts);
     int polyline = options->polyline_col != 0;

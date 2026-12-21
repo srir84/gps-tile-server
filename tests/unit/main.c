@@ -22,5 +22,6 @@ int main(void)
     check_suite(wm_cases, wm_cases_count);
     check_suite(server_cases, server_cases_count);
     check_suite(verify_cases, verify_cases_count);
+    check_suite(format_golden_cases, format_golden_cases_count);
     return check_report("unit");
 }

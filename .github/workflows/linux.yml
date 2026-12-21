@@ -200,11 +200,12 @@ jobs:
           echo "reproducible release tarball: $(basename "$pkg1") sha256=$h1"
           test "$h1" = "$h2"
           bash tools/size-gate.sh --candidate "$pkg1" --max-bytes 524288 --min-arm64-gap 8192 --label "${{ matrix.name }}"
-      - name: Step 30 & 31 offline benchmark, size-gate & doc integrity validation
+      - name: Step 30, 31 & 32 offline benchmark, size-gate & format conformance validation
         if: matrix.release_smoke
         run: |
           STEP30_SKIP_DOCKER=1 bash tests/validate/step-30.sh
           STEP31_SKIP_DOCKER=1 bash tests/validate/step-31.sh
+          STEP32_SKIP_DOCKER=1 bash tests/validate/step-32.sh
 
   manylinux-size-gate:
     name: ${{ matrix.name }}

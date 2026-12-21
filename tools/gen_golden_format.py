@@ -1,0 +1,458 @@
+#!/usr/bin/env python3
+"""gen_golden_format.py: deterministic generator for tests/golden/format/ (Step 32).
+Builds valid .pts/.gpt/.gpt2 fixtures using build/gpstiles and applies single-defect
+mutations (recomputing outer CRCs where needed so each negative vector reaches its
+exact target validation check, never failing on an accidental earlier CRC check).
+"""
+import json
+import pathlib
+import struct
+import subprocess
+import tempfile
+import zlib
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+BIN = ROOT / "build" / "gpstiles"
+OUT = ROOT / "tests" / "golden" / "format"
+
+
+def crc32(data: bytes) -> int:
+    return zlib.crc32(data) & 0xFFFFFFFF
+
+
+def repair_gpt2_hdr_crc(buf: bytearray) -> None:
+    buf[16:20] = b"\x00\x00\x00\x00"
+    struct.pack_into("<I", buf, 16, crc32(bytes(buf[:512])))
+
+
+def repair_gpt2_dir_and_hdr(buf: bytearray) -> None:
+    dir_off, pidx_off = struct.unpack_from("<QQ", buf, 312)
+    struct.pack_into("<I", buf, 336, crc32(bytes(buf[dir_off:pidx_off])))
+    repair_gpt2_hdr_crc(buf)
+
+
+def repair_gpt2_pidx_and_hdr(buf: bytearray) -> None:
+    pidx_count = struct.unpack_from("<Q", buf, 288)[0]
+    pidx_off = struct.unpack_from("<Q", buf, 320)[0]
+    pidx_end = pidx_off + 32 * pidx_count
+    struct.pack_into("<I", buf, 340, crc32(bytes(buf[pidx_off:pidx_end])) if pidx_count else 0)
+    repair_gpt2_hdr_crc(buf)
+
+
+def repair_gpt2_wm_meta_and_hdr(buf: bytearray) -> None:
+    count = struct.unpack_from("<Q", buf, 24)[0]
+    wm_off, wm_bytes = struct.unpack_from("<QQ", buf, 344)
+    wm_bits = struct.unpack_from("<I", buf, 376)[0]
+    lpl = count // 448 + 1
+    cpl = (lpl + 63) // 64
+    lines_bytes = wm_bits * lpl * 64
+    crcs_off = wm_off + 192 + lines_bytes
+    ones_off = crcs_off + wm_bits * cpl * 4
+    mc = zlib.crc32(bytes(buf[wm_off : wm_off + 192]), 0)
+    mc = zlib.crc32(bytes(buf[crcs_off:ones_off]), mc)
+    mc = zlib.crc32(bytes(buf[ones_off : wm_off + wm_bytes]), mc) & 0xFFFFFFFF
+    struct.pack_into("<I", buf, 372, mc)
+    repair_gpt2_hdr_crc(buf)
+
+
+def encode_leb128(v: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = v & 0x7F
+        v >>= 7
+        if v:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def rewrite_pyramid_blob(raw: bytes, target_z: int, new_blob: bytes) -> bytes:
+    """Replace the single pyramid blob at zoom target_z in a single-tile-per-zoom .gpt2,
+    shifting subsequent pyramid blobs/directory/pidx and repairing all offsets & CRCs."""
+    buf = bytearray(raw)
+    block_count, pidx_count = struct.unpack_from("<QQ", buf, 280)
+    pyr_off, dir_off, pidx_off = struct.unpack_from("<QQQ", buf, 304)
+    pidx_end = pidx_off + 32 * pidx_count
+    assert pidx_end == len(buf), "helper expects untimed .gpt2"
+    entries = [list(struct.unpack_from("<QQQII", buf, pidx_off + 32 * i)) for i in range(pidx_count)]
+
+    # Blobs are laid out in zoom-descending order (z = 24..0)
+    by_z = sorted(range(pidx_count), key=lambda idx: (-(entries[idx][0] >> 48), entries[idx][0]))
+    new_pyr = bytearray()
+    for idx in by_z:
+        tk, foff, tpts, clen, bcrc = entries[idx]
+        z = tk >> 48
+        blob = new_blob if z == target_z else bytes(buf[foff : foff + clen])
+        entries[idx][1] = pyr_off + len(new_pyr)
+        entries[idx][3] = len(blob)
+        entries[idx][4] = crc32(blob)
+        new_pyr.extend(blob)
+
+    dir_bytes = bytes(buf[dir_off:pidx_off])
+    new_pidx = bytearray()
+    for e in entries:
+        new_pidx.extend(struct.pack("<QQQII", *e))
+
+    new_dir_off = pyr_off + len(new_pyr)
+    new_pidx_off = new_dir_off + len(dir_bytes)
+    out = bytearray(buf[:pyr_off]) + new_pyr + bytearray(dir_bytes) + new_pidx
+    struct.pack_into("<QQQ", out, 312, new_dir_off, new_pidx_off, len(out))
+    repair_gpt2_dir_and_hdr(out)
+    repair_gpt2_pidx_and_hdr(out)
+    return bytes(out)
+
+
+def main() -> int:
+    OUT.mkdir(parents=True, exist_ok=True)
+    for old in OUT.iterdir():
+        if old.is_file():
+            old.unlink()
+
+    cases = []
+
+    def add(name, filename, kind, expect, data, **extra):
+        (OUT / filename).write_bytes(data)
+        rec = {"name": name, "file": filename, "kind": kind, "expect": expect}
+        rec.update(extra)
+        cases.append(rec)
+
+    with tempfile.TemporaryDirectory(prefix="gen_golden_") as td:
+        tmp = pathlib.Path(td)
+
+        # ---- 1. Untimed .pts (4 vectors) ----
+        add("pts_untimed_empty", "pts_untimed_empty.pts", "pts", "ok", b"", format="pts_untimed", count=0, codes=[])
+
+        r16_3 = tmp / "r16_3.bin"
+        r16_3.write_bytes(
+            struct.pack("<dd", -74.006, 40.7128)
+            + struct.pack("<dd", 116.397, 39.908)
+            + struct.pack("<dd", 2.3522, 48.8566)
+        )
+        p_u3 = tmp / "u3.pts"
+        subprocess.run([str(BIN), "import", "--raw", "16", "--strict", "-o", str(p_u3), str(r16_3)], check=True, stdout=subprocess.DEVNULL)
+        u3_bytes = p_u3.read_bytes()
+        u3_codes = list(struct.unpack("<3Q", u3_bytes))
+        add("pts_untimed_3pts", "pts_untimed_3pts.pts", "pts", "ok", u3_bytes, format="pts_untimed", count=3, codes=u3_codes)
+
+        # Valid 40-byte untimed .pts whose first 36 bytes form a valid 0-count timed header!
+        r24_0 = tmp / "r24_0.bin"
+        r24_0.write_bytes(b"")
+        p_t0 = tmp / "t0.pts"
+        subprocess.run([str(BIN), "import", "--raw", "24", "--strict", "-o", str(p_t0), str(r24_0)], check=True, stdout=subprocess.DEVNULL)
+        t0_bytes = p_t0.read_bytes()
+        u40_bytes = t0_bytes + b"\x11\x22\x33\x44"
+        u40_codes = list(struct.unpack("<5Q", u40_bytes))
+        add("pts_untimed_40b_magic", "pts_untimed_40b_magic.pts", "pts", "ok", u40_bytes, format="pts_untimed", count=5, codes=u40_codes)
+        add("pts_untimed_bad_len", "pts_untimed_bad_len.pts", "pts", "err", b"\x00" * 12, error_match="neither 8*N")
+
+        # ---- 2. Timed .pts (8 vectors) ----
+        add("pts_timed_empty", "pts_timed_empty.pts", "pts", "ok", t0_bytes, format="pts_timed", count=0, codes=[], times=[])
+
+        r24_3 = tmp / "r24_3.bin"
+        r24_3.write_bytes(
+            struct.pack("<ddq", -74.006, 40.7128, -2208574800)
+            + struct.pack("<ddq", 116.397, 39.908, 0)
+            + struct.pack("<ddq", 2.3522, 48.8566, 1704067200)
+        )
+        p_t3 = tmp / "t3.pts"
+        subprocess.run([str(BIN), "import", "--raw", "24", "--strict", "-o", str(p_t3), str(r24_3)], check=True, stdout=subprocess.DEVNULL)
+        t3_bytes = p_t3.read_bytes()
+        t3_codes = [struct.unpack_from("<Qq", t3_bytes, 36 + 16 * i)[0] for i in range(3)]
+        t3_times = [struct.unpack_from("<Qq", t3_bytes, 36 + 16 * i)[1] for i in range(3)]
+        add("pts_timed_3pts", "pts_timed_3pts.pts", "pts", "ok", t3_bytes, format="pts_timed", count=3, codes=t3_codes, times=t3_times)
+
+        b = bytearray(t0_bytes); b[0] = ord("X")
+        add("pts_bad_magic", "pts_bad_magic.pts", "pts_timed", "err", bytes(b), error_match="magic")
+
+        b = bytearray(t0_bytes); struct.pack_into("<I", b, 8, 2); struct.pack_into("<I", b, 24, crc32(bytes(b[:24])))
+        add("pts_bad_version", "pts_bad_version.pts", "pts_timed", "err", bytes(b), error_match="version")
+
+        b = bytearray(t3_bytes); b[24] ^= 0xFF
+        add("pts_bad_crc", "pts_bad_crc.pts", "pts_timed", "err", bytes(b), error_match="CRC-32")
+
+        b = bytearray(t0_bytes); b[28] = 1
+        add("pts_bad_reserved", "pts_bad_reserved.pts", "pts_timed", "err", bytes(b), error_match="reserved")
+
+        add("pts_truncated", "pts_truncated.pts", "pts_timed", "err", t3_bytes[:-4], error_match="does not match file size")
+
+        # Valid 1-record timed .pts header CRC, record ts = INT64_MIN (out of [IMPORT_TIME_MIN, IMPORT_TIME_MAX])
+        b = bytearray(36 + 16)
+        b[0:8] = b"GPSTPTT\x00"
+        struct.pack_into("<IIQ", b, 8, 1, 16, 1)
+        struct.pack_into("<I", b, 24, crc32(bytes(b[:24])))
+        struct.pack_into("<Qq", b, 36, t3_codes[0], -(1 << 63))
+        add("pts_timed_bad_ts", "pts_timed_bad_ts.pts", "pts_timed", "err", bytes(b), error_match="timestamp")
+
+        # ---- 3. .gpt v1 (6 vectors) ----
+        g1_0 = tmp / "g1_0.gpt"
+        subprocess.run([str(BIN), "build", "--format", "v1", "-o", str(g1_0), str(tmp / "empty_u.pts")] if False else [str(BIN), "import", "--raw", "16", "-o", str(tmp / "empty_u.pts"), str(r24_0)], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run([str(BIN), "build", "--format", "v1", "-o", str(g1_0), str(tmp / "empty_u.pts")], check=True, stdout=subprocess.DEVNULL)
+        add("gpt_v1_empty", "gpt_v1_empty.gpt", "gpt", "ok", g1_0.read_bytes(), format="gpt_v1", count=0, codes=[])
+
+        r16_4 = tmp / "r16_4.bin"
+        r16_4.write_bytes(
+            struct.pack("<dd", -74.006, 40.7128)
+            + struct.pack("<dd", -74.006, 40.7128)
+            + struct.pack("<dd", 116.397, 39.908)
+            + struct.pack("<dd", 2.3522, 48.8566)
+        )
+        p_u4 = tmp / "u4.pts"
+        subprocess.run([str(BIN), "import", "--raw", "16", "-o", str(p_u4), str(r16_4)], check=True, stdout=subprocess.DEVNULL)
+        g1_4 = tmp / "g1_4.gpt"
+        subprocess.run([str(BIN), "build", "--format", "v1", "-o", str(g1_4), str(p_u4)], check=True, stdout=subprocess.DEVNULL)
+        g1_4_bytes = g1_4.read_bytes()
+        g1_4_codes = list(struct.unpack_from("<4Q", g1_4_bytes, 256))
+        add("gpt_v1_4pts", "gpt_v1_4pts.gpt", "gpt", "ok", g1_4_bytes, format="gpt_v1", count=4, codes=g1_4_codes)
+
+        b = bytearray(g1_4_bytes); b[0] = ord("X")
+        add("gpt_bad_magic", "gpt_bad_magic.gpt", "gpt", "err", bytes(b), error_match="magic")
+
+        b = bytearray(g1_4_bytes); struct.pack_into("<I", b, 8, 99)
+        add("gpt_bad_version", "gpt_bad_version.gpt", "gpt", "err", bytes(b), error_match="version")
+
+        b = bytearray(g1_4_bytes); struct.pack_into("<Q", b, 40, 9999)
+        add("gpt_bad_stats", "gpt_bad_stats.gpt", "gpt", "err", bytes(b), error_match="max_pixel_count")
+
+        b = bytearray(g1_4_bytes)
+        c0, c1 = struct.unpack_from("<2Q", b, 256)
+        c3 = struct.unpack_from("<Q", b, 256 + 24)[0]
+        struct.pack_into("<Q", b, 256, c3)
+        struct.pack_into("<Q", b, 256 + 24, c0)
+        add("gpt_unsorted", "gpt_unsorted.gpt", "gpt", "err", bytes(b), error_match="not sorted")
+
+        # ---- 4. .gpt2 v2 (23 vectors) ----
+        g2_0 = tmp / "g2_0.gpt2"
+        subprocess.run([str(BIN), "build", "--format", "v2", "-o", str(g2_0), str(tmp / "empty_u.pts")], check=True, stdout=subprocess.DEVNULL)
+        add("gpt2_empty", "gpt2_empty.gpt2", "gpt2", "ok", g2_0.read_bytes(), format="gpt2", count=0, codes=[])
+
+        # 65-pt untimed .gpt2 (2 FOR-64 sub-blocks: 64 + 1, with non-zero trailing pad bits in sub-block 0)
+        r16_65 = tmp / "r16_65.bin"
+        r16_65.write_bytes(b"".join(struct.pack("<dd", -74.0 + i * 0.01, 40.7 + (i % 7) * 0.01) for i in range(65)))
+        p_u65 = tmp / "u65.pts"
+        subprocess.run([str(BIN), "import", "--raw", "16", "-o", str(p_u65), str(r16_65)], check=True, stdout=subprocess.DEVNULL)
+        g2_65 = tmp / "g2_65.gpt2"
+        subprocess.run([str(BIN), "build", "--format", "v2", "-o", str(g2_65), str(p_u65)], check=True, stdout=subprocess.DEVNULL)
+        g2_65_bytes = g2_65.read_bytes()
+        g2_65_codes = sorted(struct.unpack("<65Q", p_u65.read_bytes()))
+        add("gpt2_untimed_65pts", "gpt2_untimed_65pts.gpt2", "gpt2", "ok", g2_65_bytes, format="gpt2", count=65, codes=g2_65_codes)
+
+        # 10-pt timed .gpt2 with WM (buckets spanning 0..8 -> max_bucket=8, wm_bits=4)
+        wm_pts = [(-74.0 + i * 0.02, 40.7 + (i % 3) * 0.02, 1700000000 + (i % 9) * 60) for i in range(10)]
+        r24_10 = tmp / "r24_10.bin"
+        r24_10.write_bytes(b"".join(struct.pack("<ddq", *p) for p in wm_pts))
+        p_t10 = tmp / "t10.pts"
+        subprocess.run([str(BIN), "import", "--raw", "24", "-o", str(p_t10), str(r24_10)], check=True, stdout=subprocess.DEVNULL)
+        g2_wm = tmp / "g2_wm.gpt2"
+        subprocess.run([str(BIN), "build", "--format", "v2", "--time-step", "60", "-o", str(g2_wm), str(p_t10)], check=True, stdout=subprocess.DEVNULL)
+        g2_wm_bytes = g2_wm.read_bytes()
+        # Sort (code, ts) ascending to derive expected Morton codes & buckets
+        raw_t10 = p_t10.read_bytes()
+        pairs = sorted(struct.unpack_from("<Qq", raw_t10, 36 + 16 * i) for i in range(10))
+        wm_codes = [c for c, _ in pairs]
+        wm_buckets = [(ts - 1700000000) // 60 for _, ts in pairs]
+        add(
+            "gpt2_timed_wm",
+            "gpt2_timed_wm.gpt2",
+            "gpt2",
+            "ok",
+            g2_wm_bytes,
+            format="gpt2",
+            count=10,
+            codes=wm_codes,
+            buckets=wm_buckets,
+        )
+
+        # 131,072 identical-point dense-pyramid .gpt2 (~24 KiB on disk, 32 superblocks + 25 real pyramid tiles!)
+        # Choose a non-zero pixel cell (cell > 1 at z=0) so every blob has a leading zero-run > 1!
+        r16_pyr = tmp / "r16_pyr.bin"
+        r16_pyr.write_bytes(struct.pack("<dd", 116.397, 39.908) * 131072)
+        p_pyr = tmp / "pyr.pts"
+        subprocess.run([str(BIN), "import", "--raw", "16", "-o", str(p_pyr), str(r16_pyr)], check=True, stdout=subprocess.DEVNULL)
+        g2_pyr = tmp / "g2_pyr.gpt2"
+        subprocess.run([str(BIN), "build", "--format", "v2", "-o", str(g2_pyr), str(p_pyr)], check=True, stdout=subprocess.DEVNULL)
+        g2_pyr_bytes = g2_pyr.read_bytes()
+        pyr_code = struct.unpack_from("<Q", p_pyr.read_bytes(), 0)[0]
+        add(
+            "gpt2_pyr_131072",
+            "gpt2_pyr_131072.gpt2",
+            "gpt2",
+            "ok",
+            g2_pyr_bytes,
+            format="gpt2",
+            count=131072,
+            pidx_count=25,
+            constant_code=pyr_code,
+        )
+
+        # ---- Negative .gpt2 vectors (single-defect, outer CRCs repaired!) ----
+        b = bytearray(g2_65_bytes); b[0] = ord("X")
+        add("gpt2_bad_magic", "gpt2_bad_magic.gpt2", "gpt2", "err", bytes(b), error_match="magic")
+
+        b = bytearray(g2_65_bytes); struct.pack_into("<I", b, 8, 3); repair_gpt2_hdr_crc(b)
+        add("gpt2_bad_version", "gpt2_bad_version.gpt2", "gpt2", "err", bytes(b), error_match="version")
+
+        b = bytearray(g2_65_bytes); struct.pack_into("<I", b, 20, 2); repair_gpt2_hdr_crc(b)
+        add("gpt2_unknown_flag", "gpt2_unknown_flag.gpt2", "gpt2", "err", bytes(b), error_match="unknown .gpt2 flag")
+
+        b = bytearray(g2_65_bytes); b[400] = 0x5A; repair_gpt2_hdr_crc(b)
+        add("gpt2_bad_reserved", "gpt2_bad_reserved.gpt2", "gpt2", "err", bytes(b), error_match="reserved")
+
+        b = bytearray(g2_65_bytes); b[16] ^= 0xFF
+        add("gpt2_bad_hdr_crc", "gpt2_bad_hdr_crc.gpt2", "gpt2", "err", bytes(b), error_match="header CRC-32")
+
+        b = bytearray(g2_65_bytes); b[336] ^= 0xFF; repair_gpt2_hdr_crc(b)
+        add("gpt2_bad_dir_crc", "gpt2_bad_dir_crc.gpt2", "gpt2", "err", bytes(b), error_match="directory CRC-32")
+
+        b = bytearray(g2_65_bytes); b[520] ^= 0x01
+        add("gpt2_bad_sb_crc", "gpt2_bad_sb_crc.gpt2", "gpt2", "err", bytes(b), error_match="superblock 0 CRC-32")
+
+        # Non-zero FOR-64 trailing padding bit in sub-block 0 (with block_crc, dir_crc, hdr_crc all repaired!)
+        b = bytearray(g2_65_bytes)
+        rel0, rel1 = struct.unpack_from("<2H", b, 512)
+        bw0 = b[512 + rel0 + 8]
+        rem_bits = (63 * bw0) % 8
+        assert rem_bits != 0, f"expected non-byte-aligned sub-block 0 (bw={bw0})"
+        b[512 + rel1 - 1] |= 1 << rem_bits
+        dir_off = struct.unpack_from("<Q", b, 312)[0]
+        sb0_end = struct.unpack_from("<Q", b, dir_off + 16)[0]
+        struct.pack_into("<I", b, dir_off + 24, crc32(bytes(b[512:sb0_end])))
+        repair_gpt2_dir_and_hdr(b)
+        add("gpt2_bad_for64_pad", "gpt2_bad_for64_pad.gpt2", "gpt2", "err", bytes(b), error_match="trailing padding bits")
+
+        # Non-minimal FOR-64 bit width bw in sub-block 1 (m=1, bw=0 -> set bw=1 with 0 extra payload bytes! Still len=9!)
+        b = bytearray(g2_65_bytes)
+        b[512 + rel1 + 8] = 1  # sub-block 1 has m=1 key, so payload_bytes is still 0, but minimal bw is 0 != 1!
+        struct.pack_into("<I", b, dir_off + 24, crc32(bytes(b[512:sb0_end])))
+        repair_gpt2_dir_and_hdr(b)
+        add("gpt2_bad_for64_bw", "gpt2_bad_for64_bw.gpt2", "gpt2", "err", bytes(b), error_match="non-canonical FOR-64 bit width")
+
+        # Pyramid negative vectors derived from g2_pyr_131072.gpt2:
+        b = bytearray(g2_pyr_bytes); b[340] ^= 0xFF; repair_gpt2_hdr_crc(b)
+        add("gpt2_bad_pidx_crc", "gpt2_bad_pidx_crc.gpt2", "gpt2", "err", bytes(b), error_match="pyramid index CRC-32")
+
+        # Root tile z=0 cell for pyr_code
+        z0_cell = (pyr_code >> 48) & 0xFFFF
+        assert z0_cell >= 2 and z0_cell < 65534
+        # 1) Non-canonical LEB128 (trailing 0x00 on count or zrun token)
+        overlong_zrun = bytes([(z0_cell << 1 | 1) & 0x7F | 0x80, ((z0_cell << 1 | 1) >> 7) & 0x7F | 0x80, 0x00])
+        if ((z0_cell << 1 | 1) >> 7) == 0:
+            overlong_zrun = bytes([(z0_cell << 1 | 1) | 0x80, 0x00])
+        else:
+            # Make exact 1-byte overlong version of the canonical encoding: set continuation bit on last byte + append 0x00
+            canon = bytearray(encode_leb128((z0_cell << 1) | 1))
+            canon[-1] |= 0x80
+            canon.append(0x00)
+            overlong_zrun = bytes(canon)
+        bad_leb_blob = overlong_zrun + encode_leb128(131072 << 1) + encode_leb128(((65536 - z0_cell - 1) << 1) | 1)
+        add(
+            "gpt2_pyr_bad_leb128",
+            "gpt2_pyr_bad_leb128.gpt2",
+            "gpt2",
+            "err",
+            rewrite_pyramid_blob(g2_pyr_bytes, 0, bad_leb_blob),
+            error_match="non-canonical LEB128",
+        )
+
+        # 2) Adjacent zero-run tokens (split leading zrun into 1 + (z0_cell - 1))
+        adj_blob = (
+            encode_leb128((1 << 1) | 1)
+            + encode_leb128(((z0_cell - 1) << 1) | 1)
+            + encode_leb128(131072 << 1)
+            + encode_leb128(((65536 - z0_cell - 1) << 1) | 1)
+        )
+        add(
+            "gpt2_pyr_adj_zrun",
+            "gpt2_pyr_adj_zrun.gpt2",
+            "gpt2",
+            "err",
+            rewrite_pyramid_blob(g2_pyr_bytes, 0, adj_blob),
+            error_match="adjacent zero-run",
+        )
+
+        # 3) Overlapping pyramid blobs in pidx (point pidx[1] at pidx[0]'s offset + repair pidx_crc & hdr_crc)
+        b = bytearray(g2_pyr_bytes)
+        pidx_off_p = struct.unpack_from("<Q", b, 320)[0]
+        off0 = struct.unpack_from("<Q", b, pidx_off_p + 8)[0]
+        struct.pack_into("<Q", b, pidx_off_p + 32 + 8, off0)
+        repair_gpt2_pidx_and_hdr(b)
+        add("gpt2_pyr_overlap", "gpt2_pyr_overlap.gpt2", "gpt2", "err", bytes(b), error_match="gap or overlap")
+
+        # 4) Missing dense pyramid tile (remove z=24 entry from pidx and trim its leading blob from [pyr_off, dir_off))
+        b = bytearray(g2_pyr_bytes)
+        pyr_off_p, dir_off_p, pidx_off_p = struct.unpack_from("<QQQ", b, 304)
+        # z=24 is pidx[24] AND the VERY FIRST blob at pyr_off_p (zoom-descending layout)!
+        tk24, foff24, _, clen24, _ = struct.unpack_from("<QQQII", b, pidx_off_p + 24 * 32)
+        assert (tk24 >> 48) == 24 and foff24 == pyr_off_p
+        kept_pyr = bytes(b[pyr_off_p + clen24 : dir_off_p])
+        dir_b = bytes(b[dir_off_p:pidx_off_p])
+        new_pidx_b = bytearray()
+        for idx in range(24):
+            tk, foff, tpts, clen, bcrc = struct.unpack_from("<QQQII", b, pidx_off_p + idx * 32)
+            new_pidx_b.extend(struct.pack("<QQQII", tk, foff - clen24, tpts, clen, bcrc))
+        new_dir_off_p = pyr_off_p + len(kept_pyr)
+        new_pidx_off_p = new_dir_off_p + len(dir_b)
+        m_out = bytearray(b[:pyr_off_p]) + bytearray(kept_pyr) + bytearray(dir_b) + new_pidx_b
+        struct.pack_into("<Q", m_out, 288, 24)  # pidx_count = 24
+        struct.pack_into("<QQQ", m_out, 312, new_dir_off_p, new_pidx_off_p, len(m_out))
+        repair_gpt2_dir_and_hdr(m_out)
+        repair_gpt2_pidx_and_hdr(m_out)
+        add("gpt2_pyr_missing_tile", "gpt2_pyr_missing_tile.gpt2", "gpt2", "err", bytes(m_out), error_match="missing dense pyramid")
+
+        # ---- Wavelet Matrix negative vectors (derived from g2_wm_bytes) ----
+        wm_off = struct.unpack_from("<Q", g2_wm_bytes, 344)[0]
+        pidx_off_w = struct.unpack_from("<Q", g2_wm_bytes, 320)[0]
+        assert wm_off > pidx_off_w, "expected non-empty pre-WM alignment pad in 10-pt timed .gpt2"
+
+        b = bytearray(g2_wm_bytes); b[wm_off + 200] ^= 0x01
+        add("gpt2_bad_wm_crc", "gpt2_bad_wm_crc.gpt2", "gpt2", "err", bytes(b), error_match="WM chunk CRC-32")
+
+        b = bytearray(g2_wm_bytes); b[pidx_off_w] = 0xFF
+        add("gpt2_bad_wm_pad", "gpt2_bad_wm_pad.gpt2", "gpt2", "err", bytes(b), error_match="alignment padding before WM")
+
+        # Non-minimal wm_bits: bump wm_bits 4 -> 5, prepend one all-zero MSB level (1 line = 64 B), repair all CRCs!
+        b = bytearray(g2_wm_bytes)
+        whdr = bytearray(b[wm_off : wm_off + 192])
+        old_lines = bytes(b[wm_off + 192 : wm_off + 192 + 4 * 64])
+        old_crcs = list(struct.unpack_from("<4I", b, wm_off + 192 + 4 * 64))
+        old_ones = list(struct.unpack_from("<4H", b, wm_off + 192 + 4 * 64 + 16))
+        old_zeros = list(struct.unpack_from("<16Q", whdr, 64))
+        # New level 0 is all zeros (10 zeros, 0 ones, 1 line of 64 zero bytes)
+        new_zeros = [10] + old_zeros[:4] + [0] * 11
+        struct.pack_into("<16Q", whdr, 64, *new_zeros)
+        zero_line = b"\x00" * 64
+        new_lines = zero_line + old_lines
+        new_crcs = [crc32(zero_line)] + old_crcs
+        new_ones = [0] + old_ones
+        new_wm = bytes(whdr) + new_lines + struct.pack("<5I", *new_crcs) + struct.pack("<5H", *new_ones)
+        wm5 = bytearray(b[:wm_off]) + bytearray(new_wm)
+        struct.pack_into("<Q", wm5, 328, len(wm5))
+        struct.pack_into("<Q", wm5, 352, len(new_wm))
+        struct.pack_into("<I", wm5, 376, 5)  # non-minimal wm_bits=5 for max_bucket=8 (minimal is 4)
+        repair_gpt2_wm_meta_and_hdr(wm5)
+        add("gpt2_bad_wm_bits", "gpt2_bad_wm_bits.gpt2", "gpt2", "err", bytes(wm5), error_match="max_bucket/wm_bits inconsistent")
+
+        # Endpoint-presence violation: bump t_max by +60 and max_bucket 8 -> 9 (still minimal wm_bits=4), repair CRCs!
+        b = bytearray(g2_wm_bytes)
+        t_max = struct.unpack_from("<q", b, wm_off + 40)[0]
+        struct.pack_into("<q", b, wm_off + 40, t_max + 60)
+        struct.pack_into("<I", b, wm_off + 48, 9)
+        repair_gpt2_wm_meta_and_hdr(b)
+        add("gpt2_bad_wm_endpoint", "gpt2_bad_wm_endpoint.gpt2", "gpt2", "err", bytes(b), error_match="0 points in max_bucket")
+
+        # WM prefix1 discontinuity: corrupt line 0 prefix1 from 0 -> 1, repair chunk_crcs[0], wm_crc32, hdr_crc!
+        b = bytearray(g2_wm_bytes)
+        line0_off = wm_off + 192
+        struct.pack_into("<Q", b, line0_off, 1)
+        crcs_off = wm_off + 192 + 4 * 64
+        struct.pack_into("<I", b, crcs_off, crc32(bytes(b[line0_off : line0_off + 64])))
+        repair_gpt2_wm_meta_and_hdr(b)
+        add("gpt2_bad_wm_prefix", "gpt2_bad_wm_prefix.gpt2", "gpt2", "err", bytes(b), error_match="prefix1 discontinuity")
+
+    (OUT / "manifest.json").write_text(json.dumps({"cases": cases}, indent=2) + "\n", encoding="utf-8")
+    print(f"gen_golden_format: wrote {len(cases)} vectors to {OUT}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

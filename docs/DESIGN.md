@@ -426,65 +426,12 @@ flowchart TD
 
 ### 9.3 File formats
 
-**`.pts`** (output of `import`)
+The frozen, authoritative byte-level specification for `.pts` (untimed & timed `GPSTPTT\0`, plus `import --raw 16|24`), `.gpt` (v1), and `.gpt2` (v2, `FOR-64`, sparse Morton pyramid, and `GPSTWM1\0` Wavelet Matrix) — along with strict rejection rules, golden vectors (`tests/golden/format/`), and the independent stdlib Python reference decoder (`tools/format_ref.py`) — lives in **[`docs/FORMAT.md`](FORMAT.md)**.
 
-| Variant | Layout |
-|---|---|
-| Untimed (default) | Raw stream of little-endian `uint64` Z-order codes, unsorted, no header (`size = 8 × N ≡ 0 mod 8`) |
-| Timed (`--time-col C`, step 21) | 36-byte header (`magic = "GPSTPTT\0"`, `version = 1` u32, `rec_size = 16` u32, `count` u64, `crc32` u32 of bytes `0..23`, 8 zero reserved bytes), followed by `count` little-endian 16-byte `(uint64 code, int64 ts)` records (`size = 36 + 16 × N ≡ 4 mod 8`, disjoint from untimed `.pts`). A 0-row timed `.pts` builds a valid empty untimed `.gpt2` (`flags = 0`, no WM section) |
-
-**`.gpt`** (output of `build`, header finalized in step 3a; all numbers little-endian)
-
-| Offset | Field | Type | Meaning |
-|---|---|---|---|
-| 0 | magic | 8 bytes | `GPSTILE\0` |
-| 8 | version | uint32 | Format version: 1 |
-| 12 | header_size | uint32 | 256 |
-| 16 | count | uint64 | Number of points |
-| 24 | bounds | 4 × uint32 | Min x, min y, max x, max y (world units) of all points |
-| 40 | max_pixel_count | 25 × uint64 | Densest pixel at each zoom 0–24 (color scale). A pixel at zoom z is 1/256 of a tile side: the top 2(z + 8) bits of a code |
-| 240 | view box | 4 × uint32 | Where the map opens (ignores far-away junk and a few far trips): min x, min y, max x, max y after dropping `count / 20` points (rounded down) at each end of x and of y, widened to whole 65,536-unit buckets. 5 % rather than 1 %, so a few far trips (GeoLife's 1.3 % in North America) don't pull the opening view away from the data |
-| 256 | points | count × uint64 | Z-order codes, sorted ascending |
-
-With 0 points every stat is 0. A file whose size isn't 256 + 8 × count, whose label, version or header size differ, or whose stats no build could write (min > max, a densest pixel of 0 or above count, or growing with the zoom) is refused. Replace a `.gpt` that may be open only by renaming a new file over it, as `build` does: rewriting it in place can crash a program that has it mapped.
-
-**`.gpt2`** (v2 out-of-RAM compressed format, added step 20; all numbers little-endian, read via `pread()`, zero `mmap`)
-
-Section order (exact adjacency, with 0..63 zero alignment pad bytes only before an optional 64-byte-aligned Wavelet Matrix):
-`header (0..512)` → `superblocks (512..pyr_off)` → `pyramid blobs z=24..0 (pyr_off..dir_off)` → `directory (dir_off..pidx_off)` → `pyramid index (pidx_off..pidx_end)` → `[0..63 zero pad → Wavelet Matrix (wm_off..EOF)]`.
-
-| Offset | Field | Type | Meaning |
-|---|---|---|---|
-| 0 | magic | 8 bytes | `GPSTILE2` (distinct from v1 `GPSTILE\0`) |
-| 8 | version | uint32 | Format version: `2` (`0` = unfinished build placeholder) |
-| 12 | header_size | uint32 | `512` |
-| 16 | header_crc32 | uint32 | zlib CRC-32 of all 512 header bytes with bytes 16..19 zeroed |
-| 20 | flags | uint32 | Bit 0 (`GPT2_FLAG_WM_TIME = 1`): optional Wavelet-Matrix time index appended at `wm_off` (requires `N > 0`, `wm_bits ∈ [1,16]`, `t_step ≥ 1`); all other bits must be `0` |
-| 24 | count | uint64 | Number of points `N` |
-| 32 | bounds | 4 × uint32 | Min x, min y, max x, max y (same rules as v1) |
-| 48 | view box | 4 × uint32 | Opening view box (same 5% histogram rule as v1) |
-| 64 | max_pixel_count | 25 × uint64 | Densest pixel at each zoom 0–24 (same rules as v1) |
-| 264 | sb_keys | uint32 | Superblock capacity: `4096` |
-| 268 | sub_keys | uint32 | FOR sub-block capacity: `64` |
-| 272 | pyr_thresh | uint64 | Dense-tile pyramid threshold (default `131072`; reader accepts `4096..131072`) |
-| 280 | block_count | uint64 | Number of superblocks `B = N / 4096 + (N % 4096 != 0)` |
-| 288 | pidx_count | uint64 | Number of dense pyramid tiles `P` (`0` iff `N < pyr_thresh`) |
-| 296 | sb_off | uint64 | `512` |
-| 304 | pyr_off | uint64 | End of superblocks (`== block_offs[B]`), start of pyramid blobs |
-| 312 | dir_off | uint64 | End of pyramid blobs, start of directory |
-| 320 | pidx_off | uint64 | `dir_off + 20 × B + 8`, start of pyramid index |
-| 328 | file_size | uint64 | Total file size (must equal `fstat` size, `≤ INT64_MAX`) |
-| 336 | dir_crc32 | uint32 | zlib CRC-32 of directory `[dir_off, pidx_off)` |
-| 340 | pidx_crc32 | uint32 | zlib CRC-32 of pyramid index `[pidx_off, pidx_off + 32 × P)` |
-| 344 | wm_off … wm_bits | 36 bytes | Wavelet-Matrix fields (step 21): `wm_off` u64 (`== align64(pidx_off + 32 × P)`), `wm_bytes` u64, `t_epoch` i64 (`== t_min`), `t_step` u32, `wm_crc32` u32 (`crc32(wm_hdr192 \|\| chunk_crcs \|\| chunk_ones)`), `wm_bits` u32 (`1..16`); all `0` when flag bit 0 is clear |
-| 380 | reserved | 132 bytes | All `0` |
-
-- **Superblock `b`** (`n = min(4096, N - 4096b)` points, `nsb = ceil(n / 64)` sub-blocks): `nsb × uint16` little-endian `rel_offs` (offset from superblock start, `rel_offs[0] = 2 × nsb`), followed by `nsb` canonical FOR-64 sub-blocks (`uint64 base` + `uint8 bw ∈ [0,64]` + `ceil((m-1) × bw / 8)` LSB-first packed deltas, unused trailing bits `0`). Every superblock's CRC-32 is verified on `pread()`, along with canonical bounds, monotonic keys, and `first_keys[b]` agreement.
-- **Directory** (`20 × B + 8` wire bytes, explicit little-endian): `first_keys[B]` (`uint64`), `block_offs[B+1]` (`uint64`, `block_offs[0] = 512`, `block_offs[B] = pyr_off`), `block_crcs[B]` (`uint32`). For `N = 0`, `B = 0` and only the single `block_offs[0] = 512` sentinel is written.
-- **Sparse dense-tile pyramid**: Every tile at zoom `0..24` with `≥ pyr_thresh` points stores its 65,536 pixel counts in **Morton (Z) cell order** encoded as canonical LEB128 tokens (`even t = count << 1` for a non-zero cell, `odd t = (zero_run << 1) | 1` for a maximal zero run; `comp_len ∈ [1, 655360]`). Built bottom-up (`z = 24 → 0`) by 2×2 downsampling dense child blobs (`parent_cell = (quad << 14) | (child_cell >> 2)`) and binning each non-dense point once through a 1-slot superblock memo, with zero 512 KiB builder grid. At open, `pidx` is stream-validated (root, ordering, extents, CRC-32) before allocation and each entry's `tile_points` is bounded against `first_keys[]` (`min_guaranteed ≤ tile_points ≤ max_possible`, rejecting empty-sibling entries given a valid directory). On first use, each dense tile's exact count and any boundary superblock used to conclude emptiness are verified against the CRC-checked superblocks and cached in lock-free atomic bitsets, keeping steady-state dense renders to a single `pread()`.
-- **Pyramid index** (`32 × P` wire bytes, explicit little-endian, sorted by `tile_key` ascending): `tile_key` (`uint64 = (z << 48) | prefix`), `file_off` (`uint64`), `tile_points` (`uint64`), `comp_len` (`uint32`), `crc32` (`uint32`).
-- **Optional Wavelet Matrix** (step 21, when `flags & 1` and `N > 0`): appended at `wm_off = (pidx_off + 32 × P + 63) & ~63` (preceded by 0..63 verified zero pad bytes so every 64-byte `wm_line` is cache-line aligned on disk) to EOF. Layout: 192-byte header (`0..7` magic `"GPSTWM1\0"`, `8..11` `line_bits = 448` u32, `12..15` `chunk_lines = 64` u32, `16..23` `n` u64, `24..31` `lines_per_level = floor(N / 448) + 1` u64, `32..39` `t_min` i64 `== t_epoch` in `[IMPORT_TIME_MIN, IMPORT_TIME_MAX]`, `40..47` `t_max` i64, `48..51` `max_bucket` u32, `52..63` zero reserved, `64..191` `zeros[16]` u64), followed by `wm_bits × lines_per_level` 64-byte little-endian `wm_line`s (`uint64 prefix1` + `uint64 w[7]`, 448 bits per cache line), followed by `wm_bits × ceil(lines_per_level / 64)` per-4 KiB chunk `uint32` CRC-32s (`chunk_crcs`), followed by `wm_bits × ceil(lines_per_level / 64)` per-chunk `uint16` 1-bit popcount anchors (`chunk_ones`, covered with `hdr192` and `chunk_crcs` by `wm_crc32`). Built via fast in-RAM ping-pong when `4 × N` fits in the remaining budget of `min(--mem, input_bytes)` after `.gpt2` metadata, or a 4-handle O(1)-RAM streaming partitioner otherwise (both produce byte-identical output). Queried via pure `pread()` into 64-byte-aligned cursor buffers (zero `mmap`), ALWAYS verifying every freshly read 4 KiB chunk's CRC-32 and exact line-by-line `prefix1` continuity against `chunk_ones` (before checked-data cache admission), using level-synchronous empty-dropping batched BFS range counting (`wm_range_count_many`, `wm_range_count_total`, zero-copy `wm_range_count_partition`), `wm_select` (`O(wm_bits)` disk reads + `O(wm_bits × log(cpl))` in-RAM chunk binary search), two-phase coalesced timed `/count` (`wm_extracts == 0`), and whole-tile pyramid-prefix-sum timed rendering (adaptive Direct `1×1` vs `4×4 → 1×1`, zero per-tile quadrant threads, first-use pixel-cut proof on dense timed tiles; step 26).
-- **Corruption & I/O errors**: Any CRC-32 mismatch, non-canonical encoding, truncated read, or missing dense pyramid tile returns a hard error (CLI exit 1 with diagnostic; HTTP 500 before headers; mid-stream HTTP/1.1 chunked CSV aborts without emitting the terminating `0\r\n\r\n` chunk; HTTP/1.0 streams cannot signal mid-body truncation beyond closing the connection).
+Summary of formats:
+- **`.pts`** (output of `import`): untimed raw little-endian `uint64` Morton codes (`8 × N`), or timed 36-byte `"GPSTPTT\0"` header + `16 × N` `(uint64 code, int64 ts)` records (`36 + 16 × N ≡ 4 mod 8`).
+- **`.gpt`** (v1 legacy flat format, step 3a): 256-byte `"GPSTILE\0"` header + `N` sorted `uint64` Morton codes (memory-mapped, no block checksums).
+- **`.gpt2`** (v2 out-of-RAM compressed format, steps 20–21): 512-byte CRC-checked `"GPSTILE2"` header → `FOR-64` superblocks (per-block CRC-32) → sparse dense-tile pyramid (Morton LEB128) → directory → pyramid index → optional 64-byte-aligned `"GPSTWM1\0"` Wavelet Matrix (per-4 KiB chunk CRC-32 + `prefix1` continuity). Strictly read via `pread()` (zero `mmap`); any CRC mismatch, unknown flag/version, non-zero reserved byte, or non-canonical encoding fails closed.
 
 ### 9.4 Point encoding
 
