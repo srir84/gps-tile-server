@@ -202,7 +202,44 @@ Let `L = floor(N / 448) + 1` (`lines_per_level`) and `C = ceil(L / 64)` (`chunks
 
 ---
 
-## 5. Golden Conformance Vectors
+## 5. Numerical `.counts` Tile Wire Format (`GPSCNT1`)
+
+Served by `GET/HEAD /tiles/{id}/{z}/{x}/{y}.counts[?t0=&t1=&v=]` with `Content-Type: application/vnd.gpstiles.counts` and **no** `Content-Encoding` header (compression is internal to the format so HTTP proxies never strip or re-encode bytes). Exact byte length MUST equal `80 + body_len`.
+
+### 5.1 80-Byte Little-Endian Header
+
+| Offset | Size | Type | Field | Rule |
+|---:|---:|---|---|---|
+| 0 | 8 | bytes | `magic` | `"GPSCNT1\0"` (`47 50 53 43 4E 54 31 00`) |
+| 8 | 2 | `u16` | `header_size` | `80` |
+| 10 | 1 | `u8` | `cell_order` | `1` (16-bit Morton order: even bits `px`, odd bits `py`, `py = 0` north; identical to `.gpt2` pyramid) |
+| 11 | 1 | `u8` | `codec` | `0` = raw token stream, `1` = RFC 1950 zlib of token stream. **Deterministic rule:** `codec = (raw_len > 64) ? 1 : 0` |
+| 12 | 1 | `u8` | `z` | Tile zoom `0..24` |
+| 13 | 1 | `u8` | `flags` | Bit 0 (`HAS_TIME = 1`): time-filtered tile. All other bits MUST be `0` |
+| 14 | 2 | bytes | `reserved` | All `0x00` |
+| 16 | 4 | `u32` | `x` | Tile X coordinate (`< 2^z`) |
+| 20 | 4 | `u32` | `y` | Tile Y coordinate (`< 2^z`) |
+| 24 | 8 | `i64` | `t0` | Request `t0` echoed back when `flags & 1` (`t0 <= t1`); `0` when `!(flags & 1)` |
+| 32 | 8 | `i64` | `t1` | Request `t1` echoed back when `flags & 1` (`t0 <= t1`); `0` when `!(flags & 1)` |
+| 40 | 8 | `u64` | `points` | Exact sum of all `65,536` pixel counts (equals `X-Points`) |
+| 48 | 8 | `u64` | `max_cell` | Exact maximum single pixel count across all `65,536` cells |
+| 56 | 4 | `u32` | `raw_len` | Uncompressed token stream byte length (`3 <= raw_len <= 655360`) |
+| 60 | 4 | `u32` | `raw_crc32` | `crc32(0, raw_tokens, raw_len)` |
+| 64 | 4 | `u32` | `body_len` | Body length after header (`== raw_len` when `codec == 0`; `1 <= body_len <= 1,048,576` when `codec == 1`) |
+| 68 | 8 | bytes | `reserved` | All `0x00` |
+| 76 | 4 | `u32` | `header_crc32` | `crc32(0, hdr[0..76))` |
+
+### 5.2 Token Stream & Fail-Closed Rules
+- Uses the exact `.gpt2` pyramid token codec (§4.4): canonical unsigned LEB128 varints over all `65,536` Morton cells `c = 0..65535`:
+  - Even `t = count << 1` (`1 <= count <= 2^63 - 1`): emits 1 non-zero cell (`t == 0` forbidden).
+  - Odd `t = (zrun << 1) | 1` (`zrun >= 1`): emits a **maximal** zero run (adjacent odd tokens forbidden).
+- When `codec == 1`, the body MUST be a single complete RFC 1950 zlib stream with zero trailing bytes whose decompressed length equals `raw_len`.
+- Dataset color-scale maxima (`max_pixel_count[0..24]`) are intentionally omitted from `GPSCNT1` (published in `/api/datasets/{id}/tilejson.json`) so timed `.counts` tiles remain pure data.
+- Conformant readers MUST reject all violations listed above plus `N1–N10` golden vectors (`counts_n1..counts_n10`).
+
+---
+
+## 6. Golden Conformance Vectors
 
 Committed under [`tests/golden/format/`](../tests/golden/format/) with JSON expectations (`manifest.json`), verified independently by both:
 - `python3 -I -B tools/format_ref.py test tests/golden/format`

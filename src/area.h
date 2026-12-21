@@ -121,6 +121,11 @@ int area_hotspots_checked(const struct tilefile *tf, const struct area_box *box,
 int area_render_diff_png(const uint64_t counts_a[256 * 256], const uint64_t counts_b[256 * 256], uint64_t max_scale,
                          unsigned char **png_out, size_t *size_out);
 
+/* Exact 256x256 row-major pixel counts for a v1 .gpt tile (z <= 24, tx,ty < 2^z). Sets *points_out
+ * when non-NULL. Exposed so .counts tiles work uniformly for both v1 .gpt and v2 .gpt2 (step 33). */
+void area_v1_tile_counts(const struct tilefile *tf, unsigned z, uint32_t tx, uint32_t ty,
+                         uint64_t counts[256 * 256], uint64_t *points_out);
+
 /* Unchecked v1-compatible wrappers. */
 uint64_t area_count(const struct tilefile *tf, const struct area_box *box);
 uint64_t area_count_stats(const struct tilefile *tf, const struct area_box *box, struct area_stats *stats);

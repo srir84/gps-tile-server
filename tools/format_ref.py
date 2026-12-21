@@ -3,7 +3,7 @@
 (.pts untimed/timed, .gpt v1, and .gpt2 v2 including FOR-64, sparse pyramid, and GPSTWM1 WM).
 Compatible with Python 3.9+ (including macOS /usr/bin/python3).
 Usage:
-  python3 -I -B tools/format_ref.py verify FILE [--kind pts|pts_timed|pts_untimed|gpt|gpt2]
+  python3 -I -B tools/format_ref.py verify FILE [--kind pts|pts_timed|pts_untimed|gpt|gpt2|counts]
   python3 -I -B tools/format_ref.py test tests/golden/format
 """
 import json
@@ -18,8 +18,9 @@ PTS_TIMED_MAGIC = b"GPSTPTT\x00"
 GPT_V1_MAGIC = b"GPSTILE\x00"
 GPT2_MAGIC = b"GPSTILE2"
 WM_MAGIC = b"GPSTWM1\x00"
+COUNTS_MAGIC = b"GPSCNT1\x00"
 
-VALID_KINDS = ("auto", "pts", "pts_timed", "pts_untimed", "gpt", "gpt2")
+VALID_KINDS = ("auto", "pts", "pts_timed", "pts_untimed", "gpt", "gpt2", "counts")
 
 
 class FormatError(ValueError):
@@ -739,6 +740,91 @@ def decode_gpt2(data: bytes) -> dict:
     }
 
 
+def decode_counts(data: bytes) -> dict:
+    if len(data) < 80:
+        raise FormatError("GPSCNT1 shorter than 80-byte header")
+    if data[:8] != COUNTS_MAGIC:
+        raise FormatError("bad GPSCNT1 magic")
+    hdr_sz = struct.unpack_from("<H", data, 8)[0]
+    if hdr_sz != 80:
+        raise FormatError(f"bad GPSCNT1 header_size {hdr_sz}")
+    stored_hcrc = struct.unpack_from("<I", data, 76)[0]
+    if stored_hcrc != u32_crc(data[:76]):
+        raise FormatError("GPSCNT1 header CRC-32 mismatch")
+    cell_order, codec, z, flags = data[10], data[11], data[12], data[13]
+    if cell_order != 1:
+        raise FormatError(f"unsupported GPSCNT1 cell_order {cell_order}")
+    if codec not in (0, 1):
+        raise FormatError(f"unsupported GPSCNT1 codec {codec}")
+    if z > 24:
+        raise FormatError(f"invalid GPSCNT1 zoom {z}")
+    if (flags & ~1) != 0:
+        raise FormatError(f"unknown GPSCNT1 flag bits {flags:#x}")
+    if data[14:16] != b"\x00\x00" or data[68:76] != b"\x00" * 8:
+        raise FormatError("non-zero reserved bytes in GPSCNT1 header")
+    x, y, t0, t1, points, max_cell, raw_len, raw_crc, body_len = struct.unpack_from("<IIqqQQIII", data, 16)
+    if (x >> z) != 0 or (y >> z) != 0:
+        raise FormatError("GPSCNT1 x/y out of bounds for zoom")
+    if (flags & 1) == 0:
+        if t0 != 0 or t1 != 0:
+            raise FormatError("non-zero t0/t1 on untimed GPSCNT1 tile")
+    elif t0 > t1:
+        raise FormatError("GPSCNT1 t0 > t1")
+    if len(data) != 80 + body_len:
+        raise FormatError("GPSCNT1 file length != 80 + body_len")
+    if not (3 <= raw_len <= 655360):
+        raise FormatError(f"GPSCNT1 raw_len {raw_len} out of bounds")
+    want_codec = 1 if raw_len > 64 else 0
+    if codec != want_codec:
+        raise FormatError(f"GPSCNT1 non-deterministic codec {codec} for raw_len={raw_len} (want {want_codec})")
+
+    body = data[80:]
+    if codec == 0:
+        if body_len != raw_len:
+            raise FormatError("GPSCNT1 codec=0 body_len != raw_len")
+        raw = body
+    else:
+        if body_len == 0 or body_len > 1048576:
+            raise FormatError("GPSCNT1 zlib body_len out of bounds")
+        dobj = zlib.decompressobj()
+        try:
+            raw = dobj.decompress(body, raw_len + 1)
+        except zlib.error as exc:
+            raise FormatError(f"GPSCNT1 corrupt zlib stream: {exc}") from exc
+        if dobj.unconsumed_tail or len(raw) > raw_len:
+            raise FormatError(f"GPSCNT1 inflated length exceeds raw_len ({raw_len})")
+        if not dobj.eof:
+            raise FormatError("GPSCNT1 truncated zlib stream")
+        if dobj.unused_data:
+            raise FormatError("GPSCNT1 trailing bytes after zlib stream")
+        if len(raw) != raw_len:
+            raise FormatError(f"GPSCNT1 inflated length {len(raw)} != raw_len {raw_len}")
+
+    if u32_crc(raw) != raw_crc:
+        raise FormatError("GPSCNT1 raw_crc32 mismatch")
+
+    nz = decode_pyramid_blob(raw, points, 0x7FFFFFFFFFFFFFFF)
+    actual_max = max(nz.values()) if nz else 0
+    if actual_max != max_cell:
+        raise FormatError(f"GPSCNT1 max_cell mismatch (hdr={max_cell}, actual={actual_max})")
+
+    return {
+        "format": "counts",
+        "z": z,
+        "x": x,
+        "y": y,
+        "flags": flags,
+        "codec": codec,
+        "t0": t0,
+        "t1": t1,
+        "count": points,
+        "max_cell": max_cell,
+        "raw_len": raw_len,
+        "body_len": body_len,
+        "nz_morton": nz,
+    }
+
+
 def decode_auto(data: bytes, kind: str = "auto", filename: str = "") -> dict:
     if kind not in VALID_KINDS:
         raise FormatError(f"unknown --kind {kind!r} (expected one of {', '.join(VALID_KINDS)})")
@@ -748,6 +834,8 @@ def decode_auto(data: bytes, kind: str = "auto", filename: str = "") -> dict:
         return decode_gpt_v1(data)
     if kind == "gpt2":
         return decode_gpt2(data)
+    if kind == "counts":
+        return decode_counts(data)
     # Fail-closed auto-dispatch: honor filename suffix if present, else require recognized magic.
     low = filename.lower()
     if low.endswith(".gpt2"):
@@ -756,12 +844,16 @@ def decode_auto(data: bytes, kind: str = "auto", filename: str = "") -> dict:
         return decode_gpt_v1(data)
     if low.endswith(".pts"):
         return decode_pts(data, force_kind="pts")
+    if low.endswith(".counts"):
+        return decode_counts(data)
     if data[:8] == GPT2_MAGIC:
         return decode_gpt2(data)
     if data[:8] == GPT_V1_MAGIC:
         return decode_gpt_v1(data)
     if data[:8] == PTS_TIMED_MAGIC:
         return decode_pts(data, force_kind="pts")
+    if data[:8] == COUNTS_MAGIC:
+        return decode_counts(data)
     raise FormatError("unrecognized file magic/extension (pass explicit --kind)")
 
 
@@ -787,6 +879,16 @@ def run_golden_suite(golden_dir: pathlib.Path) -> int:
                 assert res["times"] == case["times"], (case["name"], "times mismatch")
             if "buckets" in case:
                 assert res["wm"] is not None and res["wm"]["buckets"] == case["buckets"], (case["name"], "wm buckets mismatch")
+            if "max_cell" in case:
+                assert res["max_cell"] == case["max_cell"], (case["name"], res["max_cell"], case["max_cell"])
+            if "codec" in case:
+                assert res["codec"] == case["codec"], (case["name"], res["codec"], case["codec"])
+            for fk in ("z", "x", "y", "t0", "t1"):
+                if fk in case:
+                    assert res[fk] == case[fk], (case["name"], fk, res[fk], case[fk])
+            if "nz_sample" in case:
+                for k_str, v in case["nz_sample"].items():
+                    assert res["nz_morton"].get(int(k_str), 0) == v, (case["name"], k_str, v)
             passed += 1
         else:
             want_sub = case.get("error_match", "")
@@ -810,7 +912,7 @@ def main(argv) -> int:
         kind = "auto"
         if len(argv) == 5:
             if argv[3] != "--kind" or argv[4] not in VALID_KINDS or argv[4] == "auto":
-                sys.stderr.write("usage: format_ref.py verify FILE [--kind pts|pts_timed|pts_untimed|gpt|gpt2]\n")
+                sys.stderr.write("usage: format_ref.py verify FILE [--kind pts|pts_timed|pts_untimed|gpt|gpt2|counts]\n")
                 return 2
             kind = argv[4]
         fp = pathlib.Path(argv[2])

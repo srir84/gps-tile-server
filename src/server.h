@@ -52,6 +52,10 @@ int server_render_fingerprint_with(const char *version, const char *src_hash, ui
 /* Computes a deterministic pre-render strong quoted 128-bit ETag for one .gpt2 tile request from the dataset
  * identity/content fingerprint, startup render fingerprint, and canonical tile/time/max parameters (Steps 27-28).
  * When has_max == 0, produces identical bytes to Step 27's server_tile_etag(). */
+void server_tile_etag_fmt(const char *dataset_id, uint64_t fp1, uint64_t fp2, uint64_t render_fp1, uint64_t render_fp2,
+                          unsigned tile_fmt, unsigned zoom, uint32_t x, uint32_t y, int has_time, int64_t t0,
+                          int64_t t1, int has_max, uint64_t max_scale, char out[SERVER_ETAG_SIZE], uint64_t *h1_out,
+                          uint64_t *h2_out);
 void server_tile_etag_ex(const char *dataset_id, uint64_t fp1, uint64_t fp2, uint64_t render_fp1, uint64_t render_fp2,
                          unsigned zoom, uint32_t x, uint32_t y, int has_time, int64_t t0, int64_t t1, int has_max,
                          uint64_t max_scale, char out[SERVER_ETAG_SIZE], uint64_t *h1_out, uint64_t *h2_out);
@@ -74,6 +78,9 @@ int server_tile_should_downgrade(int v_match, int status, uint64_t dispatch_gen,
  * length written into `out[0..cap)`, or 0 on invalid arguments or insufficient buffer capacity. */
 size_t server_tile_downgrade_headers(int status, const char *date, const char *conn_hdr, uint64_t tile_points,
                                      size_t tile_size, const char *etag, char *out, size_t cap);
+size_t server_tile_downgrade_headers_ct(int status, const char *ctype, const char *date, const char *conn_hdr,
+                                        uint64_t tile_points, size_t tile_size, const char *etag, char *out,
+                                        size_t cap);
 
 /* Pure token-bucket slow-export rate-floor helper (Step 27): deducts `elapsed_ms`, refills from `bytes_sent`
  * at `min_bps` bytes/sec (carrying fractional byte-milliseconds in `*rem_bms` when non-NULL so small partial
@@ -103,7 +110,8 @@ enum route_kind {
     ROUTE_FILE,      /* GET / (the map page) or one of its files (www/) */
     ROUTE_DATASETS,  /* GET /api/datasets */
     ROUTE_DATASET,   /* GET /api/datasets/{id} */
-    ROUTE_TILE,      /* GET /tiles/{id}/{z}/{x}/{y}.png[?t0=&t1=[&t0b=&t1b=]&max=&v=] */
+    ROUTE_TILEJSON,  /* GET /api/datasets/{id}/tilejson.json (TileJSON 3.0.0, reactor-inline) */
+    ROUTE_TILE,      /* GET /tiles/{id}/{z}/{x}/{y}.{png|counts}[?t0=&t1=[&t0b=&t1b=]&max=&v=] */
     ROUTE_COUNT,     /* GET /api/datasets/{id}/count?bbox=w,s,e,n[&t0=&t1=] */
     ROUTE_HISTOGRAM, /* GET /api/datasets/{id}/histogram?bbox=w,s,e,n&bins=64|128|256 */
     ROUTE_HOTSPOTS,  /* GET /api/datasets/{id}/hotspots[?bbox=w,s,e,n][&t0=&t1=][&t0b=&t1b=][&k=1..8][&v=] */
@@ -119,6 +127,7 @@ struct route {
     enum route_kind kind;
     const struct dataset *dataset; /* ROUTE_DATASET, ROUTE_TILE, ROUTE_COUNT, ROUTE_HISTOGRAM, ROUTE_HOTSPOTS, ROUTE_EXPORT */
     unsigned zoom;                 /* ROUTE_TILE */
+    uint8_t tile_fmt;              /* ROUTE_TILE: 0 = .png, 1 = .counts (GPSCNT1) */
     uint32_t x, y;
     const char *message;         /* why, for the error kinds */
     const struct www_file *file; /* ROUTE_FILE */
@@ -169,6 +178,8 @@ struct server_head_decision {
     size_t head_len;       /* bytes consumed (preserves buf[head_len..used) pipelined suffix) */
     size_t headers_off;
     size_t headers_len;
+    size_t host_off;       /* validated Host header slice inside buf (0 when absent in HTTP/1.0) */
+    size_t host_len;
     struct route route;
 };
 
@@ -188,7 +199,11 @@ struct server_opts {
     const char *const *allow_hosts; /* optional extra allowed Host header hostnames (up to 16) */
     size_t allow_host_count;
     int public_cache;               /* 1 when --public-cache switches versioned (?v=) tiles to public */
+    const char *frame_origin;       /* optional --allow-frame-origin ORIGIN for CSP frame-ancestors */
 };
+
+/* 1 if `s` is a safe http(s)://host[:port] origin for CSP frame-ancestors (no path/query/whitespace/semicolons). */
+int server_valid_frame_origin(const char *s);
 
 /* Prepares one compiled-in www/ asset for serving: inflates zlib payloads (zsize > 0), returns
  * uncompressed payloads directly (zsize == 0, *owned_out = NULL), and verifies that the root map

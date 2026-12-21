@@ -43,7 +43,7 @@ ALL_CFLAGS  = $(WARN) $(MODE_FLAGS) -ffunction-sections -fdata-sections -D_FILE_
 SRC      := $(wildcard src/*.c)
 LIB_SRC  := $(filter-out src/main.c,$(SRC))
 UNIT_SRC := $(wildcard tests/unit/*.c) tests/check.c
-FUZZ_SRC := tests/fuzz/fuzz_for64.c tests/fuzz/fuzz_gpt2.c tests/fuzz/fuzz_wm.c tests/fuzz/fuzz_http.c tests/fuzz/fuzz_import.c
+FUZZ_SRC := tests/fuzz/fuzz_for64.c tests/fuzz/fuzz_gpt2.c tests/fuzz/fuzz_wm.c tests/fuzz/fuzz_http.c tests/fuzz/fuzz_import.c tests/fuzz/fuzz_counts.c
 
 # The map page and Leaflet, compiled into the program (src/www.h, tools/embed.sh).
 WWW      := www/index.html www/app.css www/app.js www/leaflet/leaflet.css www/leaflet/leaflet.js

@@ -31,6 +31,7 @@ static const struct target_entry TARGETS[] = {
     {"wm", fuzz_wm_one},
     {"http", fuzz_http_one},
     {"import", fuzz_import_one},
+    {"counts", fuzz_counts_one},
 };
 
 static int cmp_str(const void *a, const void *b)
@@ -423,15 +424,16 @@ int main(int argc, char **argv)
             return 1;
         total += ran;
     }
-    if (fuzz_gpt2_verified_hits() < 3u || fuzz_wm_open_hits() < 3u || fuzz_http_ok_hits() < 3u) {
+    if (fuzz_gpt2_verified_hits() < 3u || fuzz_wm_open_hits() < 3u || fuzz_http_ok_hits() < 3u ||
+        fuzz_counts_ok_hits() < 3u) {
         fprintf(stderr,
                 "fuzz-replay: vacuous corpus (gpt2_verified=%" PRIu64 " wm_open=%" PRIu64 " http_ok=%" PRIu64
-                ", need >= 3 each)\n",
-                fuzz_gpt2_verified_hits(), fuzz_wm_open_hits(), fuzz_http_ok_hits());
+                " counts_ok=%" PRIu64 ", need >= 3 each)\n",
+                fuzz_gpt2_verified_hits(), fuzz_wm_open_hits(), fuzz_http_ok_hits(), fuzz_counts_ok_hits());
         return 1;
     }
-    printf("fuzz-replay %zu inputs across 5 targets passed (gpt2_verified=%" PRIu64 " wm_open=%" PRIu64
-           " http_ok=%" PRIu64 ")\n",
-           total, fuzz_gpt2_verified_hits(), fuzz_wm_open_hits(), fuzz_http_ok_hits());
+    printf("fuzz-replay %zu inputs across 6 targets passed (gpt2_verified=%" PRIu64 " wm_open=%" PRIu64
+           " http_ok=%" PRIu64 " counts_ok=%" PRIu64 ")\n",
+           total, fuzz_gpt2_verified_hits(), fuzz_wm_open_hits(), fuzz_http_ok_hits(), fuzz_counts_ok_hits());
     return 0;
 }

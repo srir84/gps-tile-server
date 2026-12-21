@@ -449,6 +449,122 @@ def main() -> int:
         repair_gpt2_wm_meta_and_hdr(b)
         add("gpt2_bad_wm_prefix", "gpt2_bad_wm_prefix.gpt2", "gpt2", "err", bytes(b), error_match="prefix1 discontinuity")
 
+        # ---- 5. Numerical .counts tiles (GPSCNT1: 6 positive C1-C6 + 10 negative N1-N10) ----
+        def pack_counts(z, x, y, flags, t0, t1, points, max_cell, raw_tokens, codec=None, body=None,
+                        raw_crc_ov=None, raw_len_ov=None, res14=b"\x00\x00", res68=b"\x00" * 8, bad_hcrc=False):
+            rlen = len(raw_tokens) if raw_len_ov is None else raw_len_ov
+            rcrc = crc32(raw_tokens) if raw_crc_ov is None else raw_crc_ov
+            if codec is None:
+                codec = 1 if rlen > 64 else 0
+            if body is None:
+                body = zlib.compress(raw_tokens, 6) if codec == 1 else raw_tokens
+            hdr = bytearray(80)
+            hdr[0:8] = b"GPSCNT1\x00"
+            struct.pack_into("<HBBBB", hdr, 8, 80, 1, codec, z, flags)
+            hdr[14:16] = res14
+            struct.pack_into("<IIqqQQIII", hdr, 16, x, y, t0, t1, points, max_cell, rlen, rcrc, len(body))
+            hdr[68:76] = res68
+            hcrc = crc32(bytes(hdr[:76]))
+            if bad_hcrc:
+                hcrc ^= 0xFFFFFFFF
+            struct.pack_into("<I", hdr, 76, hcrc)
+            return bytes(hdr) + body
+
+        # C1: empty tile -> tokens = 81 80 08 ((65536 << 1) | 1), codec=0
+        t_c1 = encode_leb128((65536 << 1) | 1)
+        assert t_c1 == bytes([0x81, 0x80, 0x08])
+        add("counts_c1_empty", "counts_c1_empty.counts", "counts", "ok",
+            pack_counts(0, 0, 0, 0, 0, 0, 0, 0, t_c1), format="counts",
+            z=0, x=0, y=0, t0=0, t1=0, count=0, max_cell=0, codec=0)
+
+        # C2: count 1 at Morton cell 0 -> 02 ff ff 07, codec=0
+        t_c2 = encode_leb128(1 << 1) + encode_leb128((65535 << 1) | 1)
+        assert t_c2 == bytes([0x02, 0xFF, 0xFF, 0x07])
+        add("counts_c2_cell0", "counts_c2_cell0.counts", "counts", "ok",
+            pack_counts(4, 3, 5, 0, 0, 0, 1, 1, t_c2), format="counts",
+            z=4, x=3, y=5, t0=0, t1=0, count=1, max_cell=1, codec=0, nz_sample={"0": 1, "1": 0})
+
+        # C3: count 1 at Morton cell 65535 -> ff ff 07 02, codec=0
+        t_c3 = encode_leb128((65535 << 1) | 1) + encode_leb128(1 << 1)
+        assert t_c3 == bytes([0xFF, 0xFF, 0x07, 0x02])
+        add("counts_c3_cell65535", "counts_c3_cell65535.counts", "counts", "ok",
+            pack_counts(4, 15, 15, 0, 0, 0, 1, 1, t_c3), format="counts",
+            z=4, x=15, y=15, t0=0, t1=0, count=1, max_cell=1, codec=0, nz_sample={"65535": 1, "0": 0})
+
+        # C4: count 2^62 at Morton cell 0 (10-byte LEB128 = 80*9 + 01), codec=0
+        v_c4 = 1 << 62
+        t_c4 = encode_leb128(v_c4 << 1) + encode_leb128((65535 << 1) | 1)
+        assert len(encode_leb128(v_c4 << 1)) == 10
+        add("counts_c4_2p62", "counts_c4_2p62.counts", "counts", "ok",
+            pack_counts(0, 0, 0, 0, 0, 0, v_c4, v_c4, t_c4), format="counts",
+            z=0, x=0, y=0, t0=0, t1=0, count=v_c4, max_cell=v_c4, codec=0, nz_sample={"0": v_c4})
+
+        # C5: checkerboard / dense pattern (raw_len > 64 -> codec=1 zlib)
+        c5_tok = bytearray()
+        c5_pts = 0
+        for idx in range(64):
+            val = idx + 1
+            c5_tok += encode_leb128(val << 1)
+            if idx < 63:
+                c5_tok += encode_leb128((1 << 1) | 1)  # 1 zero between each count
+            c5_pts += val
+        c5_tok += encode_leb128(((65536 - 127) << 1) | 1)
+        assert len(c5_tok) > 64
+        add("counts_c5_checkerboard_zlib", "counts_c5_checkerboard_zlib.counts", "counts", "ok",
+            pack_counts(8, 100, 120, 0, 0, 0, c5_pts, 64, bytes(c5_tok)), format="counts",
+            z=8, x=100, y=120, t0=0, t1=0, count=c5_pts, max_cell=64, codec=1,
+            nz_sample={"0": 1, "1": 0, "2": 2, "4": 3, "126": 64, "127": 0})
+
+        # C6: timed tile with pre-1970 t0 and positive t1 echo, codec=1
+        add("counts_c6_timed", "counts_c6_timed.counts", "counts", "ok",
+            pack_counts(12, 1205, 1539, 1, -2208574800, 1704067200, c5_pts, 64, bytes(c5_tok)), format="counts",
+            z=12, x=1205, y=1539, t0=-2208574800, t1=1704067200, count=c5_pts, max_cell=64, codec=1,
+            nz_sample={"0": 1, "2": 2, "126": 64, "127": 0})
+
+        # N1-N10: single-defect negative GPSCNT1 vectors (outer CRCs repaired to reach exact target check!)
+        n1_tok = encode_leb128((1 << 1) | 1) + encode_leb128((65535 << 1) | 1)
+        add("counts_n1_adj_zrun", "counts_n1_adj_zrun.counts", "counts", "err",
+            pack_counts(0, 0, 0, 0, 0, 0, 0, 0, n1_tok), error_match="adjacent zero-run")
+
+        n2_tok = b"\x00" + encode_leb128((65536 << 1) | 1)
+        add("counts_n2_zero_tok", "counts_n2_zero_tok.counts", "counts", "err",
+            pack_counts(0, 0, 0, 0, 0, 0, 0, 0, n2_tok), error_match="forbidden zero token")
+
+        n3_tok = encode_leb128((65535 << 1) | 1)
+        add("counts_n3_short_cells", "counts_n3_short_cells.counts", "counts", "err",
+            pack_counts(0, 0, 0, 0, 0, 0, 0, 0, n3_tok), error_match="cell/point mismatch")
+
+        n4_tok = bytes([0x82, 0x00]) + encode_leb128((65535 << 1) | 1)  # overlong LEB128 for 2
+        add("counts_n4_overlong_leb", "counts_n4_overlong_leb.counts", "counts", "err",
+            pack_counts(0, 0, 0, 0, 0, 0, 1, 1, n4_tok), error_match="non-canonical LEB128")
+
+        add("counts_n5_bad_raw_crc", "counts_n5_bad_raw_crc.counts", "counts", "err",
+            pack_counts(0, 0, 0, 0, 0, 0, 0, 0, t_c1, raw_crc_ov=crc32(t_c1) ^ 1), error_match="raw_crc32 mismatch")
+
+        add("counts_n6_bad_hdr_crc", "counts_n6_bad_hdr_crc.counts", "counts", "err",
+            pack_counts(0, 0, 0, 0, 0, 0, 0, 0, t_c1, bad_hcrc=True), error_match="header CRC-32 mismatch")
+
+        # N7: codec=1 zlib body inflates to len(c5_tok) + 1 != raw_len
+        n7_body = zlib.compress(bytes(c5_tok) + b"\x00", 6)
+        add("counts_n7_bad_inflate_len", "counts_n7_bad_inflate_len.counts", "counts", "err",
+            pack_counts(8, 100, 120, 0, 0, 0, c5_pts, 64, bytes(c5_tok), codec=1, body=n7_body),
+            error_match="inflated length")
+
+        # N8: codec=1 valid zlib body + 1 trailing junk byte
+        n8_body = zlib.compress(bytes(c5_tok), 6) + b"\xFF"
+        add("counts_n8_trailing_bytes", "counts_n8_trailing_bytes.counts", "counts", "err",
+            pack_counts(8, 100, 120, 0, 0, 0, c5_pts, 64, bytes(c5_tok), codec=1, body=n8_body),
+            error_match="trailing bytes")
+
+        # N9: non-zero reserved byte [14]
+        add("counts_n9_bad_reserved", "counts_n9_bad_reserved.counts", "counts", "err",
+            pack_counts(0, 0, 0, 0, 0, 0, 0, 0, t_c1, res14=b"\x01\x00"), error_match="reserved")
+
+        # N10: codec=0 with raw_len > 64 (violates deterministic codec rule!)
+        add("counts_n10_wrong_codec", "counts_n10_wrong_codec.counts", "counts", "err",
+            pack_counts(8, 100, 120, 0, 0, 0, c5_pts, 64, bytes(c5_tok), codec=0, body=bytes(c5_tok)),
+            error_match="non-deterministic codec")
+
     (OUT / "manifest.json").write_text(json.dumps({"cases": cases}, indent=2) + "\n", encoding="utf-8")
     print(f"gen_golden_format: wrote {len(cases)} vectors to {OUT}")
     return 0

@@ -11,9 +11,11 @@ int fuzz_gpt2_one(const uint8_t *data, size_t size);
 int fuzz_wm_one(const uint8_t *data, size_t size);
 int fuzz_http_one(const uint8_t *data, size_t size);
 int fuzz_import_one(const uint8_t *data, size_t size);
+int fuzz_counts_one(const uint8_t *data, size_t size);
 
 uint64_t fuzz_gpt2_verified_hits(void);
 uint64_t fuzz_wm_open_hits(void);
 uint64_t fuzz_http_ok_hits(void);
+uint64_t fuzz_counts_ok_hits(void);
 
 #endif /* FUZZ_TARGETS_H */

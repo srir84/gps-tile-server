@@ -423,6 +423,191 @@
       "kind": "gpt2",
       "expect": "err",
       "error_match": "prefix1 discontinuity"
+    },
+    {
+      "name": "counts_c1_empty",
+      "file": "counts_c1_empty.counts",
+      "kind": "counts",
+      "expect": "ok",
+      "format": "counts",
+      "z": 0,
+      "x": 0,
+      "y": 0,
+      "t0": 0,
+      "t1": 0,
+      "count": 0,
+      "max_cell": 0,
+      "codec": 0
+    },
+    {
+      "name": "counts_c2_cell0",
+      "file": "counts_c2_cell0.counts",
+      "kind": "counts",
+      "expect": "ok",
+      "format": "counts",
+      "z": 4,
+      "x": 3,
+      "y": 5,
+      "t0": 0,
+      "t1": 0,
+      "count": 1,
+      "max_cell": 1,
+      "codec": 0,
+      "nz_sample": {
+        "0": 1,
+        "1": 0
+      }
+    },
+    {
+      "name": "counts_c3_cell65535",
+      "file": "counts_c3_cell65535.counts",
+      "kind": "counts",
+      "expect": "ok",
+      "format": "counts",
+      "z": 4,
+      "x": 15,
+      "y": 15,
+      "t0": 0,
+      "t1": 0,
+      "count": 1,
+      "max_cell": 1,
+      "codec": 0,
+      "nz_sample": {
+        "65535": 1,
+        "0": 0
+      }
+    },
+    {
+      "name": "counts_c4_2p62",
+      "file": "counts_c4_2p62.counts",
+      "kind": "counts",
+      "expect": "ok",
+      "format": "counts",
+      "z": 0,
+      "x": 0,
+      "y": 0,
+      "t0": 0,
+      "t1": 0,
+      "count": 4611686018427387904,
+      "max_cell": 4611686018427387904,
+      "codec": 0,
+      "nz_sample": {
+        "0": 4611686018427387904
+      }
+    },
+    {
+      "name": "counts_c5_checkerboard_zlib",
+      "file": "counts_c5_checkerboard_zlib.counts",
+      "kind": "counts",
+      "expect": "ok",
+      "format": "counts",
+      "z": 8,
+      "x": 100,
+      "y": 120,
+      "t0": 0,
+      "t1": 0,
+      "count": 2080,
+      "max_cell": 64,
+      "codec": 1,
+      "nz_sample": {
+        "0": 1,
+        "1": 0,
+        "2": 2,
+        "4": 3,
+        "126": 64,
+        "127": 0
+      }
+    },
+    {
+      "name": "counts_c6_timed",
+      "file": "counts_c6_timed.counts",
+      "kind": "counts",
+      "expect": "ok",
+      "format": "counts",
+      "z": 12,
+      "x": 1205,
+      "y": 1539,
+      "t0": -2208574800,
+      "t1": 1704067200,
+      "count": 2080,
+      "max_cell": 64,
+      "codec": 1,
+      "nz_sample": {
+        "0": 1,
+        "2": 2,
+        "126": 64,
+        "127": 0
+      }
+    },
+    {
+      "name": "counts_n1_adj_zrun",
+      "file": "counts_n1_adj_zrun.counts",
+      "kind": "counts",
+      "expect": "err",
+      "error_match": "adjacent zero-run"
+    },
+    {
+      "name": "counts_n2_zero_tok",
+      "file": "counts_n2_zero_tok.counts",
+      "kind": "counts",
+      "expect": "err",
+      "error_match": "forbidden zero token"
+    },
+    {
+      "name": "counts_n3_short_cells",
+      "file": "counts_n3_short_cells.counts",
+      "kind": "counts",
+      "expect": "err",
+      "error_match": "cell/point mismatch"
+    },
+    {
+      "name": "counts_n4_overlong_leb",
+      "file": "counts_n4_overlong_leb.counts",
+      "kind": "counts",
+      "expect": "err",
+      "error_match": "non-canonical LEB128"
+    },
+    {
+      "name": "counts_n5_bad_raw_crc",
+      "file": "counts_n5_bad_raw_crc.counts",
+      "kind": "counts",
+      "expect": "err",
+      "error_match": "raw_crc32 mismatch"
+    },
+    {
+      "name": "counts_n6_bad_hdr_crc",
+      "file": "counts_n6_bad_hdr_crc.counts",
+      "kind": "counts",
+      "expect": "err",
+      "error_match": "header CRC-32 mismatch"
+    },
+    {
+      "name": "counts_n7_bad_inflate_len",
+      "file": "counts_n7_bad_inflate_len.counts",
+      "kind": "counts",
+      "expect": "err",
+      "error_match": "inflated length"
+    },
+    {
+      "name": "counts_n8_trailing_bytes",
+      "file": "counts_n8_trailing_bytes.counts",
+      "kind": "counts",
+      "expect": "err",
+      "error_match": "trailing bytes"
+    },
+    {
+      "name": "counts_n9_bad_reserved",
+      "file": "counts_n9_bad_reserved.counts",
+      "kind": "counts",
+      "expect": "err",
+      "error_match": "reserved"
+    },
+    {
+      "name": "counts_n10_wrong_codec",
+      "file": "counts_n10_wrong_codec.counts",
+      "kind": "counts",
+      "expect": "err",
+      "error_match": "non-deterministic codec"
     }
   ]
 }

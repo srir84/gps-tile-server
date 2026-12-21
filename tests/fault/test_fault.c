@@ -19,6 +19,7 @@
 #include "area.h"
 #include "build.h"
 #include "cache.h"
+#include "countswire.h"
 #include "fault_inject.h"
 #include "geo.h"
 #include "gpt2.h"
@@ -1202,6 +1203,90 @@ static void sweep_raw_import(void)
     sweep_raw_import_width(24u);
 }
 
+/* ---- 8. GPSCNT1 counts wire encoder/decoder OOM sweeps (codec=0 raw & codec=1 zlib) ---- */
+
+static void sweep_counts_wire(void)
+{
+    uint64_t *grid = calloc(COUNTSWIRE_PIXELS, sizeof *grid);
+    uint64_t *dec = calloc(COUNTSWIRE_PIXELS, sizeof *dec);
+    if (grid == NULL || dec == NULL)
+        failf("counts_wire", 0, 0, "host calloc failed");
+
+    for (int mode = 0; mode < 2; mode++) {
+        memset(grid, 0, COUNTSWIRE_PIXELS * sizeof *grid);
+        if (mode == 0) {
+            grid[0] = 5u;
+            grid[255u * 256u + 255u] = 9u; /* raw_len <= 64 -> codec=0 */
+        } else {
+            for (size_t i = 0u; i < 400u; i++)
+                grid[i * 17u] = (uint64_t)(i + 1u); /* raw_len > 64 -> codec=1 zlib */
+        }
+        unsigned char *ref = NULL;
+        size_t ref_len = 0u;
+        fi_reset_all();
+        if (counts_wire_encode(grid, 6u, 10u, 20u, mode, mode ? 1700000000 : 0, mode ? 1700003600 : 0, &ref,
+                               &ref_len) != 0)
+            failf("counts_wire_ref", 0, mode, "unfaulted counts_wire_encode failed");
+
+        uint64_t inj_sum = 0u;
+        for (uint64_t n = 1u;; n++) {
+            unsigned char *got = NULL;
+            size_t got_len = 0u;
+            fi_reset_all();
+            fi_arm(FI_ALLOC, n, 0, FI_ACT_ENOMEM);
+            int rc = counts_wire_encode(grid, 6u, 10u, 20u, mode, mode ? 1700000000 : 0, mode ? 1700003600 : 0, &got,
+                                        &got_len);
+            uint64_t inj = fi_injected(FI_ALLOC);
+            fi_disarm();
+            g_total_sweeps++;
+            g_total_faults_injected += inj;
+            inj_sum += inj;
+            if (rc == 0) {
+                if (got == NULL || got_len != ref_len || memcmp(got, ref, ref_len) != 0)
+                    failf("counts_wire_enc", n, mode, "rc==0 mismatched wire bytes after OOM");
+                free(got);
+            } else if (got != NULL) {
+                failf("counts_wire_enc", n, mode, "non-NULL out_buf on error");
+            }
+            if (inj == 0u) {
+                if (rc != 0)
+                    failf("counts_wire_enc", n, mode, "unfaulted encode failed");
+                break;
+            }
+        }
+        if (inj_sum == 0u)
+            failf("counts_wire_vacuity", 0, mode, "zero OOM faults injected in counts_wire_encode");
+
+        if (mode == 1) {
+            uint64_t dec_inj = 0u;
+            for (uint64_t n = 1u;; n++) {
+                struct countswire_header hdr;
+                fi_reset_all();
+                fi_arm(FI_ALLOC, n, 0, FI_ACT_ENOMEM);
+                int rc = counts_wire_decode(ref, ref_len, &hdr, dec);
+                uint64_t inj = fi_injected(FI_ALLOC);
+                fi_disarm();
+                g_total_sweeps++;
+                g_total_faults_injected += inj;
+                dec_inj += inj;
+                if (rc == 0 && memcmp(grid, dec, COUNTSWIRE_PIXELS * sizeof *grid) != 0)
+                    failf("counts_wire_dec", n, mode, "rc==0 mismatched decoded grid after OOM");
+                if (inj == 0u) {
+                    if (rc != 0)
+                        failf("counts_wire_dec", n, mode, "unfaulted decode failed");
+                    break;
+                }
+            }
+            if (dec_inj == 0u)
+                failf("counts_wire_dec_vacuity", 0, mode, "zero OOM faults injected in counts_wire_decode");
+        }
+        free(ref);
+    }
+
+    free(grid);
+    free(dec);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--leak-canary") == 0) {
@@ -1256,8 +1341,11 @@ int main(int argc, char **argv)
     /* 6. Deterministic mid-verify concurrent mutation guard (ctime-only, rename-swap, truncate) */
     test_verify_concurrent_mutation(v2_timed, v2_len);
 
-    /* 7. Raw binary import (--raw 24) Nth-fault sweep (OOM, ENOSPC, EIO) */
+    /* 7. Raw binary import (--raw 16/24) Nth-fault sweep (OOM, ENOSPC, EIO, SHORT, EINTR) */
     sweep_raw_import();
+
+    /* 8. GPSCNT1 counts wire encoder/decoder OOM sweeps */
+    sweep_counts_wire();
 
     free(v2_timed);
     free(v1_untimed);

@@ -145,4 +145,8 @@ int gpt2_tile_counts_time(const struct gpt2_file *g, unsigned zoom, uint32_t x, 
 int gpt2_scan(struct gpt2_cursor *c, uint64_t first, uint64_t end,
               int (*fn)(const uint64_t *keys, size_t n, void *ctx), void *ctx);
 
+/* Encodes an unsigned 64-bit integer as canonical LEB128 (1..10 bytes). Shared by pyramid blobs
+ * and GPSCNT1 .counts tiles (step 33). */
+size_t gpt2_encode_leb128(uint64_t v, unsigned char out[10]);
+
 #endif

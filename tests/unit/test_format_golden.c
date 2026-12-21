@@ -1,6 +1,6 @@
-/* Unit tests verifying all 41 golden conformance vectors in tests/golden/format/ against the
+/* Unit tests verifying all 57 golden conformance vectors in tests/golden/format/ against the
  * production C decoders (build_add_mode, tilefile_check, tilefile_verify_buf, tilefile_code,
- * gpt2_read_code, wm_access; step 32). */
+ * gpt2_read_code, wm_access, counts_wire_decode; steps 32–33). */
 #include "suites.h"
 
 #include <stdio.h>
@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "build.h"
+#include "countswire.h"
 #include "gpt2.h"
 #include "import.h"
 #include "tilefile.h"
@@ -251,8 +252,8 @@ static void golden_gpt2_vectors_match_format_spec(void)
         {"gpt2_bad_wm_endpoint.gpt2", 0, 0u, 0u, 0, "wm_header"},
         {"gpt2_bad_wm_prefix.gpt2", 0, 0u, 0u, 0, "wm_chunk"},
     };
-    /* Total vectors across all 3 suites (12 + 6 + 23 = 41) MUST match manifest.json exactly. */
-    CHECK_EQ_U64(41u, (uint64_t)count_manifest_cases());
+    /* Total vectors across all 4 suites (12 + 6 + 23 + 16 = 57) MUST match manifest.json exactly. */
+    CHECK_EQ_U64(57u, (uint64_t)count_manifest_cases());
 
     for (size_t i = 0u; i < sizeof cases / sizeof cases[0]; i++) {
         size_t len = 0u;
@@ -309,6 +310,107 @@ static void golden_gpt2_vectors_match_format_spec(void)
     }
 }
 
+static unsigned golden_compact8(uint32_t c)
+{
+    c &= 0x5555u;
+    c = (c | (c >> 1)) & 0x3333u;
+    c = (c | (c >> 2)) & 0x0F0Fu;
+    c = (c | (c >> 4)) & 0x00FFu;
+    return (unsigned)c;
+}
+
+static void golden_counts_vectors_match_format_spec(void)
+{
+    static const struct {
+        const char *file;
+        int ok;
+        uint8_t codec;
+        uint8_t z;
+        uint32_t x;
+        uint32_t y;
+        uint8_t flags;
+        int64_t t0;
+        int64_t t1;
+        uint64_t points;
+        uint64_t max_cell;
+    } cases[] = {
+        {"counts_c1_empty.counts", 1, 0u, 0u, 0u, 0u, 0u, 0, 0, 0u, 0u},
+        {"counts_c2_cell0.counts", 1, 0u, 4u, 3u, 5u, 0u, 0, 0, 1u, 1u},
+        {"counts_c3_cell65535.counts", 1, 0u, 4u, 15u, 15u, 0u, 0, 0, 1u, 1u},
+        {"counts_c4_2p62.counts", 1, 0u, 0u, 0u, 0u, 0u, 0, 0, UINT64_C(1) << 62, UINT64_C(1) << 62},
+        {"counts_c5_checkerboard_zlib.counts", 1, 1u, 8u, 100u, 120u, 0u, 0, 0, 2080u, 64u},
+        {"counts_c6_timed.counts", 1, 1u, 12u, 1205u, 1539u, 1u, INT64_C(-2208574800), INT64_C(1704067200), 2080u, 64u},
+        {"counts_n1_adj_zrun.counts", 0, 0u, 0u, 0u, 0u, 0u, 0, 0, 0u, 0u},
+        {"counts_n2_zero_tok.counts", 0, 0u, 0u, 0u, 0u, 0u, 0, 0, 0u, 0u},
+        {"counts_n3_short_cells.counts", 0, 0u, 0u, 0u, 0u, 0u, 0, 0, 0u, 0u},
+        {"counts_n4_overlong_leb.counts", 0, 0u, 0u, 0u, 0u, 0u, 0, 0, 0u, 0u},
+        {"counts_n5_bad_raw_crc.counts", 0, 0u, 0u, 0u, 0u, 0u, 0, 0, 0u, 0u},
+        {"counts_n6_bad_hdr_crc.counts", 0, 0u, 0u, 0u, 0u, 0u, 0, 0, 0u, 0u},
+        {"counts_n7_bad_inflate_len.counts", 0, 0u, 0u, 0u, 0u, 0u, 0, 0, 0u, 0u},
+        {"counts_n8_trailing_bytes.counts", 0, 0u, 0u, 0u, 0u, 0u, 0, 0, 0u, 0u},
+        {"counts_n9_bad_reserved.counts", 0, 0u, 0u, 0u, 0u, 0u, 0, 0, 0u, 0u},
+        {"counts_n10_wrong_codec.counts", 0, 0u, 0u, 0u, 0u, 0u, 0, 0, 0u, 0u},
+    };
+    uint64_t *grid = malloc(COUNTSWIRE_PIXELS * sizeof *grid);
+    uint64_t *grid2 = malloc(COUNTSWIRE_PIXELS * sizeof *grid2);
+    CHECK(grid != NULL && grid2 != NULL);
+    for (size_t i = 0u; i < sizeof cases / sizeof cases[0]; i++) {
+        size_t len = 0u;
+        unsigned char *buf = read_golden(cases[i].file, &len);
+        CHECK(buf != NULL);
+        struct countswire_header hdr;
+        memset(&hdr, 0, sizeof hdr);
+        int rc = counts_wire_decode(buf, len, &hdr, grid);
+        if (cases[i].ok) {
+            CHECK(rc == 0);
+            CHECK(hdr.codec == cases[i].codec);
+            CHECK(hdr.z == cases[i].z);
+            CHECK(hdr.x == cases[i].x);
+            CHECK(hdr.y == cases[i].y);
+            CHECK(hdr.flags == cases[i].flags);
+            CHECK(hdr.t0 == cases[i].t0);
+            CHECK(hdr.t1 == cases[i].t1);
+            CHECK_EQ_U64(cases[i].points, hdr.points);
+            CHECK_EQ_U64(cases[i].max_cell, hdr.max_cell);
+            if (strcmp(cases[i].file, "counts_c2_cell0.counts") == 0)
+                CHECK_EQ_U64(1u, grid[0]);
+            else if (strcmp(cases[i].file, "counts_c3_cell65535.counts") == 0)
+                CHECK_EQ_U64(1u, grid[255u * 256u + 255u]);
+            else if (strcmp(cases[i].file, "counts_c4_2p62.counts") == 0)
+                CHECK_EQ_U64(UINT64_C(1) << 62, grid[0]);
+            else if (strcmp(cases[i].file, "counts_c5_checkerboard_zlib.counts") == 0 ||
+                     strcmp(cases[i].file, "counts_c6_timed.counts") == 0) {
+                /* Independently verify exact Morton -> (px, py) placement for all 65,536 cells. */
+                for (uint32_t mc = 0u; mc < COUNTSWIRE_PIXELS; mc++) {
+                    unsigned px = golden_compact8(mc);
+                    unsigned py = golden_compact8(mc >> 1);
+                    uint64_t want = (mc < 128u && (mc & 1u) == 0u) ? (uint64_t)(mc / 2u + 1u) : 0u;
+                    CHECK_EQ_U64(want, grid[(size_t)py * 256u + (size_t)px]);
+                }
+            }
+            /* Re-encode through C counts_wire_encode(): codec=0 must be byte-identical; codec=1 grid-identical. */
+            unsigned char *re = NULL;
+            size_t re_len = 0u;
+            CHECK(counts_wire_encode(grid, hdr.z, hdr.x, hdr.y, (hdr.flags & 1u) != 0u, hdr.t0, hdr.t1, &re,
+                                     &re_len) == 0);
+            if (hdr.codec == 0u) {
+                CHECK(re_len == len && memcmp(re, buf, len) == 0);
+            } else {
+                struct countswire_header hdr2;
+                CHECK(counts_wire_decode(re, re_len, &hdr2, grid2) == 0);
+                CHECK(hdr2.raw_len == hdr.raw_len && hdr2.raw_crc32 == hdr.raw_crc32);
+                CHECK(memcmp(grid, grid2, COUNTSWIRE_PIXELS * sizeof *grid) == 0);
+            }
+            free(re);
+        } else {
+            CHECK(rc == -1);
+        }
+        free(buf);
+    }
+    free(grid);
+    free(grid2);
+}
+
 const struct check_case format_golden_cases[] = {
     {"golden_pts_vectors_match_format_spec",
      "production C .pts reader (build_add_mode) disagreeing with docs/FORMAT.md golden vectors on untimed/timed auto-detect, bad magic/version/CRC/reserved/ts, or decoded codes (step 32)",
@@ -317,7 +419,10 @@ const struct check_case format_golden_cases[] = {
      "C v1 .gpt verifier accepting bad magic/version/stats/unsorted files or returning wrong decoded codes on golden .gpt fixtures (step 32)",
      golden_gpt_v1_vectors_match_format_spec},
     {"golden_gpt2_vectors_match_format_spec",
-     "C v2 .gpt2 verifier accepting invalid headers, directory/superblock/FOR-64/pyramid/WM defects, or returning wrong decoded codes/WM buckets on all 41 golden fixtures (step 32)",
+     "C v2 .gpt2 verifier accepting invalid headers, directory/superblock/FOR-64/pyramid/WM defects, or returning wrong decoded codes/WM buckets on all 57 golden fixtures (step 32)",
      golden_gpt2_vectors_match_format_spec},
+    {"golden_counts_vectors_match_format_spec",
+     "C GPSCNT1 .counts encoder/decoder disagreeing with docs/FORMAT.md golden vectors C1-C6 or accepting N1-N10 corruptions (step 33)",
+     golden_counts_vectors_match_format_spec},
 };
 const size_t format_golden_cases_count = sizeof format_golden_cases / sizeof format_golden_cases[0];

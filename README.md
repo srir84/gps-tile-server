@@ -100,7 +100,7 @@ Number map squares in a "Z" pattern: two bits per zoom pick a quarter, so **ever
 - [`count_cell()` in `src/render.c`](src/render.c#L26) — 30-line implicit quadtree subdivision (v1 `.gpt` engine)
 - [`for64_encode_super()` in `src/for64.c`](src/for64.c#L116) — superblocked Frame-of-Reference delta compression
 - [`wm_range_count_many()` in `src/wm.c`](src/wm.c#L2895) — level-synchronous empty-dropping Wavelet-Matrix time engine
-- [`server_run()` in `src/server.c`](src/server.c#L4229) — non-blocking HTTP/1.1 keep-alive `poll()` reactor + isolated worker pools
+- [`server_run()` in `src/server.c`](src/server.c#L4449) — non-blocking HTTP/1.1 keep-alive `poll()` reactor + isolated worker pools
 
 ## Real-world gallery
 

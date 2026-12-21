@@ -1960,7 +1960,7 @@ static int cmd_bench(int argc, char **argv)
 }
 
 #define SERVE_USAGE \
-    "usage: gpstiles serve [--host 127.0.0.1] [--port 8080] [--timeout 10] [--cache-mib 64] [--access-log] [--cors ORIGIN] [--allow-host HOST] [--public-cache] FILE.gpt|.gpt2..."
+    "usage: gpstiles serve [--host 127.0.0.1] [--port 8080] [--timeout 10] [--cache-mib 64] [--access-log] [--cors ORIGIN] [--allow-host HOST] [--allow-frame-origin ORIGIN] [--public-cache] FILE.gpt|.gpt2..."
 
 static int serve_error(const char *what, const char *arg, const char *want)
 {
@@ -2003,6 +2003,7 @@ static int cmd_serve(int argc, char **argv)
     unsigned cache_mib = BLKCACHE_DEFAULT_MIB;
     int access_log = 0, public_cache = 0;
     const char *cors_origin = NULL;
+    const char *frame_origin = NULL;
     const char *allow_hosts[SERVER_MAX_ALLOW_HOSTS];
     size_t allow_host_count = 0u;
     int i = 1;
@@ -2043,6 +2044,13 @@ static int cmd_serve(int argc, char **argv)
             if (allow_host_count >= SERVER_MAX_ALLOW_HOSTS)
                 return serve_error("--allow-host", value, "at most 16 allowed hosts");
             allow_hosts[allow_host_count++] = value;
+        } else if (strcmp(option, "--allow-frame-origin") == 0) {
+            if (frame_origin != NULL)
+                return serve_error("--allow-frame-origin", value, "given more than once");
+            if (!server_valid_frame_origin(value))
+                return serve_error("--allow-frame-origin", value,
+                                   "want an http(s)://host[:port] origin (DNS or IPv4, no path/query/whitespace)");
+            frame_origin = value;
         } else {
             return serve_error("argument", option, SERVE_USAGE);
         }
@@ -2103,6 +2111,7 @@ static int cmd_serve(int argc, char **argv)
         .allow_hosts = allow_host_count > 0u ? allow_hosts : NULL,
         .allow_host_count = allow_host_count,
         .public_cache = public_cache,
+        .frame_origin = frame_origin,
     };
     int rc = server_run_opts(host, (unsigned)port, (unsigned)timeout, datasets, (size_t)count, &sopts);
     for (int d = 0; d < count; d++)

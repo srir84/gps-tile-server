@@ -134,8 +134,10 @@ static int decisions_match(const struct server_head_decision *a, const struct se
     if (a->status == SERVER_HEAD_OK) {
         return a->method_kind == b->method_kind && a->is_head == b->is_head && a->is_options == b->is_options &&
                a->http11 == b->http11 && a->keep_alive == b->keep_alive && a->head_len == b->head_len &&
-               a->headers_off == b->headers_off && a->headers_len == b->headers_len && a->route.kind == b->route.kind &&
-               a->route.dataset == b->route.dataset && a->route.zoom == b->route.zoom && a->route.x == b->route.x &&
+               a->headers_off == b->headers_off && a->headers_len == b->headers_len && a->host_off == b->host_off &&
+               a->host_len == b->host_len && a->route.kind == b->route.kind &&
+               a->route.dataset == b->route.dataset && a->route.tile_fmt == b->route.tile_fmt &&
+               a->route.zoom == b->route.zoom && a->route.x == b->route.x &&
                a->route.y == b->route.y && a->route.has_time == b->route.has_time && a->route.t0 == b->route.t0 &&
                a->route.t1 == b->route.t1 && a->route.has_max == b->route.has_max &&
                a->route.max_scale == b->route.max_scale && a->route.has_v == b->route.has_v &&

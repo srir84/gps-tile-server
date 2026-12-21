@@ -1093,11 +1093,13 @@ static void hotspot_v1_count_cell(const struct tilefile *tf, unsigned zoom, uint
                               start + (uint64_t)k * quarter, counts);
 }
 
-static void hotspot_v1_tile_counts(const struct tilefile *tf, unsigned z, uint32_t tx, uint32_t ty,
-                                   uint64_t counts[RENDER_PIXELS])
+void area_v1_tile_counts(const struct tilefile *tf, unsigned z, uint32_t tx, uint32_t ty,
+                         uint64_t counts[RENDER_PIXELS], uint64_t *points_out)
 {
     memset(counts, 0, RENDER_PIXELS * sizeof *counts);
-    if (tf->header.count == 0u || z > GEO_MAX_ZOOM)
+    if (points_out != NULL)
+        *points_out = 0u;
+    if (tf == NULL || tf->header.count == 0u || z > GEO_MAX_ZOOM || (tx >> z) != 0u || (ty >> z) != 0u)
         return;
     uint64_t start = z == 0u ? 0u : geo_code(tx << (32u - z), ty << (32u - z));
     uint64_t first = z == 0u ? 0u : tilefile_lower_bound(tf, 0u, tf->header.count, start);
@@ -1108,6 +1110,8 @@ static void hotspot_v1_tile_counts(const struct tilefile *tf, unsigned z, uint32
             end = tilefile_lower_bound(tf, first, tf->header.count, start + span);
     }
     hotspot_v1_count_cell(tf, z, first, end, 0u, 0u, 0u, start, counts);
+    if (points_out != NULL)
+        *points_out = end - first;
 }
 
 static int hotspot_tile_counts(const struct tilefile *tf, unsigned z, uint32_t tx, uint32_t ty, int has_time,
@@ -1120,7 +1124,7 @@ static int hotspot_tile_counts(const struct tilefile *tf, unsigned z, uint32_t t
     } else if (tf->format == TILEFILE_FORMAT_V2) {
         rc = tilefile_tile_counts_v2(tf, z, tx, ty, counts, &pts);
     } else {
-        hotspot_v1_tile_counts(tf, z, tx, ty, counts);
+        area_v1_tile_counts(tf, z, tx, ty, counts, NULL);
         return AREA_OK;
     }
     if (rc == 0)

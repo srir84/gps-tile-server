@@ -68,7 +68,7 @@ static uint32_t crc32_chunked(uint32_t crc, const unsigned char *buf, size_t len
 
 /* ---- Canonical LEB128 for Morton-Order Pyramid Blobs ---- */
 
-static size_t encode_leb128(uint64_t v, unsigned char out[10])
+size_t gpt2_encode_leb128(uint64_t v, unsigned char out[10])
 {
     size_t n = 0;
     while (v >= 0x80u) {
@@ -653,7 +653,7 @@ struct pyr_stream_enc {
 static int pyr_emit_token(struct pyr_stream_enc *e, uint64_t token)
 {
     unsigned char tmp[10];
-    size_t n = encode_leb128(token, tmp);
+    size_t n = gpt2_encode_leb128(token, tmp);
     if (e->stage.written + (uint64_t)e->stage.used + (uint64_t)n > GPT2_MAX_PYR_BLOB)
         return -1;
     return stage_write(&e->stage, tmp, n);

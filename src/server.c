@@ -28,6 +28,7 @@
 #endif
 
 #include "cache.h"
+#include "countswire.h"
 #include "geo.h"
 #include "render.h"
 #include "version.h"
@@ -189,13 +190,14 @@ int server_render_fingerprint(uint64_t *fp1_out, uint64_t *fp2_out)
     return server_render_fingerprint_with(GPSTILES_VERSION, GPSTILES_RENDER_SRC_HASH, fp1_out, fp2_out);
 }
 
-void server_tile_etag_ex(const char *dataset_id, uint64_t fp1, uint64_t fp2, uint64_t render_fp1, uint64_t render_fp2,
-                         unsigned zoom, uint32_t x, uint32_t y, int has_time, int64_t t0, int64_t t1, int has_max,
-                         uint64_t max_scale, char out[SERVER_ETAG_SIZE], uint64_t *h1_out, uint64_t *h2_out)
+void server_tile_etag_fmt(const char *dataset_id, uint64_t fp1, uint64_t fp2, uint64_t render_fp1, uint64_t render_fp2,
+                          unsigned tile_fmt, unsigned zoom, uint32_t x, uint32_t y, int has_time, int64_t t0,
+                          int64_t t1, int has_max, uint64_t max_scale, char out[SERVER_ETAG_SIZE], uint64_t *h1_out,
+                          uint64_t *h2_out)
 {
     uint64_t h1 = UINT64_C(14695981039346656037);
     uint64_t h2 = UINT64_C(0x243f6a8885a308d3);
-    unsigned char rtag = 'T';
+    unsigned char rtag = tile_fmt != 0u ? 'C' : 'T';
     hash_bytes(&h1, &h2, &rtag, 1u);
     const char *id = dataset_id != NULL ? dataset_id : "";
     hash_tlv(&h1, &h2, 'D', id, strlen(id));
@@ -210,7 +212,7 @@ void server_tile_etag_ex(const char *dataset_id, uint64_t fp1, uint64_t fp2, uin
     hash_bytes(&h1, &h2, &tf, 1u);
     hash_u64_le(&h1, &h2, has_time ? (uint64_t)t0 : 0u);
     hash_u64_le(&h1, &h2, has_time ? (uint64_t)t1 : 0u);
-    if (has_max) {
+    if (has_max && tile_fmt == 0u) {
         unsigned char mtag = 'M';
         hash_bytes(&h1, &h2, &mtag, 1u);
         hash_u64_le(&h1, &h2, max_scale);
@@ -223,6 +225,57 @@ void server_tile_etag_ex(const char *dataset_id, uint64_t fp1, uint64_t fp2, uin
         *h2_out = h2;
     if (out != NULL)
         snprintf(out, SERVER_ETAG_SIZE, "\"%016" PRIx64 "-%016" PRIx64 "\"", h1, h2);
+}
+
+void server_tile_etag_ex(const char *dataset_id, uint64_t fp1, uint64_t fp2, uint64_t render_fp1, uint64_t render_fp2,
+                         unsigned zoom, uint32_t x, uint32_t y, int has_time, int64_t t0, int64_t t1, int has_max,
+                         uint64_t max_scale, char out[SERVER_ETAG_SIZE], uint64_t *h1_out, uint64_t *h2_out)
+{
+    server_tile_etag_fmt(dataset_id, fp1, fp2, render_fp1, render_fp2, 0u, zoom, x, y, has_time, t0, t1, has_max,
+                         max_scale, out, h1_out, h2_out);
+}
+
+static int valid_port_str(const char *p, size_t len)
+{
+    if (len == 0u || len > 5u || p[0] == '0')
+        return 0;
+    unsigned long pv = 0u;
+    for (size_t i = 0u; i < len; i++) {
+        if (p[i] < '0' || p[i] > '9')
+            return 0;
+        pv = pv * 10u + (unsigned long)(p[i] - '0');
+    }
+    return pv >= 1u && pv <= 65535u;
+}
+
+int server_valid_frame_origin(const char *s)
+{
+    if (s == NULL)
+        return 0;
+    size_t len = strlen(s);
+    if (len == 0u || len > SERVER_MAX_CORS_ORIGIN)
+        return 0;
+    const char *p = NULL;
+    if (len > 7u && memcmp(s, "http://", 7u) == 0)
+        p = s + 7u;
+    else if (len > 8u && memcmp(s, "https://", 8u) == 0)
+        p = s + 8u;
+    else
+        return 0;
+    const char *end = s + len;
+    const char *port = memchr(p, ':', (size_t)(end - p));
+    const char *hend = port != NULL ? port : end;
+    if (hend == p || *p == '.' || *p == '-' || hend[-1] == '.' || hend[-1] == '-')
+        return 0;
+    for (const char *q = p; q < hend; q++) {
+        char c = *q;
+        int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-';
+        if (!ok || (c == '.' && q > p && q[-1] == '.'))
+            return 0;
+    }
+    if (port == NULL)
+        return 1;
+    return valid_port_str(port + 1, (size_t)(end - (port + 1)));
 }
 
 void server_tile_etag(const char *dataset_id, uint64_t fp1, uint64_t fp2, uint64_t render_fp1, uint64_t render_fp2,
@@ -809,12 +862,13 @@ struct route server_route(const char *method, const char *target, const struct d
         const char *id = target + sizeof api, *slash = memchr(id, '/', (size_t)(end - id));
         const char *id_end = slash != NULL ? slash : end;
         size_t rest = (size_t)(end - id_end);
-        enum route_kind kind = rest == 0                                              ? ROUTE_DATASET
-                               : rest == 6 && memcmp(id_end, "/count", 6) == 0        ? ROUTE_COUNT
-                               : rest == 9 && memcmp(id_end, "/hotspots", 9) == 0     ? ROUTE_HOTSPOTS
-                               : rest == 10 && memcmp(id_end, "/histogram", 10) == 0  ? ROUTE_HISTOGRAM
-                               : rest == 11 && memcmp(id_end, "/export.csv", 11) == 0 ? ROUTE_EXPORT
-                                                                                      : ROUTE_NOT_FOUND;
+        enum route_kind kind = rest == 0                                                 ? ROUTE_DATASET
+                               : rest == 6 && memcmp(id_end, "/count", 6) == 0           ? ROUTE_COUNT
+                               : rest == 9 && memcmp(id_end, "/hotspots", 9) == 0        ? ROUTE_HOTSPOTS
+                               : rest == 10 && memcmp(id_end, "/histogram", 10) == 0     ? ROUTE_HISTOGRAM
+                               : rest == 11 && memcmp(id_end, "/export.csv", 11) == 0    ? ROUTE_EXPORT
+                               : rest == 14 && memcmp(id_end, "/tilejson.json", 14) == 0 ? ROUTE_TILEJSON
+                                                                                         : ROUTE_NOT_FOUND;
         if (kind == ROUTE_NOT_FOUND)
             return error_route(ROUTE_NOT_FOUND, "not found");
         const struct dataset *d = find_dataset(id, (size_t)(id_end - id), datasets, count);
@@ -822,6 +876,11 @@ struct route server_route(const char *method, const char *target, const struct d
             return error_route(ROUTE_NOT_FOUND, "unknown dataset");
         if (kind == ROUTE_DATASET)
             return (struct route){.kind = ROUTE_DATASET, .dataset = d};
+        if (kind == ROUTE_TILEJSON) {
+            if (target[length] == '?')
+                return error_route(ROUTE_BAD_REQUEST, "tilejson does not take query parameters");
+            return (struct route){.kind = ROUTE_TILEJSON, .dataset = d};
+        }
         if (kind == ROUTE_HISTOGRAM)
             return histogram_route(d, query);
         if (kind == ROUTE_HOTSPOTS)
@@ -840,41 +899,58 @@ struct route server_route(const char *method, const char *target, const struct d
             else if (p != NULL)
                 return error_route(ROUTE_NOT_FOUND, "not found");
         }
-        if (end - part[3] < 4 || memcmp(end - 4, ".png", 4) != 0)
+        uint8_t tile_fmt = 0u;
+        const char *y_end = NULL;
+        if (end - part[3] >= 4 && memcmp(end - 4, ".png", 4) == 0) {
+            tile_fmt = 0u;
+            y_end = end - 4;
+        } else if (end - part[3] >= 7 && memcmp(end - 7, ".counts", 7) == 0) {
+            tile_fmt = 1u;
+            y_end = end - 7;
+        } else {
             return error_route(ROUTE_NOT_FOUND, "not found");
+        }
         const struct dataset *d = find_dataset(part[0], (size_t)(part[1] - 1 - part[0]), datasets, count);
         if (d == NULL)
             return error_route(ROUTE_NOT_FOUND, "unknown dataset");
         uint32_t zoom, x, y;
         if (parse_number(part[1], part[2] - 1, &zoom) != 0 || parse_number(part[2], part[3] - 1, &x) != 0 ||
-            parse_number(part[3], end - 4, &y) != 0)
+            parse_number(part[3], y_end, &y) != 0)
             return error_route(ROUTE_BAD_REQUEST, "bad tile address: zoom, x and y must be whole numbers");
         if (zoom > GEO_MAX_ZOOM || x >> zoom != 0 || y >> zoom != 0)
             return error_route(ROUTE_NOT_FOUND, "no such tile");
-        static const char *const tile_names[] = {"t0", "t1", "t0b", "t1b", "max", "v", NULL};
-        if (!known_parameters(query, tile_names))
-            return error_route(ROUTE_BAD_REQUEST, "unknown parameter: tile takes optional t0, t1, t0b, t1b, max, v");
-        struct route r = {.kind = ROUTE_TILE, .dataset = d, .zoom = zoom, .x = x, .y = y};
+        if (tile_fmt == 1u) {
+            static const char *const counts_names[] = {"t0", "t1", "v", NULL};
+            if (!known_parameters(query, counts_names))
+                return error_route(ROUTE_BAD_REQUEST, "counts tiles take optional t0, t1, v");
+        } else {
+            static const char *const tile_names[] = {"t0", "t1", "t0b", "t1b", "max", "v", NULL};
+            if (!known_parameters(query, tile_names))
+                return error_route(ROUTE_BAD_REQUEST, "unknown parameter: tile takes optional t0, t1, t0b, t1b, max, v");
+        }
+        struct route r = {.kind = ROUTE_TILE, .dataset = d, .zoom = zoom, .tile_fmt = tile_fmt, .x = x, .y = y};
         const char *why = NULL;
         if (parse_time_query(query, d, &r.has_time, &r.t0, &r.t1, &why) != 0)
             return error_route(ROUTE_BAD_REQUEST, why);
-        if (parse_time_pair(query, "t0b", "t1b", d, &r.has_diff, &r.t0b, &r.t1b, &why) != 0)
-            return error_route(ROUTE_BAD_REQUEST, why);
-        if (r.has_diff && !r.has_time)
-            return error_route(ROUTE_BAD_REQUEST, "t0b and t1b require t0 and t1");
-        char mtext[32];
-        int fm = query_value(query, "max", mtext, sizeof mtext);
-        if (fm == QUERY_TWICE)
-            return error_route(ROUTE_BAD_REQUEST, "max is given more than once");
-        if (fm < 0)
-            return error_route(ROUTE_BAD_REQUEST,
-                               fm == QUERY_BAD_ESCAPE ? "max has a bad %-escape" : "max must be a positive integer");
-        if (fm > 0) {
-            uint64_t mv = 0u;
-            if (parse_u64_pos(mtext, &mv) != 0)
-                return error_route(ROUTE_BAD_REQUEST, "max must be a positive integer (1..18446744073709551615)");
-            r.has_max = 1;
-            r.max_scale = mv;
+        if (tile_fmt == 0u) {
+            if (parse_time_pair(query, "t0b", "t1b", d, &r.has_diff, &r.t0b, &r.t1b, &why) != 0)
+                return error_route(ROUTE_BAD_REQUEST, why);
+            if (r.has_diff && !r.has_time)
+                return error_route(ROUTE_BAD_REQUEST, "t0b and t1b require t0 and t1");
+            char mtext[32];
+            int fm = query_value(query, "max", mtext, sizeof mtext);
+            if (fm == QUERY_TWICE)
+                return error_route(ROUTE_BAD_REQUEST, "max is given more than once");
+            if (fm < 0)
+                return error_route(ROUTE_BAD_REQUEST,
+                                   fm == QUERY_BAD_ESCAPE ? "max has a bad %-escape" : "max must be a positive integer");
+            if (fm > 0) {
+                uint64_t mv = 0u;
+                if (parse_u64_pos(mtext, &mv) != 0)
+                    return error_route(ROUTE_BAD_REQUEST, "max must be a positive integer (1..18446744073709551615)");
+                r.has_max = 1;
+                r.max_scale = mv;
+            }
         }
         char vtext[SERVER_VTAG_LEN + 2];
         int fv = query_value(query, "v", vtext, sizeof vtext);
@@ -1167,6 +1243,61 @@ static void add_dataset(struct text *t, const struct dataset *d, const char *v_t
     add(t, "}");
 }
 
+static void add_tilejson(struct text *t, const struct dataset *d, const char *v_tag, const char *scheme,
+                         const char *host, size_t host_len)
+{
+    const struct build_header *h = &d->file.header;
+    int has_v = (v_tag != NULL && v_tag[0] != '\0');
+    add(t, "{\"tilejson\":\"3.0.0\",\"name\":\"%s\",\"scheme\":\"xyz\",\"tiles\":[\"%s://%.*s/tiles/%s/{z}/{x}/{y}.png",
+        d->id, scheme, (int)host_len, host, d->id);
+    if (has_v)
+        add(t, "?v=%s", v_tag);
+    add(t, "\"],\"minzoom\":0,\"maxzoom\":%d", GEO_MAX_ZOOM);
+    if (h->count == 0u) {
+        add(t, ",\"bounds\":[-180,-85.05112877980659,180,85.05112877980659],\"center\":[0,0,0]");
+    } else {
+        add(t, ",\"bounds\":[%.6f,%.6f,%.6f,%.6f]", geo_lon(h->min_x), geo_lat(h->max_y), geo_lon(h->max_x),
+            geo_lat(h->min_y));
+        double cx = (double)h->view_min_x + ((double)h->view_max_x - (double)h->view_min_x) * 0.5;
+        double cy = (double)h->view_min_y + ((double)h->view_max_y - (double)h->view_min_y) * 0.5;
+        if (cx < (double)h->min_x)
+            cx = (double)h->min_x;
+        else if (cx > (double)h->max_x)
+            cx = (double)h->max_x;
+        if (cy < (double)h->min_y)
+            cy = (double)h->min_y;
+        else if (cy > (double)h->max_y)
+            cy = (double)h->max_y;
+        uint64_t dx = (uint64_t)h->view_max_x - (uint64_t)h->view_min_x;
+        uint64_t dy = (uint64_t)h->view_max_y - (uint64_t)h->view_min_y;
+        uint64_t span = dx > dy ? dx : dy;
+        unsigned cz = 0u;
+        if (span == 0u) {
+            cz = 14u;
+        } else {
+            while (cz < GEO_MAX_ZOOM && (span << (cz + 1u)) <= (UINT64_C(1) << 32))
+                cz++;
+        }
+        add(t, ",\"center\":[%.6f,%.6f,%u]", geo_lon(cx), geo_lat(cy), cz);
+    }
+    add(t, ",\"gpstiles\":{\"format\":%d", d->file.format == TILEFILE_FORMAT_V2 ? 2 : 1);
+    if (has_v)
+        add(t, ",\"v\":\"%s\"", v_tag);
+    add(t, ",\"counts\":\"%s://%.*s/tiles/%s/{z}/{x}/{y}.counts", scheme, (int)host_len, host, d->id);
+    if (has_v)
+        add(t, "?v=%s", v_tag);
+    add(t, "\",\"max_pixel_count\":[");
+    for (unsigned z = 0u; z <= GEO_MAX_ZOOM; z++)
+        add(t, "%" PRIu64 "%s", h->max_pixel_count[z], z < GEO_MAX_ZOOM ? "," : "]");
+    int64_t tmin = 0, tmax = 0;
+    uint32_t tstep = 0u, tbits = 0u;
+    if (tilefile_time_info(&d->file, &tmin, &tmax, &tstep, &tbits) == 0) {
+        add(t, ",\"time\":{\"min\":%" PRId64 ",\"max\":%" PRId64 ",\"step\":%" PRIu32 ",\"bits\":%" PRIu32 "}", tmin,
+            tmax, tstep, tbits);
+    }
+    add(t, "}}\n");
+}
+
 /* Scans ALL If-None-Match header lines as one combined RFC 9110 §5.2 field value before matching.
  * Rejects malformed lines, mixed wildcard+tag across lines (`"x"\r\nIf-None-Match: *`), empty+wildcard,
  * and duplicate `*`. When `strong_etag != NULL`, matches via weak comparison; when NULL, matches only `*`. */
@@ -1205,6 +1336,47 @@ int server_headers_match_etag(const char *headers, size_t headers_len, const cha
     if (headers == NULL || headers_len == 0u)
         return 0;
     return headers_match_etag(headers, headers_len, strong_etag);
+}
+
+static int host_is_allowed_name(const char *host, size_t host_len, const char *const *allow_hosts, size_t allow_count)
+{
+    if (host == NULL || host_len == 0u || allow_hosts == NULL || allow_count == 0u)
+        return 0;
+    const char *colon = host[0] == '[' ? NULL : memchr(host, ':', host_len);
+    size_t nlen = colon != NULL ? (size_t)(colon - host) : host_len;
+    for (size_t i = 0u; i < allow_count; i++) {
+        if (allow_hosts[i] != NULL && strlen(allow_hosts[i]) == nlen && strncasecmp(host, allow_hosts[i], nlen) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+static int headers_is_https_proto(const char *headers, size_t headers_len)
+{
+    const char *p = headers, *end = headers + headers_len;
+    int seen = 0, is_https = 0;
+    while (p < end) {
+        const char *cr = memchr(p, '\r', (size_t)(end - p));
+        if (cr == NULL || cr + 1 >= end || cr[1] != '\n')
+            break;
+        size_t len = (size_t)(cr - p);
+        const char *colon = memchr(p, ':', len);
+        if (colon != NULL && (size_t)(colon - p) == 17u && strncasecmp(p, "X-Forwarded-Proto", 17u) == 0) {
+            seen++;
+            const char *v = colon + 1;
+            size_t vlen = (size_t)(cr - v);
+            while (vlen > 0u && (*v == ' ' || *v == '\t')) {
+                v++;
+                vlen--;
+            }
+            while (vlen > 0u && (v[vlen - 1u] == ' ' || v[vlen - 1u] == '\t'))
+                vlen--;
+            if (vlen == 5u && strncasecmp(v, "https", 5u) == 0)
+                is_https = 1;
+        }
+        p = cr + 2;
+    }
+    return seen == 1 && is_https;
 }
 
 /* ---- Streaming CSV export (runs exclusively on the isolated export worker pool) ---- */
@@ -1336,6 +1508,8 @@ static const char *route_kind_name(enum route_kind k)
         return "datasets";
     case ROUTE_DATASET:
         return "dataset";
+    case ROUTE_TILEJSON:
+        return "tilejson";
     case ROUTE_TILE:
         return "tile";
     case ROUTE_COUNT:
@@ -1852,7 +2026,7 @@ static int safe_host_ex(const char *value, size_t length, const char *const *all
     if (port != NULL && name[0] == '[')
         port++;
     if (port != NULL && *port != '\0') {
-        if (*port != ':' || port[1] == '\0' || strspn(port + 1, "0123456789") != strlen(port + 1) || strlen(port + 1) > 5)
+        if (*port != ':' || !valid_port_str(port + 1, strlen(port + 1)))
             return 0;
         *port = '\0';
     }
@@ -2086,7 +2260,9 @@ enum metric_route {
     MROUTE_FILE = 0,
     MROUTE_DATASETS,
     MROUTE_DATASET,
+    MROUTE_TILEJSON,
     MROUTE_TILE,
+    MROUTE_COUNTS_TILE,
     MROUTE_COUNT,
     MROUTE_HISTOGRAM,
     MROUTE_HOTSPOTS,
@@ -2126,8 +2302,8 @@ enum metric_bypass {
 #define MBUCKET_N 10u
 
 static const char *const MROUTE_NAMES[MROUTE_N] = {
-    "file", "datasets", "dataset", "tile", "count", "histogram", "hotspots", "export", "metrics", "healthz", "options",
-    "error"
+    "file",     "datasets", "dataset", "tilejson", "tile",    "counts_tile", "count",
+    "histogram", "hotspots", "export",  "metrics",  "healthz", "options",     "error"
 };
 
 static const char *const MCODE_NAMES[MCODE_N] = {
@@ -2146,10 +2322,10 @@ static const char *const MBUCKET_LE[MBUCKET_N] = {
     "0.0001", "0.00025", "0.0005", "0.001", "0.002", "0.005", "0.01", "0.05", "0.25", "1"
 };
 
-static const char WWW_CSP[] =
+static const char WWW_CSP_BASE[] =
     "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; "
     "img-src 'self' data: blob: https://tile.openstreetmap.org; connect-src 'self'; base-uri 'none'; "
-    "form-action 'none'; frame-ancestors 'none'\r\n";
+    "form-action 'none'; frame-ancestors ";
 
 struct server_metrics {
     uint64_t requests_total[MROUTE_N][MCODE_N];
@@ -2293,6 +2469,8 @@ struct server_ctx {
     int idle_timeout;
     int cors_enabled;
     char cors_hdr[384];
+    char www_csp[384];
+    char default_host[64];
     int public_cache;
     const char *const *allow_hosts;
     size_t allow_host_count;
@@ -2608,12 +2786,12 @@ int server_tile_should_downgrade(int v_match, int status, uint64_t dispatch_gen,
     return v_match != 0 && (status == 200 || status == 304) && !corrupt && !mutated && dispatch_gen != ds_gen;
 }
 
-static size_t format_tile_downgrade_headers(int status, const char *date, const char *conn_hdr, const char *cors_hdr,
-                                            const char *st_hdr, uint64_t tile_points, int is_diff, uint64_t points_a,
-                                            uint64_t points_b, size_t tile_size, const char *etag, char *out,
-                                            size_t cap)
+static size_t format_tile_downgrade_headers(int status, const char *ctype, const char *date, const char *conn_hdr,
+                                            const char *cors_hdr, const char *st_hdr, uint64_t tile_points, int is_diff,
+                                            uint64_t points_a, uint64_t points_b, size_t tile_size, const char *etag,
+                                            char *out, size_t cap)
 {
-    if (date == NULL || conn_hdr == NULL || etag == NULL || out == NULL || cap == 0u)
+    if (ctype == NULL || date == NULL || conn_hdr == NULL || etag == NULL || out == NULL || cap == 0u)
         return 0u;
     if (cors_hdr == NULL)
         cors_hdr = "";
@@ -2627,16 +2805,16 @@ static size_t format_tile_downgrade_headers(int status, const char *date, const 
                      date, etag, conn_hdr, cors_hdr, st_hdr);
     } else if (status == 200 && is_diff) {
         n = snprintf(out, cap,
-                     "HTTP/1.1 200 OK\r\nDate: %s\r\nContent-Type: image/png\r\nContent-Length: %zu\r\n"
+                     "HTTP/1.1 200 OK\r\nDate: %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
                      "X-Content-Type-Options: nosniff\r\n%s%sX-Points: %" PRIu64 "\r\nX-Points-A: %" PRIu64
                      "\r\nX-Points-B: %" PRIu64 "\r\nETag: %s\r\nCache-Control: private, no-cache\r\n%s\r\n",
-                     date, tile_size, conn_hdr, cors_hdr, tile_points, points_a, points_b, etag, st_hdr);
+                     date, ctype, tile_size, conn_hdr, cors_hdr, tile_points, points_a, points_b, etag, st_hdr);
     } else if (status == 200) {
         n = snprintf(out, cap,
-                     "HTTP/1.1 200 OK\r\nDate: %s\r\nContent-Type: image/png\r\nContent-Length: %zu\r\n"
+                     "HTTP/1.1 200 OK\r\nDate: %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
                      "X-Content-Type-Options: nosniff\r\n%s%sX-Points: %" PRIu64
                      "\r\nETag: %s\r\nCache-Control: private, no-cache\r\n%s\r\n",
-                     date, tile_size, conn_hdr, cors_hdr, tile_points, etag, st_hdr);
+                     date, ctype, tile_size, conn_hdr, cors_hdr, tile_points, etag, st_hdr);
     } else {
         return 0u;
     }
@@ -2670,11 +2848,62 @@ static size_t format_json_downgrade_headers(int status, const char *date, const 
     return (n > 0 && (size_t)n < cap) ? (size_t)n : 0u;
 }
 
+size_t server_tile_downgrade_headers_ct(int status, const char *ctype, const char *date, const char *conn_hdr,
+                                        uint64_t tile_points, size_t tile_size, const char *etag, char *out, size_t cap)
+{
+    return format_tile_downgrade_headers(status, ctype, date, conn_hdr, "", "", tile_points, 0, 0u, 0u, tile_size, etag,
+                                         out, cap);
+}
+
 size_t server_tile_downgrade_headers(int status, const char *date, const char *conn_hdr, uint64_t tile_points,
                                      size_t tile_size, const char *etag, char *out, size_t cap)
 {
-    return format_tile_downgrade_headers(status, date, conn_hdr, "", "", tile_points, 0, 0u, 0u, tile_size, etag, out,
-                                         cap);
+    return server_tile_downgrade_headers_ct(status, "image/png", date, conn_hdr, tile_points, tile_size, etag, out,
+                                            cap);
+}
+
+static void set_tile_counts_error(struct conn *c, struct server_ctx *s, int rc)
+{
+    if (rc == -3)
+        c->worker_corrupt = 1;
+    set_resp_error(c, s, rc == -1 ? 404 : 500,
+                   rc == -1   ? "no such tile"
+                   : rc == -2 ? "out of memory"
+                   : rc == -4 ? "read error"
+                              : "corrupt dataset");
+}
+
+static void finish_tile_resp(struct conn *c, struct server_ctx *s, const struct timespec *w_t0, const char *hdrs,
+                             size_t hlen, const char *ctype, unsigned char *body, size_t size, uint64_t points)
+{
+    const struct route *r = &c->route;
+    c->resp_tile_points = points;
+    c->resp_tile_size = size;
+    tilefile_explain_get(&c->worker_ex);
+    c->worker_dur_ms = elapsed_ms_since(w_t0);
+    char st_hdr[192];
+    format_server_timing(st_hdr, sizeof st_hdr, c->worker_dur_ms, &c->worker_ex, 0);
+    char etag_buf[SERVER_ETAG_SIZE];
+    const char *etag;
+    if (c->has_pre_etag) {
+        etag = c->req_etag;
+        c->etag_verified = 1;
+    } else {
+        server_etag_compute_tile(body, size, points, r->tile_fmt == 0u && r->has_max, r->max_scale, etag_buf);
+        etag = etag_buf;
+    }
+    const char *cc = tile_cache_control(s, c);
+    if (headers_match_etag(hdrs, hlen, etag)) {
+        free(body);
+        set_resp_304(c, s, etag, cc, st_hdr);
+        return;
+    }
+    char extra[384];
+    int en = snprintf(extra, sizeof extra, "X-Points: %" PRIu64 "\r\nETag: %s\r\nCache-Control: %s\r\n%s", points, etag,
+                      cc, st_hdr);
+    if (en <= 0 || (size_t)en >= sizeof extra)
+        snprintf(extra, sizeof extra, "X-Points: %" PRIu64 "\r\nETag: %s\r\nCache-Control: %s\r\n", points, etag, cc);
+    set_resp_200(c, s, ctype, extra, body, body, size);
 }
 
 /* Executes one non-export request purely in memory on an API worker thread. Never touches c->fd. */
@@ -2720,10 +2949,10 @@ static void run_api_request(struct server_ctx *s, struct conn *c)
         size_t idx = (size_t)(r->file - www_files);
         const char *etag = s->www_etags[idx];
         if (headers_match_etag(hdrs, hlen, etag)) {
-            set_resp_304(c, s, etag, "private, no-cache", WWW_CSP);
+            set_resp_304(c, s, etag, "private, no-cache", s->www_csp);
         } else {
-            char extra[512];
-            snprintf(extra, sizeof extra, "ETag: %s\r\nCache-Control: private, no-cache\r\n%s", etag, WWW_CSP);
+            char extra[640];
+            snprintf(extra, sizeof extra, "ETag: %s\r\nCache-Control: private, no-cache\r\n%s", etag, s->www_csp);
             set_resp_200(c, s, r->file->type, extra, s->www_bodies[idx], NULL, r->file->size);
         }
         break;
@@ -2766,13 +2995,7 @@ static void run_api_request(struct server_ctx *s, struct conn *c)
                                      : tilefile_tile_counts_v2(&r->dataset->file, r->zoom, r->x, r->y, counts, &points);
             tilefile_counts_release(counts, owned);
             if (vrc != 0) {
-                if (vrc == -3)
-                    c->worker_corrupt = 1;
-                set_resp_error(c, s, vrc == -1 ? 404 : 500,
-                               vrc == -1   ? "no such tile"
-                               : vrc == -2 ? "out of memory"
-                               : vrc == -4 ? "read error"
-                                           : "corrupt dataset");
+                set_tile_counts_error(c, s, vrc);
                 break;
             }
             c->etag_verified = 1;
@@ -2781,6 +3004,36 @@ static void run_api_request(struct server_ctx *s, struct conn *c)
             char st_hdr[192];
             format_server_timing(st_hdr, sizeof st_hdr, c->worker_dur_ms, &c->worker_ex, 0);
             set_resp_304(c, s, c->req_etag, tile_cache_control(s, c), st_hdr);
+            break;
+        }
+        if (r->tile_fmt == 1u) {
+            int owned = 0;
+            uint64_t *counts = tilefile_counts_acquire(&owned);
+            uint64_t points = 0u;
+            int crc = 0;
+            if (counts == NULL) {
+                crc = -2;
+            } else if (r->has_time) {
+                crc = tilefile_tile_counts_time(&r->dataset->file, r->zoom, r->x, r->y, r->t0, r->t1, counts, &points);
+            } else if (r->dataset->file.format == TILEFILE_FORMAT_V2) {
+                crc = tilefile_tile_counts_v2(&r->dataset->file, r->zoom, r->x, r->y, counts, &points);
+            } else {
+                area_v1_tile_counts(&r->dataset->file, r->zoom, r->x, r->y, counts, &points);
+            }
+            if (crc != 0) {
+                tilefile_counts_release(counts, owned);
+                set_tile_counts_error(c, s, crc);
+                break;
+            }
+            unsigned char *body = NULL;
+            size_t size = 0u;
+            int erc = counts_wire_encode(counts, r->zoom, r->x, r->y, r->has_time, r->t0, r->t1, &body, &size);
+            tilefile_counts_release(counts, owned);
+            if (erc != 0) {
+                set_resp_error(c, s, 500, erc == -2 ? "out of memory" : "counts encode error");
+                break;
+            }
+            finish_tile_resp(c, s, &w_t0, hdrs, hlen, "application/vnd.gpstiles.counts", body, size, points);
             break;
         }
         if (r->has_diff) {
@@ -2802,16 +3055,9 @@ static void run_api_request(struct server_ctx *s, struct conn *c)
             size_t size = 0u;
             uint64_t scale = r->has_max ? r->max_scale : r->dataset->file.header.max_pixel_count[r->zoom];
             if (rca != 0 || rcb != 0) {
-                int err = rca != 0 ? rca : rcb;
                 free(counts_b);
                 tilefile_counts_release(counts_a, owned_a);
-                if (err == -3)
-                    c->worker_corrupt = 1;
-                set_resp_error(c, s, err == -1 ? 404 : 500,
-                               err == -1   ? "no such tile"
-                               : err == -2 ? "out of memory"
-                               : err == -4 ? "read error"
-                                           : "corrupt dataset");
+                set_tile_counts_error(c, s, rca != 0 ? rca : rcb);
                 break;
             }
             int prc = area_render_diff_png(counts_a, counts_b, scale, &png, &size);
@@ -2873,34 +3119,7 @@ static void run_api_request(struct server_ctx *s, struct conn *c)
             break;
         }
         c->worker_png_encoded = 1;
-        c->resp_tile_points = points;
-        c->resp_tile_size = size;
-        tilefile_explain_get(&c->worker_ex);
-        c->worker_dur_ms = elapsed_ms_since(&w_t0);
-        char st_hdr[192];
-        format_server_timing(st_hdr, sizeof st_hdr, c->worker_dur_ms, &c->worker_ex, 0);
-        char etag_buf[SERVER_ETAG_SIZE];
-        const char *etag;
-        if (c->has_pre_etag) {
-            etag = c->req_etag;
-            c->etag_verified = 1;
-        } else {
-            server_etag_compute_tile(png, size, points, r->has_max, r->max_scale, etag_buf);
-            etag = etag_buf;
-        }
-        if (headers_match_etag(hdrs, hlen, etag)) {
-            free(png);
-            set_resp_304(c, s, etag, tile_cache_control(s, c), st_hdr);
-            break;
-        }
-        char extra[384];
-        int en = snprintf(extra, sizeof extra, "X-Points: %" PRIu64 "\r\nETag: %s\r\nCache-Control: %s\r\n%s", points,
-                          etag, tile_cache_control(s, c), st_hdr);
-        if (en <= 0 || (size_t)en >= sizeof extra) {
-            snprintf(extra, sizeof extra, "X-Points: %" PRIu64 "\r\nETag: %s\r\nCache-Control: %s\r\n", points, etag,
-                     tile_cache_control(s, c));
-        }
-        set_resp_200(c, s, "image/png", extra, png, png, size);
+        finish_tile_resp(c, s, &w_t0, hdrs, hlen, "image/png", png, size, points);
         break;
     }
     case ROUTE_COUNT: {
@@ -3026,6 +3245,7 @@ static void run_api_request(struct server_ctx *s, struct conn *c)
     case ROUTE_EXPORT:
     case ROUTE_METRICS:
     case ROUTE_HEALTHZ:
+    case ROUTE_TILEJSON:
         set_resp_error(c, s, 500, "internal dispatch error");
         break;
     }
@@ -3085,17 +3305,21 @@ static void *export_worker_main(void *arg)
 
 /* ---- Reactor helpers (called exclusively from server_run_opts's main thread) ---- */
 
-static enum metric_route metric_route_of(enum route_kind k)
+static enum metric_route metric_route_of_route(const struct route *r)
 {
-    switch (k) {
+    if (r == NULL)
+        return MROUTE_ERROR;
+    switch (r->kind) {
     case ROUTE_FILE:
         return MROUTE_FILE;
     case ROUTE_DATASETS:
         return MROUTE_DATASETS;
     case ROUTE_DATASET:
         return MROUTE_DATASET;
+    case ROUTE_TILEJSON:
+        return MROUTE_TILEJSON;
     case ROUTE_TILE:
-        return MROUTE_TILE;
+        return r->tile_fmt != 0u ? MROUTE_COUNTS_TILE : MROUTE_TILE;
     case ROUTE_COUNT:
         return MROUTE_COUNT;
     case ROUTE_HISTOGRAM:
@@ -3190,7 +3414,8 @@ static int etag_cache_lookup(const struct server_ctx *s, size_t ds_idx, uint64_t
 {
     if (s->etag_table == NULL || gen == 0u)
         return 0;
-    uint32_t zf = ((uint32_t)r->zoom << 2u) | (r->has_time ? 2u : 0u) | (r->has_max ? 1u : 0u);
+    uint32_t zf =
+        ((uint32_t)r->zoom << 3u) | ((uint32_t)(r->tile_fmt ? 1u : 0u) << 2u) | (r->has_time ? 2u : 0u) | (r->has_max ? 1u : 0u);
     int64_t t0 = r->has_time ? r->t0 : 0;
     int64_t t1 = r->has_time ? r->t1 : 0;
     uint64_t ms = r->has_max ? r->max_scale : 0u;
@@ -3209,7 +3434,8 @@ static void etag_cache_insert(struct server_ctx *s, size_t ds_idx, uint64_t gen,
 {
     if (s->etag_table == NULL || gen == 0u)
         return;
-    uint32_t zf = ((uint32_t)r->zoom << 2u) | (r->has_time ? 2u : 0u) | (r->has_max ? 1u : 0u);
+    uint32_t zf =
+        ((uint32_t)r->zoom << 3u) | ((uint32_t)(r->tile_fmt ? 1u : 0u) << 2u) | (r->has_time ? 2u : 0u) | (r->has_max ? 1u : 0u);
     int64_t t0 = r->has_time ? r->t0 : 0;
     int64_t t1 = r->has_time ? r->t1 : 0;
     uint64_t ms = r->has_max ? r->max_scale : 0u;
@@ -3408,7 +3634,7 @@ static void format_metrics_body(const struct server_ctx *s, size_t active_conns,
         for (size_t c = 0u; c < MCODE_N; c++) {
             uint64_t v = s->metrics.requests_total[r][c];
             int baseline = (r != MROUTE_ERROR && r != MROUTE_OPTIONS && c == MCODE_200) ||
-                           (r == MROUTE_TILE && c == MCODE_304);
+                           ((r == MROUTE_TILE || r == MROUTE_COUNTS_TILE) && c == MCODE_304);
             if (v > 0u || baseline)
                 add(t, "gpstiles_http_requests_total{route=\"%s\",code=\"%s\"} %" PRIu64 "\n", MROUTE_NAMES[r],
                     MCODE_NAMES[c], v);
@@ -3600,7 +3826,7 @@ static void reactor_start_error(struct server_ctx *s, struct conn *c, int status
                                        s->cors_enabled);
     c->err_sent = 0;
     c->linger_after_err = linger;
-    reactor_arm_completion(c, metric_route_of(c->route.kind), status, 1);
+    reactor_arm_completion(c, metric_route_of_route(&c->route), status, 1);
     if (c->err_len == 0) {
         reactor_close_conn(s, c, active_conns);
         return;
@@ -3824,6 +4050,8 @@ void server_head_decide_opts(char *buf, struct server_head_state *st, const stru
     out->head_len = hlen;
     out->headers_off = (size_t)(req.headers - buf);
     out->headers_len = req.headers_len;
+    out->host_off = req.host != NULL ? (size_t)(req.host - buf) : 0u;
+    out->host_len = req.host != NULL ? req.host_length : 0u;
     out->http11 = req.http11;
     out->keep_alive = req.saw_close ? 0 : (req.http11 ? 1 : req.saw_keep_alive);
 }
@@ -3832,6 +4060,21 @@ void server_head_decide(char *buf, struct server_head_state *st, const struct da
                         struct server_head_decision *out)
 {
     server_head_decide_opts(buf, st, datasets, count, NULL, 0u, 0, out);
+}
+
+static void reactor_finish_inline(struct server_ctx *s, struct conn *c, enum metric_route mr, size_t *active_conns,
+                                  int *inline_ready)
+{
+    reactor_arm_completion(c, mr, c->resp_status, 1);
+    if (c->outcome == OUTCOME_WRITE_RESP) {
+        c->resp_head_sent = 0;
+        c->resp_body_sent = 0;
+        c->state = CONN_WRITING_RESP;
+        c->deadline = seconds_from_now(6 * s->timeout);
+        *inline_ready = 1;
+    } else {
+        reactor_close_conn(s, c, active_conns);
+    }
 }
 
 /* Inspects newly arrived bytes in CONN_READING in O(new bytes) time. Handles reactor-inline routes
@@ -3889,16 +4132,7 @@ static void reactor_try_dispatch(struct server_ctx *s, struct conn *c, size_t *a
     /* 0. Reactor-inline CORS preflight OPTIONS 204 (only reachable when --cors is enabled). */
     if (dec.is_options) {
         set_resp_204_options(c, s);
-        reactor_arm_completion(c, MROUTE_OPTIONS, c->resp_status, 1);
-        if (c->outcome == OUTCOME_WRITE_RESP) {
-            c->resp_head_sent = 0;
-            c->resp_body_sent = 0;
-            c->state = CONN_WRITING_RESP;
-            c->deadline = seconds_from_now(6 * s->timeout);
-            *inline_ready = 1;
-        } else {
-            reactor_close_conn(s, c, active_conns);
-        }
+        reactor_finish_inline(s, c, MROUTE_OPTIONS, active_conns, inline_ready);
         return;
     }
 
@@ -3922,16 +4156,7 @@ static void reactor_try_dispatch(struct server_ctx *s, struct conn *c, size_t *a
             set_resp_status_body(c, s, unhealthy > 0u ? 503 : 200, "application/json", "Cache-Control: no-store\r\n",
                                  (const unsigned char *)t.data, (unsigned char *)t.data, t.length);
         }
-        reactor_arm_completion(c, MROUTE_HEALTHZ, c->resp_status, 1);
-        if (c->outcome == OUTCOME_WRITE_RESP) {
-            c->resp_head_sent = 0;
-            c->resp_body_sent = 0;
-            c->state = CONN_WRITING_RESP;
-            c->deadline = seconds_from_now(6 * s->timeout);
-            *inline_ready = 1;
-        } else {
-            reactor_close_conn(s, c, active_conns);
-        }
+        reactor_finish_inline(s, c, MROUTE_HEALTHZ, active_conns, inline_ready);
         return;
     }
 
@@ -3951,16 +4176,28 @@ static void reactor_try_dispatch(struct server_ctx *s, struct conn *c, size_t *a
                              (const unsigned char *)t.data, (unsigned char *)t.data, t.length);
             }
         }
-        reactor_arm_completion(c, MROUTE_METRICS, c->resp_status, 1);
-        if (c->outcome == OUTCOME_WRITE_RESP) {
-            c->resp_head_sent = 0;
-            c->resp_body_sent = 0;
-            c->state = CONN_WRITING_RESP;
-            c->deadline = seconds_from_now(6 * s->timeout);
-            *inline_ready = 1;
+        reactor_finish_inline(s, c, MROUTE_METRICS, active_conns, inline_ready);
+        return;
+    }
+
+    /* 1c. Reactor-inline TileJSON 3.0.0 metadata (checks dataset health; absolute URLs from validated Host). */
+    if (r.kind == ROUTE_TILEJSON) {
+        size_t di = (size_t)(r.dataset - s->datasets);
+        reactor_check_dataset_stat(s, di);
+        if (s->ds[di].corrupt || s->ds[di].mutated) {
+            set_resp_error(c, s, 500, s->ds[di].corrupt ? "corrupt dataset" : "mutated dataset");
         } else {
-            reactor_close_conn(s, c, active_conns);
+            const char *req_host = dec.host_len > 0u ? (c->buf + dec.host_off) : s->default_host;
+            size_t req_host_len = dec.host_len > 0u ? dec.host_len : strlen(s->default_host);
+            const char *scheme = (host_is_allowed_name(req_host, req_host_len, s->allow_hosts, s->allow_host_count) &&
+                                  headers_is_https_proto(hdrs, hdrs_len))
+                                     ? "https"
+                                     : "http";
+            struct text t = {NULL, 0, 0, 0};
+            add_tilejson(&t, r.dataset, s->ds[di].is_v2 ? s->ds[di].v_tag : NULL, scheme, req_host, req_host_len);
+            set_resp_json_st(c, s, &t, hdrs, hdrs_len, "");
         }
+        reactor_finish_inline(s, c, MROUTE_TILEJSON, active_conns, inline_ready);
         return;
     }
 
@@ -3971,7 +4208,7 @@ static void reactor_try_dispatch(struct server_ctx *s, struct conn *c, size_t *a
         if (r.kind == ROUTE_FILE) {
             size_t fi = (size_t)(r.file - www_files);
             etag = s->www_etags[fi];
-            extra = WWW_CSP;
+            extra = s->www_csp;
         } else if (r.kind == ROUTE_DATASETS) {
             etag = s->datasets_etag;
         } else {
@@ -3980,16 +4217,7 @@ static void reactor_try_dispatch(struct server_ctx *s, struct conn *c, size_t *a
         }
         if (etag != NULL && !headers_match_etag(hdrs, hdrs_len, NULL) && headers_match_etag(hdrs, hdrs_len, etag)) {
             set_resp_304(c, s, etag, "private, no-cache", extra);
-            reactor_arm_completion(c, metric_route_of(r.kind), c->resp_status, 1);
-            if (c->outcome == OUTCOME_WRITE_RESP) {
-                c->resp_head_sent = 0;
-                c->resp_body_sent = 0;
-                c->state = CONN_WRITING_RESP;
-                c->deadline = seconds_from_now(6 * s->timeout);
-                *inline_ready = 1;
-            } else {
-                reactor_close_conn(s, c, active_conns);
-            }
+            reactor_finish_inline(s, c, metric_route_of_route(&r), active_conns, inline_ready);
             return;
         }
     }
@@ -4016,8 +4244,9 @@ static void reactor_try_dispatch(struct server_ctx *s, struct conn *c, size_t *a
         c->v_match = (r.has_v && !ds->corrupt && !ds->mutated && strcmp(r.v_tag, ds->v_tag) == 0);
         if (!r.has_diff) {
             c->has_pre_etag = 1;
-            server_tile_etag_ex(r.dataset->id, ds->fp1, ds->fp2, s->render_fp1, s->render_fp2, r.zoom, r.x, r.y,
-                                r.has_time, r.t0, r.t1, r.has_max, r.max_scale, c->req_etag, &c->etag_h1, &c->etag_h2);
+            server_tile_etag_fmt(r.dataset->id, ds->fp1, ds->fp2, s->render_fp1, s->render_fp2, r.tile_fmt, r.zoom,
+                                 r.x, r.y, r.has_time, r.t0, r.t1, r.has_max, r.max_scale, c->req_etag, &c->etag_h1,
+                                 &c->etag_h2);
             if (headers_match_etag(hdrs, hdrs_len, NULL)) {
                 /* RFC 9110 wildcard '*': MUST run on worker path so corrupt files still return 500 + no-store. */
                 s->metrics.tile_304_bypass_total[BYPASS_WILDCARD]++;
@@ -4036,16 +4265,7 @@ static void reactor_try_dispatch(struct server_ctx *s, struct conn *c, size_t *a
                     char st_hdr[128];
                     format_server_timing(st_hdr, sizeof st_hdr, elapsed_ms_since(&c->req_start), NULL, 1);
                     set_resp_304(c, s, c->req_etag, tile_cache_control(s, c), st_hdr);
-                    reactor_arm_completion(c, MROUTE_TILE, c->resp_status, 1);
-                    if (c->outcome == OUTCOME_WRITE_RESP) {
-                        c->resp_head_sent = 0;
-                        c->resp_body_sent = 0;
-                        c->state = CONN_WRITING_RESP;
-                        c->deadline = seconds_from_now(6 * s->timeout);
-                        *inline_ready = 1;
-                    } else {
-                        reactor_close_conn(s, c, active_conns);
-                    }
+                    reactor_finish_inline(s, c, metric_route_of_route(&r), active_conns, inline_ready);
                     return;
                 }
             }
@@ -4366,6 +4586,21 @@ int server_run_opts(const char *host, unsigned port, unsigned timeout, const str
             return 2;
         }
     }
+    if (opts != NULL && opts->frame_origin != NULL && opts->frame_origin[0] != '\0') {
+        if (!server_valid_frame_origin(opts->frame_origin)) {
+            fprintf(stderr, "gpstiles serve: invalid --allow-frame-origin\n");
+            close(listener);
+            return 2;
+        }
+        int fn = snprintf(s.www_csp, sizeof s.www_csp, "%s'self' %s\r\n", WWW_CSP_BASE, opts->frame_origin);
+        if (fn <= 0 || (size_t)fn >= sizeof s.www_csp) {
+            fprintf(stderr, "gpstiles serve: --allow-frame-origin too long\n");
+            close(listener);
+            return 2;
+        }
+    } else {
+        snprintf(s.www_csp, sizeof s.www_csp, "%s'none'\r\n", WWW_CSP_BASE);
+    }
 
     struct conn *conns = calloc(SERVER_MAX_CONNECTIONS, sizeof *conns);
     size_t www_n = www_file_count > 0 ? www_file_count : 1u;
@@ -4482,6 +4717,8 @@ int server_run_opts(const char *host, unsigned port, unsigned timeout, const str
 
     socklen_t length = sizeof address;
     getsockname(listener, (struct sockaddr *)&address, &length);
+    const char *pub_host = strcmp(host, "0.0.0.0") == 0 ? "127.0.0.1" : host;
+    snprintf(s.default_host, sizeof s.default_host, "%s:%u", pub_host, (unsigned)ntohs(address.sin_port));
     printf("gpstiles serve: http://%s:%u/\n", host, (unsigned)ntohs(address.sin_port));
     fflush(stdout);
 
@@ -4531,12 +4768,15 @@ int server_run_opts(const char *host, unsigned port, unsigned timeout, const str
                     unsigned max_left = SERVER_KEEPALIVE_MAX - ret->req_count - 1u;
                     format_conn_header(ret->keep_alive, s.idle_timeout, max_left, conn_hdr);
                     format_server_timing(st_hdr, sizeof st_hdr, ret->worker_dur_ms, &ret->worker_ex, 0);
+                    const char *tile_ct =
+                        ret->route.tile_fmt != 0u ? "application/vnd.gpstiles.counts" : "image/png";
                     size_t hlen = ret->route.kind == ROUTE_TILE
-                                      ? format_tile_downgrade_headers(ret->resp_status, date, conn_hdr, s.cors_hdr,
-                                                                      st_hdr, ret->resp_tile_points, ret->resp_is_diff,
-                                                                      ret->resp_tile_points_a, ret->resp_tile_points_b,
-                                                                      ret->resp_tile_size, ret->req_etag,
-                                                                      ret->resp_head, sizeof ret->resp_head)
+                                      ? format_tile_downgrade_headers(ret->resp_status, tile_ct, date, conn_hdr,
+                                                                      s.cors_hdr, st_hdr, ret->resp_tile_points,
+                                                                      ret->resp_is_diff, ret->resp_tile_points_a,
+                                                                      ret->resp_tile_points_b, ret->resp_tile_size,
+                                                                      ret->req_etag, ret->resp_head,
+                                                                      sizeof ret->resp_head)
                                       : format_json_downgrade_headers(ret->resp_status, date, conn_hdr, s.cors_hdr,
                                                                       st_hdr, ret->resp_tile_size, ret->req_etag,
                                                                       ret->resp_head, sizeof ret->resp_head);
@@ -4581,7 +4821,7 @@ int server_run_opts(const char *host, unsigned port, unsigned timeout, const str
                 reactor_promote_api_waiters(&s, &active_conns, &running_api, &running_counts, &api_wait);
             }
             if (ret->outcome == OUTCOME_WRITE_RESP) {
-                reactor_arm_completion(ret, metric_route_of(ret->route.kind), ret->resp_status, 0);
+                reactor_arm_completion(ret, metric_route_of_route(&ret->route), ret->resp_status, 0);
                 ret->resp_head_sent = 0;
                 ret->resp_body_sent = 0;
                 ret->state = CONN_WRITING_RESP;
