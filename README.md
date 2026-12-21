@@ -4,10 +4,10 @@
 [![release](https://img.shields.io/github/v/release/srir84/gps-tile-server)](https://github.com/srir84/gps-tile-server/releases)
 [![license: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-Turn billions of GPS points into an interactive heat map with time scrubbing, exact box counts, time histograms, and streamed CSV export — without running a database. One ~400 KB C11 binary (`zlib` only) and one immutable compressed `.gpt2` file per dataset, serving 1.22 billion timed points out-of-RAM inside a 4 GiB cap.
+Turn billions of GPS points into an interactive heat map with time scrubbing, exact box counts, time histograms, and streamed CSV export — without running a database. One `≤ 512 KiB` C11 binary (`zlib` only) and one immutable compressed `.gpt2` file per dataset, serving 1.22 billion timed points out-of-RAM inside a 4 GiB cap.
 
-![Interactive time scrubbing over 1.22 billion timed NOAA AIS ship positions in one 4.88 GiB .gpt2 file: Lake Superior freezes shut in March and reopens in spring](docs/images/readme-ais-scrub.gif)
-<sub><b>1.22 billion timed NOAA AIS ship positions</b> (Jan–May 2023) in one <code>4.88 GiB</code> <code>.gpt2</code> file (<code>4.30 B/pt</code>). Scrubbing a 14-day window across the embedded Wavelet Matrix inside a 4 GiB RAM cap answers 600 held-out spatio-temporal box queries at <b><code>5.79 ms</code> p50 / <code>17.87 ms</code> p95</b> (<code>164.4 MiB</code> peak process RSS / <code>VmHWM</code>).</sub>
+![Interactive time scrubbing over 1.22 billion timed NOAA AIS ship positions in one 4.88 GiB .gpt2 file: Lake Superior shipping stops in mid-January and resumes in late March](docs/images/readme-ais-scrub.gif)
+<sub><b>1.22 billion timed NOAA AIS ship positions</b> (US waters, Jan–May 2023) in one <code>4.88 GiB</code> <code>.gpt2</code> file (<code>4.30 B/pt</code>). Above: scrubbing a 14-day window across the embedded Wavelet Matrix. In the 4 GiB held-out benchmark below (600 non-tile-aligned 1h/1d boxes), the same file answers at <b><code>5.79 ms</code> p50 / <code>17.87 ms</code> p95</b> (<code>164.4 MiB</code> peak process RSS / <code>VmHWM</code>).</sub>
 
 ## Try it in 10 seconds
 
@@ -53,7 +53,7 @@ Every number below is measured inside strictly sequential Docker containers capp
 
 | Dataset | Engine | Disk | `VmHWM` | `memory.peak` | Warm p50 / p95 (ms) | VM-Cold p50 (ms) |
 |---|---|---:|---:|---:|---:|---:|
-| **NOAA AIS 1.2B** *(4.88 GiB, out-of-RAM, 5 mo global)* | **`gpstiles_v2 (cache 64 MiB)`** | **4.88 GiB** | **164.4 MiB** | **1.86 GiB** | **5.79 / 17.87** | **14.18** |
+| **NOAA AIS 1.2B** *(4.88 GiB, out-of-RAM, 5 mo US waters)* | **`gpstiles_v2 (cache 64 MiB)`** | **4.88 GiB** | **164.4 MiB** | **1.86 GiB** | **5.79 / 17.87** | **14.18** |
 | | `clickhouse_time` | 17.47 GiB | 1.29 GiB | 4.00 GiB | 6.35 / 46.59 | 37.17 |
 | | `clickhouse_morton` | 6.10 GiB | 1.34 GiB | 4.00 GiB | 142.29 / 2274.40 | 148.30 |
 | | `postgis` | 186.43 GiB | 1.48 GiB | 4.00 GiB | 545.88 / 5731.02 | 529.45 |
@@ -72,11 +72,11 @@ All three datasets also built and passed `gpstiles verify` inside the same `4 Gi
 
 | Tool | Best when you need | How `gpstiles` differs |
 |---|---|---|
-| [ClickHouse / adsb.exposed](https://github.com/ClickHouse/adsb.exposed) | Arbitrary SQL (`WHERE fare > 20`), joins, streaming inserts, or narrow 1h/1d slices over multi-year single-city data (ClickHouse `ORDER BY (ts, morton)` wins NYC 668M `3.32` vs `13.95 ms`) | Zero database server: one ~400 KB binary + one file per dataset, `3.6×` less disk (`4.88` vs `17.47 GiB` on AIS), `8×` lower process `VmHWM` (`164 MiB` vs `1.29 GiB`), faster on global AIS & T-Drive, and sparse-pyramid full-history tiles without a time scan |
+| [ClickHouse / adsb.exposed](https://github.com/ClickHouse/adsb.exposed) | Arbitrary SQL (`WHERE fare > 20`), joins, streaming inserts, or narrow 1h/1d slices over multi-year single-city data (ClickHouse `ORDER BY (ts, morton)` wins NYC 668M `3.32` vs `13.95 ms`) | Zero database server: one `≤ 512 KiB` binary + one file per dataset, `3.6×` less disk (`4.88` vs `17.47 GiB` on AIS), `8×` lower process `VmHWM` (`164 MiB` vs `1.29 GiB`), faster on multi-region US AIS & T-Drive, and sparse-pyramid full-history tiles without a time scan |
 | PostGIS | Transactional CRUD, polygons/lines, spatial joins, CRS reprojection | Strictly read-only Web Mercator points + optional bucketed time; `29×–38×` smaller disk (`4.88` vs `186.43 GiB` on AIS) and `42×–94×` lower warm median latency |
 | [datamaps](https://github.com/e-n-f/datamaps) (Erica Fischer) | Minimalist CLI dot-density PNGs over an `mmap`-ed Z-order file | Builds on the same sorted Z-order idea; adds compressed `pread()` `.gpt2` with per-block CRC-32, exact box/hover counts, Wavelet-Matrix time filtering & histograms, streamed CSV export, GPX/quoted-CSV import, and an embedded Leaflet UI |
 | tippecanoe | Pre-built vector tiles with per-feature attributes (often dropping points at low zooms) | Draws every point on demand from sorted Z-order slices + sparse dense-tile pyramids with no point dropping |
-| datashader | Arbitrary Python/Dask/Numba rasterization pipelines | Same aggregate-every-point heat map as a ~400 KB standalone C server |
+| datashader | Arbitrary Python/Dask/Numba rasterization pipelines | Same aggregate-every-point heat map as a `≤ 512 KiB` standalone C server |
 
 ## How it works
 

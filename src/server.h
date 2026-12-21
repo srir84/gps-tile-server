@@ -190,6 +190,11 @@ struct server_opts {
     int public_cache;               /* 1 when --public-cache switches versioned (?v=) tiles to public */
 };
 
+/* Prepares one compiled-in www/ asset for serving: inflates zlib payloads (zsize > 0), returns
+ * uncompressed payloads directly (zsize == 0, *owned_out = NULL), and verifies that the root map
+ * page ("/") contains src="/app.js". Caller frees *owned_out when non-NULL. Returns 0 or -1. */
+int server_www_prepare_file(const struct www_file *f, const unsigned char **body_out, unsigned char **owned_out);
+
 /* Listens on host:port (port 0: any free port) and serves until killed. A client has `timeout` seconds
  * to send its whole request, min(timeout, 2) seconds idle between keep-alive requests, and 6 × timeout to
  * read a non-export answer (an export: any time, but no pause of more than 3 × timeout and at least

@@ -38,8 +38,9 @@ if [ "$#" -eq 2 ]; then
     [ -n "$out_dir" ] || die "out_dir cannot be empty"
 fi
 # Checked before anything else, and exactly: the version becomes part of paths that are removed below.
-[ "$version" = test ] || [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
-    die "usage: tools/release.sh [--package-only] test | x.y.z [out_dir]"
+# Accepts PEP 440 prereleases (x.y.zrcN, N >= 1) while rejecting hyphenated strings like 1.2.3-rc1.
+[ "$version" = test ] || [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(rc[1-9][0-9]*)?$ ]] ||
+    die "usage: tools/release.sh [--package-only] test | x.y.z[rcN] [out_dir]"
 
 if [ "$package_only" = 0 ] && [ "$has_out_dir" = 1 ]; then
     die "unexpected extra argument: $out_dir"
@@ -144,9 +145,17 @@ fi
 
 if [ "$os_tag" = macos ]; then
     mode_flags="-O2 -mmacosx-version-min=$MIN_MACOS"
+    gc_ldflags="-Wl,-dead_strip"
     build_cc=cc
 else
-    mode_flags="-O2"
+    # Hardened Linux release flags: PIE + full RELRO, no unused C++ unwind tables in stripped C11
+    # binary, and 2-LOAD 64 KiB alignment on arm64 (matching Ubuntu 24.04 arm64's layout so
+    # binutils 2.41 separate-code does not add ~110 KiB of zero-page padding).
+    mode_flags="-O2 -fPIE -fno-asynchronous-unwind-tables -fno-unwind-tables"
+    gc_ldflags="-Wl,--gc-sections -pie -Wl,-z,relro,-z,now"
+    if [ "$arch_tag" = arm64 ]; then
+        gc_ldflags="$gc_ldflags -Wl,-z,noseparate-code"
+    fi
     build_cc="${RELEASE_CC:-cc}"
     case "$build_cc" in
         cc|gcc|clang) ;;
@@ -157,7 +166,7 @@ fi
 env -u MAKEFLAGS -u MFLAGS -u GNUMAKEFLAGS -u MAKEFILES -u CFLAGS -u CPPFLAGS -u LDFLAGS -u LDLIBS \
     -u CC -u ALL_CFLAGS -u PYTHON -u CPATH -u C_INCLUDE_PATH -u LIBRARY_PATH -u LD_LIBRARY_PATH -u LD_RUN_PATH -u LD_PRELOAD \
     make -C "$src" --no-print-directory -s B="$work/obj" CC="$build_cc" LDLIBS="-lm -lz" \
-    GPSTILES_VERSION="$version" MODE_FLAGS="$mode_flags" all \
+    GPSTILES_VERSION="$version" MODE_FLAGS="$mode_flags" GC_LDFLAGS="$gc_ldflags" all \
     > "$work/make.log" 2>&1 || die "build failed: $work/make.log"
 
 # Check unstripped binary FIRST (before stripping staged copy) so static/local symbols cannot hide!
@@ -225,20 +234,50 @@ sys.exit(0 if aligns and all(a >= 65536 for a in aligns) else 1)
             die "linux-arm64 ELF LOAD alignment < 0x10000"
         fi
     fi
-    # Fail-closed check of max required GLIBC version (supports 2- and 3-part versions; enforces <= 2.39 floor).
-    dyn_syms=$(objdump -T "$unstripped") || die "objdump -T failed on $unstripped"
-    printf '%s\n' "$dyn_syms" | python3 -I -B -c '
+    # Verify PIE (ET_DYN) and full RELRO (GNU_RELRO + BIND_NOW) hardening on Linux release binaries.
+    echo "$elf_hdr" | grep -q "DYN" || die "Linux release binary is not PIE (ET_DYN)"
+    readelf -lW "$unstripped" | grep -q "GNU_RELRO" || die "Linux release binary missing GNU_RELRO"
+    readelf -d "$unstripped" | grep -Eq "BIND_NOW|FLAGS_1.*NOW" || die "Linux release binary missing full RELRO (BIND_NOW)"
+    # Fail-closed check of max required GLIBC version & ABI needs: versioned releases strictly enforce
+    # <= 2.28 (manylinux_2_28 compatibility for Debian 10+, Ubuntu 20.04+, RHEL 8+, Google Colab);
+    # `test` builds default to <= 2.39 on modern CI hosts unless RELEASE_MAX_GLIBC=2.28 is specified.
+    if [ "$version" != test ]; then
+        max_glibc="${RELEASE_MAX_GLIBC:-2.28}"
+    else
+        max_glibc="${RELEASE_MAX_GLIBC:-2.39}"
+    fi
+    [[ $max_glibc =~ ^[0-9]+\.[0-9]+$ ]] || die "bad RELEASE_MAX_GLIBC '$max_glibc' (want X.Y)"
+    dyn_syms=$(LC_ALL=C objdump -T "$unstripped") || die "objdump -T failed on $unstripped"
+    ver_info=$(LC_ALL=C readelf -V "$unstripped") || die "readelf -V failed on $unstripped"
+    dyn_hdr=$(LC_ALL=C readelf -d "$unstripped") || die "readelf -d failed on $unstripped"
+    glibc_max_found=$(printf '%s\n---VER---\n%s\n---DYN---\n%s\n' "$dyn_syms" "$ver_info" "$dyn_hdr" | python3 -I -B -c '
 import re, sys
-vers = [tuple(int(x) for x in m.split(".")) for m in re.findall(r"GLIBC_([0-9]+(?:\.[0-9]+)+)", sys.stdin.read())]
+lim = tuple(int(x) for x in sys.argv[1].split("."))
+ver = sys.argv[2]
+hard_cap = (2, 28) if ver != "test" else (2, 39)
+if lim > hard_cap:
+    sys.stderr.write(f"RELEASE_MAX_GLIBC={sys.argv[1]} exceeds allowed ceiling {hard_cap[0]}.{hard_cap[1]} for {ver}\n")
+    sys.exit(1)
+raw = sys.stdin.read()
+syms_part, rest = raw.split("\n---VER---\n", 1)
+ver_part, dyn_part = rest.split("\n---DYN---\n", 1)
+vers = [tuple(int(x) for x in m.split(".")) for m in re.findall(r"GLIBC_([0-9]+(?:\.[0-9]+)+)", syms_part + "\n" + ver_part)]
 if not vers:
     sys.stderr.write("no GLIBC_ symbol versions found in dynamic Linux binary\n")
     sys.exit(1)
 mx = max(vers)
-if mx > (2, 39):
-    mx_s = ".".join(map(str, mx))
-    sys.stderr.write(f"Linux binary requires GLIBC_{mx_s} (> 2.39 floor)\n")
+mx_s = ".".join(map(str, mx))
+if mx > lim:
+    sys.stderr.write(f"Linux binary requires GLIBC_{mx_s} (> {sys.argv[1]} floor)\n")
     sys.exit(1)
-' || die "GLIBC version floor check failed"
+if lim < (2, 36):
+    abi_tags = re.findall(r"GLIBC_ABI_[A-Za-z0-9_]+", ver_part)
+    if abi_tags or re.search(r"\((?:RELR|RELRSZ|RELRENT)\)", dyn_part):
+        why = ", ".join(abi_tags) if abi_tags else "DT_RELR"
+        sys.stderr.write(f"Linux binary requires post-2.35 glibc ABI/RELR ({why}) incompatible with <= {sys.argv[1]}\n")
+        sys.exit(1)
+print(f"GLIBC_{mx_s}")
+' "$max_glibc" "$version") || die "GLIBC version floor check failed"
 fi
 
 name=gpstiles-$([ "$version" = test ] && echo test || echo "$version")-$os_tag-$arch_tag
@@ -254,6 +293,8 @@ fi
 stripped_bytes=$(python3 -I -B -c 'import os, sys; print(os.path.getsize(sys.argv[1]))' "$stage/gpstiles") || exit 1
 [ "$stripped_bytes" -gt 0 ] && [ "$stripped_bytes" -le "$MAX_STRIPPED_BYTES" ] ||
     die "stripped binary size ${stripped_bytes} B exceeds ${MAX_STRIPPED_BYTES} B limit"
+LC_ALL=C grep -q 'src="/app.js"' "$stage/gpstiles" ||
+    die "stripped release binary lost src=\"/app.js\" marker required by tools/deploy.sh has_page()"
 
 cp "$src/tools/README-release.md" "$stage/README.md" || exit 1
 cp "$src/www/leaflet/LICENSE" "$stage/LEAFLET-LICENSE" || exit 1
@@ -481,7 +522,11 @@ eit_times = sorted(ln.split(",")[2] for ln in eit_lines[1:])
 assert eit_times == ["2023-11-14T22:13:20Z", "2023-11-14T22:15:00Z"], eit_lines
 PY
 
-echo "release: smoke test green on the unpacked package ($url, $os_tag-$arch_tag, stripped=${stripped_bytes} B)"
+if [ "$os_tag" = linux ]; then
+    echo "release: smoke test green on the unpacked package ($url, $os_tag-$arch_tag, stripped=${stripped_bytes} B, ${glibc_max_found})"
+else
+    echo "release: smoke test green on the unpacked package ($url, $os_tag-$arch_tag, stripped=${stripped_bytes} B)"
+fi
 
 write_sha256() {
     local dir=$1 file=$2
@@ -495,11 +540,13 @@ write_sha256() {
 if [ "$package_only" = 1 ]; then
     dest="${out_dir:-$work}"
     mkdir -p "$dest" || exit 1
-    if [ "$version" != test ]; then
+    dest_real=$(cd "$dest" && pwd -P)
+    work_real=$(cd "$work" && pwd -P)
+    if [ "$version" != test ] && [ "$dest_real" != "$work_real" ]; then
         [ ! -e "$dest/$name.tar.gz" ] && [ ! -e "$dest/$name.tar.gz.sha256" ] ||
             die "$dest/$name.tar.gz already exists: refusing to overwrite published artifact"
     fi
-    if [ "$(cd "$dest" && pwd -P)" != "$(cd "$work" && pwd -P)" ]; then
+    if [ "$dest_real" != "$work_real" ]; then
         tmp_pkg="$dest/.$name.tar.gz.part.$$"
         cp "$work/$name.tar.gz" "$tmp_pkg" && mv "$tmp_pkg" "$dest/$name.tar.gz" || { rm -f "$tmp_pkg"; exit 1; }
     fi

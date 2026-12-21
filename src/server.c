@@ -4231,6 +4231,61 @@ int server_run(const char *host, unsigned port, unsigned timeout, const struct d
     return server_run_opts(host, port, timeout, datasets, count, NULL);
 }
 
+static int bytes_contain_lit(const unsigned char *hay, size_t hay_len, const char *needle)
+{
+    size_t nlen = strlen(needle);
+    if (nlen == 0u)
+        return 1;
+    if (hay == NULL || hay_len < nlen)
+        return 0;
+    for (size_t i = 0u; i <= hay_len - nlen; i++) {
+        if (hay[i] == (unsigned char)needle[0] && memcmp(hay + i, needle, nlen) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+/* Read-only volatile pointer (in .data.rel.ro under RELRO) prevents -O2 inline memcmp immediate
+ * folding from eliding the literal in .rodata, keeping tools/deploy.sh has_page() true while
+ * server_www_prepare_file() enforces that the inflated "/" root page actually contains it. */
+static const char *const volatile www_root_marker = "src=\"/app.js\"";
+
+int server_www_prepare_file(const struct www_file *f, const unsigned char **body_out, unsigned char **owned_out)
+{
+    if (f == NULL || body_out == NULL || owned_out == NULL || (f->size > 0u && f->data == NULL))
+        return -1;
+    *body_out = NULL;
+    *owned_out = NULL;
+
+    const unsigned char *body = NULL;
+    unsigned char *owned = NULL;
+    if (f->zsize > 0u) {
+        if (f->data == NULL)
+            return -1;
+        owned = malloc(f->size > 0u ? f->size : 1u);
+        if (owned == NULL)
+            return -1;
+        uLongf out_len = (uLongf)f->size;
+        if (uncompress(owned, &out_len, f->data, (uLong)f->zsize) != Z_OK || (size_t)out_len != f->size) {
+            free(owned);
+            return -1;
+        }
+        body = owned;
+    } else {
+        body = f->data;
+    }
+
+    /* Self-check the inflated root map page and retain src="/app.js" for tools/deploy.sh has_page(). */
+    if (f->path != NULL && strcmp(f->path, "/") == 0 && !bytes_contain_lit(body, f->size, www_root_marker)) {
+        free(owned);
+        return -1;
+    }
+
+    *body_out = body;
+    *owned_out = owned;
+    return 0;
+}
+
 static void on_pid1_stop(int sig)
 {
     _exit(128 + sig);
@@ -4322,24 +4377,8 @@ int server_run_opts(const char *host, unsigned port, unsigned timeout, const str
     int precomp_ok = (s.www_bodies != NULL && s.www_owned != NULL &&
                       server_render_fingerprint(&s.render_fp1, &s.render_fp2) == 0);
     for (size_t i = 0; i < www_file_count && precomp_ok; i++) {
-        if (www_files[i].zsize > 0u) {
-            unsigned char *raw = malloc(www_files[i].size > 0u ? www_files[i].size : 1u);
-            if (raw == NULL) {
-                precomp_ok = 0;
-                break;
-            }
-            uLongf out_len = (uLongf)www_files[i].size;
-            if (uncompress(raw, &out_len, www_files[i].data, (uLong)www_files[i].zsize) != Z_OK ||
-                (size_t)out_len != www_files[i].size) {
-                free(raw);
-                precomp_ok = 0;
-                break;
-            }
-            s.www_owned[i] = raw;
-            s.www_bodies[i] = raw;
-        } else {
-            s.www_bodies[i] = www_files[i].data;
-        }
+        if (server_www_prepare_file(&www_files[i], &s.www_bodies[i], &s.www_owned[i]) != 0)
+            precomp_ok = 0;
     }
     s.base_png_encodes = tilefile_total_png_encodes();
     s.base_chunk_reads = tilefile_total_chunk_reads();

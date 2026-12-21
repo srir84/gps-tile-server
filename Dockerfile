@@ -1,4 +1,4 @@
-# Multi-stage Dockerfile for gpstiles: ~400 KB stripped C11 binary + zlib1g only.
+# Multi-stage Dockerfile for gpstiles: <= 512 KiB stripped C11 binary + zlib1g only.
 # Quick demo (2M synthetic timed global flights):
 #   docker build -t gpstiles . && docker run --rm -p 8080:8080 gpstiles
 # Serve your own .gpt2 datasets (probe readiness at GET /healthz):

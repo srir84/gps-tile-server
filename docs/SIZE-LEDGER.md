@@ -1,0 +1,34 @@
+# Binary-Size Ledger (`gpstiles` `<= 512 KiB` Stripped Budget)
+
+Hard invariant: the stripped `gpstiles` release binary must remain **`<= 524,288 B` (`512 KiB`)** on all three shipping platforms (`macos-arm64`, `linux-x86_64`, `linux-arm64`), enforced in CI by [`tools/size-gate.sh`](../tools/size-gate.sh) and [`tools/release.sh`](../tools/release.sh).
+
+## Pinned Linux Release Containers (`manylinux_2_28`, `GLIBC <= 2.28`)
+
+| Target | Digest-pinned container | Toolchain / glibc |
+|---|---|---|
+| `linux-x86_64` | `quay.io/pypa/manylinux_2_28_x86_64@sha256:70ef1f19865cfe172f19bc340a8937d119f29a00822803ae3f1880a6e5ae4de7` | GCC 14.2.1, GNU ld 2.41, glibc 2.28 |
+| `linux-arm64` | `quay.io/pypa/manylinux_2_28_aarch64@sha256:1f465d74b21124b939ef162897c89b92d97d287e3e82480618edd5a9ae5126a6` | GCC 14.2.1, GNU ld 2.41, glibc 2.28 |
+| `macos-arm64` | GitHub `macos-15` / Apple Clang (`-mmacosx-version-min=13.0`) | Apple Clang, `libSystem` + `libz` only |
+
+## Measured Ledger
+
+| Milestone | `linux-x86_64` | `linux-arm64` | `macos-arm64` | ARM64 64 KiB `ceiling_gap` | Notes |
+|---|---:|---:|---:|---:|---|
+| `v2.3.0` (`88bd7e0`, Ubuntu 24.04) | `473,384 B` | `460,864 B` | `447,176 B` | `27,772 B` | Historical pre-`manylinux_2_28` baseline (`GLIBC <= 2.39`) |
+| **Step 31 (`manylinux_2_28` + HTML zlib + Linux PIE/RELRO)** | **`432,720 B`** (`+91,568 B` free) | **`395,856 B`** (`+128,432 B` free) | **`447,240 B`** (`+77,048 B` free) | **`74,008 B`** (`next_step=8,472 B`, 2 `LOAD`s `Align=0x10000`) | Compresses `www/index.html` (`12,155 B -> 3,761 B`), hardens Linux release binaries (`-fPIE -pie -Wl,-z,relro,-z,now`), strips unused C++ `.eh_frame` unwind tables from stripped C11 release builds, matches Ubuntu 24.04's 2-`LOAD` `0x10000` layout on `arm64` (`-Wl,-z,noseparate-code`), and enforces `GLIBC <= 2.28` + no post-2.35 `DT_RELR` |
+
+## Step Budgets (v2.4.0 & v3.0.0)
+
+| Step | Feature | Allowed Delta Cap |
+|---|---|---:|
+| **31** | `manylinux_2_28` baseline, `tools/size-gate.sh`, `index.html` compression, README accuracy | Re-baseline (`-40,656 B` x86_64, `-65,000 B` arm64) |
+| **32** | Frozen `docs/FORMAT.md` + `import --raw 16\|24` | `<= +1,536 B` |
+| **33** | `.counts` tiles (`GPSCNT1`) + TileJSON + `--allow-frame-origin` | `<= +6,144 B` |
+| **34** | `pip install gpstiles` wheel (`python/`) + MapLibre/deck.gl `examples/` | `0 B` |
+| **35** | Monthly-NYC ABBA proof + `ReadBatch` (`POSIX_FADV_WILLNEED`) | `<= +5,120 B` |
+| **36** | Browser-local WASM reader (`make wasm`, separate artifact) | `0 B` net native |
+| **37** | **v3.0:** Exact single-polygon `GET ?poly=` | `<= +16,384 B` |
+| **38** | **v3.0:** Disjoint epoch segments + `.gpsm` manifest + `merge` (gated on Step 35) | `<= +20,480 B` |
+| **39** | Bare-metal Linux NVMe + EBS gp3 + DuckDB/ClickHouse/PostGIS/Polygon benchmarks | `0 B` |
+
+Sum of all future feature caps (Steps 32–38): **`49,664 B` (`48.5 KiB`)**, comfortably inside all three platforms' measured headroom (`89.4 KiB` x86_64, `72.3 KiB` ARM64 64 KiB cliff `ceiling_gap`, `75.2 KiB` macOS arm64). Note: because ARM64 ELF and macOS Mach-O binaries step in `64 KiB` / `16 KiB` alignment quanta, per-step delta caps are tracked primarily on `linux-x86_64` (`4 KiB` alignment) and `size -A` `.text + .rodata + .data.rel.ro` sums, while `<= 524,288 B` and ARM64 `ceiling_gap` are enforced unconditionally on every platform.

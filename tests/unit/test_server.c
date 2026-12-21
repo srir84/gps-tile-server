@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <zlib.h>
 
 #include "build.h"
 #include "geo.h"
@@ -545,6 +546,71 @@ static void tile_etag_ex_and_dataset_vtag_fold_max_and_rotate_deterministically(
     CHECK_EQ_U64(0u, server_tile_downgrade_headers(200, date, conn, 1u, 1u, etag, hdr, 16u));
 }
 
+static void www_prepare_file_handles_compressed_uncompressed_and_root_check(void)
+{
+    /* 1. Every compiled-in www_files[] asset prepares cleanly (whether built compressed with Python
+     *    or uncompressed via tools/embed.sh's od fallback); "/" must have > 100 bytes and src="/app.js". */
+    int saw_root = 0;
+    for (size_t i = 0u; i < www_file_count; i++) {
+        const unsigned char *body = NULL;
+        unsigned char *owned = NULL;
+        CHECK(server_www_prepare_file(&www_files[i], &body, &owned) == 0);
+        CHECK(body != NULL);
+        if (www_files[i].zsize > 0u) {
+            CHECK(owned != NULL);
+        } else {
+            CHECK(owned == NULL && body == www_files[i].data);
+        }
+        if (strcmp(www_files[i].path, "/") == 0) {
+            saw_root = 1;
+            CHECK(www_files[i].size > 100u);
+        }
+        free(owned);
+    }
+    CHECK(saw_root == 1);
+
+    /* 2. Synthetic zlib-compressed root page (zsize > 0) inflates byte-identically and passes root check. */
+    const unsigned char raw_root[] = "<!doctype html><script src=\"/app.js\"></script>";
+    unsigned char zbuf[128];
+    uLongf zlen = (uLongf)sizeof zbuf;
+    CHECK(compress2(zbuf, &zlen, raw_root, (uLong)(sizeof raw_root - 1u), 9) == Z_OK);
+    struct www_file comp_root = {"/", "text/html; charset=utf-8", zbuf, sizeof raw_root - 1u, (size_t)zlen};
+    const unsigned char *body = NULL;
+    unsigned char *owned = NULL;
+    CHECK(server_www_prepare_file(&comp_root, &body, &owned) == 0);
+    CHECK(body != NULL && owned != NULL && memcmp(body, raw_root, sizeof raw_root - 1u) == 0);
+    free(owned);
+    owned = NULL;
+
+    /* 3. Uncompressed fallback (zsize == 0) returns the input pointer directly without allocation. */
+    struct www_file uncomp_root = {"/", "text/html; charset=utf-8", raw_root, sizeof raw_root - 1u, 0u};
+    CHECK(server_www_prepare_file(&uncomp_root, &body, &owned) == 0);
+    CHECK(body == raw_root && owned == NULL);
+
+    const unsigned char raw_css[] = "body{margin:0}";
+    struct www_file uncomp_css = {"/app.css", "text/css; charset=utf-8", raw_css, sizeof raw_css - 1u, 0u};
+    CHECK(server_www_prepare_file(&uncomp_css, &body, &owned) == 0);
+    CHECK(body == raw_css && owned == NULL);
+
+    /* 4. Root HTML missing src="/app.js" (both uncompressed and compressed) is rejected without leaking. */
+    const unsigned char bad_root[] = "<!doctype html><p>missing script</p>";
+    struct www_file uncomp_bad_root = {"/", "text/html; charset=utf-8", bad_root, sizeof bad_root - 1u, 0u};
+    CHECK(server_www_prepare_file(&uncomp_bad_root, &body, &owned) == -1);
+    CHECK(body == NULL && owned == NULL);
+    uLongf bad_zlen = (uLongf)sizeof zbuf;
+    CHECK(compress2(zbuf, &bad_zlen, bad_root, (uLong)(sizeof bad_root - 1u), 9) == Z_OK);
+    struct www_file comp_bad_root = {"/", "text/html; charset=utf-8", zbuf, sizeof bad_root - 1u, (size_t)bad_zlen};
+    CHECK(server_www_prepare_file(&comp_bad_root, &body, &owned) == -1);
+    CHECK(body == NULL && owned == NULL);
+
+    /* 5. Corrupted zlib payload (zsize > 0) and NULL args fail closed without leaking. */
+    const unsigned char junk[] = {0x78, 0x9c, 0xff, 0xff, 0x00};
+    struct www_file bad_zlib = {"/app.js", "text/javascript; charset=utf-8", junk, 64u, sizeof junk};
+    CHECK(server_www_prepare_file(&bad_zlib, &body, &owned) == -1);
+    CHECK(body == NULL && owned == NULL);
+    CHECK(server_www_prepare_file(NULL, &body, &owned) == -1);
+}
+
 const struct check_case server_cases[] = {
     {"etag_compute_is_deterministic_and_sensitive_to_bytes_and_points",
      "non-deterministic ETag, missing byte sensitivity, or identical PNG bytes with different X-Points sharing an ETag (step 22)",
@@ -573,5 +639,8 @@ const struct check_case server_cases[] = {
     {"tile_etag_ex_and_dataset_vtag_fold_max_and_rotate_deterministically",
      "server_tile_etag_ex drifting from Step 27 when has_max=0, omitting ?max=N from ETag, or server_dataset_vtag failing format/rotation checks (step 28)",
      tile_etag_ex_and_dataset_vtag_fold_max_and_rotate_deterministically},
+    {"www_prepare_file_handles_compressed_uncompressed_and_root_check",
+     "compressed www/index.html failing to inflate, uncompressed zsize==0 fallback breaking, corrupt zlib payload crashing/leaking, or root page missing src=\"/app.js\" passing startup check (step 31)",
+     www_prepare_file_handles_compressed_uncompressed_and_root_check},
 };
 const size_t server_cases_count = sizeof server_cases / sizeof server_cases[0];

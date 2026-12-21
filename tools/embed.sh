@@ -14,9 +14,9 @@ files = sys.argv[1:]
 meta = []
 for i, fn in enumerate(files):
     raw = open(fn, "rb").read()
-    # Keep index.html uncompressed so deploy.sh has_page() detects src="/app.js" and both
-    # uncompressed (zsize==0) and zlib-compressed (zsize>0) paths in server.c stay exercised.
-    comp = zlib.compress(raw, 9) if (raw and not fn.endswith(".html")) else b""
+    # Compress every asset (including index.html); server_www_prepare_file() validates
+    # src="/app.js" after inflating "/", keeping deploy.sh has_page() working on stripped binaries.
+    comp = zlib.compress(raw, 9) if raw else b""
     if comp and len(comp) < len(raw):
         blob, zlen = comp, len(comp)
     else:
