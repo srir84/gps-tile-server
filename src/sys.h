@@ -35,6 +35,10 @@ FILE *sys_tmpfile(void);
 char *sys_strdup(const char *s);
 int sys_posix_memalign(void **memptr, size_t alignment, size_t size);
 ssize_t sys_pread(int fd, void *buf, size_t count, off_t offset);
+static inline int sys_close(int fd)
+{
+    return close(fd);
+}
 int sys_fsync(int fd);
 int sys_fseeko(FILE *stream, off_t offset, int whence);
 int sys_ftruncate(int fd, off_t length);
@@ -101,10 +105,20 @@ static inline int sys_posix_memalign(void **memptr, size_t alignment, size_t siz
     return posix_memalign(memptr, alignment, size);
 }
 
+#ifdef GPSTILES_WASM
+ssize_t sys_pread(int fd, void *buf, size_t count, off_t offset);
+int sys_close(int fd);
+#else
 static inline ssize_t sys_pread(int fd, void *buf, size_t count, off_t offset)
 {
     return pread(fd, buf, count, offset);
 }
+
+static inline int sys_close(int fd)
+{
+    return close(fd);
+}
+#endif
 
 static inline int sys_fsync(int fd)
 {

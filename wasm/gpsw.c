@@ -1,0 +1,1256 @@
+/* gpsw.c: WebAssembly exported read-only query API for gpstiles (step 36).
+ * Drives the exact C11 reader (gpt2, wm, for64, geo, area, render, countswire, verify) over
+ * synchronous sys_pread() handles with fail-closed corruption/mutation latches. */
+#define _POSIX_C_SOURCE 200809L
+
+#include <errno.h>
+#include <inttypes.h>
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <zlib.h>
+
+#include "area.h"
+#include "build.h"
+#include "countswire.h"
+#include "geo.h"
+#include "gpt2.h"
+#include "render.h"
+#include "sys.h"
+#include "tilefile.h"
+#include "verify.h"
+#include "version.h"
+
+#define GPSW_OK 0
+#define GPSW_E_BAD_ARG -1
+#define GPSW_E_NOMEM -2
+#define GPSW_E_CORRUPT -3
+#define GPSW_E_IO -4
+#define GPSW_E_BAD_TILE -5
+
+#define GPSW_V1_MAX_BYTES (512u * 1024u * 1024u)
+#define GPSW_READ_CHUNK (16u * 1024u * 1024u)
+#define GPSW_MAX_EXPORT 1000000u
+#define GPSW_MAX_CSV_BYTES (128u * 1024u * 1024u)
+#define GPSW_VTAG_LEN 32u
+#define GPSW_ETAG_SIZE 40u
+
+struct gpsw_ds {
+    struct tilefile tf;
+    unsigned char *v1_buf;
+    char id[65];
+    uint64_t fp1;
+    uint64_t fp2;
+    char v_tag[GPSW_VTAG_LEN + 1u];
+    int corrupt;
+    int mutated;
+};
+
+static unsigned char *g_out_buf = NULL;
+static uint32_t g_out_len = 0u;
+static uint64_t g_out_u64[4] = {0, 0, 0, 0};
+static char g_last_err[256] = "";
+static int g_render_fp_ready = 0;
+static uint64_t g_render_fp1 = 0u;
+static uint64_t g_render_fp2 = 0u;
+
+static void set_err(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_last_err, sizeof g_last_err, fmt, ap);
+    va_end(ap);
+}
+
+static void clear_out(void)
+{
+    free(g_out_buf);
+    g_out_buf = NULL;
+    g_out_len = 0u;
+    g_out_u64[0] = 0u;
+    g_out_u64[1] = 0u;
+    g_out_u64[2] = 0u;
+    g_out_u64[3] = 0u;
+    g_last_err[0] = '\0';
+}
+
+/* ---- Hashing helpers (byte-identical to src/server.c) ---- */
+
+static uint64_t mix64(uint64_t x)
+{
+    x ^= x >> 30;
+    x *= UINT64_C(0xbf58476d1ce4e5b9);
+    x ^= x >> 27;
+    x *= UINT64_C(0x94d049bb133111eb);
+    return x ^ (x >> 31);
+}
+
+static void hash_bytes(uint64_t *h1, uint64_t *h2, const unsigned char *p, size_t n)
+{
+    uint64_t a = *h1, b = *h2;
+    for (size_t i = 0u; i < n; i++) {
+        a ^= (uint64_t)p[i];
+        a *= UINT64_C(1099511628211);
+        b = mix64(b ^ ((uint64_t)p[i] + UINT64_C(0x9e3779b97f4a7c15) + (a >> 17)));
+    }
+    *h1 = a;
+    *h2 = b;
+}
+
+static void hash_u32_le(uint64_t *h1, uint64_t *h2, uint32_t v)
+{
+    unsigned char b[4] = {(unsigned char)(v & 0xffu), (unsigned char)((v >> 8) & 0xffu),
+                          (unsigned char)((v >> 16) & 0xffu), (unsigned char)((v >> 24) & 0xffu)};
+    hash_bytes(h1, h2, b, sizeof b);
+}
+
+static void hash_u64_le(uint64_t *h1, uint64_t *h2, uint64_t v)
+{
+    unsigned char b[8];
+    for (unsigned i = 0u; i < 8u; i++)
+        b[i] = (unsigned char)((v >> (8u * i)) & 0xffu);
+    hash_bytes(h1, h2, b, sizeof b);
+}
+
+static void hash_tlv(uint64_t *h1, uint64_t *h2, unsigned char tag, const void *data, size_t len)
+{
+    hash_bytes(h1, h2, &tag, 1u);
+    hash_u64_le(h1, h2, (uint64_t)len);
+    if (len > 0u)
+        hash_bytes(h1, h2, (const unsigned char *)data, len);
+}
+
+static int ensure_render_fp(void)
+{
+    if (g_render_fp_ready)
+        return 0;
+    uint64_t *counts = calloc(RENDER_PIXELS, sizeof *counts);
+    if (counts == NULL)
+        return -1;
+    for (size_t i = 0u; i < 16u; i++)
+        counts[i * 257u] = (uint64_t)(i * 60u + 1u);
+    unsigned char *png1 = NULL;
+    size_t sz1 = 0u;
+    if (render_png(counts, 1000u, &png1, &sz1) != 0) {
+        free(counts);
+        return -1;
+    }
+    memset(counts, 0, RENDER_PIXELS * sizeof *counts);
+    for (size_t i = 0u; i < 1000u; i++)
+        counts[i] = (uint64_t)(i + 1u);
+    unsigned char *png2 = NULL;
+    size_t sz2 = 0u;
+    if (render_png(counts, 1000u, &png2, &sz2) != 0) {
+        free(png1);
+        free(counts);
+        return -1;
+    }
+    uint64_t h1 = UINT64_C(14695981039346656037);
+    uint64_t h2 = UINT64_C(0x243f6a8885a308d3);
+    const char *ver = GPSTILES_VERSION;
+    const char *sh = GPSTILES_RENDER_SRC_HASH;
+    const char *abi = render_abi();
+    const char *zver = zlibVersion();
+    hash_tlv(&h1, &h2, 'V', ver, strlen(ver));
+    hash_tlv(&h1, &h2, 'S', sh, strlen(sh));
+    hash_tlv(&h1, &h2, 'A', abi, strlen(abi));
+    hash_tlv(&h1, &h2, 'Z', zver, strlen(zver));
+    hash_tlv(&h1, &h2, '1', png1, sz1);
+    hash_tlv(&h1, &h2, '2', png2, sz2);
+    g_render_fp1 = mix64(h1 ^ (h2 >> 13));
+    g_render_fp2 = mix64(h2 ^ (h1 << 7));
+    g_render_fp_ready = 1;
+    free(png2);
+    free(png1);
+    free(counts);
+    return 0;
+}
+
+static void compute_vtag(uint64_t fp1, uint64_t fp2, char out[GPSW_VTAG_LEN + 1u])
+{
+    uint64_t h1 = UINT64_C(14695981039346656037);
+    uint64_t h2 = UINT64_C(0x243f6a8885a308d3);
+    unsigned char tag = 'v';
+    hash_bytes(&h1, &h2, &tag, 1u);
+    hash_u64_le(&h1, &h2, fp1);
+    hash_u64_le(&h1, &h2, fp2);
+    hash_u64_le(&h1, &h2, g_render_fp1);
+    hash_u64_le(&h1, &h2, g_render_fp2);
+    h1 = mix64(h1 ^ (h2 >> 13));
+    h2 = mix64(h2 ^ (h1 << 7));
+    snprintf(out, GPSW_VTAG_LEN + 1u, "%016" PRIx64 "%016" PRIx64, h1, h2);
+}
+
+static void compute_tile_etag(const struct gpsw_ds *ds, unsigned fmt, unsigned zoom, uint32_t x, uint32_t y,
+                              int has_time, int64_t t0, int64_t t1, int has_max, uint64_t max_scale,
+                              char out[GPSW_ETAG_SIZE])
+{
+    uint64_t h1 = UINT64_C(14695981039346656037);
+    uint64_t h2 = UINT64_C(0x243f6a8885a308d3);
+    unsigned char rtag = fmt != 0u ? 'C' : 'T';
+    hash_bytes(&h1, &h2, &rtag, 1u);
+    hash_tlv(&h1, &h2, 'D', ds->id, strlen(ds->id));
+    hash_u64_le(&h1, &h2, ds->fp1);
+    hash_u64_le(&h1, &h2, ds->fp2);
+    hash_u64_le(&h1, &h2, g_render_fp1);
+    hash_u64_le(&h1, &h2, g_render_fp2);
+    hash_u32_le(&h1, &h2, (uint32_t)zoom);
+    hash_u32_le(&h1, &h2, x);
+    hash_u32_le(&h1, &h2, y);
+    unsigned char tf = has_time ? 1u : 0u;
+    hash_bytes(&h1, &h2, &tf, 1u);
+    hash_u64_le(&h1, &h2, has_time ? (uint64_t)t0 : 0u);
+    hash_u64_le(&h1, &h2, has_time ? (uint64_t)t1 : 0u);
+    if (has_max && fmt == 0u) {
+        unsigned char mtag = 'M';
+        hash_bytes(&h1, &h2, &mtag, 1u);
+        hash_u64_le(&h1, &h2, max_scale);
+    }
+    h1 = mix64(h1 ^ (h2 >> 13));
+    h2 = mix64(h2 ^ (h1 << 7));
+    snprintf(out, GPSW_ETAG_SIZE, "\"%016" PRIx64 "-%016" PRIx64 "\"", h1, h2);
+}
+
+/* ---- Dynamic text builder ---- */
+
+struct text {
+    char *data;
+    size_t length;
+    size_t capacity;
+    int failed;
+};
+
+static void text_add(struct text *t, const char *fmt, ...)
+{
+    for (int attempt = 0; attempt < 2 && !t->failed; attempt++) {
+        va_list ap;
+        va_start(ap, fmt);
+        int n = vsnprintf(t->data == NULL ? NULL : t->data + t->length, t->capacity - t->length, fmt, ap);
+        va_end(ap);
+        if (n < 0) {
+            t->failed = 1;
+            return;
+        }
+        if ((size_t)n < t->capacity - t->length) {
+            t->length += (size_t)n;
+            return;
+        }
+        size_t need = t->length + (size_t)n + 1u;
+        if (need > GPSW_MAX_CSV_BYTES || need < t->length) {
+            t->failed = 1;
+            return;
+        }
+        size_t cap = t->capacity < 256u ? 256u : t->capacity;
+        while (cap < need) {
+            if (cap > GPSW_MAX_CSV_BYTES / 2u) {
+                cap = need;
+                break;
+            }
+            cap *= 2u;
+        }
+        char *p = realloc(t->data, cap);
+        if (p == NULL) {
+            t->failed = 1;
+            return;
+        }
+        t->data = p;
+        t->capacity = cap;
+    }
+}
+
+static int commit_text(struct text *t)
+{
+    if (t->failed || t->data == NULL || t->length > (size_t)UINT32_MAX) {
+        free(t->data);
+        t->data = NULL;
+        set_err("out of memory");
+        return GPSW_E_NOMEM;
+    }
+    g_out_buf = (unsigned char *)t->data;
+    g_out_len = (uint32_t)t->length;
+    t->data = NULL;
+    return GPSW_OK;
+}
+
+static int valid_id(const char *s)
+{
+    if (s == NULL || s[0] == '\0')
+        return 0;
+    size_t n = strlen(s);
+    if (n > 32u)
+        return 0;
+    for (size_t i = 0u; i < n; i++) {
+        char c = s[i];
+        int ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
+        if (!ok)
+            return 0;
+    }
+    return 1;
+}
+
+static int valid_host(const char *s)
+{
+    if (s == NULL || s[0] == '\0')
+        return 0;
+    size_t n = strlen(s);
+    if (n > 139u)
+        return 0;
+    for (size_t i = 0u; i < n; i++) {
+        char c = s[i];
+        int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' ||
+                 c == ':' || c == '[' || c == ']';
+        if (!ok)
+            return 0;
+    }
+    return 1;
+}
+
+static int check_healthy(const struct gpsw_ds *ds)
+{
+    if (ds == NULL) {
+        set_err("null dataset handle");
+        return GPSW_E_BAD_ARG;
+    }
+    if (ds->corrupt) {
+        set_err("corrupt dataset");
+        return GPSW_E_CORRUPT;
+    }
+    if (ds->mutated) {
+        set_err("mutated or unreadable dataset");
+        return GPSW_E_IO;
+    }
+    return GPSW_OK;
+}
+
+static int latch_tilefile_rc(struct gpsw_ds *ds, int rc)
+{
+    if (rc == 0)
+        return GPSW_OK;
+    const char *detail = tilefile_last_error();
+    if (rc == -1) {
+        set_err("%s", detail[0] != '\0' ? detail : "invalid query parameter");
+        return GPSW_E_BAD_ARG;
+    }
+    if (rc == -2) {
+        set_err("out of memory");
+        return GPSW_E_NOMEM;
+    }
+    if (rc == -4) {
+        ds->mutated = 1;
+        set_err("%s", detail[0] != '\0' ? detail : "read error");
+        return GPSW_E_IO;
+    }
+    ds->corrupt = 1;
+    set_err("%s", detail[0] != '\0' ? detail : "corrupt dataset");
+    return GPSW_E_CORRUPT;
+}
+
+static int latch_area_rc(struct gpsw_ds *ds, int arc)
+{
+    if (arc == AREA_OK)
+        return GPSW_OK;
+    const char *detail = tilefile_last_error();
+    if (arc == AREA_NO_MEMORY) {
+        set_err("out of memory");
+        return GPSW_E_NOMEM;
+    }
+    if (arc == AREA_IO_ERROR) {
+        ds->mutated = 1;
+        set_err("%s", detail[0] != '\0' ? detail : "read error");
+        return GPSW_E_IO;
+    }
+    ds->corrupt = 1;
+    set_err("%s", detail[0] != '\0' ? detail : "corrupt dataset");
+    return GPSW_E_CORRUPT;
+}
+
+static void add_box(struct text *t, const char *name, uint64_t count, uint32_t min_x, uint32_t min_y, uint32_t max_x,
+                    uint32_t max_y)
+{
+    if (count == 0u)
+        text_add(t, "\"%s\":null", name);
+    else
+        text_add(t, "\"%s\":[%.6f,%.6f,%.6f,%.6f]", name, geo_lon(min_x), geo_lat(max_y), geo_lon(max_x),
+                 geo_lat(min_y));
+}
+
+static int read_exact_handle(int handle, unsigned char *dst, size_t len, uint64_t off)
+{
+    if (off > (uint64_t)INT64_MAX || (uint64_t)len > (uint64_t)INT64_MAX - off) {
+        errno = EINVAL;
+        return -1;
+    }
+    size_t done = 0u;
+    while (done < len) {
+        size_t chunk = len - done;
+        if (chunk > GPSW_READ_CHUNK)
+            chunk = GPSW_READ_CHUNK;
+        ssize_t got = sys_pread(handle, dst + done, chunk, (off_t)(off + done));
+        if (got < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (got == 0 || (size_t)got > chunk) {
+            errno = EIO;
+            return -2;
+        }
+        done += (size_t)got;
+    }
+    return 0;
+}
+
+/* ---- CSV export helpers (byte-identical to src/server.c) ---- */
+
+static int format_utc_sec(int64_t ts, char *out, size_t cap)
+{
+    int64_t days, sod;
+    if (ts >= 0) {
+        days = ts / 86400;
+        sod = ts % 86400;
+    } else {
+        uint64_t mag = (uint64_t)(-(ts + 1)) + 1u;
+        uint64_t udays = (mag - 1u) / 86400u + 1u;
+        days = -(int64_t)udays;
+        uint64_t rem = mag % 86400u;
+        sod = rem == 0u ? 0 : (int64_t)(86400u - rem);
+    }
+    int64_t z = days + 719468;
+    int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    unsigned doe = (unsigned)(z - era * 146097);
+    unsigned yoe = (doe - doe / 1460u + doe / 36524u - doe / 146096u) / 365u;
+    int64_t y = (int64_t)yoe + era * 400;
+    unsigned doy = doe - (365u * yoe + yoe / 4u - yoe / 100u);
+    unsigned mp = (5u * doy + 2u) / 153u;
+    unsigned d = doy - (153u * mp + 2u) / 5u + 1u;
+    unsigned m = mp < 10u ? mp + 3u : mp - 9u;
+    y += (m <= 2u);
+    unsigned hh = (unsigned)(sod / 3600);
+    unsigned mm = (unsigned)((sod % 3600) / 60);
+    unsigned ss = (unsigned)(sod % 60);
+    return snprintf(out, cap, "%04" PRId64 "-%02u-%02uT%02u:%02u:%02uZ", y, m, d, hh, mm, ss);
+}
+
+static int put_degrees(char *out, size_t size, double v, double low, double high, uint32_t unit,
+                       uint32_t (*to_unit)(double))
+{
+    v = v < low ? low : v > high ? high : v;
+    int n = 0;
+    for (int decimals = 9; decimals <= 30; decimals++) {
+        n = snprintf(out, size, "%.*f", decimals, v);
+        double back = strtod(out, NULL);
+        if (back >= low && back <= high && to_unit(back) == unit)
+            break;
+    }
+    return n;
+}
+
+struct csv_ctx {
+    struct text *out;
+    const struct area_box *box;
+    int64_t t_epoch;
+    uint32_t t_step;
+};
+
+static int csv_append_bytes(struct text *t, const char *s, size_t len)
+{
+    if (t->failed || len > GPSW_MAX_CSV_BYTES || t->length > GPSW_MAX_CSV_BYTES - len) {
+        t->failed = 1;
+        return 1;
+    }
+    size_t need = t->length + len + 1u;
+    if (need > t->capacity) {
+        size_t cap = t->capacity < 4096u ? 4096u : t->capacity;
+        while (cap < need) {
+            if (cap > GPSW_MAX_CSV_BYTES / 2u) {
+                cap = need;
+                break;
+            }
+            cap *= 2u;
+        }
+        char *p = realloc(t->data, cap);
+        if (p == NULL) {
+            t->failed = 1;
+            return 1;
+        }
+        t->data = p;
+        t->capacity = cap;
+    }
+    memcpy(t->data + t->length, s, len);
+    t->length += len;
+    t->data[t->length] = '\0';
+    return 0;
+}
+
+static int csv_emit_plain(uint32_t x, uint32_t y, void *context)
+{
+    struct csv_ctx *c = context;
+    const struct area_box *b = c->box;
+    char row[128];
+    double west = b->west == 180.0 ? -180.0 : b->west;
+    int n = put_degrees(row, sizeof row, geo_lon(x + 0.5), west, b->east, x, geo_world_x);
+    if (n <= 0 || (size_t)n + 2u >= sizeof row)
+        return 1;
+    row[n] = ',';
+    int m = put_degrees(row + n + 1, sizeof row - (size_t)n - 1u, geo_lat(y + 0.5), b->south, b->north, y, geo_world_y);
+    if (m <= 0 || (size_t)(n + 1 + m + 1) >= sizeof row)
+        return 1;
+    n += 1 + m;
+    row[n++] = '\n';
+    return csv_append_bytes(c->out, row, (size_t)n);
+}
+
+static int csv_emit_timed(uint32_t x, uint32_t y, uint16_t bkt, void *context)
+{
+    struct csv_ctx *c = context;
+    const struct area_box *b = c->box;
+    char row[160];
+    double west = b->west == 180.0 ? -180.0 : b->west;
+    int n = put_degrees(row, sizeof row, geo_lon(x + 0.5), west, b->east, x, geo_world_x);
+    if (n <= 0 || (size_t)n + 2u >= sizeof row)
+        return 1;
+    row[n] = ',';
+    int m = put_degrees(row + n + 1, sizeof row - (size_t)n - 1u, geo_lat(y + 0.5), b->south, b->north, y, geo_world_y);
+    if (m <= 0 || (size_t)(n + 1 + m + 2) >= sizeof row)
+        return 1;
+    n += 1 + m;
+    row[n++] = ',';
+    int64_t ts = c->t_epoch + (int64_t)bkt * (int64_t)c->t_step;
+    int tn = format_utc_sec(ts, row + n, sizeof row - (size_t)n - 1u);
+    if (tn <= 0 || (size_t)(n + tn + 1) >= sizeof row)
+        return 1;
+    n += tn;
+    row[n++] = '\n';
+    return csv_append_bytes(c->out, row, (size_t)n);
+}
+
+/* ---- Exported WASM API ---- */
+
+void *gpsw_alloc(uint32_t size)
+{
+    return malloc(size == 0u ? 1u : (size_t)size);
+}
+
+void gpsw_free(void *ptr)
+{
+    free(ptr);
+}
+
+uint32_t gpsw_out_ptr(void)
+{
+    return (uint32_t)(uintptr_t)g_out_buf;
+}
+
+uint32_t gpsw_out_len(void)
+{
+    return g_out_len;
+}
+
+uint64_t gpsw_out_u64(int idx)
+{
+    return (idx >= 0 && idx < 4) ? g_out_u64[idx] : 0u;
+}
+
+void gpsw_out_clear(void)
+{
+    clear_out();
+}
+
+const char *gpsw_last_error(void)
+{
+    return g_last_err;
+}
+
+const char *gpsw_zlib_version(void)
+{
+    return zlibVersion();
+}
+
+struct gpsw_ds *gpsw_open(int handle, uint64_t size, const char *id, int kind)
+{
+    clear_out();
+    tilefile_clear_error();
+    if (handle < 0 || !valid_id(id) || kind < 0 || kind > 2) {
+        set_err("invalid open arguments");
+        return NULL;
+    }
+    if (ensure_render_fp() != 0) {
+        set_err("out of memory computing render fingerprint");
+        return NULL;
+    }
+    unsigned char probe[8];
+    memset(probe, 0, sizeof probe);
+    size_t want_probe = size < 8u ? (size_t)size : 8u;
+    if (want_probe > 0u) {
+        int prc = read_exact_handle(handle, probe, want_probe, 0u);
+        if (prc != 0) {
+            set_err(prc == -2 ? "unexpected EOF reading magic" : "read error reading magic");
+            return NULL;
+        }
+    }
+
+    struct gpsw_ds *ds = calloc(1, sizeof *ds);
+    if (ds == NULL) {
+        set_err("out of memory");
+        return NULL;
+    }
+    snprintf(ds->id, sizeof ds->id, "%s", id);
+
+    if (want_probe == 8u && memcmp(probe, GPT2_MAGIC, 8u) == 0) {
+        if (kind == 1) {
+            free(ds);
+            set_err("expected v1 .gpt, got v2 .gpt2");
+            return NULL;
+        }
+        struct gpt2_file *v2 = NULL;
+        struct build_header hdr;
+        enum tilefile_status st = gpt2_open_fd(handle, size, &v2, &hdr);
+        if (st != TILEFILE_OK) {
+            const char *det = tilefile_last_error();
+            set_err("%s", det[0] != '\0' ? det : "invalid .gpt2 file");
+            free(ds);
+            return NULL;
+        }
+        ds->tf.header = hdr;
+        ds->tf.format = TILEFILE_FORMAT_V2;
+        ds->tf.size = size;
+        ds->tf.v2 = v2;
+        (void)tilefile_header_fingerprint(&ds->tf, &ds->fp1, &ds->fp2);
+        compute_vtag(ds->fp1, ds->fp2, ds->v_tag);
+        return ds;
+    }
+
+    if (want_probe < 8u || memcmp(probe, BUILD_MAGIC, 8u) != 0) {
+        free(ds);
+        set_err("not a .gpt or .gpt2 file");
+        return NULL;
+    }
+    if (kind == 2) {
+        free(ds);
+        set_err("expected v2 .gpt2, got v1 .gpt");
+        return NULL;
+    }
+    if (size > GPSW_V1_MAX_BYTES) {
+        free(ds);
+        set_err("v1 .gpt exceeds 512 MiB browser limit; convert to .gpt2");
+        return NULL;
+    }
+    ds->v1_buf = malloc(size == 0u ? 1u : (size_t)size);
+    if (ds->v1_buf == NULL) {
+        free(ds);
+        set_err("out of memory loading v1 .gpt");
+        return NULL;
+    }
+    if (size > 0u && read_exact_handle(handle, ds->v1_buf, (size_t)size, 0u) != 0) {
+        free(ds->v1_buf);
+        free(ds);
+        set_err("read error loading v1 .gpt");
+        return NULL;
+    }
+    enum tilefile_status st = tilefile_check(ds->v1_buf, (size_t)size, &ds->tf);
+    if (st != TILEFILE_OK) {
+        free(ds->v1_buf);
+        free(ds);
+        set_err("invalid v1 .gpt file (status=%d)", (int)st);
+        return NULL;
+    }
+    return ds;
+}
+
+void gpsw_close(struct gpsw_ds *ds)
+{
+    if (ds == NULL)
+        return;
+    tilefile_close(&ds->tf);
+    free(ds->v1_buf);
+    free(ds);
+}
+
+int gpsw_is_bad(const struct gpsw_ds *ds)
+{
+    if (ds == NULL)
+        return 1;
+    if (ds->corrupt)
+        return 1;
+    if (ds->mutated)
+        return 2;
+    return 0;
+}
+
+void gpsw_latch_mutated(struct gpsw_ds *ds)
+{
+    if (ds != NULL)
+        ds->mutated = 1;
+}
+
+int gpsw_verify_handle(int handle, uint64_t size)
+{
+    clear_out();
+    tilefile_clear_error();
+    if (handle < 0) {
+        set_err("invalid handle");
+        return GPSW_E_BAD_ARG;
+    }
+    struct verify_result vr;
+    enum verify_status st = tilefile_verify_fd(handle, size, &vr);
+    if (st != VERIFY_OK) {
+        set_err("%s: %s", vr.section[0] != '\0' ? vr.section : "file",
+                vr.message[0] != '\0' ? vr.message : "verification failed");
+        return st == VERIFY_NO_MEMORY ? GPSW_E_NOMEM : st == VERIFY_IO_ERROR ? GPSW_E_IO : GPSW_E_CORRUPT;
+    }
+    struct text t = {0};
+    text_add(&t, "{\"status\":\"ok\",\"format\":%d,\"points\":%" PRIu64 ",\"bytes\":%" PRIu64
+                 ",\"superblocks\":%" PRIu64 ",\"pyramid_tiles\":%" PRIu64 ",\"has_time\":%s}",
+             vr.format, vr.count, vr.file_size, vr.superblocks, vr.pyramid_tiles, vr.has_time ? "true" : "false");
+    return commit_text(&t);
+}
+
+int gpsw_verify_counts_wire(const unsigned char *buf, uint32_t len, int return_cells)
+{
+    clear_out();
+    if (buf == NULL || len == 0u) {
+        set_err("empty counts wire buffer");
+        return GPSW_E_BAD_ARG;
+    }
+    struct countswire_header hdr;
+    uint64_t *cells = NULL;
+    if (return_cells) {
+        cells = malloc(COUNTSWIRE_PIXELS * sizeof *cells);
+        if (cells == NULL) {
+            set_err("out of memory");
+            return GPSW_E_NOMEM;
+        }
+    }
+    int rc = counts_wire_decode(buf, (size_t)len, &hdr, cells);
+    if (rc != 0) {
+        free(cells);
+        set_err(rc == -2 ? "out of memory" : "invalid GPSCNT1 wire payload");
+        return rc == -2 ? GPSW_E_NOMEM : GPSW_E_CORRUPT;
+    }
+    g_out_u64[0] = hdr.points;
+    g_out_u64[1] = hdr.max_cell;
+    g_out_u64[2] = ((uint64_t)hdr.z) | ((uint64_t)hdr.codec << 8) | ((uint64_t)hdr.flags << 16) |
+                   ((uint64_t)hdr.x << 32);
+    g_out_u64[3] = ((uint64_t)hdr.y) | ((uint64_t)hdr.raw_len << 32);
+    if (return_cells) {
+        /* Return 65,536 little-endian u64 cells (wasm32 is little-endian). */
+        g_out_buf = (unsigned char *)cells;
+        g_out_len = COUNTSWIRE_PIXELS * (uint32_t)sizeof(uint64_t);
+        return GPSW_OK;
+    }
+    struct text t = {0};
+    text_add(&t, "{\"z\":%u,\"x\":%" PRIu32 ",\"y\":%" PRIu32 ",\"codec\":%u,\"flags\":%u,\"t0\":%" PRId64
+                 ",\"t1\":%" PRId64 ",\"points\":%" PRIu64 ",\"max_cell\":%" PRIu64 ",\"raw_len\":%" PRIu32
+                 ",\"body_len\":%" PRIu32 "}",
+             (unsigned)hdr.z, hdr.x, hdr.y, (unsigned)hdr.codec, (unsigned)hdr.flags, hdr.t0, hdr.t1, hdr.points,
+             hdr.max_cell, hdr.raw_len, hdr.body_len);
+    return commit_text(&t);
+}
+
+int gpsw_info_json(const struct gpsw_ds *ds)
+{
+    clear_out();
+    if (ds == NULL) {
+        set_err("null dataset handle");
+        return GPSW_E_BAD_ARG;
+    }
+    const struct build_header *h = &ds->tf.header;
+    struct text t = {0};
+    text_add(&t, "{\"id\":\"%s\",\"points\":%" PRIu64 ",", ds->id, h->count);
+    add_box(&t, "bounds", h->count, h->min_x, h->min_y, h->max_x, h->max_y);
+    text_add(&t, ",");
+    add_box(&t, "view", h->count, h->view_min_x, h->view_min_y, h->view_max_x, h->view_max_y);
+    text_add(&t, ",\"max_zoom\":%d,\"max_pixel\":[", GEO_MAX_ZOOM);
+    for (unsigned z = 0u; z <= GEO_MAX_ZOOM; z++)
+        text_add(&t, "%" PRIu64 "%s", h->max_pixel_count[z], z < GEO_MAX_ZOOM ? "," : "]");
+    text_add(&t, ",\"format\":%d", ds->tf.format == TILEFILE_FORMAT_V2 ? 2 : 1);
+    if (ds->v_tag[0] != '\0')
+        text_add(&t, ",\"v\":\"%s\"", ds->v_tag);
+    int64_t tmin = 0, tmax = 0;
+    uint32_t tstep = 0u, tbits = 0u;
+    if (tilefile_time_info(&ds->tf, &tmin, &tmax, &tstep, &tbits) == 0) {
+        text_add(&t, ",\"time\":{\"min\":%" PRId64 ",\"max\":%" PRId64 ",\"step\":%" PRIu32 ",\"bits\":%" PRIu32 "}",
+                 tmin, tmax, tstep, tbits);
+    }
+    if (ds->tf.format == TILEFILE_FORMAT_V2) {
+        text_add(&t, ",\"storage\":{\"bytes\":%" PRIu64 ",\"superblocks\":%" PRIu64 ",\"pyramid_tiles\":%" PRIu64 "}",
+                 ds->tf.size, tilefile_superblocks(&ds->tf), tilefile_pyramid_tiles(&ds->tf));
+    }
+    text_add(&t, "}");
+    return commit_text(&t);
+}
+
+int gpsw_tilejson(const struct gpsw_ds *ds, const char *scheme, const char *host)
+{
+    clear_out();
+    int hrc = check_healthy(ds);
+    if (hrc != GPSW_OK)
+        return hrc;
+    if (scheme == NULL || (strcmp(scheme, "http") != 0 && strcmp(scheme, "https") != 0) || !valid_host(host)) {
+        set_err("invalid scheme or host");
+        return GPSW_E_BAD_ARG;
+    }
+    const struct build_header *h = &ds->tf.header;
+    int has_v = (ds->v_tag[0] != '\0');
+    struct text t = {0};
+    text_add(&t, "{\"tilejson\":\"3.0.0\",\"name\":\"%s\",\"scheme\":\"xyz\",\"tiles\":[\"%s://%s/tiles/%s/{z}/{x}/{y}.png",
+             ds->id, scheme, host, ds->id);
+    if (has_v)
+        text_add(&t, "?v=%s", ds->v_tag);
+    text_add(&t, "\"],\"minzoom\":0,\"maxzoom\":%d", GEO_MAX_ZOOM);
+    if (h->count == 0u) {
+        text_add(&t, ",\"bounds\":[-180,-85.05112877980659,180,85.05112877980659],\"center\":[0,0,0]");
+    } else {
+        text_add(&t, ",\"bounds\":[%.6f,%.6f,%.6f,%.6f]", geo_lon(h->min_x), geo_lat(h->max_y), geo_lon(h->max_x),
+                 geo_lat(h->min_y));
+        double cx = (double)h->view_min_x + ((double)h->view_max_x - (double)h->view_min_x) * 0.5;
+        double cy = (double)h->view_min_y + ((double)h->view_max_y - (double)h->view_min_y) * 0.5;
+        if (cx < (double)h->min_x)
+            cx = (double)h->min_x;
+        else if (cx > (double)h->max_x)
+            cx = (double)h->max_x;
+        if (cy < (double)h->min_y)
+            cy = (double)h->min_y;
+        else if (cy > (double)h->max_y)
+            cy = (double)h->max_y;
+        uint64_t dx = (uint64_t)h->view_max_x - (uint64_t)h->view_min_x;
+        uint64_t dy = (uint64_t)h->view_max_y - (uint64_t)h->view_min_y;
+        uint64_t span = dx > dy ? dx : dy;
+        unsigned cz = 0u;
+        if (span == 0u) {
+            cz = 14u;
+        } else {
+            while (cz < GEO_MAX_ZOOM && (span << (cz + 1u)) <= (UINT64_C(1) << 32))
+                cz++;
+        }
+        text_add(&t, ",\"center\":[%.6f,%.6f,%u]", geo_lon(cx), geo_lat(cy), cz);
+    }
+    text_add(&t, ",\"gpstiles\":{\"format\":%d", ds->tf.format == TILEFILE_FORMAT_V2 ? 2 : 1);
+    if (has_v)
+        text_add(&t, ",\"v\":\"%s\"", ds->v_tag);
+    text_add(&t, ",\"counts\":\"%s://%s/tiles/%s/{z}/{x}/{y}.counts", scheme, host, ds->id);
+    if (has_v)
+        text_add(&t, "?v=%s", ds->v_tag);
+    text_add(&t, "\",\"max_pixel_count\":[");
+    for (unsigned z = 0u; z <= GEO_MAX_ZOOM; z++)
+        text_add(&t, "%" PRIu64 "%s", h->max_pixel_count[z], z < GEO_MAX_ZOOM ? "," : "]");
+    int64_t tmin = 0, tmax = 0;
+    uint32_t tstep = 0u, tbits = 0u;
+    if (tilefile_time_info(&ds->tf, &tmin, &tmax, &tstep, &tbits) == 0) {
+        text_add(&t, ",\"time\":{\"min\":%" PRId64 ",\"max\":%" PRId64 ",\"step\":%" PRIu32 ",\"bits\":%" PRIu32 "}",
+                 tmin, tmax, tstep, tbits);
+    }
+    text_add(&t, "}}\n");
+    return commit_text(&t);
+}
+
+int gpsw_tile_png(struct gpsw_ds *ds, unsigned z, uint32_t x, uint32_t y, int has_time, int64_t t0, int64_t t1,
+                  int has_diff, int64_t t0b, int64_t t1b, uint64_t max_override)
+{
+    clear_out();
+    tilefile_clear_error();
+    tilefile_explain_reset();
+    int hrc = check_healthy(ds);
+    if (hrc != GPSW_OK)
+        return hrc;
+    if (z > GEO_MAX_ZOOM || ((uint64_t)x >> z) != 0u || ((uint64_t)y >> z) != 0u) {
+        set_err("no such tile");
+        return GPSW_E_BAD_TILE;
+    }
+    if (has_diff && !has_time) {
+        set_err("t0b and t1b require t0 and t1");
+        return GPSW_E_BAD_ARG;
+    }
+    if ((has_time || has_diff) && !tilefile_has_time(&ds->tf)) {
+        set_err("dataset has no time index");
+        return GPSW_E_BAD_ARG;
+    }
+    if (has_time && t0 > t1) {
+        set_err("t0 must be <= t1");
+        return GPSW_E_BAD_ARG;
+    }
+    if (has_diff && t0b > t1b) {
+        set_err("t0b must be <= t1b");
+        return GPSW_E_BAD_ARG;
+    }
+
+    if (has_diff) {
+        int owned_a = 0;
+        uint64_t *counts_a = tilefile_counts_acquire(&owned_a);
+        uint64_t *counts_b = malloc(RENDER_PIXELS * sizeof *counts_b);
+        if (counts_a == NULL || counts_b == NULL) {
+            free(counts_b);
+            tilefile_counts_release(counts_a, owned_a);
+            set_err("out of memory");
+            return GPSW_E_NOMEM;
+        }
+        uint64_t pts_a = 0u, pts_b = 0u;
+        int rca = tilefile_tile_counts_time(&ds->tf, z, x, y, t0, t1, counts_a, &pts_a);
+        int rcb = rca == 0 ? tilefile_tile_counts_time(&ds->tf, z, x, y, t0b, t1b, counts_b, &pts_b) : rca;
+        if (rca != 0 || rcb != 0) {
+            free(counts_b);
+            tilefile_counts_release(counts_a, owned_a);
+            return latch_tilefile_rc(ds, rca != 0 ? rca : rcb);
+        }
+        uint64_t scale = max_override > 0u ? max_override : ds->tf.header.max_pixel_count[z];
+        unsigned char *png = NULL;
+        size_t sz = 0u;
+        int prc = area_render_diff_png(counts_a, counts_b, scale, &png, &sz);
+        free(counts_b);
+        tilefile_counts_release(counts_a, owned_a);
+        if (prc != 0 || png == NULL || sz > (size_t)UINT32_MAX) {
+            free(png);
+            set_err("out of memory");
+            return GPSW_E_NOMEM;
+        }
+        g_out_buf = png;
+        g_out_len = (uint32_t)sz;
+        g_out_u64[0] = pts_b;
+        g_out_u64[1] = pts_a;
+        g_out_u64[2] = pts_b;
+        return GPSW_OK;
+    }
+
+    unsigned char *png = NULL;
+    size_t sz = 0u;
+    uint64_t points = 0u;
+    int rrc = has_time ? render_tile_time_max(&ds->tf, z, x, y, t0, t1, max_override, &png, &sz, &points)
+                       : render_tile_max(&ds->tf, z, x, y, max_override, &png, &sz, &points);
+    if (rrc != RENDER_OK) {
+        free(png);
+        if (rrc == RENDER_BAD_TILE) {
+            set_err("no such tile");
+            return GPSW_E_BAD_TILE;
+        }
+        return latch_tilefile_rc(ds, rrc);
+    }
+    if (png == NULL || sz > (size_t)UINT32_MAX) {
+        free(png);
+        set_err("out of memory");
+        return GPSW_E_NOMEM;
+    }
+    g_out_buf = png;
+    g_out_len = (uint32_t)sz;
+    g_out_u64[0] = points;
+    return GPSW_OK;
+}
+
+int gpsw_tile_counts(struct gpsw_ds *ds, unsigned z, uint32_t x, uint32_t y, int has_time, int64_t t0, int64_t t1)
+{
+    clear_out();
+    tilefile_clear_error();
+    tilefile_explain_reset();
+    int hrc = check_healthy(ds);
+    if (hrc != GPSW_OK)
+        return hrc;
+    if (z > GEO_MAX_ZOOM || ((uint64_t)x >> z) != 0u || ((uint64_t)y >> z) != 0u) {
+        set_err("no such tile");
+        return GPSW_E_BAD_TILE;
+    }
+    if (has_time && !tilefile_has_time(&ds->tf)) {
+        set_err("dataset has no time index");
+        return GPSW_E_BAD_ARG;
+    }
+    if (has_time && t0 > t1) {
+        set_err("t0 must be <= t1");
+        return GPSW_E_BAD_ARG;
+    }
+    int owned = 0;
+    uint64_t *counts = tilefile_counts_acquire(&owned);
+    if (counts == NULL) {
+        set_err("out of memory");
+        return GPSW_E_NOMEM;
+    }
+    uint64_t points = 0u;
+    int crc = 0;
+    if (has_time) {
+        crc = tilefile_tile_counts_time(&ds->tf, z, x, y, t0, t1, counts, &points);
+    } else if (ds->tf.format == TILEFILE_FORMAT_V2) {
+        crc = tilefile_tile_counts_v2(&ds->tf, z, x, y, counts, &points);
+    } else {
+        area_v1_tile_counts(&ds->tf, z, x, y, counts, &points);
+    }
+    if (crc != 0) {
+        tilefile_counts_release(counts, owned);
+        return latch_tilefile_rc(ds, crc);
+    }
+    unsigned char *body = NULL;
+    size_t sz = 0u;
+    int erc = counts_wire_encode(counts, z, x, y, has_time, has_time ? t0 : 0, has_time ? t1 : 0, &body, &sz);
+    tilefile_counts_release(counts, owned);
+    if (erc != 0 || body == NULL || sz > (size_t)UINT32_MAX) {
+        free(body);
+        set_err(erc == -2 ? "out of memory" : "counts encode error");
+        return erc == -2 ? GPSW_E_NOMEM : GPSW_E_CORRUPT;
+    }
+    g_out_buf = body;
+    g_out_len = (uint32_t)sz;
+    g_out_u64[0] = points;
+    return GPSW_OK;
+}
+
+int gpsw_tile_etag(const struct gpsw_ds *ds, unsigned fmt, unsigned z, uint32_t x, uint32_t y, int has_time, int64_t t0,
+                   int64_t t1, int has_max, uint64_t max_scale)
+{
+    clear_out();
+    int hrc = check_healthy(ds);
+    if (hrc != GPSW_OK)
+        return hrc;
+    if (ds->tf.format != TILEFILE_FORMAT_V2)
+        return GPSW_E_BAD_ARG;
+    char etag[GPSW_ETAG_SIZE];
+    compute_tile_etag(ds, fmt, z, x, y, has_time, t0, t1, has_max, max_scale, etag);
+    struct text t = {0};
+    text_add(&t, "%s", etag);
+    return commit_text(&t);
+}
+
+int gpsw_count(struct gpsw_ds *ds, const char *bbox_str, int has_time, int64_t t0, int64_t t1)
+{
+    clear_out();
+    tilefile_clear_error();
+    tilefile_explain_reset();
+    int hrc = check_healthy(ds);
+    if (hrc != GPSW_OK)
+        return hrc;
+    if (has_time && (!tilefile_has_time(&ds->tf) || t0 > t1)) {
+        set_err(!tilefile_has_time(&ds->tf) ? "dataset has no time index" : "t0 must be <= t1");
+        return GPSW_E_BAD_ARG;
+    }
+    struct area_box box;
+    const char *why = "bad bbox";
+    if (bbox_str == NULL || area_parse_bbox(bbox_str, &box, &why) != 0) {
+        set_err("%s", why);
+        return GPSW_E_BAD_ARG;
+    }
+    uint64_t found = 0u;
+    int arc = has_time ? area_count_checked_time(&ds->tf, &box, t0, t1, &found, NULL)
+                       : area_count_checked(&ds->tf, &box, &found, NULL);
+    if (arc != AREA_OK)
+        return latch_area_rc(ds, arc);
+    struct text t = {0};
+    text_add(&t, "{\"id\":\"%s\",\"count\":%" PRIu64 "}\n", ds->id, found);
+    g_out_u64[0] = found;
+    return commit_text(&t);
+}
+
+int gpsw_histogram(struct gpsw_ds *ds, const char *bbox_str, uint32_t bins)
+{
+    clear_out();
+    tilefile_clear_error();
+    tilefile_explain_reset();
+    int hrc = check_healthy(ds);
+    if (hrc != GPSW_OK)
+        return hrc;
+    if (!tilefile_has_time(&ds->tf)) {
+        set_err("dataset has no time index");
+        return GPSW_E_BAD_ARG;
+    }
+    if (bins != 64u && bins != 128u && bins != 256u) {
+        set_err("bins must be 64, 128, or 256");
+        return GPSW_E_BAD_ARG;
+    }
+    struct area_box box;
+    const char *why = "bad bbox";
+    if (bbox_str == NULL || area_parse_bbox(bbox_str, &box, &why) != 0) {
+        set_err("%s", why);
+        return GPSW_E_BAD_ARG;
+    }
+    struct area_histogram hist;
+    int arc = area_histogram_checked(&ds->tf, &box, bins, &hist, NULL);
+    if (arc != AREA_OK)
+        return latch_area_rc(ds, arc);
+    struct text t = {0};
+    text_add(&t,
+             "{\"id\":\"%s\",\"requested_bins\":%" PRIu32 ",\"bins\":%" PRIu32 ",\"active_bins\":%" PRIu32
+             ",\"t_epoch\":%" PRId64 ",\"t_step\":%" PRIu32 ",\"t_max\":%" PRId64 ",\"max_bucket\":%" PRIu32
+             ",\"bin_buckets\":%" PRIu32 ",\"bin_seconds\":%" PRIu64 ",\"total\":%" PRIu64 ",\"counts\":[",
+             ds->id, hist.requested_bins, hist.bins, hist.active_bins, hist.t_epoch, hist.t_step, hist.t_max,
+             hist.max_bucket, hist.bin_buckets, hist.bin_seconds, hist.total);
+    for (uint32_t j = 0u; j < hist.bins; j++)
+        text_add(&t, "%s%" PRIu64, j > 0u ? "," : "", hist.counts[j]);
+    text_add(&t, "]}\n");
+    g_out_u64[0] = hist.total;
+    return commit_text(&t);
+}
+
+int gpsw_hotspots(struct gpsw_ds *ds, const char *bbox_str, int has_time, int64_t t0, int64_t t1, int has_diff,
+                  int64_t t0b, int64_t t1b, uint32_t max_k)
+{
+    clear_out();
+    tilefile_clear_error();
+    tilefile_explain_reset();
+    int hrc = check_healthy(ds);
+    if (hrc != GPSW_OK)
+        return hrc;
+    if (max_k < 1u || max_k > AREA_HOTSPOTS_MAX) {
+        set_err("k must be an integer from 1 to 8");
+        return GPSW_E_BAD_ARG;
+    }
+    if (has_diff && !has_time) {
+        set_err("t0b and t1b require t0 and t1");
+        return GPSW_E_BAD_ARG;
+    }
+    if ((has_time || has_diff) && !tilefile_has_time(&ds->tf)) {
+        set_err("dataset has no time index");
+        return GPSW_E_BAD_ARG;
+    }
+    if ((has_time && t0 > t1) || (has_diff && t0b > t1b)) {
+        set_err("t0 must be <= t1");
+        return GPSW_E_BAD_ARG;
+    }
+    struct area_box box = {.x0 = 0u,
+                           .y0 = 0u,
+                           .x1 = UINT32_MAX,
+                           .y1 = UINT32_MAX,
+                           .west = -180.0,
+                           .south = -GEO_MAX_LAT,
+                           .east = 180.0,
+                           .north = GEO_MAX_LAT};
+    if (bbox_str != NULL && bbox_str[0] != '\0') {
+        const char *why = "bad bbox";
+        if (area_parse_bbox(bbox_str, &box, &why) != 0) {
+            set_err("%s", why);
+            return GPSW_E_BAD_ARG;
+        }
+    }
+    struct area_hotspots_result res;
+    int arc = area_hotspots_checked(&ds->tf, &box, has_time, t0, t1, has_diff, t0b, t1b, max_k, &res);
+    if (arc != AREA_OK)
+        return latch_area_rc(ds, arc);
+    struct text t = {0};
+    text_add(&t, "{\"id\":\"%s\",\"mode\":\"%s\",\"eval_zoom\":%u,\"hotspots\":[", ds->id,
+             has_diff ? "diff" : "hotspots", res.eval_zoom);
+    uint32_t emitted = 0u;
+    if (!has_diff) {
+        for (uint32_t j = 0u; j < res.count; j++) {
+            const struct area_hotspot *h = &res.items[j];
+            text_add(&t,
+                     "%s{\"lon\":%.9f,\"lat\":%.9f,\"zoom\":%u,\"zoom_suggest\":%u,\"count\":%" PRIu64
+                     ",\"count_a\":%" PRIu64 ",\"count_b\":%" PRIu64 ",\"delta\":%" PRId64
+                     ",\"bbox\":[%.9f,%.9f,%.9f,%.9f]}",
+                     emitted++ > 0u ? "," : "", h->lon, h->lat, h->zoom, h->zoom_suggest, h->count, h->count_a,
+                     h->count_b, h->delta, h->west, h->south, h->east, h->north);
+        }
+    }
+    text_add(&t, "],\"surges\":[");
+    emitted = 0u;
+    for (uint32_t j = 0u; j < res.count; j++) {
+        const struct area_hotspot *h = &res.items[j];
+        if (h->kind != 1)
+            continue;
+        text_add(&t,
+                 "%s{\"lon\":%.9f,\"lat\":%.9f,\"zoom\":%u,\"zoom_suggest\":%u,\"count\":%" PRIu64
+                 ",\"count_a\":%" PRIu64 ",\"count_b\":%" PRIu64 ",\"delta\":%" PRId64
+                 ",\"bbox\":[%.9f,%.9f,%.9f,%.9f]}",
+                 emitted++ > 0u ? "," : "", h->lon, h->lat, h->zoom, h->zoom_suggest, h->count, h->count_a, h->count_b,
+                 h->delta, h->west, h->south, h->east, h->north);
+    }
+    text_add(&t, "],\"drops\":[");
+    emitted = 0u;
+    for (uint32_t j = 0u; j < res.count; j++) {
+        const struct area_hotspot *h = &res.items[j];
+        if (h->kind != -1)
+            continue;
+        text_add(&t,
+                 "%s{\"lon\":%.9f,\"lat\":%.9f,\"zoom\":%u,\"zoom_suggest\":%u,\"count\":%" PRIu64
+                 ",\"count_a\":%" PRIu64 ",\"count_b\":%" PRIu64 ",\"delta\":%" PRId64
+                 ",\"bbox\":[%.9f,%.9f,%.9f,%.9f]}",
+                 emitted++ > 0u ? "," : "", h->lon, h->lat, h->zoom, h->zoom_suggest, h->count, h->count_a, h->count_b,
+                 h->delta, h->west, h->south, h->east, h->north);
+    }
+    text_add(&t, "]}\n");
+    return commit_text(&t);
+}
+
+int gpsw_export_csv(struct gpsw_ds *ds, const char *bbox_str, int has_time, int64_t t0, int64_t t1, uint32_t limit,
+                    int include_time)
+{
+    clear_out();
+    tilefile_clear_error();
+    tilefile_explain_reset();
+    int hrc = check_healthy(ds);
+    if (hrc != GPSW_OK)
+        return hrc;
+    if (limit == 0u || limit > GPSW_MAX_EXPORT) {
+        set_err("limit must be between 1 and 1000000");
+        return GPSW_E_BAD_ARG;
+    }
+    if ((has_time || include_time) && !tilefile_has_time(&ds->tf)) {
+        set_err("dataset has no time index");
+        return GPSW_E_BAD_ARG;
+    }
+    if (has_time && t0 > t1) {
+        set_err("t0 must be <= t1");
+        return GPSW_E_BAD_ARG;
+    }
+    struct area_box box;
+    const char *why = "bad bbox";
+    if (bbox_str == NULL || area_parse_bbox(bbox_str, &box, &why) != 0) {
+        set_err("%s", why);
+        return GPSW_E_BAD_ARG;
+    }
+    uint64_t total = 0u;
+    int arc = has_time ? area_count_checked_time(&ds->tf, &box, t0, t1, &total, NULL)
+                       : area_count_checked(&ds->tf, &box, &total, NULL);
+    if (arc != AREA_OK)
+        return latch_area_rc(ds, arc);
+    uint64_t rows = total < (uint64_t)limit ? total : (uint64_t)limit;
+
+    int64_t t_epoch = 0;
+    uint32_t t_step = 0u;
+    if (include_time && tilefile_time_info(&ds->tf, &t_epoch, NULL, &t_step, NULL) != 0) {
+        ds->corrupt = 1;
+        set_err("missing time metadata");
+        return GPSW_E_CORRUPT;
+    }
+    struct text t = {0};
+    struct csv_ctx ctx = {.out = &t, .box = &box, .t_epoch = t_epoch, .t_step = t_step};
+    enum area_points_status st;
+    if (include_time) {
+        if (csv_append_bytes(&t, "lon,lat,time_utc\n", 17u) != 0) {
+            free(t.data);
+            set_err("out of memory");
+            return GPSW_E_NOMEM;
+        }
+        st = area_points_checked_time_bkt(&ds->tf, &box, has_time, t0, t1, rows, csv_emit_timed, &ctx, NULL);
+    } else {
+        if (csv_append_bytes(&t, "lon,lat\n", 8u) != 0) {
+            free(t.data);
+            set_err("out of memory");
+            return GPSW_E_NOMEM;
+        }
+        st = has_time ? area_points_checked_time(&ds->tf, &box, t0, t1, rows, csv_emit_plain, &ctx, NULL)
+                      : area_points_checked(&ds->tf, &box, rows, csv_emit_plain, &ctx, NULL);
+    }
+    if (st < 0) {
+        free(t.data);
+        int code = st == AREA_POINTS_NO_MEMORY ? AREA_NO_MEMORY
+                   : st == AREA_POINTS_IO_ERROR ? AREA_IO_ERROR
+                                                : AREA_DATA_ERROR;
+        return latch_area_rc(ds, code);
+    }
+    if (t.failed) {
+        free(t.data);
+        set_err("export exceeded memory limit");
+        return GPSW_E_NOMEM;
+    }
+    g_out_u64[0] = total;
+    g_out_u64[1] = rows;
+    return commit_text(&t);
+}
+
+int gpsw_explain_json(void)
+{
+    struct tilefile_explain ex;
+    tilefile_explain_get(&ex);
+    clear_out();
+    struct text t = {0};
+    text_add(&t, "{\"chunk_reads\":%" PRIu64 ",\"cache_hits\":%" PRIu64 ",\"bytes_crc\":%" PRIu64
+                 ",\"ranks\":%" PRIu64 ",\"intervals\":%" PRIu64 ",\"edges\":%" PRIu64 ",\"wm_extracts\":%" PRIu64 "}",
+             ex.chunk_reads, ex.cache_hits, ex.bytes_crc, ex.ranks, ex.intervals, ex.edges, ex.wm_extracts);
+    return commit_text(&t);
+}

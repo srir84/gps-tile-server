@@ -12,8 +12,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef GPSTILES_WASM
 #include <sys/mman.h>
 #include <sys/stat.h>
+#endif
 #include <unistd.h>
 
 #include "gpt2.h"
@@ -303,6 +305,7 @@ enum tilefile_status tilefile_check(const unsigned char *data, size_t size, stru
     return TILEFILE_OK;
 }
 
+#ifndef GPSTILES_WASM
 static void stat_to_snap(const struct stat *st, struct tilefile_stat_snap *out)
 {
     memset(out, 0, sizeof *out);
@@ -419,17 +422,28 @@ enum tilefile_status tilefile_open(const char *path, struct tilefile *tf)
     stat_to_snap(&st, &tf->open_stat);
     return TILEFILE_OK;
 }
+#else
+enum tilefile_status tilefile_open(const char *path, struct tilefile *tf)
+{
+    (void)path;
+    (void)tf;
+    errno = ENOSYS;
+    return TILEFILE_OPEN_ERROR;
+}
+#endif
 
 void tilefile_close(struct tilefile *tf)
 {
     if (tf == NULL)
         return;
+#ifndef GPSTILES_WASM
     if (tf->map != NULL)
         munmap(tf->map, (size_t)tf->size);
     if (tf->v1_fd_plus1 > 0) {
         close(tf->v1_fd_plus1 - 1);
         tf->v1_fd_plus1 = 0;
     }
+#endif
     if (tf->v2 != NULL)
         gpt2_close(tf->v2);
     tf->map = NULL;
@@ -515,6 +529,12 @@ enum tilefile_stat_cmp tilefile_check_stat_against(const struct tilefile *tf,
                                                    const struct tilefile_stat_snap *base,
                                                    struct tilefile_stat_snap *cur_out)
 {
+#ifdef GPSTILES_WASM
+    (void)tf;
+    (void)base;
+    (void)cur_out;
+    return TILEFILE_STAT_NO_FD;
+#else
     if (tf == NULL || base == NULL || !base->valid)
         return TILEFILE_STAT_NO_FD;
     int fd = -1;
@@ -532,6 +552,7 @@ enum tilefile_stat_cmp tilefile_check_stat_against(const struct tilefile *tf,
     if (cur_out != NULL)
         *cur_out = cur;
     return tilefile_stat_compare(base, &cur);
+#endif
 }
 
 enum tilefile_stat_cmp tilefile_check_stat(const struct tilefile *tf)

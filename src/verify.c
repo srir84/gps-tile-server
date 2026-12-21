@@ -14,7 +14,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef GPSTILES_WASM
 #include <sys/stat.h>
+#endif
 #include <unistd.h>
 #include <zlib.h>
 
@@ -1692,6 +1694,7 @@ enum verify_status tilefile_verify_fd(int fd, uint64_t file_size, struct verify_
     return verify_src(&src, r);
 }
 
+#ifndef GPSTILES_WASM
 static void vr_stat_snap(const struct stat *st, struct tilefile_stat_snap *out)
 {
     memset(out, 0, sizeof *out);
@@ -1827,3 +1830,14 @@ enum verify_status tilefile_verify_path(const char *path, struct verify_result *
     close(fd);
     return r->status;
 }
+#else
+enum verify_status tilefile_verify_path(const char *path, struct verify_result *out)
+{
+    struct verify_result local;
+    struct verify_result *r = out != NULL ? out : &local;
+    memset(r, 0, sizeof *r);
+    (void)path;
+    vr_set_err(r, VERIFY_IO_ERROR, "file", ENOSYS, "path verification unavailable in wasm");
+    return r->status;
+}
+#endif

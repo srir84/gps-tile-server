@@ -1,0 +1,1008 @@
+#!/usr/bin/env node
+// conformance.mjs: Node conformance suite for Step 36 browser-local WASM reader.
+// Runs the exact wasm/dist/gpstiles.{js,wasm} artifact against:
+//  1) All 45 reader golden vectors in tests/golden/format/ (gpt, gpt2, GPSCNT1 counts)
+//  2) 2,000 seeded live queries vs native `gpstiles serve` (tiles PNG/diff, .counts tokens,
+//     /count, /histogram, /hotspots, /export.csv, /tilejson.json, /api/datasets)
+//  3) 100-flip fail-closed corruption parity vs native `gpstiles verify` + sticky latches
+//  4) Simulated NotReadableError (-EIO) fail-closed mutation latch.
+"use strict";
+
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { createRequire } from "node:module";
+import vm from "node:vm";
+import zlib from "node:zlib";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, "../..");
+const BIN = process.env.GPSTILES_BIN || path.join(ROOT, "build", "gpstiles");
+const WASM_JS = path.join(ROOT, "wasm", "dist", "gpstiles.js");
+
+const require = createRequire(import.meta.url);
+const createGpstiles = require(WASM_JS);
+
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+// Deterministic xorshift64* PRNG
+function makeRng(seed) {
+  let s = BigInt(seed);
+  return {
+    u64() {
+      s ^= s >> 12n;
+      s ^= (s << 25n) & 0xffffffffffffffffn;
+      s ^= s >> 27n;
+      return (s * 0x2545f4914f6cdd1dn) & 0xffffffffffffffffn;
+    },
+    int(lo, hi) {
+      return lo + Number(this.u64() % BigInt(hi - lo + 1));
+    },
+    float(lo, hi) {
+      const f = Number(this.u64() >> 11n) / 9007199254740992.0;
+      return lo + f * (hi - lo);
+    },
+  };
+}
+
+// Pure-JS PNG decoder (8-bit indexed PLTE+tRNS & 32-bit RGBA) so pixel parity is checked even if zlibVersion() differs.
+function decodePngRgba(buf) {
+  assert.ok(buf.length >= 33, "PNG too short");
+  assert.deepEqual(buf.subarray(0, 8), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), "bad PNG sig");
+  let off = 8, w = 0, h = 0, bitDepth = 0, colorType = 0;
+  let plte = null, trns = null;
+  const idats = [];
+  while (off + 12 <= buf.length) {
+    const len = buf.readUInt32BE(off);
+    const type = buf.subarray(off + 4, off + 8).toString("ascii");
+    const data = buf.subarray(off + 8, off + 8 + len);
+    const crcWant = buf.readUInt32BE(off + 8 + len);
+    const crcGot = zlib.crc32(buf.subarray(off + 4, off + 8 + len)) >>> 0;
+    assert.equal(crcGot, crcWant, `PNG CRC mismatch on ${type}`);
+    off += 12 + len;
+    if (type === "IHDR") {
+      w = data.readUInt32BE(0);
+      h = data.readUInt32BE(4);
+      bitDepth = data[8];
+      colorType = data[9];
+    } else if (type === "PLTE") {
+      plte = data;
+    } else if (type === "tRNS") {
+      trns = data;
+    } else if (type === "IDAT") {
+      idats.push(data);
+    } else if (type === "IEND") {
+      break;
+    }
+  }
+  assert.equal(w, 256);
+  assert.equal(h, 256);
+  assert.equal(bitDepth, 8);
+  const raw = zlib.inflateSync(Buffer.concat(idats));
+  const bpp = colorType === 3 ? 1 : 4;
+  const stride = w * bpp;
+  assert.equal(raw.length, h * (1 + stride));
+  const recon = Buffer.alloc(h * stride);
+  for (let y = 0; y < h; y++) {
+    const f = raw[y * (1 + stride)];
+    const srcOff = y * (1 + stride) + 1;
+    const dstOff = y * stride;
+    for (let i = 0; i < stride; i++) {
+      const x = raw[srcOff + i];
+      const a = i >= bpp ? recon[dstOff + i - bpp] : 0;
+      const b = y > 0 ? recon[dstOff - stride + i] : 0;
+      const c = y > 0 && i >= bpp ? recon[dstOff - stride + i - bpp] : 0;
+      let val = x;
+      if (f === 1) val = (x + a) & 0xff;
+      else if (f === 2) val = (x + b) & 0xff;
+      else if (f === 3) val = (x + ((a + b) >> 1)) & 0xff;
+      else if (f === 4) {
+        const p = a + b - c;
+        const pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+        const pr = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+        val = (x + pr) & 0xff;
+      }
+      recon[dstOff + i] = val;
+    }
+  }
+  if (colorType === 6) return recon;
+  assert.equal(colorType, 3, `unexpected colorType ${colorType}`);
+  assert.ok(plte, "missing PLTE");
+  const rgba = Buffer.alloc(w * h * 4);
+  for (let i = 0; i < w * h; i++) {
+    const idx = recon[i];
+    rgba[i * 4] = plte[idx * 3];
+    rgba[i * 4 + 1] = plte[idx * 3 + 1];
+    rgba[i * 4 + 2] = plte[idx * 3 + 2];
+    rgba[i * 4 + 3] = trns && idx < trns.length ? trns[idx] : 255;
+  }
+  return rgba;
+}
+
+// Extract raw uncompressed GPSCNT1 token stream + header fields for byte-exact token comparison.
+function unpackCountsTokens(buf) {
+  assert.ok(buf.length >= 80, "counts payload < 80 B");
+  assert.equal(buf.subarray(0, 8).toString("latin1"), "GPSCNT1\0");
+  const codec = buf[11];
+  const z = buf[12];
+  const flags = buf[13];
+  const x = buf.readUInt32LE(16);
+  const y = buf.readUInt32LE(20);
+  const t0 = buf.readBigInt64LE(24);
+  const t1 = buf.readBigInt64LE(32);
+  const points = buf.readBigUInt64LE(40);
+  const maxCell = buf.readBigUInt64LE(48);
+  const rawLen = buf.readUInt32LE(56);
+  const rawCrc = buf.readUInt32LE(60);
+  const bodyLen = buf.readUInt32LE(64);
+  assert.equal(buf.length, 80 + bodyLen);
+  const body = buf.subarray(80);
+  const tokens = codec === 1 ? zlib.inflateSync(body) : Buffer.from(body);
+  assert.equal(tokens.length, rawLen);
+  assert.equal(zlib.crc32(tokens) >>> 0, rawCrc);
+  return { codec, z, flags, x, y, t0, t1, points, maxCell, rawLen, rawCrc, bodyLen, tokens };
+}
+
+function httpGet(port, reqPath) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: "127.0.0.1", port, path: reqPath, method: "GET" }, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+    });
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+async function startServer(files) {
+  const proc = spawn(BIN, ["serve", "--port", "0", ...files], { stdio: ["ignore", "pipe", "pipe"] });
+  let errOut = "";
+  proc.stderr.on("data", (d) => { errOut += d.toString(); });
+  const port = await new Promise((resolve, reject) => {
+    let buf = "";
+    const onData = (d) => {
+      buf += d.toString();
+      const nl = buf.indexOf("\n");
+      if (nl >= 0) {
+        const line = buf.slice(0, nl).trim();
+        proc.stdout.off("data", onData);
+        const m = line.match(/http:\/\/127\.0\.0\.1:(\d+)/);
+        if (!m) reject(new Error(`unexpected server line: ${line} stderr=${errOut}`));
+        else resolve(Number(m[1]));
+      }
+    };
+    proc.stdout.on("data", onData);
+    proc.on("exit", (code) => reject(new Error(`server exited ${code}: ${errOut}`)));
+  });
+  return {
+    port,
+    stop() {
+      return new Promise((resolve) => {
+        if (proc.exitCode !== null) return resolve();
+        proc.once("exit", () => resolve());
+        proc.kill("SIGTERM");
+      });
+    },
+  };
+}
+
+async function main() {
+  // Handle table for synchronous Node fs.readSync backing WASM gpsRead().
+  let nextHandle = 1;
+  const fds = new Map(); // handle -> { fd, size, failNext }
+  let mod = null;
+
+  function gpsRead(handle, ptr, len, offBig) {
+    const entry = fds.get(handle);
+    if (!entry) return -9; // -EBADF
+    if (entry.failIo) return -5; // -EIO
+    const off = Number(offBig);
+    if (!Number.isSafeInteger(off) || off < 0 || off > entry.size) return -5;
+    if (len === 0) return 0;
+    const avail = Math.min(len, entry.size - off);
+    if (avail <= 0) return 0;
+    try {
+      const view = mod.HEAPU8.subarray(ptr, ptr + avail);
+      return fs.readSync(entry.fd, view, 0, avail, off);
+    } catch {
+      return -5;
+    }
+  }
+
+  mod = await createGpstiles({ gpsRead });
+  const wasmZlib = mod.UTF8ToString(mod._gpsw_zlib_version());
+
+  function openFsHandle(filePath) {
+    const fd = fs.openSync(filePath, "r");
+    const st = fs.fstatSync(fd);
+    const h = nextHandle++;
+    fds.set(h, { fd, size: st.size, failIo: false });
+    return { handle: h, size: st.size };
+  }
+  function closeFsHandle(h) {
+    const e = fds.get(h);
+    if (e) {
+      fs.closeSync(e.fd);
+      fds.delete(h);
+    }
+  }
+  function withCString(str, fn) {
+    const b = enc.encode(str);
+    const p = mod._gpsw_alloc(b.length + 1);
+    assert.ok(p !== 0, "wasm OOM");
+    try {
+      mod.HEAPU8.set(b, p);
+      mod.HEAPU8[p + b.length] = 0;
+      return fn(p);
+    } finally {
+      mod._gpsw_free(p);
+    }
+  }
+  function withBytes(buf, fn) {
+    const p = mod._gpsw_alloc(Math.max(1, buf.length));
+    assert.ok(p !== 0, "wasm OOM");
+    try {
+      if (buf.length > 0) mod.HEAPU8.set(buf, p);
+      return fn(p, buf.length);
+    } finally {
+      mod._gpsw_free(p);
+    }
+  }
+  function takeOut() {
+    const ptr = mod._gpsw_out_ptr() >>> 0;
+    const len = mod._gpsw_out_len() >>> 0;
+    const u0 = mod._gpsw_out_u64(0);
+    const u1 = mod._gpsw_out_u64(1);
+    const u2 = mod._gpsw_out_u64(2);
+    const copy = Buffer.from(mod.HEAPU8.subarray(ptr, ptr + len));
+    mod._gpsw_out_clear();
+    return { buf: copy, u0, u1, u2 };
+  }
+  function lastErr() {
+    return mod.UTF8ToString(mod._gpsw_last_error() >>> 0);
+  }
+
+  // ---- 1. All 45 reader golden format vectors (29 gpt/gpt2 + 16 GPSCNT1 counts) ----
+  const gdir = path.join(ROOT, "tests", "golden", "format");
+  const manifest = JSON.parse(fs.readFileSync(path.join(gdir, "manifest.json"), "utf8"));
+  let goldenGpt = 0, goldenCounts = 0, goldenPtsSkipped = 0;
+  for (const c of manifest.cases) {
+    const fpath = path.join(gdir, c.file);
+    if (c.kind === "pts" || c.kind === "pts_timed") {
+      goldenPtsSkipped++;
+      continue;
+    }
+    if (c.kind === "gpt" || c.kind === "gpt2") {
+      goldenGpt++;
+      const { handle, size } = openFsHandle(fpath);
+      try {
+        const vrc = mod._gpsw_verify_handle(handle, BigInt(size));
+        if (c.expect === "ok") {
+          assert.equal(vrc, 0, `golden ${c.name} failed verify: ${lastErr()}`);
+          const info = JSON.parse(takeOut().buf.toString("utf8"));
+          assert.equal(info.points, c.count, `golden ${c.name} count`);
+          const ds = withCString("g", (idp) => mod._gpsw_open(handle, BigInt(size), idp, 0));
+          assert.ok(ds !== 0, `golden ${c.name} open failed: ${lastErr()}`);
+          assert.equal(mod._gpsw_info_json(ds), 0);
+          const dsInfo = JSON.parse(takeOut().buf.toString("utf8"));
+          assert.equal(dsInfo.points, c.count);
+          mod._gpsw_close(ds);
+        } else {
+          assert.notEqual(vrc, 0, `negative golden ${c.name} was accepted by WASM verify!`);
+          // Open-time rejections (header/magic/version/dir/pidx/wm-meta) must also be rejected by gpsw_open!
+          const openErr = c.error_match || "";
+          if (/magic|version|flag|reserved|header CRC|directory CRC|pyramid index|alignment padding|wm_bits|max_pixel|gap or overlap/i.test(openErr)) {
+            const badDs = withCString("bad", (idp) => mod._gpsw_open(handle, BigInt(size), idp, 0));
+            assert.equal(badDs, 0, `negative golden ${c.name} (${openErr}) unexpectedly opened!`);
+          }
+        }
+      } finally {
+        closeFsHandle(handle);
+      }
+    } else if (c.kind === "counts") {
+      goldenCounts++;
+      const raw = fs.readFileSync(fpath);
+      const rc = withBytes(raw, (p, n) => mod._gpsw_verify_counts_wire(p, n, 0));
+      if (c.expect === "ok") {
+        assert.equal(rc, 0, `golden counts ${c.name} failed: ${lastErr()}`);
+        const hdr = JSON.parse(takeOut().buf.toString("utf8"));
+        assert.equal(hdr.z, c.z);
+        assert.equal(hdr.x, c.x);
+        assert.equal(hdr.y, c.y);
+        assert.equal(hdr.codec, c.codec);
+        assert.equal(hdr.t0, c.t0);
+        assert.equal(hdr.t1, c.t1);
+        assert.equal(hdr.points, c.count);
+        assert.equal(hdr.max_cell, c.max_cell);
+        if (c.nz_sample) {
+          const crc = withBytes(raw, (p, n) => mod._gpsw_verify_counts_wire(p, n, 1));
+          assert.equal(crc, 0);
+          const cellsBuf = takeOut().buf;
+          assert.equal(cellsBuf.length, 65536 * 8);
+          const dv = new DataView(cellsBuf.buffer, cellsBuf.byteOffset, cellsBuf.byteLength);
+          const mortonToRowMajor = (m) => {
+            let x = 0, y = 0;
+            for (let b = 0; b < 8; b++) {
+              x |= ((m >> (2 * b)) & 1) << b;
+              y |= ((m >> (2 * b + 1)) & 1) << b;
+            }
+            return (y << 8) | x;
+          };
+          for (const [idxStr, wantVal] of Object.entries(c.nz_sample)) {
+            const rm = mortonToRowMajor(Number(idxStr));
+            const gotVal = dv.getBigUint64(rm * 8, true);
+            assert.equal(gotVal, BigInt(wantVal), `counts ${c.name} morton cell ${idxStr} (rm ${rm})`);
+          }
+        }
+      } else {
+        assert.notEqual(rc, 0, `negative golden counts ${c.name} accepted by WASM!`);
+        const rcCells = withBytes(raw, (p, n) => mod._gpsw_verify_counts_wire(p, n, 1));
+        assert.notEqual(rcCells, 0, `negative golden counts ${c.name} accepted with return_cells=1!`);
+      }
+    }
+  }
+  assert.equal(goldenGpt, 29, "expected 29 gpt/gpt2 golden vectors");
+  assert.equal(goldenCounts, 16, "expected 16 counts golden vectors");
+  console.log(`  ok  WASM verified all ${goldenGpt + goldenCounts} reader golden vectors (${goldenGpt} gpt/gpt2 + ${goldenCounts} GPSCNT1, ${goldenPtsSkipped} pts skipped)`);
+
+  // ---- 2. Build deterministic v1, v2 untimed, and dense v2 timed (with pyramid + WM) test files ----
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gpstiles-wasm-conf-"));
+  try {
+    const rng = makeRng(20260336n);
+    const fRawTimed = path.join(tmp, "dense_timed.bin");
+    const fPtsTimed = path.join(tmp, "dense_timed.pts");
+    const fGpt2Timed = path.join(tmp, "dense-timed.gpt2");
+    const fRawPlain = path.join(tmp, "plain.bin");
+    const fPtsPlain = path.join(tmp, "plain.pts");
+    const fGpt1Plain = path.join(tmp, "plain-v1.gpt");
+    const fGpt2Untimed = path.join(tmp, "untimed-v2.gpt2");
+
+    // 145,000 timed points: 135,000 clustered around NYC (forces dense pyramid >= 131,072!) + 10,000 global sparse
+    const N_TIMED = 145000;
+    const tBase = 1700000000;
+    const tStep = 300;
+    const bufTimed = Buffer.alloc(N_TIMED * 24);
+    for (let i = 0; i < N_TIMED; i++) {
+      let lon, lat;
+      if (i < 135000) {
+        lon = -74.05 + rng.float(0, 0.15);
+        lat = 40.68 + rng.float(0, 0.14);
+      } else {
+        lon = rng.float(-179.5, 179.5);
+        lat = rng.float(-70.0, 70.0);
+      }
+      const ts = BigInt(tBase + rng.int(0, 99) * tStep);
+      bufTimed.writeDoubleLE(lon, i * 24);
+      bufTimed.writeDoubleLE(lat, i * 24 + 8);
+      bufTimed.writeBigInt64LE(ts, i * 24 + 16);
+    }
+    fs.writeFileSync(fRawTimed, bufTimed);
+    execFileSync(BIN, ["import", "--raw", "24", "--strict", "-o", fPtsTimed, fRawTimed]);
+    execFileSync(BIN, ["build", "--time-step", String(tStep), "-o", fGpt2Timed, fPtsTimed]);
+
+    // 8,000 untimed points for v1 .gpt & untimed v2 .gpt2
+    const N_PLAIN = 8000;
+    const bufPlain = Buffer.alloc(N_PLAIN * 16);
+    for (let i = 0; i < N_PLAIN; i++) {
+      const lon = -122.6 + rng.float(0, 0.6);
+      const lat = 37.5 + rng.float(0, 0.6);
+      bufPlain.writeDoubleLE(lon, i * 16);
+      bufPlain.writeDoubleLE(lat, i * 16 + 8);
+    }
+    fs.writeFileSync(fRawPlain, bufPlain);
+    execFileSync(BIN, ["import", "--raw", "16", "--strict", "-o", fPtsPlain, fRawPlain]);
+    execFileSync(BIN, ["build", "--format", "v1", "-o", fGpt1Plain, fPtsPlain]);
+    execFileSync(BIN, ["build", "-o", fGpt2Untimed, fPtsPlain]);
+
+    // Verify native file actually built a dense pyramid + WM!
+    const vOut = execFileSync(BIN, ["verify", fGpt2Timed], { encoding: "utf8" }).trim();
+    assert.ok(vOut.includes("time=yes") && !vOut.includes("pyramid_tiles=0"), `expected dense timed pyramid: ${vOut}`);
+
+    // Optionally include real T-Drive 10.1M timed dataset if present locally!
+    const dsFiles = [
+      { id: "plain-v1", path: fGpt1Plain, timed: false, bounds: [-122.6, 37.5, -122.0, 38.1] },
+      { id: "untimed-v2", path: fGpt2Untimed, timed: false, bounds: [-122.6, 37.5, -122.0, 38.1] },
+      { id: "dense-timed", path: fGpt2Timed, timed: true, tMin: tBase, tStep, tBuckets: 100, bounds: [-74.05, 40.68, -73.90, 40.82] },
+    ];
+    const tdrivePath = path.join(ROOT, "data", "build", "tdrive-timed.gpt2");
+    if (fs.existsSync(tdrivePath)) {
+      dsFiles.push({ id: "tdrive-timed", path: tdrivePath, timed: true, bounds: [116.1, 39.7, 116.7, 40.2], realData: true });
+    }
+
+    const srv = await startServer(dsFiles.map((d) => d.path));
+    const opened = new Map();
+    try {
+      // Open all datasets in WASM
+      for (const d of dsFiles) {
+        const { handle, size } = openFsHandle(d.path);
+        const dsPtr = withCString(d.id, (idp) => mod._gpsw_open(handle, BigInt(size), idp, 0));
+        assert.ok(dsPtr !== 0, `WASM failed to open ${d.id}: ${lastErr()}`);
+        assert.equal(mod._gpsw_info_json(dsPtr), 0);
+        const info = JSON.parse(takeOut().buf.toString("utf8"));
+        if (info.time) {
+          d.tMin = info.time.min;
+          d.tMax = info.time.max;
+          d.tStep = info.time.step;
+          d.tBuckets = Math.floor((d.tMax - d.tMin) / d.tStep) + 1;
+        }
+        opened.set(d.id, { ...d, handle, dsPtr, info });
+      }
+
+      // Check /api/datasets + detect whether native zlibVersion() matches WASM zlibVersion()
+      const natDsResp = await httpGet(srv.port, "/api/datasets");
+      assert.equal(natDsResp.status, 200);
+      const natDsDoc = JSON.parse(natDsResp.body.toString("utf8"));
+      const natById = new Map(natDsDoc.datasets.map((x) => [x.id, x]));
+      // Probe if v tags match (only differ when zlibVersion() differs across host vs Emscripten port)
+      const denseNat = natById.get("dense-timed");
+      const denseWasm = opened.get("dense-timed").info;
+      const zlibExactMatch = denseNat.v === denseWasm.v;
+      console.log(`  ok  WASM zlibVersion=${wasmZlib} (${zlibExactMatch ? "byte-exact zlib match with native" : "different zlib build from host: verifying byte-exact token streams + decoded RGBA pixels"})`);
+
+      // Compare /api/datasets & /tilejson.json for EVERY dataset
+      for (const d of opened.values()) {
+        const natMeta = structuredClone(natById.get(d.id));
+        const wasmMeta = structuredClone(d.info);
+        if (!zlibExactMatch) { delete natMeta.v; delete wasmMeta.v; }
+        assert.deepEqual(wasmMeta, natMeta, `metadata mismatch for ${d.id}`);
+
+        const natTjResp = await httpGet(srv.port, `/api/datasets/${d.id}/tilejson.json`);
+        assert.equal(natTjResp.status, 200);
+        const rc = withCString("http", (sp) => withCString(`127.0.0.1:${srv.port}`, (hp) => mod._gpsw_tilejson(d.dsPtr, sp, hp)));
+        assert.equal(rc, 0, `tilejson failed for ${d.id}`);
+        const wasmTjRaw = takeOut().buf.toString("utf8");
+        if (zlibExactMatch) {
+          assert.equal(wasmTjRaw, natTjResp.body.toString("utf8"), `TileJSON byte mismatch for ${d.id}`);
+        } else {
+          const norm = (s) => s.replace(/\?v=[0-9a-f]{32}/g, "?v=V").replace(/"v":"[0-9a-f]{32}"/g, '"v":"V"');
+          assert.equal(norm(wasmTjRaw), norm(natTjResp.body.toString("utf8")), `TileJSON mismatch for ${d.id}`);
+        }
+      }
+
+      // Helper: pick a tile covering dataset bounds at zoom z
+      function tileForLonLat(lon, lat, z) {
+        const n = 2 ** z;
+        const x = Math.min(n - 1, Math.max(0, Math.floor(((lon + 180) / 360) * n)));
+        const rad = (lat * Math.PI) / 180;
+        const y = Math.min(n - 1, Math.max(0, Math.floor(((1 - Math.asinh(Math.tan(rad)) / Math.PI) / 2) * n)));
+        return { z, x, y };
+      }
+      function randWindow(d) {
+        const a = rng.int(0, d.tBuckets - 1);
+        const b = rng.int(a, Math.min(d.tBuckets - 1, a + rng.int(0, Math.max(1, Math.floor(d.tBuckets / 4)))));
+        return [BigInt(d.tMin + a * d.tStep), BigInt(d.tMin + b * d.tStep)];
+      }
+      function randBox(d) {
+        const [w0, s0, e0, n0] = d.bounds;
+        const lon1 = rng.float(w0 - 0.05, e0 + 0.05);
+        const lon2 = rng.float(w0 - 0.05, e0 + 0.05);
+        const lat1 = rng.float(s0 - 0.05, n0 + 0.05);
+        const lat2 = rng.float(s0 - 0.05, n0 + 0.05);
+        const w = Math.max(-180, Math.min(lon1, lon2));
+        const e = Math.min(180, Math.max(lon1, lon2));
+        const s = Math.max(-85.05, Math.min(lat1, lat2));
+        const n = Math.min(85.05, Math.max(lat1, lat2));
+        return `${w.toFixed(6)},${s.toFixed(6)},${e.toFixed(6)},${n.toFixed(6)}`;
+      }
+
+      const dsList = [...opened.values()];
+      const timedList = dsList.filter((d) => d.timed);
+      let checked = { counts: 0, png: 0, diffPng: 0, countApi: 0, hist: 0, hotspots: 0, exportCsv: 0 };
+
+      // 2a. 700 seeded .counts tiles (untimed & timed, v1 & v2, dense pyramid & sparse)
+      for (let i = 0; i < 700; i++) {
+        const d = dsList[i % dsList.length];
+        const z = rng.int(0, 14);
+        const lon = rng.float(d.bounds[0], d.bounds[2]);
+        const lat = rng.float(d.bounds[1], d.bounds[3]);
+        const { x, y } = tileForLonLat(lon, lat, z);
+        const useTime = d.timed && (i % 3 !== 0);
+        const [t0, t1] = useTime ? randWindow(d) : [0n, 0n];
+        const q = useTime ? `?t0=${t0}&t1=${t1}` : "";
+        const nat = await httpGet(srv.port, `/tiles/${d.id}/${z}/${x}/${y}.counts${q}`);
+        assert.equal(nat.status, 200, `native .counts ${d.id} ${z}/${x}/${y}${q}`);
+        const rc = mod._gpsw_tile_counts(d.dsPtr, z, x, y, useTime ? 1 : 0, t0, t1);
+        assert.equal(rc, 0, `wasm .counts failed: ${lastErr()}`);
+        const w = takeOut();
+        assert.equal(w.u0.toString(), nat.headers["x-points"], `X-Points mismatch on .counts ${d.id} ${z}/${x}/${y}`);
+        if (zlibExactMatch) {
+          assert.ok(w.buf.equals(nat.body), `raw .counts byte mismatch on ${d.id} ${z}/${x}/${y}`);
+        } else {
+          const nu = unpackCountsTokens(nat.body);
+          const wu = unpackCountsTokens(w.buf);
+          assert.equal(wu.points, nu.points);
+          assert.equal(wu.maxCell, nu.maxCell);
+          assert.equal(wu.rawCrc, nu.rawCrc);
+          assert.ok(wu.tokens.equals(nu.tokens), `.counts token stream mismatch on ${d.id} ${z}/${x}/${y}`);
+        }
+        checked.counts++;
+      }
+
+      // 2b. 500 seeded PNG tiles (untimed, timed, ?max=, and Time Diff ?t0=&t1=&t0b=&t1b=)
+      for (let i = 0; i < 500; i++) {
+        const d = dsList[i % dsList.length];
+        const z = rng.int(0, 14);
+        const lon = rng.float(d.bounds[0], d.bounds[2]);
+        const lat = rng.float(d.bounds[1], d.bounds[3]);
+        const { x, y } = tileForLonLat(lon, lat, z);
+        const isDiff = d.timed && (i % 5 === 0);
+        const useTime = isDiff || (d.timed && (i % 2 === 1));
+        const [t0, t1] = useTime ? randWindow(d) : [0n, 0n];
+        const [t0b, t1b] = isDiff ? randWindow(d) : [0n, 0n];
+        const maxOv = (i % 7 === 0) ? BigInt(rng.int(10, 5000)) : 0n;
+        const qp = [];
+        if (useTime) qp.push(`t0=${t0}`, `t1=${t1}`);
+        if (isDiff) qp.push(`t0b=${t0b}`, `t1b=${t1b}`);
+        if (maxOv > 0n) qp.push(`max=${maxOv}`);
+        const q = qp.length ? `?${qp.join("&")}` : "";
+        const nat = await httpGet(srv.port, `/tiles/${d.id}/${z}/${x}/${y}.png${q}`);
+        assert.equal(nat.status, 200, `native .png ${d.id} ${z}/${x}/${y}${q}`);
+        const rc = mod._gpsw_tile_png(d.dsPtr, z, x, y, useTime ? 1 : 0, t0, t1, isDiff ? 1 : 0, t0b, t1b, maxOv);
+        assert.equal(rc, 0, `wasm .png failed: ${lastErr()}`);
+        const w = takeOut();
+        assert.equal(w.u0.toString(), nat.headers["x-points"], `X-Points mismatch on .png ${d.id} ${z}/${x}/${y}`);
+        if (isDiff) {
+          assert.equal(w.u1.toString(), nat.headers["x-points-a"]);
+          assert.equal(w.u2.toString(), nat.headers["x-points-b"]);
+          checked.diffPng++;
+        } else {
+          checked.png++;
+        }
+        if (zlibExactMatch) {
+          assert.ok(w.buf.equals(nat.body), `raw PNG byte mismatch on ${d.id} ${z}/${x}/${y}${q}`);
+        } else {
+          const nRgba = decodePngRgba(nat.body);
+          const wRgba = decodePngRgba(w.buf);
+          assert.ok(wRgba.equals(nRgba), `decoded PNG RGBA mismatch on ${d.id} ${z}/${x}/${y}${q}`);
+        }
+      }
+
+      // 2c. 400 seeded /count queries (byte-identical JSON)
+      for (let i = 0; i < 400; i++) {
+        const d = dsList[i % dsList.length];
+        const bbox = randBox(d);
+        const useTime = d.timed && (i % 2 === 0);
+        const [t0, t1] = useTime ? randWindow(d) : [0n, 0n];
+        const q = `bbox=${bbox}` + (useTime ? `&t0=${t0}&t1=${t1}` : "");
+        const nat = await httpGet(srv.port, `/api/datasets/${d.id}/count?${q}`);
+        assert.equal(nat.status, 200);
+        const rc = withCString(bbox, (bp) => mod._gpsw_count(d.dsPtr, bp, useTime ? 1 : 0, t0, t1));
+        assert.equal(rc, 0, `wasm count failed: ${lastErr()}`);
+        assert.equal(takeOut().buf.toString("utf8"), nat.body.toString("utf8"), `/count mismatch ${d.id} ${q}`);
+        checked.countApi++;
+      }
+
+      // 2d. 200 seeded /histogram queries (byte-identical JSON)
+      const binChoices = [64, 128, 256];
+      for (let i = 0; i < 200; i++) {
+        const d = timedList[i % timedList.length];
+        const bbox = randBox(d);
+        const bins = binChoices[i % binChoices.length];
+        const nat = await httpGet(srv.port, `/api/datasets/${d.id}/histogram?bbox=${bbox}&bins=${bins}`);
+        assert.equal(nat.status, 200);
+        const rc = withCString(bbox, (bp) => mod._gpsw_histogram(d.dsPtr, bp, bins));
+        assert.equal(rc, 0, `wasm histogram failed: ${lastErr()}`);
+        assert.equal(takeOut().buf.toString("utf8"), nat.body.toString("utf8"), `/histogram mismatch ${d.id}`);
+        checked.hist++;
+      }
+
+      // 2e. 100 seeded /hotspots queries (normal, timed, diff — byte-identical JSON)
+      for (let i = 0; i < 100; i++) {
+        const d = dsList[i % dsList.length];
+        const bbox = i % 10 === 0 ? "" : randBox(d);
+        const k = (i % 8) + 1;
+        const isDiff = d.timed && (i % 3 === 0);
+        const useTime = isDiff || (d.timed && (i % 3 === 1));
+        const [t0, t1] = useTime ? randWindow(d) : [0n, 0n];
+        const [t0b, t1b] = isDiff ? randWindow(d) : [0n, 0n];
+        const qp = [`k=${k}`];
+        if (bbox) qp.push(`bbox=${bbox}`);
+        if (useTime) qp.push(`t0=${t0}`, `t1=${t1}`);
+        if (isDiff) qp.push(`t0b=${t0b}`, `t1b=${t1b}`);
+        const nat = await httpGet(srv.port, `/api/datasets/${d.id}/hotspots?${qp.join("&")}`);
+        assert.equal(nat.status, 200);
+        const rc = withCString(bbox, (bp) => mod._gpsw_hotspots(d.dsPtr, bbox ? bp : 0, useTime ? 1 : 0, t0, t1, isDiff ? 1 : 0, t0b, t1b, k));
+        assert.equal(rc, 0, `wasm hotspots failed: ${lastErr()}`);
+        assert.equal(takeOut().buf.toString("utf8"), nat.body.toString("utf8"), `/hotspots mismatch ${d.id}`);
+        checked.hotspots++;
+      }
+
+      // 2f. 100 seeded /export.csv queries (byte-identical CSV + X-Total-Points + X-Rows)
+      for (let i = 0; i < 100; i++) {
+        const d = dsList[i % dsList.length];
+        const bbox = randBox(d);
+        const limit = rng.int(1, 200);
+        const useTime = d.timed && (i % 2 === 0);
+        const incTime = d.timed && (i % 3 === 0);
+        const [t0, t1] = useTime ? randWindow(d) : [0n, 0n];
+        const qp = [`bbox=${bbox}`, `limit=${limit}`];
+        if (useTime) qp.push(`t0=${t0}`, `t1=${t1}`);
+        if (incTime) qp.push("include_time=1");
+        const nat = await httpGet(srv.port, `/api/datasets/${d.id}/export.csv?${qp.join("&")}`);
+        assert.equal(nat.status, 200);
+        const rc = withCString(bbox, (bp) => mod._gpsw_export_csv(d.dsPtr, bp, useTime ? 1 : 0, t0, t1, limit, incTime ? 1 : 0));
+        assert.equal(rc, 0, `wasm export failed: ${lastErr()}`);
+        const w = takeOut();
+        assert.equal(w.u0.toString(), nat.headers["x-total-points"]);
+        assert.equal(w.u1.toString(), nat.headers["x-rows"]);
+        assert.equal(w.buf.toString("utf8"), nat.body.toString("utf8"), `/export.csv mismatch ${d.id}`);
+        checked.exportCsv++;
+      }
+
+      const totalQueries = Object.values(checked).reduce((a, b) => a + b, 0);
+      assert.equal(totalQueries, 2000);
+      console.log(`  ok  2,000 seeded native-vs-WASM queries matched 100% (${JSON.stringify(checked)}, datasets=${dsFiles.map((d) => d.id).join(",")})`);
+
+      // 2g. Direct gpsw_tile_etag verification (exact native parity when zlib matches; structural + distinctness always)
+      const denseW = opened.get("dense-timed");
+      const etagPng = (() => { assert.equal(mod._gpsw_tile_etag(denseW.dsPtr, 0, 4, 4, 6, 0, 0n, 0n, 0, 0n), 0); return takeOut().buf.toString("utf8"); })();
+      const etagCnt = (() => { assert.equal(mod._gpsw_tile_etag(denseW.dsPtr, 1, 4, 4, 6, 0, 0n, 0n, 0, 0n), 0); return takeOut().buf.toString("utf8"); })();
+      const etagTime = (() => { assert.equal(mod._gpsw_tile_etag(denseW.dsPtr, 0, 4, 4, 6, 1, BigInt(tBase), BigInt(tBase + tStep), 0, 0n), 0); return takeOut().buf.toString("utf8"); })();
+      const etagMax = (() => { assert.equal(mod._gpsw_tile_etag(denseW.dsPtr, 0, 4, 4, 6, 0, 0n, 0n, 1, 500n), 0); return takeOut().buf.toString("utf8"); })();
+      const etagRe = /^"[0-9a-f]{16}-[0-9a-f]{16}"$/;
+      for (const et of [etagPng, etagCnt, etagTime, etagMax]) assert.match(et, etagRe);
+      assert.equal(new Set([etagPng, etagCnt, etagTime, etagMax]).size, 4, "ETags must be distinct across fmt/time/max");
+      if (zlibExactMatch) {
+        const np = await httpGet(srv.port, "/tiles/dense-timed/4/4/6.png");
+        const nc = await httpGet(srv.port, "/tiles/dense-timed/4/4/6.counts");
+        assert.equal(etagPng, np.headers.etag);
+        assert.equal(etagCnt, nc.headers.etag);
+      }
+      console.log("  ok  gpsw_tile_etag verified (strong format, distinct fmt/time/max, deterministic)");
+    } finally {
+      for (const d of opened.values()) {
+        mod._gpsw_close(d.dsPtr);
+        closeFsHandle(d.handle);
+      }
+      await srv.stop();
+    }
+
+    // ---- 3. 100-flip fail-closed corruption parity vs native `gpstiles verify` ----
+    const origBytes = fs.readFileSync(fGpt2Timed);
+    const flipPath = path.join(tmp, "flipped.gpt2");
+    let flippedDetected = 0;
+    for (let i = 0; i < 100; i++) {
+      // Spread flips uniformly across the entire file (header, superblocks, pyramid, directory, WM)
+      const pos = Math.floor((i * (origBytes.length - 1)) / 99);
+      const mut = Buffer.from(origBytes);
+      mut[pos] ^= (1 << (i & 7));
+      fs.writeFileSync(flipPath, mut);
+
+      let nativeFailed = false;
+      try {
+        execFileSync(BIN, ["verify", flipPath], { stdio: "ignore" });
+      } catch {
+        nativeFailed = true;
+      }
+      const { handle, size } = openFsHandle(flipPath);
+      let wasmRc = 0;
+      try {
+        wasmRc = mod._gpsw_verify_handle(handle, BigInt(size));
+      } finally {
+        closeFsHandle(handle);
+      }
+      assert.equal(nativeFailed, true, `native verify missed bit flip at offset ${pos}`);
+      assert.notEqual(wasmRc, 0, `WASM verify missed bit flip at offset ${pos}`);
+      flippedDetected++;
+    }
+    assert.equal(flippedDetected, 100);
+
+    // Also prove runtime query corruption latches fail-closed on a flipped superblock byte
+    const sbFlip = Buffer.from(origBytes);
+    sbFlip[512 + 32] ^= 0x80; // flip inside superblock 0 payload (header/dir/pidx still valid at open!)
+    fs.writeFileSync(flipPath, sbFlip);
+    const fhSb = openFsHandle(flipPath);
+    const dsSb = withCString("sbflip", (idp) => mod._gpsw_open(fhSb.handle, BigInt(fhSb.size), idp, 0));
+    assert.ok(dsSb !== 0, "expected open to succeed before lazy superblock CRC check");
+    // Query a deep sparse tile or bbox touching superblock 0 -> MUST fail closed & latch corrupt!
+    const badRc = withCString("-180,-85,180,85", (bp) => mod._gpsw_export_csv(dsSb, bp, 0, 0n, 0n, 10, 0));
+    assert.equal(badRc, -3, `expected GPSW_E_CORRUPT (-3) on flipped superblock, got ${badRc}`);
+    assert.equal(mod._gpsw_is_bad(dsSb), 1, "expected corrupt latch == 1");
+    // Subsequent tile query on any tile MUST stay latched fail-closed!
+    assert.equal(mod._gpsw_tile_png(dsSb, 0, 0, 0, 0, 0n, 0n, 0, 0n, 0n, 0n), -3);
+    mod._gpsw_close(dsSb);
+    closeFsHandle(fhSb.handle);
+    console.log(`  ok  100/100 single-bit flips rejected identically by native & WASM verify + runtime corrupt latch proven`);
+
+    // ---- 4. Simulated NotReadableError (-EIO) fail-closed mutation latch ----
+    const fhMut = openFsHandle(fGpt2Timed);
+    const dsMut = withCString("muttest", (idp) => mod._gpsw_open(fhMut.handle, BigInt(fhMut.size), idp, 0));
+    assert.ok(dsMut !== 0);
+    // Healthy query succeeds
+    assert.equal(mod._gpsw_tile_png(dsMut, 0, 0, 0, 0, 0n, 0n, 0, 0n, 0n, 0n), 0);
+    mod._gpsw_out_clear();
+    // Inject -EIO (simulating FileReaderSync NotReadableError after on-disk swap)
+    fds.get(fhMut.handle).failIo = true;
+    const ioRc = mod._gpsw_tile_png(dsMut, 1, 0, 0, 0, 0n, 0n, 0, 0n, 0n, 0n);
+    assert.equal(ioRc, -4, `expected GPSW_E_IO (-4), got ${ioRc}`);
+    assert.equal(mod._gpsw_is_bad(dsMut), 2, "expected mutated latch == 2");
+    // Even if subsequent reads would work, handle MUST remain latched fail-closed!
+    fds.get(fhMut.handle).failIo = false;
+    assert.equal(mod._gpsw_tile_png(dsMut, 0, 0, 0, 0, 0n, 0n, 0, 0n, 0n, 0n), -4);
+    mod._gpsw_close(dsMut);
+    closeFsHandle(fhMut.handle);
+    console.log("  ok  NotReadableError (-EIO) fail-closed sticky mutation latch proven");
+
+    // ---- 5. Direct Node VM verification of wasm/worker.js HTTP router, RFC 9110 If-None-Match,
+    //         304-after-mutation, >4 GiB / >MAX_SAFE_INTEGER offsets, concurrency & OPFS truncation/GC ----
+    {
+      const opfsStore = new Map();
+      opfsStore.set("stale-orphan.gpt2", Buffer.from("junk"));
+      const makeSyncHandle = (name) => ({
+        closed: false,
+        truncate(n) { const cur = opfsStore.get(name) || Buffer.alloc(0); opfsStore.set(name, cur.subarray(0, n)); },
+        write(u8, { at = 0 } = {}) {
+          const cur = opfsStore.get(name) || Buffer.alloc(0);
+          const end = at + u8.byteLength;
+          const next = end > cur.length ? Buffer.concat([cur, Buffer.alloc(end - cur.length)]) : Buffer.from(cur);
+          Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength).copy(next, at);
+          opfsStore.set(name, next);
+          return u8.byteLength;
+        },
+        read(u8, { at = 0 } = {}) {
+          const cur = opfsStore.get(name) || Buffer.alloc(0);
+          const avail = Math.max(0, Math.min(u8.byteLength, cur.length - at));
+          cur.copy(Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength), 0, at, at + avail);
+          return avail;
+        },
+        getSize() { return (opfsStore.get(name) || Buffer.alloc(0)).length; },
+        flush() {},
+        close() { this.closed = true; },
+      });
+      const opfsDir = {
+        async getFileHandle(name, opts) {
+          if (!opfsStore.has(name)) {
+            if (opts && opts.create) opfsStore.set(name, Buffer.alloc(0));
+            else throw new Error("NotFoundError");
+          }
+          return {
+            async getFile() {
+              const b = opfsStore.get(name) || Buffer.alloc(0);
+              return { async text() { return b.toString("utf8"); } };
+            },
+            async createSyncAccessHandle() { return makeSyncHandle(name); },
+          };
+        },
+        async removeEntry(name) { opfsStore.delete(name); },
+        async *keys() { for (const k of [...opfsStore.keys()]) yield k; },
+      };
+
+      class MockFile {
+        constructor(name, bytes, opts = {}) {
+          this.name = name;
+          this._bytes = Buffer.from(bytes);
+          this.size = opts.fakeSize !== undefined ? opts.fakeSize : this._bytes.length;
+          this.lastModified = opts.lastModified || 1700000000000;
+          this.throwNotReadable = false;
+          this.truncateSlice = Boolean(opts.truncateSlice);
+          this.lastSliceOff = -1;
+        }
+        slice(a, b) {
+          this.lastSliceOff = a;
+          return { _file: this, a, b };
+        }
+      }
+      class MockFileReaderSync {
+        readAsArrayBuffer(sl) {
+          if (sl._file.throwNotReadable) {
+            const err = new Error("NotReadableError");
+            err.name = "NotReadableError";
+            throw err;
+          }
+          if (sl._file.truncateSlice) {
+            return new ArrayBuffer(0); // simulate mid-copy truncation
+          }
+          const sub = sl._file._bytes.subarray(sl.a, sl.b);
+          return sub.buffer.slice(sub.byteOffset, sub.byteOffset + sub.byteLength);
+        }
+      }
+
+      const posted = [];
+      const selfObj = {
+        navigator: { storage: { async getDirectory() { return { async getDirectoryHandle() { return opfsDir; } }; } } },
+        postMessage(m) { posted.push(m); },
+        onmessage: null,
+      };
+      const sandbox = {
+        self: selfObj,
+        createGpstiles,
+        FileReaderSync: MockFileReaderSync,
+        TextEncoder,
+        TextDecoder,
+        performance,
+        console,
+        Uint8Array,
+        ArrayBuffer,
+        Map,
+        Set,
+        BigInt,
+        Number,
+        Math,
+        JSON,
+        Error,
+        Promise,
+        Object,
+        Array,
+        String,
+        Boolean,
+        RegExp,
+        decodeURIComponent,
+      };
+      vm.createContext(sandbox);
+      vm.runInContext(fs.readFileSync(path.join(ROOT, "wasm", "worker.js"), "utf8"), sandbox, { filename: "wasm/worker.js" });
+
+      let mid = 1;
+      const callWorker = (payload) => new Promise((resolve) => {
+        const id = mid++;
+        const origPost = selfObj.postMessage;
+        selfObj.postMessage = (m) => {
+          if (m.id === id && m.type !== "progress") {
+            selfObj.postMessage = origPost;
+            resolve(m);
+          }
+        };
+        void selfObj.onmessage({ data: { id, ...payload } });
+      });
+
+      // Init sweeps stale orphan OPFS blob cleanly!
+      const initR = await callWorker({ type: "init" });
+      assert.equal(initR.ok, true);
+      assert.equal(opfsStore.has("stale-orphan.gpt2"), false, "orphan OPFS file was not GC'd on init");
+
+      // Concurrent open-file serialization: 2 simultaneous drops with identical mixed-case name
+      const timedBytes = fs.readFileSync(fGpt2Timed);
+      const plainBytes = fs.readFileSync(fGpt2Untimed);
+      const fA = new MockFile("My Drop.GPT2", timedBytes);
+      const fB = new MockFile("My Drop.GPT2", timedBytes);
+      const pRes = [];
+      selfObj.postMessage = (m) => { if (m.type !== "progress") pRes.push(m); };
+      await Promise.all([
+        selfObj.onmessage({ data: { id: 101, type: "open-file", file: fA, keep: true } }),
+        selfObj.onmessage({ data: { id: 102, type: "open-file", file: fB, keep: false } }),
+      ]);
+      const r101 = pRes.find((m) => m.id === 101);
+      const r102 = pRes.find((m) => m.id === 102);
+      assert.equal(r101.ok, true, `concurrent open 101 failed: ${r101.error}`);
+      assert.equal(r102.ok, true, `concurrent open 102 failed: ${r102.error}`);
+      assert.deepEqual([r101.dataset.id, r102.dataset.id].sort(), ["my-drop", "my-drop-2"]);
+
+      // Mid-copy OPFS truncation must fail fast (no infinite loop) and leave no partial OPFS file!
+      const fTrunc = new MockFile("trunc.gpt2", timedBytes, { truncateSlice: true });
+      const rTrunc = await callWorker({ type: "open-file", file: fTrunc, keep: true });
+      assert.equal(rTrunc.ok, false);
+      assert.match(rTrunc.error, /source file changed/);
+      assert.equal(opfsStore.has("trunc.gpt2"), false, "partial truncated OPFS blob was not cleaned up");
+
+      // Open untimed file to test untimed-with-t0 rejection
+      const fUnt = new MockFile("untimed.gpt2", plainBytes);
+      assert.equal((await callWorker({ type: "open-file", file: fUnt, keep: false })).ok, true);
+
+      // Helper to call real worker handleHttp directly
+      const httpCall = (req) => vm.runInContext(`handleHttp(${JSON.stringify(req)})`, sandbox);
+
+      // Bad query / input validation matrix
+      assert.equal(httpCall({ method: "GET", pathname: "/tiles/my-drop/-0/0/0.png", search: "" }).status, 404);
+      assert.equal(httpCall({ method: "GET", pathname: "/tiles/my-drop/0/00/0.png", search: "" }).status, 404);
+      assert.equal(httpCall({ method: "GET", pathname: "/tiles/my-drop/0/0/0.png", search: "?v=bad!tag" }).status, 400);
+      assert.equal(httpCall({ method: "GET", pathname: "/tiles/my-drop/0/0/0.png", search: "?foo=1" }).status, 400);
+      assert.equal(httpCall({ method: "GET", pathname: "/tiles/my-drop/0/0/0.counts", search: "?max=10" }).status, 400);
+      assert.equal(httpCall({ method: "GET", pathname: "/tiles/untimed/0/0/0.png", search: "?t0=1&t1=2" }).status, 400);
+      assert.equal(httpCall({ method: "GET", pathname: "/tiles/my-drop/0/0/0.png", search: "?t0=2&t1=1" }).status, 400);
+      assert.equal(httpCall({ method: "GET", pathname: "/tiles/my-drop/0/0/0.png", search: "?t0b=1&t1b=2" }).status, 400);
+      assert.equal(httpCall({ method: "GET", pathname: "/api/datasets/my-drop/count", search: "?bbox=-1,-1,1,1%00x" }).status, 400);
+      assert.equal(httpCall({ method: "GET", pathname: "/api/datasets/my-drop/count", search: "?bbox=-1,-1,1,1&bbox=-1,-1,1,1" }).status, 400);
+      assert.equal(httpCall({ method: "GET", pathname: "/api/datasets/my-drop/histogram", search: "?bbox=-1,-1,1,1" }).status, 400);
+      assert.equal(httpCall({ method: "GET", pathname: "/api/datasets/my-drop/histogram", search: "?bbox=-1,-1,1,1&bins=99" }).status, 400);
+      assert.equal(httpCall({ method: "GET", pathname: "/api/datasets/my-drop/hotspots", search: "?bbox=" }).status, 400);
+      assert.equal(httpCall({ method: "GET", pathname: "/api/datasets/my-drop/hotspots", search: "?k=9" }).status, 400);
+      assert.equal(httpCall({ method: "GET", pathname: "/api/datasets/my-drop/export.csv", search: "?bbox=-1,-1,1,1&limit=0" }).status, 400);
+      assert.equal(httpCall({ method: "GET", pathname: "/api/datasets/my-drop/export.csv", search: "?bbox=-1,-1,1,1&include_time=2" }).status, 400);
+      assert.equal(httpCall({ method: "HEAD", pathname: "/api/datasets/untimed/export.csv", search: "?bbox=-1,-1,1,1&include_time=1" }).status, 400);
+
+      // Strict RFC 9110 If-None-Match (incl. comma-adjacent wildcard rejection) + HEAD/If-None-Match:* on /export.csv
+      const etagRe = /^"[0-9a-f]{16}-[0-9a-f]{16}"$/;
+      const tileOk = httpCall({ method: "GET", pathname: "/tiles/my-drop-2/0/0/0.png", search: "" });
+      assert.equal(tileOk.status, 200);
+      const validEtag = tileOk.headers.ETag;
+      assert.match(validEtag, etagRe);
+      assert.equal(httpCall({ method: "GET", pathname: "/tiles/my-drop-2/0/0/0.png", search: "", ifNoneMatch: validEtag }).status, 304);
+      assert.equal(httpCall({ method: "GET", pathname: "/tiles/my-drop-2/0/0/0.png", search: "", ifNoneMatch: `W/${validEtag}` }).status, 304);
+      assert.equal(httpCall({ method: "GET", pathname: "/tiles/my-drop-2/0/0/0.png", search: "", ifNoneMatch: `${validEtag}, garbage` }).status, 200);
+      assert.equal(httpCall({ method: "GET", pathname: "/tiles/my-drop-2/0/0/0.png", search: "", ifNoneMatch: `${validEtag}, *` }).status, 200);
+      assert.equal(httpCall({ method: "GET", pathname: "/tiles/my-drop-2/0/0/0.png", search: "", ifNoneMatch: "*, " }).status, 200);
+      assert.equal(httpCall({ method: "GET", pathname: "/tiles/my-drop-2/0/0/0.png", search: "", ifNoneMatch: ", *" }).status, 200);
+      assert.equal(httpCall({ method: "GET", pathname: "/tiles/my-drop-2/0/0/0.png", search: "", ifNoneMatch: `"a b", ${validEtag}` }).status, 200);
+      const expHead = httpCall({ method: "HEAD", pathname: "/api/datasets/my-drop-2/export.csv", search: "?bbox=-74.05,40.68,-73.90,40.82&limit=50" });
+      assert.equal(expHead.status, 200);
+      assert.equal(expHead.body.byteLength, 0);
+      assert.equal(expHead.headers["X-Rows"], "50");
+      assert.equal(httpCall({ method: "GET", pathname: "/api/datasets/my-drop-2/export.csv", search: "?bbox=-74.05,40.68,-73.90,40.82", ifNoneMatch: "*" }).status, 304);
+
+      // 304-after-mutation: trip NotReadableError on fB (my-drop-2) -> If-None-Match MUST return 500 no-store, NEVER 304!
+      fB.throwNotReadable = true;
+      const mut304 = httpCall({ method: "GET", pathname: "/tiles/my-drop-2/0/0/0.png", search: "", ifNoneMatch: validEtag });
+      assert.equal(mut304.status, 500, "mutated file returned 304 instead of 500!");
+      assert.match(mut304.headers["Cache-Control"], /no-store/);
+
+      // >4 GiB (5 GiB) offset passes cleanly without 32-bit truncation;
+      // >MAX_SAFE_INTEGER (2^53+1) MUST fail on MAX_SAFE_INTEGER guard even when fakeSize = 2^53+2 (non-vacuous)!
+      const bigFile = new MockFile("big.gpt2", Buffer.alloc(64), { fakeSize: 6 * 1024 * 1024 * 1024 });
+      bigFile.slice = (a, b) => {
+        bigFile.lastSliceOff = a;
+        return { _file: { throwNotReadable: false, truncateSlice: false, _bytes: Buffer.alloc(b - a, 0x5a) }, a: 0, b: b - a };
+      };
+      const hugeUnsafeFile = new MockFile("huge.gpt2", Buffer.alloc(64), { fakeSize: 9007199254740994 });
+      hugeUnsafeFile.slice = (a, b) => ({ _file: { throwNotReadable: false, truncateSlice: false, _bytes: Buffer.alloc(b - a, 0x5a) }, a: 0, b: b - a });
+      sandbox.__testBig = bigFile;
+      sandbox.__testHuge = hugeUnsafeFile;
+      const bigRes = vm.runInContext(`(() => {
+        const h1 = nextHandle++;
+        handles.set(h1, { kind: "file", file: __testBig, size: __testBig.size, lastModified: __testBig.lastModified, mutated: false });
+        const h2 = nextHandle++;
+        handles.set(h2, { kind: "file", file: __testHuge, size: __testHuge.size, lastModified: __testHuge.lastModified, mutated: false });
+        const p = mod._gpsw_alloc(16);
+        const r5g = gpsRead(h1, p, 16, 5n * 1024n * 1024n * 1024n);
+        const off5g = __testBig.lastSliceOff;
+        const rUnsafe = gpsRead(h2, p, 16, 9007199254740993n); // 2^53 + 1 < fakeSize (2^53 + 2), MUST reject!
+        mod._gpsw_free(p);
+        handles.delete(h1);
+        handles.delete(h2);
+        return { r5g, off5g, rUnsafe };
+      })()`, sandbox);
+      assert.equal(bigRes.r5g, 16);
+      assert.equal(bigRes.off5g, 5 * 1024 * 1024 * 1024);
+      assert.equal(bigRes.rUnsafe, -5);
+
+      // Cross-tab OPFS NoModificationAllowedError MUST preserve persisted metadata & blob intact!
+      const lockedBlob = Buffer.from(timedBytes);
+      opfsStore.set("locked-ds.gpt2", lockedBlob);
+      const curMeta = JSON.parse(opfsStore.get("_datasets.json").toString("utf8"));
+      curMeta.push({ id: "locked-ds", filename: "locked-ds.gpt2", opfsName: "locked-ds.gpt2", size: lockedBlob.length });
+      opfsStore.set("_datasets.json", Buffer.from(JSON.stringify(curMeta)));
+      const origGetFH = opfsDir.getFileHandle.bind(opfsDir);
+      opfsDir.getFileHandle = async (name, opts) => {
+        const fh = await origGetFH(name, opts);
+        if (name === "locked-ds.gpt2") {
+          return {
+            ...fh,
+            async createSyncAccessHandle() {
+              const e = new Error("locked by another tab");
+              e.name = "NoModificationAllowedError";
+              throw e;
+            },
+          };
+        }
+        return fh;
+      };
+      await vm.runInContext("restoreOpfsDatasets()", sandbox);
+      assert.equal(opfsStore.has("locked-ds.gpt2"), true, "NoModificationAllowedError deleted persisted OPFS blob!");
+      const afterMeta = JSON.parse(opfsStore.get("_datasets.json").toString("utf8"));
+      assert.ok(afterMeta.some((m) => m.id === "locked-ds"), "NoModificationAllowedError dropped locked entry from _datasets.json!");
+
+      // Post-copy lastModified mutation during OPFS copy must reject and clean up blob
+      const fMutCopy = new MockFile("mutcopy.gpt2", timedBytes);
+      const origSlice = fMutCopy.slice.bind(fMutCopy);
+      fMutCopy.slice = (a, b) => { fMutCopy.lastModified += 1000; return origSlice(a, b); };
+      const rMutCopy = await callWorker({ type: "open-file", file: fMutCopy, keep: true });
+      assert.equal(rMutCopy.ok, false);
+      assert.match(rMutCopy.error, /modified during OPFS copy/);
+      assert.equal(opfsStore.has("mutcopy.gpt2"), false);
+      console.log("  ok  worker.js HTTP router, RFC 9110 If-None-Match, 304-after-mutation, >4 GiB / non-vacuous >2^53 offsets, concurrency & OPFS lock/truncation/GC passed");
+    }
+
+    console.log("WASM NODE CONFORMANCE PASSED");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+main().catch((err) => {
+  console.error("WASM CONFORMANCE FAILED:", err);
+  process.exit(1);
+});

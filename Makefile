@@ -239,8 +239,34 @@ install: $(BIN)
 	install -d "$(DESTDIR)$(PREFIX)/bin"
 	install -m 0755 $(BIN) "$(DESTDIR)$(PREFIX)/bin/gpstiles"
 
+# Browser-local WebAssembly reader (step 36, excluded from default `make` and `tools/embed.sh` -> 0 B native growth).
+EMSDK_IMAGE ?= emscripten/emsdk@sha256:b65cf3fb6a6737d45401458342164e1e5a1f20b5917bc4dc6c445bae6a0f10c1
+WASM_SRC    := src/gpt2.c src/wm.c src/for64.c src/geo.c src/area.c src/render.c src/countswire.c src/tilefile.c src/cache.c src/import.c src/verify.c wasm/io_wasm.c wasm/gpsw.c
+WASM_FLAGS  := $(WARN) -Os -flto -DGPSTILES_WASM -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -Isrc -I$(B)/gen \
+               -sUSE_ZLIB=1 -sFILESYSTEM=0 -sENVIRONMENT=worker,node -sMODULARIZE=1 -sEXPORT_NAME=createGpstiles \
+               -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=2GB \
+               -sEXPORTED_FUNCTIONS=@wasm/exports.txt \
+               -sEXPORTED_RUNTIME_METHODS=HEAPU8,UTF8ToString \
+               --js-library wasm/io_library.js
+
+wasm: $(WASM_SRC) wasm/exports.txt wasm/io_library.js wasm/index.html wasm/worker.js wasm/sw.js $(WWW) $(VERSION_H)
+	@mkdir -p wasm/dist/leaflet $(B)/emcache
+	@if command -v emcc >/dev/null 2>&1; then \
+		emcc --cache "$(CURDIR)/$(B)/emcache" $(WASM_FLAGS) $(WASM_SRC) -o wasm/dist/gpstiles.js; \
+	elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then \
+		docker run --rm --cpus=2 --memory=2g --user "$$(id -u):$$(id -g)" -e HOME=/tmp -v "$(CURDIR):/src" -w /src "$(EMSDK_IMAGE)" \
+			emcc --cache "/src/$(B)/emcache" $(WASM_FLAGS) $(WASM_SRC) -o wasm/dist/gpstiles.js; \
+	else \
+		echo "make wasm: need emcc in PATH or running Docker ($(EMSDK_IMAGE))" >&2; exit 1; \
+	fi
+	@cp wasm/index.html wasm/worker.js wasm/sw.js wasm/dist/
+	@cp www/index.html wasm/dist/map.html
+	@cp www/app.css www/app.js wasm/dist/
+	@cp www/leaflet/leaflet.css www/leaflet/leaflet.js wasm/dist/leaflet/
+	@ls -lh wasm/dist/gpstiles.wasm wasm/dist/gpstiles.js
+
 clean:
-	rm -rf build
+	rm -rf build wasm/dist
 
 # Zero-download timed demo: 2,000,000 synthetic great-circle flights with diurnal solar daylight wave.
 demo-build: $(BIN) $(DEMO_GEN)
@@ -255,4 +281,4 @@ demo: demo-build
 
 -include $(patsubst %.c,$(B)/obj/%.d,$(SRC) $(UNIT_SRC) $(FUZZ_SRC) tests/fuzz/replay.c tests/fault/fault_inject.c tests/selftest/always_fails.c) $(patsubst %.c,$(B)/obj/fi/%.d,$(SRC) tests/fault/test_fault.c)
 
-.PHONY: all check sanitize tsan check-data verify hooks install clean demo-build demo deploy-test deploy rollback undeploy status release-test release
+.PHONY: all wasm check sanitize tsan check-data verify hooks install clean demo-build demo deploy-test deploy rollback undeploy status release-test release

@@ -2040,7 +2040,7 @@ void gpt2_close(struct gpt2_file *g)
     }
     wm_close(g->wm);
     if (g->fd >= 0)
-        close(g->fd);
+        sys_close(g->fd);
     if (g->dir_buf != NULL) {
         free(g->dir_buf);
     } else {

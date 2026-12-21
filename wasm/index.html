@@ -1,0 +1,272 @@
+<!doctype html>
+<!-- index.html: browser-local gpstiles WASM shell (step 36). Opens .gpt/.gpt2 files
+     100% locally via FileReaderSync (zero copy) or OPFS (persisted across reload) and
+     hosts the unmodified www/ map UI through a Service Worker. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>gpstiles — Browser-Local WASM Reader</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { color-scheme: dark; --bg:#0c1118; --panel:#141b26; --border:#273347; --text:#e8eef7; --muted:#93a4bc; --accent:#4fd1b5; --danger:#f87171; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--text); font:13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; overflow:hidden; }
+  #shell { display:flex; flex-direction:column; height:100%; }
+  #bar { display:flex; align-items:center; gap:10px; padding:8px 14px; background:var(--panel); border-bottom:1px solid var(--border); flex:0 0 auto; flex-wrap:wrap; }
+  #bar strong { font-size:14px; letter-spacing:0.01em; }
+  .badge { font-size:11px; padding:2px 7px; border-radius:999px; background:#1c2938; color:var(--accent); border:1px solid #2b4458; }
+  .ctrl { display:inline-flex; align-items:center; gap:6px; color:var(--muted); font-size:12px; }
+  button, .btn { background:#1c2736; color:var(--text); border:1px solid var(--border); border-radius:6px; padding:5px 10px; font-size:12px; cursor:pointer; }
+  button:hover, .btn:hover { border-color:var(--accent); }
+  #ds-chips { display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin-left:auto; }
+  .chip { display:inline-flex; align-items:center; gap:6px; padding:3px 8px; border-radius:6px; background:#1a2433; border:1px solid var(--border); font-size:12px; }
+  .chip small { color:var(--muted); }
+  .chip button { padding:1px 6px; font-size:11px; border-color:transparent; background:transparent; color:var(--muted); }
+  .chip button:hover { color:var(--danger); }
+  #stage { position:relative; flex:1 1 auto; min-height:0; }
+  #dropzone { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; padding:24px; background:radial-gradient(circle at 50% 35%, #162233 0%, var(--bg) 70%); }
+  #dropzone.drag { outline:3px dashed var(--accent); outline-offset:-14px; }
+  .card { max-width:520px; width:100%; background:var(--panel); border:1px solid var(--border); border-radius:14px; padding:28px; text-align:center; }
+  .card h1 { margin:0 0 8px; font-size:20px; }
+  .card p { margin:0 0 18px; color:var(--muted); }
+  .actions { display:flex; gap:10px; justify-content:center; align-items:center; flex-wrap:wrap; }
+  #status { margin-top:14px; font-size:12px; color:var(--muted); min-height:18px; }
+  #status.err { color:var(--danger); }
+  #map-frame { width:100%; height:100%; border:0; display:none; background:var(--bg); }
+  body.has-data #dropzone { display:none; }
+  body.has-data #map-frame { display:block; }
+  #file-input { display:none; }
+</style>
+</head>
+<body>
+<div id="shell">
+  <header id="bar">
+    <strong>gpstiles</strong>
+    <span class="badge">WASM · 100% Local</span>
+    <label class="btn" for="file-input">Open .gpt / .gpt2…</label>
+    <input id="file-input" type="file" accept=".gpt,.gpt2" multiple>
+    <label class="ctrl" title="Copy into Origin Private File System so datasets survive page reloads">
+      <input id="keep-opfs" type="checkbox"> Keep in browser (OPFS)
+    </label>
+    <span id="bar-status" class="ctrl">Starting WASM engine…</span>
+    <div id="ds-chips"></div>
+  </header>
+  <main id="stage">
+    <div id="dropzone">
+      <div class="card">
+        <h1>Drop a <code>.gpt2</code> or <code>.gpt</code> file here</h1>
+        <p>Reads billion-point tiles, timelines, histograms, hotspots &amp; CSV exports directly in WebAssembly — zero server, zero upload. Default mode reads slices in place with zero copy; toggle <b>Keep in browser (OPFS)</b> to persist across reloads.</p>
+        <div class="actions">
+          <label class="btn" for="file-input">Choose files…</label>
+        </div>
+        <div id="status">Initializing WebAssembly &amp; Service Worker…</div>
+      </div>
+    </div>
+    <iframe id="map-frame" title="gpstiles map"></iframe>
+  </main>
+</div>
+
+<script>
+"use strict";
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const tabId = (self.crypto && typeof self.crypto.randomUUID === "function")
+    ? self.crypto.randomUUID()
+    : `tab-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const worker = new Worker("./worker.js");
+  let msgId = 1;
+  const inflight = new Map();
+  let swReg = null;
+  let currentDatasets = [];
+
+  function callWorker(payload, transfer) {
+    const id = msgId++;
+    return new Promise((resolve, reject) => {
+      inflight.set(id, { resolve, reject });
+      worker.postMessage(Object.assign({ id }, payload), transfer || []);
+    });
+  }
+
+  worker.onmessage = (ev) => {
+    const msg = ev.data || {};
+    if (msg.type === "progress") {
+      const pct = msg.total > 0 ? Math.round((msg.done / msg.total) * 100) : 100;
+      setStatus(`Copying ${msg.filename} into OPFS… ${pct}%`, false);
+      return;
+    }
+    const entry = inflight.get(msg.id);
+    if (!entry) return;
+    inflight.delete(msg.id);
+    if (msg.ok) entry.resolve(msg);
+    else entry.reject(new Error(msg.error || "worker error"));
+  };
+
+  function setStatus(text, isErr) {
+    $("status").textContent = text;
+    $("status").classList.toggle("err", Boolean(isErr));
+    $("bar-status").textContent = text;
+    $("bar-status").style.color = isErr ? "var(--danger)" : "";
+  }
+
+  function renderChips(list) {
+    currentDatasets = list;
+    const host = $("ds-chips");
+    host.textContent = "";
+    for (const d of list) {
+      const el = document.createElement("span");
+      el.className = "chip";
+      const label = document.createElement("span");
+      label.textContent = d.id;
+      const meta = document.createElement("small");
+      meta.textContent = `${Number(d.points).toLocaleString("en-US")} pts${d.persisted ? " · OPFS" : ""}`;
+      const rm = document.createElement("button");
+      rm.type = "button";
+      rm.textContent = "×";
+      rm.title = `Close ${d.id}`;
+      rm.addEventListener("click", () => {
+        callWorker({ type: "remove", datasetId: d.id })
+          .then((res) => syncUi(res.datasets))
+          .catch((e) => setStatus(e && e.message ? e.message : String(e), true));
+      });
+      el.append(label, meta, rm);
+      host.append(el);
+    }
+    document.body.classList.toggle("has-data", list.length > 0);
+  }
+
+  function reloadMapFrame() {
+    const frame = $("map-frame");
+    if (currentDatasets.length === 0) {
+      frame.removeAttribute("src");
+      return;
+    }
+    frame.src = `./map.html?tab=${encodeURIComponent(tabId)}&ts=${Date.now()}`;
+  }
+
+  function syncUi(list) {
+    renderChips(list);
+    if (list.length > 0) {
+      setStatus(`Loaded ${list.length} dataset${list.length > 1 ? "s" : ""} locally`, false);
+      reloadMapFrame();
+    } else {
+      setStatus("Ready — drop a .gpt2 or .gpt file", false);
+      reloadMapFrame();
+    }
+  }
+
+  let bridgeInflight = null;
+  function bridgeServiceWorker(targetSw) {
+    if (bridgeInflight) return bridgeInflight;
+    bridgeInflight = (async () => {
+      const sw = targetSw || navigator.serviceWorker.controller || (swReg && swReg.active);
+      if (!sw) throw new Error("Service Worker not active");
+      const ch = new MessageChannel();
+      const ack = new MessageChannel();
+      try {
+        await callWorker({ type: "attach-sw-port" }, [ch.port1]);
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error("Service Worker attach timed out")), 4000);
+          ack.port1.onmessage = () => { clearTimeout(timer); resolve(); };
+          sw.postMessage({ type: "attach-port", tabId }, [ch.port2, ack.port2]);
+        });
+      } finally {
+        try { ack.port1.close(); } catch {}
+      }
+    })().finally(() => {
+      bridgeInflight = null;
+    });
+    return bridgeInflight;
+  }
+
+  async function openFiles(files, keepOverride) {
+    const keep = keepOverride !== undefined ? Boolean(keepOverride) : $("keep-opfs").checked;
+    if (keep && navigator.storage && typeof navigator.storage.persist === "function") {
+      try { await navigator.storage.persist(); } catch {}
+    }
+    let lastList = currentDatasets;
+    for (const file of files) {
+      setStatus(`Opening ${file.name}…`, false);
+      const res = await callWorker({ type: "open-file", file, keep });
+      lastList = res.datasets;
+    }
+    syncUi(lastList);
+    return lastList;
+  }
+
+  async function boot() {
+    if (!("serviceWorker" in navigator)) {
+      setStatus("Service Workers require http://localhost or https://", true);
+      return;
+    }
+    swReg = await navigator.serviceWorker.register("./sw.js", { scope: "./" });
+    await navigator.serviceWorker.ready;
+    if (!navigator.serviceWorker.controller) {
+      await new Promise((resolve) => {
+        const onCtrl = () => { navigator.serviceWorker.removeEventListener("controllerchange", onCtrl); resolve(); };
+        navigator.serviceWorker.addEventListener("controllerchange", onCtrl);
+        setTimeout(resolve, 2000);
+      });
+    }
+    navigator.serviceWorker.addEventListener("message", (ev) => {
+      if (ev.data && ev.data.type === "need-port") {
+        if (!ev.data.tabId || ev.data.tabId === tabId) {
+          bridgeServiceWorker(ev.source || navigator.serviceWorker.controller).catch((e) =>
+            setStatus(e && e.message ? e.message : String(e), true)
+          );
+        }
+      }
+    });
+    await bridgeServiceWorker();
+    if (!navigator.serviceWorker.controller) {
+      await new Promise((resolve) => {
+        const onCtrl = () => { navigator.serviceWorker.removeEventListener("controllerchange", onCtrl); resolve(); };
+        navigator.serviceWorker.addEventListener("controllerchange", onCtrl);
+        setTimeout(resolve, 1500);
+      });
+    }
+    const initRes = await callWorker({ type: "init" });
+    window.addEventListener("pagehide", () => {
+      const sw = navigator.serviceWorker.controller || (swReg && swReg.active);
+      if (sw) {
+        try { sw.postMessage({ type: "detach-tab", tabId }); } catch {}
+      }
+    });
+    window.__gpstilesWasm = {
+      ready: true,
+      tabId,
+      zlibVersion: initRes.zlibVersion,
+      getDatasets: () => currentDatasets.slice(),
+      openFiles: (files, keep) => openFiles(files, keep),
+      removeDataset: async (id) => {
+        const res = await callWorker({ type: "remove", datasetId: id });
+        syncUi(res.datasets);
+        return res.datasets;
+      },
+    };
+    syncUi(initRes.datasets || []);
+  }
+
+  $("file-input").addEventListener("change", (ev) => {
+    const files = [...(ev.target.files || [])];
+    if (files.length > 0) void openFiles(files).catch((e) => setStatus(e.message, true));
+    ev.target.value = "";
+  });
+
+  const dz = $("dropzone");
+  for (const evName of ["dragenter", "dragover"]) {
+    window.addEventListener(evName, (ev) => { ev.preventDefault(); dz.classList.add("drag"); });
+  }
+  for (const evName of ["dragleave", "drop"]) {
+    window.addEventListener(evName, (ev) => { ev.preventDefault(); dz.classList.remove("drag"); });
+  }
+  window.addEventListener("drop", (ev) => {
+    const files = [...(ev.dataTransfer && ev.dataTransfer.files ? ev.dataTransfer.files : [])];
+    if (files.length > 0) void openFiles(files).catch((e) => setStatus(e.message, true));
+  });
+
+  boot().catch((err) => setStatus(err && err.message ? err.message : String(err), true));
+})();
+</script>
+</body>
+</html>

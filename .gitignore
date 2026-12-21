@@ -2,6 +2,7 @@
 /data/
 /build/
 /dist/
+/wasm/dist/
 /.review/
 .DS_Store
 __pycache__/
