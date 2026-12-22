@@ -685,19 +685,19 @@ int gpsw_manifest_filenames(const unsigned char *man_buf, uint32_t man_len)
     }
     struct text t = {0};
     text_add(&t, "[");
-    for (uint32_t i = 0u; i < w.seg_count; i++)
+    for (uint32_t i = 0u; i < w.file_count; i++)
         text_add(&t, "%s\"%s\"", i > 0u ? "," : "", w.entries[i].filename);
     text_add(&t, "]");
     return commit_text(&t);
 }
 
-struct gpsw_ds *gpsw_open_manifest(const unsigned char *man_buf, uint32_t man_len, const int *seg_handles,
-                                   const uint64_t *seg_sizes, uint32_t seg_count, const char *id)
+struct gpsw_ds *gpsw_open_manifest(const unsigned char *man_buf, uint32_t man_len, const int *handles,
+                                   const uint64_t *sizes, uint32_t file_count, const char *id)
 {
     clear_out();
     tilefile_clear_error();
-    if (!valid_id(id) || man_buf == NULL || seg_handles == NULL || seg_sizes == NULL || seg_count == 0u ||
-        seg_count > MANIFEST_MAX_SEGMENTS) {
+    if (!valid_id(id) || man_buf == NULL || handles == NULL || sizes == NULL || file_count == 0u ||
+        file_count > MANIFEST_MAX_FILES) {
         set_err("invalid manifest open arguments");
         return NULL;
     }
@@ -707,8 +707,8 @@ struct gpsw_ds *gpsw_open_manifest(const unsigned char *man_buf, uint32_t man_le
     }
     struct manifest *man = NULL;
     char err[192] = "";
-    if (manifest_open_handles(man_buf, (size_t)man_len, seg_handles, seg_sizes, seg_count, NULL, &man, err,
-                              sizeof err) != 0) {
+    if (manifest_open_handles(man_buf, (size_t)man_len, handles, sizes, file_count, NULL, &man, err, sizeof err) !=
+        0) {
         set_err("%s", err[0] != '\0' ? err : "failed to open manifest");
         return NULL;
     }
@@ -860,8 +860,13 @@ int gpsw_info_json(const struct gpsw_ds *ds)
         }
         text_add(&t,
                  ",\"storage\":{\"bytes\":%" PRIu64 ",\"superblocks\":%" PRIu64 ",\"pyramid_tiles\":%" PRIu64
-                 ",\"segments\":%" PRIu32 ",\"generation\":%" PRIu64 "}",
+                 ",\"segments\":%" PRIu32 ",\"generation\":%" PRIu64,
                  ds->man->total_bytes, sbs, pyrs, ds->man->seg_count, ds->man->generation);
+        uint32_t covered = 0u;
+        const struct manifest_seg *rollup = manifest_rollup(ds->man, &covered);
+        if (rollup != NULL)
+            text_add(&t, ",\"rollup_segments\":%" PRIu32 ",\"rollup_bytes\":%" PRIu64, covered, rollup->file_size);
+        text_add(&t, "}");
     } else if (ds->tf.format == TILEFILE_FORMAT_V2) {
         text_add(&t, ",\"storage\":{\"bytes\":%" PRIu64 ",\"superblocks\":%" PRIu64 ",\"pyramid_tiles\":%" PRIu64 "}",
                  ds->tf.size, tilefile_superblocks(&ds->tf), tilefile_pyramid_tiles(&ds->tf));

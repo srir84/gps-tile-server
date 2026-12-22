@@ -280,7 +280,7 @@ static void check_wm_instance(const uint16_t *buckets, uint64_t n, uint32_t wm_b
     struct wm_tmp_factory tf = {open_tmp_cb, NULL};
     uint64_t wm_bytes = 0;
     uint32_t wm_crc = 0;
-    CHECK(wm_write_section(out, spool, n, &p, &tf, 64u << 20, &wm_bytes, &wm_crc) == BUILD_OK);
+    CHECK(wm_write_section(out, spool, n, &p, &tf, 64u << 20, NULL, &wm_bytes, &wm_crc) == BUILD_OK);
     CHECK_EQ_U64(wm_section_bytes(n, wm_bits), wm_bytes);
     fclose(spool);
 
@@ -563,7 +563,7 @@ static void wm_roundtrip_boundaries_and_random_queries_match_linear_scan(void)
         struct wm_tmp_factory tf = {open_tmp_cb, NULL};
         uint64_t wb = 0;
         uint32_t wcrc = 0;
-        CHECK(wm_write_section(out, sp, big_n, &p, &tf, 64u << 20, &wb, &wcrc) == BUILD_OK);
+        CHECK(wm_write_section(out, sp, big_n, &p, &tf, 64u << 20, NULL, &wb, &wcrc) == BUILD_OK);
         fclose(sp);
         CHECK(fflush(out) == 0);
         struct wm_index *wm = NULL;
@@ -617,8 +617,8 @@ static void wm_in_ram_and_streaming_builders_are_byte_identical(void)
         CHECK(out_ram != NULL && out_stream != NULL);
         uint64_t b_ram = 0, b_str = 0;
         uint32_t crc_ram = 0, crc_str = 0;
-        CHECK(wm_write_section(out_ram, spool, n, &p, &tf, 64u << 20, &b_ram, &crc_ram) == BUILD_OK);
-        CHECK(wm_write_section(out_stream, spool, n, &p, &tf, 0u, &b_str, &crc_str) == BUILD_OK);
+        CHECK(wm_write_section(out_ram, spool, n, &p, &tf, 64u << 20, NULL, &b_ram, &crc_ram) == BUILD_OK);
+        CHECK(wm_write_section(out_stream, spool, n, &p, &tf, 0u, NULL, &b_str, &crc_str) == BUILD_OK);
         CHECK_EQ_U64(b_ram, b_str);
         CHECK_EQ_U64(crc_ram, crc_str);
         size_t sz_ram = 0, sz_str = 0;
@@ -959,12 +959,12 @@ static void corrupt_wm_sections_and_bad_headers_are_rejected(void)
         uint64_t wb = 0;
         uint32_t wcrc = 0;
         errno = 0;
-        CHECK(wm_write_section(outf, sp, 4u, &wp, &bad_tf, 0u, &wb, &wcrc) == BUILD_TEMP_ERROR);
+        CHECK(wm_write_section(outf, sp, 4u, &wp, &bad_tf, 0u, NULL, &wb, &wcrc) == BUILD_TEMP_ERROR);
         CHECK(errno == ENOSPC);
         /* Truncated spool also returns BUILD_TEMP_ERROR (never BUILD_READ_ERROR). */
         CHECK(ftruncate(fileno(sp), 4) == 0);
         struct wm_tmp_factory good_tf = {open_tmp_cb, NULL};
-        CHECK(wm_write_section(outf, sp, 4u, &wp, &good_tf, 64u << 20, &wb, &wcrc) == BUILD_TEMP_ERROR);
+        CHECK(wm_write_section(outf, sp, 4u, &wp, &good_tf, 64u << 20, NULL, &wb, &wcrc) == BUILD_TEMP_ERROR);
 
         struct gpt2_writer *gw = NULL;
         CHECK(gpt2_writer_start_timed(outf, 2u, 0u, &wp, &good_tf, 64u << 20, &gw) == BUILD_OK);
@@ -2297,7 +2297,7 @@ static void wm_batch_total_and_partition_edge_cases_match_oracle(void)
         struct wm_tmp_factory tf = {open_tmp_cb, NULL};
         uint64_t wm_bytes = 0u;
         uint32_t wm_crc = 0u;
-        CHECK(wm_write_section(out, spool, n, &wp, &tf, 64u << 20, &wm_bytes, &wm_crc) == BUILD_OK);
+        CHECK(wm_write_section(out, spool, n, &wp, &tf, 64u << 20, NULL, &wm_bytes, &wm_crc) == BUILD_OK);
         fclose(spool);
 
         size_t buf_sz = 0u;
@@ -3051,7 +3051,7 @@ static void timed_pyramid_solver_adaptive_and_cut_corruption_rejected(void)
     free(codes);
 }
 
-/* Brute-force histogram oracle for wm_histogram_many over iv[0..k) and top-`depth` MSB prefixes. */
+/* Brute-force histogram oracle for wm_histogram_window over iv[0..k) and all top-`depth` MSB prefixes. */
 static void brute_wm_histogram(const uint16_t *buckets, const struct wm_interval *iv, size_t k, uint32_t wm_bits,
                                uint32_t depth, uint64_t *want)
 {
@@ -3096,7 +3096,7 @@ static unsigned char *build_raw_wm_index(const uint16_t *buckets, uint64_t n, ui
     struct wm_tmp_factory tf = {open_tmp_cb, NULL};
     uint64_t wm_bytes = 0u;
     uint32_t wm_crc = 0u;
-    if (wm_write_section(out, spool, n, &wp, &tf, 64u << 20, &wm_bytes, &wm_crc) != BUILD_OK) {
+    if (wm_write_section(out, spool, n, &wp, &tf, 64u << 20, NULL, &wm_bytes, &wm_crc) != BUILD_OK) {
         fclose(spool);
         fclose(out);
         return NULL;
@@ -3118,7 +3118,68 @@ static unsigned char *build_raw_wm_index(const uint16_t *buckets, uint64_t n, ui
     return sec;
 }
 
-static void wm_histogram_many_all_depths_bit_order_boundaries_and_corrupt(void)
+/* Windows of prefixes, down to the last level (depth 16 has 65,536 prefixes, only 256 of which are asked for). */
+static void wm_histogram_window_matches_brute_force_and_refuses_points_outside(void)
+{
+    enum { N = 3000 };
+    static uint16_t b[N];
+    uint64_t got[256], want[256];
+    unsigned refused = 0u, deep = 0u;
+    for (unsigned round = 0u; round < 60u; round++) {
+        const uint32_t bits = 1u + round % 16u, all = UINT32_C(1) << bits;
+        /* Data in buckets lo..hi only, as in a file whose first and last bucket are known. */
+        uint32_t lo = (uint32_t)(check_rand() % all), hi = lo + (uint32_t)(check_rand() % (all - lo)) / (1u + round % 5u);
+        for (size_t i = 0u; i < N; i++)
+            b[i] = (uint16_t)(i == 0u ? lo : i == 1u ? hi : lo + check_rand() % (hi - lo + 1u));
+        struct wm_index *wm = NULL;
+        uint32_t top = hi >= all / 2u ? hi : all - 1u; /* the index needs all its bits: one point more, outside the intervals */
+        b[N - 1] = (uint16_t)top;
+        unsigned char *sec = build_raw_wm_index(b, N, bits, top, 0, 60u, &wm, NULL);
+        CHECK(sec != NULL && wm != NULL);
+        struct wm_cursor *c = wm_cursor_new(wm);
+        CHECK(c != NULL);
+        struct wm_interval iv[40];
+        size_t k = 0u;
+        for (uint64_t at = 0u; k < 40u && at < N - 1u; k++) {
+            uint64_t a = at + check_rand() % 60u, e = a + check_rand() % 90u;
+            iv[k] = (struct wm_interval){a < N - 1u ? a : N - 1u, e < N - 1u ? e : N - 1u};
+            at = iv[k].b;
+        }
+        for (uint32_t depth = 1u; depth <= bits; depth++) {
+            const uint32_t shift = bits - depth, first = lo >> shift, n = (hi >> shift) - first + 1u;
+            if (n > 256u)
+                continue;
+            memset(want, 0, sizeof want);
+            for (size_t i = 0u; i < k; i++)
+                for (uint64_t p = iv[i].a; p < iv[i].b; p++)
+                    want[((uint32_t)b[p] >> shift) - first]++;
+            CHECK(wm_histogram_window(c, iv, k, depth, first, n, got) == 0);
+            CHECK(memcmp(got, want, n * sizeof got[0]) == 0);
+            deep += depth > 8u;
+            /* One prefix less on either side: the points there must stop the query, never vanish or land in another bin. */
+            for (unsigned side = 0u; side < 2u && n > 1u; side++) {
+                memset(got, 0xAA, sizeof got);
+                int rc = wm_histogram_window(c, iv, k, depth, first + (side == 0u), n - 1u, got);
+                if (want[side == 0u ? 0u : n - 1u] > 0u) {
+                    CHECK(rc == -1 && wm_cursor_error(c) == WM_E_CORRUPT && got[0] == UINT64_C(0xAAAAAAAAAAAAAAAA));
+                    refused++;
+                } else {
+                    CHECK(rc == 0 && memcmp(got, want + (side == 0u), (n - 1u) * sizeof got[0]) == 0);
+                }
+            }
+        }
+        CHECK(wm_histogram_window(c, iv, k, bits, all - 1u, 2u, got) == -1 && wm_cursor_error(c) == WM_E_ARG);
+        CHECK(wm_histogram_window(c, iv, k, bits, 0u, 0u, got) == -1 && wm_cursor_error(c) == WM_E_ARG);
+        CHECK(wm_histogram_window(c, iv, k, bits, 0u, 257u, got) == -1 && wm_cursor_error(c) == WM_E_ARG);
+        CHECK(wm_histogram_window(c, iv, k, bits + 1u, 0u, 1u, got) == -1 && wm_cursor_error(c) == WM_E_ARG);
+        wm_cursor_free(c);
+        wm_close(wm);
+        free(sec);
+    }
+    CHECK(refused > 100u && deep > 20u); /* or the test shows nothing */
+}
+
+static void wm_histogram_window_all_depths_bit_order_boundaries_and_corrupt(void)
 {
     uint64_t got[256], want[256];
     const uint64_t SENTINEL = UINT64_C(0xDEADBEEFCAFEBABE);
@@ -3134,10 +3195,10 @@ static void wm_histogram_many_all_depths_bit_order_boundaries_and_corrupt(void)
         struct wm_cursor *c = wm_cursor_new(wm);
         CHECK(c != NULL);
         struct wm_interval all = {0u, 15u};
-        CHECK(wm_histogram_many(c, &all, 1u, 1u, got) == 0);
+        CHECK(wm_histogram_window(c, &all, 1u, 1u, 0u, 2u, got) == 0);
         CHECK_EQ_U64(3u, got[0]);  /* 1 + 2 */
         CHECK_EQ_U64(12u, got[1]); /* 4 + 8 */
-        CHECK(wm_histogram_many(c, &all, 1u, 2u, got) == 0);
+        CHECK(wm_histogram_window(c, &all, 1u, 2u, 0u, 4u, got) == 0);
         CHECK_EQ_U64(1u, got[0]);
         CHECK_EQ_U64(2u, got[1]);
         CHECK_EQ_U64(4u, got[2]);
@@ -3168,7 +3229,7 @@ static void wm_histogram_many_all_depths_bit_order_boundaries_and_corrupt(void)
         struct wm_interval all4 = {0u, 136u};
         for (uint32_t d = 1u; d <= 4u; d++) {
             brute_wm_histogram(b4, &all4, 1u, 4u, d, want);
-            CHECK(wm_histogram_many(c, &all4, 1u, d, got) == 0);
+            CHECK(wm_histogram_window(c, &all4, 1u, d, 0u, 1u << d, got) == 0);
             CHECK(memcmp(got, want, ((size_t)1u << d) * sizeof got[0]) == 0);
         }
         wm_cursor_free(c);
@@ -3186,15 +3247,15 @@ static void wm_histogram_many_all_depths_bit_order_boundaries_and_corrupt(void)
         struct wm_cursor *c = wm_cursor_new(wm);
         CHECK(c != NULL);
         struct wm_interval all6 = {0u, 6u};
-        CHECK(wm_histogram_many(c, &all6, 1u, 1u, got) == 0);
+        CHECK(wm_histogram_window(c, &all6, 1u, 1u, 0u, 2u, got) == 0);
         CHECK_EQ_U64(4u, got[0]); /* buckets 0..3: {0, 1, 1, 3} */
         CHECK_EQ_U64(2u, got[1]); /* buckets 4..7: {5, 5} */
-        CHECK(wm_histogram_many(c, &all6, 1u, 2u, got) == 0);
+        CHECK(wm_histogram_window(c, &all6, 1u, 2u, 0u, 4u, got) == 0);
         CHECK_EQ_U64(3u, got[0]); /* 0..1 */
         CHECK_EQ_U64(1u, got[1]); /* 2..3 */
         CHECK_EQ_U64(2u, got[2]); /* 4..5 */
         CHECK_EQ_U64(0u, got[3]); /* 6..7 (beyond max_bucket) */
-        CHECK(wm_histogram_many(c, &all6, 1u, 3u, got) == 0);
+        CHECK(wm_histogram_window(c, &all6, 1u, 3u, 0u, 8u, got) == 0);
         static const uint64_t want3[8] = {1, 2, 0, 1, 0, 2, 0, 0};
         CHECK(memcmp(got, want3, sizeof want3) == 0);
         wm_cursor_free(c);
@@ -3235,7 +3296,7 @@ static void wm_histogram_many_all_depths_bit_order_boundaries_and_corrupt(void)
                 size_t nb = (size_t)1u << d;
                 /* k = 0 -> all zeros */
                 memset(got, 0xAB, nb * sizeof got[0]);
-                CHECK(wm_histogram_many(c, NULL, 0u, d, got) == 0);
+                CHECK(wm_histogram_window(c, NULL, 0u, d, 0u, 1u << d, got) == 0);
                 for (size_t i = 0u; i < nb; i++)
                     CHECK_EQ_U64(0u, got[i]);
 
@@ -3244,7 +3305,7 @@ static void wm_histogram_many_all_depths_bit_order_boundaries_and_corrupt(void)
                     {0u, 0u}, {0u, 17u}, {17u, 17u}, {17u, 513u}, {513u, n}, {n, n},
                 };
                 brute_wm_histogram(b, touch, 6u, w, d, want);
-                CHECK(wm_histogram_many(c, touch, 6u, d, got) == 0);
+                CHECK(wm_histogram_window(c, touch, 6u, d, 0u, 1u << d, got) == 0);
                 CHECK(memcmp(got, want, nb * sizeof got[0]) == 0);
 
                 /* Random gapped/touching/empty intervals */
@@ -3262,7 +3323,7 @@ static void wm_histogram_many_all_depths_bit_order_boundaries_and_corrupt(void)
                     rnd[i] = (struct wm_interval){a, p};
                 }
                 brute_wm_histogram(b, rnd, rk, w, d, want);
-                CHECK(wm_histogram_many(c, rnd, rk, d, got) == 0);
+                CHECK(wm_histogram_window(c, rnd, rk, d, 0u, 1u << d, got) == 0);
                 CHECK(memcmp(got, want, nb * sizeof got[0]) == 0);
             }
 
@@ -3272,7 +3333,7 @@ static void wm_histogram_many_all_depths_bit_order_boundaries_and_corrupt(void)
                 for (size_t i = 0u; i < 400u; i++)
                     frag[i] = (struct wm_interval){(uint64_t)i * 2u, (uint64_t)i * 2u + 1u};
                 brute_wm_histogram(b, frag, 400u, w, 8u, want);
-                CHECK(wm_histogram_many(c, frag, 400u, 8u, got) == 0);
+                CHECK(wm_histogram_window(c, frag, 400u, 8u, 0u, 256u, got) == 0);
                 CHECK(memcmp(got, want, 256u * sizeof got[0]) == 0);
             }
 
@@ -3313,7 +3374,7 @@ static void wm_histogram_many_all_depths_bit_order_boundaries_and_corrupt(void)
             size_t nb = (size_t)1u << d;
             brute_wm_histogram(b, spans, 5u, w, d, want);
             wm_cursor_reset_stats(c);
-            CHECK(wm_histogram_many(c, spans, 5u, d, got) == 0);
+            CHECK(wm_histogram_window(c, spans, 5u, d, 0u, 1u << d, got) == 0);
             CHECK(memcmp(got, want, nb * sizeof got[0]) == 0);
             /* Single-slice query must never regress levels (when WM_HIST_NODE_CAP >= 1024). */
 #if !defined(WM_HIST_NODE_CAP) || (WM_HIST_NODE_CAP >= 1024u)
@@ -3327,7 +3388,7 @@ static void wm_histogram_many_all_depths_bit_order_boundaries_and_corrupt(void)
         wm_set_cache(wm, cache, 77u);
         for (int pass = 0; pass < 2; pass++) {
             brute_wm_histogram(b, spans, 5u, w, 8u, want);
-            CHECK(wm_histogram_many(c, spans, 5u, 8u, got) == 0);
+            CHECK(wm_histogram_window(c, spans, 5u, 8u, 0u, 256u, got) == 0);
             CHECK(memcmp(got, want, 256u * sizeof got[0]) == 0);
         }
         wm_set_cache(wm, NULL, 0u);
@@ -3336,17 +3397,17 @@ static void wm_histogram_many_all_depths_bit_order_boundaries_and_corrupt(void)
         /* Bad-argument matrix: every call must fail with WM_E_ARG and leave counts[] untouched! */
         for (size_t i = 0u; i < 256u; i++)
             got[i] = SENTINEL;
-        CHECK(wm_histogram_many(NULL, spans, 5u, 6u, got) == -1);
-        CHECK(wm_histogram_many(c, spans, 5u, 6u, NULL) == -1 && wm_cursor_error(c) == WM_E_ARG);
-        CHECK(wm_histogram_many(c, NULL, 1u, 6u, got) == -1 && wm_cursor_error(c) == WM_E_ARG);
-        CHECK(wm_histogram_many(c, spans, 5u, 0u, got) == -1 && wm_cursor_error(c) == WM_E_ARG);
-        CHECK(wm_histogram_many(c, spans, 5u, 9u, got) == -1 && wm_cursor_error(c) == WM_E_ARG);
+        CHECK(wm_histogram_window(NULL, spans, 5u, 6u, 0u, 64u, got) == -1);
+        CHECK(wm_histogram_window(c, spans, 5u, 6u, 0u, 64u, NULL) == -1 && wm_cursor_error(c) == WM_E_ARG);
+        CHECK(wm_histogram_window(c, NULL, 1u, 6u, 0u, 64u, got) == -1 && wm_cursor_error(c) == WM_E_ARG);
+        CHECK(wm_histogram_window(c, spans, 5u, 0u, 0u, 1u, got) == -1 && wm_cursor_error(c) == WM_E_ARG);
+        CHECK(wm_histogram_window(c, spans, 5u, 9u, 0u, 512u, got) == -1 && wm_cursor_error(c) == WM_E_ARG);
         struct wm_interval bad_rev[1] = {{10u, 9u}};
         struct wm_interval bad_oob[1] = {{0u, n + 1u}};
         struct wm_interval bad_ovl[2] = {{0u, 10u}, {9u, 20u}};
-        CHECK(wm_histogram_many(c, bad_rev, 1u, 6u, got) == -1 && wm_cursor_error(c) == WM_E_ARG);
-        CHECK(wm_histogram_many(c, bad_oob, 1u, 6u, got) == -1 && wm_cursor_error(c) == WM_E_ARG);
-        CHECK(wm_histogram_many(c, bad_ovl, 2u, 6u, got) == -1 && wm_cursor_error(c) == WM_E_ARG);
+        CHECK(wm_histogram_window(c, bad_rev, 1u, 6u, 0u, 64u, got) == -1 && wm_cursor_error(c) == WM_E_ARG);
+        CHECK(wm_histogram_window(c, bad_oob, 1u, 6u, 0u, 64u, got) == -1 && wm_cursor_error(c) == WM_E_ARG);
+        CHECK(wm_histogram_window(c, bad_ovl, 2u, 6u, 0u, 64u, got) == -1 && wm_cursor_error(c) == WM_E_ARG);
         for (size_t i = 0u; i < 256u; i++)
             CHECK_EQ_U64(SENTINEL, got[i]);
 
@@ -3355,7 +3416,7 @@ static void wm_histogram_many_all_depths_bit_order_boundaries_and_corrupt(void)
         size_t lvl7_off = (size_t)(WM_HEADER_SIZE + 7u * lpl * WM_LINE_BYTES + 12u);
         CHECK(lvl7_off < sec_len);
         sec[lvl7_off] ^= 0x55u;
-        CHECK(wm_histogram_many(c, spans, 5u, 8u, got) == -1);
+        CHECK(wm_histogram_window(c, spans, 5u, 8u, 0u, 256u, got) == -1);
         CHECK(wm_cursor_error(c) == WM_E_CORRUPT);
         for (size_t i = 0u; i < 256u; i++)
             CHECK_EQ_U64(SENTINEL, got[i]);
@@ -3682,7 +3743,7 @@ static void wm_read_batch_spans_carry_hit_fence_generation_and_corrupt(void)
                                .max_bucket = 15u};
     uint64_t wm_bytes = 0u;
     uint32_t wm_crc = 0u;
-    CHECK(wm_write_section(wmf, spool, n, &params, NULL, 64u << 20, &wm_bytes, &wm_crc) == BUILD_OK);
+    CHECK(wm_write_section(wmf, spool, n, &params, NULL, 64u << 20, NULL, &wm_bytes, &wm_crc) == BUILD_OK);
     fclose(spool);
 
     size_t wm_sz = 0u;
@@ -3773,10 +3834,10 @@ static void wm_read_batch_spans_carry_hit_fence_generation_and_corrupt(void)
     CHECK(wm_cursor_multi_span_batches(c) == 0u);
     wm_set_bypass_cache(wm, 0);
 
-    /* Stale error reset before NULL-arg validation in wm_range_count & wm_histogram_many:
+    /* Stale error reset before NULL-arg validation in wm_range_count & wm_histogram_window:
      * seed WM_E_ARG/WM_E_CORRUPT on a bad call first (tested via corrupt handle below too). */
     CHECK(wm_range_count(c, 0u, 10u, 0u, 1u, NULL) != 0 && wm_cursor_error(c) == WM_E_ARG);
-    CHECK(wm_histogram_many(c, ivs, 1u, 1u, NULL) != 0 && wm_cursor_error(c) == WM_E_ARG);
+    CHECK(wm_histogram_window(c, ivs, 1u, 1u, 0u, 2u, NULL) != 0 && wm_cursor_error(c) == WM_E_ARG);
 
     wm_cursor_free(c);
     wm_close(wm);
@@ -3815,7 +3876,7 @@ static void wm_read_batch_spans_carry_hit_fence_generation_and_corrupt(void)
     /* Reusing c after WM_E_CORRUPT with NULL out MUST reset c->err to WM_E_ARG (not stay WM_E_CORRUPT)! */
     CHECK(wm_range_count(c, 0u, 10u, 0u, 1u, NULL) != 0 && wm_cursor_error(c) == WM_E_ARG);
     CHECK(wm_range_count_many(c, ivs, 10u, 3u, 11u, got) != 0 && wm_cursor_error(c) == WM_E_CORRUPT);
-    CHECK(wm_histogram_many(c, ivs, 1u, 1u, NULL) != 0 && wm_cursor_error(c) == WM_E_ARG);
+    CHECK(wm_histogram_window(c, ivs, 1u, 1u, 0u, 2u, NULL) != 0 && wm_cursor_error(c) == WM_E_ARG);
     wm_cursor_free(c);
     wm_close(wm_buf);
 
@@ -3871,7 +3932,7 @@ static void wm_read_batch_spans_carry_hit_fence_generation_and_corrupt(void)
                            .max_bucket = 3u};
     uint64_t wm2_bytes = 0u;
     uint32_t wm2_crc = 0u;
-    CHECK(wm_write_section(wmf2, spool2, n2, &p2, NULL, 64u << 20, &wm2_bytes, &wm2_crc) == BUILD_OK);
+    CHECK(wm_write_section(wmf2, spool2, n2, &p2, NULL, 64u << 20, NULL, &wm2_bytes, &wm2_crc) == BUILD_OK);
     fclose(spool2);
 
     struct wm_index *wm2 = NULL;
@@ -3960,9 +4021,12 @@ const struct check_case wm_cases[] = {
     {"timed_pyramid_solver_adaptive_and_cut_corruption_rejected",
      "missing tile_lo offset on z>=1 dense pyramid tiles, direct 1x1 or 4x4->1x1 adaptive solver bug, forged sum-preserving 5+5->6+4 pyramid redistribution slipping past cold or post-untimed-warm verify_pyr_pixel_cuts, or corrupt superblock skipped on empty-window/sparse timed tiles (step 26)",
      timed_pyramid_solver_adaptive_and_cut_corruption_rejected},
-    {"wm_histogram_many_all_depths_bit_order_boundaries_and_corrupt",
-     "physical-vs-logical MSB prefix bit swap in wm_histogram_many, line/chunk/WM_HIST_NODE_CAP slice boundary bugs across wm_bits 1..16 and depth 1..8, or bad args/corrupt chunks mutating caller counts[] (step 28)",
-     wm_histogram_many_all_depths_bit_order_boundaries_and_corrupt},
+    {"wm_histogram_window_matches_brute_force_and_refuses_points_outside",
+     "a histogram of a segment that starts inside its slot shifted by a bin, points outside the asked window dropped or counted elsewhere, or a node limit too small for a window's levels (step 41)",
+     wm_histogram_window_matches_brute_force_and_refuses_points_outside},
+    {"wm_histogram_window_all_depths_bit_order_boundaries_and_corrupt",
+     "physical-vs-logical MSB prefix bit swap in wm_histogram_window, line/chunk/WM_HIST_NODE_CAP slice boundary bugs across wm_bits 1..16 and depth 1..8, or bad args/corrupt chunks mutating caller counts[] (step 28)",
+     wm_histogram_window_all_depths_bit_order_boundaries_and_corrupt},
     {"area_histogram_matches_oracle_trims_bins_flushes_batches_and_is_thread_safe",
      "wrong bin trimming past max_bucket, sum(counts) != /count, multi-batch edge-leaf flush loss, untimed/bad-bins acceptance, corrupt WM bypass, or TSan cursor race in area_histogram_checked (step 28)",
      area_histogram_matches_oracle_trims_bins_flushes_batches_and_is_thread_safe},

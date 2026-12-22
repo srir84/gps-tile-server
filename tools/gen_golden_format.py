@@ -11,6 +11,8 @@ import subprocess
 import tempfile
 import zlib
 
+import format_ref
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 BIN = ROOT / "build" / "gpstiles"
 OUT = ROOT / "tests" / "golden" / "format"
@@ -53,6 +55,36 @@ def repair_gpt2_wm_meta_and_hdr(buf: bytearray) -> None:
     mc = zlib.crc32(bytes(buf[ones_off : wm_off + wm_bytes]), mc) & 0xFFFFFFFF
     struct.pack_into("<I", buf, 372, mc)
     repair_gpt2_hdr_crc(buf)
+
+
+def with_time_index(gpt2: bytes, slot_buckets: list, step: int, t_max: int, bits: int, base: int, flags: int = 7) -> bytes:
+    """The same points with another time index, written from FORMAT.md 4.5 and 4.6 alone: `slot_buckets` holds each point's
+    bucket counted from the slot's start, `bits` and `base` say how to store them. For up to 447 points: one line per level."""
+    b = bytearray(gpt2)
+    n = struct.unpack_from("<Q", b, 24)[0]
+    wm_off = struct.unpack_from("<Q", b, 344)[0]
+    anchor, slot, t_data_min = struct.unpack_from("<qqq", b, 380)
+    assert n == len(slot_buckets) <= 447
+    t_epoch = anchor + slot * 65536 * step + base * step
+    seq = [v - base for v in slot_buckets]
+    zeros, lines, crcs, ones = [0] * 16, b"", b"", b""
+    for lv in range(bits):
+        level = [(v >> (bits - 1 - lv)) & 1 for v in seq]
+        word = sum(bit << i for i, bit in enumerate(level))
+        line = struct.pack("<Q", 0) + word.to_bytes(56, "little")
+        lines += line
+        crcs += struct.pack("<I", crc32(line))
+        ones += struct.pack("<H", sum(level))
+        zeros[lv] = n - sum(level)
+        seq = [v for v, bit in zip(seq, level) if not bit] + [v for v, bit in zip(seq, level) if bit]
+    head = b"GPSTWM1\0" + struct.pack("<IIQQqqI12x16Q", 448, 64, n, 1, t_epoch, t_max, (t_max - t_epoch) // step, *zeros)
+    wm = head + lines + crcs + ones
+    b[wm_off:] = wm
+    struct.pack_into("<I", b, 20, flags)
+    struct.pack_into("<Q", b, 328, wm_off + len(wm))
+    struct.pack_into("<QqIII", b, 352, len(wm), t_epoch, step, crc32(head + crcs + ones), bits)
+    repair_gpt2_hdr_crc(b)
+    return bytes(b)
 
 
 def encode_leb128(v: int) -> bytes:
@@ -587,7 +619,75 @@ def main() -> int:
         b = bytearray(g2_es_bytes); struct.pack_into("<q", b, 396, 1700000060); repair_gpt2_hdr_crc(b)
         add("gpt2_epoch_bad_min_bkt", "gpt2_epoch_bad_min_bkt.gpt2", "gpt2", "err", bytes(b), error_match="min_bucket")
 
-        # ---- 7. Binary .gpsm manifests (Step 38: 2 positive + 23 negative) ----
+        # ---- 6b. A time index that counts from inside its slot (Step 41: 2 positive + 10 negative) ----
+        def slot_file(name, first):
+            """Ten points in buckets first..first+6 of slot 0, built by gpstiles, and each point's bucket in the file's order."""
+            pts = [(-74.0 + i * 0.02, 40.7 + (i % 3) * 0.02, 1700000000 + (first + (i % 7)) * 60 + 7) for i in range(10)]
+            raw, pts_file, out = tmp / f"{name}.bin", tmp / f"{name}.pts", tmp / f"{name}.gpt2"
+            raw.write_bytes(b"".join(struct.pack("<ddq", *q) for q in pts))
+            subprocess.run([str(BIN), "import", "--raw", "24", "--strict", "-o", str(pts_file), str(raw)], check=True, stdout=subprocess.DEVNULL)
+            subprocess.run([str(BIN), "build", "--grid", "1700000000:60", "-o", str(out), str(pts_file)], check=True, stdout=subprocess.DEVNULL)
+            rec = pts_file.read_bytes()[36:]
+            order = sorted(struct.unpack_from("<Qq", rec, 16 * i) for i in range(10))
+            return out.read_bytes(), [(t - 1700000000) // 60 for _, t in order], max(t for _, t in order)
+
+        # Buckets 1001..1007: 3 bits from base 1000. The builder's file must be byte for byte the one written here from the spec.
+        g2, slot_b, t_max = slot_file("local_base", 1001)
+        if g2 != with_time_index(g2, slot_b, 60, t_max, bits=3, base=1000):
+            raise SystemExit("gpstiles build and FORMAT.md 4.6 disagree")
+        add("gpt2_local_base_ok", "gpt2_local_base_ok.gpt2", "gpt2", "ok", g2, format="gpt2", count=10, pidx_count=0)
+
+        # The same points as step 38 wrote them, counted from the slot's start in 10 bits: still valid.
+        add("gpt2_epoch_slot_from_start_ok", "gpt2_epoch_slot_from_start_ok.gpt2", "gpt2", "ok",
+            with_time_index(g2, slot_b, 60, t_max, bits=10, base=0, flags=3), format="gpt2", count=10, pidx_count=0)
+
+        def bad(name, data, match):
+            add(f"gpt2_local_base_{name}", f"gpt2_local_base_{name}.gpt2", "gpt2", "err", data, error_match=match)
+
+        b = bytearray(g2); struct.pack_into("<I", b, 20, 15); repair_gpt2_hdr_crc(b)
+        bad("unknown_flag_bit3", bytes(b), "unknown .gpt2 flag bits")
+        b = bytearray(g2); struct.pack_into("<I", b, 20, 5); b[380:404] = bytes(24); repair_gpt2_hdr_crc(b)
+        bad("without_slot", bytes(b), "unknown .gpt2 flag combination: LOCAL_WM_BASE")
+        b = bytearray(g2); struct.pack_into("<I", b, 20, 3); repair_gpt2_hdr_crc(b)
+        bad("not_marked", bytes(b), "disagrees with grid_anchor")
+        b = bytearray(g2_es_bytes); struct.pack_into("<I", b, 20, 7); repair_gpt2_hdr_crc(b)
+        bad("is_slot_start", bytes(b), "isn't a later bucket")
+        b = bytearray(g2)
+        wm_off, t_epoch = struct.unpack_from("<Q", b, 344)[0], struct.unpack_from("<q", b, 360)[0]
+        struct.pack_into("<q", b, 360, t_epoch + 1); struct.pack_into("<q", b, wm_off + 32, t_epoch + 1); repair_gpt2_wm_meta_and_hdr(b)
+        bad("between_buckets", bytes(b), "isn't a later bucket")
+        bad("not_a_multiple", with_time_index(g2, slot_b, 60, t_max, bits=3, base=1001), "isn't the one for buckets")
+        g2b, slot_b, t_max = slot_file("local_base_wide", 1004)  # 3 bits from 1004 would do
+        bad("too_many_bits", with_time_index(g2b, slot_b, 60, t_max, bits=4, base=1000), "isn't the one for buckets")
+        # All points in bucket 1001: one bit from 1000 would hold them, but the rule's base for one bucket is that bucket.
+        one = [(-74.0 + i * 0.02, 40.7, 1700000000 + 1001 * 60) for i in range(4)] + [(-74.0, 40.7, 1700000000 + 1001 * 60)]
+        r24_one, p_one, g2_one = tmp / "one_bit.bin", tmp / "one_bit.pts", tmp / "one_bit.gpt2"
+        r24_one.write_bytes(b"".join(struct.pack("<ddq", *q) for q in one))
+        subprocess.run([str(BIN), "import", "--raw", "24", "--strict", "-o", str(p_one), str(r24_one)], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run([str(BIN), "build", "--grid", "1700000000:60", "-o", str(g2_one), str(p_one)], check=True, stdout=subprocess.DEVNULL)
+        t_one = 1700000000 + 1001 * 60
+        if g2_one.read_bytes() != with_time_index(g2_one.read_bytes(), [1001] * 5, 60, t_one, bits=1, base=1001):
+            raise SystemExit("gpstiles build and FORMAT.md 4.6 disagree about one bucket")
+        bad("one_bit_too_early", with_time_index(g2_one.read_bytes(), [1001] * 5, 60, t_one, bits=1, base=1000), "isn't the one for buckets")
+        # Its first two points are at one place. The first one later than the second: every checksum holds, the order doesn't.
+        b = bytearray(g2_one.read_bytes()); struct.pack_into("<q", b, 396, t_one - 60)
+        add("gpt2_times_out_of_order", "gpt2_times_out_of_order.gpt2", "gpt2", "err",
+            with_time_index(bytes(b), [1001, 1000, 1001, 1001, 1001], 60, t_one, bits=1, base=1000), error_match="out of time order")
+        g2b, slot_b, t_max = slot_file("local_base_end", 65529)  # moved one bucket later: 65530..65536, and a slot has 65536
+        b = bytearray(g2b); struct.pack_into("<q", b, 396, struct.unpack_from("<q", b, 396)[0] + 60)
+        bad("past_the_slot", with_time_index(bytes(b), [v + 1 for v in slot_b], 60, t_max + 60, bits=4, base=65528), "outside the epoch slot")
+
+        # ---- 7. Binary .gpsm manifests (steps 38 and 41) ----
+        def repair_man_crcs(buf: bytearray, repair_entries: bool = True) -> bytes:
+            entries_end = len(buf) - (format_ref.NOTES_SIZE if struct.unpack_from("<I", buf, 20)[0] & 2 else 0)
+            if repair_entries and entries_end > 512:
+                struct.pack_into("<I", buf, 40, crc32(bytes(buf[512:entries_end])))
+            if entries_end < len(buf):
+                struct.pack_into("<I", buf, 320, crc32(bytes(buf[entries_end:])))
+            buf[16:20] = b"\x00\x00\x00\x00"
+            struct.pack_into("<I", buf, 16, crc32(bytes(buf[:512])))
+            return bytes(buf)
+
         # Build two disjoint epoch-slot segments in different slots on grid 1700000000:60 (slot 0 and slot 1)
         slot1_ep = 1700000000 + 65536 * 60
         es2_pts = [(2.3 + i * 0.02, 48.8 + (i % 3) * 0.02, slot1_ep + (5 + (i % 5)) * 60) for i in range(8)]
@@ -597,28 +697,78 @@ def main() -> int:
         subprocess.run([str(BIN), "import", "--raw", "24", "--strict", "-o", str(p_es2), str(r24_es2)], check=True, stdout=subprocess.DEVNULL)
         g2_es2 = tmp / "g2_es2.gpt2"
         subprocess.run([str(BIN), "build", "--grid", "1700000000:60", "--slot", "1", "-o", str(g2_es2), str(p_es2)], check=True, stdout=subprocess.DEVNULL)
+        g2_es2_local = tmp / "g2_es2_local.gpt2"  # buckets 5..9, counted from 4
+        g2_es2_local.write_bytes(g2_es2.read_bytes())
+        # The vectors below hold this segment as step 38 wrote it: counted from the slot's start.
+        order = sorted(struct.unpack_from("<Qq", p_es2.read_bytes(), 36 + 16 * i) for i in range(8))
+        g2_es2.write_bytes(with_time_index(g2_es2.read_bytes(), [(t - slot1_ep) // 60 for _, t in order], 60, max(t for _, t in order), bits=4, base=0, flags=3))
+
+        def without_notes(man: pathlib.Path) -> bytes:
+            """A manifest as step 38 wrote it. Most vectors are like that: they stay small, and it stays valid."""
+            b = bytearray(man.read_bytes()[: -format_ref.NOTES_SIZE])
+            struct.pack_into("<I", b, 20, struct.unpack_from("<I", b, 20)[0] & ~2)
+            b[320:324] = bytes(4)
+            return repair_man_crcs(b)
+
+        def codes_of(*pts_files) -> list:
+            return sorted(struct.unpack_from("<Q", f.read_bytes(), at)[0] for f in pts_files for at in range(36, f.stat().st_size, 16))
 
         man_dir = tmp / "man_gen"
         man_dir.mkdir()
         man_path = man_dir / "demo.gpsm"
         subprocess.run([str(BIN), "manifest", "add", str(man_path), str(g2_es)], check=True, stdout=subprocess.DEVNULL)
-        man1_bytes = man_path.read_bytes()
+        man1_bytes, notes_bytes = without_notes(man_path), man_path.read_bytes()
+        format_ref.check_notes(format_ref.decode_manifest(notes_bytes)["notes"], codes_of(p_es))
+        add("manifest_1seg_notes", "manifest_1seg_notes.gpsm", "manifest", "ok", notes_bytes,
+            format="manifest", count=10, generation=1, seg_count=1, grid_anchor=1700000000, grid_step=60, has_notes=1)
         add("manifest_1seg", "manifest_1seg.gpsm", "manifest", "ok", man1_bytes,
             format="manifest", count=10, generation=1, seg_count=1, grid_anchor=1700000000, grid_step=60)
 
         subprocess.run([str(BIN), "manifest", "add", str(man_path), str(g2_es2)], check=True, stdout=subprocess.DEVNULL)
-        man2_bytes = man_path.read_bytes()
+        man2_bytes = without_notes(man_path)
         add("manifest_2seg_multislot", "manifest_2seg_multislot.gpsm", "manifest", "ok", man2_bytes,
             format="manifest", count=18, generation=2, seg_count=2, grid_anchor=1700000000, grid_step=60)
 
-        def repair_man_crcs(buf: bytearray, repair_entries: bool = True) -> bytes:
-            if repair_entries and len(buf) > 512:
-                struct.pack_into("<I", buf, 40, crc32(bytes(buf[512:])))
-            buf[16:20] = b"\x00\x00\x00\x00"
-            struct.pack_into("<I", buf, 16, crc32(bytes(buf[:512])))
-            return bytes(buf)
+        man_local = man_dir / "local.gpsm"  # an entry holds the slot's start, whatever its segment counts from
+        subprocess.run([str(BIN), "manifest", "add", str(man_local), str(g2_es), str(g2_es2_local)], check=True, stdout=subprocess.DEVNULL)
+        add("manifest_2seg_local_base", "manifest_2seg_local_base.gpsm", "manifest", "ok", without_notes(man_local),
+            format="manifest", count=18, generation=1, seg_count=2, grid_anchor=1700000000, grid_step=60)
 
-        # 23 single-defect negative manifest vectors (each targeting one exact validation rule!)
+        # A rollup over the first and last of three segments: the middle one was added after it.
+        g2_es3 = tmp / "g2_es3.gpt2"
+        p_es3 = tmp / "es3.pts"
+        r24_es3 = tmp / "r24_es3.bin"
+        r24_es3.write_bytes(b"".join(struct.pack("<ddq", lon, lat, ts + 65536 * 60) for lon, lat, ts in es2_pts[:5]))
+        subprocess.run([str(BIN), "import", "--raw", "24", "--strict", "-o", str(p_es3), str(r24_es3)], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run([str(BIN), "build", "--grid", "1700000000:60", "-o", str(g2_es3), str(p_es3)], check=True, stdout=subprocess.DEVNULL)
+        man_roll = man_dir / "roll.gpsm"
+        subprocess.run([str(BIN), "manifest", "add", str(man_roll), str(g2_es), str(g2_es3)], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run([str(BIN), "merge", "--rollup", str(man_roll)], check=True, stdout=subprocess.DEVNULL)
+        roll_bytes = without_notes(man_roll)
+        add("manifest_2seg_rollup", "manifest_2seg_rollup.gpsm", "manifest", "ok", roll_bytes,
+            format="manifest", count=15, generation=2, seg_count=2, rollup_covers=3)
+        subprocess.run([str(BIN), "manifest", "add", str(man_roll), str(g2_es2_local)], check=True, stdout=subprocess.DEVNULL)
+        add("manifest_3seg_rollup_of_two", "manifest_3seg_rollup_of_two.gpsm", "manifest", "ok", without_notes(man_roll),
+            format="manifest", count=23, generation=3, seg_count=3, rollup_covers=5)
+        format_ref.check_notes(format_ref.decode_manifest(man_roll.read_bytes())["notes"], codes_of(p_es, p_es2, p_es3))
+        add("manifest_3seg_rollup_notes", "manifest_3seg_rollup_notes.gpsm", "manifest", "ok", man_roll.read_bytes(),
+            format="manifest", count=23, generation=3, seg_count=3, rollup_covers=5, has_notes=1)
+
+        # More places than the notes can list, some of them with several points.
+        p_many, r24_many, g2_many = tmp / "many.pts", tmp / "many.bin", tmp / "many.gpt2"
+        places = [(5.0 + (i * i % 131) * 0.01, 45.0 + (i * i % 131) * 0.003) for i in range(200)]
+        r24_many.write_bytes(b"".join(struct.pack("<ddq", *at, 1700000000 + (1000 + i % 50) * 60) for i, at in enumerate(places)))
+        subprocess.run([str(BIN), "import", "--raw", "24", "--strict", "-o", str(p_many), str(r24_many)], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run([str(BIN), "build", "--grid", "1700000000:60", "-o", str(g2_many), str(p_many)], check=True, stdout=subprocess.DEVNULL)
+        man_many = man_dir / "many.gpsm"
+        subprocess.run([str(BIN), "manifest", "add", str(man_many), str(g2_es), str(g2_many)], check=True, stdout=subprocess.DEVNULL)
+        notes = format_ref.decode_manifest(man_many.read_bytes())["notes"]
+        format_ref.check_notes(notes, codes_of(p_es, p_many))
+        assert len(notes["zooms"][24]["pixels"]) == format_ref.NOTES_PIXELS and notes["zooms"][24]["rest"] > 0
+        add("manifest_2seg_notes_many_places", "manifest_2seg_notes_many_places.gpsm", "manifest", "ok", man_many.read_bytes(),
+            format="manifest", count=210, generation=1, seg_count=2, grid_anchor=1700000000, grid_step=60, has_notes=1)
+
+        # Single-defect negative manifest vectors (each targeting one exact validation rule!)
         add("manifest_n01_short", "manifest_n01_short.gpsm", "manifest", "err", man1_bytes[:511], error_match="shorter than 512")
 
         b = bytearray(man1_bytes); b[0] = ord("X")
@@ -633,7 +783,7 @@ def main() -> int:
         b = bytearray(man1_bytes); b[16] ^= 0xFF
         add("manifest_n05_bad_hdr_crc", "manifest_n05_bad_hdr_crc.gpsm", "manifest", "err", bytes(b), error_match="header CRC-32")
 
-        b = bytearray(man1_bytes); struct.pack_into("<I", b, 20, 1)
+        b = bytearray(man1_bytes); struct.pack_into("<I", b, 20, 4)
         add("manifest_n06_unknown_flags", "manifest_n06_unknown_flags.gpsm", "manifest", "err", repair_man_crcs(b), error_match="flags")
 
         b = bytearray(man1_bytes); b[511] = 1
@@ -693,6 +843,59 @@ def main() -> int:
         b = bytearray(man1_bytes)
         b[512 + 127] = 1  # non-zero byte after NUL terminator in filename[64]
         add("manifest_n23_fn_pad_nonzero", "manifest_n23_fn_pad_nonzero.gpsm", "manifest", "err", repair_man_crcs(b), error_match="filename padding")
+
+        def bad_rollup(vector: str, match: str, **fields) -> None:
+            """The rollup's entry of roll_bytes with some fields changed."""
+            r = bytearray(roll_bytes)
+            for field, value in fields.items():
+                at, fmt = {"covers": (0, "<Q"), "reserved": (31, "<B"), "count": (32, "<Q"), "size": (40, "<Q"), "name": (64, "64s")}[field]
+                struct.pack_into(fmt, r, 512 + 2 * 128 + at, value)
+            add(f"manifest_{vector}", f"manifest_{vector}.gpsm", "manifest", "err", repair_man_crcs(r), error_match=match)
+
+        b = bytearray(man1_bytes); struct.pack_into("<I", b, 20, 1)
+        add("manifest_n24_rollup_missing", "manifest_n24_rollup_missing.gpsm", "manifest", "err", repair_man_crcs(b), error_match="length")
+        bad_rollup("n25_rollup_of_one", "fewer than two", covers=1, count=10)
+        bad_rollup("n26_rollup_of_none", "fewer than two", covers=0, count=0)
+        bad_rollup("n27_rollup_of_a_third", "don't exist", covers=7)
+        bad_rollup("n28_rollup_count", "sum of its segments", count=16)
+        bad_rollup("n29_rollup_reserved", "reserved", reserved=1)
+        bad_rollup("n30_rollup_size", "file_size", size=511)
+        bad_rollup("n31_rollup_unsafe_name", "unsafe filename", name=b"../r.gpt2")
+        bad_rollup("n32_rollup_named_as_segment", "segment's filename", name=bytes(roll_bytes[512 + 64 : 512 + 128]))
+
+        def bad_notes(vector: str, match: str, *changes) -> None:
+            """The notes of notes_bytes with some numbers changed: each (index, value)."""
+            r = bytearray(notes_bytes)
+            for index, value in changes:
+                struct.pack_into("<Q", r, 640 + 8 * index, value)
+            add(f"manifest_{vector}", f"manifest_{vector}.gpsm", "manifest", "err", repair_man_crcs(r), error_match=match)
+
+        b = bytearray(notes_bytes); b[-1] ^= 1
+        add("manifest_n33_notes_crc", "manifest_n33_notes_crc.gpsm", "manifest", "err", bytes(b), error_match="notes CRC-32")
+        b = bytearray(man1_bytes); struct.pack_into("<I", b, 20, 2); b[16:20] = bytes(4); struct.pack_into("<I", b, 16, crc32(bytes(b[:512])))
+        add("manifest_n34_notes_missing", "manifest_n34_notes_missing.gpsm", "manifest", "err", bytes(b), error_match="length")
+        b = bytearray(notes_bytes); b[324] = 1
+        add("manifest_n35_notes_reserved", "manifest_n35_notes_reserved.gpsm", "manifest", "err", repair_man_crcs(b), error_match="reserved")
+        word = struct.unpack_from(f"<{format_ref.NOTES_SIZE // 8}Q", notes_bytes, 640)
+        zoom = format_ref.NOTES_ZOOM_SIZE // 8
+        rest = zoom * 20  # zoom 20: ten pixels with a point each, and places that aren't used
+        pixel, points = rest + 1, rest + 1 + format_ref.NOTES_PIXELS
+        bad_notes("n36_notes_pixels_out_of_order", "out of order", (pixel, word[pixel + 1]), (pixel + 1, word[pixel]))
+        bad_notes("n37_notes_pixel_outside", "outside the world", (pixel + 9, 1 << 56))
+        bad_notes("n38_notes_gap", "gap", (points + 4, 0))
+        bad_notes("n39_notes_too_many_points", "more points", (points, 2))
+        bad_notes("n40_notes_peak", "max_pixel_count", (points, 2), (pixel + 9, 0), (points + 9, 0))
+        bad_notes("n41_notes_rest", "could be the densest", (rest, 2))
+        edge = zoom * 25
+        bad_notes("n42_notes_edge_outside", "outside the world", (edge, 65281))
+        bad_notes("n43_notes_edge_elsewhere", "isn't in a noted bucket", (edge + 1, 1), *((edge + 2 + k, 0) for k in range(256)))
+        bad_notes("n44_notes_edge_wrong", "disagrees with view_box", (edge, word[edge] + 1))
+        # Contradictions that leave the statistics as they are: a later commit would build on them.
+        bad_notes("n45_notes_pixel_not_inside", "around them", (pixel - zoom + 9, word[pixel - zoom + 9] + 1))
+        bad_notes("n46_notes_points_left_over", "aren't in a noted pixel", (pixel + 9, 0), (points + 9, 0))
+        bad_notes("n47_notes_rest_too_large", "aren't in a noted pixel", (rest, 1))
+        near = [edge + 2 + k for k in range(256) if word[edge + 2 + k]]  # move a point between two buckets inside the box
+        bad_notes("n48_notes_edges_disagree", "differently", (near[-1], word[near[-1]] - 1), (near[-1] - 1, word[near[-1] - 1] + 1))
 
     (OUT / "manifest.json").write_text(json.dumps({"cases": cases}, indent=2) + "\n", encoding="utf-8")
     print(f"gen_golden_format: wrote {len(cases)} vectors to {OUT}")

@@ -11,6 +11,7 @@
 #include "area.h"
 #include "build.h"
 #include "gpt2.h"
+#include "mapstats.h"
 #include "tilefile.h"
 #include "verify.h"
 
@@ -19,8 +20,12 @@
 #define MANIFEST_HEADER_SIZE 512u
 #define MANIFEST_ENTRY_SIZE 128u
 #define MANIFEST_MAX_SEGMENTS 64u
+#define MANIFEST_MAX_FILES (MANIFEST_MAX_SEGMENTS + 1u) /* the segments and a rollup */
 #define MANIFEST_NAME_MAX 64u
-#define MANIFEST_MAX_FILE_SIZE (MANIFEST_HEADER_SIZE + MANIFEST_MAX_SEGMENTS * MANIFEST_ENTRY_SIZE)
+#define MANIFEST_MAX_FILE_SIZE (MANIFEST_HEADER_SIZE + MANIFEST_MAX_FILES * MANIFEST_ENTRY_SIZE + MAPSTATS_NOTES_SIZE)
+#define MANIFEST_FLAG_ROLLUP 1u /* one more entry after the segments': the rollup, a .gpt2 without time that holds the
+                                 * points of two or more whole segments. One file answers for all of them (step 41). */
+#define MANIFEST_FLAG_NOTES 2u  /* after the entries: notes (mapstats.h), so that a commit reads only what changes (step 41) */
 
 struct blkcache;
 
@@ -39,13 +44,16 @@ struct manifest_wire_entry {
 struct manifest_wire {
     uint64_t generation;
     uint32_t seg_count;
+    uint32_t file_count;    /* seg_count, or one more with a rollup, which is the last entry */
+    uint64_t rollup_covers; /* bit i: the rollup holds the points of entries[i] */
     uint32_t grid_step;
     int64_t grid_anchor;
     int64_t t_min_q;
     int64_t t_max_q;
     uint64_t total_bytes;
     struct build_header header;
-    struct manifest_wire_entry entries[MANIFEST_MAX_SEGMENTS];
+    int has_notes; /* they are the last MAPSTATS_NOTES_SIZE bytes of the file */
+    struct manifest_wire_entry entries[MANIFEST_MAX_FILES];
 };
 
 struct manifest_seg {
@@ -64,6 +72,8 @@ struct manifest_seg {
 struct manifest {
     uint64_t generation;
     uint32_t seg_count;
+    uint32_t file_count;    /* seg_count, or one more with a rollup, which is segs[seg_count] */
+    uint64_t rollup_covers; /* bit i: the rollup holds the points of segs[i] */
     uint32_t grid_step;
     int64_t grid_anchor;
     int64_t t_min_q;
@@ -73,10 +83,11 @@ struct manifest {
     uint64_t fp1;
     uint64_t fp2;
     int manifest_fd; /* >= 0 when file-backed, -1 when handle/buffer-backed */
-    uint32_t manifest_size;
     struct tilefile_stat_snap manifest_stat;
     unsigned char open_hdr[MANIFEST_HEADER_SIZE];
-    struct manifest_seg *segs; /* [seg_count] */
+    int has_notes; /* no: written by step 38 */
+    struct mapstats_notes notes;
+    struct manifest_seg *segs; /* [file_count]; a rollup has no slot and no times */
 };
 
 /* Staged polygon export row with exact signed Unix-second quantized timestamp (cross-slot safe). */
@@ -96,14 +107,19 @@ struct manifest_poly_result {
 
 int manifest_valid_filename(const char *name);
 int manifest_parse_buf(const unsigned char *buf, size_t len, struct manifest_wire *out, char *err, size_t err_cap);
-void manifest_encode_wire(const struct manifest_wire *w, unsigned char *out_buf, size_t *out_len);
+/* The notes of a manifest file that manifest_parse_buf took, in *room; NULL if it has none. */
+const struct mapstats_notes *manifest_load_notes(const struct manifest_wire *w, const unsigned char *buf, size_t len,
+                                                 struct mapstats_notes *room);
+/* Writes the notes too, unless they are NULL (w->has_notes doesn't matter). */
+void manifest_encode_wire(const struct manifest_wire *w, const struct mapstats_notes *notes, unsigned char *out_buf,
+                          size_t *out_len);
 
 /* ---- Open / Close / Health / Cache Management ---- */
 
-/* Opens a manifest and all K segments from pre-read manifest bytes + K open .gpt2 fds (used by WASM and tests).
- * Takes unconditional ownership of seg_fds[0..seg_count-1]: keeps them open on success, closes all on error. */
-int manifest_open_handles(const unsigned char *man_buf, size_t man_len, const int *seg_fds, const uint64_t *seg_sizes,
-                          uint32_t seg_count, struct blkcache *cache, struct manifest **out, char *err, size_t err_cap);
+/* Opens a manifest and all its files from pre-read manifest bytes + open .gpt2 fds, the rollup's last (used by WASM and
+ * tests). Takes unconditional ownership of fds[0..file_count-1]: keeps them open on success, closes all on error. */
+int manifest_open_handles(const unsigned char *man_buf, size_t man_len, const int *fds, const uint64_t *sizes,
+                          uint32_t file_count, struct blkcache *cache, struct manifest **out, char *err, size_t err_cap);
 
 #ifndef GPSTILES_WASM
 /* Opens a manifest inside pinned directory `dir_fd` via openat(..., O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) + S_ISREG. */
@@ -114,24 +130,27 @@ int manifest_open_at(int dir_fd, const char *base_name, struct blkcache *cache, 
 int manifest_open_at_stat(int dir_fd, const char *base_name, struct blkcache *cache, struct manifest **out,
                           struct tilefile_stat_snap *seen_stat_out, int *err_errno_out, char *err, size_t err_cap);
 int manifest_open(const char *path, struct blkcache *cache, struct manifest **out, char *err, size_t err_cap);
-/* Checks fstat() on the open manifest fd AND all K segment fds against recorded snapshots.
+/* Checks fstat() on the open manifest fd AND the fds of all its files against recorded snapshots.
  * Updates *man_stat and seg_stats[i] on TILEFILE_STAT_CTIME_ONLY; returns MUTATED if any fd mutated. */
 enum tilefile_stat_cmp manifest_check_stat_all(const struct manifest *m, struct tilefile_stat_snap *man_stat,
                                                struct tilefile_stat_snap *seg_stats);
 int manifest_verify_open_headers(const struct manifest *m);
-/* Acquires an exclusive POSIX fcntl write lock on .gpstiles-manifest.lock in dir_fd. Returns fd >= 0 or -1. */
-int manifest_dir_lock(int dir_fd, char *err, size_t err_cap);
-/* Returns 1 if base_name (or its existing inode) is a *.gpsm or referenced by any *.gpsm in dir_fd,
- * 0 if safe to write, or -1 on error (fail closed). Caller should hold manifest_dir_lock(dir_fd). */
-int manifest_dir_refuses_clobber(int dir_fd, const char *base_name, char *err, size_t err_cap);
+/* For every command that writes a file, before it starts and again before it puts the file in place. Returns 0 if `name`
+ * in dir_fd may be written; 1 if it is a manifest, has a name like those of a manifest's own files, or is a file that a
+ * manifest beside it needs; or -1 if that can't be told. The reason is in err. */
+int manifest_refuses_output(int dir_fd, const char *name, char *err, size_t err_cap);
 #endif
 
 void manifest_close(struct manifest *m);
 void manifest_set_cache(struct manifest *m, struct blkcache *cache);
 void manifest_set_bypass_cache(const struct manifest *m, int bypass);
-void manifest_rotate_cache_epoch(const struct manifest *m, uint64_t prev_ids_out[MANIFEST_MAX_SEGMENTS],
+/* The ids its files have in the block cache. Returns how many. */
+uint32_t manifest_cache_ids(const struct manifest *m, uint64_t ids[MANIFEST_MAX_FILES]);
+void manifest_rotate_cache_epoch(const struct manifest *m, uint64_t prev_ids_out[MANIFEST_MAX_FILES],
                                  uint32_t *n_out);
 void manifest_purge_cache_ids(const struct manifest *m, const uint64_t *ids, uint32_t n);
+/* The rollup, or NULL; and how many segments it covers. */
+const struct manifest_seg *manifest_rollup(const struct manifest *m, uint32_t *segments_out);
 int manifest_time_info(const struct manifest *m, int64_t *time_min, int64_t *time_max, uint32_t *time_step,
                        uint32_t *time_bits);
 
@@ -166,6 +185,7 @@ struct manifest_verify_result {
     uint32_t seg_count;
     uint64_t total_points;
     uint64_t total_bytes;
+    uint32_t rollup_segments; /* how many segments the rollup covers; 0 without one */
     uint64_t fp1;
     uint64_t fp2;
     char section[32];
@@ -179,6 +199,9 @@ struct manifest_commit_info {
     uint32_t seg_count;
     uint64_t total_points;
     uint64_t total_bytes;
+    int read_all; /* 1: every point of every segment was read for the map's statistics; 0: only those that came or went */
+    uint32_t rollup_segments; /* how many segments the rollup covers; 0 without one */
+    int rollup_removed;       /* the commit left out the rollup, because it held points that aren't in the data any more */
 };
 
 int manifest_cmd_add(const char *manifest_path, const char *const *seg_paths, size_t seg_n,
@@ -206,6 +229,9 @@ struct manifest_merge_opts {
 int manifest_cmd_merge_compact(const char *in_manifest, const char *out_manifest,
                                const struct manifest_merge_opts *opts, struct manifest_commit_info *info_out,
                                uint32_t *before_segs_out, char *err, size_t err_cap);
+/* Writes a rollup of all segments into the manifest's folder and commits it. With one that covers them all, does nothing. */
+int manifest_cmd_rollup(const char *manifest_path, const struct manifest_merge_opts *opts,
+                        struct manifest_commit_info *info_out, char *err, size_t err_cap);
 int manifest_cmd_merge_to_gpt2(const char *const *inputs, size_t input_n, const char *out_gpt2,
                                const struct manifest_merge_opts *opts, uint64_t *points_out, uint64_t *bytes_out,
                                char *err, size_t err_cap);

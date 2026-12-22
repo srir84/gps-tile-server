@@ -1,14 +1,12 @@
 /* gpstiles: command-line entry point. Commands are added step by step (DESIGN §9.1).
  * Exit codes: 0 = ok, 1 = a file can't be read or written, 2 = usage error (unknown command,
  * bad arguments). Errors are one line on stderr. */
-#define _POSIX_C_SOURCE 200809L /* stat, mkstemp, fdopen with -std=c11 */
+#define _POSIX_C_SOURCE 200809L /* stat, openat, fdopen with -std=c11 */
 
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
-#include <pthread.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,6 +25,7 @@
 #include "manifest.h"
 #include "render.h"
 #include "server.h"
+#include "tempfile.h"
 #include "threadctx.h"
 #include "tilefile.h"
 #include "verify.h"
@@ -480,61 +479,6 @@ out_loop:
     return rc;
 }
 
-/* The temp output being written, if any, pinned to its opened parent directory fd so renaming or
- * removing it stays in that directory even if a parent path component changes. If the program is
- * killed (Ctrl-C, kill, closing the terminal) the signal handler removes it with unlinkat. */
-static volatile int temp_dir_fd; /* means something only while temp_name is set */
-static const char *volatile temp_name;
-
-static void on_fatal_signal(int sig)
-{
-    int dfd = temp_dir_fd;
-    const char *name = temp_name;
-    if (dfd >= 0 && name != NULL)
-        unlinkat(dfd, name, 0); /* unlinkat, signal, raise and _exit are async-signal-safe (POSIX.1-2008) */
-    if (getpid() == 1)
-        _exit(128 + sig);       /* Linux PID 1 ignores SIG_DFL; terminate cleanly on container stop */
-    signal(sig, SIG_DFL);
-    raise(sig);                 /* delivered once this handler returns: die as the signal intended */
-}
-
-static const int fatal_signals[] = {SIGINT, SIGTERM, SIGHUP, SIGQUIT};
-
-/* Installs on_fatal_signal once. A signal that was ignored when the program started stays ignored:
- * `nohup gpstiles build ...` must survive a closed terminal, as any program would. */
-static void install_signal_handlers(void)
-{
-    static int installed;
-    if (installed)
-        return;
-    struct sigaction action, old;
-    memset(&action, 0, sizeof action);
-    action.sa_handler = on_fatal_signal;
-    sigemptyset(&action.sa_mask);
-    for (size_t i = 0; i < sizeof fatal_signals / sizeof fatal_signals[0]; i++) {
-        if (sigaction(fatal_signals[i], NULL, &old) == 0 && old.sa_handler != SIG_IGN)
-            sigaction(fatal_signals[i], &action, NULL);
-    }
-    signal(SIGXFSZ, SIG_IGN); /* a file-size limit then fails the write (EFBIG): normal cleanup */
-    installed = 1;
-}
-
-/* Blocks the fatal signals, saving the previous mask into *saved so signals already blocked by the
- * caller stay blocked after restore_signals(). */
-static void block_fatal_signals(sigset_t *saved)
-{
-    sigset_t set;
-    sigemptyset(&set);
-    for (size_t i = 0; i < sizeof fatal_signals / sizeof fatal_signals[0]; i++)
-        sigaddset(&set, fatal_signals[i]);
-    pthread_sigmask(SIG_BLOCK, &set, saved);
-}
-
-static void restore_signals(const sigset_t *saved)
-{
-    pthread_sigmask(SIG_SETMASK, saved, NULL);
-}
-
 /* The folder part of a path ("." if it has none), to free. NULL if out of memory. */
 static char *folder_of(const char *path)
 {
@@ -587,56 +531,11 @@ struct temp_output {
     const char *out_name; /* basename of out_path inside dir_fd (points into out_path) */
 };
 
-/* Creates a new unique file inside `dir_fd` by filling the 6-char suffix at `xs` with random base-62
- * characters and calling openat(O_CREAT|O_EXCL). When `record_signal` is non-zero, pins the created
- * entry in temp_dir_fd/temp_name while fatal signals are blocked. Returns fd, or -1 with *out_err set. */
-static int create_unique_in(int dir_fd, const char *name_in_dir, char *xs, int record_signal, int *out_err)
-{
-    static const char alphabet[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-    static uint64_t counter;
-    struct timespec ts_rt = {0, 0}, ts_mono = {0, 0};
-    clock_gettime(CLOCK_REALTIME, &ts_rt);
-    clock_gettime(CLOCK_MONOTONIC, &ts_mono);
-    uint64_t rng = (uint64_t)ts_rt.tv_sec ^ ((uint64_t)ts_rt.tv_nsec << 17) ^
-                   ((uint64_t)ts_mono.tv_nsec << 31) ^ ((uint64_t)getpid() * UINT64_C(0x9E3779B97F4A7C15)) ^
-                   (++counter * UINT64_C(0xBF58476D1CE4E5B9));
-
-    int fd = -1, open_err = EEXIST;
-    for (int attempt = 0; attempt < 128; attempt++) {
-        for (int k = 0; k < 6; k++) {
-            rng += UINT64_C(0x9E3779B97F4A7C15);
-            uint64_t z = rng;
-            z = (z ^ (z >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
-            z = (z ^ (z >> 27)) * UINT64_C(0x94D049BB133111EB);
-            z ^= z >> 31;
-            xs[k] = alphabet[z % 62];
-        }
-        sigset_t saved;
-        if (record_signal)
-            block_fatal_signals(&saved);
-        fd = openat(dir_fd, name_in_dir, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-        if (fd >= 0) {
-            if (record_signal) {
-                temp_dir_fd = dir_fd;
-                temp_name = name_in_dir;
-            }
-        } else {
-            open_err = errno;
-        }
-        if (record_signal)
-            restore_signals(&saved);
-        if (fd >= 0 || open_err != EEXIST)
-            break;
-    }
-    *out_err = open_err;
-    return fd;
-}
-
 /* Opens the parent directory of `path` upfront and creates a new temp file inside it via openat
  * (PATH.tmp-XXXXXX) with the permissions of the existing file it will replace (following symlinks
  * through the pinned parent so replacing a symlink to a private file preserves its mode), or the
- * usual permissions for a new file. Refuses folders (including symlinks to folders) upfront before
- * any work starts. Returns 0 and fills *out, or returns -1 after printing why. */
+ * usual permissions for a new file. Refuses folders (including symlinks to folders) and the files of
+ * a manifest upfront before any work starts. Returns 0 and fills *out, or returns -1 after printing why. */
 static int open_temp_beside(const char *command, const char *path, struct temp_output *out)
 {
     static const char suffix[] = ".tmp-XXXXXX";
@@ -682,6 +581,12 @@ static int open_temp_beside(const char *command, const char *path, struct temp_o
         file_error(command, path, strerror(err));
         return -1;
     }
+    char why[192] = "";
+    if (manifest_refuses_output(dir_fd, base, why, sizeof why) != 0) {
+        close(dir_fd);
+        file_error(command, path, why);
+        return -1;
+    }
     mode_t mask = umask(0);
     umask(mask);
     mode_t mode = have_old ? old.st_mode & 07777 : 0666 & ~mask; /* never widen access */
@@ -697,12 +602,11 @@ static int open_temp_beside(const char *command, const char *path, struct temp_o
     const char *tmp_name = tmp_path + (size_t)(base - path);
     char *xs = tmp_path + length + 5; /* points at "XXXXXX" */
 
-    install_signal_handlers();
-    int open_err = 0;
-    int fd = create_unique_in(dir_fd, tmp_name, xs, 1, &open_err);
+    temp_handle_signals();
+    int fd = temp_create(dir_fd, tmp_name, xs);
 
     FILE *f = NULL;
-    int error = open_err;
+    int error = errno;
     if (fd >= 0) {
         if (fchmod(fd, mode) == 0)
             f = sys_fdopen(fd, "w+b");
@@ -713,13 +617,8 @@ static int open_temp_beside(const char *command, const char *path, struct temp_o
         int unlink_err = 0;
         if (fd >= 0) {
             close(fd);
-            sigset_t saved;
-            block_fatal_signals(&saved);
             if (unlinkat(dir_fd, tmp_name, 0) != 0)
                 unlink_err = errno;
-            temp_dir_fd = -1;
-            temp_name = NULL;
-            restore_signals(&saved);
         }
         close(dir_fd);
         file_error(command, path, strerror(error));
@@ -753,35 +652,21 @@ static int close_temp(const char *command, struct temp_output *tmp, const char *
 }
 
 /* Atomically renames the temp output into place via renameat if status is 0 and syncs its parent
- * directory fd, else removes it via unlinkat. Fatal signals are blocked around renameat/unlinkat and
- * clearing temp_dir_fd/temp_name so the handler never touches a path after publish or cleanup. Always
- * closes tmp->dir_fd and frees tmp->tmp_path. Returns the final status. */
+ * directory fd, else removes it via unlinkat. Doesn't replace a file that a manifest needs by now.
+ * Always closes tmp->dir_fd and frees tmp->tmp_path. Returns the final status. */
 static int finish_temp(const char *command, struct temp_output *tmp, const char *out_path, int status)
 {
-    int renamed = 0, rename_err = 0, remove_err = 0;
-    sigset_t saved;
-    block_fatal_signals(&saved);
-    if (status == 0) {
-        if (sys_renameat(tmp->dir_fd, tmp->tmp_name, tmp->dir_fd, tmp->out_name) == 0) {
-            renamed = 1;
-            temp_dir_fd = -1;
-            temp_name = NULL;
-        } else {
-            rename_err = errno;
-            status = 1;
-        }
+    int renamed = 0;
+    char why[192] = "";
+    if (status == 0 && manifest_refuses_output(tmp->dir_fd, tmp->out_name, why, sizeof why) != 0) {
+        status = file_error(command, out_path, why);
+    } else if (status == 0) {
+        renamed = sys_renameat(tmp->dir_fd, tmp->tmp_name, tmp->dir_fd, tmp->out_name) == 0;
+        if (!renamed)
+            status = file_error(command, out_path, strerror(errno));
     }
-    if (!renamed) {
-        if (unlinkat(tmp->dir_fd, tmp->tmp_name, 0) != 0)
-            remove_err = errno;
-        temp_dir_fd = -1;
-        temp_name = NULL;
-    }
-    restore_signals(&saved);
-    if (rename_err != 0)
-        file_error(command, out_path, strerror(rename_err));
-    if (remove_err != 0)
-        left_behind(command, tmp->tmp_path, remove_err);
+    if (!renamed && unlinkat(tmp->dir_fd, tmp->tmp_name, 0) != 0)
+        left_behind(command, tmp->tmp_path, errno);
     if (renamed) {
         errno = 0;
         if (sync_fd(tmp->dir_fd) != 0) {
@@ -1057,44 +942,17 @@ static FILE *open_run_file_mode(int dir_fd, const char *folder, int quiet)
     memcpy(path, folder, length);
     memcpy(path + length, name, sizeof name);
     FILE *f = NULL;
-    int fd, error;
-    if (dir_fd >= 0) {
-        const char *rel = path + length + 1; /* "gpstiles-runs-XXXXXX" */
-        char *xs = path + length + sizeof name - 7;
-        sigset_t saved;
-        block_fatal_signals(&saved);
-        fd = create_unique_in(dir_fd, rel, xs, 0, &error);
-        int unlinked = 1;
-        if (fd >= 0 && unlinkat(dir_fd, rel, 0) != 0) {
-            error = errno;
-            unlinked = 0;
-        }
-        restore_signals(&saved);
-        if (fd >= 0 && !unlinked) {
-            left_behind("build", path, error);
-            close(fd);
-            free(path);
-            errno = error;
-            return NULL;
-        }
-    } else {
-        sigset_t saved;
-        block_fatal_signals(&saved);
-        fd = mkstemp(path);
+    const char *rel = dir_fd >= 0 ? path + length + 1 : path; /* "gpstiles-runs-XXXXXX", or all of it */
+    const int at = dir_fd >= 0 ? dir_fd : AT_FDCWD;
+    int fd = temp_create(at, rel, path + length + sizeof name - 7);
+    int error = errno;
+    if (fd >= 0 && unlinkat(at, rel, 0) != 0) {
         error = errno;
-        int unlinked = 1;
-        if (fd >= 0 && unlink(path) != 0) {
-            error = errno;
-            unlinked = 0;
-        }
-        restore_signals(&saved);
-        if (fd >= 0 && !unlinked) {
-            left_behind("build", path, error);
-            close(fd);
-            free(path);
-            errno = error;
-            return NULL;
-        }
+        left_behind("build", path, error);
+        close(fd);
+        free(path);
+        errno = error;
+        return NULL;
     }
     if (fd >= 0) {
         f = sys_fdopen(fd, "w+b");
@@ -1547,6 +1405,11 @@ static int cmd_info(int argc, char **argv)
                "\ngrid_step=%" PRIu32 "\ntime_min=%" PRId64 "\ntime_max=%" PRId64 "\ntime_step=%" PRIu32
                "\ntime_bits=%" PRIu32 "\n",
                m->generation, m->seg_count, m->grid_anchor, m->grid_step, tmin, tmax, tstep, tbits);
+        uint32_t covered = 0u;
+        const struct manifest_seg *rollup = manifest_rollup(m, &covered);
+        if (rollup != NULL)
+            printf("rollup_segments=%" PRIu32 "\nrollup_points=%" PRIu64 "\nrollup_bytes=%" PRIu64 "\n", covered,
+                   rollup->count, rollup->file_size);
         manifest_close(m);
         return 0;
     }
@@ -1582,6 +1445,14 @@ static int cmd_info(int argc, char **argv)
     return 0;
 }
 
+/* Ends a line about a manifest. */
+static void print_rollup(uint32_t segments, int removed)
+{
+    if (segments > 0u)
+        printf(" rollup_segments=%" PRIu32, segments);
+    puts(removed ? " rollup=removed" : "");
+}
+
 #define VERIFY_USAGE "usage: gpstiles verify FILE.gpt|.gpt2|.gpsm"
 
 /* gpstiles verify FILE: full streaming integrity check (DESIGN §12.9, step 29/38). */
@@ -1598,8 +1469,9 @@ static int cmd_verify(int argc, char **argv)
         enum verify_status mst = manifest_verify_path(argv[1], &mr);
         if (mst == VERIFY_OK) {
             printf("ok format=manifest generation=%" PRIu64 " segments=%" PRIu32 " points=%" PRIu64 " bytes=%" PRIu64
-                   " fp=%016" PRIx64 "%016" PRIx64 " checksums=verified\n",
+                   " fp=%016" PRIx64 "%016" PRIx64 " checksums=verified",
                    mr.generation, mr.seg_count, mr.total_points, mr.total_bytes, mr.fp1, mr.fp2);
+            print_rollup(mr.rollup_segments, 0);
             return 0;
         }
         char detail[256];
@@ -1936,23 +1808,6 @@ static int cmd_render(int argc, char **argv)
             file_error("render", args[0], err);
             goto render_done;
         }
-        /* Refuse to overwrite the manifest itself or any of its referenced segment files. */
-        struct stat out_st;
-        if (fstatat(tmp.dir_fd, tmp.out_name, &out_st, AT_SYMLINK_NOFOLLOW) == 0) {
-            int alias = (m->manifest_stat.valid && (uint64_t)out_st.st_dev == m->manifest_stat.dev &&
-                         (uint64_t)out_st.st_ino == m->manifest_stat.ino);
-            for (uint32_t si = 0u; !alias && si < m->seg_count; si++) {
-                if (m->segs[si].tf.open_stat.valid &&
-                    (uint64_t)out_st.st_dev == m->segs[si].tf.open_stat.dev &&
-                    (uint64_t)out_st.st_ino == m->segs[si].tf.open_stat.ino)
-                    alias = 1;
-            }
-            if (alias) {
-                manifest_close(m);
-                status = bad_argument("render", "-o", out_path, "it is an input manifest or segment file");
-                goto render_done;
-            }
-        }
         int owned = 0;
         uint64_t *counts = tilefile_counts_acquire(&owned);
         if (counts == NULL) {
@@ -2020,19 +1875,7 @@ static int cmd_render(int argc, char **argv)
 render_done:
     blkcache_free(cache);
     status = close_temp("render", &tmp, out_path, status);
-    int render_lock = -1;
-    if (status == 0 && is_gpsm_path(args[0])) {
-        char cerr[192] = "";
-        render_lock = manifest_dir_lock(tmp.dir_fd, cerr, sizeof cerr);
-        if (render_lock < 0) {
-            status = file_error("render", out_path, cerr);
-        } else if (manifest_dir_refuses_clobber(tmp.dir_fd, tmp.out_name, cerr, sizeof cerr) != 0) {
-            status = bad_argument("render", "-o", out_path, cerr[0] != '\0' ? cerr : "refusing to overwrite manifest file");
-        }
-    }
     status = finish_temp("render", &tmp, out_path, status);
-    if (render_lock >= 0)
-        close(render_lock);
     free(png);
     if (status == 0) {
         printf("points=%" PRIu64 " bytes=%zu\n", points, size);
@@ -2179,6 +2022,7 @@ static int cmd_manifest(int argc, char **argv)
     const char *sub = argv[1];
     char err[192];
     err[0] = '\0';
+    temp_handle_signals();
     if (strcmp(sub, "add") == 0) {
         if (argc < 4) {
             fputs("gpstiles manifest add: missing arguments (usage: gpstiles manifest add MANIFEST.gpsm SEG.gpt2...)\n",
@@ -2195,8 +2039,9 @@ static int cmd_manifest(int argc, char **argv)
         struct manifest_commit_info info;
         if (manifest_cmd_add(mpath, (const char *const *)(argv + 3), (size_t)(argc - 3), &info, err, sizeof err) != 0)
             return file_error("manifest", mpath, err[0] != '\0' ? err : "add failed");
-        printf("generation=%" PRIu64 " segments=%" PRIu32 " points=%" PRIu64 " bytes=%" PRIu64 "\n", info.generation,
+        printf("generation=%" PRIu64 " segments=%" PRIu32 " points=%" PRIu64 " bytes=%" PRIu64, info.generation,
                info.seg_count, info.total_points, info.total_bytes);
+        print_rollup(info.rollup_segments, info.rollup_removed);
         return 0;
     }
     if (strcmp(sub, "drop") == 0) {
@@ -2233,8 +2078,9 @@ static int cmd_manifest(int argc, char **argv)
         uint32_t dropped = 0u;
         if (manifest_cmd_drop(mpath, kind, num_arg, file_arg, &info, &dropped, err, sizeof err) != 0)
             return file_error("manifest", mpath, err[0] != '\0' ? err : "drop failed");
-        printf("dropped=%" PRIu32 " generation=%" PRIu64 " segments=%" PRIu32 " points=%" PRIu64 " bytes=%" PRIu64 "\n",
+        printf("dropped=%" PRIu32 " generation=%" PRIu64 " segments=%" PRIu32 " points=%" PRIu64 " bytes=%" PRIu64,
                dropped, info.generation, info.seg_count, info.total_points, info.total_bytes);
+        print_rollup(info.rollup_segments, info.rollup_removed);
         return 0;
     }
     if (strcmp(sub, "gc") == 0) {
@@ -2265,20 +2111,25 @@ static int cmd_manifest(int argc, char **argv)
 }
 
 #define MERGE_USAGE \
-    "usage: gpstiles merge [--mem SIZE] [--tmp DIR] [--compact] [--grid A:S] [-o OUT.gpt2|.gpsm] INPUT..."
+    "usage: gpstiles merge [--mem SIZE] [--tmp DIR] [--compact | --rollup] [--grid A:S] [-o OUT.gpt2|.gpsm] INPUT..."
 
 static int cmd_merge(int argc, char **argv)
 {
     struct manifest_merge_opts opts;
     memset(&opts, 0, sizeof opts);
     opts.mem_bytes = 1024u * MIB;
-    int compact = 0;
+    int compact = 0, rollup = 0;
     const char *out_path = NULL;
     int i = 1;
+    temp_handle_signals();
     for (; i < argc && argv[i][0] == '-'; i++) {
         const char *option = argv[i];
         if (strcmp(option, "--compact") == 0) {
             compact = 1;
+            continue;
+        }
+        if (strcmp(option, "--rollup") == 0) {
+            rollup = 1;
             continue;
         }
         if (i + 1 >= argc)
@@ -2318,6 +2169,17 @@ static int cmd_merge(int argc, char **argv)
     }
     char err[192];
     err[0] = '\0';
+    if (rollup) {
+        if (input_n != 1 || !is_gpsm_path(inputs[0]) || compact || opts.has_grid || out_path != NULL)
+            return bad_argument("merge", "--rollup", inputs[0], "want one MANIFEST.gpsm, and no --compact, --grid or -o");
+        struct manifest_commit_info info;
+        if (manifest_cmd_rollup(inputs[0], &opts, &info, err, sizeof err) != 0)
+            return file_error("merge", inputs[0], err[0] != '\0' ? err : "rollup failed");
+        printf("generation=%" PRIu64 " segments=%" PRIu32 " points=%" PRIu64 " bytes=%" PRIu64, info.generation,
+               info.seg_count, info.total_points, info.total_bytes);
+        print_rollup(info.rollup_segments, 0);
+        return 0;
+    }
     if (compact) {
         if (input_n != 1 || !is_gpsm_path(inputs[0]))
             return bad_argument("merge", "--compact", inputs[0], "want one input MANIFEST.gpsm");
@@ -2332,9 +2194,10 @@ static int cmd_merge(int argc, char **argv)
         uint32_t before_segs = 0u;
         if (manifest_cmd_merge_compact(inputs[0], dst, &opts, &info, &before_segs, err, sizeof err) != 0)
             return file_error("merge", dst, err[0] != '\0' ? err : "compaction failed");
-        printf("before_segments=%" PRIu32 " segments=%" PRIu32 " generation=%" PRIu64 " points=%" PRIu64 " bytes=%" PRIu64
-               "\n",
+        printf("before_segments=%" PRIu32 " segments=%" PRIu32 " generation=%" PRIu64 " points=%" PRIu64
+               " bytes=%" PRIu64,
                before_segs, info.seg_count, info.generation, info.total_points, info.total_bytes);
+        print_rollup(info.rollup_segments, info.rollup_removed);
         return 0;
     }
     if (out_path == NULL) {
@@ -2498,7 +2361,7 @@ static int cmd_serve(int argc, char **argv)
     if (manifest_count > 0u) {
         uint64_t need_fds = 64u + (uint64_t)SERVER_MAX_CONNECTIONS + (uint64_t)single_count +
                             (uint64_t)manifest_count +
-                            2u * (1u + (uint64_t)MANIFEST_MAX_SEGMENTS) * (uint64_t)manifest_count;
+                            2u * (1u + (uint64_t)MANIFEST_MAX_FILES) * (uint64_t)manifest_count;
         struct rlimit rl;
         if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
             rlim_t target = (rl.rlim_max != RLIM_INFINITY) ? rl.rlim_max : (rlim_t)need_fds;
@@ -2693,9 +2556,9 @@ static int cmd_demo(int argc, char **argv)
         memcpy(ephemeral_path + blen, pat, sizeof pat);
         const char *rel = ephemeral_path + blen + 1u;
         char *xs = ephemeral_path + blen + 15u; /* points at "XXXXXX" */
-        install_signal_handlers();
-        int open_err = 0;
-        int fd = create_unique_in(dfd, rel, xs, 1, &open_err);
+        temp_handle_signals();
+        int fd = temp_create(dfd, rel, xs);
+        int open_err = errno;
         FILE *fp = NULL;
         if (fd >= 0) {
             fp = sys_fdopen(fd, "w+b");
@@ -2705,12 +2568,7 @@ static int cmd_demo(int argc, char **argv)
         if (fp == NULL) {
             if (fd >= 0) {
                 close(fd);
-                sigset_t saved;
-                block_fatal_signals(&saved);
                 (void)unlinkat(dfd, rel, 0);
-                temp_dir_fd = -1;
-                temp_name = NULL;
-                restore_signals(&saved);
             }
             close(dfd);
             file_error("demo", ephemeral_path, strerror(open_err != 0 ? open_err : EIO));
@@ -2790,12 +2648,7 @@ build_cleanup:
     if (out_path != NULL) {
         status = finish_temp("demo", &tmp, out_path, status);
     } else if (status != 0 && ephemeral_dir_fd >= 0) {
-        sigset_t saved;
-        block_fatal_signals(&saved);
         (void)unlinkat(ephemeral_dir_fd, ephemeral_name, 0);
-        temp_dir_fd = -1;
-        temp_name = NULL;
-        restore_signals(&saved);
         close(ephemeral_dir_fd);
         ephemeral_dir_fd = -1;
     }
@@ -2860,12 +2713,7 @@ build_cleanup:
 
 serve_cleanup:
     if (ephemeral_dir_fd >= 0) {
-        sigset_t saved;
-        block_fatal_signals(&saved);
         (void)unlinkat(ephemeral_dir_fd, ephemeral_name, 0);
-        temp_dir_fd = -1;
-        temp_name = NULL;
-        restore_signals(&saved);
         close(ephemeral_dir_fd);
     }
     free(ephemeral_path);
@@ -2944,8 +2792,9 @@ static int run(int argc, char **argv)
          "\nManage opt-in disjoint time-epoch segment manifests (.gpsm).\n"
          "Subcommands:\n"
          "  add MANIFEST.gpsm SEG.gpt2...              copy/validate segments and commit new manifest atomically\n"
-         "  drop MANIFEST.gpsm --before SEC|--slot K|--file NAME  drop matching segments (keeping >= 1)\n"
-         "  gc MANIFEST.gpsm [--dry-run]               remove unreferenced <id>.s<slot>.<fp>.gpt2 orphans\n"},
+         "  drop MANIFEST.gpsm --before SEC|--slot K|--file NAME  drop matching segments (keeping >= 1), or the\n"
+         "                                             rollup by its file name; a rollup with dropped points goes too\n"
+         "  gc MANIFEST.gpsm [--dry-run]               remove unreferenced segment and rollup files\n"},
         {"merge", cmd_merge,
          MERGE_USAGE "\n"
          "\nMerge .gpt2/.gpsm datasets into one .gpt2 or compact a .gpsm manifest's same-slot segments.\n"
@@ -2953,6 +2802,9 @@ static int run(int argc, char **argv)
          "  --mem SIZE       memory budget, 1M..64G (default 1024M)\n"
          "  --tmp DIR        temporary directory (default: beside -o)\n"
          "  --compact        compact a single MANIFEST.gpsm by merging segments sharing a slot\n"
+         "  --rollup         add one file with all points of MANIFEST.gpsm without their times, so that maps and\n"
+         "                   counts of all time ask this file and not every segment. It repeats the points, which\n"
+         "                   takes about half as much disk again. Run it again to include segments added later\n"
          "  --grid A:S       emit an epoch-slot aligned .gpt2 when merging into a single file\n"
          "  -o OUT           output .gpt2 (or .gpsm with --compact)\n"},
         {"info", cmd_info,

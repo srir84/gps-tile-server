@@ -111,7 +111,7 @@ Exact section order and adjacency (no hidden gaps; `0..63` verified `0x00` align
 | 8 | 4 | `u32` | `version` | `2` (`0` = unfinished placeholder) |
 | 12 | 4 | `u32` | `header_size` | `512` |
 | 16 | 4 | `u32` | `header_crc32` | `crc32(0, hdr_with_16_19_zeroed, 512)` |
-| 20 | 4 | `u32` | `flags` | Bit 0 (`GPT2_FLAG_WM_TIME = 1`): WM present (requires `N > 0`). Bit 1 (`GPT2_FLAG_EPOCH_SLOT = 2`): epoch-grid aligned segment (REQUIRES bit 0; `flags = 2` alone is invalid). Bits 2..31 MUST be `0` |
+| 20 | 4 | `u32` | `flags` | Bit 0 (`GPT2_FLAG_WM_TIME = 1`): WM present (requires `N > 0`). Bit 1 (`GPT2_FLAG_EPOCH_SLOT = 2`): epoch-grid aligned segment (REQUIRES bit 0). Bit 2 (`GPT2_FLAG_LOCAL_WM_BASE = 4`): the time index counts from inside the slot, §4.6 (REQUIRES bit 1). Bits 3..31 MUST be `0`, so `flags` is `0`, `1`, `3` or `7` |
 | 24 | 8 | `u64` | `count` | Number of points `N` |
 | 32 | 16 | `4 × u32` | `bounds` | `min_x, min_y, max_x, max_y` (all `0` when `N == 0`; else exact point bounds) |
 | 48 | 16 | `4 × u32` | `view_box` | `view_min_x, view_min_y, view_max_x, view_max_y` (exact 5%-trimmed `cut = N // 20` 65,536-unit bucket box; all `0` when `N == 0`) |
@@ -130,12 +130,12 @@ Exact section order and adjacency (no hidden gaps; `0..63` verified `0x00` align
 | 340 | 4 | `u32` | `pidx_crc32` | `crc32(0, file[pidx_off .. pidx_off + 32 * P))` (`0` when `P == 0`) |
 | 344 | 8 | `u64` | `wm_off` | `0` if `!(flags & 1)`, else `align64(pidx_off + 32 * P)` |
 | 352 | 8 | `u64` | `wm_bytes` | `0` if `!(flags & 1)`, else `file_size - wm_off == wm_section_bytes(N, wm_bits)` |
-| 360 | 8 | `i64` | `t_epoch` | `0` if `!(flags & 1)`. If `flags == 1`: earliest quantized data timestamp `t_min` in `[IMPORT_TIME_MIN, IMPORT_TIME_MAX]`. If `flags == 3`: slot base `A + slot_index * 65536 * t_step` |
+| 360 | 8 | `i64` | `t_epoch` | `0` if `!(flags & 1)`. If `flags == 1`: earliest quantized data timestamp `t_min` in `[IMPORT_TIME_MIN, IMPORT_TIME_MAX]`. If `flags == 3`: the slot's start `E = A + slot_index * 65536 * t_step`. If `flags == 7`: `E + base * t_step` with the `base > 0` of §4.6 |
 | 368 | 4 | `u32` | `t_step` | `0` if `!(flags & 1)`, else `>= 1` |
 | 372 | 4 | `u32` | `wm_crc32` | `0` if `!(flags & 1)`, else `crc32(hdr192 \|\| chunk_crcs \|\| chunk_ones)` |
 | 376 | 4 | `u32` | `wm_bits` | `0` if `!(flags & 1)`, else canonical minimal width `max(1, bit_width(max_bucket))` in `1..16` |
 | 380 | 8 | `i64` | `grid_anchor` | `0` if `!(flags & 2)`, else global grid anchor `A` in `[IMPORT_TIME_MIN, IMPORT_TIME_MAX]` |
-| 388 | 8 | `i64` | `slot_index` | `0` if `!(flags & 2)`, else signed 65,536-bucket slot index `k` such that `t_epoch == A + k * 65536 * t_step` without `i64` overflow |
+| 388 | 8 | `i64` | `slot_index` | `0` if `!(flags & 2)`, else signed 65,536-bucket slot index `k`. The slot starts at `E = A + k * 65536 * t_step`, in `[IMPORT_TIME_MIN, IMPORT_TIME_MAX]` and without `i64` overflow |
 | 396 | 8 | `i64` | `t_data_min` | `0` if `!(flags & 2)`, else earliest actual data timestamp in `[t_epoch, t_max]` whose floor bucket `min_bucket = floor((t_data_min - t_epoch) / t_step)` is occupied with zero points strictly below `min_bucket` |
 | 404 | 108 | bytes | `reserved` | All `0x00` (and bytes `380..403` MUST also be `0x00` whenever `!(flags & 2)`) |
 
@@ -203,6 +203,18 @@ Let `L = floor(N / 448) + 1` (`lines_per_level`) and `C = ceil(L / 64)` (`chunks
 5. **`chunk_ones` (`wm_bits * C * 2` bytes, `u16` LE):** Exact sum of `1`-bits inside each chunk; for every chunk `ci` in level `lv`, `line[ci*64].prefix1` MUST equal `sum_{j < ci} chunk_ones[lv][j]`, and the chunk's actual `popcount` MUST equal `chunk_ones[lv][ci]`.
 6. **Metadata integrity:** `header.wm_crc32` MUST equal `crc32(hdr192 || chunk_crcs || chunk_ones)`.
 
+### 4.6 Local Time Base (`flags = 7`)
+With `flags = 3` the time index counts its buckets from the slot's start `E`, so a file far into its slot needs up to 16 bits per point even for a few hours of data. With `flags = 7` it counts from bucket `base` of the slot instead: NYC's taxis of January 2010 on the grid `2009-01-01 / 30 min` lie in buckets `17520..19007`, which takes 15 bits from the slot's start and 11 from `base = 17408`.
+
+Let `lo = floor((t_data_min - E) / t_step)` and `hi = floor((t_max - E) / t_step)`, the first and the last bucket of the slot that hold data (`0 <= lo <= hi <= 65535`), and for a width `w` let `start(w) = lo - (lo mod 2^(w - 1))`. Then:
+
+- `wm_bits` is the smallest `w >= 1` with `hi - start(w) < 2^w`, `base = start(wm_bits)` and `t_epoch = E + base * t_step`.
+- Every other rule of §4.1 and §4.5 holds unchanged, counted from `t_epoch`: `max_bucket = hi - base`, `min_bucket = lo - base`.
+- `flags = 7` MUST be used only when `base > 0`. A reader MUST recompute `wm_bits` and `base` from `t_data_min` and `t_max`, and reject a file that differs.
+- A writer SHOULD use `flags = 7` whenever `base > 0`. `flags = 3` with `t_epoch = E` stays valid for every slot file (all of them before this flag existed).
+
+`base` is a multiple of `2^(wm_bits - 1)` so that a histogram over many segments stays exact and cheap: its bins, `2^s` buckets wide and counted from `E`, never begin inside a node of a segment's index.
+
 ---
 
 ## 5. Numerical `.counts` Tile Wire Format (`GPSCNT1`)
@@ -244,7 +256,7 @@ Served by `GET/HEAD /tiles/{id}/{z}/{x}/{y}.counts[?t0=&t1=&v=]` with `Content-T
 
 ## 6. Opt-In Segment Manifest Format `.gpsm` (`GPSMAN1\0`)
 
-Opt-in append / retention / rolling-window container referencing `K ∈ [1, 64]` immutable, pairwise time-disjoint `GPT2_FLAG_EPOCH_SLOT` `.gpt2` segment files in the same directory. Single-file `.gpt2` remains the default layout. Exact byte length MUST equal `512 + 128 * seg_count`.
+Opt-in append / retention / rolling-window container referencing `K ∈ [1, 64]` immutable, pairwise time-disjoint `GPT2_FLAG_EPOCH_SLOT` `.gpt2` segment files in the same directory. Single-file `.gpt2` remains the default layout. The segments' entries can be followed by one for a rollup: a file with the points of many segments, without their times, that answers for all of them (§6.3). Notes can come last: they keep the statistics in the header exact when segments come and go (§6.4). Exact byte length MUST equal `512 + 128 * E`, plus `34056` with notes; `E = seg_count`, or `seg_count + 1` with a rollup.
 
 ### 6.1 512-Byte Little-Endian Header
 
@@ -254,21 +266,22 @@ Opt-in append / retention / rolling-window container referencing `K ∈ [1, 64]`
 | 8 | 4 | `u32` | `version` | `1` |
 | 12 | 4 | `u32` | `header_size` | `512` |
 | 16 | 4 | `u32` | `header_crc32` | `crc32(0, hdr_with_16_19_zeroed, 512)` |
-| 20 | 4 | `u32` | `flags` | `0` (all flag bits currently reserved) |
+| 20 | 4 | `u32` | `flags` | Bit 0: a rollup entry follows the segments'. Bit 1: notes follow the entries. All other bits MUST be `0` |
 | 24 | 8 | `u64` | `generation` | Monotonic commit generation (`>= 1`) |
 | 32 | 4 | `u32` | `seg_count` | Number of segments `K` (`1 <= K <= 64`) |
 | 36 | 4 | `u32` | `entry_size` | `128` |
-| 40 | 4 | `u32` | `entries_crc32` | `crc32(0, entries[0 .. 128 * K))` |
+| 40 | 4 | `u32` | `entries_crc32` | `crc32(0, entries[0 .. 128 * E))`, a rollup's entry included |
 | 44 | 4 | `u32` | `grid_step` | Global quantization step `S >= 1` (seconds) |
 | 48 | 8 | `i64` | `grid_anchor` | Global grid anchor `A` in `[IMPORT_TIME_MIN, IMPORT_TIME_MAX]` |
-| 56 | 8 | `u64` | `total_points` | Exact sum of `entry[i].count` (`>= 1`) |
+| 56 | 8 | `u64` | `total_points` | Exact sum of the segments' `count` (`>= 1`), without the rollup's |
 | 64 | 16 | `4 × u32` | `bounds` | Global `min_x, min_y, max_x, max_y` across all segments |
 | 80 | 16 | `4 × u32` | `view_box` | Global 5%-trimmed opening box across all segments |
-| 96 | 200 | `25 × u64` | `max_pixel_count` | Exact global densest pixel per zoom `0..24` (computed via streaming K-way merge at commit) |
+| 96 | 200 | `25 × u64` | `max_pixel_count` | The most points in one pixel per zoom `0..24`, over all segments together: exact, and as a rule larger than any segment's own |
 | 296 | 8 | `i64` | `t_min_q` | Must equal `entry[0].t_data_min_q` (`>= IMPORT_TIME_MIN`) |
 | 304 | 8 | `i64` | `t_max_q` | Must equal `entry[K-1].t_data_max_q` (`<= IMPORT_TIME_MAX`, `>= t_min_q`) |
-| 312 | 8 | `u64` | `total_bytes` | Exact sum of `entry[i].file_size` |
-| 320 | 192 | bytes | `reserved` | All `0x00` |
+| 312 | 8 | `u64` | `total_bytes` | Exact sum of the segments' `file_size`, without the rollup's |
+| 320 | 4 | `u32` | `notes_crc32` | `crc32(0, notes[0 .. 34056))`; `0` without notes |
+| 324 | 188 | bytes | `reserved` | All `0x00` |
 
 ### 6.2 128-Byte Segment Entry (`entries[0..K-1]`, starting at offset 512)
 
@@ -277,7 +290,7 @@ Entries MUST be sorted strictly ascending in quantized time with pairwise disjoi
 | Offset | Size | Type | Field | Rule |
 |---:|---:|---|---|---|
 | 0 | 8 | `i64` | `slot_index` | Signed slot index `k` matching segment header |
-| 8 | 8 | `i64` | `t_epoch` | Exact `grid_anchor + slot_index * 65536 * grid_step` |
+| 8 | 8 | `i64` | `t_epoch` | The slot's start: exact `grid_anchor + slot_index * 65536 * grid_step` (also for a segment with `flags = 7`, whose own `t_epoch` is later) |
 | 16 | 8 | `i64` | `t_data_min_q` | Quantized minimum timestamp `t_epoch + min_bkt * grid_step` (`min_bkt ∈ [0, 65535]`) |
 | 24 | 8 | `i64` | `t_data_max_q` | Quantized maximum timestamp `t_epoch + max_bkt * grid_step` (`max_bkt ∈ [min_bkt, 65535]`) |
 | 32 | 8 | `u64` | `count` | Segment point count (`>= 1`) |
@@ -286,9 +299,49 @@ Entries MUST be sorted strictly ascending in quantized time with pairwise disjoi
 | 56 | 8 | `u64` | `fp2` | Second 64-bit word of segment `.gpt2` header fingerprint |
 | 64 | 64 | bytes | `filename` | NUL-terminated basename (all trailing bytes after first `0x00` MUST be `0x00`), `[A-Za-z0-9._-]`, ending in `.gpt2`, not starting with `.`, no `/` or `..`, unique across entries. Committed files use content-addressed `<id>.s<slot>.<fp1>.gpt2` |
 
-### 6.3 Open & Durability Contract
-- Segment files MUST be opened strictly inside the manifest's pinned directory via `openat(dirfd, filename, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)` and verified to be regular files (`S_ISREG`) matching `file_size`, `count`, `fp1`, `fp2`, `grid_anchor`, `grid_step`, `slot_index`, `t_epoch`, `t_data_min_q`, and `t_data_max_q`.
-- Commits (`manifest add/drop`, `merge --compact`) and `manifest gc` serialize per manifest directory via an exclusive POSIX `fcntl(F_SETLKW)` write lock on `.gpstiles-manifest.lock`, stage manifest-owned temporary files at mode `0600` (`<base>.mtmp-XXXXXX`) inside the manifest directory, fully verify staged segments before publication, `fsync(tmp)`, atomically `renameat` over `MANIFEST.gpsm`, and `fsync(dirfd)`. `manifest gc` checks segment reachability across every `*.gpsm` in the directory (by filename and `(dev, ino)`) before removing unreferenced owned orphans or stale `.mtmp-XXXXXX` files.
+### 6.3 Optional Rollup Entry (`entries[K]`, with `flags` bit 0)
+
+A question about all time asks every segment. A rollup is one more `.gpt2` file in the folder, without a time index, that holds exactly the points of some whole segments: a reader asks it in place of those, and the other segments as before. It repeats points, so it is never needed to answer, only to answer sooner.
+
+| Offset | Size | Type | Field | Rule |
+|---:|---:|---|---|---|
+| 0 | 8 | `u64` | `covers` | Bit `i`: the rollup holds the points of `entries[i]`. At least two bits, none at `i >= seg_count` |
+| 8 | 24 | bytes | `reserved` | All `0x00` |
+| 32 | 8 | `u64` | `count` | Exact sum of the covered segments' `count` |
+| 40 | 8 | `u64` | `file_size` | As for a segment |
+| 48 | 16 | `2 × u64` | `fp1`, `fp2` | As for a segment |
+| 64 | 64 | bytes | `filename` | As for a segment, and not the name of one. Committed files use `<id>.rollup.<fp1>.gpt2` |
+
+- A reader MAY ask the rollup only if the question has no time window, or if the window holds all points of every covered segment. It MUST NOT ask it for times, histograms or exports with times.
+- The rollup's file MUST be there and match its entry like a segment's, MUST NOT have a time index, and MUST have the bounds that the covered segments have together. `gpstiles verify` also reads all points and compares them with the covered segments'.
+- A commit that adds segments keeps the rollup and moves its bits to the segments' new places. A commit after which its points are no longer those of whole segments MUST leave it out: a covered segment was dropped, or joined with one that isn't covered.
+
+### 6.4 Optional Notes (the last 34,056 bytes, with `flags` bit 1)
+
+`view_box` and `max_pixel_count` are about all points together: they don't follow from the segments' own headers, and a new day of data can change them. The notes hold what a writer needs to know about the points it doesn't read: the densest pixels of each zoom, and how many points lie near each edge of the view box. They are 4,257 numbers, all `u64`:
+
+| Offset | Size | Field | Rule |
+|---:|---:|---|---|
+| `1032 z` | 8 | `rest` | For zoom `z = 0..24`: no pixel that isn't listed has more points than this. At most the number of points that aren't in a listed pixel, and `0` only if there are none |
+| `1032 z + 8` | 64 × 8 | `pixel` | Up to 64 pixels, strictly ascending. A pixel's number is the first `2 (z + 8)` bits of its points' codes. `0` where unused |
+| `1032 z + 520` | 64 × 8 | `count` | The exact number of points in that pixel, in all segments together. `0`: this place and all after it are unused |
+| `25800 + 2064 e` | 8 | `first` | For the left, top, right and bottom edge of `view_box` (`e = 0..3`): the first of 256 buckets of x (`e` even) or y. A bucket is 1/65,536 of the world. At most `65280` |
+| `25808 + 2064 e` | 8 | `before` | The exact number of points in all buckets before `first` |
+| `25816 + 2064 e` | 256 × 8 | `near` | The exact number of points in each of the 256 buckets |
+
+- The notes MUST lead to the header's statistics. At each zoom the largest `count` is `max_pixel_count[z]`, and `rest` isn't larger. The bucket of the point with `total_points / 20` points before it (left, top) or `total_points - 1 - total_points / 20` (right, bottom) is one of the 256, and is the edge in `view_box`. No zoom's `count` and no edge's buckets add up to more than `total_points`.
+- They MUST agree with each other. The listed pixels of zoom `z` that lie in one pixel of zoom `z - 1` have together no more points than that pixel, or than that zoom's `rest` if it isn't listed. Where the buckets of the left and the right edge (or of the top and the bottom) meet or overlap, both count the same; if they don't, no more points lie before the end of the first than before the start of the second.
+- A reader that answers questions doesn't need the notes. `gpstiles` checks their checksum and these rules whenever it opens a manifest, and refuses one that breaks them; another reader MAY leave them alone.
+- To add a segment, add its points to each noted pixel and bucket, and to `rest` the most points that it has in one pixel that isn't noted. To drop one, take its points away; `rest` stays, unless fewer points than that are left that aren't in a listed pixel. That reads only the segments that come or go. When the result no longer leads to the statistics (`rest` has grown past the densest noted pixel, or an edge has left its 256 buckets), a writer MUST read all points, and notes the 64 densest pixels and the buckets around each edge anew. Which of several equally dense pixels it lists, and where the 256 buckets begin, is up to the writer: `gpstiles` lists the first ones on the curve and puts the edge 128 buckets after `first`.
+- That happens again and again, because `rest` grows with every added segment and doesn't fall when one is dropped: with 64 pixels, about every eighth day in a month of daily ship positions that moves on day by day. Where no place repeats (at the finest zoom every pixel holds one or two points) each added segment causes it. The statistics are exact either way; such a commit only takes longer.
+- A manifest without notes is valid. `gpstiles` writes them with every commit, and reads all points once for a manifest that has none.
+- `gpstiles verify` counts every number in them again. Later commits build on the notes, so if they turn out to be false although their checksum is right, add the segments to a new manifest: its notes come from the points.
+
+### 6.5 Open & Durability Contract
+- Segment files MUST be opened strictly inside the manifest's pinned directory via `openat(dirfd, filename, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)` and verified to be regular files (`S_ISREG`) matching `file_size`, `count`, `fp1`, `fp2`, `grid_anchor`, `grid_step`, `slot_index`, the slot's start, `t_data_min_q`, and `t_data_max_q`.
+- Commits (`manifest add/drop`, `merge --compact/--rollup`) and `manifest gc` serialize per manifest directory via an exclusive POSIX `fcntl(F_SETLKW)` write lock on `.gpstiles-manifest.lock`, stage manifest-owned temporary files at mode `0600` (`<base>.mtmp-XXXXXX`) inside the manifest directory, `fsync` each, and read every byte of a staged segment or rollup back and verify it. Only then, with signals held back, the new files get their final names (`renameat`), `fsync(dirfd)` brings all names the new manifest needs to disk, the new `MANIFEST.gpsm` is written, read back and atomically renamed over the old, and `fsync(dirfd)` runs again. If only that last `fsync` fails, the command reports an error although the new manifest is in place; both it and the old one are complete, and no file of either is removed.
+- The lock covers the directory that is written to. A manifest that `merge -o` reads from another directory is taken as it is when it is opened. `manifest gc` checks segment reachability across every `*.gpsm` in the directory (by filename and `(dev, ino)`) before removing unreferenced owned orphans or stale `.mtmp-XXXXXX` files.
+- The other commands that write files (`import`, `build`, `demo`, `render`, `merge -o OUT.gpt2`) take no lock. They refuse to write over a manifest or a file that a manifest in the same directory names, and to give a file a name of the form `<id>.s<slot>.<fp1>.gpt2` or `<id>.rollup.<fp1>.gpt2`, which are the only names a commit gives.
 
 ---
 

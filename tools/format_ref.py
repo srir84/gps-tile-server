@@ -6,6 +6,7 @@ Usage:
   python3 -I -B tools/format_ref.py verify FILE [--kind pts|pts_timed|pts_untimed|gpt|gpt2|counts]
   python3 -I -B tools/format_ref.py test tests/golden/format
 """
+import collections
 import json
 import pathlib
 import struct
@@ -599,6 +600,15 @@ def _verify_pyramid_against_codes(codes, pidx_entries, data, pyr_off, dir_off, p
         raise FormatError(f"spurious pyramid entries not present in point data ({matched} vs {len(pidx_entries)})")
 
 
+def local_time_base(first: int, last: int) -> tuple:
+    """FORMAT.md 4.6: (wm_bits, base) for data in the slot's buckets first..last."""
+    for bits in range(1, 17):
+        base = first - first % 2 ** (bits - 1)
+        if last - base < 2 ** bits:
+            return bits, base
+    raise FormatError(f"no local time base for buckets {first}..{last}")
+
+
 def decode_gpt2(data: bytes) -> dict:
     if len(data) < 512:
         raise FormatError(".gpt2 shorter than 512 bytes")
@@ -613,12 +623,15 @@ def decode_gpt2(data: bytes) -> dict:
     hdr_zero[16:20] = b"\x00\x00\x00\x00"
     if hdr_crc != u32_crc(bytes(hdr_zero)):
         raise FormatError(".gpt2 header CRC-32 mismatch")
-    if (flags & ~3) != 0:
+    if (flags & ~7) != 0:
         raise FormatError(f"unknown .gpt2 flag bits {flags:#x}")
     has_wm = (flags & 1) != 0
     has_slot = (flags & 2) != 0
+    has_local_base = (flags & 4) != 0
     if has_slot and not has_wm:
         raise FormatError("unknown .gpt2 flag combination: EPOCH_SLOT requires WM_TIME")
+    if has_local_base and not has_slot:
+        raise FormatError("unknown .gpt2 flag combination: LOCAL_WM_BASE requires EPOCH_SLOT")
     if not has_slot:
         if data[380:512] != b"\x00" * 132:
             raise FormatError("non-zero reserved bytes in .gpt2 header")
@@ -694,17 +707,22 @@ def decode_gpt2(data: bytes) -> dict:
         grid_anchor, slot_index, t_data_min = struct.unpack_from("<qqq", data, 380)
         if not (IMPORT_TIME_MIN <= grid_anchor <= IMPORT_TIME_MAX):
             raise FormatError("epoch-slot grid_anchor out of range")
-        want_epoch = grid_anchor + slot_index * 65536 * t_step
-        if want_epoch < -(1 << 63) or want_epoch > (1 << 63) - 1 or want_epoch != t_epoch:
+        slot_start = grid_anchor + slot_index * 65536 * t_step
+        if not (IMPORT_TIME_MIN <= slot_start <= IMPORT_TIME_MAX):
+            raise FormatError("epoch-slot start out of range: t_epoch disagrees with grid_anchor/slot_index/t_step")
+        if not has_local_base and slot_start != t_epoch:
             raise FormatError("epoch-slot t_epoch disagrees with grid_anchor/slot_index/t_step")
+        if has_local_base and (t_epoch <= slot_start or (t_epoch - slot_start) % t_step != 0):
+            raise FormatError("local time base isn't a later bucket of the epoch slot")
         if t_data_min < t_epoch or t_data_min > IMPORT_TIME_MAX:
             raise FormatError("epoch-slot t_data_min out of range")
         min_bucket = (t_data_min - t_epoch) // t_step
-        if min_bucket > 65535:
+        if (t_data_min - slot_start) // t_step > 65535:
             raise FormatError("epoch-slot min_bucket exceeds 65535")
         epoch_slot = {
             "grid_anchor": grid_anchor,
             "slot_index": slot_index,
+            "start": slot_start,
             "t_data_min": t_data_min,
             "min_bucket": min_bucket,
         }
@@ -771,8 +789,19 @@ def decode_gpt2(data: bytes) -> dict:
     wm_info = None
     if has_wm:
         wm_info = decode_wm(data[wm_off:file_size], count, t_epoch, t_step, wm_bits, wm_crc, min_bucket=min_bucket)
+        times = wm_info["buckets"]  # None for more than 100,000 points: `gpstiles verify` checks their order too
+        for i in range(1, count if times is not None else 1):
+            if codes[i] == codes[i - 1] and times[i] < times[i - 1]:
+                raise FormatError(f"points {i - 1} and {i} at one place are out of time order")
         if has_slot and epoch_slot["t_data_min"] > wm_info["t_max"]:
             raise FormatError("epoch-slot t_data_min exceeds WM t_max")
+        if has_local_base:
+            first = (epoch_slot["t_data_min"] - slot_start) // t_step
+            last = (wm_info["t_max"] - slot_start) // t_step
+            if last > 65535:
+                raise FormatError("local time base: the last bucket lies outside the epoch slot")
+            if (wm_bits, (t_epoch - slot_start) // t_step) != local_time_base(first, last):
+                raise FormatError(f"local time base isn't the one for buckets {first}..{last}")
 
     return {
         "format": "gpt2",
@@ -883,6 +912,80 @@ def _valid_manifest_filename(name: str) -> bool:
     return True
 
 
+NOTES_PIXELS = 64  # listed per zoom
+NOTES_ZOOM_SIZE = 8 + 16 * NOTES_PIXELS
+NOTES_SIZE = 25 * NOTES_ZOOM_SIZE + 4 * 258 * 8
+
+
+def decode_notes(raw: bytes, count: int, view_box, max_px) -> dict:
+    """A manifest's notes (FORMAT.md 6.4), which must lead to the statistics in its header."""
+    zooms, edges = [], []
+    for z in range(25):
+        rest, *words = struct.unpack_from(f"<{1 + 2 * NOTES_PIXELS}Q", raw, NOTES_ZOOM_SIZE * z)
+        pixels, counts = words[:NOTES_PIXELS], words[NOTES_PIXELS:]
+        used = counts.index(0) if 0 in counts else NOTES_PIXELS
+        if any(counts[used:]) or any(pixels[used:]):
+            raise FormatError(f"notes: a gap between the pixels of zoom {z}")
+        if any(a >= b for a, b in zip(pixels[: used - 1], pixels[1:used])) or any(p >> 2 * (z + 8) for p in pixels):
+            raise FormatError(f"notes: pixels of zoom {z} out of order, or outside the world")
+        if sum(counts) > count:
+            raise FormatError(f"notes: zoom {z} has more points than the manifest")
+        if max(counts) != max_px[z]:
+            raise FormatError(f"notes: the densest pixel of zoom {z} disagrees with max_pixel_count")
+        if rest > max_px[z]:
+            raise FormatError(f"notes: a pixel of zoom {z} that isn't noted could be the densest")
+        others = count - sum(counts)
+        if rest > others or (rest == 0) != (others == 0):
+            raise FormatError(f"notes: rest {rest} at zoom {z}, but {others} points aren't in a noted pixel")
+        inside = collections.Counter()  # of each pixel of the zoom before: the points of the noted ones in it
+        for pixel, n in zip(pixels[:used], counts[:used]):
+            inside[pixel >> 2] += n
+        if z > 0 and any(n > zooms[-1]["pixels"].get(pixel, zooms[-1]["rest"]) for pixel, n in inside.items()):
+            raise FormatError(f"notes: pixels of zoom {z} have more points than the one of zoom {z - 1} around them")
+        zooms.append({"rest": rest, "pixels": dict(zip(pixels[:used], counts[:used]))})
+    for e, edge in enumerate(("left", "top", "right", "bottom")):
+        first, before, *near = struct.unpack_from("<258Q", raw, 25 * NOTES_ZOOM_SIZE + 2064 * e)
+        if first > 65536 - 256:
+            raise FormatError(f"notes: buckets of the {edge} edge outside the world")
+        if before + sum(near) > count:
+            raise FormatError(f"notes: the {edge} edge has more points than the manifest")
+        rank = count // 20 if e < 2 else count - 1 - count // 20
+        seen, bucket = before, None
+        for i, n in enumerate(near):
+            seen += n
+            if before <= rank < seen:
+                bucket = first + i
+                break
+        if bucket is None:
+            raise FormatError(f"notes: the {edge} edge isn't in a noted bucket")
+        if view_box[e] != (bucket << 16) + (0 if e < 2 else 0xFFFF):
+            raise FormatError(f"notes: the {edge} edge disagrees with view_box")
+        edges.append({"first": first, "before": before, "near": near})
+    for a, b in ((edges[0], edges[2]), (edges[1], edges[3])):  # points before a bucket, counted from either edge of the axis
+        a, b = sorted((a, b), key=lambda e: e["first"])
+        end = a["first"] + 256
+        before = lambda e, bucket: e["before"] + sum(e["near"][: bucket - e["first"]])
+        if any(before(a, i) != before(b, i) for i in range(b["first"], end + 1)) or before(a, end) > before(b, max(end, b["first"])):
+            raise FormatError("notes: two edges count the same buckets differently")
+    return {"zooms": zooms, "edges": edges}
+
+
+def check_notes(notes: dict, codes) -> None:
+    """Counts the points of all segments one by one: is every number in the notes true?"""
+    for z, zoom in enumerate(notes["zooms"]):
+        points = collections.Counter(c >> (48 - 2 * z) for c in codes)
+        if any(points.pop(pixel, 0) != n for pixel, n in zoom["pixels"].items()):
+            raise FormatError(f"notes: wrong count for a pixel of zoom {z}")
+        if max(points.values(), default=0) > zoom["rest"]:
+            raise FormatError(f"notes: a denser pixel of zoom {z} isn't noted")
+    for e, edge in enumerate(notes["edges"]):
+        points = collections.Counter(squeeze(c >> e % 2) >> 16 for c in codes)
+        if edge["before"] != sum(n for b, n in points.items() if b < edge["first"]) or any(
+            points[edge["first"] + i] != n for i, n in enumerate(edge["near"])
+        ):
+            raise FormatError(f"notes: wrong count for a bucket at edge {e}")
+
+
 def decode_manifest(data: bytes) -> dict:
     if len(data) < 512:
         raise FormatError("manifest shorter than 512-byte header")
@@ -897,9 +1000,10 @@ def decode_manifest(data: bytes) -> dict:
     hz[16:20] = b"\x00\x00\x00\x00"
     if hdr_crc != u32_crc(bytes(hz)):
         raise FormatError("manifest header CRC-32 mismatch")
-    if flags != 0:
+    if flags & ~3:
         raise FormatError(f"unknown manifest flags {flags:#x}")
-    if data[320:512] != b"\x00" * 192:
+    has_notes = flags >> 1
+    if any(data[324 if has_notes else 320 : 512]):
         raise FormatError("non-zero reserved bytes in manifest header")
 
     generation, seg_count, entry_size, entries_crc, grid_step, grid_anchor, total_points = struct.unpack_from(
@@ -916,11 +1020,14 @@ def decode_manifest(data: bytes) -> dict:
         raise FormatError(f"manifest seg_count {seg_count} out of range")
     if entry_size != 128:
         raise FormatError(f"bad manifest entry_size {entry_size}")
-    want_len = 512 + 128 * seg_count
+    entries_end = 512 + 128 * (seg_count + (flags & 1))
+    want_len = entries_end + NOTES_SIZE * has_notes
     if len(data) != want_len:
         raise FormatError(f"manifest byte length {len(data)} != {want_len}")
-    if u32_crc(data[512:]) != entries_crc:
+    if u32_crc(data[512:entries_end]) != entries_crc:
         raise FormatError("manifest entries CRC-32 mismatch")
+    if has_notes and u32_crc(data[entries_end:]) != struct.unpack_from("<I", data, 320)[0]:
+        raise FormatError("manifest notes CRC-32 mismatch")
     if grid_step == 0 or not (IMPORT_TIME_MIN <= grid_anchor <= IMPORT_TIME_MAX):
         raise FormatError("invalid manifest grid anchor or step")
     if total_points == 0:
@@ -928,6 +1035,7 @@ def decode_manifest(data: bytes) -> dict:
     if not (IMPORT_TIME_MIN <= t_min_q <= t_max_q <= IMPORT_TIME_MAX):
         raise FormatError("invalid manifest time span")
     check_stats_basic(total_points, bounds, view_box, max_px)
+    notes = decode_notes(data[entries_end:], total_points, view_box, max_px) if has_notes else None
 
     entries = []
     seen_names = set()
@@ -991,8 +1099,32 @@ def decode_manifest(data: bytes) -> dict:
     if sum_bytes != total_bytes:
         raise FormatError("manifest total_bytes mismatch vs sum of segments")
 
+    rollup = None
+    if flags & 1:
+        entry = data[512 + 128 * seg_count : entries_end]
+        covers, cnt, fsize, fp1, fp2 = struct.unpack("<Q24x4Q", entry[:64])
+        covered = [e for i, e in enumerate(entries) if covers >> i & 1]
+        if len(covered) < 2 or covers >> seg_count:
+            raise FormatError("rollup covers fewer than two segments, or some that don't exist")
+        if any(entry[8:32]):
+            raise FormatError("non-zero reserved bytes in rollup entry")
+        if cnt != sum(e["count"] for e in covered):
+            raise FormatError("rollup count isn't the sum of its segments'")
+        if not 512 <= fsize < 1 << 63:
+            raise FormatError("invalid rollup file_size")
+        name, _, padding = entry[64:].partition(b"\x00")
+        if len(name) == 64 or any(padding) or not name.isascii() or not _valid_manifest_filename(name.decode("ascii")):
+            raise FormatError("rollup has an unsafe filename")
+        if name.decode("ascii") in seen_names:
+            raise FormatError("rollup has a segment's filename")
+        rollup = {"covers": covers, "count": cnt, "file_size": fsize, "fp1": fp1, "fp2": fp2, "filename": name.decode("ascii")}
+
     return {
         "format": "manifest",
+        "rollup_covers": rollup["covers"] if rollup else 0,
+        "rollup": rollup,
+        "notes": notes,
+        "has_notes": has_notes,
         "generation": generation,
         "seg_count": seg_count,
         "grid_anchor": grid_anchor,
@@ -1069,7 +1201,7 @@ def run_golden_suite(golden_dir: pathlib.Path) -> int:
                 assert res["max_cell"] == case["max_cell"], (case["name"], res["max_cell"], case["max_cell"])
             if "codec" in case:
                 assert res["codec"] == case["codec"], (case["name"], res["codec"], case["codec"])
-            for fk in ("z", "x", "y", "t0", "t1", "generation", "seg_count", "grid_anchor", "grid_step"):
+            for fk in ("z", "x", "y", "t0", "t1", "generation", "seg_count", "grid_anchor", "grid_step", "rollup_covers", "has_notes"):
                 if fk in case:
                     assert res[fk] == case[fk], (case["name"], fk, res[fk], case[fk])
             if "nz_sample" in case:
@@ -1107,7 +1239,8 @@ def main(argv) -> int:
         except FormatError as err:
             sys.stderr.write(f"format_ref: error: {err}\n")
             return 1
-        print(f"ok format={res['format']} count={res['count']}")
+        note = " (this file alone: its segments weren't read)" if res["format"] == "manifest" else ""
+        print(f"ok format={res['format']} count={res['count']}{note}")
         return 0
     if len(argv) == 3 and argv[1] == "test":
         return run_golden_suite(pathlib.Path(argv[2]))

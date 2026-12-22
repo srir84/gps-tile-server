@@ -1,4 +1,4 @@
-/* Unit tests verifying all 57 golden conformance vectors in tests/golden/format/ against the
+/* Unit tests verifying all golden conformance vectors in tests/golden/format/ against the
  * production C decoders (build_add_mode, tilefile_check, tilefile_verify_buf, tilefile_code,
  * gpt2_read_code, wm_access, counts_wire_decode; steps 32–33). */
 #include "suites.h"
@@ -256,9 +256,21 @@ static void golden_gpt2_vectors_match_format_spec(void)
         {"gpt2_unknown_flag_bit2.gpt2", 0, 0u, 0u, 0, "header"},
         {"gpt2_epoch_bad_anchor.gpt2", 0, 0u, 0u, 0, "header"},
         {"gpt2_epoch_bad_min_bkt.gpt2", 0, 0u, 0u, 0, "wm_header"},
+        {"gpt2_local_base_ok.gpt2", 1, 10u, 0u, 1, NULL},
+        {"gpt2_epoch_slot_from_start_ok.gpt2", 1, 10u, 0u, 1, NULL},
+        {"gpt2_local_base_unknown_flag_bit3.gpt2", 0, 0u, 0u, 0, "header"},
+        {"gpt2_local_base_without_slot.gpt2", 0, 0u, 0u, 0, "header"},
+        {"gpt2_local_base_not_marked.gpt2", 0, 0u, 0u, 0, "header"},
+        {"gpt2_local_base_is_slot_start.gpt2", 0, 0u, 0u, 0, "header"},
+        {"gpt2_local_base_between_buckets.gpt2", 0, 0u, 0u, 0, "header"},
+        {"gpt2_local_base_not_a_multiple.gpt2", 0, 0u, 0u, 0, "header"},
+        {"gpt2_local_base_too_many_bits.gpt2", 0, 0u, 0u, 0, "header"},
+        {"gpt2_local_base_past_the_slot.gpt2", 0, 0u, 0u, 0, "header"},
+        {"gpt2_local_base_one_bit_too_early.gpt2", 0, 0u, 0u, 0, "header"},
+        {"gpt2_times_out_of_order.gpt2", 0, 0u, 0u, 0, "wm_chunk"},
     };
-    /* Total vectors across all 5 suites (12 + 6 + 27 + 16 + 25 = 86) MUST match manifest.json exactly. */
-    CHECK_EQ_U64(86u, (uint64_t)count_manifest_cases());
+    /* Total vectors across all 5 suites (12 + 6 + 39 + 16 + 56 = 129) MUST match manifest.json exactly. */
+    CHECK_EQ_U64(129u, (uint64_t)count_manifest_cases());
 
     for (size_t i = 0u; i < sizeof cases / sizeof cases[0]; i++) {
         size_t len = 0u;
@@ -298,6 +310,25 @@ static void golden_gpt2_vectors_match_format_spec(void)
                         CHECK_EQ_U64(want_wm_buckets[p], b);
                     }
                     wm_cursor_free(wc);
+                } else if (strstr(cases[i].file, "local_base_ok") != NULL || strstr(cases[i].file, "from_start_ok") != NULL) {
+                    /* One set of points in two files: buckets 1001..1007 of the slot, counted from 1000 or from 0. */
+                    static const uint16_t want[10] = {1003u, 1002u, 1005u, 1006u, 1002u, 1001u, 1001u, 1004u, 1007u, 1003u};
+                    struct gpt2_epoch_slot es;
+                    CHECK(tilefile_epoch_slot_info(&tf, &es) && es.t_epoch == 1700000000 && es.t_data_min_q == 1700000000 + 1001 * 60);
+                    const struct wm_params *wp = wm_get_params(gpt2_wm(tf.v2));
+                    int local = strstr(cases[i].file, "local") != NULL;
+                    CHECK(wp->t_epoch == 1700000000 + (local ? 1000 * 60 : 0) && wp->wm_bits == (local ? 3u : 10u));
+                    struct wm_cursor *wc = wm_cursor_new(gpt2_wm(tf.v2));
+                    CHECK(wc != NULL);
+                    uint32_t seen = 0u;
+                    for (uint64_t p = 0u; p < 10u; p++) {
+                        uint16_t b = 0u;
+                        CHECK(wm_access(wc, p, &b) == 0);
+                        CHECK_EQ_U64(want[p], (uint64_t)b + (local ? 1000u : 0u));
+                        seen |= UINT32_C(1) << (want[p] - 1001u);
+                    }
+                    CHECK(seen == 0x7Fu);
+                    wm_cursor_free(wc);
                 } else if (strcmp(cases[i].file, "gpt2_pyr_131072.gpt2") == 0) {
                     uint64_t c0 = 0u, cm = 0u, cl = 0u;
                     CHECK(gpt2_read_code(cur, 0u, &c0) == 0 && c0 == want_pyr_const);
@@ -310,6 +341,9 @@ static void golden_gpt2_vectors_match_format_spec(void)
         } else {
             CHECK(vst != VERIFY_OK);
             CHECK(cases[i].err_section != NULL && strcmp(vr.section, cases[i].err_section) == 0);
+            struct tilefile tf;
+            if (strcmp(cases[i].err_section, "header") == 0) /* not only verify: no command or server may open it */
+                CHECK(tilefile_check(buf, len, &tf) != TILEFILE_OK);
         }
         free(buf);
     }
@@ -424,32 +458,65 @@ static void golden_manifest_vectors_match_format_spec(void)
         uint64_t generation;
         uint32_t seg_count;
         uint64_t count;
+        uint64_t covers;
+        int notes;
     } cases[] = {
-        {"manifest_1seg.gpsm", 1, 1u, 1u, 10u},
-        {"manifest_2seg_multislot.gpsm", 1, 2u, 2u, 18u},
-        {"manifest_n01_short.gpsm", 0, 0u, 0u, 0u},
-        {"manifest_n02_bad_magic.gpsm", 0, 0u, 0u, 0u},
-        {"manifest_n03_bad_version.gpsm", 0, 0u, 0u, 0u},
-        {"manifest_n04_bad_hdr_size.gpsm", 0, 0u, 0u, 0u},
-        {"manifest_n05_bad_hdr_crc.gpsm", 0, 0u, 0u, 0u},
-        {"manifest_n06_unknown_flags.gpsm", 0, 0u, 0u, 0u},
-        {"manifest_n07_bad_reserved.gpsm", 0, 0u, 0u, 0u},
-        {"manifest_n08_gen_zero.gpsm", 0, 0u, 0u, 0u},
-        {"manifest_n09_seg_zero.gpsm", 0, 0u, 0u, 0u},
-        {"manifest_n10_seg_65.gpsm", 0, 0u, 0u, 0u},
-        {"manifest_n11_bad_entry_size.gpsm", 0, 0u, 0u, 0u},
-        {"manifest_n12_len_mismatch.gpsm", 0, 0u, 0u, 0u},
-        {"manifest_n13_bad_entries_crc.gpsm", 0, 0u, 0u, 0u},
-        {"manifest_n14_grid_step_zero.gpsm", 0, 0u, 0u, 0u},
-        {"manifest_n15_total_pts_zero.gpsm", 0, 0u, 0u, 0u},
-        {"manifest_n16_bad_time_span.gpsm", 0, 0u, 0u, 0u},
-        {"manifest_n17_bad_stats.gpsm", 0, 0u, 0u, 0u},
-        {"manifest_n18_bad_slot_epoch.gpsm", 0, 0u, 0u, 0u},
-        {"manifest_n19_misaligned_q.gpsm", 0, 0u, 0u, 0u},
-        {"manifest_n20_overlap.gpsm", 0, 0u, 0u, 0u},
-        {"manifest_n21_unsafe_filename.gpsm", 0, 0u, 0u, 0u},
-        {"manifest_n22_dup_filename.gpsm", 0, 0u, 0u, 0u},
-        {"manifest_n23_fn_pad_nonzero.gpsm", 0, 0u, 0u, 0u},
+        {"manifest_1seg_notes.gpsm", 1, 1u, 1u, 10u, 0u, 1},
+        {"manifest_3seg_rollup_notes.gpsm", 1, 3u, 3u, 23u, 5u, 1},
+        {"manifest_2seg_notes_many_places.gpsm", 1, 1u, 2u, 210u, 0u, 1},
+        {"manifest_1seg.gpsm", 1, 1u, 1u, 10u, 0u, 0},
+        {"manifest_2seg_multislot.gpsm", 1, 2u, 2u, 18u, 0u, 0},
+        {"manifest_2seg_local_base.gpsm", 1, 1u, 2u, 18u, 0u, 0},
+        {"manifest_2seg_rollup.gpsm", 1, 2u, 2u, 15u, 3u, 0},
+        {"manifest_3seg_rollup_of_two.gpsm", 1, 3u, 3u, 23u, 5u, 0},
+        {"manifest_n01_short.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n02_bad_magic.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n03_bad_version.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n04_bad_hdr_size.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n05_bad_hdr_crc.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n06_unknown_flags.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n07_bad_reserved.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n08_gen_zero.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n09_seg_zero.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n10_seg_65.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n11_bad_entry_size.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n12_len_mismatch.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n13_bad_entries_crc.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n14_grid_step_zero.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n15_total_pts_zero.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n16_bad_time_span.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n17_bad_stats.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n18_bad_slot_epoch.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n19_misaligned_q.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n20_overlap.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n21_unsafe_filename.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n22_dup_filename.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n23_fn_pad_nonzero.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n24_rollup_missing.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n25_rollup_of_one.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n26_rollup_of_none.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n27_rollup_of_a_third.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n28_rollup_count.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n29_rollup_reserved.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n30_rollup_size.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n31_rollup_unsafe_name.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n32_rollup_named_as_segment.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n33_notes_crc.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n34_notes_missing.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n35_notes_reserved.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n36_notes_pixels_out_of_order.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n37_notes_pixel_outside.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n38_notes_gap.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n39_notes_too_many_points.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n40_notes_peak.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n41_notes_rest.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n42_notes_edge_outside.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n43_notes_edge_elsewhere.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n44_notes_edge_wrong.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n45_notes_pixel_not_inside.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n46_notes_points_left_over.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n47_notes_rest_too_large.gpsm", 0, 0u, 0u, 0u, 0u, 0},
+        {"manifest_n48_notes_edges_disagree.gpsm", 0, 0u, 0u, 0u, 0u, 0},
     };
     for (size_t i = 0u; i < sizeof cases / sizeof cases[0]; i++) {
         size_t len = 0u;
@@ -463,9 +530,12 @@ static void golden_manifest_vectors_match_format_spec(void)
             CHECK_EQ_U64(cases[i].generation, w.generation);
             CHECK_EQ_U64(cases[i].seg_count, w.seg_count);
             CHECK_EQ_U64(cases[i].count, w.header.count);
+            CHECK_EQ_U64(cases[i].covers, w.rollup_covers);
+            CHECK(cases[i].notes == w.has_notes);
             unsigned char re[MANIFEST_MAX_FILE_SIZE];
             size_t re_len = 0u;
-            manifest_encode_wire(&w, re, &re_len);
+            struct mapstats_notes notes;
+            manifest_encode_wire(&w, manifest_load_notes(&w, buf, len, &notes), re, &re_len);
             CHECK(re_len == len && memcmp(re, buf, len) == 0);
         } else {
             CHECK(rc != 0);
@@ -482,13 +552,13 @@ const struct check_case format_golden_cases[] = {
      "C v1 .gpt verifier accepting bad magic/version/stats/unsorted files or returning wrong decoded codes on golden .gpt fixtures (step 32)",
      golden_gpt_v1_vectors_match_format_spec},
     {"golden_gpt2_vectors_match_format_spec",
-     "C v2 .gpt2 verifier accepting invalid headers, epoch-slot fields, directory/superblock/FOR-64/pyramid/WM defects, or returning wrong decoded codes/WM buckets on all 86 golden fixtures (steps 32, 38)",
+     "C v2 .gpt2 verifier accepting invalid headers, epoch-slot fields, directory/superblock/FOR-64/pyramid/WM defects, or returning wrong decoded codes/WM buckets on all golden fixtures, or a file refused by verify but opened by everything else (steps 32, 38, 41)",
      golden_gpt2_vectors_match_format_spec},
     {"golden_counts_vectors_match_format_spec",
      "C GPSCNT1 .counts encoder/decoder disagreeing with docs/FORMAT.md golden vectors C1-C6 or accepting N1-N10 corruptions (step 33)",
      golden_counts_vectors_match_format_spec},
     {"golden_manifest_vectors_match_format_spec",
-     "C GPSMAN1 .gpsm wire parser/encoder disagreeing with docs/FORMAT.md golden vectors or accepting any of the 23 negative manifest corruptions (step 38)",
+     "C GPSMAN1 .gpsm wire parser/encoder disagreeing with docs/FORMAT.md golden vectors or accepting any of the 44 negative manifest corruptions (steps 38, 41)",
      golden_manifest_vectors_match_format_spec},
 };
 const size_t format_golden_cases_count = sizeof format_golden_cases / sizeof format_golden_cases[0];

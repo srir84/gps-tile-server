@@ -25,6 +25,7 @@ int main(void)
     check_suite(verify_cases, verify_cases_count);
     check_suite(format_golden_cases, format_golden_cases_count);
     check_suite(countswire_cases, countswire_cases_count);
+    check_suite(mapstats_cases, mapstats_cases_count);
     check_suite(manifest_cases, manifest_cases_count);
     return check_report("unit");
 }

@@ -45,7 +45,7 @@ ALL_CFLAGS  = $(WARN) $(MODE_FLAGS) -fvisibility=hidden -ffunction-sections -fda
 #   -Oz  the command line, HTTP framing with the export's row text, and the demo generator: 50 KB smaller (GCC: from 12 on)
 # Together they cost no speed: 12 kinds of query take as long as with -O2 everywhere, single ones -6% to +3%.
 SMALLEST_OBJ = $(patsubst %,$(B)/obj/src/%.o,main server demo)
-COLD_OBJ     = $(patsubst %,$(B)/obj/src/%.o,verify manifest tilefile build import area countswire)
+COLD_OBJ     = $(patsubst %,$(B)/obj/src/%.o,verify manifest mapstats parallel tempfile tilefile build import area countswire)
 OZ          := $(shell $(CC) -Oz -E -x c /dev/null > /dev/null 2>&1 && echo -Oz || echo -Os)
 COLD_CFLAGS     = $(if $(findstring -fsanitize,$(MODE_FLAGS)),$(ALL_CFLAGS),$(ALL_CFLAGS) -Os)
 SMALLEST_CFLAGS = $(if $(findstring -fsanitize,$(MODE_FLAGS)),$(ALL_CFLAGS),$(ALL_CFLAGS) $(OZ))
@@ -253,7 +253,7 @@ install: $(BIN)
 
 # Browser-local WebAssembly reader (step 36, excluded from default `make` and `tools/embed.sh` -> 0 B native growth).
 EMSDK_IMAGE ?= emscripten/emsdk@sha256:b65cf3fb6a6737d45401458342164e1e5a1f20b5917bc4dc6c445bae6a0f10c1
-WASM_SRC    := src/gpt2.c src/wm.c src/for64.c src/geo.c src/area.c src/render.c src/countswire.c src/tilefile.c src/threadctx.c src/cache.c src/import.c src/verify.c src/manifest.c wasm/io_wasm.c wasm/gpsw.c
+WASM_SRC    := src/gpt2.c src/wm.c src/for64.c src/geo.c src/area.c src/render.c src/countswire.c src/tilefile.c src/threadctx.c src/cache.c src/import.c src/verify.c src/manifest.c src/mapstats.c wasm/io_wasm.c wasm/gpsw.c
 WASM_FLAGS  := $(WARN) -Os -flto -DGPSTILES_WASM -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -Isrc -I$(B)/gen \
                -sUSE_ZLIB=1 -sFILESYSTEM=0 -sENVIRONMENT=worker,node -sMODULARIZE=1 -sEXPORT_NAME=createGpstiles \
                -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=2GB \

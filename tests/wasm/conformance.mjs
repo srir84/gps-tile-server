@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // conformance.mjs: Node conformance suite for Step 36 browser-local WASM reader.
 // Runs the exact wasm/dist/gpstiles.{js,wasm} artifact against:
-//  1) All 45 reader golden vectors in tests/golden/format/ (gpt, gpt2, GPSCNT1 counts)
+//  1) All reader golden vectors in tests/golden/format/ (gpt, gpt2, GPSCNT1 counts, .gpsm)
 //  2) 2,000 seeded live queries vs native `gpstiles serve` (tiles PNG/diff, .counts tokens,
 //     /count, /histogram, /hotspots, /export.csv, /tilejson.json, /api/datasets)
 //  3) 100-flip fail-closed corruption parity vs native `gpstiles verify` + sticky latches
@@ -268,7 +268,7 @@ async function main() {
     return mod.UTF8ToString(mod._gpsw_last_error() >>> 0);
   }
 
-  // ---- 1. All 74 reader golden format vectors (33 gpt/gpt2 + 16 GPSCNT1 counts + 25 .gpsm manifests) ----
+  // ---- 1. All 98 reader golden format vectors (45 gpt/gpt2 + 16 GPSCNT1 counts + 37 .gpsm manifests) ----
   const gdir = path.join(ROOT, "tests", "golden", "format");
   const manifest = JSON.parse(fs.readFileSync(path.join(gdir, "manifest.json"), "utf8"));
   let goldenGpt = 0, goldenCounts = 0, goldenManifest = 0, goldenPtsSkipped = 0;
@@ -297,7 +297,7 @@ async function main() {
           assert.notEqual(vrc, 0, `negative golden ${c.name} was accepted by WASM verify!`);
           // Open-time rejections (header/magic/version/dir/pidx/wm-meta) must also be rejected by gpsw_open!
           const openErr = c.error_match || "";
-          if (/magic|version|flag|reserved|header CRC|directory CRC|pyramid index|alignment padding|wm_bits|max_pixel|gap or overlap/i.test(openErr)) {
+          if (/magic|version|flag|reserved|later bucket|the one for buckets|outside the epoch slot|grid_anchor|header CRC|directory CRC|pyramid index|alignment padding|wm_bits|max_pixel|gap or overlap/i.test(openErr)) {
             const badDs = withCString("bad", (idp) => mod._gpsw_open(handle, BigInt(size), idp, 0));
             assert.equal(badDs, 0, `negative golden ${c.name} (${openErr}) unexpectedly opened!`);
           }
@@ -352,15 +352,15 @@ async function main() {
       if (c.expect === "ok") {
         assert.equal(rc, 0, `golden manifest ${c.name} failed: ${lastErr()}`);
         const names = JSON.parse(takeOut().buf.toString("utf8"));
-        assert.ok(Array.isArray(names) && names.length === c.seg_count, `golden manifest ${c.name} seg_count`);
+        assert.ok(Array.isArray(names) && names.length === c.seg_count + (c.rollup_covers ? 1 : 0), `golden manifest ${c.name} files`);
       } else {
         assert.notEqual(rc, 0, `negative golden manifest ${c.name} accepted by WASM!`);
       }
     }
   }
-  assert.equal(goldenGpt, 33, "expected 33 gpt/gpt2 golden vectors");
+  assert.equal(goldenGpt, 45, "expected 45 gpt/gpt2 golden vectors");
   assert.equal(goldenCounts, 16, "expected 16 counts golden vectors");
-  assert.equal(goldenManifest, 25, "expected 25 manifest golden vectors");
+  assert.equal(goldenManifest, 56, "expected 56 manifest golden vectors");
   console.log(`  ok  WASM verified all ${goldenGpt + goldenCounts + goldenManifest} reader golden vectors (${goldenGpt} gpt/gpt2 + ${goldenCounts} GPSCNT1 + ${goldenManifest} .gpsm, ${goldenPtsSkipped} pts skipped)`);
 
   // ---- 2. Build deterministic v1, v2 untimed, and dense v2 timed (with pyramid + WM) test files ----
@@ -442,13 +442,20 @@ async function main() {
       execFileSync(BIN, ["build", "--grid", `${tBase}:${tStep}`, "--slot", String(s), "-o", fOut, fPts]);
     }
     execFileSync(BIN, ["manifest", "add", fManGpsm, fManSeg0, fManSeg1]);
+    // The same two segments with a rollup (step 41)
+    const rolledDir = path.join(tmp, "rolleddir");
+    fs.mkdirSync(rolledDir);
+    const fRolledGpsm = path.join(rolledDir, "multi-rolled.gpsm");
+    execFileSync(BIN, ["manifest", "add", fRolledGpsm, fManSeg0, fManSeg1]);
+    execFileSync(BIN, ["merge", "--rollup", fRolledGpsm]);
 
     // Optionally include real T-Drive 10.1M timed dataset if present locally!
     const dsFiles = [
       { id: "plain-v1", path: fGpt1Plain, timed: false, bounds: [-122.6, 37.5, -122.0, 38.1] },
       { id: "untimed-v2", path: fGpt2Untimed, timed: false, bounds: [-122.6, 37.5, -122.0, 38.1] },
       { id: "dense-timed", path: fGpt2Timed, timed: true, tMin: tBase, tStep, tBuckets: 100, bounds: [-74.05, 40.68, -73.90, 40.82] },
-      { id: "multi-seg", path: fManGpsm, timed: true, isManifest: true, manDir, bounds: [-74.05, 40.68, -73.90, 40.82] },
+      { id: "multi-seg", path: fManGpsm, timed: true, isManifest: true, manDir, files: 2, bounds: [-74.05, 40.68, -73.90, 40.82] },
+      { id: "multi-rolled", path: fRolledGpsm, timed: true, isManifest: true, manDir: rolledDir, files: 3, bounds: [-74.05, 40.68, -73.90, 40.82] },
     ];
     const tdrivePath = path.join(ROOT, "data", "build", "tdrive-timed.gpt2");
     if (fs.existsSync(tdrivePath)) {
@@ -468,7 +475,7 @@ async function main() {
           const fnRc = withBytes(manBytes, (p, n) => mod._gpsw_manifest_filenames(p, n));
           assert.equal(fnRc, 0, `manifest_filenames failed for ${d.id}: ${lastErr()}`);
           const names = JSON.parse(takeOut().buf.toString("utf8"));
-          assert.equal(names.length, 2);
+          assert.equal(names.length, d.files);
           const segSizes = [];
           for (const nm of names) {
             const fh = openFsHandle(path.join(d.manDir, nm));
@@ -1099,6 +1106,22 @@ async function main() {
       const mMut = httpCall({ method: "GET", pathname: "/tiles/multi-seg/0/0/0.png", search: "", ifNoneMatch: mTile.headers.ETag });
       assert.equal(mMut.status, 500, "mutated manifest segment returned 304 instead of 500!");
       assert.match(mMut.headers["Cache-Control"], /no-store/);
+      // A manifest with a rollup needs its file as well, and is one dataset like the other
+      const mockRolled = new MockFile("multi-rolled.gpsm", fs.readFileSync(fRolledGpsm));
+      const rolledFiles = fs.readdirSync(rolledDir).filter((n) => n.endsWith(".gpt2")).map((n) => new MockFile(n, fs.readFileSync(path.join(rolledDir, n))));
+      assert.equal(rolledFiles.length, 3);
+      const rNoRollup = await callWorker({ type: "open-manifest", manifestFile: mockRolled, segmentFiles: rolledFiles.filter((f) => !f.name.includes(".rollup.")) });
+      assert.equal(rNoRollup.ok, false);
+      assert.match(rNoRollup.error, /missing segment file.*rollup/i);
+      const rRolled = await callWorker({ type: "open-manifest", manifestFile: mockRolled, segmentFiles: rolledFiles });
+      assert.equal(rRolled.ok, true, `worker open-manifest with a rollup failed: ${rRolled.error}`);
+      const about = JSON.parse(Buffer.from(httpCall({ method: "GET", pathname: "/api/datasets/multi-rolled", search: "" }).body).toString("utf8"));
+      const rollupBytes = rolledFiles.find((f) => f.name.includes(".rollup.")).size;
+      assert.deepEqual([about.storage.segments, about.storage.rollup_segments, about.storage.rollup_bytes], [2, 2, rollupBytes]);
+      const rTile = httpCall({ method: "GET", pathname: "/tiles/multi-rolled/0/0/0.png", search: "" });
+      assert.equal(rTile.status, 200);
+      assert.equal(rTile.headers["X-Points"], "8000");
+      assert.deepEqual(Buffer.from(rTile.body), Buffer.from(mTile.body));
       console.log("  ok  worker.js HTTP router, RFC 9110 If-None-Match, 304-after-mutation, open-manifest multi-file drop, >4 GiB / non-vacuous >2^53 offsets, concurrency & OPFS lock/truncation/GC passed");
     }
 

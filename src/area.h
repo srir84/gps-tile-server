@@ -68,8 +68,10 @@ enum area_points_status area_points_checked_time_bkt(const struct tilefile *tf, 
                                                      void *context, uint64_t *emitted_out);
 
 /* Wavelet-Matrix time histogram for a spatial box (Step 28): req_bins must be 64, 128, or 256.
- * Always emits exact `bins == req_bins` entries (power-of-two shape), with `active_bins = (max_bucket >> shift) + 1`
- * covering [t_epoch, t_max], trailing counts[active_bins..bins) guaranteed 0, and sum(counts) == /count. */
+ * Always emits exact `bins == req_bins` entries, each `bin_buckets` (a power of two) time steps long. Bins begin at
+ * multiples of their length on the file's time grid, so a file, its segments and their merge give the same bins. The
+ * first one, at `t_epoch`, holds the first point; the `active_bins`-th holds the last, `max_bucket` steps after t_epoch.
+ * Trailing counts[active_bins..bins) are 0, and sum(counts) == /count. */
 #define AREA_HIST_MAX_BINS 256u
 struct area_histogram {
     uint32_t requested_bins;
@@ -87,10 +89,30 @@ struct area_histogram {
 
 int area_histogram_checked(const struct tilefile *tf, const struct area_box *box, uint32_t req_bins,
                            struct area_histogram *out, struct area_stats *stats);
-/* Accumulates exact bucket-prefix counts at `shift` (`b >> shift`, or total count in bins_out[0] if shift >= wm_bits)
- * for one timed .gpt2 segment so multi-segment manifests align on power-of-two global bins (step 38). */
-int area_histogram_shift_checked(const struct tilefile *tf, const struct area_box *box, uint32_t shift,
-                                 uint64_t *bins_out, size_t bins_cap, uint64_t *total_out);
+
+/* A timed file on its time grid: where the grid starts, and the grid buckets of the file's own bucket 0 (`base`), of its
+ * first point (`lo`) and of its last (`hi`). A file without an epoch slot is its own grid: base = lo = 0. */
+struct area_time_grid {
+    int64_t epoch;
+    uint64_t base, lo, hi;
+};
+int area_file_grid(const struct tilefile *tf, struct area_time_grid *out);
+
+/* The bins for data in grid buckets lo..hi: the shortest (2^shift buckets) that cover it with at most req_bins. */
+int area_hist_shape(uint64_t lo, uint64_t hi, uint32_t req_bins, int64_t grid_epoch, uint32_t step,
+                    struct area_histogram *res, uint32_t *shift_out);
+
+/* Where one file's points go: the n prefixes from `first` on, `depth` levels down its time index, are bins at, at + 1, ...
+ * With depth 0 all of them are in bin `at`. */
+struct area_hist_map {
+    uint32_t depth, first, n, at;
+};
+/* `f` is the file on the grid of the whole histogram, bin0 the grid's number (bucket >> shift) of the first bin. */
+int area_hist_map(const struct tilefile *tf, const struct area_time_grid *f, uint32_t shift, uint64_t bin0,
+                  uint32_t active_bins, struct area_hist_map *out);
+/* Adds one timed file's counts inside `box` to res->counts and res->total. */
+int area_histogram_add(const struct tilefile *tf, const struct area_box *box, const struct area_hist_map *map,
+                       struct area_histogram *res, struct area_stats *stats);
 
 /* Spatially separated top-K hotspots (normal mode) or biggest surges & drops (diff mode) inside `box`.
  * Evaluates at most 2x2=4 tiles at the tightest covering zoom (1..20) via checked count paths, with exact

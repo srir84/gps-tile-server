@@ -384,11 +384,11 @@ static void exercise_wm_queries(const struct wm_index *wm, const uint8_t ctrl[FU
             fuzz_abort();
     }
 
-    /* 3. wm_histogram_many */
+    /* 3. wm_histogram_window, all prefixes */
     uint32_t max_d = p->wm_bits < 8u ? p->wm_bits : 8u;
     uint32_t depth = (ctrl[14] % max_d) + 1u;
     uint64_t hcnts[256] = {0};
-    int r_h = wm_histogram_many(c, ivs, 4u, depth, hcnts);
+    int r_h = wm_histogram_window(c, ivs, 4u, depth, 0u, depth <= 8u ? UINT32_C(1) << depth : 0u, hcnts);
     if (oracle != NULL) {
         if (r_h != 0)
             fuzz_abort();
@@ -398,6 +398,27 @@ static void exercise_wm_queries(const struct wm_index *wm, const uint8_t ctrl[FU
             want_h[oracle[i] >> sh]++;
         if (memcmp(hcnts, want_h, (size_t)(UINT32_C(1) << depth) * sizeof(uint64_t)) != 0)
             fuzz_abort();
+    }
+
+    /* 3b. The same for a window of prefixes at any depth. A point outside it must be reported, not dropped. */
+    {
+        uint32_t wdepth = (ctrl[15] % p->wm_bits) + 1u, wsh = p->wm_bits - wdepth;
+        uint32_t first = lo >> wsh, wn = (hi >> wsh) - first + 1u;
+        if (wn > 256u)
+            wn = 256u;
+        uint64_t win[256] = {0}, want_w[256] = {0};
+        int r_w = wm_histogram_window(c, ivs, 4u, wdepth, first, wn, win), outside = 0;
+        if (oracle != NULL) {
+            for (uint64_t i = a; i < b; i++) {
+                uint32_t bin = ((uint32_t)oracle[i] >> wsh) - first;
+                if (bin < wn)
+                    want_w[bin]++;
+                else
+                    outside = 1;
+            }
+            if ((r_w != 0) != outside || (r_w == 0 && memcmp(win, want_w, wn * sizeof win[0]) != 0))
+                fuzz_abort();
+        }
     }
 
     /* 4. wm_access + wm_select */

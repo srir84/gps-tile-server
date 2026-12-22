@@ -18,6 +18,7 @@
 #define GPT2_HEADER_SIZE 512u
 #define GPT2_FLAG_WM_TIME 1u            /* header flags bit 0: Wavelet Matrix time index present */
 #define GPT2_FLAG_EPOCH_SLOT 2u         /* header flags bit 1: aligned 2^16-bucket epoch slot (requires bit 0) */
+#define GPT2_FLAG_LOCAL_WM_BASE 4u      /* header flags bit 2: the time index counts from inside the slot (requires bit 1) */
 #define GPT2_DEFAULT_PYR_THRESH 131072u /* 32 * 4096 points */
 #define GPT2_MIN_PYR_THRESH 4096u       /* >= 4096 rejects empty-sibling pidx entries against first_keys[] */
 #define GPT2_MAX_PYR_THRESH 131072u     /* caps sparse tile scans to at most 33 superblocks */
@@ -65,6 +66,7 @@ struct gpt2_epoch_slot {
     int has_slot;
     int64_t grid_anchor;
     int64_t slot_index;
+    int64_t t_epoch; /* where the slot starts; the time index starts at or after it */
     int64_t t_data_min;
     int64_t t_data_min_q;
     int64_t t_data_max_q;
@@ -77,7 +79,14 @@ int gpt2_compute_epoch_slot(int64_t anchor, uint32_t step, int64_t ts, int64_t *
 /* Exact overflow-free reverse map: computes t_epoch = anchor + slot * 65536 * step in [IMPORT_TIME_MIN, IMPORT_TIME_MAX]. */
 int gpt2_slot_epoch(int64_t anchor, uint32_t step, int64_t slot, int64_t *t_epoch_out);
 
-/* Tags an active timed writer to emit GPT2_FLAG_EPOCH_SLOT metadata in header bytes 380..403. */
+/* The time index for a file holding [t_min, t_max] of one slot. Its buckets count from the slot's bucket `base`, a multiple of
+ * 2^(wm_bits - 1), in the fewest bits that reach t_max: one bit more than the file's own length needs, at worst, wherever in
+ * the slot it lies (counting from the slot's start took 15 bits for January 2010 of the NYC taxis instead of 11). The multiple keeps
+ * histograms over many files exact: a bin never begins between two halves of an index level. -1: not all in `slot`. */
+int gpt2_slot_wm_params(int64_t anchor, uint32_t step, int64_t slot, int64_t t_min, int64_t t_max, struct wm_params *out);
+
+/* Tags an active timed writer to emit GPT2_FLAG_EPOCH_SLOT metadata in header bytes 380..403 (and GPT2_FLAG_LOCAL_WM_BASE
+ * if its time index doesn't start with the slot). */
 void gpt2_writer_set_epoch_slot(struct gpt2_writer *w, int64_t grid_anchor, int64_t slot_index, int64_t t_data_min);
 
 /* Pushes one sorted Z-order code (must be nondecreasing). Buffers 4,096 codes per FOR-64 superblock. */
@@ -112,6 +121,7 @@ enum tilefile_status gpt2_open_buf(const unsigned char *data, size_t size, struc
 void gpt2_close(struct gpt2_file *g);
 
 uint64_t gpt2_block_count(const struct gpt2_file *g);
+uint64_t gpt2_block_first_key(const struct gpt2_file *g, uint64_t block); /* from memory; block < gpt2_block_count(g) */
 uint64_t gpt2_pyr_count(const struct gpt2_file *g);
 uint64_t gpt2_pyr_thresh(const struct gpt2_file *g);
 uint64_t gpt2_dataset_id(const struct gpt2_file *g);

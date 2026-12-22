@@ -1349,8 +1349,13 @@ static void add_dataset_view(struct text *t, const char *id, const struct tilefi
         }
         add(t,
             ",\"storage\":{\"bytes\":%" PRIu64 ",\"superblocks\":%" PRIu64 ",\"pyramid_tiles\":%" PRIu64
-            ",\"segments\":%" PRIu32 ",\"generation\":%" PRIu64 "}",
+            ",\"segments\":%" PRIu32 ",\"generation\":%" PRIu64,
             man->total_bytes, sbs, pyrs, man->seg_count, man->generation);
+        uint32_t covered = 0u;
+        const struct manifest_seg *rollup = manifest_rollup(man, &covered);
+        if (rollup != NULL)
+            add(t, ",\"rollup_segments\":%" PRIu32 ",\"rollup_bytes\":%" PRIu64, covered, rollup->file_size);
+        add(t, "}");
     } else if (tf->format == TILEFILE_FORMAT_V2) {
         add(t, ",\"storage\":{\"bytes\":%" PRIu64 ",\"superblocks\":%" PRIu64 ",\"pyramid_tiles\":%" PRIu64 "}",
             tf->size, tilefile_superblocks(tf), tilefile_pyramid_tiles(tf));
@@ -2021,7 +2026,7 @@ struct dsview {
     uint32_t purge_count;
     int purge_overflow;
     struct tilefile_stat_snap man_last_stat;
-    struct tilefile_stat_snap seg_last_stats[MANIFEST_MAX_SEGMENTS];
+    struct tilefile_stat_snap seg_last_stats[MANIFEST_MAX_FILES];
     struct dsview *retire_next;
 };
 
@@ -2072,11 +2077,11 @@ static struct dsview *dsview_create(const char *ds_id, struct manifest *man, str
     v->man = man;
     v->cache = cache;
     v->owns_man = owns_man;
-    v->fd_count = owns_man ? (1u + man->seg_count) : 0u;
+    v->fd_count = owns_man ? (1u + man->file_count) : 0u;
     v->fp1 = man->fp1;
     v->fp2 = man->fp2;
     v->man_last_stat = man->manifest_stat;
-    for (uint32_t i = 0u; i < man->seg_count && i < MANIFEST_MAX_SEGMENTS; i++)
+    for (uint32_t i = 0u; i < man->file_count; i++)
         v->seg_last_stats[i] = man->segs[i].tf.open_stat;
     server_dataset_vtag(v->fp1, v->fp2, render_fp1, render_fp2, v->v_tag);
     struct text t = {NULL, 0, 0, 0};
@@ -2165,8 +2170,8 @@ static const char *export_recheck_file(const struct route *r, const struct manif
     }
     if (man != NULL) {
         struct tilefile_stat_snap man_snap = man->manifest_stat;
-        struct tilefile_stat_snap seg_snaps[MANIFEST_MAX_SEGMENTS];
-        for (uint32_t i = 0u; i < man->seg_count && i < MANIFEST_MAX_SEGMENTS; i++)
+        struct tilefile_stat_snap seg_snaps[MANIFEST_MAX_FILES];
+        for (uint32_t i = 0u; i < man->file_count; i++)
             seg_snaps[i] = man->segs[i].tf.open_stat;
         enum tilefile_stat_cmp sc = manifest_check_stat_all(man, &man_snap, seg_snaps);
         if (sc == TILEFILE_STAT_MUTATED)
@@ -4331,7 +4336,7 @@ static void reactor_try_queue_reload(struct server_ctx *s, size_t ds_idx)
         ds->reload_again = 1;
         return;
     }
-    uint64_t fd_need = 1u + (uint64_t)MANIFEST_MAX_SEGMENTS;
+    uint64_t fd_need = 1u + (uint64_t)MANIFEST_MAX_FILES;
     if (s->fd_manifest_budget > 0u &&
         atomic_load_explicit(&s->live_view_fds, memory_order_acquire) + s->reload_reserved_fds + fd_need >
             s->fd_manifest_budget)
@@ -4368,13 +4373,10 @@ static void reactor_check_retained_view(struct server_ctx *s, struct dsview *v, 
     if (sc == TILEFILE_STAT_MUTATED) {
         atomic_store_explicit(&v->mutated_latch, 1, memory_order_release);
         manifest_set_bypass_cache(v->man, 1);
-        uint64_t ids[MANIFEST_MAX_SEGMENTS];
-        uint32_t n = 0u;
-        for (uint32_t i = 0u; i < v->man->seg_count && i < MANIFEST_MAX_SEGMENTS; i++)
-            ids[n++] = tilefile_dataset_id(&v->man->segs[i].tf);
-        reactor_queue_view_purge(v, ids, n);
+        uint64_t ids[MANIFEST_MAX_FILES];
+        reactor_queue_view_purge(v, ids, manifest_cache_ids(v->man, ids));
     } else if (sc == TILEFILE_STAT_CTIME_ONLY) {
-        uint64_t old_ids[MANIFEST_MAX_SEGMENTS];
+        uint64_t old_ids[MANIFEST_MAX_FILES];
         uint32_t old_n = 0u;
         manifest_rotate_cache_epoch(v->man, old_ids, &old_n);
         reactor_queue_view_purge(v, old_ids, old_n);
@@ -4397,16 +4399,13 @@ static void reactor_check_dataset_stat(struct server_ctx *s, size_t ds_idx)
                 atomic_store_explicit(&ds->view->mutated_latch, 1, memory_order_release);
                 ds->gen++;
                 manifest_set_bypass_cache(ds->view->man, 1);
-                uint64_t ids[MANIFEST_MAX_SEGMENTS];
-                uint32_t n = 0u;
-                for (uint32_t i = 0u; i < ds->view->man->seg_count && i < MANIFEST_MAX_SEGMENTS; i++)
-                    ids[n++] = tilefile_dataset_id(&ds->view->man->segs[i].tf);
-                reactor_queue_view_purge(ds->view, ids, n);
+                uint64_t ids[MANIFEST_MAX_FILES];
+                reactor_queue_view_purge(ds->view, ids, manifest_cache_ids(ds->view->man, ids));
             }
         } else if (sc == TILEFILE_STAT_CTIME_ONLY) {
             ds->gen++;
             ds->ctime_gen = ds->gen;
-            uint64_t old_ids[MANIFEST_MAX_SEGMENTS];
+            uint64_t old_ids[MANIFEST_MAX_FILES];
             uint32_t old_n = 0u;
             manifest_rotate_cache_epoch(ds->view->man, old_ids, &old_n);
             reactor_queue_view_purge(ds->view, old_ids, old_n);
@@ -5987,7 +5986,7 @@ int server_run_opts(const char *host, unsigned port, unsigned timeout, const str
         }
         struct reload_done rdone;
         while (s.has_manifests && reload_queue_pop_done(&s.reload_q, &rdone)) {
-            uint64_t fd_rel = 1u + (uint64_t)MANIFEST_MAX_SEGMENTS;
+            uint64_t fd_rel = 1u + (uint64_t)MANIFEST_MAX_FILES;
             if (s.reload_reserved_fds >= fd_rel)
                 s.reload_reserved_fds -= fd_rel;
             else
@@ -6092,11 +6091,8 @@ int server_run_opts(const char *host, unsigned port, unsigned timeout, const str
                     if (ret->view != NULL) {
                         atomic_store_explicit(&ret->view->corrupt_latch, 1, memory_order_release);
                         manifest_set_bypass_cache(ret->view->man, 1);
-                        uint64_t ids[MANIFEST_MAX_SEGMENTS];
-                        uint32_t n = 0u;
-                        for (uint32_t j = 0u; j < ret->view->man->seg_count && j < MANIFEST_MAX_SEGMENTS; j++)
-                            ids[n++] = tilefile_dataset_id(&ret->view->man->segs[j].tf);
-                        reactor_queue_view_purge(ret->view, ids, n);
+                        uint64_t ids[MANIFEST_MAX_FILES];
+                        reactor_queue_view_purge(ret->view, ids, manifest_cache_ids(ret->view->man, ids));
                     }
                     if (ret->view == ds->view && !ds->corrupt) {
                         ds->corrupt = 1;

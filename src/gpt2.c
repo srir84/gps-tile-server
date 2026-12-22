@@ -236,6 +236,32 @@ int gpt2_compute_epoch_slot(int64_t anchor, uint32_t step, int64_t ts, int64_t *
     return 0;
 }
 
+int gpt2_slot_wm_params(int64_t anchor, uint32_t step, int64_t slot, int64_t t_min, int64_t t_max, struct wm_params *out)
+{
+    int64_t ep = 0;
+    if (gpt2_slot_epoch(anchor, step, slot, &ep) != 0 || t_min < ep || t_max < t_min || t_max > IMPORT_TIME_MAX)
+        return -1;
+    uint64_t lo = ((uint64_t)t_min - (uint64_t)ep) / step, hi = ((uint64_t)t_max - (uint64_t)ep) / step;
+    if (hi > 65535u)
+        return -1;
+    uint32_t bits = 1u;
+    uint64_t base = lo;
+    while (((hi - base) >> bits) != 0u) {
+        bits++;
+        base = lo & ~((UINT64_C(1) << (bits - 1u)) - 1u);
+    }
+    ep = (int64_t)((uint64_t)ep + base * step);
+    *out = (struct wm_params){
+        .t_min = ep,
+        .t_max = t_max,
+        .t_epoch = ep,
+        .t_step = step,
+        .wm_bits = bits,
+        .max_bucket = (uint32_t)(hi - base),
+    };
+    return 0;
+}
+
 static void encode_gpt2_header(const struct build_header *h, const struct gpt2_hdr_meta *m,
                                unsigned char out[GPT2_HEADER_SIZE])
 {
@@ -306,9 +332,10 @@ static enum tilefile_status decode_gpt2_header(const unsigned char in[GPT2_HEADE
         return TILEFILE_CORRUPT;
 
     uint32_t flags = load_le32(in + 20);
-    if ((flags & ~(GPT2_FLAG_WM_TIME | GPT2_FLAG_EPOCH_SLOT)) != 0u)
+    if ((flags & ~(GPT2_FLAG_WM_TIME | GPT2_FLAG_EPOCH_SLOT | GPT2_FLAG_LOCAL_WM_BASE)) != 0u)
         return TILEFILE_BAD_HEADER;
-    if ((flags & GPT2_FLAG_EPOCH_SLOT) != 0u && (flags & GPT2_FLAG_WM_TIME) == 0u)
+    if (((flags & GPT2_FLAG_EPOCH_SLOT) != 0u && (flags & GPT2_FLAG_WM_TIME) == 0u) ||
+        ((flags & GPT2_FLAG_LOCAL_WM_BASE) != 0u && (flags & GPT2_FLAG_EPOCH_SLOT) == 0u))
         return TILEFILE_BAD_HEADER;
     size_t res_start = (flags & GPT2_FLAG_EPOCH_SLOT) != 0u ? 404u : 380u;
     for (size_t i = res_start; i < GPT2_HEADER_SIZE; i++) {
@@ -433,12 +460,13 @@ static enum tilefile_status decode_gpt2_header(const unsigned char in[GPT2_HEADE
             m->wm_off > m->file_size || m->wm_bytes != m->file_size - m->wm_off)
             return TILEFILE_CORRUPT;
         if ((flags & GPT2_FLAG_EPOCH_SLOT) != 0u) {
-            int64_t want_ep = 0;
-            if (gpt2_slot_epoch(m->grid_anchor, m->t_step, m->slot_index, &want_ep) != 0 ||
-                want_ep != (int64_t)m->t_epoch_bits)
+            int64_t slot_ep = 0, ep = (int64_t)m->t_epoch_bits;
+            int local = (flags & GPT2_FLAG_LOCAL_WM_BASE) != 0u;
+            if (gpt2_slot_epoch(m->grid_anchor, m->t_step, m->slot_index, &slot_ep) != 0 || ep < slot_ep ||
+                (ep != slot_ep) != local || ((uint64_t)ep - (uint64_t)slot_ep) % m->t_step != 0u)
                 return TILEFILE_BAD_HEADER;
-            if (m->t_data_min < want_ep || m->t_data_min > IMPORT_TIME_MAX ||
-                ((uint64_t)m->t_data_min - (uint64_t)want_ep) / m->t_step > 65535u)
+            if (m->t_data_min < ep || m->t_data_min > IMPORT_TIME_MAX ||
+                ((uint64_t)m->t_data_min - (uint64_t)slot_ep) / m->t_step > 65535u)
                 return TILEFILE_BAD_HEADER;
         }
     }
@@ -499,6 +527,7 @@ struct gpt2_writer {
     FILE *wm_spool;
     unsigned char *wm_spool_buf;
     size_t wm_spool_used;
+    uint64_t wm_spool_sum; /* of all buckets */
     int has_epoch_slot;
     int64_t grid_anchor;
     int64_t slot_index;
@@ -702,6 +731,7 @@ enum build_status gpt2_writer_push_timed(struct gpt2_writer *w, uint64_t code, u
             return BUILD_TEMP_ERROR;
         w->wm_spool_used = 0;
     }
+    w->wm_spool_sum += bucket;
     w->wm_spool_buf[w->wm_spool_used++] = (unsigned char)bucket;
     w->wm_spool_buf[w->wm_spool_used++] = (unsigned char)(bucket >> 8);
     return BUILD_OK;
@@ -1126,7 +1156,7 @@ enum build_status gpt2_writer_finish(struct gpt2_writer *w, const struct build_h
         uint64_t meta_used = gpt2_writer_meta_bytes_timed(w->total_points, w->pyr_thresh, w->wm_params.wm_bits);
         uint64_t wm_budget = w->wm_mem_budget > meta_used ? w->wm_mem_budget - meta_used : 0u;
         status = wm_write_section(w->out, w->wm_spool, w->total_points, &w->wm_params, &w->wm_tmp, wm_budget,
-                                  &wm_bytes, &wm_crc32);
+                                  &w->wm_spool_sum, &wm_bytes, &wm_crc32);
         int wm_errno = errno;
         sys_fclose(w->wm_spool);
         w->wm_spool = NULL;
@@ -1135,7 +1165,11 @@ enum build_status gpt2_writer_finish(struct gpt2_writer *w, const struct build_h
             goto done;
         }
         w->out_pos += wm_bytes;
-        hdr_flags = GPT2_FLAG_WM_TIME | (w->has_epoch_slot ? GPT2_FLAG_EPOCH_SLOT : 0u);
+        int64_t slot_ep = w->wm_params.t_epoch;
+        if (w->has_epoch_slot)
+            (void)gpt2_slot_epoch(w->grid_anchor, w->wm_params.t_step, w->slot_index, &slot_ep);
+        hdr_flags = GPT2_FLAG_WM_TIME | (w->has_epoch_slot ? GPT2_FLAG_EPOCH_SLOT : 0u) |
+                    (slot_ep != w->wm_params.t_epoch ? GPT2_FLAG_LOCAL_WM_BASE : 0u);
         t_epoch_bits = (uint64_t)w->wm_params.t_epoch;
         t_step = w->wm_params.t_step;
         wm_bits = w->wm_params.wm_bits;
@@ -2101,8 +2135,12 @@ static enum tilefile_status gpt2_open_common(int fd, const unsigned char *buf, u
                          meta.t_step, meta.wm_bits, meta.wm_crc32, &g->wm);
             if (st == TILEFILE_OK && (meta.flags & GPT2_FLAG_EPOCH_SLOT) != 0u) {
                 const struct wm_params *wp = wm_get_params(g->wm);
-                if (wp == NULL || meta.t_data_min > wp->t_max) {
-                    st = TILEFILE_CORRUPT;
+                struct wm_params want;
+                if (wp == NULL || meta.t_data_min > wp->t_max ||
+                    ((meta.flags & GPT2_FLAG_LOCAL_WM_BASE) != 0u &&
+                     (gpt2_slot_wm_params(meta.grid_anchor, meta.t_step, meta.slot_index, meta.t_data_min, wp->t_max, &want) != 0 ||
+                      want.t_epoch != wp->t_epoch || want.wm_bits != wp->wm_bits))) {
+                    st = TILEFILE_CORRUPT; /* a time index that starts anywhere else would break histograms */
                 } else {
                     /* Verify claimed min_bucket via 2 O(log U) WM rank queries so tampered t_data_min
                      * can never silently prune real earlier points during serving or WASM queries. */
@@ -2193,6 +2231,11 @@ void gpt2_close(struct gpt2_file *g)
     free(g->pidx_verified);
     free(g->pidx_cuts_verified);
     free(g);
+}
+
+uint64_t gpt2_block_first_key(const struct gpt2_file *g, uint64_t block)
+{
+    return g->first_keys[block];
 }
 
 uint64_t gpt2_block_count(const struct gpt2_file *g)
@@ -2312,6 +2355,7 @@ int gpt2_epoch_slot_info(const struct gpt2_file *g, struct gpt2_epoch_slot *out)
         out->has_slot = 1;
         out->grid_anchor = g->grid_anchor;
         out->slot_index = g->slot_index;
+        (void)gpt2_slot_epoch(g->grid_anchor, p->t_step, g->slot_index, &out->t_epoch); /* checked when opened */
         out->t_data_min = g->t_data_min;
         out->t_data_min_q = (int64_t)((uint64_t)p->t_epoch + min_bkt * (uint64_t)p->t_step);
         out->t_data_max_q = wm_time_max(p);

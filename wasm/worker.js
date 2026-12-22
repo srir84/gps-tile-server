@@ -203,7 +203,7 @@ async function openManifestFiles(manifestFile, companionFiles) {
   } finally {
     mod._gpsw_free(manPtr);
   }
-  if (!Array.isArray(names) || names.length === 0 || names.length > 64) {
+  if (!Array.isArray(names) || names.length === 0 || names.length > 65) {
     throw new Error("manifest contains invalid segment list");
   }
   const byName = new Map();

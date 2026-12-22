@@ -640,6 +640,107 @@
       "error_match": "min_bucket"
     },
     {
+      "name": "gpt2_local_base_ok",
+      "file": "gpt2_local_base_ok.gpt2",
+      "kind": "gpt2",
+      "expect": "ok",
+      "format": "gpt2",
+      "count": 10,
+      "pidx_count": 0
+    },
+    {
+      "name": "gpt2_epoch_slot_from_start_ok",
+      "file": "gpt2_epoch_slot_from_start_ok.gpt2",
+      "kind": "gpt2",
+      "expect": "ok",
+      "format": "gpt2",
+      "count": 10,
+      "pidx_count": 0
+    },
+    {
+      "name": "gpt2_local_base_unknown_flag_bit3",
+      "file": "gpt2_local_base_unknown_flag_bit3.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "unknown .gpt2 flag bits"
+    },
+    {
+      "name": "gpt2_local_base_without_slot",
+      "file": "gpt2_local_base_without_slot.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "unknown .gpt2 flag combination: LOCAL_WM_BASE"
+    },
+    {
+      "name": "gpt2_local_base_not_marked",
+      "file": "gpt2_local_base_not_marked.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "disagrees with grid_anchor"
+    },
+    {
+      "name": "gpt2_local_base_is_slot_start",
+      "file": "gpt2_local_base_is_slot_start.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "isn't a later bucket"
+    },
+    {
+      "name": "gpt2_local_base_between_buckets",
+      "file": "gpt2_local_base_between_buckets.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "isn't a later bucket"
+    },
+    {
+      "name": "gpt2_local_base_not_a_multiple",
+      "file": "gpt2_local_base_not_a_multiple.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "isn't the one for buckets"
+    },
+    {
+      "name": "gpt2_local_base_too_many_bits",
+      "file": "gpt2_local_base_too_many_bits.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "isn't the one for buckets"
+    },
+    {
+      "name": "gpt2_local_base_one_bit_too_early",
+      "file": "gpt2_local_base_one_bit_too_early.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "isn't the one for buckets"
+    },
+    {
+      "name": "gpt2_times_out_of_order",
+      "file": "gpt2_times_out_of_order.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "out of time order"
+    },
+    {
+      "name": "gpt2_local_base_past_the_slot",
+      "file": "gpt2_local_base_past_the_slot.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "outside the epoch slot"
+    },
+    {
+      "name": "manifest_1seg_notes",
+      "file": "manifest_1seg_notes.gpsm",
+      "kind": "manifest",
+      "expect": "ok",
+      "format": "manifest",
+      "count": 10,
+      "generation": 1,
+      "seg_count": 1,
+      "grid_anchor": 1700000000,
+      "grid_step": 60,
+      "has_notes": 1
+    },
+    {
       "name": "manifest_1seg",
       "file": "manifest_1seg.gpsm",
       "kind": "manifest",
@@ -662,6 +763,65 @@
       "seg_count": 2,
       "grid_anchor": 1700000000,
       "grid_step": 60
+    },
+    {
+      "name": "manifest_2seg_local_base",
+      "file": "manifest_2seg_local_base.gpsm",
+      "kind": "manifest",
+      "expect": "ok",
+      "format": "manifest",
+      "count": 18,
+      "generation": 1,
+      "seg_count": 2,
+      "grid_anchor": 1700000000,
+      "grid_step": 60
+    },
+    {
+      "name": "manifest_2seg_rollup",
+      "file": "manifest_2seg_rollup.gpsm",
+      "kind": "manifest",
+      "expect": "ok",
+      "format": "manifest",
+      "count": 15,
+      "generation": 2,
+      "seg_count": 2,
+      "rollup_covers": 3
+    },
+    {
+      "name": "manifest_3seg_rollup_of_two",
+      "file": "manifest_3seg_rollup_of_two.gpsm",
+      "kind": "manifest",
+      "expect": "ok",
+      "format": "manifest",
+      "count": 23,
+      "generation": 3,
+      "seg_count": 3,
+      "rollup_covers": 5
+    },
+    {
+      "name": "manifest_3seg_rollup_notes",
+      "file": "manifest_3seg_rollup_notes.gpsm",
+      "kind": "manifest",
+      "expect": "ok",
+      "format": "manifest",
+      "count": 23,
+      "generation": 3,
+      "seg_count": 3,
+      "rollup_covers": 5,
+      "has_notes": 1
+    },
+    {
+      "name": "manifest_2seg_notes_many_places",
+      "file": "manifest_2seg_notes_many_places.gpsm",
+      "kind": "manifest",
+      "expect": "ok",
+      "format": "manifest",
+      "count": 210,
+      "generation": 1,
+      "seg_count": 2,
+      "grid_anchor": 1700000000,
+      "grid_step": 60,
+      "has_notes": 1
     },
     {
       "name": "manifest_n01_short",
@@ -823,6 +983,181 @@
       "kind": "manifest",
       "expect": "err",
       "error_match": "filename padding"
+    },
+    {
+      "name": "manifest_n24_rollup_missing",
+      "file": "manifest_n24_rollup_missing.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "length"
+    },
+    {
+      "name": "manifest_n25_rollup_of_one",
+      "file": "manifest_n25_rollup_of_one.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "fewer than two"
+    },
+    {
+      "name": "manifest_n26_rollup_of_none",
+      "file": "manifest_n26_rollup_of_none.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "fewer than two"
+    },
+    {
+      "name": "manifest_n27_rollup_of_a_third",
+      "file": "manifest_n27_rollup_of_a_third.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "don't exist"
+    },
+    {
+      "name": "manifest_n28_rollup_count",
+      "file": "manifest_n28_rollup_count.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "sum of its segments"
+    },
+    {
+      "name": "manifest_n29_rollup_reserved",
+      "file": "manifest_n29_rollup_reserved.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "reserved"
+    },
+    {
+      "name": "manifest_n30_rollup_size",
+      "file": "manifest_n30_rollup_size.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "file_size"
+    },
+    {
+      "name": "manifest_n31_rollup_unsafe_name",
+      "file": "manifest_n31_rollup_unsafe_name.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "unsafe filename"
+    },
+    {
+      "name": "manifest_n32_rollup_named_as_segment",
+      "file": "manifest_n32_rollup_named_as_segment.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "segment's filename"
+    },
+    {
+      "name": "manifest_n33_notes_crc",
+      "file": "manifest_n33_notes_crc.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "notes CRC-32"
+    },
+    {
+      "name": "manifest_n34_notes_missing",
+      "file": "manifest_n34_notes_missing.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "length"
+    },
+    {
+      "name": "manifest_n35_notes_reserved",
+      "file": "manifest_n35_notes_reserved.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "reserved"
+    },
+    {
+      "name": "manifest_n36_notes_pixels_out_of_order",
+      "file": "manifest_n36_notes_pixels_out_of_order.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "out of order"
+    },
+    {
+      "name": "manifest_n37_notes_pixel_outside",
+      "file": "manifest_n37_notes_pixel_outside.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "outside the world"
+    },
+    {
+      "name": "manifest_n38_notes_gap",
+      "file": "manifest_n38_notes_gap.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "gap"
+    },
+    {
+      "name": "manifest_n39_notes_too_many_points",
+      "file": "manifest_n39_notes_too_many_points.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "more points"
+    },
+    {
+      "name": "manifest_n40_notes_peak",
+      "file": "manifest_n40_notes_peak.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "max_pixel_count"
+    },
+    {
+      "name": "manifest_n41_notes_rest",
+      "file": "manifest_n41_notes_rest.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "could be the densest"
+    },
+    {
+      "name": "manifest_n42_notes_edge_outside",
+      "file": "manifest_n42_notes_edge_outside.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "outside the world"
+    },
+    {
+      "name": "manifest_n43_notes_edge_elsewhere",
+      "file": "manifest_n43_notes_edge_elsewhere.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "isn't in a noted bucket"
+    },
+    {
+      "name": "manifest_n44_notes_edge_wrong",
+      "file": "manifest_n44_notes_edge_wrong.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "disagrees with view_box"
+    },
+    {
+      "name": "manifest_n45_notes_pixel_not_inside",
+      "file": "manifest_n45_notes_pixel_not_inside.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "around them"
+    },
+    {
+      "name": "manifest_n46_notes_points_left_over",
+      "file": "manifest_n46_notes_points_left_over.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "aren't in a noted pixel"
+    },
+    {
+      "name": "manifest_n47_notes_rest_too_large",
+      "file": "manifest_n47_notes_rest_too_large.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "aren't in a noted pixel"
+    },
+    {
+      "name": "manifest_n48_notes_edges_disagree",
+      "file": "manifest_n48_notes_edges_disagree.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "differently"
     }
   ]
 }

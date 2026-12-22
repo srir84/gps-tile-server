@@ -518,6 +518,47 @@ static void verify_catches_crc_repaired_semantic_forgeries(void)
     free(ts);
 }
 
+/* Points at one place must be in time order. The order is broken here at the start of the run, inside a block, on both
+ * sides of a block's edge and of a batch's edge (15 blocks are read together), and at the run's end. */
+static void verify_finds_equal_codes_out_of_time_order(void)
+{
+    enum { N = 70000, FIRST = 700, LAST = 69500 }; /* the run of equal codes: points FIRST to LAST */
+    uint64_t *codes = malloc(N * sizeof *codes);
+    int64_t *ts = malloc(N * sizeof *ts);
+    CHECK(codes != NULL && ts != NULL);
+    static const unsigned at[] = {FIRST + 1u, 2000u, 4095u, 4096u, 4097u, 61439u, 61440u, 61441u, LAST};
+    for (size_t k = 0u; k < sizeof at / sizeof at[0]; k++) {
+        /* Time bucket 0 before point at[k] and 1 from there on, so that two swapped bits break the order. */
+        for (unsigned i = 0u; i < N; i++) {
+            codes[i] = i < FIRST ? i : i <= LAST ? 5000u : i;
+            ts[i] = INT64_C(1700000000) + (i < at[k] ? 0 : 10);
+        }
+        size_t size = 0u;
+        unsigned char *f = build_mem_file(codes, ts, N, BUILD_FORMAT_V2, 4096u, 10u, &size);
+        CHECK(f != NULL);
+        struct verify_result r;
+        struct tilefile_explain ex;
+        tilefile_explain_reset();
+        CHECK(tilefile_verify_buf(f, size, &r) == VERIFY_OK);
+        tilefile_explain_get(&ex);
+        CHECK(ex.chunk_reads < 100u); /* not a read for each of the 68,801 points */
+        const uint64_t line = le64(f + 344) + WM_HEADER_SIZE + (at[k] / WM_LINE_BITS) * WM_LINE_BYTES + 8u;
+        const unsigned bit = at[k] % WM_LINE_BITS;
+        CHECK(bit > 0u); /* both bits in one line: its count of ones stays */
+        CHECK((f[line + bit / 8u] >> (bit % 8u) & 1u) == 1u && (f[line + (bit - 1u) / 8u] >> ((bit - 1u) % 8u) & 1u) == 0u);
+        f[line + bit / 8u] ^= (unsigned char)(1u << (bit % 8u));
+        f[line + (bit - 1u) / 8u] ^= (unsigned char)(1u << ((bit - 1u) % 8u));
+        repair_all_v2_crcs(f, size);
+        CHECK(tilefile_verify_buf(f, size, &r) == VERIFY_CORRUPT);
+        char want[32];
+        snprintf(want, sizeof want, "at index %u", at[k]);
+        CHECK(strcmp(r.section, "wm_chunk") == 0 && strstr(r.message, want) != NULL);
+        free(f);
+    }
+    free(codes);
+    free(ts);
+}
+
 static void verify_v1_order_stats_and_legacy_1pct_view_box(void)
 {
     /* 100 points: 3 outliers at each end so 1% trim (cut=1) != 5% trim (cut=5)! */
@@ -599,6 +640,9 @@ const struct check_case verify_cases[] = {
     {"verify_catches_crc_repaired_semantic_forgeries",
      "tilefile_verify_buf accepting CRC-repaired +1/-1 pyramid pixel swaps, bogus WM max_bucket extrema, buckets > max_bucket, or forged header max_pixel_count (step 29)",
      verify_catches_crc_repaired_semantic_forgeries},
+    {"verify_finds_equal_codes_out_of_time_order",
+     "verify missing points of one place that aren't in time order (at a block's edge above all), or looking up each such point on its own, which takes minutes for a file of parked cars (step 41)",
+     verify_finds_equal_codes_out_of_time_order},
     {"verify_v1_order_stats_and_legacy_1pct_view_box",
      "v1 verify missing unsorted points, forged stats, or breaking Step 11 legacy 1% view_box compatibility (step 29)",
      verify_v1_order_stats_and_legacy_1pct_view_box},

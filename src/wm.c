@@ -590,7 +590,7 @@ static int rewind_truncate(FILE *f)
 }
 
 enum build_status wm_write_section(FILE *out, FILE *spool, uint64_t n, const struct wm_params *p,
-                                   const struct wm_tmp_factory *tmp, uint64_t mem_budget,
+                                   const struct wm_tmp_factory *tmp, uint64_t mem_budget, const uint64_t *sum,
                                    uint64_t *wm_bytes_out, uint32_t *wm_crc32_out)
 {
     uint64_t lpl = 0, cpl = 0, crc_off = 0, ones_off = 0, total_bytes = 0;
@@ -658,7 +658,7 @@ enum build_status wm_write_section(FILE *out, FILE *spool, uint64_t n, const str
 
     if (use_ram) {
         /* Load spool (LE uint16_t) once into ram_a. */
-        uint64_t loaded = 0;
+        uint64_t loaded = 0, seen = 0;
         while (loaded < n) {
             uint64_t rem = n - loaded;
             size_t take = rem > (WM_STAGE_SIZE / 2u) ? (WM_STAGE_SIZE / 2u) : (size_t)rem;
@@ -668,9 +668,16 @@ enum build_status wm_write_section(FILE *out, FILE *spool, uint64_t n, const str
                 status = BUILD_TEMP_ERROR;
                 goto cleanup;
             }
-            for (size_t i = 0; i < take; i++)
+            for (size_t i = 0; i < take; i++) {
                 ram_a[loaded + i] = load_le16(stage + 2u * i);
+                seen += ram_a[loaded + i];
+            }
             loaded += (uint64_t)take;
+        }
+        if (sum != NULL && seen != *sum) {
+            saved_err = EIO;
+            status = BUILD_TEMP_ERROR;
+            goto cleanup;
         }
 
         uint16_t *cur = ram_a;
@@ -757,6 +764,7 @@ enum build_status wm_write_section(FILE *out, FILE *spool, uint64_t n, const str
             unsigned shift = p->wm_bits - 1u - d;
             int need_part = d + 1u < p->wm_bits;
             size_t u0 = 0, u1 = 0;
+            uint64_t seen = 0;
             emitter_reset_level(&em, chunk_crcs + (size_t)d * (size_t)cpl,
                                 chunk_ones + (size_t)d * (size_t)cpl);
 
@@ -794,6 +802,7 @@ enum build_status wm_write_section(FILE *out, FILE *spool, uint64_t n, const str
                     for (size_t i = 0; i < take; i++) {
                         uint16_t v = load_le16(rbuf + 2u * i);
                         unsigned bit = ((unsigned)v >> shift) & 1u;
+                        seen += v;
                         if (emitter_push_bit(&em, bit) != 0) {
                             saved_err = errno != 0 ? errno : EIO;
                             status = BUILD_WRITE_ERROR;
@@ -822,6 +831,11 @@ enum build_status wm_write_section(FILE *out, FILE *spool, uint64_t n, const str
             }
             if (status != BUILD_OK)
                 break;
+            if (sum != NULL && seen != *sum) { /* each level reads the same values, in another order */
+                saved_err = EIO;
+                status = BUILD_TEMP_ERROR;
+                break;
+            }
             if (emitter_finish_level(&em) != 0) {
                 saved_err = errno != 0 ? errno : EIO;
                 status = BUILD_WRITE_ERROR;
@@ -3135,8 +3149,8 @@ int wm_range_count_total(struct wm_cursor *c, const struct wm_interval *iv, size
 #define WM_HIST_NODE_CAP 16384u
 #endif
 
-int wm_histogram_many(struct wm_cursor *c, const struct wm_interval *iv, size_t k, uint32_t depth,
-                      uint64_t *counts)
+int wm_histogram_window(struct wm_cursor *c, const struct wm_interval *iv, size_t k, uint32_t depth, uint32_t first,
+                        uint32_t n, uint64_t *counts)
 {
     if (c != NULL) {
         c->err = WM_OK;
@@ -3150,11 +3164,10 @@ int wm_histogram_many(struct wm_cursor *c, const struct wm_interval *iv, size_t 
 
     const struct wm_index *wm = c->wm;
     const unsigned wm_bits = wm->params.wm_bits;
-    if (depth == 0u || depth > 8u || depth > wm_bits) {
+    if (depth == 0u || depth > wm_bits || n == 0u || n > 256u || first > (UINT32_C(1) << depth) - n) {
         wm_set_err(c, WM_E_ARG, 0);
         return -1;
     }
-    const size_t nbins = (size_t)1u << depth;
 
     uint64_t total_input = 0u;
     for (size_t i = 0u; i < k; i++) {
@@ -3165,15 +3178,17 @@ int wm_histogram_many(struct wm_cursor *c, const struct wm_interval *iv, size_t 
         total_input += iv[i].b - iv[i].a;
     }
     if (k == 0u || total_input == 0u) {
-        memset(counts, 0, nbins * sizeof *counts);
+        memset(counts, 0, n * sizeof *counts);
         return 0;
     }
     tilefile_explain_inc_intervals((uint64_t)k);
 
     uint64_t local_counts[256];
-    memset(local_counts, 0, nbins * sizeof local_counts[0]);
+    memset(local_counts, 0, n * sizeof local_counts[0]);
 
-    const size_t max_split = (size_t)1u << (depth - 1u);
+    /* Points of one interval are in at most this many nodes of any level above the last: n prefixes have n/2 + 1 parents. */
+    const size_t all_split = (size_t)1u << (depth - 1u), win_split = (size_t)n / 2u + 1u;
+    const size_t max_split = all_split < win_split ? all_split : win_split;
     const size_t slice_cap = (size_t)WM_HIST_NODE_CAP > 0u ? (size_t)WM_HIST_NODE_CAP : 1u;
 
     size_t pos = 0u;
@@ -3263,8 +3278,16 @@ int wm_histogram_many(struct wm_cursor *c, const struct wm_interval *iv, size_t 
                 uint32_t p = cur_pref[i];
 
                 if (last) {
-                    local_counts[(p << 1) | 0u] += len0;
-                    local_counts[(p << 1) | 1u] += len1;
+                    const uint32_t leaf0 = (p << 1) - first, leaf1 = leaf0 + 1u; /* before `first`: wraps to a large number */
+                    if ((len0 > 0u && leaf0 >= n) || (len1 > 0u && leaf1 >= n)) {
+                        tilefile_record_error("wm", "histogram point outside the file's first and last bucket", a, 1, 0);
+                        wm_set_err(c, WM_E_CORRUPT, 0);
+                        return -1;
+                    }
+                    if (len0 > 0u)
+                        local_counts[leaf0] += len0;
+                    if (len1 > 0u)
+                        local_counts[leaf1] += len1;
                 } else {
                     if (len0 > 0u) {
                         uint32_t np0 = (p << 1) | 0u;
@@ -3327,13 +3350,13 @@ int wm_histogram_many(struct wm_cursor *c, const struct wm_interval *iv, size_t 
     }
 
     uint64_t sum = 0u;
-    for (size_t i = 0u; i < nbins; i++)
+    for (size_t i = 0u; i < n; i++)
         sum += local_counts[i];
     if (sum != total_input) {
         wm_set_err(c, WM_E_CORRUPT, 0);
         return -1;
     }
-    memcpy(counts, local_counts, nbins * sizeof *counts);
+    memcpy(counts, local_counts, n * sizeof *counts);
     return 0;
 }
 
@@ -3906,7 +3929,7 @@ int wm_extract(struct wm_cursor *c, uint64_t a, uint64_t b, uint16_t *out)
         c->err = WM_OK;
         c->sys_errno = 0;
     }
-    if (c == NULL || (b > a && out == NULL) || a > b || b > c->wm->n || b - a > WM_EXTRACT_MAX) {
+    if (c == NULL || (b > a && out == NULL) || a > b || b > c->wm->n || b - a > WM_EXTRACT_LIMIT) {
         if (c != NULL)
             wm_set_err(c, WM_E_ARG, 0);
         return -1;

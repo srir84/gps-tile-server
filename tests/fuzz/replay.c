@@ -93,7 +93,8 @@ static FILE *seed_open_tmp(void *ctx)
     return tmpfile();
 }
 
-static int write_gpt2_seed(const char *path, size_t n, int timed, uint64_t pyr_thresh, uint32_t step)
+/* slot_bucket > 0: a slot file whose first point is in that bucket of its slot. */
+static int write_gpt2_seed_slot(const char *path, size_t n, int timed, uint64_t pyr_thresh, uint32_t step, uint32_t slot_bucket)
 {
     FILE *in = tmpfile();
     FILE *runs = tmpfile();
@@ -140,6 +141,8 @@ static int write_gpt2_seed(const char *path, size_t n, int timed, uint64_t pyr_t
                                      .pyr_thresh = pyr_thresh,
                                      .time_step = step,
                                      .min_time_step_out = NULL,
+                                     .has_grid = slot_bucket > 0u,
+                                     .grid_anchor = INT64_C(1700000000) - (int64_t)slot_bucket * step,
                                      .open_tmp = seed_open_tmp};
     struct build_header hdr;
     size_t runs_used = 0u;
@@ -173,6 +176,11 @@ fail:
     return -1;
 }
 
+static int write_gpt2_seed(const char *path, size_t n, int timed, uint64_t pyr_thresh, uint32_t step)
+{
+    return write_gpt2_seed_slot(path, n, timed, pyr_thresh, step, 0u);
+}
+
 static int write_wm_seed(const char *path, size_t n, uint32_t max_bucket)
 {
     FILE *spool = tmpfile();
@@ -198,7 +206,7 @@ static int write_wm_seed(const char *path, size_t n, uint32_t max_bucket)
     struct wm_tmp_factory tf = {.open = seed_open_tmp, .ctx = NULL};
     uint64_t wm_bytes = 0u;
     uint32_t wm_crc = 0u;
-    if (wm_write_section(out, spool, (uint64_t)n, &p, &tf, 16u * 1024u * 1024u, &wm_bytes, &wm_crc) != BUILD_OK)
+    if (wm_write_section(out, spool, (uint64_t)n, &p, &tf, 16u * 1024u * 1024u, NULL, &wm_bytes, &wm_crc) != BUILD_OK)
         goto fail;
     if (fseeko(out, 0, SEEK_SET) != 0)
         goto fail;
@@ -272,7 +280,8 @@ static int gen_seeds(const char *root)
             return 1;
     }
 
-    /* 2. gpt2 seeds: empty, small untimed, small timed, multi-block pyramid+pad timed */
+    /* 2. gpt2 seeds: empty, small untimed, small timed, multi-block pyramid+pad timed, two slot files: the time index of
+     * the first counts from the slot's start, that of the second from inside it */
     snprintf(p, sizeof p, "%s/gpt2/seed_empty.bin", root);
     if (write_gpt2_seed(p, 0u, 0, 4096u, 60u) != 0)
         return 1;
@@ -284,6 +293,12 @@ static int gen_seeds(const char *root)
         return 1;
     snprintf(p, sizeof p, "%s/gpt2/seed_pyramid_timed.bin", root);
     if (write_gpt2_seed(p, 4500u, 1, 4096u, 60u) != 0)
+        return 1;
+    snprintf(p, sizeof p, "%s/gpt2/seed_slot_from_start.bin", root);
+    if (write_gpt2_seed_slot(p, 40u, 1, 4096u, 60u, 2u) != 0)
+        return 1;
+    snprintf(p, sizeof p, "%s/gpt2/seed_slot_from_inside.bin", root);
+    if (write_gpt2_seed_slot(p, 40u, 1, 4096u, 60u, 1001u) != 0)
         return 1;
 
     /* 3. wm seeds: 1-bit constant, 8-bit multi-line, 448-multiple sentinel, 16-bit */

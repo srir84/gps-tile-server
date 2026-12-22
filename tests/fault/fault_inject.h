@@ -28,8 +28,10 @@ enum fi_action {
     FI_ACT_EINTR,
     FI_ACT_SHORT,
     FI_ACT_EOF,
+    FI_ACT_FLIP, /* one bit of what is written changes, and nobody is told */
     FI_ACT_KILL_BEFORE,
-    FI_ACT_KILL_AFTER
+    FI_ACT_KILL_AFTER,
+    FI_ACT_TERM_AFTER /* SIGTERM, which a program may handle or hold back */
 };
 
 void fi_reset_all(void);
@@ -39,5 +41,7 @@ void fi_set_pread_hook(void (*fn)(uint64_t call_n, void *ctx), void *ctx);
 void fi_disarm(void);
 uint64_t fi_calls(enum fi_class cls);
 uint64_t fi_injected(enum fi_class cls);
+/* Manifests (*.gpsm) renamed into place while the folder's names, those of their segments among them, weren't synced. */
+uint64_t fi_unsafe_commits(void);
 
 #endif /* FAULT_INJECT_H */

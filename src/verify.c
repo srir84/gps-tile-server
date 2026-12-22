@@ -1,7 +1,8 @@
 /* verify.c: streaming O(1)-RAM integrity verifier for v1 .gpt and v2 .gpt2 files declared in
  * verify.h (DESIGN §12.9, step 29). Never calls mmap; verifies every CRC-32, canonical FOR-64
  * encoding, sorted order, header stats, lockstep 25-zoom pyramid blobs, zero alignment padding,
- * and Wavelet Matrix chunks + extrema in ~1.4 MiB fixed heap. */
+ * and Wavelet Matrix chunks + extrema in a small heap: ~1.4 MiB, or for a file with times ~5 MiB and 3 MiB more per billion
+ * points. */
 #define _POSIX_C_SOURCE 200809L /* open, fstat, pread with -std=c11 */
 
 #include "verify.h"
@@ -292,48 +293,53 @@ static int vr_stream_read_leb128(struct vr_stream *st, uint64_t *val_out, struct
     }
 }
 
-/* ---- Exact Header Stats Accumulator (matches src/build.c:320-376) ---- */
+/* ---- Exact Header Stats Accumulator (the same numbers as src/build.c's) ---- */
 
+/* Codes come in ascending order, so the points of one pixel follow each other at every zoom. Most neighbours share their
+ * pixel at most zooms: only pixels that end cost time. */
 struct vr_stats {
     struct build_header h;
-    uint64_t pixel[GEO_MAX_ZOOM + 1];
-    uint64_t same[GEO_MAX_ZOOM + 1];
+    uint64_t last;                    /* the code before */
+    uint64_t since[GEO_MAX_ZOOM + 1]; /* points before the pixel it is in */
     uint64_t *hist_x;
     uint64_t *hist_y;
 };
 
-static void vr_stats_point(struct vr_stats *s, uint64_t code)
+struct vr_zstate;
+static int vr_z_pixel(struct vr_zstate *zs, const struct vr_src *src, uint64_t code, uint64_t points,
+                      struct verify_result *r);
+
+/* Ends the last code's pixel at every zoom where the next code is in another one. `changed` holds the bits that differ
+ * between the two, `at` is how many points there have been, `zs` (or NULL) the pyramid's state per zoom. */
+static int vr_end_pixels(struct vr_stats *s, struct vr_zstate *const zs[GEO_MAX_ZOOM + 1], const struct vr_src *src,
+                         uint64_t changed, uint64_t at, struct verify_result *r)
 {
     struct build_header *h = &s->h;
+    const unsigned bit = 63u - (unsigned)__builtin_clzll(changed);
     uint32_t x = 0u, y = 0u;
-    geo_split(code, &x, &y);
+    geo_split(s->last, &x, &y);
     if (h->count == 0u) {
         h->min_x = h->max_x = x;
         h->min_y = h->max_y = y;
-    } else {
-        if (x < h->min_x)
-            h->min_x = x;
-        if (x > h->max_x)
-            h->max_x = x;
-        if (y < h->min_y)
-            h->min_y = y;
-        if (y > h->max_y)
-            h->max_y = y;
     }
-    s->hist_x[x >> 16]++;
-    s->hist_y[y >> 16]++;
-    for (unsigned z = 0u; z <= GEO_MAX_ZOOM; z++) {
-        uint64_t pix = code >> (48u - 2u * z);
-        if (h->count > 0u && pix == s->pixel[z]) {
-            s->same[z]++;
-        } else {
-            s->pixel[z] = pix;
-            s->same[z] = 1u;
+    h->count = at;
+    h->min_x = x < h->min_x ? x : h->min_x;
+    h->max_x = x > h->max_x ? x : h->max_x;
+    h->min_y = y < h->min_y ? y : h->min_y;
+    h->max_y = y > h->max_y ? y : h->max_y;
+    for (unsigned z = GEO_MAX_ZOOM + 1u; z-- > 0u && bit + 2u * z >= 48u;) {
+        const uint64_t points = at - s->since[z];
+        s->since[z] = at;
+        if (points > h->max_pixel_count[z])
+            h->max_pixel_count[z] = points;
+        if (z == 8u) { /* a pixel as wide and as high as a bucket */
+            s->hist_x[x >> 16] += points;
+            s->hist_y[y >> 16] += points;
         }
-        if (s->same[z] > h->max_pixel_count[z])
-            h->max_pixel_count[z] = s->same[z];
+        if (zs != NULL && vr_z_pixel(zs[z], src, s->last, points, r) != 0)
+            return -1;
     }
-    h->count++;
+    return 0;
 }
 
 static uint32_t vr_bucket_of_rank(const uint64_t *hist, uint64_t rank)
@@ -365,11 +371,6 @@ static void vr_compute_view(uint64_t count, const uint64_t *hx, const uint64_t *
 static int vr_check_header_stats(const struct build_header *want, const struct vr_stats *got, int allow_legacy_1pct,
                                  int *legacy_used_out, struct verify_result *r)
 {
-    if (got->h.count != want->count) {
-        vr_set_err(r, VERIFY_CORRUPT, "stats", 0, "point count mismatch (header=%" PRIu64 ", actual=%" PRIu64 ")",
-                   want->count, got->h.count);
-        return -1;
-    }
     if (got->h.min_x != want->min_x || got->h.min_y != want->min_y || got->h.max_x != want->max_x ||
         got->h.max_y != want->max_y) {
         vr_set_err(r, VERIFY_CORRUPT, "stats", 0, "bounds mismatch vs point data");
@@ -498,13 +499,17 @@ static enum verify_status verify_v1(const struct vr_src *src, const unsigned cha
                 goto done;
             }
             prev = code;
-            vr_stats_point(&stats, code);
+            if (stats.last != code && idx + i > 0u)
+                (void)vr_end_pixels(&stats, NULL, src, stats.last ^ code, idx + i, r);
+            stats.last = code;
         }
         pos += (uint64_t)bytes;
         idx += (uint64_t)take;
     }
-    if (r->status == VERIFY_OK)
+    if (r->status == VERIFY_OK) {
+        (void)vr_end_pixels(&stats, NULL, src, UINT64_MAX, count, r);
         (void)vr_check_header_stats(&hdr, &stats, 1, &r->legacy_1pct, r);
+    }
 
 done:
     free(stats.hist_x);
@@ -587,12 +592,16 @@ static int vr_parse_v2_header(const unsigned char in[GPT2_HEADER_SIZE], uint64_t
     }
 
     uint32_t flags = load_le32(in + 20);
-    if ((flags & ~(GPT2_FLAG_WM_TIME | GPT2_FLAG_EPOCH_SLOT)) != 0u) {
+    if ((flags & ~(GPT2_FLAG_WM_TIME | GPT2_FLAG_EPOCH_SLOT | GPT2_FLAG_LOCAL_WM_BASE)) != 0u) {
         vr_set_err(r, VERIFY_CORRUPT, "header", 0, "unknown header flags 0x%08" PRIx32 " (offset 20)", flags);
         return -1;
     }
     if ((flags & GPT2_FLAG_EPOCH_SLOT) != 0u && (flags & GPT2_FLAG_WM_TIME) == 0u) {
         vr_set_err(r, VERIFY_CORRUPT, "header", 0, "epoch-slot flag set without WM time flag (offset 20)");
+        return -1;
+    }
+    if ((flags & GPT2_FLAG_LOCAL_WM_BASE) != 0u && (flags & GPT2_FLAG_EPOCH_SLOT) == 0u) {
+        vr_set_err(r, VERIFY_CORRUPT, "header", 0, "local time base flag set without epoch-slot flag (offset 20)");
         return -1;
     }
     size_t res_start = (flags & GPT2_FLAG_EPOCH_SLOT) != 0u ? 404u : 380u;
@@ -743,11 +752,16 @@ static int vr_parse_v2_header(const unsigned char in[GPT2_HEADER_SIZE], uint64_t
             return -1;
         }
         if ((flags & GPT2_FLAG_EPOCH_SLOT) != 0u) {
-            int64_t want_ep = 0;
-            if (gpt2_slot_epoch(m->grid_anchor, m->t_step, m->slot_index, &want_ep) != 0 || want_ep != m->t_epoch ||
-                m->t_data_min < want_ep || m->t_data_min > IMPORT_TIME_MAX ||
-                ((uint64_t)m->t_data_min - (uint64_t)want_ep) / m->t_step > 65535u) {
+            int64_t slot_ep = 0;
+            if (gpt2_slot_epoch(m->grid_anchor, m->t_step, m->slot_index, &slot_ep) != 0 || m->t_epoch < slot_ep ||
+                m->t_data_min < m->t_epoch || m->t_data_min > IMPORT_TIME_MAX ||
+                ((uint64_t)m->t_data_min - (uint64_t)slot_ep) / m->t_step > 65535u) {
                 vr_set_err(r, VERIFY_CORRUPT, "header", 0, "invalid epoch-slot fields in header");
+                return -1;
+            }
+            uint64_t past = (uint64_t)m->t_epoch - (uint64_t)slot_ep;
+            if ((past != 0u) != ((flags & GPT2_FLAG_LOCAL_WM_BASE) != 0u) || past % m->t_step != 0u) {
+                vr_set_err(r, VERIFY_CORRUPT, "header", 0, "t_epoch disagrees with the epoch slot and the local time base flag");
                 return -1;
             }
         }
@@ -781,9 +795,6 @@ struct vr_zstate {
     uint64_t exp_pts;
     uint32_t exp_crc;
     uint32_t next_blob_cell;
-    int have_cell;
-    uint32_t cur_cell;
-    uint64_t cur_cell_cnt;
 };
 
 static int vr_z_load_next_pidx(struct vr_zstate *zs, struct verify_result *r)
@@ -805,12 +816,9 @@ static int vr_z_load_next_pidx(struct vr_zstate *zs, struct verify_result *r)
     return 0;
 }
 
-static int vr_z_flush_cell(struct vr_zstate *zs, struct verify_result *r)
+/* The next pixel with points must be the next one in the blob. */
+static int vr_z_cell(struct vr_zstate *zs, uint32_t cell, uint64_t cnt, struct verify_result *r)
 {
-    if (!zs->have_cell)
-        return 0;
-    uint32_t cell = zs->cur_cell;
-    uint64_t cnt = zs->cur_cell_cnt;
     if (cell > zs->next_blob_cell) {
         uint64_t tok = 0u;
         if (vr_stream_read_leb128(&zs->blob_st, &tok, r, "pyramid_blob", zs->exp_tk) != 0)
@@ -835,8 +843,6 @@ static int vr_z_flush_cell(struct vr_zstate *zs, struct verify_result *r)
         return -1;
     }
     zs->next_blob_cell = cell + 1u;
-    zs->have_cell = 0;
-    zs->cur_cell_cnt = 0u;
     return 0;
 }
 
@@ -845,8 +851,6 @@ static int vr_z_finish_tile(struct vr_zstate *zs, struct verify_result *r)
     if (!zs->have_tile)
         return 0;
     if (zs->in_pyr) {
-        if (vr_z_flush_cell(zs, r) != 0)
-            return -1;
         if (zs->next_blob_cell < GPT2_TILE_PIXELS) {
             uint64_t tok = 0u;
             if (vr_stream_read_leb128(&zs->blob_st, &tok, r, "pyramid_blob", zs->exp_tk) != 0)
@@ -892,10 +896,11 @@ static int vr_z_finish_tile(struct vr_zstate *zs, struct verify_result *r)
     return 0;
 }
 
-static int vr_z_push(struct vr_zstate *zs, const struct vr_src *src, uint64_t code, struct verify_result *r)
+/* All points of one pixel. */
+static int vr_z_pixel(struct vr_zstate *zs, const struct vr_src *src, uint64_t code, uint64_t points,
+                      struct verify_result *r)
 {
     uint64_t pref = zs->z == 0u ? 0u : (code >> (64u - 2u * zs->z));
-    uint32_t cell = (uint32_t)((code >> (48u - 2u * zs->z)) & 0xFFFFu);
     if (!zs->have_tile || pref != zs->cur_pref) {
         if (zs->have_tile && vr_z_finish_tile(zs, r) != 0)
             return -1;
@@ -914,34 +919,14 @@ static int vr_z_push(struct vr_zstate *zs, const struct vr_src *src, uint64_t co
             zs->exp_pts = zs->next_pts;
             zs->exp_crc = zs->next_crc;
             zs->next_blob_cell = 0u;
-            zs->have_cell = 0;
-            zs->cur_cell = 0u;
-            zs->cur_cell_cnt = 0u;
             vr_stream_init(&zs->blob_st, src, zs->next_off, zs->next_off + (uint64_t)zs->next_clen, zs->blob_buf,
                            VR_Z_BLOB_BYTES, 1);
         } else {
             zs->in_pyr = 0;
         }
     }
-    zs->cur_cnt++;
-    if (zs->in_pyr) {
-        if (zs->have_cell) {
-            if (cell == zs->cur_cell) {
-                zs->cur_cell_cnt++;
-            } else {
-                if (vr_z_flush_cell(zs, r) != 0)
-                    return -1;
-                zs->cur_cell = cell;
-                zs->cur_cell_cnt = 1u;
-                zs->have_cell = 1;
-            }
-        } else {
-            zs->cur_cell = cell;
-            zs->cur_cell_cnt = 1u;
-            zs->have_cell = 1;
-        }
-    }
-    return 0;
+    zs->cur_cnt += points;
+    return zs->in_pyr ? vr_z_cell(zs, (uint32_t)((code >> (48u - 2u * zs->z)) & 0xFFFFu), points, r) : 0;
 }
 
 /* ---- Streaming Wavelet Matrix Verification (O(1) RAM + inline extrema proof) ---- */
@@ -1014,8 +999,8 @@ static int vr_verify_wm(const struct vr_src *src, const struct build_header *hdr
     }
     uint32_t min_bucket = 0u;
     if ((m->flags & GPT2_FLAG_EPOCH_SLOT) != 0u) {
-        int64_t want_ep = 0;
-        if (gpt2_slot_epoch(m->grid_anchor, m->t_step, m->slot_index, &want_ep) != 0 || want_ep != m->t_epoch ||
+        int64_t slot_ep = 0;
+        if (gpt2_slot_epoch(m->grid_anchor, m->t_step, m->slot_index, &slot_ep) != 0 || m->t_epoch < slot_ep ||
             m->t_data_min < m->t_epoch || m->t_data_min > t_max) {
             vr_set_err(r, VERIFY_CORRUPT, "header", 0, "invalid epoch-slot metadata vs WM time domain");
             return -1;
@@ -1023,6 +1008,13 @@ static int vr_verify_wm(const struct vr_src *src, const struct build_header *hdr
         min_bucket = (uint32_t)(((uint64_t)m->t_data_min - (uint64_t)m->t_epoch) / m->t_step);
         if (min_bucket > max_bucket) {
             vr_set_err(r, VERIFY_CORRUPT, "header", 0, "epoch-slot min_bucket exceeds max_bucket");
+            return -1;
+        }
+        struct wm_params want;
+        if (m->t_epoch != slot_ep &&
+            (gpt2_slot_wm_params(m->grid_anchor, m->t_step, m->slot_index, m->t_data_min, t_max, &want) != 0 ||
+             want.t_epoch != m->t_epoch || want.wm_bits != m->wm_bits)) {
+            vr_set_err(r, VERIFY_CORRUPT, "header", 0, "local time base isn't the one for the slot's first and last bucket");
             return -1;
         }
     }
@@ -1296,9 +1288,9 @@ done:
     return rc;
 }
 
-static int vr_wm_access_checked(struct wm_cursor *wc, uint64_t pos, uint16_t *bkt_out, struct verify_result *r)
+static int vr_wm_buckets(struct wm_cursor *wc, uint64_t a, uint64_t b, uint16_t *out, struct verify_result *r)
 {
-    if (wm_access(wc, pos, bkt_out) == 0)
+    if (wm_extract(wc, a, b, out) == 0)
         return 0;
     enum wm_err we = wm_cursor_error(wc);
     enum verify_status vs = we == WM_E_NOMEM ? VERIFY_NO_MEMORY
@@ -1308,6 +1300,8 @@ static int vr_wm_access_checked(struct wm_cursor *wc, uint64_t pos, uint16_t *bk
     return -1;
 }
 
+/* The points of one code must be in time order. Reads the codes of many blocks, then the times of the repeated ones: in
+ * the lower levels of the time index they are far apart, and in a larger batch more of them are close together. */
 static int vr_verify_equal_code_buckets(const struct vr_src *src, const struct build_header *hdr,
                                         const struct vr_v2_meta *m, unsigned char *stage, struct verify_result *r)
 {
@@ -1322,35 +1316,28 @@ static int vr_verify_equal_code_buckets(const struct vr_src *src, const struct b
                    "failed opening WM for equal-code timestamp order check");
         return -1;
     }
+    enum { BATCH = WM_EXTRACT_LIMIT / FOR64_SUPER - 1 }; /* blocks; one more point in front is the last of the batch before */
     struct wm_cursor *wc = wm_cursor_new(wm);
     unsigned char *sb_buf = sys_malloc(FOR64_MAX_SUPER_BYTES);
-    uint64_t *sb_keys = sys_malloc(FOR64_SUPER * sizeof *sb_keys);
-    if (wc == NULL || sb_buf == NULL || sb_keys == NULL) {
-        free(sb_keys);
-        free(sb_buf);
-        wm_cursor_free(wc);
-        wm_close(wm);
+    uint64_t *keys = sys_malloc((BATCH * FOR64_SUPER + 1u) * sizeof *keys);
+    uint16_t *bkts = sys_malloc((BATCH * FOR64_SUPER + 1u) * sizeof *bkts);
+    int rc = -1;
+    if (wc == NULL || sb_buf == NULL || keys == NULL || bkts == NULL) {
         vr_set_err(r, VERIFY_NO_MEMORY, "wm_chunk", ENOMEM, "out of memory");
-        return -1;
+        goto done;
     }
-    int rc = 0;
     struct vr_stream bo_st;
     uint64_t bo_off = m->dir_off + m->block_count * 8u;
     vr_stream_init(&bo_st, src, bo_off, bo_off + (m->block_count + 1u) * 8u, stage, VR_STAGE_BYTES, 0);
     unsigned char b8[8];
-    if (vr_stream_read(&bo_st, b8, 8u, r, "directory") != 0) {
-        rc = -1;
+    if (vr_stream_read(&bo_st, b8, 8u, r, "directory") != 0)
         goto done;
-    }
     uint64_t prev_off = load_le64(b8);
-    uint64_t pos = 0u, prev_code = 0u;
-    uint16_t prev_bkt = 0u;
-    int have_prev_bkt = 0;
+    size_t n = 0u; /* points in keys: from point `pos` on */
+    uint64_t pos = 0u;
     for (uint64_t b = 0u; b < m->block_count; b++) {
-        if (vr_stream_read(&bo_st, b8, 8u, r, "directory") != 0) {
-            rc = -1;
+        if (vr_stream_read(&bo_st, b8, 8u, r, "directory") != 0)
             goto done;
-        }
         uint64_t next_off = load_le64(b8);
         size_t bn = (size_t)(hdr->count - b * FOR64_SUPER < FOR64_SUPER ? hdr->count - b * FOR64_SUPER : FOR64_SUPER);
         uint64_t clen = next_off - prev_off;
@@ -1358,42 +1345,43 @@ static int vr_verify_equal_code_buckets(const struct vr_src *src, const struct b
             vr_read_exact(src, sb_buf, (size_t)clen, prev_off, r, "superblock") != 0) {
             if (r->status == VERIFY_OK)
                 vr_set_err(r, VERIFY_CORRUPT, "superblock", 0, "superblock %" PRIu64 " bounds changed", b);
-            rc = -1;
             goto done;
         }
-        if (for64_decode_super(sb_buf, (size_t)clen, bn, sb_keys) != 0) {
+        if (for64_decode_super(sb_buf, (size_t)clen, bn, keys + n) != 0) {
             vr_set_err(r, VERIFY_CORRUPT, "superblock", 0, "invalid FOR-64 encoding in superblock %" PRIu64, b);
-            rc = -1;
             goto done;
-        }
-        for (size_t k = 0u; k < bn; k++, pos++) {
-            uint64_t code = sb_keys[k];
-            if (pos > 0u && code == prev_code) {
-                uint16_t cur_bkt = 0u;
-                if ((!have_prev_bkt && vr_wm_access_checked(wc, pos - 1u, &prev_bkt, r) != 0) ||
-                    vr_wm_access_checked(wc, pos, &cur_bkt, r) != 0) {
-                    rc = -1;
-                    goto done;
-                }
-                have_prev_bkt = 1;
-                if (cur_bkt < prev_bkt) {
-                    vr_set_err(r, VERIFY_CORRUPT, "wm_chunk", 0,
-                               "decreasing timestamp bucket (%" PRIu16 " < %" PRIu16
-                               ") on equal Morton code at index %" PRIu64,
-                               cur_bkt, prev_bkt, pos);
-                    rc = -1;
-                    goto done;
-                }
-                prev_bkt = cur_bkt;
-            } else {
-                have_prev_bkt = 0;
-            }
-            prev_code = code;
         }
         prev_off = next_off;
+        n += bn;
+        if (b + 1u < m->block_count && n + FOR64_SUPER <= BATCH * FOR64_SUPER + 1u)
+            continue;
+
+        size_t from = n, to = 0u; /* from the first repeated code to the end of the last one */
+        for (size_t k = 1u; k < n; k++) {
+            if (keys[k] == keys[k - 1u]) {
+                from = from == n ? k - 1u : from;
+                to = k + 1u;
+            }
+        }
+        if (from < to && vr_wm_buckets(wc, pos + from, pos + to, bkts + from, r) != 0)
+            goto done;
+        for (size_t k = from + 1u; k < to; k++) {
+            if (keys[k] == keys[k - 1u] && bkts[k] < bkts[k - 1u]) {
+                vr_set_err(r, VERIFY_CORRUPT, "wm_chunk", 0,
+                           "decreasing timestamp bucket (%" PRIu16 " < %" PRIu16
+                           ") on equal Morton code at index %" PRIu64,
+                           bkts[k], bkts[k - 1u], pos + k);
+                goto done;
+            }
+        }
+        pos += n - 1u;
+        keys[0] = keys[n - 1u];
+        n = 1u;
     }
+    rc = 0;
 done:
-    free(sb_keys);
+    free(bkts);
+    free(keys);
     free(sb_buf);
     wm_cursor_free(wc);
     wm_close(wm);
@@ -1585,7 +1573,7 @@ static enum verify_status verify_v2(const struct vr_src *src, const unsigned cha
     unsigned char *sb_buf = sys_malloc(FOR64_MAX_SUPER_BYTES);
     unsigned char *dir_bufs = sys_malloc(VR_DIR_BUF_BYTES * 3u);
     unsigned char *z_bufs = sys_malloc((GEO_MAX_ZOOM + 1u) * (VR_Z_PIDX_BYTES + VR_Z_BLOB_BYTES));
-    struct vr_zstate *zs = sys_calloc(GEO_MAX_ZOOM + 1u, sizeof *zs);
+    struct vr_zstate *zs = sys_calloc(GEO_MAX_ZOOM + 1u, sizeof *zs), *zoom[GEO_MAX_ZOOM + 1];
     if (stats.hist_x == NULL || stats.hist_y == NULL || sb_keys == NULL || sb_buf == NULL || dir_bufs == NULL ||
         z_bufs == NULL || zs == NULL) {
         vr_set_err(r, VERIFY_NO_MEMORY, "superblock", ENOMEM, "out of memory allocating verify buffers");
@@ -1594,6 +1582,7 @@ static enum verify_status verify_v2(const struct vr_src *src, const unsigned cha
 
     for (unsigned z = 0u; z <= GEO_MAX_ZOOM; z++) {
         unsigned char *zp = z_bufs + (size_t)z * (VR_Z_PIDX_BYTES + VR_Z_BLOB_BYTES);
+        zoom[z] = &zs[z];
         zs[z].z = z;
         zs[z].pyr_thresh = m.pyr_thresh;
         zs[z].max_px = hdr.max_pixel_count[z];
@@ -1628,8 +1617,7 @@ static enum verify_status verify_v2(const struct vr_src *src, const unsigned cha
 
     uint64_t prev_fk = 0u;
     uint64_t prev_last_key = 0u;
-    uint64_t prev_seen_code = 0u;
-    int seen_any_code = 0, has_equal_codes = 0;
+    int has_equal_codes = 0;
     for (uint64_t b = 0u; b < m.block_count; b++) {
         if (vr_stream_read(&fk_st, b8, 8u, r, "directory") != 0)
             goto cleanup;
@@ -1684,17 +1672,15 @@ static enum verify_status verify_v2(const struct vr_src *src, const unsigned cha
             goto cleanup;
         }
 
+        if (b == 0u)
+            stats.last = ~sb_keys[0]; /* so that the first point isn't like the one before */
         for (size_t k = 0u; k < bn; k++) {
-            uint64_t code = sb_keys[k];
-            if (seen_any_code && code == prev_seen_code)
+            const uint64_t code = sb_keys[k], at = b * FOR64_SUPER + k;
+            if (code == stats.last)
                 has_equal_codes = 1;
-            prev_seen_code = code;
-            seen_any_code = 1;
-            vr_stats_point(&stats, code);
-            for (unsigned z = 0u; z <= GEO_MAX_ZOOM; z++) {
-                if (vr_z_push(&zs[z], src, code, r) != 0)
-                    goto cleanup;
-            }
+            else if (at > 0u && vr_end_pixels(&stats, zoom, src, stats.last ^ code, at, r) != 0)
+                goto cleanup;
+            stats.last = code;
         }
         prev_fk = fk;
         prev_last_key = sb_keys[bn - 1u];
@@ -1707,6 +1693,8 @@ static enum verify_status verify_v2(const struct vr_src *src, const unsigned cha
         goto cleanup;
     }
 
+    if (vr_end_pixels(&stats, zoom, src, UINT64_MAX, hdr.count, r) != 0)
+        goto cleanup;
     for (unsigned z = 0u; z <= GEO_MAX_ZOOM; z++) {
         if (vr_z_finish_tile(&zs[z], r) != 0)
             goto cleanup;
@@ -1745,7 +1733,7 @@ static enum verify_status verify_v2(const struct vr_src *src, const unsigned cha
         }
     }
 
-    /* Free Pass 2 buffers before Pass 3 so peak RAM stays <= ~1.4 MiB. */
+    /* Free Pass 2 buffers before Pass 3, which has its own. */
     free(stats.hist_x);
     stats.hist_x = NULL;
     free(stats.hist_y);

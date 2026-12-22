@@ -24,6 +24,7 @@ Hard invariant: the stripped `gpstiles` release binary must remain **`<= 524,288
 | **Step 37 (`v3.0.0` exact single-polygon `GET ?poly=`)** | **`461,392 B`** (`+62,896 B` free) | **`461,392 B`** (`+62,896 B` free) | **`464,408 B`** (`+59,880 B` free) | **`46,984 B`** (`next_step=46,984 B`, 2 `LOAD`s `Align=0x10000`) | Exact C11 integer polygon engine (`<= 64` vertices, `ST_Covers` semantics, 9 hard work budgets + HTTP `422`, `0 B` added to `.gpt2`), `conn::poly_buf` side buffer, generation-stamped ctime header verification, and direct open-fd pre-header/post-flush rechecks. x86_64 delta **`+16,384 B`** (exact Step 37 `461,392 B` ceiling, `+62,896 B` under `524,288 B`); arm64 **`+0 B`** file delta (`46,984 B` 64 KiB `ceiling_gap >= 8,192 B`); macOS arm64 **`+208 B`** (`464,408 B`) |
 | **Step 38 (`v3.0.0` opt-in disjoint epoch segments + `.gpsm` + `merge`)** | **`477,888 B`** (`+46,400 B` free) | **`461,512 B`** (`+62,776 B` free) | **`517,976 B`** (`+6,312 B` free) | **`14,888 B`** (`next_step=14,888 B`, 2 `LOAD`s `Align=0x10000`) | Opt-in `GPT2_FLAG_EPOCH_SLOT` (`--grid`/`--slot`), `.gpsm` manifest (`GPSMAN1\0`, `K <= 64`, `fcntl(F_SETLKW)` dir lock, stage-then-verify, cross-manifest `gc`), zero-sort M-way `merge --compact` / `merge -o`, live refcounted `dsview` hot-reload (off-reactor retire, `reload_reserved_fds`, `K=64` inline-304 `0.085 ms`), and WASM multi-file `.gpsm` drop (`wasm/dist/gpstiles.wasm` = **`249,826 B`** `<= 400 KiB`). Cold CLI/planner/framing objects (`main`, `server`, `manifest`, `verify`, `tilefile`, `build`, `import`, `area`, `countswire`, `demo`) compiled with `-Os` while all 7 core data-plane kernels (`wm`, `gpt2`, `for64`, `radix`, `render`, `cache`, `geo`) stay at `-O2`. x86_64 delta **`+16,496 B`** (`+3,984 B` under `481,872 B` cap); arm64 `ceiling_gap = 14,888 B >= 8,192 B`; all 3 platforms `<= 524,288 B` (`GLIBC <= 2.28`) |
 | **Step 40 (room to grow)** | **`473,592 B`** (`+50,696 B` free) | **`440,832 B`** (`+83,456 B` free) | **`471,320 B`** (`+52,968 B` free) | **`83,292 B`** (no padding in the file) | One context per thread instead of static thread state, shrunk page files, hidden symbols, `-Oz` / `-Os` for rarely used files, and an arm64 layout whose alignment is in memory only, so the file no longer grows in 64 KiB steps. **Room for more code and constants: `46,556 B` (`macos-arm64`), `83,292 B` (`linux-arm64`), `45,542 B` (`linux-x86_64`).** WASM is a separate artifact with its own 400 KiB limit |
+| **Step 41 (segments repaired)** | **`481,768 B`** (`+42,520 B` free) | **`449,920 B`** (`+74,368 B` free) | **`471,288 B`** (`+53,000 B` free) | **`74,204 B`** (no padding in the file) | Local start of a segment's time index, statistics from notes in the manifest, optional rollup, faster `verify`, several threads for adding and merging. **Room left: `36,950 B` (`macos-arm64`), `74,204 B` (`linux-arm64`), `37,894 B` (`linux-x86_64`).** On macOS that is `9,606 B` less than after step 40, `1,414 B` over the step's budget; the plan for the later steps still fits |
 
 ## Step Budgets (v2.4.0 & v3.0.0)
 
@@ -48,7 +49,7 @@ Free bytes are not room: parts of the file start on a new page, so one more byte
 | Step | Feature | May add |
 |---|---|---:|
 | **40** | Room to grow | re-baseline |
-| **41** | `.gpsm` repair: local time base, statistics by search, optional rollup | `<= +8,192 B` |
+| **41** | `.gpsm` repair: local time base, statistics from notes, optional rollup | `<= +8,192 B` |
 | **42** | `poly` and `?snapshot=` on every surface, `--basemap` | `<= +6,144 B` |
 | **43** | `libgpstiles` (separate artifact); exact time quantiles in the program | `<= +2,048 B` |
 | **44** | Arrow and DuckDB (separate artifacts) | `0 B` |
@@ -61,4 +62,4 @@ Free bytes are not room: parts of the file start on a new page, so one more byte
 | **51** | Entities and tracks | `<= +3,072 B` |
 | | **Together** | **`40,960 B`** |
 
-The plan after step 40 is therefore `40,960 B` on `macos-arm64` and `linux-x86_64`. On `linux-arm64` it is `65,536 B`: the packed layout has to keep a whole 64 KiB step free, so that a build by an ordinary linker (Ubuntu's, a distribution's) still fits.
+The plan after step 40 was therefore `40,960 B` on `macos-arm64` and `linux-x86_64`; after step 41 it is `32,768 B`. On `linux-arm64` it stays `65,536 B`: the packed layout has to keep a whole 64 KiB step free, so that a build by an ordinary linker (Ubuntu's, a distribution's) still fits.

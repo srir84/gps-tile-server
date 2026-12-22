@@ -19,7 +19,8 @@
 #define WM_MAX_BITS 16u
 #define WM_IO_MAX (256u * 1024u)  /* max coalesced pread() size */
 #define WM_GAP_LINES 8u           /* merge reads separated by <= 8 lines (512 B) */
-#define WM_EXTRACT_MAX 4096u      /* max points extracted in one wm_extract() batch */
+#define WM_EXTRACT_MAX 4096u      /* points a query extracts in one wm_extract() batch */
+#define WM_EXTRACT_LIMIT 65536u   /* most points wm_extract() takes: for reading a whole index */
 
 enum wm_err {
     WM_OK = 0,
@@ -105,9 +106,11 @@ uint64_t wm_meta_bytes(uint64_t n, uint32_t wm_bits);
 /* Writes the complete WM section to `out` starting at its current offset (`wm_off`).
  * `spool` is a readable, seekable file containing `n` little-endian uint16_t buckets in sorted
  * point order. Uses in-RAM ping-pong when 4*n fits in mem_budget, else 4-handle streaming with
- * O(1) RAM (both paths produce byte-identical output). Returns BUILD_OK or BUILD_* error. */
+ * O(1) RAM (both paths produce byte-identical output). `sum` (or NULL) is the sum of the buckets
+ * as they went into the spool: if what comes back from a temporary file adds up to another, a
+ * wrong bit is noticed while the source is still there. Returns BUILD_OK or BUILD_* error. */
 enum build_status wm_write_section(FILE *out, FILE *spool, uint64_t n, const struct wm_params *p,
-                                   const struct wm_tmp_factory *tmp, uint64_t mem_budget,
+                                   const struct wm_tmp_factory *tmp, uint64_t mem_budget, const uint64_t *sum,
                                    uint64_t *wm_bytes_out, uint32_t *wm_crc32_out);
 
 /* Opens and validates the WM section of an already-open .gpt2 (fd >= 0 for pread, or buf != NULL).
@@ -162,11 +165,11 @@ int wm_range_count_partition(struct wm_cursor *c, const uint64_t *pts, size_t k,
                              uint32_t lo, uint32_t hi, uint64_t *counts, uint64_t *sum_out);
 
 /* Top-`depth` level-synchronous Wavelet-Matrix histogram over k sorted, non-overlapping intervals
- * iv[0..k) (1 <= depth <= min(8, wm_bits)). Writes exact counts[0 .. 2^depth) where counts[p] is the
- * number of points in iv with top-`depth` MSB prefix p (bucket >> (wm_bits - depth) == p). Leaves
- * counts untouched on error. Returns 0 or -1. */
-int wm_histogram_many(struct wm_cursor *c, const struct wm_interval *iv, size_t k, uint32_t depth,
-                      uint64_t *counts);
+ * iv[0..k) (1 <= depth <= wm_bits), for the n (1..256) prefixes from `first` on: counts[j] is the exact number of
+ * points in iv with bucket >> (wm_bits - depth) == first + j. A point with any other prefix is an error (the caller
+ * knows the file's first and last bucket). Leaves counts untouched on error. Returns 0 or -1. */
+int wm_histogram_window(struct wm_cursor *c, const struct wm_interval *iv, size_t k, uint32_t depth, uint32_t first,
+                        uint32_t n, uint64_t *counts);
 
 /* Recovers bucket[pos] for a single position pos < n. Returns 0 or -1 on error. */
 int wm_access(struct wm_cursor *c, uint64_t pos, uint16_t *bucket_out);
@@ -176,7 +179,7 @@ int wm_access(struct wm_cursor *c, uint64_t pos, uint16_t *bucket_out);
  * Returns 0 on success, or -1 on error. */
 int wm_select(struct wm_cursor *c, uint16_t bucket, uint64_t kth, int *found_out, uint64_t *pos_out);
 
-/* Extracts bucket[a..b) into out[0..b-a) in ascending position order (b - a <= WM_EXTRACT_MAX).
+/* Extracts bucket[a..b) into out[0..b-a) in ascending position order (b - a <= WM_EXTRACT_LIMIT).
  * Returns 0 or -1 on error. */
 int wm_extract(struct wm_cursor *c, uint64_t a, uint64_t b, uint16_t *out);
 

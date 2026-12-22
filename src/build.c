@@ -608,32 +608,12 @@ enum build_status build_finish_opts(struct build *b, FILE *out, const struct bui
         };
         if (b->input_kind == 2 && b->total > 0u) {
             if (opts != NULL && opts->has_grid) {
-                int64_t slot_min = 0, slot_max = 0, ep_min = 0, ep_max = 0;
-                if (gpt2_compute_epoch_slot(opts->grid_anchor, user_step, b->t_min, &slot_min, &ep_min) != 0 ||
-                    gpt2_compute_epoch_slot(opts->grid_anchor, user_step, b->t_max, &slot_max, &ep_max) != 0 ||
-                    slot_min != slot_max || (opts->has_slot && slot_min != opts->want_slot))
+                if (gpt2_compute_epoch_slot(opts->grid_anchor, user_step, b->t_min, &slot_k, NULL) != 0 ||
+                    (opts->has_slot && slot_k != opts->want_slot) ||
+                    gpt2_slot_wm_params(opts->grid_anchor, user_step, slot_k, b->t_min, b->t_max, &wm_p) != 0)
                     return BUILD_BAD_GRID_SLOT;
-                uint64_t mb64 = ((uint64_t)b->t_max - (uint64_t)ep_min) / user_step;
-                if (mb64 > 65535u)
-                    return BUILD_BAD_GRID_SLOT;
-                uint32_t mb = (uint32_t)mb64;
-                uint32_t bits = 0u;
-                uint32_t v = mb;
-                do {
-                    bits++;
-                    v >>= 1;
-                } while (v != 0u);
-                wm_p = (struct wm_params){
-                    .t_min = ep_min,
-                    .t_max = b->t_max,
-                    .t_epoch = ep_min,
-                    .t_step = user_step,
-                    .wm_bits = bits,
-                    .max_bucket = mb,
-                };
                 wm_ptr = &wm_p;
                 set_slot = 1;
-                slot_k = slot_min;
             } else {
                 if (wm_choose_params(b->t_min, b->t_max, user_step, &wm_p,
                                      opts != NULL ? opts->min_time_step_out : NULL) != 0)

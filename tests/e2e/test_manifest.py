@@ -2,6 +2,7 @@
 live dsview hot-reload, compaction merge, per-segment mutation detection, K=64 inline 304 latency,
 and RLIMIT_NOFILE startup refusal."""
 
+import collections
 import concurrent.futures
 import http.client
 import json
@@ -11,9 +12,11 @@ import random
 import re
 import resource
 import shutil
+import signal
 import statistics
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -21,7 +24,11 @@ import urllib.error
 import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(ROOT / "tools"), str(ROOT / "tests" / "e2e")]
+import browser  # noqa: E402
+import format_ref  # noqa: E402  (the independent reader of docs/FORMAT.md)
 BIN = os.environ.get("GPSTILES_BIN", str(ROOT / "build" / "gpstiles"))
+FI_BIN = os.environ.get("GPSTILES_FI_BIN") or str(pathlib.Path(BIN).parent / "tests" / "gpstiles-fi")
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -264,8 +271,283 @@ def test_cli_manifest_and_merge_workflow():
         assert "points=220" in run_cli(["verify", work / "coarse.gpt2"]).stdout
 
 
+def test_notes_are_true_after_every_commit():
+    """catches: a commit whose statistics or notes aren't those of its points, counted one by one by the independent Python reader; a manifest of step 38, which has no notes, refused or left without them; damaged notes used; or files left behind when one of several new segments is damaged (step 41)."""
+    with tempfile.TemporaryDirectory(prefix="gpstiles-e2e-notes-") as td:
+        work = pathlib.Path(td)
+        rng = random.Random(4101)
+        anchor, step = 1700000000, 60
+        segs = []
+        for k in range(6):
+            pts = make_day_points(rng, anchor + (k * 1000 + 100) * step, step, 500)
+            pts = [(-73.99 + (i % 80) * 0.001, 40.71, t) if i % 3 == 0 else (lon, lat, t) for i, (lon, lat, t) in enumerate(pts)]
+            segs.append(build_epoch_seg(work, f"d{k}", pts, grid=f"{anchor}:{step}"))
+        store = work / "store"
+        store.mkdir()
+        man = store / "fleet.gpsm"
+
+        def check(points, segments):
+            data = man.read_bytes()
+            have = format_ref.decode_manifest(data)
+            assert (have["count"], have["seg_count"], have["has_notes"]) == (points, segments, 1), have
+            codes = sorted(c for e in have["entries"] for c in format_ref.decode_gpt2((store / e["filename"]).read_bytes())["codes"])
+            head = struct.unpack_from("<4I4I25Q", data, 64)
+            format_ref.check_stats_exact(codes, head[:4], head[4:8], head[8:], False)
+            format_ref.check_notes(have["notes"], codes)
+            assert "checksums=verified" in run_cli(["verify", man]).stdout
+
+        run_cli(["manifest", "add", man, segs[0], segs[1], segs[4]])
+        check(1500, 3)
+        run_cli(["manifest", "add", man, segs[2]])  # between the others
+        check(2000, 4)
+        run_cli(["merge", "--rollup", man])
+        check(2000, 4)
+        run_cli(["manifest", "drop", man, "--before", str(anchor + 1050 * step)])
+        check(1500, 3)
+        run_cli(["merge", "--compact", man])
+        check(1500, 1)
+
+        # As step 38 wrote it: it is still read, and the next commit gives it notes.
+        data = bytearray(man.read_bytes()[: -format_ref.NOTES_SIZE])
+        struct.pack_into("<I", data, 20, 0)
+        data[16:20] = data[320:324] = bytes(4)
+        struct.pack_into("<I", data, 16, format_ref.u32_crc(bytes(data)[:512]))
+        man.write_bytes(data)
+        assert format_ref.decode_manifest(bytes(data))["has_notes"] == 0
+        assert "points=1500" in run_cli(["verify", man]).stdout
+        run_cli(["manifest", "add", man, segs[5]])
+        check(2000, 2)
+
+        # One of several new segments is damaged: nothing is committed, and nothing left behind.
+        def folder():
+            return sorted(f.name for f in store.iterdir()), man.read_bytes()
+
+        before = folder()
+        later = [build_epoch_seg(work, f"l{k}", make_day_points(rng, anchor + (k * 1000 + 100) * step, step, 50), grid=f"{anchor}:{step}")
+                 for k in (7, 8)]
+        bad = work / "bad.gpt2"
+        data = bytearray(segs[0].read_bytes())
+        data[520] ^= 1
+        bad.write_bytes(data)
+        r = run_cli(["manifest", "add", man, later[0], bad, later[1]], check=False)
+        assert r.returncode == 1 and "bad.gpt2" in r.stderr and "CRC-32" in r.stderr, r
+        assert folder() == before, "a refused commit changed the folder"
+
+        # A wrong bit in the notes, and a wrong number with right checksums.
+        data = bytearray(man.read_bytes())
+        data[-1] ^= 1
+        man.write_bytes(data)
+        r = run_cli(["verify", man], check=False)
+        assert r.returncode == 1 and "notes CRC-32" in r.stderr, r
+        data[-1] ^= 1
+        have = format_ref.decode_manifest(bytes(data))
+        codes = collections.Counter(c for e in have["entries"] for c in format_ref.decode_gpt2((store / e["filename"]).read_bytes())["codes"])
+        noted = have["notes"]["zooms"][24]["pixels"]  # at the finest zoom a pixel is a code, and no finer pixel contradicts it
+        densest = max(n for code, n in codes.items() if code not in noted)
+        assert densest > 1, "the data must have more than 64 places with several points"
+        struct.pack_into("<Q", data, len(data) - format_ref.NOTES_SIZE + format_ref.NOTES_ZOOM_SIZE * 24, densest - 1)
+        struct.pack_into("<I", data, 320, format_ref.u32_crc(bytes(data)[-format_ref.NOTES_SIZE :]))
+        data[16:20] = bytes(4)
+        struct.pack_into("<I", data, 16, format_ref.u32_crc(bytes(data)[:512]))
+        man.write_bytes(data)
+        assert run_cli(["info", man]).returncode == 0
+        r = run_cli(["verify", man], check=False)
+        assert r.returncode == 1 and "notes" in r.stderr and "wrong" in r.stderr, r
+
+
+def test_the_reference_reader_takes_a_large_file_with_repeated_places():
+    """catches: tools/format_ref.py stopping with a Python error at a file of more than 100,000 points with times, of
+    which it doesn't read each time, when two of them are at one place"""
+    with tempfile.TemporaryDirectory() as td:
+        rng = random.Random(41)
+        places = [(rng.uniform(-10, 10), rng.uniform(-10, 10)) for _ in range(50100)]
+        path = build_epoch_seg(pathlib.Path(td), "large", [(x, y, 1700000000 + rng.randrange(5000)) for x, y in places for _ in range(2)])
+        run_cli(["verify", path])
+        got = format_ref.decode_gpt2(path.read_bytes())
+        assert got["count"] == 100200 and got["codes"] is None and got["wm"]["buckets"] is None, got["count"]
+
+
+def test_no_command_overwrites_a_file_of_a_manifest():
+    """catches: import, build, demo, render or merge replacing a manifest, or a segment that one needs, with their own output; or a lock file left in a folder that has no manifest (step 41)."""
+    with tempfile.TemporaryDirectory(prefix="gpstiles-e2e-overwrite-") as td:
+        work = pathlib.Path(td)
+        rng = random.Random(4103)
+        day = make_day_points(rng, 1700000000, 60, 300)
+        a = build_epoch_seg(work, "a", day, grid="1700000000:60")
+        store, elsewhere = work / "store", work / "elsewhere"
+        store.mkdir()
+        elsewhere.mkdir()
+        man = store / "fleet.gpsm"
+        run_cli(["manifest", "add", man, a])
+        segment, = store.glob("fleet.s*.gpt2")
+        other = store / "FLEET.GPSM"  # the same file where names don't tell capitals apart, as on most Macs
+        before = {p.name: p.read_bytes() for p in store.iterdir()}
+        csv = work / "points.csv"
+        csv.write_text("1.5,2.5\n", encoding="utf-8")
+        commands = {
+            "import": ["import", "--lon-col", "1", "--lat-col", "2", "-o", None, csv],
+            "build": ["build", "--format", "v2", "-o", None, work / "a.pts"],
+            "demo": ["demo", "--no-serve", "--count", "1000", "-o", None],
+            "render": ["render", man, "0", "0", "0", "-o", None],
+            "render a file": ["render", a, "0", "0", "0", "-o", None],
+            "merge": ["merge", "-o", None, a],
+        }
+        for name, command in commands.items():
+            for target in [man, segment] + ([other] if other.exists() else []):
+                r = run_cli([target if part is None else part for part in command], check=False)
+                assert r.returncode in (1, 2) and re.search("refusing to|is also the input file|use --compact to write", r.stderr), (name, r)
+                assert {p.name: p.read_bytes() for p in store.iterdir()} == before, (name, target.name)
+            run_cli([elsewhere / "out.gpt2" if part is None else part for part in command])
+            assert [p.name for p in elsewhere.iterdir()] == ["out.gpt2"], (name, list(elsewhere.iterdir()))
+        assert "ok" in run_cli(["verify", man]).stdout
+
+
+def test_stopped_commands_leave_no_files():
+    """catches: copies of every added file left in the folder by Ctrl-C, a closed terminal or `kill` while `manifest add` or `merge` works; or a commit cut in half: new files with their final names and the old manifest (step 41)."""
+    with tempfile.TemporaryDirectory(prefix="gpstiles-e2e-stopped-") as td:
+        work = pathlib.Path(td)
+        rng = random.Random(4104)
+        days = [build_epoch_seg(work, f"d{k}", make_day_points(rng, 1700000000 + k * 86400, 60, 60000), grid="1700000000:60")
+                for k in range(3)]
+        store = work / "store"
+        store.mkdir()
+        man = store / "fleet.gpsm"
+        run_cli(["manifest", "add", man] + days)
+
+        def folder():
+            return {p.name: p.read_bytes() for p in store.iterdir()}
+
+        def put_back():
+            for p in store.iterdir():
+                p.unlink()
+            for name, data in before.items():
+                (store / name).write_bytes(data)
+
+        before = folder()
+        commands = {
+            "add": ["manifest", "add", store / "first.gpsm"] + [d for d in days for _ in range(8)],  # a day twice is refused at the end
+            "compact": ["merge", "--compact", man],
+            "rollup": ["merge", "--rollup", man],
+            "merge": ["merge", "-o", store / "one.gpt2"] + days,
+        }
+        for name, command in commands.items():
+            run_cli(command, check=name != "add")
+            done = folder()
+            assert (done == before) == (name == "add"), (name, sorted(done))
+            put_back()
+            stopped = 0
+            for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT) * 3:
+                proc = subprocess.Popen([BIN] + [str(c) for c in command], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                while proc.poll() is None and not any(".mtmp-" in n for n in os.listdir(store)):
+                    pass
+                time.sleep(rng.random() * 0.02)
+                proc.send_signal(sig)
+                rc = proc.wait(timeout=30)
+                left = folder()
+                # Either nothing happened or everything did (the last steps are held together, then the signal arrives).
+                assert left in (before, done), (name, sig, rc, sorted(set(left) ^ set(before)))
+                stopped += rc == -sig and left == before
+                put_back()
+            assert stopped >= 3, (name, stopped)
+
+        # And exactly while the new files get their names: after each rename of a commit in turn.
+        first = {"add": ["manifest", "add", store / "first.gpsm"] + days, "compact": commands["compact"], "rollup": commands["rollup"]}
+        for name, command in first.items():
+            run_cli(command)
+            done = folder()
+            put_back()
+            renames = len(set(done) - set(before)) + (name != "add")
+            for n in range(1, renames + 1):
+                r = subprocess.run([FI_BIN] + [str(c) for c in command], capture_output=True, text=True,
+                                   env=dict(os.environ, GPSTILES_FAULT=f"rename:{n}:term_after"))
+                left = folder()
+                assert r.returncode == -signal.SIGTERM and left == done, (name, n, renames, r, sorted(set(left) ^ set(done)))
+                put_back()
+
+
+def test_cli_merge_rollup():
+    """catches: merge --rollup writing a file other people can read, writing it again for nothing, leaving it out of info, verify or gc, a manifest opened without it or with another in its place, output written over it, or options it can't obey accepted (step 41)."""
+    with tempfile.TemporaryDirectory(prefix="gpstiles-e2e-rollup-") as td:
+        work = pathlib.Path(td)
+        rng = random.Random(4101)
+        anchor, step = 1700000000, 60
+        segs = [build_epoch_seg(work, f"d{k}", make_day_points(rng, anchor + (100 + 1500 * k) * step, step, 100 + 20 * k),
+                                grid=f"{anchor}:{step}", slot=0) for k in range(4)]
+        for seg in segs:
+            os.chmod(seg, 0o600)
+        man = work / "store" / "fleet.gpsm"
+        man.parent.mkdir()
+
+        def lines(*args):
+            return dict(ln.split("=", 1) for ln in run_cli(["info", man, *args]).stdout.splitlines() if "=" in ln)
+
+        def rollup_files():
+            return sorted(man.parent.glob("fleet.rollup.*.gpt2"))
+
+        run_cli(["manifest", "add", man, segs[0]])
+        out = run_cli(["merge", "--rollup", man]).stdout
+        assert "generation=1 " in out and "rollup" not in out.split(" ", 1)[1] and not rollup_files(), out
+        run_cli(["manifest", "add", man, segs[1], segs[2]])
+        os.chmod(man, 0o600)
+        before = lines()
+        assert "rollup_segments" not in before
+        tmp = work / "tmp"
+        tmp.mkdir()
+        out = run_cli(["merge", "--rollup", "--tmp", tmp, "--mem", "8M", man]).stdout
+        assert "generation=3 " in out and out.rstrip().endswith(" rollup_segments=3") and not list(tmp.iterdir()), out
+        rollup, = rollup_files()
+        assert rollup.stat().st_mode & 0o077 == 0, "rollup of private segments readable by others"
+        after = lines()
+        assert (after.pop("rollup_segments"), after.pop("rollup_points"), after.pop("rollup_bytes")) == (
+            "3", "360", str(rollup.stat().st_size))
+        assert {k for k in after if after[k] != before.get(k)} <= {"generation", "fingerprint"}, (before, after)
+        assert run_cli(["verify", man]).stdout.rstrip().endswith(" rollup_segments=3")
+        assert "time_index" not in run_cli(["info", rollup]).stdout and "points=360" in run_cli(["verify", rollup]).stdout
+
+        # Nothing to do: the same generation, the same file
+        stamp = man.stat().st_mtime_ns, man.read_bytes(), rollup.stat().st_mtime_ns
+        assert "generation=3 " in run_cli(["merge", "--rollup", man]).stdout
+        assert (man.stat().st_mtime_ns, man.read_bytes(), rollup.stat().st_mtime_ns) == stamp
+
+        # What it refuses
+        for args, why in ((["--rollup", "--compact", man], "no --compact"), (["--rollup", "-o", work / "x.gpsm", man], "-o"),
+                          (["--rollup", "--grid", f"{anchor}:{step}", man], "--grid"), (["--rollup", man, man], "want one"),
+                          (["--rollup", segs[0]], ".gpsm"), (["--rollup"], "usage")):
+            r = run_cli(["merge", *args], check=False)
+            assert r.returncode != 0 and why in r.stderr, (args, r)
+        for args in (["render", man, "0", "0", "0", "-o", rollup], ["merge", "-o", rollup, man]):
+            assert run_cli(args, check=False).returncode != 0, args
+        r = run_cli(["manifest", "add", man, rollup], check=False)
+        assert r.returncode != 0, "a rollup was added as a segment"
+        assert (man.read_bytes(), rollup.stat().st_mtime_ns) == stamp[1:]
+
+        # A manifest names its rollup, so it opens only with that one in place
+        aside = work / "aside.gpt2"
+        rollup.rename(aside)
+        r = run_cli(["count", man, "0", "0", "0"], check=False)
+        assert r.returncode != 0 and rollup.name in r.stderr, r
+        shutil.copy2(segs[0], rollup)
+        assert run_cli(["count", man, "0", "0", "0"], check=False).returncode != 0
+        os.replace(aside, rollup)
+        assert run_cli(["count", man, "0", "0", "0"]).stdout.strip() == "points=360"
+
+        # Adding keeps it, gc keeps the one in use, dropping its points or its name removes it
+        assert run_cli(["manifest", "add", man, segs[3]]).stdout.rstrip().endswith(" rollup_segments=3")
+        assert run_cli(["merge", "--rollup", man]).stdout.rstrip().endswith(" rollup_segments=4")
+        assert len(rollup_files()) == 2
+        assert "removed=1 " in run_cli(["manifest", "gc", man]).stdout + " " and rollup_files() != [rollup]
+        out = run_cli(["manifest", "drop", man, "--before", str(anchor + 1500 * step)]).stdout
+        assert "segments=3 " in out and out.rstrip().endswith(" rollup=removed"), out
+        run_cli(["merge", "--rollup", man])
+        name = [p.name for p in rollup_files() if p.name.encode() in man.read_bytes()]
+        assert len(name) == 1
+        out = run_cli(["manifest", "drop", man, "--file", name[0]]).stdout
+        assert "dropped=1 " in out and "segments=3 " in out and "points=420" in out and out.rstrip().endswith(" rollup=removed"), out
+        assert "rollup" not in run_cli(["verify", man]).stdout.split(" ", 1)[1]
+
+
 def test_http_three_way_parity_and_multislot():
-    """catches: HTTP response divergence between monolith .gpt2, multi-segment .gpsm, and merge --compact .gpsm across tiles (.png/diff/.counts), /count, /histogram, /hotspots, /export.csv, ?poly=, /api/datasets, /tilejson.json, and cross-slot queries (step 38)."""
+    """catches: HTTP response divergence between monolith .gpt2, multi-segment .gpsm, merge --compact .gpsm, and .gpsm with a rollup of all or some segments, across tiles (.png/diff/.counts), /count, /histogram, /hotspots, /export.csv, ?poly=, /api/datasets, /tilejson.json, and cross-slot queries (steps 38, 41)."""
     with tempfile.TemporaryDirectory(prefix="gpstiles-e2e-manpar-") as td:
         work = pathlib.Path(td)
         rng = random.Random(3802)
@@ -289,6 +571,14 @@ def test_http_three_way_parity_and_multislot():
         comp = d_cmp / "compact.gpsm"
         run_cli(["manifest", "add", multi, s0, s1, s2])
         run_cli(["merge", "--compact", "-o", comp, multi])
+        rolled = work / "m_rolled" / "rolled.gpsm"
+        partly = work / "m_partly" / "partly.gpsm"
+        for m, before, after in ((rolled, [s0, s1, s2], []), (partly, [s0, s1], [s2])):
+            m.parent.mkdir()
+            run_cli(["manifest", "add", m] + before)
+            run_cli(["merge", "--rollup", m])
+            for seg in after:
+                run_cli(["manifest", "add", m, seg])
 
         # Also a 2-slot manifest (slot 0 + slot 1) to exercise cross-slot HTTP queries!
         slot1_ep = anchor + 65536 * step
@@ -297,14 +587,21 @@ def test_http_three_way_parity_and_multislot():
         mslot = d_mslot / "mslot.gpsm"
         run_cli(["manifest", "add", mslot, s0, s_slot1])
 
-        proc, port = start_server([mono, multi, comp, mslot])
+        same = ("mono", "multi", "compact", "rolled", "partly")
+        proc, port = start_server([mono, multi, comp, rolled, partly, mslot])
         try:
             st, _, body = http_req(port, "/api/datasets")
             assert st == 200
             ds_map = {d["id"]: d for d in json.loads(body)["datasets"]}
-            assert set(ds_map.keys()) == {"mono", "multi", "compact", "mslot"}
+            assert set(ds_map.keys()) == {*same, "mslot"}
             for key in ("points", "bounds", "time"):
-                assert ds_map["mono"][key] == ds_map["multi"][key] == ds_map["compact"][key], (key, ds_map)
+                assert all(ds_map[i][key] == ds_map["mono"][key] for i in same), (key, ds_map)
+            for m, covered in ((rolled, 3), (partly, 2)):
+                storage = ds_map[m.stem]["storage"]
+                rollup_file, = m.parent.glob("*.rollup.*.gpt2")
+                assert (storage["segments"], storage["rollup_segments"], storage["rollup_bytes"]) == (
+                    3, covered, rollup_file.stat().st_size), storage
+            assert "rollup_segments" not in ds_map["multi"]["storage"]
             assert "segments" not in ds_map["mono"]["storage"]
             assert ds_map["multi"]["storage"]["segments"] == 3
             assert ds_map["compact"]["storage"]["segments"] == 1
@@ -318,7 +615,7 @@ def test_http_three_way_parity_and_multislot():
             bbox = "-74.03,40.70,-73.92,40.80"
             poly = "-74.03,40.70,-73.93,40.71,-73.92,40.79,-74.02,40.78"
 
-            # Tile PNG (untimed, timed, diff, ?max=) and .counts (untimed, timed) — byte-exact across all 3!
+            # Tile PNG (untimed, timed, diff, ?max=) and .counts (untimed, timed) — byte-exact across all of them!
             tile_paths = [
                 "/tiles/{id}/0/0/0.png",
                 f"/tiles/{{id}}/0/0/0.png?t0={t_a}&t1={t_b}",
@@ -329,11 +626,11 @@ def test_http_three_way_parity_and_multislot():
                 f"/tiles/{{id}}/0/0/0.counts?t0={t_a}&t1={t_b}",
             ]
             for tmpl in tile_paths:
-                res = [http_req(port, tmpl.format(id=dsid)) for dsid in ("mono", "multi", "compact")]
+                res = [http_req(port, tmpl.format(id=dsid)) for dsid in same]
                 for s, _, _ in res:
                     assert s == 200, (tmpl, s)
-                assert res[0][2] == res[1][2] == res[2][2], f"byte mismatch on {tmpl}"
-                assert res[0][1].get("x-points") == res[1][1].get("x-points") == res[2][1].get("x-points")
+                assert len({r[2] for r in res}) == 1, f"byte mismatch on {tmpl}"
+                assert len({r[1].get("x-points") for r in res}) == 1
 
             # Analytics endpoints (/count, /histogram, /hotspots, /export.csv) — box & ?poly=
             api_paths = [
@@ -352,17 +649,17 @@ def test_http_three_way_parity_and_multislot():
                 f"/api/datasets/{{id}}/export.csv?poly={poly}&t0={t_a}&t1={t_b}&include_time=1&limit=500",
             ]
             for tmpl in api_paths:
-                res = [http_req(port, tmpl.format(id=dsid)) for dsid in ("mono", "multi", "compact")]
+                res = [http_req(port, tmpl.format(id=dsid)) for dsid in same]
                 for s, _, _ in res:
                     assert s == 200, (tmpl, s)
                 if "export.csv" in tmpl:
-                    assert res[0][2] == res[1][2] == res[2][2], f"CSV mismatch on {tmpl}"
+                    assert len({r[2] for r in res}) == 1, f"CSV mismatch on {tmpl}"
                 else:
                     docs = [json.loads(r[2]) for r in res]
                     for doc in docs:
                         doc.pop("id", None)
                         doc.pop("dataset", None)
-                    assert docs[0] == docs[1] == docs[2], f"JSON mismatch on {tmpl}: {docs}"
+                    assert all(doc == docs[0] for doc in docs), f"JSON mismatch on {tmpl}: {docs}"
 
             # Cross-slot manifest queries (span slot 0 + slot 1!) verified against independent Python oracle!
             s_mc, _, b_mc = http_req(port, f"/api/datasets/mslot/count?bbox=-74.1,40.6,-73.8,40.9&t0={anchor}&t1={slot1_ep + 1000 * step}")
@@ -371,18 +668,19 @@ def test_http_three_way_parity_and_multislot():
             assert s_mh == 200
             mh_doc = json.loads(b_mh)
             assert sum(mh_doc["counts"]) == 400 and len(mh_doc["counts"]) == 128
-            # Independent brute-force Python oracle for cross-slot power-of-two histogram bins
-            t_ep_h = mh_doc["t_epoch"]
-            t_step_h = mh_doc["t_step"]
-            bin_bkts = mh_doc["bin_buckets"]
-            assert t_ep_h == anchor and t_step_h == step and mh_doc["bin_seconds"] == bin_bkts * step
+            # Independent brute-force Python oracle: the shortest power-of-two bins, on the grid, that cover the data in 128
+            buckets = [(ts - anchor) // step for _, _, ts in d0 + d_s1]
+            width = 1
+            while max(buckets) // width - min(buckets) // width + 1 > 128:
+                width *= 2
+            first = min(buckets) // width
             exp_hist = [0] * 128
-            for _, _, ts in (d0 + d_s1):
-                gbkt = (ts - t_ep_h) // t_step_h
-                bi = gbkt // bin_bkts
-                assert 0 <= bi < mh_doc["active_bins"] <= 128
-                exp_hist[bi] += 1
+            for b in buckets:
+                exp_hist[b // width - first] += 1
             assert mh_doc["counts"] == exp_hist, f"cross-slot histogram mismatch vs Python oracle"
+            assert (mh_doc["bin_buckets"], mh_doc["bin_seconds"], mh_doc["t_step"]) == (width, width * step, step)
+            assert mh_doc["t_epoch"] == anchor + first * width * step and exp_hist[0] > 0
+            assert mh_doc["active_bins"] == max(buckets) // width - first + 1 and mh_doc["t_max"] == anchor + max(buckets) * step
 
             # Independent cross-slot polygon export count & monotonic ordering check
             s_mp, _, b_mp = http_req(port, f"/api/datasets/mslot/count?poly={poly}")
@@ -405,7 +703,7 @@ def test_http_three_way_parity_and_multislot():
 
 
 def test_live_hot_reload_50_commits_storm():
-    """catches: data races, UAF on dsview_release, broken CONN_RELOAD_WAIT parking, stale ETag/304 across manifest generations, or corrupt manifest replacement poisoning live readers during 50 consecutive atomic commits (step 38)."""
+    """catches: data races, UAF on dsview_release, broken CONN_RELOAD_WAIT parking, stale ETag/304 across manifest generations, or corrupt manifest replacement poisoning live readers during 50 consecutive atomic commits, rollups among them (steps 38, 41)."""
     with tempfile.TemporaryDirectory(prefix="gpstiles-e2e-storm-") as td:
         work = pathlib.Path(td)
         rng = random.Random(3803)
@@ -511,6 +809,7 @@ def test_live_hot_reload_50_commits_storm():
             # Perform 50 consecutive atomic manifest commits while 4..6 clients hammer live HTTP endpoints!
             commits = 0
             next_seg = 1
+            rollups = rolled_adds = 0
             active_segs = [(0, 0, pts_per_seg)]  # (first_k, last_k, n_pts)
             while commits < 50:
                 assert not errors, f"worker errors at commit {commits}: {errors[:3]}"
@@ -543,14 +842,19 @@ def test_live_hot_reload_50_commits_storm():
                     total_p = sum(x[2] for x in active_segs)
                     active_segs = [(active_segs[0][0], active_segs[-1][1], total_p)]
                     commits += 1
+                elif len(active_segs) >= 2 and commits % 4 == 1:
+                    assert f" rollup_segments={len(active_segs)}" in run_cli(["merge", "--rollup", man]).stdout
+                    rollups += 1
+                    commits += 1
                 else:
                     assert next_seg < len(segs), f"ran out of prebuilt segments at commit {commits}"
-                    run_cli(["manifest", "add", man, segs[next_seg]])
+                    rolled_adds += "rollup_segments=" in run_cli(["manifest", "add", man, segs[next_seg]]).stdout
                     active_segs.append((next_seg, next_seg, pts_per_seg))
                     next_seg += 1
                     commits += 1
                 time.sleep(0.01)
 
+            assert rollups >= 5 and rolled_adds >= 5, (rollups, rolled_adds)
             # Give reactor reload worker time to settle final generation & verify final exact point count!
             expected_pts = sum(x[2] for x in active_segs)
             settled = False
@@ -584,7 +888,7 @@ def test_live_hot_reload_50_commits_storm():
 
 
 def test_per_segment_mutation_matrix_and_healthz():
-    """catches: missed mutation or corruption detection on manifest, seg 0, middle seg, last seg, ctime-only tamper, or superblock CRC corruption, or stale 304 returned after tamper; also verifies healthy chmod recovers inline 304 (step 38)."""
+    """catches: missed mutation or corruption detection on manifest, seg 0, middle seg, last seg, ctime-only tamper, or superblock CRC corruption, or stale 304 returned after tamper; also verifies healthy chmod recovers inline 304; the same for a rollup (steps 38, 41)."""
     with tempfile.TemporaryDirectory(prefix="gpstiles-e2e-manmut-") as td:
         work = pathlib.Path(td)
         rng = random.Random(3804)
@@ -601,9 +905,14 @@ def test_per_segment_mutation_matrix_and_healthz():
         seg_names = sorted(p.name for p in base_dir.glob("mut.s*.gpt2"))
         assert len(seg_names) == 3
 
-        def clone_case(cname):
+        rolled_dir = work / "rolled"
+        shutil.copytree(base_dir, rolled_dir)
+        run_cli(["merge", "--rollup", rolled_dir / "mut.gpsm"])
+        rollup_name, = (p.name for p in rolled_dir.glob("mut.rollup.*.gpt2"))
+
+        def clone_case(cname, src=base_dir):
             d = work / cname
-            shutil.copytree(base_dir, d)
+            shutil.copytree(src, d)
             return d, d / "mut.gpsm"
 
         # (a) Healthy chmod on middle segment: ctime changes, header intact -> recovers inline 304 & /healthz 200!
@@ -632,9 +941,11 @@ def test_per_segment_mutation_matrix_and_healthz():
             ("case_seg2", seg_names[2], False),
             ("case_man_inplace", "mut.gpsm", False),
             ("case_ctime_tamper", seg_names[1], True),
+            ("case_rollup", rollup_name, False),
+            ("case_rolled_seg", seg_names[1], False),  # the tile comes from the rollup, but later answers may not
         ]
         for cname, target_name, restore_mtime in cases:
-            dc, mc = clone_case(cname)
+            dc, mc = clone_case(cname, rolled_dir if cname.startswith("case_roll") else base_dir)
             proc, port = start_server([mc])
             try:
                 st, rh, _ = http_req(port, "/tiles/mut/0/0/0.png")
@@ -763,3 +1074,61 @@ def test_rlimit_nofile_startup_refusal():
         res = run_cli(["serve", "--host", "127.0.0.1", "--port", "0", man], check=False, preexec_fn=lower_nofile)
         assert res.returncode != 0, "serve with manifest unexpectedly succeeded under RLIMIT_NOFILE=128"
         assert "RLIMIT_NOFILE" in res.stderr, f"expected RLIMIT_NOFILE error, got stderr={res.stderr!r}"
+
+
+def test_the_page_draws_a_histogram_where_its_points_are():
+    """catches: bars, peaks and times under the mouse placed by the histogram's first bin instead of the slider's first step, so that a segmented dataset's page names the wrong hour (step 41)"""
+    if not browser.available():
+        print("SKIPPED: no Chrome")
+        return
+    with tempfile.TemporaryDirectory(prefix="gpstiles-e2e-manpage-") as td:
+        work = pathlib.Path(td)
+        anchor, step, first, steps = 1700000000, 60, 1003, 2000  # the first point is inside a bin: 8 steps per bin, edges at multiples of 8
+        many = [1 + (i * 7) % 5 + (40 if i == 1234 else 0) for i in range(steps)]
+        parts = []
+        for name, part in (("a", range(0, 900)), ("b", range(900, steps))):
+            points = [(-73.98, 40.75, anchor + (first + i) * step) for i in part for _ in range(many[i])]
+            parts.append(build_epoch_seg(work, name, points, grid=f"{anchor}:{step}"))
+        run_cli(["manifest", "add", work / "page.gpsm", *parts])
+        proc, port = start_server([work / "page.gpsm"])
+        try:
+            with browser.Browser(1200, 800) as chrome:
+                chrome.open(f"http://127.0.0.1:{port}/#page/12/40.75/-73.98")
+                chrome.wait("state.hist && state.hist.total > 0 && state.peaks.length > 0")
+                assert chrome.js("[state.time.min, state.time.maxBucket]") == [anchor + first * step, steps - 1]
+                bins = chrome.js("state.hist.counts.slice(0, state.hist.active_bins).map((n, i) => [n, ...binSteps(state.hist, i)])")
+                assert bins[0][1] == 0 and bins[-1][2] == steps - 1 and len(bins) > 200, (bins[0], bins[-1], len(bins))
+                assert all(a[2] + 1 == b[1] for a, b in zip(bins, bins[1:])), "bars overlap or leave gaps"
+                assert all(n == sum(many[b0:b1 + 1]) for n, b0, b1 in bins), "a bar's points aren't the ones at its place"
+                peak = chrome.js("state.peaks[0]")
+                assert peak["b0"] <= 1234 <= peak["b1"] and peak["t0"] == anchor + (first + peak["b0"]) * step, peak
+                # The mouse at a step shows the bin that holds this step.
+                for at in (0, 4, 5, 700, 1234, steps - 1):
+                    chrome.js(f"""(() => {{ const w = document.getElementById("time-spark-wrap"), r = w.getBoundingClientRect();
+                        w.dispatchEvent(new PointerEvent("pointermove", {{clientX: r.left + r.width * ({at} + 0.5) / {steps}, clientY: r.top + 5, bubbles: true}})); return 0; }})()""")
+                    b = chrome.js("sparkHoverBin")
+                    assert bins[b][1] <= at <= bins[b][2], (at, b, bins[b])
+                    text = chrome.js("document.getElementById('time-meta').textContent")
+                    when = time.strftime("%Y-%m-%d %H:%M", time.gmtime(anchor + (first + bins[b][1]) * step))
+                    assert text.startswith(f"{bins[b][0]:,} pts") and f"· {when}" in text, (at, text, when)
+                # New data arrives while the page is open. Until the page knows the new times, a histogram has more bins than the
+                # slider has steps: those bins have no bar, and nothing the page draws or says is after the slider's end.
+                later = [(-73.98, 40.75, anchor + (first + i) * step) for i in range(steps, 2 * steps) for _ in range(9)]
+                run_cli(["manifest", "add", work / "page.gpsm", build_epoch_seg(work, "c", later, grid=f"{anchor}:{step}")])
+                deadline = time.time() + 20
+                while json.loads(http_req(port, "/api/datasets/page")[2])["points"] != sum(many) + len(later):
+                    assert time.time() < deadline, "the server didn't take the new segment"
+                    time.sleep(0.05)
+                asked = json.dumps({"bbox": "-74.1,40.6,-73.8,40.9"})
+                chrome.js(f"fetch('/api/datasets/page/histogram?bins=256&bbox=' + {asked}.bbox).then((r) => r.json()).then((h) => {{ window.newer = h; }}), 0")
+                chrome.wait("window.newer")
+                rates = chrome.js("Array.from(histRates(newer).rates)")
+                spans = chrome.js("newer.counts.slice(0, newer.active_bins).map((n, i) => [n, ...binSteps(newer, i)])")
+                after = [i for i, (_, b0, b1) in enumerate(spans) if b1 < b0]
+                assert len(after) > 50 and all(spans[i][0] > 0 and rates[i] == 0 for i in after), "a bar after the slider's end"
+                assert all(rates[i] == n / (b1 - b0 + 1) for i, (n, b0, b1) in enumerate(spans) if i not in after), "a bar's height"
+                peaks = chrome.js("computePeaks(newer)")
+                assert peaks and all(0 <= k["b0"] <= k["b1"] <= steps - 1 for k in peaks), peaks
+                assert not chrome.problems(), chrome.problems()
+        finally:
+            stop_server(proc)

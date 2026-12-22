@@ -781,15 +781,25 @@ function syncTimeScope() {
   if (sparkHoverBin < 0 && state.time) $("time-meta").textContent = defaultTimeMeta();
 }
 
-// Identify top 3 spatially separated true local maxima on the active histogram (plateau-aware, rate-normalized for partial final bin).
+// The slider's steps that bin i of a histogram covers, first and last. Bins have round edges, so the first can start before
+// the slider does and the last can end after it.
+function binSteps(h, i) {
+  const from = (h.t_epoch - state.time.min) / h.t_step + i * h.bin_buckets;
+  return [Math.max(0, from), Math.min(state.time.maxBucket, from + h.bin_buckets - 1)];
+}
+// Points per step. A bin after the slider's end has none: the data grew, and the page is about to learn its new times.
+function binRate(h, i) {
+  const [b0, b1] = binSteps(h, i);
+  return b1 < b0 ? 0 : (h.counts[i] || 0) / (b1 - b0 + 1);
+}
+// Identify top 3 spatially separated true local maxima on the active histogram (plateau-aware, rate-normalized for partial bins).
 function computePeaks(h) {
-  if (!h || !h.counts || h.counts.length === 0) return [];
+  if (!h || !h.counts || h.counts.length === 0 || !state.time) return [];
   const activeCount = Math.min(h.counts.length, h.active_bins || h.counts.length);
   const rates = [];
   for (let i = 0; i < activeCount; i++) {
-    const b0 = i * h.bin_buckets, b1 = Math.min(h.max_bucket, (i + 1) * h.bin_buckets - 1);
-    const widthB = Math.max(1, b1 - b0 + 1);
-    rates.push({ i, b0, b1, count: h.counts[i] || 0, rate: (h.counts[i] || 0) / widthB });
+    const [b0, b1] = binSteps(h, i);
+    rates.push({ i, b0, b1, count: h.counts[i] || 0, rate: binRate(h, i) });
   }
   const cands = [];
   for (let i = 0; i < activeCount; ) {
@@ -820,7 +830,7 @@ function computePeaks(h) {
     for (let j = Math.max(0, c.i - sep); j <= Math.min(activeCount - 1, c.i + sep); j++) used[j] = 1;
     out.push({
       bin: c.i, b0: c.b0, b1: c.b1, count: c.count,
-      t0: h.t_epoch + c.b0 * h.t_step, t1: h.t_epoch + (c.b1 + 1) * h.t_step, showSec,
+      t0: state.time.min + c.b0 * h.t_step, t1: state.time.min + (c.b1 + 1) * h.t_step, showSec,
     });
   }
   return out;
@@ -839,8 +849,7 @@ function histRates(h) {
   const rates = new Float64Array(activeCount);
   let maxRate = 0;
   for (let i = 0; i < activeCount; i++) {
-    const b0 = i * h.bin_buckets, b1 = Math.min(h.max_bucket, (i + 1) * h.bin_buckets - 1);
-    const r = h.counts[i] / Math.max(1, b1 - b0 + 1);
+    const r = binRate(h, i);
     rates[i] = r;
     if (r > maxRate) maxRate = r;
   }
@@ -851,12 +860,12 @@ function drawHistBars(ctx, h, w, ht, dpr, fillStyle, sharedMax = 0) {
   const { activeCount, rates, maxRate } = histRates(h);
   const denom = sharedMax > 0 ? sharedMax : maxRate;
   if (denom <= 0) return;
-  const totalBuckets = h.max_bucket + 1;
+  const totalBuckets = state.time.maxBucket + 1;
   const padTop = Math.round(7 * dpr), usable = Math.max(1, ht - padTop);
   ctx.fillStyle = fillStyle;
   for (let i = 0; i < activeCount; i++) {
     if (rates[i] <= 0) continue;
-    const b0 = i * h.bin_buckets, b1 = Math.min(h.max_bucket, (i + 1) * h.bin_buckets - 1);
+    const [b0, b1] = binSteps(h, i);
     const x0 = (b0 / totalBuckets) * w, x1 = ((b1 + 1) / totalBuckets) * w;
     const bh = Math.max(dpr, Math.min(1, rates[i] / denom) * usable);
     ctx.fillRect(x0, ht - bh, Math.max(dpr, x1 - x0 - (x1 - x0 > 2 * dpr ? 0.5 * dpr : 0)), bh);
@@ -883,7 +892,7 @@ function drawSparkline() {
   // Subtle peak triangles along top edge of sparkline.
   const active = bh || h;
   if (active && state.peaks.length > 0) {
-    const totalBuckets = active.max_bucket + 1;
+    const totalBuckets = t.maxBucket + 1;
     ctx.fillStyle = bh ? "#fbbf24" : "#4fd1b5";
     for (let k = 0; k < state.peaks.length; k++) {
       const pk = state.peaks[k];
@@ -898,9 +907,8 @@ function drawSparkline() {
     }
   }
   if (sparkHoverBin >= 0 && active && sparkHoverBin < (active.active_bins || active.counts.length)) {
-    const totalBuckets = active.max_bucket + 1;
-    const b0 = sparkHoverBin * active.bin_buckets;
-    const b1 = Math.min(active.max_bucket, (sparkHoverBin + 1) * active.bin_buckets - 1);
+    const totalBuckets = t.maxBucket + 1;
+    const [b0, b1] = binSteps(active, sparkHoverBin);
     const x0 = (b0 / totalBuckets) * w, x1 = ((b1 + 1) / totalBuckets) * w;
     ctx.fillStyle = "rgba(255, 255, 255, 0.22)";
     ctx.fillRect(x0, 0, Math.max(dpr, x1 - x0), ht);
@@ -936,8 +944,8 @@ function updateSparkHoverText() {
   }
   const maxBin = (active.active_bins || active.counts.length) - 1;
   if (sparkHoverBin > maxBin) { sparkHoverBin = -1; $("time-meta").textContent = defaultTimeMeta(); return; }
-  const b0 = sparkHoverBin * active.bin_buckets, b1 = Math.min(active.max_bucket, (sparkHoverBin + 1) * active.bin_buckets - 1);
-  const t0 = active.t_epoch + b0 * active.t_step, t1 = active.t_epoch + (b1 + 1) * active.t_step;
+  const [b0, b1] = binSteps(active, sparkHoverBin);
+  const t0 = state.time.min + b0 * active.t_step, t1 = state.time.min + (b1 + 1) * active.t_step;
   const showSec = active.bin_buckets * active.t_step < 60;
   const tag = state.boxHist ? " in box" : "";
   $("time-meta").textContent = `${format(active.counts[sparkHoverBin] || 0)} pts${tag} · ${formatShortUtc(t0, showSec)} – ${formatShortUtc(t1, showSec)}`;
@@ -1380,7 +1388,8 @@ $("time-spark-wrap").addEventListener("pointermove", (e) => {
   }
   const active = state.boxHist || state.hist;
   if (!active || !active.bin_buckets) return;
-  const idx = Math.min((active.active_bins || active.counts.length) - 1, Math.floor(b / active.bin_buckets));
+  const fromEpoch = b + (t.min - active.t_epoch) / active.t_step;
+  const idx = Math.min((active.active_bins || active.counts.length) - 1, Math.floor(fromEpoch / active.bin_buckets));
   if (idx !== sparkHoverBin) {
     sparkHoverBin = idx;
     updateSparkHoverText();

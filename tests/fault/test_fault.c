@@ -1347,7 +1347,7 @@ static void sweep_wm_read_batch(void)
     uint64_t wm_bytes = 0u;
     uint32_t wm_crc = 0u;
     fi_reset_all();
-    if (wm_write_section(wmf, spool, n, &params, NULL, 64u << 20, &wm_bytes, &wm_crc) != BUILD_OK)
+    if (wm_write_section(wmf, spool, n, &params, NULL, 64u << 20, NULL, &wm_bytes, &wm_crc) != BUILD_OK)
         failf("wm_rb_setup", 0, 0, "wm_write_section failed");
     fclose(spool);
     if (fflush(wmf) != 0)
@@ -1767,6 +1767,28 @@ static void fi_write_file_bytes(const char *path, const unsigned char *buf, size
         failf("man_restore", 0, 0, "failed restoring baseline manifest");
 }
 
+/* Open descriptors. All are counted: the lowest free number alone would hide a leak above it. */
+static int fi_open_fds(void)
+{
+    int open_fds = 0;
+    for (int fd = 0; fd < 256; fd++)
+        open_fds += fcntl(fd, F_GETFD) >= 0;
+    return open_fds;
+}
+
+/* How many files there are in the folder. */
+static unsigned fi_files_in(const char *dir)
+{
+    unsigned n = 0u;
+    DIR *d = opendir(dir);
+    if (d == NULL)
+        failf("man_files", 0, 0, "opendir failed");
+    while (readdir(d) != NULL)
+        n++;
+    closedir(d);
+    return n;
+}
+
 static void sweep_manifest_atomic_commit(void)
 {
     fi_disarm();
@@ -1778,16 +1800,20 @@ static void sweep_manifest_atomic_commit(void)
     const int64_t anchor = 1700000000;
     const uint32_t step = 60u;
     const size_t npts = 240u;
-    char p_s0[320], p_s1[320], p_s2[320], p_man[320], p_dst[320];
+    char p_s0[320], p_s1[320], p_s2[320], p_s3[320], p_man[320], p_dst[320], p_rolled[320], p_keep[320];
     snprintf(p_s0, sizeof p_s0, "%s/src0.gpt2", dir);
     snprintf(p_s1, sizeof p_s1, "%s/src1.gpt2", dir);
     snprintf(p_s2, sizeof p_s2, "%s/src2.gpt2", dir);
+    snprintf(p_s3, sizeof p_s3, "%s/src3.gpt2", dir);
     snprintf(p_man, sizeof p_man, "%s/ds.gpsm", dir);
     snprintf(p_dst, sizeof p_dst, "%s/dst.gpsm", dir);
+    snprintf(p_rolled, sizeof p_rolled, "%s/rolled.gpsm", dir);
+    snprintf(p_keep, sizeof p_keep, "%s/keep.gpsm", dir);
 
     if (fi_build_slot_seg(p_s0, anchor, step, anchor + 100 * (int64_t)step, npts) != 0 ||
         fi_build_slot_seg(p_s1, anchor, step, anchor + 1500 * (int64_t)step, npts) != 0 ||
-        fi_build_slot_seg(p_s2, anchor, step, anchor + 3000 * (int64_t)step, npts) != 0)
+        fi_build_slot_seg(p_s2, anchor, step, anchor + 3000 * (int64_t)step, npts) != 0 ||
+        fi_build_slot_seg(p_s3, anchor, step, anchor + 4500 * (int64_t)step, npts) != 0)
         failf("man_fi_setup", 0, 0, "failed building test epoch segments");
 
     char err[192];
@@ -1816,6 +1842,17 @@ static void sweep_manifest_atomic_commit(void)
     if (dst_base_man == NULL)
         failf("man_fi_setup", 0, 0, "failed reading dst baseline manifest");
 
+    fi_write_file_bytes(p_keep, base_man, base_len); /* gc leaves alone what another manifest names */
+    /* The same two segments with a rollup, in a manifest of its own. */
+    const struct manifest_merge_opts mopts = {.mem_bytes = 8u * 1024u * 1024u};
+    if (manifest_cmd_add(p_rolled, init_segs, 2u, &ci, err, sizeof err) != 0 ||
+        manifest_cmd_rollup(p_rolled, &mopts, &ci, err, sizeof err) != 0 || ci.generation != 2u || ci.rollup_segments != 2u)
+        failf("man_fi_setup", 0, 0, "manifest_cmd_rollup failed");
+    size_t rolled_len = 0u;
+    unsigned char *rolled_man = fi_read_file_bytes(p_rolled, &rolled_len);
+    if (rolled_man == NULL)
+        failf("man_fi_setup", 0, 0, "failed reading manifest with a rollup");
+
     struct {
         enum fi_class cls;
         enum fi_action act;
@@ -1840,43 +1877,63 @@ static void sweep_manifest_atomic_commit(void)
     uint64_t cls_inj[FI_CLASS_N] = {0};
     uint64_t faulted_commits = 0u;
 
-    /* Sweep Op 0 = add, Op 1 = drop, Op 2 = compact (in-place), Op 3 = compact (out-of-place over existing dst.gpsm) */
-    for (int op = 0; op < 4; op++) {
-        const char *label = op == 0 ? "man_add" : op == 1 ? "man_drop" : op == 2 ? "man_compact" : "man_compact_oop";
-        const char *target_man = (op == 3) ? p_dst : p_man;
-        uint32_t prev_segs = (op == 3) ? 1u : 2u;
-        uint64_t prev_pts = 2u * npts;
-        uint32_t new_segs = op == 0 ? 3u : 1u;
-        uint64_t new_pts = op == 0 ? 3u * npts : op == 1 ? npts : 2u * npts;
+    enum man_op { OP_ADD, OP_DROP, OP_COMPACT, OP_COMPACT_ELSEWHERE, OP_ROLLUP };
+    static const struct {
+        const char *label;
+        enum man_op op;
+        int rolled;            /* starts with a rollup */
+        int threads;           /* the files are verified at the same time, so any of them can meet the fault */
+        uint32_t segs, days;   /* afterwards: segments, and points in npts */
+        uint32_t rollup_segs;  /* afterwards: segments in the rollup */
+    } ops[] = {
+        {"man_add", OP_ADD, 0, 0, 3u, 3u, 0u},
+        {"man_add_two", OP_ADD, 0, 0, 4u, 4u, 0u}, /* one of them fails: nothing of the other stays */
+        {"man_add_threads", OP_ADD, 0, 1, 4u, 4u, 0u},
+        {"man_drop", OP_DROP, 0, 0, 1u, 1u, 0u},
+        {"man_compact", OP_COMPACT, 0, 0, 1u, 2u, 0u},
+        {"man_compact_oop", OP_COMPACT_ELSEWHERE, 0, 0, 1u, 2u, 0u}, /* over the existing dst.gpsm */
+        {"man_rollup", OP_ROLLUP, 0, 0, 2u, 2u, 2u},
+        {"man_add_rolled", OP_ADD, 1, 0, 3u, 3u, 2u},
+        {"man_drop_rolled", OP_DROP, 1, 0, 1u, 1u, 0u},
+        {"man_compact_rolled", OP_COMPACT, 1, 0, 1u, 2u, 0u},
+    };
+    for (size_t oi = 0u; oi < sizeof ops / sizeof ops[0]; oi++) {
+        const enum man_op op = ops[oi].op;
+        const char *label = ops[oi].label;
+        const char *target_man = op == OP_COMPACT_ELSEWHERE ? p_dst : p_man;
+        const uint32_t prev_segs = op == OP_COMPACT_ELSEWHERE ? 1u : 2u, prev_rollup = ops[oi].rolled ? 2u : 0u;
+        const uint64_t prev_gen = ops[oi].rolled ? 2u : 1u, prev_pts = 2u * npts;
+        const uint32_t new_segs = ops[oi].segs, new_rollup = ops[oi].rollup_segs;
+        const uint64_t new_pts = ops[oi].days * npts;
         for (size_t c = 0u; c < sizeof cfgs / sizeof cfgs[0]; c++) {
             for (uint64_t n = 1u;; n++) {
                 fi_disarm();
-                fi_write_file_bytes(p_man, base_man, base_len);
+                fi_write_file_bytes(p_man, ops[oi].rolled ? rolled_man : base_man, ops[oi].rolled ? rolled_len : base_len);
                 fi_write_file_bytes(p_dst, dst_base_man, dst_base_len);
                 uint32_t gcr = 0u, gck = 0u;
                 (void)manifest_cmd_gc(p_man, 0, &gcr, &gck, err, sizeof err);
                 (void)manifest_cmd_gc(p_dst, 0, &gcr, &gck, err, sizeof err);
 
                 fi_reset_all();
-                fi_set_force_single_thread(1);
+                fi_set_force_single_thread(!ops[oi].threads);
                 fi_arm(cfgs[c].cls, n, cfgs[c].sticky, cfgs[c].act);
 
                 int rc = -1;
-                if (op == 0) {
-                    const char *add1[1] = {p_s2};
-                    rc = manifest_cmd_add(p_man, add1, 1u, &ci, err, sizeof err);
-                } else if (op == 1) {
-                    uint32_t dropped = 0u;
-                    rc = manifest_cmd_drop(p_man, MANIFEST_DROP_BEFORE, anchor + 1500 * (int64_t)step, NULL, &ci,
-                                           &dropped, err, sizeof err);
-                } else if (op == 2) {
-                    struct manifest_merge_opts mopts = {.mem_bytes = 8u * 1024u * 1024u};
-                    uint32_t before_s = 0u;
-                    rc = manifest_cmd_merge_compact(p_man, p_man, &mopts, &ci, &before_s, err, sizeof err);
-                } else {
-                    struct manifest_merge_opts mopts = {.mem_bytes = 8u * 1024u * 1024u};
-                    uint32_t before_s = 0u;
-                    rc = manifest_cmd_merge_compact(p_man, p_dst, &mopts, &ci, &before_s, err, sizeof err);
+                uint32_t changed = 0u;
+                const char *add[2] = {p_s2, p_s3};
+                const int open_fds = fi_open_fds();
+                const unsigned files = fi_files_in(dir);
+                switch (op) {
+                case OP_ADD: rc = manifest_cmd_add(p_man, add, new_segs - prev_segs, &ci, err, sizeof err); break;
+                case OP_DROP:
+                    rc = manifest_cmd_drop(p_man, MANIFEST_DROP_BEFORE, anchor + 1500 * (int64_t)step, NULL, &ci, &changed,
+                                           err, sizeof err);
+                    break;
+                case OP_COMPACT:
+                case OP_COMPACT_ELSEWHERE:
+                    rc = manifest_cmd_merge_compact(p_man, target_man, &mopts, &ci, &changed, err, sizeof err);
+                    break;
+                case OP_ROLLUP: rc = manifest_cmd_rollup(p_man, &mopts, &ci, err, sizeof err); break;
                 }
                 uint64_t inj = fi_injected(cfgs[c].cls);
                 fi_disarm();
@@ -1886,14 +1943,18 @@ static void sweep_manifest_atomic_commit(void)
                     faulted_commits++;
                 cls_inj[cfgs[c].cls] += inj;
 
-                /* Invariant 1: ZERO leaked .tmp- files after any commit or injected failure! */
+                /* Invariant 1: ZERO leaked .tmp- files and descriptors after any commit or injected failure! */
                 fi_assert_no_tmp(dir, label, n);
+                if (fi_open_fds() != open_fds)
+                    failf(label, n, cfgs[c].sticky, "file descriptor leaked by a manifest commit");
+                if (fi_unsafe_commits() != 0u)
+                    failf(label, n, cfgs[c].sticky, "manifest in place before the names of its files were synced");
 
                 /* Invariant 2: On-disk target manifest ALWAYS passes full cryptographic/structural verification! */
                 struct manifest_verify_result mvr;
                 if (manifest_verify_path(target_man, &mvr) != VERIFY_OK)
                     failf(label, n, cfgs[c].sticky, "manifest corrupted after faulted atomic commit!");
-                if (op == 3) {
+                if (op == OP_COMPACT_ELSEWHERE) {
                     struct manifest_verify_result src_mvr;
                     if (manifest_verify_path(p_man, &src_mvr) != VERIFY_OK || src_mvr.generation != 1u ||
                         src_mvr.seg_count != 2u || src_mvr.total_points != 2u * npts)
@@ -1901,18 +1962,22 @@ static void sweep_manifest_atomic_commit(void)
                 }
 
                 if (rc == 0) {
-                    if (mvr.generation != 2u || mvr.seg_count != new_segs || mvr.total_points != new_pts)
+                    if (mvr.generation != prev_gen + 1u || mvr.seg_count != new_segs || mvr.total_points != new_pts ||
+                        mvr.rollup_segments != new_rollup)
                         failf(label, n, cfgs[c].sticky, "rc==0 produced wrong manifest state");
                 } else {
-                    if (op < 2 && cfgs[c].cls == FI_PREAD &&
+                    if (cfgs[c].cls == FI_PREAD &&
                         (cfgs[c].act == FI_ACT_EINTR || cfgs[c].act == FI_ACT_SHORT))
                         failf(label, n, cfgs[c].sticky, "retryable pread EINTR/SHORT failed atomic commit");
-                    int is_prev = (mvr.generation == 1u && mvr.seg_count == prev_segs && mvr.total_points == prev_pts);
+                    int is_prev = (mvr.generation == prev_gen && mvr.seg_count == prev_segs && mvr.total_points == prev_pts &&
+                                   mvr.rollup_segments == prev_rollup);
                     int is_post_rename_dirsync =
-                        (cfgs[c].cls == FI_FSYNC_DIR && mvr.generation == 2u && mvr.seg_count == new_segs &&
-                         mvr.total_points == new_pts);
+                        (cfgs[c].cls == FI_FSYNC_DIR && mvr.generation == prev_gen + 1u && mvr.seg_count == new_segs &&
+                         mvr.total_points == new_pts && mvr.rollup_segments == new_rollup);
                     if (!is_prev && !is_post_rename_dirsync)
                         failf(label, n, cfgs[c].sticky, "failed commit mutated manifest to invalid state");
+                    if (is_prev && fi_files_in(dir) != files)
+                        failf(label, n, cfgs[c].sticky, "failed commit left a file behind");
                 }
 
                 if (inj == 0u) {
@@ -1926,6 +1991,76 @@ static void sweep_manifest_atomic_commit(void)
                     break;
             }
         }
+    }
+
+    /* A merged file replaces others that gc then deletes. So a wrong bit in anything that a merge writes, in the merged file,
+     * in the times that wait in temporary files or in the manifest, is either noticed, and the manifest stays as it was, or
+     * leaves no trace (in a header that is written again at the end). `streamed`: with too little memory for the times. */
+    for (unsigned v = 0u; v < 4u; v++) {
+        const int rolled = (v & 1u) != 0u, streamed = (v & 2u) != 0u;
+        const char *label = rolled ? "man_rollup_flip" : streamed ? "man_compact_flip_streamed" : "man_compact_flip";
+        const struct manifest_merge_opts fopts = {.mem_bytes = streamed ? 1u : 8u * 1024u * 1024u};
+        uint64_t refused = 0u, flipped = 0u;
+        unsigned char *right = NULL; /* the manifest without a wrong bit: it has the fingerprints of its files */
+        size_t right_len = 0u;
+        for (uint64_t n = 1u, last = UINT64_MAX; n <= last; n++) {
+            fi_disarm();
+            fi_write_file_bytes(p_man, base_man, base_len);
+            uint32_t gcr = 0u, gck = 0u;
+            (void)manifest_cmd_gc(p_man, 0, &gcr, &gck, err, sizeof err);
+            (void)unlink(p_dst); /* it names the same merged file, which must be made anew */
+            (void)manifest_cmd_gc(p_man, 0, &gcr, &gck, err, sizeof err);
+            fi_reset_all();
+            fi_set_force_single_thread(1);
+            if (n > 1u)
+                fi_arm(FI_WRITE, n - 1u, 0, FI_ACT_FLIP);
+            int rc = rolled ? manifest_cmd_rollup(p_man, &fopts, &ci, err, sizeof err)
+                            : manifest_cmd_merge_compact(p_man, p_man, &fopts, &ci, &gck, err, sizeof err);
+            uint64_t writes = fi_calls(FI_WRITE), inj = fi_injected(FI_WRITE);
+            fi_disarm();
+            size_t got_len = 0u;
+            unsigned char *got = fi_read_file_bytes(p_man, &got_len);
+            if (n == 1u) { /* counts them */
+                if (rc != 0 || writes < 5u || got == NULL)
+                    failf(label, 0u, 0, "a merge without a fault failed");
+                last = writes + 1u;
+                right = got;
+                right_len = got_len;
+                continue;
+            }
+            if (rc == 0 && (got == NULL || got_len != right_len || memcmp(got, right, got_len) != 0))
+                failf(label, n - 1u, 0, "a wrong bit changed the merged data, and nobody noticed");
+            free(got);
+            g_total_sweeps++;
+            g_total_faults_injected += inj;
+            fi_assert_no_tmp(dir, label, n);
+            struct manifest_verify_result mvr;
+            if (manifest_verify_path(p_man, &mvr) != VERIFY_OK)
+                failf(label, n - 1u, 0, "a damaged merged file got into the manifest");
+            if (mvr.generation != (rc == 0 ? 2u : 1u))
+                failf(label, n - 1u, 0, "a refused merge changed the manifest");
+            flipped += inj;
+            refused += rc != 0;
+        }
+        free(right);
+        if (refused < 3u)
+            failf(label, flipped, 0, "too few merges with a wrong bit were refused");
+    }
+
+    /* A segment that is already in the folder under its final name, as after a power cut before the manifest was written:
+     * its name, too, must be synced before the manifest that needs it. */
+    {
+        fi_disarm();
+        const char *add1[1] = {p_s2};
+        fi_write_file_bytes(p_man, base_man, base_len);
+        if (manifest_cmd_add(p_man, add1, 1u, &ci, err, sizeof err) != 0)
+            failf("man_leftover", 0, 0, "add failed");
+        fi_write_file_bytes(p_man, base_man, base_len); /* back to before; the segment stays */
+        fi_reset_all();
+        if (manifest_cmd_add(p_man, add1, 1u, &ci, err, sizeof err) != 0 || fi_calls(FI_RENAME) != 1u)
+            failf("man_leftover", 1u, 0, "adding a segment that is already in the folder must rename the manifest alone");
+        if (fi_unsafe_commits() != 0u)
+            failf("man_leftover", 1u, 0, "manifest in place before the names of its files were synced");
     }
 
     /* Restore baseline manifests */
@@ -1970,35 +2105,43 @@ static void sweep_manifest_atomic_commit(void)
             failf("man_pad1000", fn, 1, "failed commit altered prior manifest");
     }
 
-    /* Verify ZERO file-descriptor leaks when manifest_open fails under FI_ALLOC at every allocation point!
-     * Count ALL open descriptors across 0..255 (not just lowest free fd) so high-numbered segment leaks cannot hide. */
+    /* Verify ZERO file-descriptor leaks when manifest_open fails under FI_ALLOC at every allocation point! */
     fi_disarm();
-    fi_write_file_bytes(p_man, base_man, base_len);
-    int base_open = 0;
-    for (int fd = 0; fd < 256; fd++) {
-        if (fcntl(fd, F_GETFD) >= 0)
-            base_open++;
-    }
+    const int base_open = fi_open_fds();
     for (uint64_t n = 1u; n <= 40u; n++) {
         fi_reset_all();
         fi_arm(FI_ALLOC, n, 0, FI_ACT_ENOMEM);
         struct manifest *om = NULL;
-        int orc = manifest_open(p_man, NULL, &om, err, sizeof err);
+        int orc = manifest_open(p_rolled, NULL, &om, err, sizeof err); /* two segments and a rollup */
         uint64_t inj = fi_injected(FI_ALLOC);
         fi_disarm();
         g_total_sweeps++;
         g_total_faults_injected += inj;
         if (orc == 0)
             manifest_close(om);
-        int cur_open = 0;
-        for (int fd = 0; fd < 256; fd++) {
-            if (fcntl(fd, F_GETFD) >= 0)
-                cur_open++;
-        }
-        if (cur_open != base_open)
+        if (fi_open_fds() != base_open)
             failf("man_open_fd", n, 0, "file descriptor leaked across manifest_open FI_ALLOC failure");
         if (inj == 0u)
             break;
+    }
+
+    /* `verify` doesn't call a file damaged that can't be read, or that there is no memory for. */
+    for (unsigned cls = 0u; cls < 2u; cls++) {
+        for (uint64_t n = 1u;; n++) {
+            fi_reset_all();
+            fi_set_force_single_thread(1);
+            fi_arm(cls == 0u ? FI_PREAD : FI_ALLOC, n, 0, cls == 0u ? FI_ACT_EIO : FI_ACT_ENOMEM);
+            struct manifest_verify_result mvr;
+            const enum verify_status got = manifest_verify_path(p_rolled, &mvr);
+            const uint64_t inj = fi_injected(cls == 0u ? FI_PREAD : FI_ALLOC);
+            fi_disarm();
+            g_total_sweeps++;
+            g_total_faults_injected += inj;
+            if (got != (inj == 0u ? VERIFY_OK : cls == 0u ? VERIFY_IO_ERROR : VERIFY_NO_MEMORY))
+                failf(cls == 0u ? "man_verify_eio" : "man_verify_enomem", n, 0, mvr.message[0] != '\0' ? mvr.message : "ok");
+            if (inj == 0u)
+                break;
+        }
     }
 
     /* Manifest query (open + tile_counts_time + poly_query_limits) fault sweep + immediate retry */
@@ -2010,7 +2153,7 @@ static void sweep_manifest_atomic_commit(void)
     }
     struct manifest *man = NULL;
     if (manifest_open(p_man, NULL, &man, err, sizeof err) != 0)
-        failf("man_q_setup", 0, 0, "manifest_open failed");
+        failf("man_q_setup", 0, 0, err);
     struct area_polygon poly;
     memset(&poly, 0, sizeof poly);
     poly.n = 4u;
@@ -2065,6 +2208,7 @@ static void sweep_manifest_atomic_commit(void)
     }
     free(want_pr.rows);
     manifest_close(man);
+    free(rolled_man);
     free(dst_base_man);
     free(base_man);
     fi_rm_tree_shallow(dir);

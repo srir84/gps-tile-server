@@ -195,7 +195,7 @@ def test_the_real_docs_give_each_step_only_its_step_table_rows():
                             ("21", "Time index"), ("22", "Fast server"), ("23", "Benchmarks"),
                             ("24", "Reconcile"), ("25", "Checked-data"), ("26", "Sub-5 ms"),
                             ("27", "Reactor-inline"), ("28", "Interactive time"), ("29", "Adversarial"),
-                            ("30", "Billion-scale"), ("40", "Room to grow")]:
+                            ("30", "Billion-scale"), ("40", "Room to grow"), ("41", "`.gpsm` repair")]:
             assert repo.review(step).returncode == 0, step
             prompt = (repo.fake / "prompt.txt").read_text()
             design_rows = prompt.split("(DESIGN §12):\n")[1].split("\n\nTests this step")[0].splitlines()

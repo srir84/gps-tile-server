@@ -26,6 +26,7 @@
 #include "gpt2.h"
 #include "import.h"
 #include "manifest.h"
+#include "mapstats.h"
 #include "tilefile.h"
 #include "verify.h"
 
@@ -51,7 +52,7 @@ static int build_epoch_gpt2_file(const char *path, const struct pt_rec *pts, siz
 {
     FILE *in = tmpfile();
     FILE *runs = tmpfile();
-    FILE *out = fopen(path, "wb");
+    FILE *out = fopen(path, "w+b"); /* the writer reads larger files back */
     if (in == NULL || runs == NULL || out == NULL) {
         if (in)
             fclose(in);
@@ -213,6 +214,340 @@ static int collect_tf_row(uint32_t x, uint32_t y, uint16_t bkt, void *ctx)
         return 1;
     c->b->rows[c->b->n++] = (struct exp_row){x, y, c->t_epoch + (int64_t)bkt * (int64_t)c->t_step};
     return 0;
+}
+
+/* The rule of docs/FORMAT.md 4.6, checked from its two properties instead of its formula: a base is a multiple of
+ * 2^(bits - 1) at or before the first bucket, and fewer bits can't reach the last bucket from any such base. */
+static void check_slot_wm_params(uint32_t lo, uint32_t hi)
+{
+    const int64_t anchor = -5000, slot = -3;
+    const uint32_t step = 7u;
+    const int64_t start = anchor + slot * 65536 * (int64_t)step;
+    struct wm_params p;
+    CHECK(gpt2_slot_wm_params(anchor, step, slot, start + (int64_t)lo * step + 6, start + (int64_t)hi * step + 6, &p) == 0);
+    int64_t base = (p.t_epoch - start) / step;
+    uint32_t half = UINT32_C(1) << (p.wm_bits - 1u);
+    CHECK(p.t_epoch == start + base * step && p.t_min == p.t_epoch && p.t_max == start + (int64_t)hi * step + 6 && p.t_step == step);
+    CHECK(p.wm_bits >= 1u && p.wm_bits <= 16u && base >= 0 && base <= (int64_t)lo && base % half == 0);
+    CHECK((int64_t)hi - base == (int64_t)p.max_bucket && p.max_bucket < 2u * half);
+    CHECK(p.wm_bits == 1u || p.max_bucket >= half); /* also the fewest bits for the buckets as stored */
+    if (p.wm_bits > 1u) {
+        half /= 2u;
+        for (uint32_t m = 0u; m <= lo && half >= 64u; m += half)
+            CHECK(hi - m >= 2u * half);
+        for (uint32_t m = lo - lo % half, k = 0u; k < 3u; m -= half, k++) { /* the closest ones are the ones that could reach */
+            CHECK(hi - m >= 2u * half);
+            if (m < half)
+                break;
+        }
+    }
+}
+
+static void gpt2_slot_wm_params_counts_from_the_best_place(void)
+{
+    for (uint32_t lo = 0u; lo < 70u; lo++)
+        for (uint32_t hi = lo; hi < 140u; hi++)
+            check_slot_wm_params(lo, hi);
+    for (uint32_t i = 0u; i < 20000u; i++) {
+        uint32_t lo = (uint32_t)(check_rand() & 65535u), width = (uint32_t)(check_rand() & 65535u) >> (check_rand() & 15u);
+        check_slot_wm_params(lo, lo + width > 65535u ? 65535u : lo + width);
+    }
+    check_slot_wm_params(0u, 65535u);
+    check_slot_wm_params(65535u, 65535u);
+
+    /* A month of half hours takes 11 bits, or 12 where it lies badly, never 15 (NYC taxis, January 2010, docs/FORMAT.md 4.6). */
+    struct wm_params p;
+    CHECK(gpt2_slot_wm_params(1230768000, 1800u, 0, 1262304000, 1264982399, &p) == 0);
+    CHECK(p.wm_bits == 11u && p.max_bucket == 1599u && p.t_epoch == 1230768000 + INT64_C(17408) * 1800);
+
+    /* Not one slot, or not a time at all. */
+    CHECK(gpt2_slot_wm_params(0, 60u, 0, -1, 10, &p) == -1);
+    CHECK(gpt2_slot_wm_params(0, 60u, 0, 10, 9, &p) == -1);
+    CHECK(gpt2_slot_wm_params(0, 60u, 0, 0, INT64_C(65536) * 60, &p) == -1);
+    CHECK(gpt2_slot_wm_params(0, 60u, 0, 0, INT64_C(65536) * 60 - 1, &p) == 0 && p.wm_bits == 16u);
+    CHECK(gpt2_slot_wm_params(0, 0u, 0, 0, 1, &p) == -1);
+    CHECK(gpt2_slot_wm_params(IMPORT_TIME_MAX - 5, 60u, 0, IMPORT_TIME_MAX, IMPORT_TIME_MAX + 1, &p) == -1);
+    CHECK(gpt2_slot_wm_params(IMPORT_TIME_MAX - 5, 60u, 0, IMPORT_TIME_MAX, IMPORT_TIME_MAX, &p) == 0 && p.wm_bits == 1u);
+}
+
+/* Writes a slot file again the way step 38 did: its time index counts from the slot's start. */
+static int write_as_step38(const char *in_path, const char *out_path)
+{
+    struct tilefile tf;
+    struct gpt2_epoch_slot es;
+    if (tilefile_open(in_path, &tf) != TILEFILE_OK)
+        return -1;
+    int rc = -1;
+    const struct wm_index *wm = tilefile_wm(&tf);
+    FILE *out = fopen(out_path, "w+b");
+    struct gpt2_cursor *cur = gpt2_cursor_new(tf.v2);
+    struct wm_cursor *wcur = wm_cursor_new(wm);
+    struct gpt2_writer *w = NULL;
+    struct wm_tmp_factory tmp = {.open = ut_open_tmp, .ctx = NULL};
+    if (out == NULL || cur == NULL || wcur == NULL || !tilefile_epoch_slot_info(&tf, &es))
+        goto done;
+    struct wm_params p = *wm_get_params(wm);
+    uint32_t base = (uint32_t)((p.t_epoch - es.t_epoch) / p.t_step);
+    p.t_min = p.t_epoch = es.t_epoch;
+    p.max_bucket += base;
+    p.wm_bits = 1u;
+    while (p.max_bucket >> p.wm_bits != 0u)
+        p.wm_bits++;
+    if (gpt2_writer_start_timed(out, tf.header.count, 4096u, &p, &tmp, 1u << 20, &w) != BUILD_OK)
+        goto done;
+    gpt2_writer_set_epoch_slot(w, es.grid_anchor, es.slot_index, es.t_data_min);
+    for (uint64_t i = 0u; i < tf.header.count; i++) {
+        uint64_t code = 0u;
+        uint16_t bucket = 0u;
+        if (gpt2_read_code(cur, i, &code) != 0 || wm_access(wcur, i, &bucket) != 0 ||
+            gpt2_writer_push_timed(w, code, (uint16_t)(bucket + base)) != BUILD_OK)
+            goto done;
+    }
+    rc = gpt2_writer_finish(w, &tf.header) == BUILD_OK ? 0 : -1;
+done:
+    gpt2_writer_free(w);
+    wm_cursor_free(wcur);
+    gpt2_cursor_free(cur);
+    if (out != NULL && fclose(out) != 0)
+        rc = -1;
+    tilefile_close(&tf);
+    return rc;
+}
+
+/* The histogram docs/FORMAT.md and area.h describe, from the points themselves. */
+static void oracle_hist(const struct pt_rec *pts, size_t n, const struct area_box *box, int64_t start, uint32_t step,
+                        uint32_t bins, struct area_histogram *want)
+{
+    uint64_t lo = UINT64_MAX, hi = 0u;
+    for (size_t i = 0u; i < n; i++) {
+        uint64_t b = (uint64_t)(pts[i].ts - start) / step;
+        lo = b < lo ? b : lo;
+        hi = b > hi ? b : hi;
+    }
+    uint64_t width = 1u;
+    while (hi / width - lo / width + 1u > bins)
+        width *= 2u;
+    memset(want, 0, sizeof *want);
+    want->requested_bins = want->bins = bins;
+    want->active_bins = (uint32_t)(hi / width - lo / width + 1u);
+    want->t_epoch = start + (int64_t)(lo / width * width * step);
+    want->t_step = step;
+    want->t_max = start + (int64_t)(hi * step);
+    want->max_bucket = hi - lo / width * width;
+    want->bin_buckets = width;
+    want->bin_seconds = width * step;
+    for (size_t i = 0u; i < n; i++) {
+        uint32_t x = 0u, y = 0u;
+        geo_split(pts[i].code, &x, &y);
+        if (x < box->x0 || x > box->x1 || y < box->y0 || y > box->y1)
+            continue;
+        want->counts[(uint64_t)(pts[i].ts - start) / step / width - lo / width]++;
+        want->total++;
+    }
+}
+
+static void manifest_answers_do_not_depend_on_where_segments_count_time_from(void)
+{
+    char dir_tmpl[] = "/tmp/gpstiles-ut-base-XXXXXX";
+    char *dir = mkdtemp(dir_tmpl);
+    CHECK(dir != NULL);
+    enum { SEGS = 9, MAX_N = 1200 };
+    struct pt_rec *all = malloc((size_t)SEGS * MAX_N * sizeof *all);
+    CHECK(all != NULL);
+    const char *boxes[3] = {"-180,-85,180,85", "-74.03,40.70,-73.95,40.78", "-73.981,40.749,-73.979,40.751"};
+    unsigned from_inside = 0u, multi_slot = 0u, joined = 0u;
+
+    for (unsigned round = 0u; round < 12u; round++) {
+        const uint32_t step = round % 3u == 0u ? 1u : round % 3u == 1u ? 60u : 1800u;
+        const int64_t anchor = round % 2u == 0u ? 1230768000 : -86400 * 400;
+        /* Every fourth round has all its files in one slot, the round after that has its second file in a later one. */
+        const int one_slot = round % 4u == 0u, next_slot = round % 4u == 1u;
+        const unsigned segs = one_slot || next_slot ? 2u + (unsigned)(check_rand() % (SEGS - 1u)) : 1u + (unsigned)(check_rand() % SEGS);
+        const int64_t first_slot = (int64_t)(check_rand() % 5u) - 3;
+        char paths[3][SEGS][320]; /* as built now, as built by step 38, and one or the other */
+        const char *lists[3][SEGS];
+        size_t n = 0u;
+        /* Segments are pieces of time, in order: gaps and lengths from one bucket to a good part of a slot. */
+        uint64_t at = one_slot ? check_rand() % 20000u : next_slot ? 60000u + check_rand() % 5000u : check_rand() % 65536u;
+        for (unsigned i = 0u; i < segs; i++) {
+            uint64_t len = 1u + (check_rand() % 20000u >> (one_slot ? 5u : check_rand() % 14u));
+            if ((at & 65535u) + len > 65536u)
+                at = (at | 65535u) + 1u;
+            const int64_t slot = first_slot + (int64_t)(at >> 16), start = anchor + slot * 65536 * (int64_t)step;
+            multi_slot += i > 0u && at >> 16 != 0u;
+            const size_t count = 1u + (size_t)(check_rand() % MAX_N >> (check_rand() % 6u));
+            for (size_t k = 0u; k < count; k++) {
+                double lon = -74.05 + (double)(check_rand() % 1000u) / 1000.0 * 0.14, lat = 40.68 + (double)(check_rand() % 1000u) / 1000.0 * 0.14;
+                uint64_t b = (at & 65535u) + (k == 0u ? 0u : k == 1u ? len - 1u : check_rand() % len);
+                all[n + k] = (struct pt_rec){k % 7u == 3u ? geo_code(geo_world_x(-73.98), geo_world_y(40.75)) : geo_code(geo_world_x(lon), geo_world_y(lat)),
+                                             start + (int64_t)(b * step + check_rand() % step)};
+            }
+            snprintf(paths[0][i], sizeof paths[0][i], "%s/r%u-new%u.gpt2", dir, round, i);
+            snprintf(paths[1][i], sizeof paths[1][i], "%s/r%u-old%u.gpt2", dir, round, i);
+            CHECK(build_epoch_gpt2_file(paths[0][i], all + n, count, 1, anchor, step, 1, slot, 4096u) == 0);
+            CHECK(write_as_step38(paths[0][i], paths[1][i]) == 0);
+            memcpy(paths[2][i], paths[check_rand() % 2u][i], sizeof paths[2][i]);
+            for (unsigned v = 0u; v < 3u; v++)
+                lists[v][i] = paths[v][i];
+            struct tilefile a, b;
+            struct verify_result vr;
+            CHECK(tilefile_verify_path(paths[0][i], &vr) == VERIFY_OK && tilefile_verify_path(paths[1][i], &vr) == VERIFY_OK);
+            CHECK(tilefile_open(paths[0][i], &a) == TILEFILE_OK && tilefile_open(paths[1][i], &b) == TILEFILE_OK);
+            const struct wm_params *pa = wm_get_params(tilefile_wm(&a)), *pb = wm_get_params(tilefile_wm(&b));
+            CHECK(pb->t_epoch == start && pa->t_epoch >= start && pa->wm_bits <= pb->wm_bits);
+            from_inside += pa->t_epoch != start;
+            tilefile_close(&a);
+            tilefile_close(&b);
+            n += count;
+            at += len + (check_rand() % 90000u >> (one_slot ? 5u : check_rand() % 16u));
+            if (next_slot && i == 0u)
+                at += 6000u;
+        }
+
+        struct manifest *man[3] = {NULL, NULL, NULL};
+        char err[192];
+        for (unsigned v = 0u; v < 3u; v++) {
+            char path[320];
+            struct manifest_commit_info ci;
+            snprintf(path, sizeof path, "%s/r%u-%u.gpsm", dir, round, v);
+            CHECK(manifest_cmd_add(path, lists[v], segs, &ci, err, sizeof err) == 0);
+            CHECK(manifest_open(path, NULL, &man[v], err, sizeof err) == 0);
+        }
+        const int64_t grid_start = man[0]->segs[0].t_epoch;
+        struct area_polygon poly;
+        const char *why = NULL;
+        CHECK(area_parse_poly_msg("-74.03,40.70,-73.94,40.71,-73.93,40.79,-74.02,40.78", &poly, &why) == AREA_OK);
+        for (uint32_t bins = 64u; bins <= 256u; bins *= 2u) {
+            for (size_t bi = 0u; bi < 3u; bi++) {
+                struct area_box box;
+                struct area_histogram want, got;
+                CHECK(area_parse_bbox(boxes[bi], &box, &why) == 0);
+                oracle_hist(all, n, &box, grid_start, step, bins, &want);
+                CHECK(bi > 0u || want.total == n);
+                for (unsigned v = 0u; v < 3u; v++) {
+                    CHECK(manifest_area_histogram(man[v], &box, bins, &got) == AREA_OK);
+                    CHECK(memcmp(&want, &got, sizeof want) == 0);
+                }
+            }
+            struct manifest_poly_result pr[3];
+            struct area_poly_request req = {.bins = bins};
+            for (unsigned v = 0u; v < 3u; v++)
+                CHECK(manifest_poly_query_limits(man[v], &poly, &req, NULL, &pr[v], &why) == AREA_OK);
+            CHECK(memcmp(&pr[0].hist, &pr[1].hist, sizeof pr[0].hist) == 0 && memcmp(&pr[0].hist, &pr[2].hist, sizeof pr[0].hist) == 0);
+            uint64_t sum = 0u;
+            for (uint32_t i = 0u; i < bins; i++)
+                sum += pr[0].hist.counts[i];
+            CHECK_EQ_U64(pr[0].hist.total, sum);
+        }
+
+        /* Counts and rows in time windows that begin and end anywhere, with the time each row carries. */
+        struct exp_row *rows = malloc(3u * n * sizeof *rows);
+        CHECK(rows != NULL);
+        for (unsigned q = 0u; q < 8u; q++) {
+            int64_t t0 = all[check_rand() % n].ts - (int64_t)(check_rand() % 3u) * step, t1 = all[check_rand() % n].ts;
+            if (t0 > t1) {
+                int64_t t = t0;
+                t0 = t1;
+                t1 = t;
+            }
+            struct area_box box;
+            CHECK(area_parse_bbox(boxes[q % 3u], &box, &why) == 0);
+            uint64_t want = 0u, got = 0u;
+            for (size_t i = 0u; i < n; i++) {
+                uint32_t x = 0u, y = 0u;
+                geo_split(all[i].code, &x, &y);
+                int64_t rounded = all[i].ts - (all[i].ts - grid_start) % step; /* what the file keeps of a time */
+                want += x >= box.x0 && x <= box.x1 && y >= box.y0 && y <= box.y1 && rounded >= t0 && rounded <= t1;
+            }
+            struct exp_buf buf[3];
+            for (unsigned v = 0u; v < 3u; v++) {
+                CHECK(manifest_area_count(man[v], &box, 1, t0, t1, &got) == AREA_OK);
+                CHECK_EQ_U64(want, got);
+                buf[v] = (struct exp_buf){rows + v * n, 0u, n};
+                CHECK(manifest_area_points_export(man[v], &box, 1, t0, t1, n, collect_man_row, &buf[v], NULL) == AREA_POINTS_OK);
+                CHECK_EQ_U64(want, buf[v].n);
+                CHECK(memcmp(rows, buf[v].rows, want * sizeof *rows) == 0);
+            }
+            for (size_t i = 0u; i < want; i++)
+                CHECK(rows[i].ts >= t0 && rows[i].ts <= t1);
+        }
+        free(rows);
+
+        /* Compacting joins the files of a slot, and the result doesn't depend on where they counted time from. A file
+         * alone in its slot stays as it is. */
+        uint64_t fp[3][SEGS][2];
+        for (unsigned v = 0u; v < 3u; v++) {
+            char in[320], out[320];
+            struct manifest_commit_info ci;
+            struct manifest *m = NULL;
+            uint32_t before = 0u;
+            struct manifest_merge_opts opts = {.mem_bytes = 16u << 20};
+            snprintf(in, sizeof in, "%s/r%u-%u.gpsm", dir, round, v);
+            snprintf(out, sizeof out, "%s/r%u-%u-compact.gpsm", dir, round, v);
+            CHECK(manifest_cmd_merge_compact(in, out, &opts, &ci, &before, err, sizeof err) == 0);
+            CHECK(manifest_open(out, NULL, &m, err, sizeof err) == 0);
+            for (uint32_t i = 0u; i < m->seg_count; i++) {
+                const struct manifest_seg *in_slot = NULL;
+                unsigned files = 0u;
+                for (uint32_t k = 0u; k < man[v]->seg_count; k++) {
+                    if (man[v]->segs[k].slot_index != m->segs[i].slot_index)
+                        continue;
+                    in_slot = &man[v]->segs[k];
+                    files++;
+                }
+                CHECK(files > 0u && tilefile_header_fingerprint(&m->segs[i].tf, &fp[v][i][0], &fp[v][i][1]) == 0);
+                if (files == 1u)
+                    CHECK(fp[v][i][0] == in_slot->fp1 && fp[v][i][1] == in_slot->fp2);
+                else
+                    CHECK(memcmp(fp[0][i], fp[v][i], sizeof fp[0][i]) == 0);
+                joined += files > 1u;
+            }
+            struct area_box box;
+            struct area_histogram want, got;
+            CHECK(area_parse_bbox(boxes[1], &box, &why) == 0);
+            oracle_hist(all, n, &box, grid_start, step, 128u, &want);
+            CHECK(manifest_area_histogram(m, &box, 128u, &got) == AREA_OK && memcmp(&want, &got, sizeof want) == 0);
+            manifest_close(m);
+            manifest_close(man[v]);
+        }
+    }
+    CHECK(from_inside >= 3u && multi_slot >= 3u && joined >= 9u); /* or the test shows nothing */
+
+    /* Bins longer than a whole segment that meet inside it. 5,000 buckets in 64 bins make 128 to a bin, and the second
+     * segment holds buckets 127 and 128, or 126 to 129: one and two bits of index, split between the bins. */
+    for (unsigned wide = 0u; wide < 2u; wide++) {
+        const uint64_t from[3] = {0u, wide ? 126u : 127u, 5000u}, len[3] = {1u, wide ? 4u : 2u, 1u};
+        const char *files[3];
+        char name[3][320], path[320], err[192];
+        size_t n = 0u;
+        for (unsigned i = 0u; i < 3u; i++) {
+            const size_t start = n;
+            for (uint64_t k = 0u; k < 12u; k++)
+                all[n++] = (struct pt_rec){geo_code(geo_world_x(-73.98), geo_world_y(40.75)), 1230768000 + (int64_t)(from[i] + k * 5u % len[i]) * 60};
+            snprintf(name[i], sizeof name[i], "%s/meet%u-%u.gpt2", dir, wide, i);
+            CHECK(build_epoch_gpt2_file(name[i], all + start, n - start, 1, 1230768000, 60u, 0, 0, 4096u) == 0);
+            files[i] = name[i];
+        }
+        struct manifest_commit_info ci;
+        struct manifest *m = NULL;
+        struct area_box box;
+        struct area_histogram want, got;
+        struct area_time_grid grid;
+        struct area_hist_map map;
+        const char *why = NULL;
+        snprintf(path, sizeof path, "%s/meet%u.gpsm", dir, wide);
+        CHECK(manifest_cmd_add(path, files, 3u, &ci, err, sizeof err) == 0 && manifest_open(path, NULL, &m, err, sizeof err) == 0);
+        const struct tilefile *second = &m->segs[1].tf;
+        CHECK(wm_get_params(tilefile_wm(second))->wm_bits == 1u + wide && area_file_grid(second, &grid) == AREA_OK);
+        CHECK(area_hist_map(second, &grid, 7u, 0u, 64u, &map) == AREA_OK && map.depth == 1u && map.n == 2u && map.at == 0u);
+        CHECK(area_parse_bbox(boxes[1], &box, &why) == 0);
+        oracle_hist(all, n, &box, 1230768000, 60u, 64u, &want);
+        CHECK(want.bin_buckets == 128u && want.counts[0] == 18u && want.counts[1] == 6u);
+        CHECK(manifest_area_histogram(m, &box, 64u, &got) == AREA_OK && memcmp(&want, &got, sizeof want) == 0);
+        manifest_close(m);
+    }
+    free(all);
+    rm_tree_shallow(dir);
 }
 
 static void manifest_three_way_parity(void)
@@ -568,6 +903,62 @@ static void manifest_three_way_parity(void)
     free(all);
 }
 
+/* 10,000 places along a diagonal, one after the other in the files' order, by turns inside and outside a triangle: 5,000
+ * pieces for each of four files with these places, and more than the 16,384 that one file may have. A question asked with
+ * limits of its own keeps them. */
+static void manifest_polygon_limits_grow_with_the_files(void)
+{
+    enum { PLACES = 10000, FILES = 4 };
+    char dir[] = "/tmp/gpstiles_ut_polyk_XXXXXX";
+    CHECK(mkdtemp(dir) != NULL);
+    const uint32_t x0 = UINT32_C(0x40000000), y0 = UINT32_C(0x60000000);
+    const int64_t anchor = 1700000000;
+    struct pt_rec *pts = malloc((size_t)PLACES * FILES * sizeof *pts);
+    CHECK(pts != NULL);
+    char one[320], man[320], day[FILES][320], err[192];
+    const char *days[FILES];
+    for (uint32_t d = 0u; d < FILES; d++) {
+        for (uint32_t i = 0u; i < PLACES; i++) {
+            const uint32_t right = (i & 1u) ? 40u : 24u, down = (i & 1u) ? 24u : 40u;
+            pts[d * PLACES + i] = (struct pt_rec){geo_code(x0 + 64u * i + right, y0 + 64u * i + down), anchor + (int64_t)(d * 2000u + i % 1000u) * 60};
+        }
+        snprintf(day[d], sizeof day[d], "%s/day%u.gpt2", dir, (unsigned)d);
+        CHECK(build_epoch_gpt2_file(day[d], pts + d * PLACES, PLACES, 1, anchor, 60u, 1, 0, 4096u) == 0);
+        days[d] = day[d];
+    }
+    snprintf(one, sizeof one, "%s/one.gpt2", dir);
+    snprintf(man, sizeof man, "%s/days.gpsm", dir);
+    CHECK(build_epoch_gpt2_file(one, pts, (size_t)PLACES * FILES, 1, anchor, 60u, 1, 0, 4096u) == 0);
+    struct manifest_commit_info ci;
+    CHECK(manifest_cmd_add(man, days, FILES, &ci, err, sizeof err) == 0 && ci.seg_count == FILES);
+    struct tilefile tf;
+    struct manifest *m = NULL;
+    CHECK(tilefile_open(one, &tf) == TILEFILE_OK);
+    CHECK(manifest_open(man, NULL, &m, err, sizeof err) == 0);
+
+    const uint32_t far = 64u * PLACES;
+    const struct area_polygon right_of_it = {.n = 3u,
+                                             .v = {{x0, y0}, {x0 + far, y0 + far}, {x0 + far, y0}},
+                                             .bounds = {.x0 = x0, .y0 = y0, .x1 = x0 + far, .y1 = y0 + far}};
+    const char *why = NULL;
+    for (int timed = 0; timed < 2; timed++) {
+        const struct area_poly_request count = {.has_time = timed, .t0 = anchor, .t1 = anchor + (FILES * 2000 + 999) * 60};
+        struct area_poly_result r1;
+        struct manifest_poly_result rk;
+        CHECK(area_poly_query_limits(&tf, &right_of_it, &count, NULL, &r1, &why) == AREA_OK);
+        CHECK_EQ_U64(PLACES / 2 * FILES, r1.total);
+        CHECK(manifest_poly_query_limits(m, &right_of_it, &count, NULL, &rk, &why) == AREA_OK);
+        CHECK_EQ_U64(PLACES / 2 * FILES, rk.total);
+        struct area_poly_limits own;
+        area_poly_default_limits(&own);
+        CHECK(manifest_poly_query_limits(m, &right_of_it, &count, &own, &rk, &why) == AREA_LIMIT);
+    }
+    manifest_close(m);
+    tilefile_close(&tf);
+    free(pts);
+    rm_tree_shallow(dir);
+}
+
 static void manifest_merge_edge_cases_and_verify(void)
 {
     char dir_tmpl[] = "/tmp/gpstiles-ut-mrg-XXXXXX";
@@ -692,16 +1083,522 @@ static void manifest_merge_edge_cases_and_verify(void)
     rm_tree_shallow(dir);
 }
 
+/* Writes the manifest again as step 38 did: without notes. */
+static void take_notes_away(const char *path)
+{
+    unsigned char buf[MANIFEST_MAX_FILE_SIZE];
+    struct manifest_wire w;
+    char err[192] = "";
+    FILE *fp = fopen(path, "r+b");
+    CHECK(fp != NULL);
+    size_t len = fread(buf, 1u, sizeof buf, fp);
+    CHECK(manifest_parse_buf(buf, len, &w, err, sizeof err) == 0 && w.has_notes);
+    manifest_encode_wire(&w, NULL, buf, &len);
+    CHECK(len == MANIFEST_HEADER_SIZE + (size_t)w.file_count * MANIFEST_ENTRY_SIZE);
+    CHECK(fseeko(fp, 0, SEEK_SET) == 0 && fwrite(buf, 1u, len, fp) == len && fflush(fp) == 0);
+    CHECK(ftruncate(fileno(fp), (off_t)len) == 0 && fclose(fp) == 0);
+}
+
+/* After every kind of commit the manifest has the statistics that reading all its points gives. Were they all read? Only
+ * for the first one, for a manifest without notes (step 38 wrote those) and where the notes can't settle it (`even`:
+ * points spread evenly over the world, so that no pixel stands out; after dropping some it may go either way). */
+static void manifest_commits_read_only_what_changes(void)
+{
+    enum { PER_FILE = 60000, NFILES = 4 };
+    const int64_t anchor = 1230768000;
+    const uint32_t step = 60u;
+    char dir[] = "/tmp/gpstiles_ut_man_stats_XXXXXX";
+    CHECK(mkdtemp(dir) != NULL);
+    struct pt_rec *pts = malloc(PER_FILE * sizeof *pts);
+    CHECK(pts != NULL);
+    uint32_t place[64][2];
+    for (unsigned i = 0u; i < 64u; i++) {
+        place[i][0] = (uint32_t)check_rand();
+        place[i][1] = (uint32_t)check_rand();
+    }
+    for (int even = 0; even < 2; even++) {
+        char man[256], seg[NFILES][256], err[256] = "";
+        snprintf(man, sizeof man, "%s/m%d.gpsm", dir, even);
+        for (unsigned f = 0u; f < NFILES; f++) {
+            for (unsigned i = 0u; i < PER_FILE; i++) {
+                uint32_t x = (uint32_t)check_rand(), y = (uint32_t)check_rand();
+                if (!even) { /* as devices report: the same places again and again, some exactly, some nearly */
+                    const unsigned at = (unsigned)((check_rand() % 64u) * (check_rand() % 64u) / 64u);
+                    const unsigned near = (unsigned)(check_rand() % 24u);
+                    x = place[at][0] + (i % 3u == 0u ? x >> (31u - near) : 0u);
+                    y = place[at][1] + (i % 3u == 0u ? y >> (31u - near) : 0u);
+                }
+                pts[i].code = geo_code(x, y);
+                pts[i].ts = anchor + (int64_t)step * (int64_t)(f * 1000u + (unsigned)(check_rand() % 1000u));
+            }
+            snprintf(seg[f], sizeof seg[f], "%s/in%d_%u.gpt2", dir, even, f);
+            CHECK(build_epoch_gpt2_file(seg[f], pts, PER_FILE, 1, anchor, step, 0, 0, 4096u) == 0);
+        }
+        for (unsigned op = 0u; op < 5u; op++) {
+            struct manifest_commit_info ci;
+            uint32_t dropped = 0u, before = 0u;
+            const char *add[2] = {seg[op == 0u ? 0u : op == 1u ? 2u : 3u], seg[1]};
+            memset(&ci, 0xFF, sizeof ci);
+            if (op == 3u)
+                take_notes_away(man);
+            if (op == 2u) {
+                CHECK(manifest_cmd_drop(man, MANIFEST_DROP_BEFORE, anchor + 1000 * (int64_t)step, NULL, &ci, &dropped, err,
+                                        sizeof err) == 0 && dropped == 1u);
+            } else if (op == 4u) {
+                struct manifest_merge_opts opts = {.mem_bytes = 8u * 1024u * 1024u};
+                CHECK(manifest_cmd_merge_compact(man, man, &opts, &ci, &before, err, sizeof err) == 0 && ci.seg_count == 1u);
+            } else {
+                CHECK(manifest_cmd_add(man, add, op == 0u ? 2u : 1u, &ci, err, sizeof err) == 0);
+            }
+            CHECK((even && op == 2u) || ci.read_all == (op == 0u || op == 3u || (even && op != 4u))); /* joining changes no point */
+
+            struct manifest *m = NULL;
+            CHECK(manifest_open(man, NULL, &m, err, sizeof err) == 0);
+            const struct tilefile *files[NFILES];
+            for (uint32_t i = 0u; i < m->seg_count; i++)
+                files[i] = &m->segs[i].tf;
+            struct build_header want;
+            struct mapstats_notes notes;
+            CHECK(m->has_notes && mapstats_read_all(files, m->seg_count, NULL, 0u, &m->notes, &notes, &want, err, sizeof err) == 0);
+            CHECK(want.count == PER_FILE * (op == 0u || op == 2u ? 2u : 3u) && memcmp(&want, &m->header, sizeof want) == 0);
+            manifest_close(m);
+        }
+    }
+    free(pts);
+    rm_tree_shallow(dir);
+}
+
+/* ---- Rollups ---- */
+
+enum { ROLL_N = 2500, ROLL_SEGS = 6 };
+#define ROLL_ANCHOR INT64_C(1230768000)
+#define ROLL_STEP 60
+
+struct roll_model {
+    struct pt_rec *pts;     /* ROLL_N points for each of ROLL_SEGS segments */
+    char in[ROLL_SEGS][320]; /* their files */
+};
+
+/* Counts the points of the segments in `has` (bit i: segment i) in a box and a time window, one by one. */
+static uint64_t roll_count(const struct roll_model *rm, unsigned has, const struct area_box *b, int has_time, int64_t t0,
+                           int64_t t1)
+{
+    uint64_t n = 0u;
+    for (unsigned i = 0u; i < ROLL_SEGS * ROLL_N; i++) {
+        uint32_t x, y;
+        geo_split(rm->pts[i].code, &x, &y);
+        int64_t t = rm->pts[i].ts - (rm->pts[i].ts - ROLL_ANCHOR) % ROLL_STEP;
+        n += ((has >> (i / ROLL_N)) & 1u) != 0u && x >= b->x0 && x <= b->x1 && y >= b->y0 && y <= b->y1 &&
+             (!has_time || (t >= t0 && t <= t1));
+    }
+    return n;
+}
+
+/* Asks a manifest every kind of question a rollup can answer, and compares with a count of the points in `has`. */
+static void check_roll_answers(const struct manifest *m, const struct roll_model *rm, unsigned has)
+{
+    uint64_t *counts = malloc(65536u * sizeof *counts);
+    CHECK(counts != NULL);
+    /* Windows: none, all points, all but the first or last step, exactly each segment, and across segments. */
+    int64_t win[3 + 2 * ROLL_SEGS][2];
+    size_t n = 0u;
+    win[n][0] = m->t_min_q, win[n++][1] = m->t_max_q;
+    win[n][0] = m->t_min_q + 1, win[n++][1] = m->t_max_q;
+    win[n][0] = m->t_min_q, win[n++][1] = m->t_max_q - 1;
+    for (uint32_t i = 0u; i < m->seg_count; i++) {
+        win[n][0] = m->segs[i].t_data_min_q, win[n++][1] = m->segs[i].t_data_max_q;
+        win[n][0] = m->segs[i].t_data_min_q, win[n++][1] = m->t_max_q;
+    }
+    const char *boxes[3] = {"-100,20,-50,60", "-74.03,40.70,-73.95,40.78", "-73.981,40.749,-73.979,40.751"};
+    for (size_t w = 0u; w <= n; w++) {
+        const int timed = w > 0u;
+        const int64_t t0 = timed ? win[w - 1u][0] : 0, t1 = timed ? win[w - 1u][1] : 0;
+        const char *why = NULL;
+        for (unsigned k = 0u; k < 3u; k++) {
+            struct area_box b;
+            uint64_t got = 0u;
+            CHECK(area_parse_bbox(boxes[k], &b, &why) == 0);
+            CHECK(manifest_area_count(m, &b, timed, t0, t1, &got) == AREA_OK);
+            CHECK_EQ_U64(got, roll_count(rm, has, &b, timed, t0, t1));
+            char text[160];
+            double q[4];
+            CHECK(sscanf(boxes[k], "%lf,%lf,%lf,%lf", &q[0], &q[1], &q[2], &q[3]) == 4);
+            snprintf(text, sizeof text, "%f,%f,%f,%f,%f,%f,%f,%f", q[0], q[1], q[2], q[1], q[2], q[3], q[0], q[3]);
+            struct area_polygon poly;
+            CHECK(area_parse_poly_msg(text, &poly, &why) == AREA_OK);
+            struct area_poly_request req = {.has_time = timed, .t0 = t0, .t1 = t1};
+            struct manifest_poly_result pr;
+            CHECK(manifest_poly_query_limits(m, &poly, &req, NULL, &pr, &why) == AREA_OK);
+            CHECK_EQ_U64(pr.total, got); /* the polygon is the box */
+        }
+        for (unsigned z = 0u; z <= 14u; z += 7u) {
+            const uint32_t px = geo_world_x(-73.98), py = geo_world_y(40.75);
+            const uint32_t x = z == 0u ? 0u : px >> (32u - z), y = z == 0u ? 0u : py >> (32u - z);
+            const uint32_t span = z == 0u ? UINT32_MAX : (UINT32_C(1) << (32u - z)) - 1u;
+            const struct area_box b = {.x0 = z == 0u ? 0u : x << (32u - z), .y0 = z == 0u ? 0u : y << (32u - z),
+                                       .x1 = (z == 0u ? 0u : x << (32u - z)) + span, .y1 = (z == 0u ? 0u : y << (32u - z)) + span};
+            const uint64_t want = roll_count(rm, has, &b, timed, t0, t1);
+            uint64_t got = 0u, points = 0u, sum = 0u;
+            CHECK(manifest_count_tile_time(m, z, x, y, timed, t0, t1, &got) == 0);
+            CHECK_EQ_U64(got, want);
+            CHECK((timed ? manifest_tile_counts_time(m, z, x, y, t0, t1, counts, &points)
+                         : manifest_tile_counts(m, z, x, y, counts, &points)) == 0);
+            for (unsigned p = 0u; p < 65536u; p++)
+                sum += counts[p];
+            CHECK(points == want && sum == want);
+            const struct area_box pixel = {.x0 = px & ~(span >> 8), .y0 = py & ~(span >> 8), .x1 = px | (span >> 8), .y1 = py | (span >> 8)};
+            CHECK_EQ_U64(counts[(((py - b.y0) >> (24u - z)) << 8) + ((px - b.x0) >> (24u - z))],
+                         roll_count(rm, has, &pixel, timed, t0, t1));
+        }
+    }
+    free(counts);
+}
+
+/* Opens and verifies a manifest, checks what its rollup covers and what it answers. */
+static void check_rolled(const char *path, const struct roll_model *rm, unsigned has, uint64_t covers)
+{
+    struct manifest *m = NULL;
+    struct manifest_verify_result vr;
+    char err[192] = "";
+    CHECK(manifest_verify_path(path, &vr) == VERIFY_OK);
+    CHECK(manifest_open(path, NULL, &m, err, sizeof err) == 0);
+    uint32_t n = 0u;
+    CHECK((manifest_rollup(m, &n) != NULL) == (covers != 0u) && m->rollup_covers == covers && vr.rollup_segments == n);
+    check_roll_answers(m, rm, has);
+    manifest_close(m);
+}
+
+static void overwrite_points(const char *dir, const struct manifest_seg *f)
+{
+    static const unsigned char zeros[4096];
+    char path[640];
+    snprintf(path, sizeof path, "%s/%s", dir, f->filename);
+    FILE *fp = fopen(path, "r+b");
+    CHECK(fp != NULL && fseeko(fp, 512, SEEK_SET) == 0 && fwrite(zeros, 1u, sizeof zeros, fp) == sizeof zeros && fclose(fp) == 0);
+}
+
+static void manifest_rollup_answers_for_its_segments(void)
+{
+    char dir[] = "/tmp/gpstiles_ut_roll_XXXXXX", dir2[] = "/tmp/gpstiles_ut_rol2_XXXXXX";
+    CHECK(mkdtemp(dir) != NULL && mkdtemp(dir2) != NULL);
+    struct roll_model rm;
+    rm.pts = malloc(sizeof *rm.pts * ROLL_SEGS * ROLL_N);
+    CHECK(rm.pts != NULL);
+    /* Segments 0 and 1 in slot 0, 2 and 3 in slot 1, 4 and 5 in slot 2: half of a slot between two of them. */
+    for (unsigned i = 0u; i < ROLL_SEGS * ROLL_N; i++) {
+        double lon = -74.05 + (double)(check_rand() % 1000u) / 1000.0 * 0.14, lat = 40.68 + (double)(check_rand() % 1000u) / 1000.0 * 0.14;
+        uint64_t minute = (uint64_t)(i / ROLL_N) * 32768u + 100u + check_rand() % 20000u;
+        rm.pts[i] = (struct pt_rec){i % 9u == 0u ? geo_code(geo_world_x(-73.98), geo_world_y(40.75)) : geo_code(geo_world_x(lon), geo_world_y(lat)),
+                                    ROLL_ANCHOR + (int64_t)(minute * ROLL_STEP + check_rand() % ROLL_STEP)};
+    }
+    for (unsigned i = 0u; i < ROLL_SEGS; i++) {
+        snprintf(rm.in[i], sizeof rm.in[i], "%s/in%u.gpt2", dir, i);
+        CHECK(build_epoch_gpt2_file(rm.in[i], rm.pts + i * ROLL_N, ROLL_N, 1, ROLL_ANCHOR, ROLL_STEP, 0, 0, 4096u) == 0);
+    }
+    char man[320], man2[320], err[192] = "";
+    snprintf(man, sizeof man, "%s/m.gpsm", dir);
+    snprintf(man2, sizeof man2, "%s/other.gpsm", dir2);
+    const struct manifest_merge_opts opts = {.mem_bytes = 8u * 1024u * 1024u};
+    struct manifest_commit_info ci;
+    uint32_t n = 0u;
+
+    const char *one[1] = {rm.in[0]};
+    CHECK(manifest_cmd_add(man, one, 1u, &ci, err, sizeof err) == 0 && ci.generation == 1u);
+    CHECK(manifest_cmd_rollup(man, &opts, &ci, err, sizeof err) == 0);
+    CHECK(ci.generation == 1u && ci.rollup_segments == 0u); /* one segment needs none */
+    const char *three[3] = {rm.in[1], rm.in[3], rm.in[4]};
+    CHECK(manifest_cmd_add(man, three, 3u, &ci, err, sizeof err) == 0);
+    CHECK(manifest_cmd_rollup(man, &opts, &ci, err, sizeof err) == 0 && ci.generation == 3u && ci.rollup_segments == 4u);
+    check_rolled(man, &rm, 27u, 15u);
+    CHECK(manifest_cmd_rollup(man, &opts, &ci, err, sizeof err) == 0 && ci.generation == 3u); /* nothing to do */
+
+    /* A segment between the others moves the places of those after it. */
+    one[0] = rm.in[2];
+    CHECK(manifest_cmd_add(man, one, 1u, &ci, err, sizeof err) == 0 && ci.rollup_segments == 4u && !ci.rollup_removed);
+    CHECK(!ci.read_all);
+    check_rolled(man, &rm, 31u, 27u);
+    CHECK(manifest_cmd_rollup(man, &opts, &ci, err, sizeof err) == 0 && ci.rollup_segments == 5u); /* old rollup + one */
+    check_rolled(man, &rm, 31u, 31u);
+
+    /* Joining segments that are all in the rollup keeps it, here and in another folder. */
+    CHECK(manifest_cmd_merge_compact(man, man2, &opts, &ci, &n, err, sizeof err) == 0 && ci.rollup_segments == 3u);
+    check_rolled(man2, &rm, 31u, 7u);
+    CHECK(manifest_cmd_merge_compact(man, man, &opts, &ci, &n, err, sizeof err) == 0);
+    CHECK(n == 5u && ci.seg_count == 3u && ci.rollup_segments == 3u && !ci.rollup_removed);
+    check_rolled(man, &rm, 31u, 7u);
+
+    /* Joining one that is in it with one that isn't leaves points in the rollup that belong to no whole segment. */
+    one[0] = rm.in[5];
+    CHECK(manifest_cmd_add(man, one, 1u, &ci, err, sizeof err) == 0 && ci.seg_count == 4u && ci.rollup_segments == 3u);
+    check_rolled(man, &rm, 63u, 7u);
+    CHECK(manifest_cmd_merge_compact(man, man, &opts, &ci, &n, err, sizeof err) == 0);
+    CHECK(ci.seg_count == 3u && ci.rollup_segments == 0u && ci.rollup_removed);
+    check_rolled(man, &rm, 63u, 0u);
+
+    /* So does dropping one that is in it. Dropping the rollup by its name leaves the segments. */
+    CHECK(manifest_cmd_rollup(man, &opts, &ci, err, sizeof err) == 0 && ci.rollup_segments == 3u);
+    CHECK(manifest_cmd_drop(man, MANIFEST_DROP_SLOT, 2, NULL, &ci, &n, err, sizeof err) == 0);
+    CHECK(n == 1u && ci.seg_count == 2u && ci.rollup_segments == 0u && ci.rollup_removed);
+    check_rolled(man, &rm, 15u, 0u);
+    CHECK(manifest_cmd_rollup(man, &opts, &ci, err, sizeof err) == 0 && ci.rollup_segments == 2u);
+    CHECK(manifest_cmd_drop(man, MANIFEST_DROP_BEFORE, ROLL_ANCHOR, NULL, &ci, &n, err, sizeof err) != 0); /* no segment is that old */
+    struct manifest *m = NULL;
+    CHECK(manifest_open(man, NULL, &m, err, sizeof err) == 0);
+    char name[MANIFEST_NAME_MAX];
+    memcpy(name, manifest_rollup(m, &n)->filename, sizeof name);
+    manifest_close(m);
+    CHECK(manifest_cmd_drop(man, MANIFEST_DROP_FILE, 0, name, &ci, &n, err, sizeof err) == 0 && n == 1u && ci.seg_count == 2u);
+    check_rolled(man, &rm, 15u, 0u);
+
+    /* gc keeps the rollup that is in use and removes the others. */
+    CHECK(manifest_cmd_rollup(man, &opts, &ci, err, sizeof err) == 0 && ci.rollup_segments == 2u);
+    uint32_t removed = 0u;
+    CHECK(manifest_cmd_gc(man, 0, &removed, &n, err, sizeof err) == 0 && n == 3u);
+    CHECK(removed == 10u); /* six segments and one joined from two of them, three older rollups */
+    check_rolled(man, &rm, 15u, 3u);
+
+    /* Who is asked? With the segments' points overwritten, only what the rollup answers still works. */
+    struct area_box world;
+    const char *why = NULL;
+    uint64_t got = 0u;
+    CHECK(area_parse_bbox("-74.02,40.69,-73.95,40.78", &world, &why) == 0);
+    CHECK(manifest_open(man, NULL, &m, err, sizeof err) == 0);
+    overwrite_points(dir, &m->segs[0]);
+    overwrite_points(dir, &m->segs[1]);
+    CHECK(manifest_area_count(m, &world, 0, 0, 0, &got) == AREA_OK && got == roll_count(&rm, 15u, &world, 0, 0, 0));
+    CHECK(manifest_area_count(m, &world, 1, m->t_min_q, m->t_max_q, &got) == AREA_OK && got == roll_count(&rm, 15u, &world, 0, 0, 0));
+    CHECK(manifest_area_count(m, &world, 1, m->t_min_q + 1, m->t_max_q, &got) != AREA_OK);
+    CHECK(manifest_area_count(m, &world, 1, m->t_min_q, m->t_max_q - 1, &got) != AREA_OK);
+    struct area_polygon poly;
+    struct manifest_poly_result pr;
+    struct area_hotspots_result spots;
+    uint64_t *cells = malloc(65536u * sizeof *cells);
+    CHECK(cells != NULL && area_parse_poly_msg("-74.02,40.69,-73.95,40.69,-73.95,40.78,-74.02,40.78", &poly, &why) == AREA_OK);
+    const uint32_t tx = geo_world_x(-73.98) >> 18, ty = geo_world_y(40.75) >> 18; /* zoom 14 */
+    for (int cut = -1; cut < 2; cut++) { /* no window, one with all points, one that cuts the first off */
+        const int timed = cut >= 0, answered = cut < 1;
+        const int64_t t0 = timed ? m->t_min_q + cut : 0, t1 = timed ? m->t_max_q : 0;
+        const struct area_poly_request req = {.has_time = timed, .t0 = t0, .t1 = t1};
+        CHECK((manifest_count_tile_time(m, 14u, tx, ty, timed, t0, t1, &got) == 0) == answered);
+        CHECK((manifest_poly_query_limits(m, &poly, &req, NULL, &pr, &why) == AREA_OK) == answered);
+        CHECK((manifest_area_hotspots(m, &world, timed, t0, t1, 0, 0, 0, 3u, &spots) == AREA_OK) == answered);
+        CHECK(((timed ? manifest_tile_counts_time(m, 14u, tx, ty, t0, t1, cells, &got)
+                      : manifest_tile_counts(m, 14u, tx, ty, cells, &got)) == 0) == answered);
+    }
+    free(cells);
+    manifest_close(m);
+    free(rm.pts);
+    rm_tree_shallow(dir);
+    rm_tree_shallow(dir2);
+}
+
+/* Writes `w` as the manifest `name` in dir, with notes or (NULL) without. */
+static void write_wire(const char *dir, const char *name, const struct manifest_wire *w, const struct mapstats_notes *notes,
+                       char path[320])
+{
+    unsigned char bytes[MANIFEST_MAX_FILE_SIZE];
+    size_t len = 0u;
+    manifest_encode_wire(w, notes, bytes, &len);
+    snprintf(path, 320u, "%s/%s", dir, name);
+    FILE *f = fopen(path, "wb");
+    CHECK(f != NULL && fwrite(bytes, 1u, len, f) == len && fclose(f) == 0);
+}
+
+/* Manifests with valid checksums that say something wrong, and a merge that would write over a file one of them needs. */
+static void manifest_refuses_what_would_answer_wrongly(void)
+{
+    char dir[] = "/tmp/gpstiles_ut_wrong_XXXXXX";
+    CHECK(mkdtemp(dir) != NULL);
+    struct pt_rec *pts = malloc(3u * ROLL_N * sizeof *pts);
+    CHECK(pts != NULL);
+    char in[3][320], man[320], other[320], err[192] = "";
+    const char *files[3];
+    for (unsigned i = 0u; i < 3u; i++) { /* a region each, and one place that all have in common */
+        for (unsigned k = 0u; k < ROLL_N; k++)
+            pts[i * ROLL_N + k] = (struct pt_rec){k % 9u == 0u ? geo_code(7000000u, 7000000u) : geo_code(10000000u * (i + 1u) + (uint32_t)(check_rand() % 1000000u), 9000000u),
+                                                  ROLL_ANCHOR + (int64_t)(i * 1000u + k % 900u) * ROLL_STEP};
+        snprintf(in[i], sizeof in[i], "%s/in%u.gpt2", dir, i);
+        CHECK(build_epoch_gpt2_file(in[i], pts + i * ROLL_N, ROLL_N, 1, ROLL_ANCHOR, ROLL_STEP, 0, 0, 4096u) == 0);
+        files[i] = in[i];
+    }
+    snprintf(man, sizeof man, "%s/m.gpsm", dir);
+    const struct manifest_merge_opts opts = {.mem_bytes = 8u * 1024u * 1024u};
+    struct manifest_commit_info ci;
+    struct manifest *m = NULL;
+    struct manifest_wire w;
+    unsigned char bytes[MANIFEST_MAX_FILE_SIZE];
+    uint32_t n = 0u;
+    CHECK(manifest_cmd_add(man, files, 2u, &ci, err, sizeof err) == 0);
+    CHECK(manifest_cmd_rollup(man, &opts, &ci, err, sizeof err) == 0 && ci.rollup_segments == 2u);
+    CHECK(manifest_cmd_add(man, files + 2, 1u, &ci, err, sizeof err) == 0 && ci.rollup_segments == 2u);
+    FILE *f = fopen(man, "rb");
+    CHECK(f != NULL);
+    size_t len = fread(bytes, 1u, sizeof bytes, f);
+    CHECK(fclose(f) == 0 && manifest_parse_buf(bytes, len, &w, err, sizeof err) == 0 && w.rollup_covers == 3u);
+    struct mapstats_notes notes;
+    CHECK(manifest_load_notes(&w, bytes, len, &notes) == &notes);
+
+    /* The rollup of segments 0 and 1 said to be that of 0 and 2, which have as many points: segment 1 would count twice. */
+    w.rollup_covers = 5u;
+    write_wire(dir, "mask.gpsm", &w, &notes, other);
+    CHECK(manifest_open(other, NULL, &m, err, sizeof err) != 0 && strstr(err, "doesn't hold the points of its segments") != NULL);
+    CHECK(unlink(other) == 0);
+    w.rollup_covers = 3u;
+
+    /* A densest pixel of the finest zoom that fits each file but not all of them, with notes that say the same: joining the
+     * files shows it, and must not end in a manifest that nobody can open. */
+    w.file_count = w.seg_count;
+    w.rollup_covers = 0u;
+    const unsigned fine = GEO_MAX_ZOOM;
+    uint64_t low = 0u;
+    CHECK(manifest_open(man, NULL, &m, err, sizeof err) == 0);
+    for (uint32_t i = 0u; i < 3u; i++)
+        low = m->segs[i].tf.header.max_pixel_count[fine] > low ? m->segs[i].tf.header.max_pixel_count[fine] : low;
+    manifest_close(m);
+    CHECK(low < w.header.max_pixel_count[fine]);
+    w.header.max_pixel_count[fine] = low;
+    for (unsigned k = 0u; k < MAPSTATS_PEAKS; k++)
+        notes.zoom[fine].count[k] = notes.zoom[fine].count[k] < low ? notes.zoom[fine].count[k] : low;
+    notes.zoom[fine].rest = notes.zoom[fine].rest < low ? notes.zoom[fine].rest : low;
+    struct manifest_verify_result vr;
+    write_wire(dir, "low.gpsm", &w, &notes, other);
+    CHECK(manifest_verify_path(other, &vr) == VERIFY_CORRUPT && strstr(vr.message, "notes") != NULL);
+    CHECK(manifest_cmd_merge_compact(other, other, &opts, &ci, &n, err, sizeof err) != 0 && strstr(err, "exceeds manifest") != NULL);
+    CHECK(manifest_open(other, NULL, &m, err, sizeof err) == 0 && m->generation == w.generation && m->seg_count == 3u);
+
+    /* Merging plain files into one must not replace a file that a manifest beside it names. */
+    char target[640];
+    uint64_t points = 0u, size = 0u;
+    snprintf(target, sizeof target, "%s/%s", dir, m->segs[2].filename);
+    manifest_close(m);
+    CHECK(manifest_cmd_merge_to_gpt2(files, 2u, target, &opts, &points, &size, err, sizeof err) != 0 &&
+          strstr(err, "a name like those that manifests give") != NULL);
+    CHECK(manifest_verify_path(man, &vr) == VERIFY_OK && vr.total_points == 3u * ROLL_N);
+    /* The same without notes, as step 38 wrote it: every point is read, and the next manifest is right again. */
+    write_wire(dir, "low.gpsm", &w, NULL, other);
+    CHECK(manifest_verify_path(other, &vr) == VERIFY_CORRUPT && strstr(vr.message, "max_pixel_count") != NULL);
+    CHECK(manifest_cmd_merge_compact(other, other, &opts, &ci, &n, err, sizeof err) == 0 && ci.read_all && ci.seg_count == 1u);
+    CHECK(manifest_verify_path(other, &vr) == VERIFY_OK && vr.total_points == 3u * ROLL_N);
+    snprintf(target, sizeof target, "%s/new.gpt2", dir);
+    CHECK(manifest_cmd_merge_to_gpt2(files, 2u, target, &opts, &points, &size, err, sizeof err) == 0 && points == 2u * ROLL_N);
+
+    /* A manifest by another program can name its files as it likes. Asked twice: before the work and after it. */
+    CHECK(manifest_open(man, NULL, &m, err, sizeof err) == 0);
+    snprintf(target, sizeof target, "%s/%s", dir, m->segs[0].filename);
+    manifest_close(m);
+    snprintf(w.entries[0].filename, sizeof w.entries[0].filename, "monday.gpt2");
+    CHECK(rename(other, in[0]) == 0); /* the compacted manifest: not needed any more */
+    snprintf(other, sizeof other, "%s/monday.gpt2", dir);
+    CHECK(link(target, other) == 0);
+    write_wire(dir, "named.gpsm", &w, NULL, other);
+    const int dfd = open(dir, O_RDONLY | O_DIRECTORY);
+    CHECK(dfd >= 0);
+    for (unsigned i = 0u; i < 2u; i++) {
+        CHECK(manifest_refuses_output(dfd, "monday.gpt2", err, sizeof err) == 1 && strstr(err, "a manifest in this folder needs") != NULL);
+        CHECK(manifest_refuses_output(dfd, "new.gpt2", err, sizeof err) == 0);
+        CHECK(manifest_refuses_output(dfd, "named.gpsm", err, sizeof err) == 1);
+        CHECK(manifest_refuses_output(dfd, "tuesday.gpsm", err, sizeof err) == 1);
+        CHECK(manifest_refuses_output(dfd, "a.rollup.0123456789abcdef.gpt2", err, sizeof err) == 1);
+        CHECK(manifest_refuses_output(dfd, "a.s-3.0123456789abcdef.gpt2", err, sizeof err) == 1);
+        CHECK(manifest_refuses_output(dfd, "a.s-3.0123456789abcde.gpt2", err, sizeof err) == 0);
+        struct stat st; /* the same file by another name, on the disks of most Macs */
+        CHECK(manifest_refuses_output(dfd, "NAMED.GPSM", err, sizeof err) == (fstatat(dfd, "NAMED.GPSM", &st, 0) == 0));
+    }
+    f = fopen(other, "r+b"); /* a damaged manifest doesn't keep anyone from writing a file it can't be said to need */
+    CHECK(f != NULL && fputc('x', f) == 'x' && fclose(f) == 0);
+    CHECK(manifest_refuses_output(dfd, "new.gpt2", err, sizeof err) == 0);
+    CHECK(close(dfd) == 0 && unlink(other) == 0);
+
+    /* Dropping the rollup by its own name says that it is gone. */
+    char name[MANIFEST_NAME_MAX];
+    CHECK(manifest_open(man, NULL, &m, err, sizeof err) == 0);
+    memcpy(name, manifest_rollup(m, &n)->filename, sizeof name);
+    manifest_close(m);
+    CHECK(manifest_cmd_drop(man, MANIFEST_DROP_FILE, 0, name, &ci, &n, err, sizeof err) == 0 && ci.rollup_removed && ci.seg_count == 3u);
+    CHECK(manifest_cmd_drop(man, MANIFEST_DROP_BEFORE, ROLL_ANCHOR + 1000 * ROLL_STEP, NULL, &ci, &n, err, sizeof err) == 0 && !ci.rollup_removed);
+    free(pts);
+    rm_tree_shallow(dir);
+}
+
+/* A rollup with as many points as its segments, one of them at another place: verify reads them all and finds it. */
+static void verify_compares_a_rollup_with_its_segments(void)
+{
+    char dir[] = "/tmp/gpstiles_ut_rolv_XXXXXX";
+    CHECK(mkdtemp(dir) != NULL);
+    struct pt_rec *pts = malloc(2u * ROLL_N * sizeof *pts);
+    CHECK(pts != NULL);
+    for (unsigned i = 0u; i < 2u * ROLL_N; i++)
+        pts[i] = (struct pt_rec){geo_code((uint32_t)(check_rand() >> 34) + 1000000u, (uint32_t)(check_rand() >> 34) + 1000000u),
+                                 ROLL_ANCHOR + ROLL_STEP * (int64_t)i};
+    pts[0].code = geo_code(5000u, 5000u); /* keeps the bounds, whichever point moves */
+    pts[1].code = geo_code(UINT32_MAX - 5000u, UINT32_MAX - 5000u);
+    unsigned char bytes[2][MANIFEST_MAX_FILE_SIZE];
+    struct manifest_wire w[2];
+    char err[192] = "", man[2][320];
+    for (unsigned v = 0u; v < 2u; v++) {
+        char in[2][320];
+        const char *add[2] = {in[0], in[1]};
+        const struct manifest_merge_opts opts = {.mem_bytes = 8u * 1024u * 1024u};
+        struct manifest_commit_info ci;
+        for (unsigned i = 0u; i < 2u; i++) {
+            snprintf(in[i], sizeof in[i], "%s/v%u_%u.gpt2", dir, v, i);
+            CHECK(build_epoch_gpt2_file(in[i], pts + i * ROLL_N, ROLL_N, 1, ROLL_ANCHOR, ROLL_STEP, 0, 0, 4096u) == 0);
+        }
+        snprintf(man[v], sizeof man[v], "%s/v%u.gpsm", dir, v);
+        CHECK(manifest_cmd_add(man[v], add, 2u, &ci, err, sizeof err) == 0);
+        CHECK(manifest_cmd_rollup(man[v], &opts, &ci, err, sizeof err) == 0 && ci.rollup_segments == 2u);
+        FILE *f = fopen(man[v], "rb");
+        CHECK(f != NULL);
+        size_t len = fread(bytes[v], 1u, sizeof bytes[v], f);
+        CHECK(fclose(f) == 0 && manifest_parse_buf(bytes[v], len, &w[v], err, sizeof err) == 0 && w[v].file_count == 3u);
+        uint32_t x, y;
+        geo_split(pts[ROLL_N + 77u].code, &x, &y);
+        pts[ROLL_N + 77u].code = geo_code(x ^ 1u, y); /* for the second manifest */
+    }
+    struct manifest_verify_result vr;
+    CHECK(manifest_verify_path(man[0], &vr) == VERIFY_OK && manifest_verify_path(man[1], &vr) == VERIFY_OK);
+    CHECK(w[0].entries[2].count == w[1].entries[2].count && w[0].entries[2].fp1 != w[1].entries[2].fp1);
+    w[0].entries[2] = w[1].entries[2];
+    size_t len = 0u;
+    manifest_encode_wire(&w[0], NULL, bytes[0], &len);
+    FILE *f = fopen(man[0], "wb");
+    CHECK(f != NULL && fwrite(bytes[0], 1u, len, f) == len && fclose(f) == 0);
+    CHECK(manifest_verify_path(man[0], &vr) == VERIFY_CORRUPT && strstr(vr.message, "rollup") != NULL);
+    free(pts);
+    rm_tree_shallow(dir);
+}
+
 const struct check_case manifest_cases[] = {
     {"manifest_grid_slot_math_edge_cases",
      "overflow or negative floor-division bugs in gpt2_slot_epoch / gpt2_compute_epoch_slot across pre-1970, slot boundaries, or IMPORT_TIME_MIN/MAX (step 38)",
      manifest_grid_slot_math_edge_cases},
+    {"gpt2_slot_wm_params_counts_from_the_best_place",
+     "a segment's time index wider than its data needs (15 bits instead of 11 for a month of taxis), starting where histogram bins can't be split exactly, or accepting times outside the slot (step 41)",
+     gpt2_slot_wm_params_counts_from_the_best_place},
+    {"manifest_answers_do_not_depend_on_where_segments_count_time_from",
+     "histograms, time windows or exported times wrong when a segment's time index starts inside its slot, or when a manifest mixes such segments with step 38's (step 41)",
+     manifest_answers_do_not_depend_on_where_segments_count_time_from},
+    {"manifest_commits_read_only_what_changes",
+     "adding, dropping or joining segments writes statistics or notes that aren't true about the points, reads the whole history for each new day, or trusts notes that a manifest of step 38 doesn't have (step 41)",
+     manifest_commits_read_only_what_changes},
+    {"manifest_rollup_answers_for_its_segments",
+     "with a rollup, points counted twice or not at all (after a segment was added between others, joined or dropped), a window that cuts a covered segment answered without its time, a rollup kept whose points are gone, or gc deleting the one in use (step 41)",
+     manifest_rollup_answers_for_its_segments},
+    {"manifest_refuses_what_would_answer_wrongly",
+     "points counted twice through a rollup said to cover other segments, a commit replacing a good manifest with one that can't be opened, or a plain merge writing over a file a manifest names (step 41)",
+     manifest_refuses_what_would_answer_wrongly},
+    {"verify_compares_a_rollup_with_its_segments",
+     "verify accepting a rollup that has the right number of points at other places (step 41)",
+     verify_compares_a_rollup_with_its_segments},
     {"manifest_filename_validation",
      "path traversal, symlink-escape, or invalid filename accepted by manifest_valid_filename (step 38)",
      manifest_filename_validation},
     {"manifest_three_way_parity",
      "tile/count/histogram/export/polygon drift between monolith .gpt2, multi-segment .gpsm, and merge --compact / merge -o .gpt2, shared polygon budget multiplication across K segments, drop/gc orphan bugs, or symlink acceptance (step 38)",
      manifest_three_way_parity},
+    {"manifest_polygon_limits_grow_with_the_files",
+     "a polygon that one file answers refused by the same points in segments, because all of them share the limits of one file, or a caller's own limits exceeded (step 41)",
+     manifest_polygon_limits_grow_with_the_files},
     {"manifest_merge_edge_cases_and_verify",
      "raw-vs-quantized t_data_min underflow in merge, single-bucket/regrid merge validity, phase-mismatched default merge, or equal-code decreasing bucket order escaping verify (step 38)",
      manifest_merge_edge_cases_and_verify},

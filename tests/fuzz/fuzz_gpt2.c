@@ -404,11 +404,17 @@ static void run_verified_cross_oracle(const struct tilefile *tf, const struct ve
 
         /* 3a. Exact bin-by-bin histogram check against brute-force bucket scan! */
         static const uint32_t bin_opts[3] = {64u, 128u, 256u};
-        static const uint32_t lvl_opts[3] = {6u, 7u, 8u};
-        unsigned bi = ctrl[2] % 3u;
-        uint32_t bins = bin_opts[bi];
-        uint32_t depth = lvl_opts[bi] < wp->wm_bits ? lvl_opts[bi] : wp->wm_bits;
-        uint32_t bshift = wp->wm_bits - depth;
+        uint32_t bins = bin_opts[ctrl[2] % 3u];
+        /* The shortest power-of-two bins, on the file's time grid, that cover its first to last bucket. */
+        struct gpt2_epoch_slot es;
+        int64_t grid = tilefile_epoch_slot_info(tf, &es) ? es.t_epoch : wp->t_epoch;
+        uint32_t off = (uint32_t)((wp->t_epoch - grid) / wp->t_step), first_b = UINT32_MAX, last_b = 0u, bshift = 0u;
+        for (uint64_t i = 0u; i < n; i++) {
+            first_b = all_bkts[i] + off < first_b ? all_bkts[i] + off : first_b;
+            last_b = all_bkts[i] + off > last_b ? all_bkts[i] + off : last_b;
+        }
+        while ((last_b >> bshift) - (first_b >> bshift) + 1u > bins)
+            bshift++;
         struct area_histogram h;
         if (area_histogram_checked(tf, &box, bins, &h, NULL) != AREA_OK)
             fuzz_abort();
@@ -418,9 +424,10 @@ static void run_verified_cross_oracle(const struct tilefile *tf, const struct ve
             uint32_t px = 0u, py = 0u;
             geo_split(all_keys[i], &px, &py);
             if (px >= x0 && px <= x1 && py >= y0 && py <= y1)
-                brute_hist[all_bkts[i] >> bshift]++;
+                brute_hist[((all_bkts[i] + off) >> bshift) - (first_b >> bshift)]++;
         }
-        if (h.bins != bins || h.total != brute_box ||
+        if (h.bins != bins || h.total != brute_box || h.active_bins != (last_b >> bshift) - (first_b >> bshift) + 1u ||
+            h.t_epoch != grid + (int64_t)((uint64_t)(first_b >> bshift << bshift) * wp->t_step) ||
             memcmp(h.counts, brute_hist, (size_t)bins * sizeof(uint64_t)) != 0)
             fuzz_abort();
 

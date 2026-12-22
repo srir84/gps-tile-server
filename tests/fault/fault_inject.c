@@ -31,8 +31,11 @@ struct fi_rule {
 
 static struct fi_rule g_fi[FI_CLASS_N];
 static _Atomic uint64_t g_fwrite_calls;
+static _Atomic uint64_t g_pread_bytes; /* what a command read, whatever it says itself */
 static _Atomic uint64_t g_fflush_calls;
 static _Atomic int g_fi_force_1thread;
+static _Atomic int g_dir_synced; /* since the last rename of anything but a manifest */
+static _Atomic uint64_t g_unsafe_commits;
 static int g_fi_dump_counts;
 static void (*g_pread_hook)(uint64_t call_n, void *ctx);
 static void *g_pread_hook_ctx;
@@ -124,6 +127,8 @@ void fi_reset_all(void)
     atomic_store(&g_fwrite_calls, 0u);
     atomic_store(&g_fflush_calls, 0u);
     atomic_store(&g_fi_force_1thread, 0);
+    atomic_store(&g_dir_synced, 0);
+    atomic_store(&g_unsafe_commits, 0u);
     g_pread_hook = NULL;
     g_pread_hook_ctx = NULL;
     poison_clear_all();
@@ -173,6 +178,11 @@ uint64_t fi_injected(enum fi_class cls)
     return (int)cls >= 0 && (int)cls < FI_CLASS_N ? atomic_load(&g_fi[cls].injected) : 0u;
 }
 
+uint64_t fi_unsafe_commits(void)
+{
+    return atomic_load(&g_unsafe_commits);
+}
+
 static enum fi_action fi_step(enum fi_class cls)
 {
     uint64_t n = atomic_fetch_add(&g_fi[cls].calls, 1u) + 1u;
@@ -216,10 +226,10 @@ static void fi_dump_atexit(void)
     fprintf(stderr,
             "FI_COUNTS alloc=%" PRIu64 " pread=%" PRIu64 " write=%" PRIu64 " fwrite=%" PRIu64 " fflush=%" PRIu64
             " fsync_file=%" PRIu64 " fsync_dir=%" PRIu64 " rename=%" PRIu64 " thread=%" PRIu64 " tmpfile=%" PRIu64
-            "\n",
+            " pread_bytes=%" PRIu64 "\n",
             fi_calls(FI_ALLOC), fi_calls(FI_PREAD), fi_calls(FI_WRITE), atomic_load(&g_fwrite_calls),
             atomic_load(&g_fflush_calls), fi_calls(FI_FSYNC_FILE), fi_calls(FI_FSYNC_DIR), fi_calls(FI_RENAME),
-            fi_calls(FI_THREAD), fi_calls(FI_TMPFILE));
+            fi_calls(FI_THREAD), fi_calls(FI_TMPFILE), atomic_load(&g_pread_bytes));
 }
 
 static int action_valid_for_class(enum fi_class cls, enum fi_action act)
@@ -230,15 +240,15 @@ static int action_valid_for_class(enum fi_class cls, enum fi_action act)
     case FI_PREAD:
         return act == FI_ACT_EIO || act == FI_ACT_EINTR || act == FI_ACT_EOF || act == FI_ACT_SHORT;
     case FI_WRITE:
-        return act == FI_ACT_ENOSPC || act == FI_ACT_EIO || act == FI_ACT_SHORT || act == FI_ACT_KILL_BEFORE ||
-               act == FI_ACT_KILL_AFTER;
+        return act == FI_ACT_ENOSPC || act == FI_ACT_EIO || act == FI_ACT_SHORT || act == FI_ACT_FLIP ||
+               act == FI_ACT_KILL_BEFORE || act == FI_ACT_KILL_AFTER;
     case FI_FSYNC_FILE:
     case FI_FSYNC_DIR:
         return act == FI_ACT_EIO || act == FI_ACT_ENOSPC || act == FI_ACT_EROFS || act == FI_ACT_EINVAL ||
                act == FI_ACT_KILL_BEFORE || act == FI_ACT_KILL_AFTER;
     case FI_RENAME:
         return act == FI_ACT_EIO || act == FI_ACT_ENOSPC || act == FI_ACT_EROFS || act == FI_ACT_KILL_BEFORE ||
-               act == FI_ACT_KILL_AFTER;
+               act == FI_ACT_KILL_AFTER || act == FI_ACT_TERM_AFTER;
     case FI_THREAD:
         return act == FI_ACT_ENOMEM || act == FI_ACT_EIO;
     case FI_TMPFILE:
@@ -335,10 +345,14 @@ __attribute__((constructor)) static void fi_init_from_env(void)
         act = FI_ACT_SHORT;
     else if (strcmp(c2, "eof") == 0)
         act = FI_ACT_EOF;
+    else if (strcmp(c2, "flip") == 0)
+        act = FI_ACT_FLIP;
     else if (strcmp(c2, "kill_before") == 0)
         act = FI_ACT_KILL_BEFORE;
     else if (strcmp(c2, "kill_after") == 0)
         act = FI_ACT_KILL_AFTER;
+    else if (strcmp(c2, "term_after") == 0)
+        act = FI_ACT_TERM_AFTER;
     if (act == FI_ACT_NONE || !action_valid_for_class(cls, act))
         fi_bad_env(spec, "unsupported action for class");
     if (act == FI_ACT_EINTR && sticky)
@@ -409,7 +423,10 @@ ssize_t sys_pread(int fd, void *buf, size_t count, off_t offset)
         errno = EINTR;
         return -1;
     }
-    return pread(fd, buf, count, offset);
+    ssize_t got = pread(fd, buf, count, offset);
+    if (got > 0)
+        atomic_fetch_add(&g_pread_bytes, (uint64_t)got);
+    return got;
 }
 
 size_t sys_fread(void *ptr, size_t size, size_t nmemb, FILE *stream)
@@ -474,6 +491,11 @@ size_t sys_fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream)
             return 0u;
         }
         size_t got = fwrite(ptr, size, nmemb, stream);
+        if (act == FI_ACT_FLIP && got > 0u) {
+            unsigned char last = (unsigned char)(((const unsigned char *)ptr)[got * size - 1u] ^ 1u);
+            if (fseeko(stream, -1, SEEK_CUR) != 0 || fwrite(&last, 1u, 1u, stream) != 1u)
+                abort();
+        }
         if (act == FI_ACT_KILL_AFTER)
             raise(SIGKILL);
         return got;
@@ -547,6 +569,8 @@ int sys_fsync(int fd)
         return -1;
     }
     int rc = fsync(fd);
+    if (is_dir && rc == 0)
+        atomic_store(&g_dir_synced, 1);
     if (act == FI_ACT_KILL_AFTER)
         raise(SIGKILL);
     return rc;
@@ -587,8 +611,13 @@ int sys_renameat(int olddirfd, const char *oldpath, int newdirfd, const char *ne
         return -1;
     }
     int rc = renameat(olddirfd, oldpath, newdirfd, newpath);
-    if (act == FI_ACT_KILL_AFTER)
-        raise(SIGKILL);
+    size_t len = strlen(newpath);
+    if (len < 5u || strcmp(newpath + len - 5u, ".gpsm") != 0)
+        atomic_store(&g_dir_synced, 0);
+    else if (rc == 0 && !atomic_load(&g_dir_synced))
+        atomic_fetch_add(&g_unsafe_commits, 1u);
+    if (act == FI_ACT_KILL_AFTER || act == FI_ACT_TERM_AFTER)
+        raise(act == FI_ACT_KILL_AFTER ? SIGKILL : SIGTERM);
     return rc;
 }
 
