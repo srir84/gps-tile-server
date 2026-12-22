@@ -5,44 +5,25 @@
 #   LC_ALL=C awk -v LON=3 -v LAT=4 [-v SKIP=N] [-v DELIM=C] -f row_counts.awk FILE...
 # LC_ALL=C so that length() counts bytes. Limit: macOS's awk ends a line at a NUL byte, so data with NUL bytes needs
 # another answer source (none of ours has any).
-function csv_split(line, delim, out,    i, n, k, rest, q, d, field) {
-    n = length(line)
-    i = 1
-    k = 0
-    while (1) {
-        k++
-        if (i <= n && substr(line, i, 1) == "\"") {
-            i++
-            field = ""
-            while (1) {
-                rest = substr(line, i)
-                q = index(rest, "\"")
-                if (q == 0) return -1
-                field = field substr(rest, 1, q - 1)
-                i += q
-                if (i <= n && substr(line, i, 1) == "\"") {
-                    field = field "\""
-                    i++
-                    continue
-                }
-                break
-            }
-            if (i <= n && substr(line, i, 1) != delim) return -1
-            out[k] = field
-        } else {
-            rest = substr(line, i)
-            d = index(rest, delim)
-            if (d == 0) {
-                out[k] = rest
-                i = n + 1
-            } else {
-                out[k] = substr(rest, 1, d - 1)
-                i += d - 1
+# The fields of a row with quotes. A field that starts with a quote goes on until its quotes come in pairs, and "" in it is
+# one quote. Text after the closing quote belongs to the field ("LANDON" LOBSTAH), if every field of the row then has its
+# quotes in pairs. Returns the number of fields, or -1: a quote not closed or without a partner. Rows with a quote only.
+function csv_split(line, out,    piece, n, i, k, field, text_after, odd) {
+    n = split(line, piece, FS)
+    for (i = 1; i <= n; i++) {
+        field = piece[i]
+        if (field ~ /^"/) {
+            while (field !~ /^"([^"]|"")*"([^"]|$)/) {
+                if (i == n) return -1
+                field = field DELIM_CH piece[++i]
             }
         }
-        if (i > n) return k
-        i++
+        if (gsub(/"/, "&", field) % 2 == 1) odd = 1
+        if (field ~ /^"([^"]|"")*"$/) { field = substr(field, 2, length(field) - 2); gsub(/""/, "\"", field) }
+        else if (field ~ /^"/) text_after = 1
+        out[++k] = field
     }
+    return text_after && odd ? -1 : k
 }
 BEGIN {
     DELIM_CH = DELIM == "" ? "," : DELIM
@@ -56,7 +37,7 @@ $0 == "" { next }
 { rows++ }
 {
     if (DELIM_CH != "\t" && DELIM_CH != "\"" && index($0, "\"") > 0) {
-        nf = csv_split($0, DELIM_CH, f)
+        nf = csv_split($0, f)
         if (nf < 0 || LON > nf || LAT > nf) { malformed++; next }
         lon_s = f[LON]; lat_s = f[LAT]
     } else {

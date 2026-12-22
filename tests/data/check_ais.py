@@ -1,10 +1,13 @@
 """make check-data for NOAA's AIS ship positions (step 15, DESIGN §12.6), January–May 2023, 151 days and 1.2 billion
-points. Light, so that it runs on every `make verify`: the first and last day and 7 April (one row off the map, one
-malformed), each streamed from its zip into `gpstiles import`, against row_counts.awk on the same stream; the first day's
-every code against the Python rules (tests/oracle/import_rules.py) and 3 ports' zoom-12 tiles in that day's .gpt against
-the points Python finds inside their edges in degrees; the 3 days built with --mem 64M (several runs) = built in one. The whole 151 days are checked once against awk (DESIGN §13) and built by
-tests/validate/step-15.sh. Prints SKIPPED and exits 0 without the data. Needs GPSTILES_BIN. Exit 0 = every check passed."""
+points. Light, so that it runs on every `make verify`: the first and last day, 7 April (one row off the map, one
+malformed) and 4 January (a ship called `"LANDON" LOBSTAH`: text after a quoted word), each streamed from its zip into
+`gpstiles import`, against row_counts.awk on the same stream; the first day's every code against the Python rules
+(tests/oracle/import_rules.py) and 3 ports' zoom-12 tiles in that day's .gpt against the points Python finds inside their
+edges in degrees; the 4 days built with --mem 64M (several runs) = built in one. The whole 151 days are checked once
+against awk (DESIGN §13) and built by tests/validate/step-15.sh. Prints SKIPPED and exits 0 without the data. Needs
+GPSTILES_BIN. Exit 0 = every check passed."""
 import array
+import concurrent.futures
 import importlib.util
 import math
 import os
@@ -61,25 +64,30 @@ def main():
         fail(f"expected the 151 days of January–May 2023, found {len(days)}")
     with tempfile.TemporaryDirectory() as tmp:
         tmp = pathlib.Path(tmp)
-        sample = [days[0], DATA / "AIS_2023_04_07.zip", days[-1]]
-        for n, day in enumerate(sample):
+        # The first and the last day, one with skipped rows, and one whose ship "LANDON" LOBSTAH has a quoted word in its name.
+        sample = [days[0], DATA / "AIS_2023_01_04.zip", DATA / "AIS_2023_04_07.zip", days[-1]]
+
+        def check_day(day):
             pts = tmp / f"{day.stem}.pts"
-            source = unzip(day)
+            source, source2 = unzip(day), unzip(day)
+            awk = subprocess.Popen(["awk", "-v", f"LON={LON_COL}", "-v", f"LAT={LAT_COL}", "-v", f"SKIP={SKIP}", "-f",
+                                    str(ROOT / "tests" / "data" / "row_counts.awk")], stdin=source2.stdout,
+                                   stdout=subprocess.PIPE, text=True, env={**os.environ, "LC_ALL": "C"})
+            source2.stdout.close()
             ours = gpstiles("import", "--lat-col", LAT_COL, "--lon-col", LON_COL, "--skip", SKIP, "-o", pts, "/dev/stdin",
                             stdin=source.stdout)
             source.stdout.close()
-            source2 = unzip(day)
-            awk = subprocess.run(["awk", "-v", f"LON={LON_COL}", "-v", f"LAT={LAT_COL}", "-v", f"SKIP={SKIP}", "-f",
-                                  str(ROOT / "tests" / "data" / "row_counts.awk")], stdin=source2.stdout,
-                                 capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"})
-            source2.stdout.close()
+            told = awk.communicate()[0].strip()
             if source.wait() != 0 or source2.wait() != 0 or awk.returncode != 0:
                 fail(f"{day.name}: unzip or awk failed")
-            if ours != awk.stdout.strip():
-                fail(f"{day.name}: counts differ from awk:\n  gpstiles {ours}\n  awk      {awk.stdout.strip()}")
-            print(f"check-data: AIS {day.stem}: {ours} = awk")
-            if n == 0:
+            if ours != told:
+                fail(f"{day.name}: counts differ from awk:\n  gpstiles {ours}\n  awk      {told}")
+            print(f"check-data: AIS {day.stem}: {ours} = awk", flush=True)
+            if day == days[0]:
                 check_first_day(tmp, day, pts)
+
+        with concurrent.futures.ThreadPoolExecutor(len(sample)) as pool:
+            list(pool.map(check_day, sample))
         # The same points sorted in many runs and in one: the same file (the merge loses or moves nothing).
         (tmp / "runs").mkdir()
         pts = [tmp / f"{day.stem}.pts" for day in sample]
@@ -88,8 +96,8 @@ def main():
         if int(many.split("runs=")[1]) < 2 or int(one.split("runs=")[1]) != 1:
             fail(f"--mem 64M: {many}, default: {one}")
         if subprocess.run(["cmp", "-s", tmp / "many.gpt", tmp / "one.gpt"]).returncode != 0:
-            fail("the 3 days built in many runs differ from the same built in one")
-        print(f"check-data: AIS 3 days built with --mem 64M ({many}) = built in one run, byte for byte")
+            fail("the 4 days built in many runs differ from the same built in one")
+        print(f"check-data: AIS 4 days built with --mem 64M ({many}) = built in one run, byte for byte")
 
 
 def check_first_day(tmp, day, pts):

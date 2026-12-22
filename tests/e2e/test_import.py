@@ -3,6 +3,7 @@ counts and tests/oracle/import_rules.py, plus bad input and file errors (TESTING
 tests/fixtures/bad_rows.txt: 4 blank lines and 17 lines that are each wrong in one way."""
 import array
 import importlib.util
+import itertools
 import os
 import pathlib
 import random
@@ -498,6 +499,19 @@ def test_quoted_csv_and_iso8601_offsets_do_not_corrupt_coordinates_or_time():
         rc_ny = subprocess.run([os.environ["GPSTILES_BIN"], "count", str(gpt2), "--bbox", "-74.1,40.6,-73.8,40.9"],
                                capture_output=True, text=True, timeout=10)
         assert rc_ny.returncode == 0 and rc_ny.stdout.strip() == "points=2", rc_ny
+
+
+def test_every_short_row_with_quotes_is_split_like_pythons_csv_reader():
+    """catches: a row lost because text follows a quoted word (30 positions of the ship "LANDON" LOBSTAH, AIS 2023-01-04), columns shifted by a quote without a partner"""
+    texts = ["".join(t) for n in range(1, 8) for t in itertools.product('",1 ', repeat=n)]
+    rows = [t + ",1.5,2.5,3.5,4.5,5.5" for t in texts] + ["1.5,2.5,3.5,4.5," + t for t in texts]  # another column, another place
+    with tempfile.TemporaryDirectory() as tmp:
+        src = write(tmp, "short.csv", "\n".join(rows).encode())
+        counts = assert_matches_oracle(tmp, [src])
+        assert counts["rows"] == len(rows) == 43688 and min(counts["imported"], counts["skipped_malformed"]) > 5000, counts
+        awk = subprocess.run(["awk", "-v", "LON=3", "-v", "LAT=4", "-f", str(TESTS / "data" / "row_counts.awk"), str(src)],
+                             capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"}, timeout=30)
+        assert awk.stdout == rules.counts_line(counts) + "\n", (awk, counts)
 
 
 def test_header_name_columns_and_strict_mode():

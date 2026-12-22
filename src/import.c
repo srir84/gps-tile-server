@@ -34,9 +34,20 @@ int import_delim_ok(char c)
     return c != '\0' && c != '\n' && c != '\r' && strchr(NUMBER_CHARS, c) == NULL;
 }
 
+/* 1 if s[0..n) holds a quote without a partner. */
+static int odd_quotes(const char *s, size_t n)
+{
+    int odd = 0;
+    for (size_t i = 0; i < n; i++)
+        odd ^= s[i] == '"';
+    return odd;
+}
+
 /* Single-pass column extractor for up to 3 requested 1-based columns.
  * For non-TSV lines containing '"', validates single-line CSV quotes across the ENTIRE row (rejecting
  * unclosed or malformed quotes anywhere so multiline fields or broken quotes never shift columns).
+ * Text after a quoted part belongs to the field, as in the ship's name "LANDON" LOBSTAH, if every field of the row has its
+ * quotes in pairs. In "Smith" & Sons, Inc" they don't, and nobody can tell which comma ends the field: refused.
  * For TSV ('\t') or lines without '"', uses pure memchr(delim) scanning for speed and TSV safety. */
 static int find_row_columns(char *line, size_t length, char delim, unsigned lon_col, unsigned lat_col,
                             unsigned time_col, char **lon_s, size_t *lon_n, char **lat_s, size_t *lat_n,
@@ -77,6 +88,7 @@ static int find_row_columns(char *line, size_t length, char delim, unsigned lon_
     }
 
     size_t i = 0;
+    int text_after = 0, odd = 0;
     for (unsigned k = 1;; k++) {
         size_t begin, end;
         if (i < length && line[i] == '"') {
@@ -93,13 +105,20 @@ static int find_row_columns(char *line, size_t length, char delim, unsigned lon_
                 break;
             }
             end = i++;
-            if (i < length && line[i] != delim)
-                return -1; /* trailing text after closing quote */
+            if (i < length && line[i] != delim) {
+                const char *next = memchr(line + i, delim, length - i);
+                end = next != NULL ? (size_t)(next - line) : length;
+                text_after = 1;
+                odd |= odd_quotes(line + i, end - i);
+                i = end;
+                begin--; /* the field with its quotes: never a number */
+            }
         } else {
             begin = i;
             char *next = memchr(line + i, delim, length - i);
             i = next != NULL ? (size_t)(next - line) : length;
             end = i;
+            odd |= odd_quotes(line + begin, end - begin);
         }
         if (k == lon_col) {
             *lon_s = line + begin;
@@ -117,7 +136,7 @@ static int find_row_columns(char *line, size_t length, char delim, unsigned lon_
             got_time = 1;
         }
         if (i >= length)
-            return (got_lon && got_lat && got_time) ? 0 : -1;
+            return (got_lon && got_lat && got_time && !(text_after && odd)) ? 0 : -1;
         i++;
     }
 }

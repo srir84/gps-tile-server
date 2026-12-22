@@ -499,13 +499,34 @@ static void plain_csv_quotes_and_header_names_work_safely(void)
     CHECK(import_row(row2, strlen(row2), &opt, &code) == IMPORT_POINT);
     CHECK_EQ_U64(geo_code(geo_world_x(-73.9857), geo_world_y(40.7484)), code);
 
-    /* Unclosed quote or trailing junk after quote rejects the entire row (fail closed). */
-    char bad1[] = "\"Pier, West,42,-73.9857,40.7484";
-    char bad2[] = "\"Pier, West\"junk,42,-73.9857,40.7484";
-    char bad3[] = "ok,42,-73.9857,40.7484,\"unclosed";
-    CHECK(import_row(bad1, strlen(bad1), &opt, &code) == IMPORT_MALFORMED);
-    CHECK(import_row(bad2, strlen(bad2), &opt, &code) == IMPORT_MALFORMED);
-    CHECK(import_row(bad3, strlen(bad3), &opt, &code) == IMPORT_MALFORMED);
+    /* Text after a quoted part belongs to the field, before the place and after it. (Refused from v2.1.0 to v2.3.0, which lost
+     * 30 positions of the ship "LANDON" LOBSTAH on 2023-01-04.) */
+    const char *kept[] = {"\"Pier, West\"junk,42,-73.9857,40.7484", "\"LANDON\" LOBSTAH,42,-73.9857,40.7484",
+                          "\"D\" & \"J\",42,-73.9857,40.7484", "a,42,-73.9857,40.7484,\"LANDON\" LOBSTAH,,57",
+                          "a,42,-73.9857,40.7484,\"LANDON\" LOBSTAH", "\"a\"b,42,\"-73.9857\",40.7484,\"x, y\""};
+    for (size_t k = 0; k < sizeof kept / sizeof kept[0]; k++) {
+        char row[96];
+        snprintf(row, sizeof row, "%s", kept[k]);
+        code = 0;
+        enum import_result got = import_row(row, strlen(row), &opt, &code);
+        CHECK(got == IMPORT_POINT);
+        if (got != IMPORT_POINT)
+            printf("  refused: %s\n", kept[k]);
+        CHECK_EQ_U64(geo_code(geo_world_x(-73.9857), geo_world_y(40.7484)), code);
+    }
+    /* A quote without its partner could shift the columns, and a place isn't a number and a word: the row is refused. */
+    const char *bad[] = {"\"Pier, West,42,-73.9857,40.7484", "ok,42,-73.9857,40.7484,\"unclosed",
+                         "\"Smith\" & Sons, Inc\",42,-73.9857,40.7484", "\"Smith\" & Sons, Inc\",-73.9857,40.7484,1",
+                         "\"a\" b\",42,-73.9857,40.7484", "\"a\" \"b, c\",42,-73.9857,40.7484",
+                         "a,42,-73.9857,40.7484,\"b\" c,d\"", "a,42,\"-73.9857\" W,40.7484", "a,42,-73.9857,\"40\".7484"};
+    for (size_t k = 0; k < sizeof bad / sizeof bad[0]; k++) {
+        char row[96];
+        snprintf(row, sizeof row, "%s", bad[k]);
+        enum import_result got = import_row(row, strlen(row), &opt, &code);
+        CHECK(got == IMPORT_MALFORMED);
+        if (got != IMPORT_MALFORMED)
+            printf("  accepted: %s\n", bad[k]);
+    }
 
     /* TSV keeps literal '"' without CSV quote parsing so unclosed quote in a description field is preserved. */
     struct import_options tsv = {3, 4, '\t', 0, 0, 0, 0, 0};

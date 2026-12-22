@@ -1,6 +1,7 @@
 """DESIGN §8's row rules written again in Python, independently of src/import.c: the answer
 source for import counts and codes (TESTING.md §6). Slow but simple: bytes in, counts and codes out.
 """
+import csv
 import math
 import pathlib
 import re
@@ -35,34 +36,31 @@ def code(lon, lat):
 
 
 def csv_fields(line, delim=b","):
-    """Splits a single-line CSV row supporting quoted fields ("..." with "" escapes).
-    Returns a list of unquoted field bytes, or None if any quote is unclosed or has trailing text."""
+    """The fields of a row, split by Python's own CSV reader. None (malformed) when a quote isn't closed, or when text follows
+    a quoted part and readers disagree where the fields end: PostgreSQL's splits at each delimiter with an even number of
+    quotes before it. (Up to step 40 this copied the importer's rule, and both lost the ship "LANDON" LOBSTAH.)"""
     if delim in (b"\t", b'"') or b'"' not in line:
         return line.split(delim)
-    fields, i, n = [], 0, len(line)
-    while True:
-        if line[i:i + 1] == b'"':
-            j = i + 1
-            while True:
-                q = line.find(b'"', j)
-                if q < 0:
-                    return None
-                if line[q + 1:q + 2] == b'"':
-                    j = q + 2
-                    continue
-                break
-            fields.append(line[i + 1:q])
-            i = q + 1
-            if i < n and line[i:i + 1] != delim:
-                return None
+    text, d = line.decode("latin-1").replace("\r", "\ue000"), delim.decode("latin-1")  # csv refuses a CR inside a row
+    encode = lambda f: f.replace("\ue000", "\r").encode("latin-1")
+    try:
+        return [encode(f) for f in next(csv.reader([text], delimiter=d, strict=True))]
+    except csv.Error:
+        pass
+    fields = [""]
+    for piece in text.split(d):  # PostgreSQL's way
+        fields[-1] += piece
+        if fields[-1].count('"') % 2 == 0:
+            fields.append("")
         else:
-            d = line.find(delim, i)
-            end = n if d < 0 else d
-            fields.append(line[i:end])
-            i = end
-        if i >= n:
-            return fields
-        i += 1
+            fields[-1] += d
+    if fields.pop() != "":
+        return None
+    python = next(csv.reader([text], delimiter=d))
+    if [f.replace('"', "") for f in fields] != [f.replace('"', "") for f in python]:
+        return None
+    whole = lambda f: len(f) > 1 and f[0] == f[-1] == '"' and '"' not in f[1:-1]  # a quoted number is a number
+    return [encode(f[1:-1] if whole(f) else f) for f in fields]
 
 
 def classify(line, lon_col, lat_col, delim=b","):

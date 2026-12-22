@@ -200,7 +200,7 @@ gpstiles serve data/build/uber.gpt2
 <summary><b>Known limits</b></summary>
 
 - **Quantized time buckets (`.gpt2`):** the Wavelet Matrix stores ≤ 65,536 time buckets (`--time-step`, e.g. 1 s for spans ≤ 18.2 h, 300 s for 5-month AIS, 1,800 s for 2-year NYC).
-- **Single-line CSV only:** embedded commas and escaped `""` inside quoted fields are parsed; multiline fields spanning a raw `\n` inside quotes are counted as malformed.
+- **Single-line CSV only:** embedded commas and escaped `""` inside quoted fields are parsed, and text after a quoted word belongs to the field (`"LANDON" LOBSTAH`); multiline fields spanning a raw `\n` inside quotes, and rows where it isn't clear which comma ends a field, are counted as malformed.
 - **Read-only, IPv4, no TLS:** listens on `127.0.0.1` by default; terminate TLS at a reverse proxy (`--allow-host`, `--cors`, `--public-cache`).
 - **VM-cold caveat:** Docker benchmarks on macOS evict Linux-VM page cache (`0.0%` resident via `mincore()`), but macOS may still cache `Docker.raw` on the host; bare-metal Linux NVMe cold benchmarks are separate.
 - **v1 `.gpt` legacy format:** memory-mapped with no block checksums (don't overwrite in place while serving). Use `.gpt2` for all new datasets.
