@@ -545,9 +545,10 @@ static void verify_finds_equal_codes_out_of_time_order(void)
         const uint64_t line = le64(f + 344) + WM_HEADER_SIZE + (at[k] / WM_LINE_BITS) * WM_LINE_BYTES + 8u;
         const unsigned bit = at[k] % WM_LINE_BITS;
         CHECK(bit > 0u); /* both bits in one line: its count of ones stays */
-        CHECK((f[line + bit / 8u] >> (bit % 8u) & 1u) == 1u && (f[line + (bit - 1u) / 8u] >> ((bit - 1u) % 8u) & 1u) == 0u);
-        f[line + bit / 8u] ^= (unsigned char)(1u << (bit % 8u));
-        f[line + (bit - 1u) / 8u] ^= (unsigned char)(1u << ((bit - 1u) % 8u));
+        const unsigned char one = (unsigned char)(1u << (bit % 8u)), zero = (unsigned char)(1u << ((bit - 1u) % 8u));
+        CHECK((f[line + bit / 8u] & one) != 0u && (f[line + (bit - 1u) / 8u] & zero) == 0u);
+        f[line + bit / 8u] ^= one;
+        f[line + (bit - 1u) / 8u] ^= zero;
         repair_all_v2_crcs(f, size);
         CHECK(tilefile_verify_buf(f, size, &r) == VERIFY_CORRUPT);
         char want[32];
