@@ -326,7 +326,7 @@ flowchart TD
 | Blank line | Empty, or only `\r`. Not a row, not counted |
 | Long line | More than 65,536 bytes before the `\n` (a trailing `\r` counts) → malformed |
 | Numbers | Plain decimals only: no spaces, `nan`, `inf` or hex. `1e999` is a number, but out of range |
-| Quotes (since v2.1.0, not with `--delim tab`) | A field, a number too, may be quoted (`"…"`, with `""` for a quote inside), so a delimiter in it doesn't split it. Text after the closing quote belongs to the field (`"LANDON" LOBSTAH`; never a number), if every field of the row has its quotes in pairs: then all CSV readers split it alike. A quote not closed, or one without a partner in such a row → malformed |
+| Quotes (since v2.1.0; not with `--delim tab`; `--polyline` has its own rule below) | A field, a number too, may be quoted (`"…"`, with `""` for a quote inside), so a delimiter in it doesn't split it. Text after the closing quote belongs to the field (`"LANDON" LOBSTAH`; never a number), if every field of the row has its quotes in pairs: then all CSV readers split it alike. A quote not closed, or one without a partner in such a row → malformed |
 | `--skip N` | Skips the first N lines of each file |
 | `--delim` | One character that can't be part of a number, or `tab` (with `--polyline`, not `"`, `[` or `]` either) |
 
