@@ -33,7 +33,7 @@
 #include "version.h"
 
 #ifndef GPSTILES_VERSION
-#define GPSTILES_VERSION "2.3.0-dev"
+#define GPSTILES_VERSION "2.3.1-dev"
 #endif
 #ifndef GPSTILES_RENDER_SRC_HASH
 #define GPSTILES_RENDER_SRC_HASH "unknown"

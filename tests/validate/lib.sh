@@ -201,7 +201,7 @@ ais_gpt() {
     AIS_GPT=$ROOT/build/validate/ais-2023.gpt
     AIS_PTS_DIR=$ROOT/build/validate/ais
     local dir=$AIS_PTS_DIR counts=$ROOT/build/validate/ais-2023.counts key=$ROOT/build/validate/ais-2023.key
-    local options="--lat-col 3 --lon-col 4 --skip 1" now zip day
+    local options="--lat-col 3 --lon-col 4 --skip 1" now zip
     # What the result depends on besides the program: the zips, the options and this function's own code.
     now=$( { (cd "$AIS_DATA" && ls -lnT AIS_2023_*.zip); echo "$options"; declare -f ais_gpt; } |
         shasum -a 256) || fail "can't list the AIS zips"
@@ -214,18 +214,16 @@ ais_gpt() {
     fi
     rm -rf "$dir" "$AIS_GPT" "$counts" "$key"
     mkdir -p "$dir" || exit 1
-    for zip in "$AIS_DATA"/AIS_2023_*.zip; do
-        day=$(basename "$zip" .zip)
-        # shellcheck disable=SC2086 # $options is several words
-        unzip -p "$zip" | "$ROOT/build/gpstiles" import $options -o "$dir/$day.pts" /dev/stdin >> "$dir/days.txt"
-        local status=("${PIPESTATUS[@]}")
-        [ "${status[0]}" = 0 ] && [ "${status[1]}" = 0 ] || { rm -rf "$dir"; fail "AIS import of $day failed"; }
-    done
+    # Eight days at a time, each day's counts in its own file.
+    for zip in "$AIS_DATA"/AIS_2023_*.zip; do printf '%s\0' "$zip"; done |
+        xargs -0 -n 1 -P 8 bash -c 'set -o pipefail; out="$2/$(basename "$3" .zip)"
+            unzip -p "$3" | "$0" import $1 -o "$out.pts" /dev/stdin > "$out.counts"' \
+            "$ROOT/build/gpstiles" "$options" "$dir" || { rm -rf "$dir"; fail "the import of an AIS day failed"; }
     # The days' counts added up, in import's own words.
     awk '{ for (i = 1; i <= NF; i++) { split($i, kv, "="); sum[kv[1]] += kv[2] } }
          END { printf "rows=%d imported=%d skipped_zero=%d skipped_out_of_range=%d skipped_malformed=%d\n",
                sum["rows"], sum["imported"], sum["skipped_zero"], sum["skipped_out_of_range"], sum["skipped_malformed"] }' \
-        "$dir/days.txt" > "$counts"
+        "$dir"/AIS_2023_*.counts > "$counts"
     "$ROOT/build/gpstiles" build --tmp "$ROOT/build/validate" -o "$AIS_GPT" "$dir"/AIS_2023_*.pts >> "$counts" ||
         { rm -rf "$dir" "$counts"; fail "AIS build failed"; }
     echo "$now" > "$key"
