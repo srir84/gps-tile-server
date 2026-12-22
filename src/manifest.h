@@ -1,0 +1,214 @@
+/* manifest.h: opt-in immutable disjoint time-epoch manifest (.gpsm, "GPSMAN1\0", step 38).
+ * Sits above tilefile/gpt2/wm/area so historical standalone area.o and render.o builds stay untouched.
+ * Provides fail-closed wire parsing, pinned-dir O_NOFOLLOW segment open/verify, atomic commit/add/drop/gc,
+ * streaming K-way compaction merge, and unified manifest query/export/shared-budget polygon execution. */
+#ifndef MANIFEST_H
+#define MANIFEST_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "area.h"
+#include "build.h"
+#include "gpt2.h"
+#include "tilefile.h"
+#include "verify.h"
+
+#define MANIFEST_MAGIC "GPSMAN1" /* 8 bytes with '\0' */
+#define MANIFEST_VERSION 1u
+#define MANIFEST_HEADER_SIZE 512u
+#define MANIFEST_ENTRY_SIZE 128u
+#define MANIFEST_MAX_SEGMENTS 64u
+#define MANIFEST_NAME_MAX 64u
+#define MANIFEST_MAX_FILE_SIZE (MANIFEST_HEADER_SIZE + MANIFEST_MAX_SEGMENTS * MANIFEST_ENTRY_SIZE)
+
+struct blkcache;
+
+struct manifest_wire_entry {
+    int64_t slot_index;
+    int64_t t_epoch;
+    int64_t t_data_min_q;
+    int64_t t_data_max_q;
+    uint64_t count;
+    uint64_t file_size;
+    uint64_t fp1;
+    uint64_t fp2;
+    char filename[MANIFEST_NAME_MAX];
+};
+
+struct manifest_wire {
+    uint64_t generation;
+    uint32_t seg_count;
+    uint32_t grid_step;
+    int64_t grid_anchor;
+    int64_t t_min_q;
+    int64_t t_max_q;
+    uint64_t total_bytes;
+    struct build_header header;
+    struct manifest_wire_entry entries[MANIFEST_MAX_SEGMENTS];
+};
+
+struct manifest_seg {
+    int64_t slot_index;
+    int64_t t_epoch;
+    int64_t t_data_min_q;
+    int64_t t_data_max_q;
+    uint64_t count;
+    uint64_t file_size;
+    uint64_t fp1;
+    uint64_t fp2;
+    char filename[MANIFEST_NAME_MAX];
+    struct tilefile tf;
+};
+
+struct manifest {
+    uint64_t generation;
+    uint32_t seg_count;
+    uint32_t grid_step;
+    int64_t grid_anchor;
+    int64_t t_min_q;
+    int64_t t_max_q;
+    uint64_t total_bytes;
+    struct build_header header;
+    uint64_t fp1;
+    uint64_t fp2;
+    int manifest_fd; /* >= 0 when file-backed, -1 when handle/buffer-backed */
+    uint32_t manifest_size;
+    struct tilefile_stat_snap manifest_stat;
+    unsigned char open_hdr[MANIFEST_HEADER_SIZE];
+    struct manifest_seg *segs; /* [seg_count] */
+};
+
+/* Staged polygon export row with exact signed Unix-second quantized timestamp (cross-slot safe). */
+struct manifest_poly_row {
+    uint32_t x, y;
+    int64_t ts_sec;
+};
+
+struct manifest_poly_result {
+    uint64_t total;
+    struct area_histogram hist;
+    struct manifest_poly_row *rows;
+    uint32_t nrows;
+};
+
+/* ---- Pure Wire Parsing & Validation (fuzzed directly by fuzz_manifest) ---- */
+
+int manifest_valid_filename(const char *name);
+int manifest_parse_buf(const unsigned char *buf, size_t len, struct manifest_wire *out, char *err, size_t err_cap);
+void manifest_encode_wire(const struct manifest_wire *w, unsigned char *out_buf, size_t *out_len);
+
+/* ---- Open / Close / Health / Cache Management ---- */
+
+/* Opens a manifest and all K segments from pre-read manifest bytes + K open .gpt2 fds (used by WASM and tests).
+ * Takes unconditional ownership of seg_fds[0..seg_count-1]: keeps them open on success, closes all on error. */
+int manifest_open_handles(const unsigned char *man_buf, size_t man_len, const int *seg_fds, const uint64_t *seg_sizes,
+                          uint32_t seg_count, struct blkcache *cache, struct manifest **out, char *err, size_t err_cap);
+
+#ifndef GPSTILES_WASM
+/* Opens a manifest inside pinned directory `dir_fd` via openat(..., O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) + S_ISREG. */
+int manifest_open_at(int dir_fd, const char *base_name, struct blkcache *cache, struct manifest **out, char *err,
+                     size_t err_cap);
+/* Same as manifest_open_at(), also capturing fstat(mfd) into *seen_stat_out (if opened) and POSIX errno into
+ * *err_errno_out (0 on permanent wire/format validation failure, >0 on transient I/O/missing/resource errors). */
+int manifest_open_at_stat(int dir_fd, const char *base_name, struct blkcache *cache, struct manifest **out,
+                          struct tilefile_stat_snap *seen_stat_out, int *err_errno_out, char *err, size_t err_cap);
+int manifest_open(const char *path, struct blkcache *cache, struct manifest **out, char *err, size_t err_cap);
+/* Checks fstat() on the open manifest fd AND all K segment fds against recorded snapshots.
+ * Updates *man_stat and seg_stats[i] on TILEFILE_STAT_CTIME_ONLY; returns MUTATED if any fd mutated. */
+enum tilefile_stat_cmp manifest_check_stat_all(const struct manifest *m, struct tilefile_stat_snap *man_stat,
+                                               struct tilefile_stat_snap *seg_stats);
+int manifest_verify_open_headers(const struct manifest *m);
+/* Acquires an exclusive POSIX fcntl write lock on .gpstiles-manifest.lock in dir_fd. Returns fd >= 0 or -1. */
+int manifest_dir_lock(int dir_fd, char *err, size_t err_cap);
+/* Returns 1 if base_name (or its existing inode) is a *.gpsm or referenced by any *.gpsm in dir_fd,
+ * 0 if safe to write, or -1 on error (fail closed). Caller should hold manifest_dir_lock(dir_fd). */
+int manifest_dir_refuses_clobber(int dir_fd, const char *base_name, char *err, size_t err_cap);
+#endif
+
+void manifest_close(struct manifest *m);
+void manifest_set_cache(struct manifest *m, struct blkcache *cache);
+void manifest_set_bypass_cache(const struct manifest *m, int bypass);
+void manifest_rotate_cache_epoch(const struct manifest *m, uint64_t prev_ids_out[MANIFEST_MAX_SEGMENTS],
+                                 uint32_t *n_out);
+void manifest_purge_cache_ids(const struct manifest *m, const uint64_t *ids, uint32_t n);
+int manifest_time_info(const struct manifest *m, int64_t *time_min, int64_t *time_max, uint32_t *time_step,
+                       uint32_t *time_bits);
+
+/* ---- Query Engine (Tiles, Counts, Histograms, Hotspots, Global-Order Exports, Shared-Budget Polygons) ---- */
+
+int manifest_tile_counts(const struct manifest *m, unsigned zoom, uint32_t x, uint32_t y, uint64_t counts[256 * 256],
+                         uint64_t *points_out);
+int manifest_tile_counts_time(const struct manifest *m, unsigned zoom, uint32_t x, uint32_t y, int64_t t0, int64_t t1,
+                              uint64_t counts[256 * 256], uint64_t *points_out);
+int manifest_count_tile_time(const struct manifest *m, unsigned zoom, uint32_t x, uint32_t y, int has_time, int64_t t0,
+                             int64_t t1, uint64_t *count_out);
+int manifest_area_count(const struct manifest *m, const struct area_box *box, int has_time, int64_t t0, int64_t t1,
+                        uint64_t *count_out);
+int manifest_area_histogram(const struct manifest *m, const struct area_box *box, uint32_t req_bins,
+                            struct area_histogram *out);
+int manifest_area_hotspots(const struct manifest *m, const struct area_box *box, int has_time, int64_t t0, int64_t t1,
+                           int has_diff, int64_t t0b, int64_t t1b, uint32_t max_k, struct area_hotspots_result *out);
+enum area_points_status manifest_area_points_export(const struct manifest *m, const struct area_box *box, int has_time,
+                                                    int64_t t0, int64_t t1, uint64_t limit,
+                                                    int (*emit)(uint32_t x, uint32_t y, int64_t ts_sec, void *ctx),
+                                                    void *ctx, uint64_t *emitted_out);
+enum area_status manifest_poly_query_limits(const struct manifest *m, const struct area_polygon *poly,
+                                            const struct area_poly_request *req, const struct area_poly_limits *limits,
+                                            struct manifest_poly_result *out, const char **why_out);
+
+/* ---- CLI Operations: Verify, Add, Drop, GC, Compaction & Merge ---- */
+
+#ifndef GPSTILES_WASM
+struct manifest_verify_result {
+    enum verify_status status;
+    uint64_t generation;
+    uint32_t seg_count;
+    uint64_t total_points;
+    uint64_t total_bytes;
+    uint64_t fp1;
+    uint64_t fp2;
+    char section[32];
+    char message[192];
+};
+
+enum verify_status manifest_verify_path(const char *path, struct manifest_verify_result *out);
+
+struct manifest_commit_info {
+    uint64_t generation;
+    uint32_t seg_count;
+    uint64_t total_points;
+    uint64_t total_bytes;
+};
+
+int manifest_cmd_add(const char *manifest_path, const char *const *seg_paths, size_t seg_n,
+                     struct manifest_commit_info *info_out, char *err, size_t err_cap);
+
+enum manifest_drop_kind {
+    MANIFEST_DROP_BEFORE = 1,
+    MANIFEST_DROP_SLOT = 2,
+    MANIFEST_DROP_FILE = 3
+};
+
+int manifest_cmd_drop(const char *manifest_path, enum manifest_drop_kind kind, int64_t num_arg, const char *file_arg,
+                      struct manifest_commit_info *info_out, uint32_t *dropped_out, char *err, size_t err_cap);
+int manifest_cmd_gc(const char *manifest_path, int dry_run, uint32_t *removed_out, uint32_t *kept_out, char *err,
+                    size_t err_cap);
+
+struct manifest_merge_opts {
+    uint64_t mem_bytes;
+    const char *tmp_dir;
+    int has_grid;
+    int64_t grid_anchor;
+    uint32_t grid_step;
+};
+
+int manifest_cmd_merge_compact(const char *in_manifest, const char *out_manifest,
+                               const struct manifest_merge_opts *opts, struct manifest_commit_info *info_out,
+                               uint32_t *before_segs_out, char *err, size_t err_cap);
+int manifest_cmd_merge_to_gpt2(const char *const *inputs, size_t input_n, const char *out_gpt2,
+                               const struct manifest_merge_opts *opts, uint64_t *points_out, uint64_t *bytes_out,
+                               char *err, size_t err_cap);
+#endif
+
+#endif /* MANIFEST_H */

@@ -432,6 +432,26 @@ enum tilefile_status tilefile_open(const char *path, struct tilefile *tf)
 }
 #endif
 
+enum tilefile_status tilefile_open_v2_fd(int fd, uint64_t size, const struct tilefile_stat_snap *open_stat,
+                                         struct tilefile *tf)
+{
+    if (fd < 0 || tf == NULL)
+        return TILEFILE_OPEN_ERROR;
+    struct gpt2_file *v2 = NULL;
+    struct build_header hdr;
+    enum tilefile_status status = gpt2_open_fd(fd, size, &v2, &hdr);
+    if (status != TILEFILE_OK)
+        return status;
+    memset(tf, 0, sizeof *tf);
+    tf->header = hdr;
+    tf->format = TILEFILE_FORMAT_V2;
+    tf->size = size;
+    tf->v2 = v2;
+    if (open_stat != NULL)
+        tf->open_stat = *open_stat;
+    return TILEFILE_OK;
+}
+
 void tilefile_close(struct tilefile *tf)
 {
     if (tf == NULL)
@@ -588,6 +608,16 @@ int tilefile_time_info(const struct tilefile *tf, int64_t *time_min, int64_t *ti
     if (time_bits != NULL)
         *time_bits = p->wm_bits;
     return 0;
+}
+
+int tilefile_epoch_slot_info(const struct tilefile *tf, struct gpt2_epoch_slot *out)
+{
+    if (tf == NULL || tf->format != TILEFILE_FORMAT_V2 || tf->v2 == NULL) {
+        if (out != NULL)
+            memset(out, 0, sizeof *out);
+        return 0;
+    }
+    return gpt2_epoch_slot_info(tf->v2, out);
 }
 
 int tilefile_count_tile_time(const struct tilefile *tf, unsigned zoom, uint32_t x, uint32_t y,

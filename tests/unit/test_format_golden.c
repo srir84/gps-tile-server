@@ -11,6 +11,7 @@
 #include "countswire.h"
 #include "gpt2.h"
 #include "import.h"
+#include "manifest.h"
 #include "tilefile.h"
 #include "verify.h"
 #include "wm.h"
@@ -251,9 +252,13 @@ static void golden_gpt2_vectors_match_format_spec(void)
         {"gpt2_bad_wm_bits.gpt2", 0, 0u, 0u, 0, "wm_header"},
         {"gpt2_bad_wm_endpoint.gpt2", 0, 0u, 0u, 0, "wm_header"},
         {"gpt2_bad_wm_prefix.gpt2", 0, 0u, 0u, 0, "wm_chunk"},
+        {"gpt2_epoch_slot_ok.gpt2", 1, 10u, 0u, 1, NULL},
+        {"gpt2_unknown_flag_bit2.gpt2", 0, 0u, 0u, 0, "header"},
+        {"gpt2_epoch_bad_anchor.gpt2", 0, 0u, 0u, 0, "header"},
+        {"gpt2_epoch_bad_min_bkt.gpt2", 0, 0u, 0u, 0, "wm_header"},
     };
-    /* Total vectors across all 4 suites (12 + 6 + 23 + 16 = 57) MUST match manifest.json exactly. */
-    CHECK_EQ_U64(57u, (uint64_t)count_manifest_cases());
+    /* Total vectors across all 5 suites (12 + 6 + 27 + 16 + 25 = 86) MUST match manifest.json exactly. */
+    CHECK_EQ_U64(86u, (uint64_t)count_manifest_cases());
 
     for (size_t i = 0u; i < sizeof cases / sizeof cases[0]; i++) {
         size_t len = 0u;
@@ -411,6 +416,64 @@ static void golden_counts_vectors_match_format_spec(void)
     free(grid2);
 }
 
+static void golden_manifest_vectors_match_format_spec(void)
+{
+    static const struct {
+        const char *file;
+        int ok;
+        uint64_t generation;
+        uint32_t seg_count;
+        uint64_t count;
+    } cases[] = {
+        {"manifest_1seg.gpsm", 1, 1u, 1u, 10u},
+        {"manifest_2seg_multislot.gpsm", 1, 2u, 2u, 18u},
+        {"manifest_n01_short.gpsm", 0, 0u, 0u, 0u},
+        {"manifest_n02_bad_magic.gpsm", 0, 0u, 0u, 0u},
+        {"manifest_n03_bad_version.gpsm", 0, 0u, 0u, 0u},
+        {"manifest_n04_bad_hdr_size.gpsm", 0, 0u, 0u, 0u},
+        {"manifest_n05_bad_hdr_crc.gpsm", 0, 0u, 0u, 0u},
+        {"manifest_n06_unknown_flags.gpsm", 0, 0u, 0u, 0u},
+        {"manifest_n07_bad_reserved.gpsm", 0, 0u, 0u, 0u},
+        {"manifest_n08_gen_zero.gpsm", 0, 0u, 0u, 0u},
+        {"manifest_n09_seg_zero.gpsm", 0, 0u, 0u, 0u},
+        {"manifest_n10_seg_65.gpsm", 0, 0u, 0u, 0u},
+        {"manifest_n11_bad_entry_size.gpsm", 0, 0u, 0u, 0u},
+        {"manifest_n12_len_mismatch.gpsm", 0, 0u, 0u, 0u},
+        {"manifest_n13_bad_entries_crc.gpsm", 0, 0u, 0u, 0u},
+        {"manifest_n14_grid_step_zero.gpsm", 0, 0u, 0u, 0u},
+        {"manifest_n15_total_pts_zero.gpsm", 0, 0u, 0u, 0u},
+        {"manifest_n16_bad_time_span.gpsm", 0, 0u, 0u, 0u},
+        {"manifest_n17_bad_stats.gpsm", 0, 0u, 0u, 0u},
+        {"manifest_n18_bad_slot_epoch.gpsm", 0, 0u, 0u, 0u},
+        {"manifest_n19_misaligned_q.gpsm", 0, 0u, 0u, 0u},
+        {"manifest_n20_overlap.gpsm", 0, 0u, 0u, 0u},
+        {"manifest_n21_unsafe_filename.gpsm", 0, 0u, 0u, 0u},
+        {"manifest_n22_dup_filename.gpsm", 0, 0u, 0u, 0u},
+        {"manifest_n23_fn_pad_nonzero.gpsm", 0, 0u, 0u, 0u},
+    };
+    for (size_t i = 0u; i < sizeof cases / sizeof cases[0]; i++) {
+        size_t len = 0u;
+        unsigned char *buf = read_golden(cases[i].file, &len);
+        CHECK(buf != NULL);
+        struct manifest_wire w;
+        char err[128];
+        int rc = manifest_parse_buf(buf, len, &w, err, sizeof err);
+        if (cases[i].ok) {
+            CHECK(rc == 0);
+            CHECK_EQ_U64(cases[i].generation, w.generation);
+            CHECK_EQ_U64(cases[i].seg_count, w.seg_count);
+            CHECK_EQ_U64(cases[i].count, w.header.count);
+            unsigned char re[MANIFEST_MAX_FILE_SIZE];
+            size_t re_len = 0u;
+            manifest_encode_wire(&w, re, &re_len);
+            CHECK(re_len == len && memcmp(re, buf, len) == 0);
+        } else {
+            CHECK(rc != 0);
+        }
+        free(buf);
+    }
+}
+
 const struct check_case format_golden_cases[] = {
     {"golden_pts_vectors_match_format_spec",
      "production C .pts reader (build_add_mode) disagreeing with docs/FORMAT.md golden vectors on untimed/timed auto-detect, bad magic/version/CRC/reserved/ts, or decoded codes (step 32)",
@@ -419,10 +482,13 @@ const struct check_case format_golden_cases[] = {
      "C v1 .gpt verifier accepting bad magic/version/stats/unsorted files or returning wrong decoded codes on golden .gpt fixtures (step 32)",
      golden_gpt_v1_vectors_match_format_spec},
     {"golden_gpt2_vectors_match_format_spec",
-     "C v2 .gpt2 verifier accepting invalid headers, directory/superblock/FOR-64/pyramid/WM defects, or returning wrong decoded codes/WM buckets on all 57 golden fixtures (step 32)",
+     "C v2 .gpt2 verifier accepting invalid headers, epoch-slot fields, directory/superblock/FOR-64/pyramid/WM defects, or returning wrong decoded codes/WM buckets on all 86 golden fixtures (steps 32, 38)",
      golden_gpt2_vectors_match_format_spec},
     {"golden_counts_vectors_match_format_spec",
      "C GPSCNT1 .counts encoder/decoder disagreeing with docs/FORMAT.md golden vectors C1-C6 or accepting N1-N10 corruptions (step 33)",
      golden_counts_vectors_match_format_spec},
+    {"golden_manifest_vectors_match_format_spec",
+     "C GPSMAN1 .gpsm wire parser/encoder disagreeing with docs/FORMAT.md golden vectors or accepting any of the 23 negative manifest corruptions (step 38)",
+     golden_manifest_vectors_match_format_spec},
 };
 const size_t format_golden_cases_count = sizeof format_golden_cases / sizeof format_golden_cases[0];

@@ -44,7 +44,8 @@ enum build_status {
     BUILD_MIXED_INPUT,         /* timed and untimed .pts inputs mixed in one build */
     BUILD_BAD_TIME,            /* corrupt timed .pts header, wrong count, or out-of-range timestamp */
     BUILD_TIME_NEEDS_V2,       /* timed input given with --format v1 */
-    BUILD_TIME_STEP_TOO_SMALL  /* explicit --time-step cannot fit [t_min, t_max] in 16 bits */
+    BUILD_TIME_STEP_TOO_SMALL, /* explicit --time-step cannot fit [t_min, t_max] in 16 bits */
+    BUILD_BAD_GRID_SLOT        /* --grid A:S input empty, spans multiple slots, or mismatches --slot K */
 };
 
 struct build_finish_opts {
@@ -54,6 +55,10 @@ struct build_finish_opts {
     uint32_t *min_time_step_out;   /* if non-NULL, receives minimum valid step on BUILD_TIME_STEP_TOO_SMALL */
     FILE *(*open_tmp)(void *ctx);  /* temp file factory for WM spool & streaming partition */
     void *tmp_ctx;
+    int has_grid;                  /* 1 when building an epoch-slot segment on grid (grid_anchor, time_step) */
+    int64_t grid_anchor;           /* global grid anchor A (Unix seconds in [IMPORT_TIME_MIN, IMPORT_TIME_MAX]) */
+    int has_slot;                  /* 1 when --slot K pins the expected epoch slot index */
+    int64_t want_slot;             /* expected slot index K when has_slot == 1 */
 };
 
 struct build;

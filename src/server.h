@@ -31,10 +31,13 @@
 #define SERVER_MAX_POLY_TEXT AREA_POLY_MAX_TEXT /* max decoded bytes of ?poly= (3199) */
 
 struct blkcache;
+struct manifest;
 
 struct dataset {
     char id[SERVER_MAX_ID + 1];
     struct tilefile file;
+    struct manifest *manifest; /* NULL for single-file .gpt/.gpt2; non-NULL for handle-backed .gpsm */
+    const char *manifest_path; /* optional .gpsm path for server-owned open + atomic hot-reload */
 };
 
 /* 1 if `id` is a valid dataset id: 1 to 32 of a-z 0-9 - _. */
@@ -199,7 +202,7 @@ void server_head_decide_opts(char *buf, struct server_head_state *st, const stru
 int server_headers_match_etag(const char *headers, size_t headers_len, const char *strong_etag);
 
 struct server_opts {
-    const struct blkcache *cache;   /* optional shared cache handle for lock-free /metrics gauges */
+    struct blkcache *cache;         /* optional shared cache handle for /metrics gauges and manifest reloads */
     int access_log;                 /* 1 when --access-log is enabled */
     const char *cors_origin;        /* optional --cors ORIGIN (<= 128 printable ASCII, no spaces/controls) */
     const char *const *allow_hosts; /* optional extra allowed Host header hostnames (up to 16) */

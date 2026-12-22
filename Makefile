@@ -39,11 +39,14 @@ endif
 B          ?= build
 MODE_FLAGS ?= $(CFLAGS)
 ALL_CFLAGS  = $(WARN) $(MODE_FLAGS) -ffunction-sections -fdata-sections -D_FILE_OFFSET_BITS=64 -pthread -MMD -MP -Isrc -Itests -I$(B)/gen
+# Optimize cold CLI/offline-ingest/control-plane/query-planner/framing objects for size on non-sanitizer builds
+# while keeping all core data-plane kernels (wm, gpt2, for64, radix, render, cache, geo) at full -O2.
+COLD_CFLAGS = $(if $(findstring -fsanitize,$(MODE_FLAGS)),$(ALL_CFLAGS),$(ALL_CFLAGS) -Os)
 
 SRC      := $(wildcard src/*.c)
 LIB_SRC  := $(filter-out src/main.c,$(SRC))
 UNIT_SRC := $(wildcard tests/unit/*.c) tests/check.c
-FUZZ_SRC := tests/fuzz/fuzz_for64.c tests/fuzz/fuzz_gpt2.c tests/fuzz/fuzz_wm.c tests/fuzz/fuzz_http.c tests/fuzz/fuzz_import.c tests/fuzz/fuzz_counts.c
+FUZZ_SRC := tests/fuzz/fuzz_for64.c tests/fuzz/fuzz_gpt2.c tests/fuzz/fuzz_wm.c tests/fuzz/fuzz_http.c tests/fuzz/fuzz_import.c tests/fuzz/fuzz_counts.c tests/fuzz/fuzz_manifest.c
 
 # The map page and Leaflet, compiled into the program (src/www.h, tools/embed.sh).
 WWW      := www/index.html www/app.css www/app.js www/leaflet/leaflet.css www/leaflet/leaflet.js
@@ -63,7 +66,7 @@ objects = $(patsubst %.c,$(B)/obj/%.o,$(1))
 
 # Everything is rebuilt when the compiler or its flags change, so `make sanitize` can never
 # reuse objects built without sanitizers. Stamps are skipped during `make -n` dry runs.
-BUILD_CONFIG := $(CC) $(ALL_CFLAGS) $(GC_LDFLAGS) $(LDLIBS)
+BUILD_CONFIG := $(CC) $(ALL_CFLAGS) $(COLD_CFLAGS) $(GC_LDFLAGS) $(LDLIBS)
 CONFIG_STAMP := $(B)/.build-config
 VERSION_H    := $(B)/gen/version.h
 _DRY_RUN     := $(filter n -n,$(MAKEFLAGS))$(findstring n,$(firstword $(filter-out --% %=%,$(MAKEFLAGS))))
@@ -128,11 +131,43 @@ $(WWW_OBJ): $(B)/gen/www.c src/www.h $(CONFIG_STAMP)
 
 $(B)/obj/src/main.o: src/main.c $(VERSION_H) $(CONFIG_STAMP)
 	@mkdir -p $(dir $@)
-	$(CC) $(ALL_CFLAGS) -c -o $@ $<
+	$(CC) $(COLD_CFLAGS) -c -o $@ $<
 
 $(B)/obj/src/server.o: src/server.c $(VERSION_H) $(CONFIG_STAMP)
 	@mkdir -p $(dir $@)
-	$(CC) $(ALL_CFLAGS) -c -o $@ $<
+	$(CC) $(COLD_CFLAGS) -c -o $@ $<
+
+$(B)/obj/src/demo.o: src/demo.c $(CONFIG_STAMP)
+	@mkdir -p $(dir $@)
+	$(CC) $(COLD_CFLAGS) -c -o $@ $<
+
+$(B)/obj/src/verify.o: src/verify.c $(CONFIG_STAMP)
+	@mkdir -p $(dir $@)
+	$(CC) $(COLD_CFLAGS) -c -o $@ $<
+
+$(B)/obj/src/manifest.o: src/manifest.c $(CONFIG_STAMP)
+	@mkdir -p $(dir $@)
+	$(CC) $(COLD_CFLAGS) -c -o $@ $<
+
+$(B)/obj/src/tilefile.o: src/tilefile.c $(CONFIG_STAMP)
+	@mkdir -p $(dir $@)
+	$(CC) $(COLD_CFLAGS) -c -o $@ $<
+
+$(B)/obj/src/build.o: src/build.c $(CONFIG_STAMP)
+	@mkdir -p $(dir $@)
+	$(CC) $(COLD_CFLAGS) -c -o $@ $<
+
+$(B)/obj/src/import.o: src/import.c $(CONFIG_STAMP)
+	@mkdir -p $(dir $@)
+	$(CC) $(COLD_CFLAGS) -c -o $@ $<
+
+$(B)/obj/src/area.o: src/area.c $(CONFIG_STAMP)
+	@mkdir -p $(dir $@)
+	$(CC) $(COLD_CFLAGS) -c -o $@ $<
+
+$(B)/obj/src/countswire.o: src/countswire.c $(CONFIG_STAMP)
+	@mkdir -p $(dir $@)
+	$(CC) $(COLD_CFLAGS) -c -o $@ $<
 
 $(B)/obj/%.o: %.c $(CONFIG_STAMP)
 	@mkdir -p $(dir $@)
@@ -241,7 +276,7 @@ install: $(BIN)
 
 # Browser-local WebAssembly reader (step 36, excluded from default `make` and `tools/embed.sh` -> 0 B native growth).
 EMSDK_IMAGE ?= emscripten/emsdk@sha256:b65cf3fb6a6737d45401458342164e1e5a1f20b5917bc4dc6c445bae6a0f10c1
-WASM_SRC    := src/gpt2.c src/wm.c src/for64.c src/geo.c src/area.c src/render.c src/countswire.c src/tilefile.c src/cache.c src/import.c src/verify.c wasm/io_wasm.c wasm/gpsw.c
+WASM_SRC    := src/gpt2.c src/wm.c src/for64.c src/geo.c src/area.c src/render.c src/countswire.c src/tilefile.c src/cache.c src/import.c src/verify.c src/manifest.c wasm/io_wasm.c wasm/gpsw.c
 WASM_FLAGS  := $(WARN) -Os -flto -DGPSTILES_WASM -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -Isrc -I$(B)/gen \
                -sUSE_ZLIB=1 -sFILESYSTEM=0 -sENVIRONMENT=worker,node -sMODULARIZE=1 -sEXPORT_NAME=createGpstiles \
                -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=2GB \

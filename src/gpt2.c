@@ -19,6 +19,7 @@
 
 #include "cache.h"
 #include "geo.h"
+#include "import.h"
 #include "read_batch.h"
 #include "sys.h"
 
@@ -171,7 +172,68 @@ struct gpt2_hdr_meta {
     uint32_t t_step;
     uint32_t wm_crc32;
     uint32_t wm_bits;
+    int64_t grid_anchor;
+    int64_t slot_index;
+    int64_t t_data_min;
 };
+
+int gpt2_slot_epoch(int64_t anchor, uint32_t step, int64_t slot, int64_t *t_epoch_out)
+{
+    if (step == 0u || anchor < IMPORT_TIME_MIN || anchor > IMPORT_TIME_MAX)
+        return -1;
+    uint64_t slot_span = (uint64_t)step * UINT64_C(65536);
+    int64_t ep = 0;
+    if (slot >= 0) {
+        uint64_t us = (uint64_t)slot;
+        if (us > (uint64_t)INT64_MAX / slot_span)
+            return -1;
+        uint64_t delta = us * slot_span;
+        uint64_t room = (uint64_t)(IMPORT_TIME_MAX - anchor);
+        if (delta > room)
+            return -1;
+        ep = (int64_t)((uint64_t)anchor + delta);
+    } else {
+        uint64_t us = (uint64_t)(-(slot + 1)) + 1u;
+        if (us > (uint64_t)INT64_MAX / slot_span)
+            return -1;
+        uint64_t delta = us * slot_span;
+        uint64_t room = (uint64_t)(anchor - IMPORT_TIME_MIN);
+        if (delta > room)
+            return -1;
+        ep = (int64_t)((uint64_t)anchor - delta);
+    }
+    if (ep < IMPORT_TIME_MIN || ep > IMPORT_TIME_MAX)
+        return -1;
+    if (t_epoch_out != NULL)
+        *t_epoch_out = ep;
+    return 0;
+}
+
+int gpt2_compute_epoch_slot(int64_t anchor, uint32_t step, int64_t ts, int64_t *slot_out, int64_t *t_epoch_out)
+{
+    if (step == 0u || anchor < IMPORT_TIME_MIN || anchor > IMPORT_TIME_MAX ||
+        ts < IMPORT_TIME_MIN || ts > IMPORT_TIME_MAX)
+        return -1;
+    uint64_t slot_span = (uint64_t)step * UINT64_C(65536);
+    int64_t diff = ts - anchor; /* safe: span of [IMPORT_TIME_MIN, IMPORT_TIME_MAX] < 2^39 */
+    int64_t slot = 0;
+    if (diff >= 0) {
+        slot = (int64_t)((uint64_t)diff / slot_span);
+    } else {
+        uint64_t mag = (uint64_t)(-(diff + 1)) + 1u;
+        slot = -(int64_t)((mag - 1u) / slot_span + 1u);
+    }
+    int64_t ep = 0;
+    if (gpt2_slot_epoch(anchor, step, slot, &ep) != 0)
+        return -1;
+    if (ep > ts || ((uint64_t)ts - (uint64_t)ep) / step > 65535u)
+        return -1;
+    if (slot_out != NULL)
+        *slot_out = slot;
+    if (t_epoch_out != NULL)
+        *t_epoch_out = ep;
+    return 0;
+}
 
 static void encode_gpt2_header(const struct build_header *h, const struct gpt2_hdr_meta *m,
                                unsigned char out[GPT2_HEADER_SIZE])
@@ -211,6 +273,11 @@ static void encode_gpt2_header(const struct build_header *h, const struct gpt2_h
     store_le32(out + 368, m->t_step);
     store_le32(out + 372, m->wm_crc32);
     store_le32(out + 376, m->wm_bits);
+    if ((m->flags & GPT2_FLAG_EPOCH_SLOT) != 0u) {
+        store_le64(out + 380, (uint64_t)m->grid_anchor);
+        store_le64(out + 388, (uint64_t)m->slot_index);
+        store_le64(out + 396, (uint64_t)m->t_data_min);
+    }
     if (m->version != 0u) {
         uint32_t hcrc = crc32_chunked(0, out, GPT2_HEADER_SIZE);
         store_le32(out + 16, hcrc);
@@ -238,9 +305,12 @@ static enum tilefile_status decode_gpt2_header(const unsigned char in[GPT2_HEADE
         return TILEFILE_CORRUPT;
 
     uint32_t flags = load_le32(in + 20);
-    if ((flags & ~GPT2_FLAG_WM_TIME) != 0u)
-        return TILEFILE_BAD_HEADER; /* only bit 0 (WM time index) is defined */
-    for (size_t i = 380u; i < GPT2_HEADER_SIZE; i++) {
+    if ((flags & ~(GPT2_FLAG_WM_TIME | GPT2_FLAG_EPOCH_SLOT)) != 0u)
+        return TILEFILE_BAD_HEADER;
+    if ((flags & GPT2_FLAG_EPOCH_SLOT) != 0u && (flags & GPT2_FLAG_WM_TIME) == 0u)
+        return TILEFILE_BAD_HEADER;
+    size_t res_start = (flags & GPT2_FLAG_EPOCH_SLOT) != 0u ? 404u : 380u;
+    for (size_t i = res_start; i < GPT2_HEADER_SIZE; i++) {
         if (in[i] != 0u)
             return TILEFILE_BAD_HEADER;
     }
@@ -281,6 +351,11 @@ static enum tilefile_status decode_gpt2_header(const unsigned char in[GPT2_HEADE
     m->t_step = load_le32(in + 368);
     m->wm_crc32 = load_le32(in + 372);
     m->wm_bits = load_le32(in + 376);
+    if ((flags & GPT2_FLAG_EPOCH_SLOT) != 0u) {
+        m->grid_anchor = (int64_t)load_le64(in + 380);
+        m->slot_index = (int64_t)load_le64(in + 388);
+        m->t_data_min = (int64_t)load_le64(in + 396);
+    }
 
     if (m->pyr_thresh < GPT2_MIN_PYR_THRESH || m->pyr_thresh > GPT2_MAX_PYR_THRESH)
         return TILEFILE_BAD_HEADER;
@@ -356,6 +431,15 @@ static enum tilefile_status decode_gpt2_header(const unsigned char in[GPT2_HEADE
         if (want_wm == 0u || m->wm_off != want_wm_off || m->wm_bytes != want_wm ||
             m->wm_off > m->file_size || m->wm_bytes != m->file_size - m->wm_off)
             return TILEFILE_CORRUPT;
+        if ((flags & GPT2_FLAG_EPOCH_SLOT) != 0u) {
+            int64_t want_ep = 0;
+            if (gpt2_slot_epoch(m->grid_anchor, m->t_step, m->slot_index, &want_ep) != 0 ||
+                want_ep != (int64_t)m->t_epoch_bits)
+                return TILEFILE_BAD_HEADER;
+            if (m->t_data_min < want_ep || m->t_data_min > IMPORT_TIME_MAX ||
+                ((uint64_t)m->t_data_min - (uint64_t)want_ep) / m->t_step > 65535u)
+                return TILEFILE_BAD_HEADER;
+        }
     }
 
     return TILEFILE_OK;
@@ -414,7 +498,22 @@ struct gpt2_writer {
     FILE *wm_spool;
     unsigned char *wm_spool_buf;
     size_t wm_spool_used;
+    int has_epoch_slot;
+    int64_t grid_anchor;
+    int64_t slot_index;
+    int64_t t_data_min;
+    uint16_t prev_bucket;
 };
+
+void gpt2_writer_set_epoch_slot(struct gpt2_writer *w, int64_t grid_anchor, int64_t slot_index, int64_t t_data_min)
+{
+    if (w == NULL || !w->has_wm)
+        return;
+    w->has_epoch_slot = 1;
+    w->grid_anchor = grid_anchor;
+    w->slot_index = slot_index;
+    w->t_data_min = t_data_min;
+}
 
 static int dense_push(struct dense_list *list, uint64_t prefix, uint64_t first, uint64_t count)
 {
@@ -591,9 +690,12 @@ enum build_status gpt2_writer_push_timed(struct gpt2_writer *w, uint64_t code, u
 {
     if (w != NULL && w->has_wm && bucket > w->wm_params.max_bucket)
         return BUILD_BAD_TIME;
+    if (w != NULL && w->has_wm && w->pushed > 0u && code == w->prev_code && bucket < w->prev_bucket)
+        return BUILD_WRITE_ERROR;
     enum build_status st = gpt2_writer_push(w, code);
     if (st != BUILD_OK || !w->has_wm)
         return st;
+    w->prev_bucket = bucket;
     if (w->wm_spool_used + 2u > GPT2_STAGE_SIZE) {
         if (sys_fwrite(w->wm_spool_buf, 1, w->wm_spool_used, w->wm_spool) != w->wm_spool_used)
             return BUILD_TEMP_ERROR;
@@ -1032,7 +1134,7 @@ enum build_status gpt2_writer_finish(struct gpt2_writer *w, const struct build_h
             goto done;
         }
         w->out_pos += wm_bytes;
-        hdr_flags = GPT2_FLAG_WM_TIME;
+        hdr_flags = GPT2_FLAG_WM_TIME | (w->has_epoch_slot ? GPT2_FLAG_EPOCH_SLOT : 0u);
         t_epoch_bits = (uint64_t)w->wm_params.t_epoch;
         t_step = w->wm_params.t_step;
         wm_bits = w->wm_params.wm_bits;
@@ -1058,6 +1160,9 @@ enum build_status gpt2_writer_finish(struct gpt2_writer *w, const struct build_h
         .t_step = t_step,
         .wm_crc32 = wm_crc32,
         .wm_bits = wm_bits,
+        .grid_anchor = w->has_epoch_slot ? w->grid_anchor : 0,
+        .slot_index = w->has_epoch_slot ? w->slot_index : 0,
+        .t_data_min = w->has_epoch_slot ? w->t_data_min : 0,
     };
     unsigned char hbuf[GPT2_HEADER_SIZE];
     encode_gpt2_header(stats, &meta, hbuf);
@@ -1125,6 +1230,10 @@ struct gpt2_file {
     _Atomic uint32_t *pidx_verified;      /* 1 bit per pidx entry: verified exact tile_points vs superblocks */
     _Atomic uint32_t *pidx_cuts_verified; /* 1 bit per pidx entry: verified exact per-pixel start/end keys */
     struct wm_index *wm;             /* non-NULL when GPT2_FLAG_WM_TIME is set */
+    int has_epoch_slot;
+    int64_t grid_anchor;
+    int64_t slot_index;
+    int64_t t_data_min;
     _Atomic uint64_t dataset_id;     /* monotonic unique ID for cache keys (rotated on ctime-only) */
     unsigned char open_hdr[GPT2_HEADER_SIZE]; /* exact open-time 512-byte header for ETag + ctime revalidation */
     struct blkcache *cache;          /* optional shared checked-data CLOCK cache (borrowed) */
@@ -1989,6 +2098,36 @@ static enum tilefile_status gpt2_open_common(int fd, const unsigned char *buf, u
         if (st == TILEFILE_OK) {
             st = wm_open(fd, buf, file_size, hdr.count, meta.wm_off, meta.wm_bytes, (int64_t)meta.t_epoch_bits,
                          meta.t_step, meta.wm_bits, meta.wm_crc32, &g->wm);
+            if (st == TILEFILE_OK && (meta.flags & GPT2_FLAG_EPOCH_SLOT) != 0u) {
+                const struct wm_params *wp = wm_get_params(g->wm);
+                if (wp == NULL || meta.t_data_min > wp->t_max) {
+                    st = TILEFILE_CORRUPT;
+                } else {
+                    /* Verify claimed min_bucket via 2 O(log U) WM rank queries so tampered t_data_min
+                     * can never silently prune real earlier points during serving or WASM queries. */
+                    uint16_t min_bkt = (uint16_t)((uint64_t)(meta.t_data_min - wp->t_epoch) / wp->t_step);
+                    struct wm_cursor *wc = wm_cursor_new(g->wm);
+                    if (wc == NULL) {
+                        st = TILEFILE_NO_MEMORY;
+                    } else {
+                        uint64_t below = 0u, at_min = 0u;
+                        int rc1 = (min_bkt > 0u) ? wm_range_count(wc, 0u, hdr.count, 0u, (uint16_t)(min_bkt - 1u), &below) : 0;
+                        int rc2 = (rc1 == 0) ? wm_range_count(wc, 0u, hdr.count, min_bkt, min_bkt, &at_min) : -1;
+                        if (rc1 != 0 || rc2 != 0) {
+                            enum wm_err we = wm_cursor_error(wc);
+                            st = we == WM_E_NOMEM ? TILEFILE_NO_MEMORY : we == WM_E_IO ? TILEFILE_OPEN_ERROR : TILEFILE_CORRUPT;
+                        } else if (below != 0u || at_min == 0u) {
+                            st = TILEFILE_CORRUPT;
+                        } else {
+                            g->has_epoch_slot = 1;
+                            g->grid_anchor = meta.grid_anchor;
+                            g->slot_index = meta.slot_index;
+                            g->t_data_min = meta.t_data_min;
+                        }
+                        wm_cursor_free(wc);
+                    }
+                }
+            }
         }
     }
 
@@ -2156,6 +2295,27 @@ void gpt2_header_fingerprint(const struct gpt2_file *g, uint64_t *fp1, uint64_t 
         return;
     }
     gpt2_compute_fingerprint(g, fp1, fp2);
+}
+
+int gpt2_epoch_slot_info(const struct gpt2_file *g, struct gpt2_epoch_slot *out)
+{
+    if (out != NULL)
+        memset(out, 0, sizeof *out);
+    if (g == NULL || !g->has_epoch_slot || g->wm == NULL)
+        return 0;
+    const struct wm_params *p = wm_get_params(g->wm);
+    if (p == NULL)
+        return 0;
+    if (out != NULL) {
+        uint64_t min_bkt = ((uint64_t)g->t_data_min - (uint64_t)p->t_epoch) / p->t_step;
+        out->has_slot = 1;
+        out->grid_anchor = g->grid_anchor;
+        out->slot_index = g->slot_index;
+        out->t_data_min = g->t_data_min;
+        out->t_data_min_q = (int64_t)((uint64_t)p->t_epoch + min_bkt * (uint64_t)p->t_step);
+        out->t_data_max_q = wm_time_max(p);
+    }
+    return 1;
 }
 
 /* ============================================================================
@@ -3886,4 +4046,25 @@ cleanup:
     wm_cursor_release(wcur);
     gpt2_cursor_release(cur);
     return rc;
+}
+
+int gpt2_read_block_keys(struct gpt2_cursor *c, uint64_t blk_idx, uint64_t keys_out[FOR64_SUPER], size_t *n_out)
+{
+    if (c == NULL || c->g == NULL || keys_out == NULL || n_out == NULL || blk_idx >= c->g->block_count)
+        return -1;
+    c->err = (struct gpt2_error){GPT2_OK, 0, NULL, 0u};
+    const unsigned char *raw = NULL;
+    size_t raw_len = 0u, bn = 0u;
+    struct blkcache_entry *pin = NULL;
+    if (sb_fetch_verified(c, blk_idx, 1, &raw, &raw_len, &bn, &pin) != 0)
+        return -1;
+    int drc = for64_decode_super(raw, raw_len, bn, keys_out);
+    if (pin != NULL)
+        blkcache_release(pin);
+    if (drc != 0) {
+        cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock FOR-64 decode failed", blk_idx);
+        return -1;
+    }
+    *n_out = bn;
+    return 0;
 }

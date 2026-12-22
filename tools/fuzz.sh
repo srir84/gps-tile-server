@@ -1,6 +1,6 @@
 #!/bin/bash
 # tools/fuzz.sh: build, smoke-test, soak (>= 24.0 real measured CPU-hours), and coverage-preserving
-# merge-minimize the 6 Clang libFuzzer targets with CRC-repairing custom mutators (DESIGN §12.9, TESTING §9).
+# merge-minimize the 7 Clang libFuzzer targets with CRC-repairing custom mutators (DESIGN §12.9, TESTING §9).
 # Usage:
 #   bash tools/fuzz.sh build [extra_cflags...]
 #   bash tools/fuzz.sh smoke [seconds_per_target]
@@ -58,7 +58,7 @@ PY
 
 FUZZ_CC="$(pick_fuzz_cc)" || { echo "fuzz.sh: no Clang with libFuzzer found" >&2; exit 2; }
 OUT_DIR="${FUZZ_OUT_DIR:-build/fuzz}"
-ALL_TARGETS=(for64 gpt2 wm http import counts)
+ALL_TARGETS=(for64 gpt2 wm http import counts manifest)
 
 build_targets_into() {
     local dest="$1"
@@ -166,11 +166,12 @@ val = float(val_s)
 plan = [
     ("gpt2",       out_dir,   2, 65536),
     ("gpt2_small", small_dir, 2, 65536),
-    ("wm",         out_dir,   3, 65536),
+    ("wm",         out_dir,   2, 65536),
     ("for64",      out_dir,   1, 65536),
     ("http",       out_dir,   2, 16384),
     ("import",     out_dir,   1, 16384),
     ("counts",     out_dir,   1, 65536),
+    ("manifest",   out_dir,   1, 65536),
 ]
 total_workers = sum(w for _, _, w, _ in plan)
 

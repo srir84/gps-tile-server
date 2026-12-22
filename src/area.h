@@ -78,8 +78,8 @@ struct area_histogram {
     int64_t t_epoch;
     uint32_t t_step;
     int64_t t_max;
-    uint32_t max_bucket;
-    uint32_t bin_buckets;
+    uint64_t max_bucket;
+    uint64_t bin_buckets;
     uint64_t bin_seconds;
     uint64_t total;
     uint64_t counts[AREA_HIST_MAX_BINS];
@@ -87,6 +87,10 @@ struct area_histogram {
 
 int area_histogram_checked(const struct tilefile *tf, const struct area_box *box, uint32_t req_bins,
                            struct area_histogram *out, struct area_stats *stats);
+/* Accumulates exact bucket-prefix counts at `shift` (`b >> shift`, or total count in bins_out[0] if shift >= wm_bits)
+ * for one timed .gpt2 segment so multi-segment manifests align on power-of-two global bins (step 38). */
+int area_histogram_shift_checked(const struct tilefile *tf, const struct area_box *box, uint32_t shift,
+                                 uint64_t *bins_out, size_t bins_cap, uint64_t *total_out);
 
 /* Spatially separated top-K hotspots (normal mode) or biggest surges & drops (diff mode) inside `box`.
  * Evaluates at most 2x2=4 tiles at the tightest covering zoom (1..20) via checked count paths, with exact
@@ -114,6 +118,16 @@ struct area_hotspots_result {
     struct area_hotspot items[AREA_HOTSPOTS_MAX * 2u];
 };
 
+struct area_hotspot_ops {
+    int (*tile_counts)(void *ctx, unsigned z, uint32_t tx, uint32_t ty, int has_time, int64_t t0, int64_t t1,
+                       uint64_t counts[256 * 256]);
+    int (*box_count)(void *ctx, const struct area_box *box, int has_time, int64_t t0, int64_t t1, uint64_t *count_out);
+    void *ctx;
+};
+
+int area_hotspots_with_ops(uint64_t total_count, int has_time_index, const struct area_box *box, int has_time,
+                           int64_t t0, int64_t t1, int has_diff, int64_t t0b, int64_t t1b, uint32_t max_k,
+                           const struct area_hotspot_ops *ops, struct area_hotspots_result *out);
 int area_hotspots_checked(const struct tilefile *tf, const struct area_box *box, int has_time, int64_t t0, int64_t t1,
                           int has_diff, int64_t t0b, int64_t t1b, uint32_t max_k, struct area_hotspots_result *out);
 
@@ -185,6 +199,12 @@ enum area_status area_poly_query_limits(const struct tilefile *tf, const struct 
                                         const struct area_poly_request *req,
                                         const struct area_poly_limits *limits,
                                         struct area_poly_result *out, const char **why_out);
+/* Runs Phase 1 polygon spatial walk on one tilefile against an in-out request-wide budget (shared across
+ * manifest segments in step 38). On AREA_OK, caller frees *iv_out. Validation pairs are NOT debited here. */
+struct wm_interval;
+enum area_status area_poly_walk_budget(const struct tilefile *tf, const struct area_polygon *poly,
+                                       struct area_poly_limits *budget_io, struct wm_interval **iv_out,
+                                       uint32_t *iv_len_out, const char **why_out);
 
 /* Unchecked v1-compatible wrappers. */
 uint64_t area_count(const struct tilefile *tf, const struct area_box *box);

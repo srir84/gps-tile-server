@@ -565,6 +565,135 @@ def main() -> int:
             pack_counts(8, 100, 120, 0, 0, 0, c5_pts, 64, bytes(c5_tok), codec=0, body=bytes(c5_tok)),
             error_match="non-deterministic codec")
 
+        # ---- 6. Epoch-slot .gpt2 vectors (Step 38: 1 positive + 3 negative) ----
+        # Build a 10-pt segment aligned to grid 1700000000:60 with timestamps starting at +120s (min_bucket=2 > 0!)
+        es_pts = [(-74.0 + i * 0.02, 40.7 + (i % 3) * 0.02, 1700000000 + (2 + (i % 7)) * 60) for i in range(10)]
+        r24_es = tmp / "r24_es.bin"
+        r24_es.write_bytes(b"".join(struct.pack("<ddq", *p) for p in es_pts))
+        p_es = tmp / "es.pts"
+        subprocess.run([str(BIN), "import", "--raw", "24", "--strict", "-o", str(p_es), str(r24_es)], check=True, stdout=subprocess.DEVNULL)
+        g2_es = tmp / "g2_es.gpt2"
+        subprocess.run([str(BIN), "build", "--grid", "1700000000:60", "--slot", "0", "-o", str(g2_es), str(p_es)], check=True, stdout=subprocess.DEVNULL)
+        g2_es_bytes = g2_es.read_bytes()
+        add("gpt2_epoch_slot_ok", "gpt2_epoch_slot_ok.gpt2", "gpt2", "ok", g2_es_bytes, format="gpt2", count=10, pidx_count=0)
+
+        b = bytearray(g2_es_bytes); struct.pack_into("<I", b, 20, 4); repair_gpt2_hdr_crc(b)
+        add("gpt2_unknown_flag_bit2", "gpt2_unknown_flag_bit2.gpt2", "gpt2", "err", bytes(b), error_match="unknown .gpt2 flag")
+
+        b = bytearray(g2_es_bytes); struct.pack_into("<q", b, 380, 1700000060); repair_gpt2_hdr_crc(b)
+        add("gpt2_epoch_bad_anchor", "gpt2_epoch_bad_anchor.gpt2", "gpt2", "err", bytes(b), error_match="disagrees with grid_anchor")
+
+        # Claim t_data_min is 1700000060 (min_bucket=1) when WM's smallest bucket is 2 -> 0 points in min_bucket=1!
+        b = bytearray(g2_es_bytes); struct.pack_into("<q", b, 396, 1700000060); repair_gpt2_hdr_crc(b)
+        add("gpt2_epoch_bad_min_bkt", "gpt2_epoch_bad_min_bkt.gpt2", "gpt2", "err", bytes(b), error_match="min_bucket")
+
+        # ---- 7. Binary .gpsm manifests (Step 38: 2 positive + 23 negative) ----
+        # Build two disjoint epoch-slot segments in different slots on grid 1700000000:60 (slot 0 and slot 1)
+        slot1_ep = 1700000000 + 65536 * 60
+        es2_pts = [(2.3 + i * 0.02, 48.8 + (i % 3) * 0.02, slot1_ep + (5 + (i % 5)) * 60) for i in range(8)]
+        r24_es2 = tmp / "r24_es2.bin"
+        r24_es2.write_bytes(b"".join(struct.pack("<ddq", *p) for p in es2_pts))
+        p_es2 = tmp / "es2.pts"
+        subprocess.run([str(BIN), "import", "--raw", "24", "--strict", "-o", str(p_es2), str(r24_es2)], check=True, stdout=subprocess.DEVNULL)
+        g2_es2 = tmp / "g2_es2.gpt2"
+        subprocess.run([str(BIN), "build", "--grid", "1700000000:60", "--slot", "1", "-o", str(g2_es2), str(p_es2)], check=True, stdout=subprocess.DEVNULL)
+
+        man_dir = tmp / "man_gen"
+        man_dir.mkdir()
+        man_path = man_dir / "demo.gpsm"
+        subprocess.run([str(BIN), "manifest", "add", str(man_path), str(g2_es)], check=True, stdout=subprocess.DEVNULL)
+        man1_bytes = man_path.read_bytes()
+        add("manifest_1seg", "manifest_1seg.gpsm", "manifest", "ok", man1_bytes,
+            format="manifest", count=10, generation=1, seg_count=1, grid_anchor=1700000000, grid_step=60)
+
+        subprocess.run([str(BIN), "manifest", "add", str(man_path), str(g2_es2)], check=True, stdout=subprocess.DEVNULL)
+        man2_bytes = man_path.read_bytes()
+        add("manifest_2seg_multislot", "manifest_2seg_multislot.gpsm", "manifest", "ok", man2_bytes,
+            format="manifest", count=18, generation=2, seg_count=2, grid_anchor=1700000000, grid_step=60)
+
+        def repair_man_crcs(buf: bytearray, repair_entries: bool = True) -> bytes:
+            if repair_entries and len(buf) > 512:
+                struct.pack_into("<I", buf, 40, crc32(bytes(buf[512:])))
+            buf[16:20] = b"\x00\x00\x00\x00"
+            struct.pack_into("<I", buf, 16, crc32(bytes(buf[:512])))
+            return bytes(buf)
+
+        # 23 single-defect negative manifest vectors (each targeting one exact validation rule!)
+        add("manifest_n01_short", "manifest_n01_short.gpsm", "manifest", "err", man1_bytes[:511], error_match="shorter than 512")
+
+        b = bytearray(man1_bytes); b[0] = ord("X")
+        add("manifest_n02_bad_magic", "manifest_n02_bad_magic.gpsm", "manifest", "err", bytes(b), error_match="magic")
+
+        b = bytearray(man1_bytes); struct.pack_into("<I", b, 8, 2)
+        add("manifest_n03_bad_version", "manifest_n03_bad_version.gpsm", "manifest", "err", repair_man_crcs(b), error_match="version")
+
+        b = bytearray(man1_bytes); struct.pack_into("<I", b, 12, 256)
+        add("manifest_n04_bad_hdr_size", "manifest_n04_bad_hdr_size.gpsm", "manifest", "err", repair_man_crcs(b), error_match="header_size")
+
+        b = bytearray(man1_bytes); b[16] ^= 0xFF
+        add("manifest_n05_bad_hdr_crc", "manifest_n05_bad_hdr_crc.gpsm", "manifest", "err", bytes(b), error_match="header CRC-32")
+
+        b = bytearray(man1_bytes); struct.pack_into("<I", b, 20, 1)
+        add("manifest_n06_unknown_flags", "manifest_n06_unknown_flags.gpsm", "manifest", "err", repair_man_crcs(b), error_match="flags")
+
+        b = bytearray(man1_bytes); b[511] = 1
+        add("manifest_n07_bad_reserved", "manifest_n07_bad_reserved.gpsm", "manifest", "err", repair_man_crcs(b), error_match="reserved")
+
+        b = bytearray(man1_bytes); struct.pack_into("<Q", b, 24, 0)
+        add("manifest_n08_gen_zero", "manifest_n08_gen_zero.gpsm", "manifest", "err", repair_man_crcs(b), error_match="generation")
+
+        b = bytearray(man1_bytes[:512]); struct.pack_into("<I", b, 32, 0)
+        add("manifest_n09_seg_zero", "manifest_n09_seg_zero.gpsm", "manifest", "err", repair_man_crcs(b, False), error_match="seg_count")
+
+        b = bytearray(man1_bytes); struct.pack_into("<I", b, 32, 65)
+        add("manifest_n10_seg_65", "manifest_n10_seg_65.gpsm", "manifest", "err", repair_man_crcs(b), error_match="seg_count")
+
+        b = bytearray(man1_bytes); struct.pack_into("<I", b, 36, 64)
+        add("manifest_n11_bad_entry_size", "manifest_n11_bad_entry_size.gpsm", "manifest", "err", repair_man_crcs(b), error_match="entry_size")
+
+        b = bytearray(man1_bytes) + b"\x00"
+        add("manifest_n12_len_mismatch", "manifest_n12_len_mismatch.gpsm", "manifest", "err", bytes(b), error_match="length")
+
+        b = bytearray(man1_bytes); struct.pack_into("<I", b, 40, struct.unpack_from("<I", b, 40)[0] ^ 1)
+        add("manifest_n13_bad_entries_crc", "manifest_n13_bad_entries_crc.gpsm", "manifest", "err", repair_man_crcs(b, False), error_match="entries CRC-32")
+
+        b = bytearray(man1_bytes); struct.pack_into("<I", b, 44, 0)
+        add("manifest_n14_grid_step_zero", "manifest_n14_grid_step_zero.gpsm", "manifest", "err", repair_man_crcs(b), error_match="grid")
+
+        b = bytearray(man1_bytes); struct.pack_into("<Q", b, 56, 0)
+        add("manifest_n15_total_pts_zero", "manifest_n15_total_pts_zero.gpsm", "manifest", "err", repair_man_crcs(b), error_match="total_points")
+
+        b = bytearray(man1_bytes); struct.pack_into("<qq", b, 296, 1700001000, 1700000000)
+        add("manifest_n16_bad_time_span", "manifest_n16_bad_time_span.gpsm", "manifest", "err", repair_man_crcs(b), error_match="time span")
+
+        b = bytearray(man1_bytes); struct.pack_into("<Q", b, 96, 999999)
+        add("manifest_n17_bad_stats", "manifest_n17_bad_stats.gpsm", "manifest", "err", repair_man_crcs(b), error_match="max_pixel_count")
+
+        b = bytearray(man1_bytes); struct.pack_into("<q", b, 512 + 8, 1700000060)
+        add("manifest_n18_bad_slot_epoch", "manifest_n18_bad_slot_epoch.gpsm", "manifest", "err", repair_man_crcs(b), error_match="t_epoch disagrees")
+
+        b = bytearray(man1_bytes); struct.pack_into("<q", b, 512 + 16, 1700000121)
+        add("manifest_n19_misaligned_q", "manifest_n19_misaligned_q.gpsm", "manifest", "err", repair_man_crcs(b), error_match="misaligned")
+
+        # Overlap: make entry 1's slot_index=0 and t_data_min_q <= entry 0's t_data_max_q
+        b = bytearray(man2_bytes)
+        e0_max = struct.unpack_from("<q", b, 512 + 24)[0]
+        struct.pack_into("<qqqq", b, 512 + 128, 0, 1700000000, e0_max, e0_max + 60)
+        struct.pack_into("<q", b, 304, e0_max + 60)
+        add("manifest_n20_overlap", "manifest_n20_overlap.gpsm", "manifest", "err", repair_man_crcs(b), error_match="overlap")
+
+        b = bytearray(man1_bytes)
+        b[512 + 64 : 512 + 128] = b"../evil.gpt2".ljust(64, b"\x00")
+        add("manifest_n21_unsafe_filename", "manifest_n21_unsafe_filename.gpsm", "manifest", "err", repair_man_crcs(b), error_match="unsafe filename")
+
+        b = bytearray(man2_bytes)
+        b[512 + 128 + 64 : 512 + 256] = b[512 + 64 : 512 + 128]
+        add("manifest_n22_dup_filename", "manifest_n22_dup_filename.gpsm", "manifest", "err", repair_man_crcs(b), error_match="duplicate segment filename")
+
+        b = bytearray(man1_bytes)
+        b[512 + 127] = 1  # non-zero byte after NUL terminator in filename[64]
+        add("manifest_n23_fn_pad_nonzero", "manifest_n23_fn_pad_nonzero.gpsm", "manifest", "err", repair_man_crcs(b), error_match="filename padding")
+
     (OUT / "manifest.json").write_text(json.dumps({"cases": cases}, indent=2) + "\n", encoding="utf-8")
     print(f"gen_golden_format: wrote {len(cases)} vectors to {OUT}")
     return 0

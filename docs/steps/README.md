@@ -45,6 +45,7 @@ gpstiles is being built in small, reviewed steps across nine stages (v1 in stage
 | | [35](step-35.md) | Zero-code NYC 668M monthly-vs-monolith ABBA proof (`3,292` DuckDB-verified checks: `1.93×–3.58×` faster on timed classes, `5.60×` slower on `wide_full` → monolith stays default) + Sans-I/O `ReadBatch` (`src/read_batch.h`, `src/wm.c`, `src/gpt2.c`, opt-in `WILLNEED`, `445,008 B` x86_64) |
 | | [36](step-36.md) | Browser-local WASM reader (`make wasm`, `231 KiB` `.wasm`, `0 B` net native growth): synchronous `FileReaderSync` + persistent OPFS + multi-tab Service Worker driving unmodified `www/`, verified on 45 golden vectors, 2,000 live queries, 100 bit-flips, and headless Chrome (`v2.4.0` complete) |
 | 9 · v3.0.0 spatial & epochs | [37](step-37.md) | Exact single-polygon `GET ?poly=` (`/count`, `/histogram`, `/export.csv`, `0 B` `.gpt2` format change): exact C11 integer `ST_Covers` kernel (`<= 64` vertices), 9 hard work budgets + HTTP `422`, PostGIS SRID-0 40/40 differential, `461,392 B` x86_64 (`+62,896 B` headroom) |
+| | [38](step-38.md) | Opt-in immutable disjoint time-epoch segments (`build --grid/--slot`), `.gpsm` binary manifest (`K <= 64`, `fcntl(F_SETLKW)` dir lock, stage-then-verify, cross-manifest `gc`), live `dsview` hot-reload (`K=64` inline-304 `0.085 ms`), streaming M-way `merge`, and WASM multi-file `.gpsm` drop (`249.8 KiB` `.wasm`), `477,888 B` x86_64 (`+46,400 B` under `512 KiB` hard cap) |
 
 ## Where the evidence is
 

@@ -362,8 +362,8 @@ else
     skipped=1
 fi
 
-# 4. Binary-size gate: native + manylinux_2_28 (x86_64 <= 461,392 B [+16,384 B cap vs Step 36 445,008 B];
-#    hard cap <= 524,288 B on all 3 platforms; ARM64 ceiling_gap >= 8,192 B).
+# 4. Binary-size gate: native + manylinux_2_28 (historical Step 37 x86_64 cap was 461,392 B; evergreen gate
+#    enforces hard cap <= 524,288 B on all 3 platforms + ARM64 ceiling_gap >= 8,192 B while step-38.sh enforces Step 38's 481,872 B).
 SOURCE_DATE_EPOCH=1700000000 bash "$ROOT/tools/release.sh" --package-only test "$work/rel-native" >/dev/null ||
     fail "native release build failed"
 pkg=$(ls "$work/rel-native"/gpstiles-test-*.tar.gz)
@@ -377,7 +377,7 @@ if [ "${STEP37_SKIP_MANYLINUX:-${STEP37_SKIP_DOCKER:-0}}" = "1" ]; then
     echo "  SKIPPED (manylinux_2_28 size gates): STEP37_SKIP_MANYLINUX=1"
     skipped=1
 elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-    for pair in "arm64:$ML_ARM64:524288" "x86_64:$ML_X86:461392"; do
+    for pair in "arm64:$ML_ARM64:524288" "x86_64:$ML_X86:524288"; do
         arch="${pair%%:*}"; rest="${pair#*:}"; img="${rest%:*}"; cap="${rest##*:}"
         use_img=""
         if docker image inspect "$img" >/dev/null 2>&1; then

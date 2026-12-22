@@ -96,11 +96,11 @@ Number map squares in a "Z" pattern: two bits per zoom pick a quarter, so **ever
 
 **Start reading the C code at:**
 - [`geo_code()` in `src/geo.c`](src/geo.c#L74) — 64-bit Morton Z-order bit interleaving
-- [`gpt2_tile_counts()` in `src/gpt2.c`](src/gpt2.c#L3027) — `.gpt2` sparse-pyramid + superblock tile renderer
+- [`gpt2_tile_counts()` in `src/gpt2.c`](src/gpt2.c#L3187) — `.gpt2` sparse-pyramid + superblock tile renderer
 - [`count_cell()` in `src/render.c`](src/render.c#L26) — 30-line implicit quadtree subdivision (v1 `.gpt` engine)
 - [`for64_encode_super()` in `src/for64.c`](src/for64.c#L116) — superblocked Frame-of-Reference delta compression
-- [`wm_range_count_many()` in `src/wm.c`](src/wm.c#L3154) — level-synchronous empty-dropping Wavelet-Matrix time engine
-- [`server_run()` in `src/server.c`](src/server.c#L4778) — non-blocking HTTP/1.1 keep-alive `poll()` reactor + isolated worker pools
+- [`wm_range_count_many()` in `src/wm.c`](src/wm.c#L3156) — level-synchronous empty-dropping Wavelet-Matrix time engine
+- [`server_run()` in `src/server.c`](src/server.c#L5661) — non-blocking HTTP/1.1 keep-alive `poll()` reactor + isolated worker pools
 
 ## Real-world gallery
 
@@ -131,9 +131,11 @@ Number map squares in a "Z" pattern: two bits per zoom pick a quarter, so **ever
 |---|---|
 | `gpstiles demo [--count N] [--port 8080] [-o OUT.gpt2] [--no-serve]` | Generate 2M synthetic timed global flights (`.gpt2`) and serve locally (auto-picks a free port if 8080 is busy) |
 | `gpstiles import (--lon-col C --lat-col C \| --polyline C \| --gpx) [--time-col C] [--delim D] [--skip N] [--strict] -o OUT.pts FILE...` | CSV/TSV (column index or header name, quoted fields, ISO-8601 UTC/offsets), polylines, or GPX → `.pts` |
-| `gpstiles build [--mem 1G] [--tmp DIR] [--format v1\|v2] [--time-step S] -o OUT.gpt2 IN.pts...` | External merge sort + `FOR-64` + dense pyramid + optional Wavelet-Matrix time index |
-| `gpstiles verify FILE.gpt\|.gpt2` | Streaming check of sort order, header stats, every CRC-32 block, pyramid tile, and WM chunk |
-| `gpstiles serve [--host 127.0.0.1] [--port 8080] [--cache-mib 64] [--access-log] [--cors ORIGIN] [--allow-host HOST] [--public-cache] FILE...` | Serve up to 32 datasets over HTTP/1.1 (`--port 0` picks a free port) |
+| `gpstiles build [--mem 1G] [--tmp DIR] [--format v1\|v2] [--time-step S \| --grid A:S [--slot K]] -o OUT.gpt2 IN.pts...` | External merge sort + `FOR-64` + dense pyramid + optional Wavelet-Matrix time index (or epoch-slot segment with `--grid`) |
+| `gpstiles manifest (add\|drop\|gc) MANIFEST.gpsm ...` | Opt-in immutable disjoint time-epoch segment manifest (`1..64` `.gpt2` segments, atomic commit, retention drop, orphan GC; single `.gpt2` remains default) |
+| `gpstiles merge [--mem 1G] [--compact] [--grid A:S] [-o OUT.gpt2\|.gpsm] INPUT...` | Streaming merge of `.gpt2`/`.gpsm` inputs into one `.gpt2`, or slot-grouped `--compact` compaction of a `.gpsm` manifest |
+| `gpstiles verify FILE.gpt\|.gpt2\|.gpsm` | Streaming check of sort order, header stats, every CRC-32 block, pyramid tile, WM chunk, and manifest segments |
+| `gpstiles serve [--host 127.0.0.1] [--port 8080] [--cache-mib 64] [--access-log] [--cors ORIGIN] [--allow-host HOST] [--allow-frame-origin ORIGIN] [--public-cache] FILE...` | Serve up to 32 `.gpt`/`.gpt2`/`.gpsm` datasets over HTTP/1.1 with atomic `.gpsm` hot-reload (`--port 0` picks a free port) |
 | `gpstiles info / count / render / bench / where / --version` | Inspect metadata, query tiles or `--bbox`, render PNGs, benchmark pure rendering, map `(lon, lat)` → `Z/X/Y` |
 
 ### HTTP endpoints

@@ -608,6 +608,221 @@
       "kind": "counts",
       "expect": "err",
       "error_match": "non-deterministic codec"
+    },
+    {
+      "name": "gpt2_epoch_slot_ok",
+      "file": "gpt2_epoch_slot_ok.gpt2",
+      "kind": "gpt2",
+      "expect": "ok",
+      "format": "gpt2",
+      "count": 10,
+      "pidx_count": 0
+    },
+    {
+      "name": "gpt2_unknown_flag_bit2",
+      "file": "gpt2_unknown_flag_bit2.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "unknown .gpt2 flag"
+    },
+    {
+      "name": "gpt2_epoch_bad_anchor",
+      "file": "gpt2_epoch_bad_anchor.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "disagrees with grid_anchor"
+    },
+    {
+      "name": "gpt2_epoch_bad_min_bkt",
+      "file": "gpt2_epoch_bad_min_bkt.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "min_bucket"
+    },
+    {
+      "name": "manifest_1seg",
+      "file": "manifest_1seg.gpsm",
+      "kind": "manifest",
+      "expect": "ok",
+      "format": "manifest",
+      "count": 10,
+      "generation": 1,
+      "seg_count": 1,
+      "grid_anchor": 1700000000,
+      "grid_step": 60
+    },
+    {
+      "name": "manifest_2seg_multislot",
+      "file": "manifest_2seg_multislot.gpsm",
+      "kind": "manifest",
+      "expect": "ok",
+      "format": "manifest",
+      "count": 18,
+      "generation": 2,
+      "seg_count": 2,
+      "grid_anchor": 1700000000,
+      "grid_step": 60
+    },
+    {
+      "name": "manifest_n01_short",
+      "file": "manifest_n01_short.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "shorter than 512"
+    },
+    {
+      "name": "manifest_n02_bad_magic",
+      "file": "manifest_n02_bad_magic.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "magic"
+    },
+    {
+      "name": "manifest_n03_bad_version",
+      "file": "manifest_n03_bad_version.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "version"
+    },
+    {
+      "name": "manifest_n04_bad_hdr_size",
+      "file": "manifest_n04_bad_hdr_size.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "header_size"
+    },
+    {
+      "name": "manifest_n05_bad_hdr_crc",
+      "file": "manifest_n05_bad_hdr_crc.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "header CRC-32"
+    },
+    {
+      "name": "manifest_n06_unknown_flags",
+      "file": "manifest_n06_unknown_flags.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "flags"
+    },
+    {
+      "name": "manifest_n07_bad_reserved",
+      "file": "manifest_n07_bad_reserved.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "reserved"
+    },
+    {
+      "name": "manifest_n08_gen_zero",
+      "file": "manifest_n08_gen_zero.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "generation"
+    },
+    {
+      "name": "manifest_n09_seg_zero",
+      "file": "manifest_n09_seg_zero.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "seg_count"
+    },
+    {
+      "name": "manifest_n10_seg_65",
+      "file": "manifest_n10_seg_65.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "seg_count"
+    },
+    {
+      "name": "manifest_n11_bad_entry_size",
+      "file": "manifest_n11_bad_entry_size.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "entry_size"
+    },
+    {
+      "name": "manifest_n12_len_mismatch",
+      "file": "manifest_n12_len_mismatch.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "length"
+    },
+    {
+      "name": "manifest_n13_bad_entries_crc",
+      "file": "manifest_n13_bad_entries_crc.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "entries CRC-32"
+    },
+    {
+      "name": "manifest_n14_grid_step_zero",
+      "file": "manifest_n14_grid_step_zero.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "grid"
+    },
+    {
+      "name": "manifest_n15_total_pts_zero",
+      "file": "manifest_n15_total_pts_zero.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "total_points"
+    },
+    {
+      "name": "manifest_n16_bad_time_span",
+      "file": "manifest_n16_bad_time_span.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "time span"
+    },
+    {
+      "name": "manifest_n17_bad_stats",
+      "file": "manifest_n17_bad_stats.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "max_pixel_count"
+    },
+    {
+      "name": "manifest_n18_bad_slot_epoch",
+      "file": "manifest_n18_bad_slot_epoch.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "t_epoch disagrees"
+    },
+    {
+      "name": "manifest_n19_misaligned_q",
+      "file": "manifest_n19_misaligned_q.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "misaligned"
+    },
+    {
+      "name": "manifest_n20_overlap",
+      "file": "manifest_n20_overlap.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "overlap"
+    },
+    {
+      "name": "manifest_n21_unsafe_filename",
+      "file": "manifest_n21_unsafe_filename.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "unsafe filename"
+    },
+    {
+      "name": "manifest_n22_dup_filename",
+      "file": "manifest_n22_dup_filename.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "duplicate segment filename"
+    },
+    {
+      "name": "manifest_n23_fn_pad_nonzero",
+      "file": "manifest_n23_fn_pad_nonzero.gpsm",
+      "kind": "manifest",
+      "expect": "err",
+      "error_match": "filename padding"
     }
   ]
 }

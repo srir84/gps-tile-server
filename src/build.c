@@ -590,24 +590,64 @@ enum build_status build_finish_opts(struct build *b, FILE *out, const struct bui
     if (b->input_kind == 2 && format != BUILD_FORMAT_V2)
         return BUILD_TIME_NEEDS_V2;
 
+    if (opts != NULL && opts->has_grid) {
+        if (format != BUILD_FORMAT_V2)
+            return BUILD_TIME_NEEDS_V2;
+        if (b->input_kind != 2 || b->total == 0u || user_step == 0u)
+            return BUILD_BAD_GRID_SLOT;
+    }
+
     if (format == BUILD_FORMAT_V2) {
         struct wm_params wm_p;
         const struct wm_params *wm_ptr = NULL;
+        int set_slot = 0;
+        int64_t slot_k = 0;
         struct wm_tmp_factory tmp = {
             .open = (opts != NULL && opts->open_tmp != NULL) ? opts->open_tmp : default_open_tmp,
             .ctx = opts != NULL ? opts->tmp_ctx : NULL,
         };
         if (b->input_kind == 2 && b->total > 0u) {
-            if (wm_choose_params(b->t_min, b->t_max, user_step, &wm_p,
-                                 opts != NULL ? opts->min_time_step_out : NULL) != 0)
-                return BUILD_TIME_STEP_TOO_SMALL;
-            wm_ptr = &wm_p;
+            if (opts != NULL && opts->has_grid) {
+                int64_t slot_min = 0, slot_max = 0, ep_min = 0, ep_max = 0;
+                if (gpt2_compute_epoch_slot(opts->grid_anchor, user_step, b->t_min, &slot_min, &ep_min) != 0 ||
+                    gpt2_compute_epoch_slot(opts->grid_anchor, user_step, b->t_max, &slot_max, &ep_max) != 0 ||
+                    slot_min != slot_max || (opts->has_slot && slot_min != opts->want_slot))
+                    return BUILD_BAD_GRID_SLOT;
+                uint64_t mb64 = ((uint64_t)b->t_max - (uint64_t)ep_min) / user_step;
+                if (mb64 > 65535u)
+                    return BUILD_BAD_GRID_SLOT;
+                uint32_t mb = (uint32_t)mb64;
+                uint32_t bits = 0u;
+                uint32_t v = mb;
+                do {
+                    bits++;
+                    v >>= 1;
+                } while (v != 0u);
+                wm_p = (struct wm_params){
+                    .t_min = ep_min,
+                    .t_max = b->t_max,
+                    .t_epoch = ep_min,
+                    .t_step = user_step,
+                    .wm_bits = bits,
+                    .max_bucket = mb,
+                };
+                wm_ptr = &wm_p;
+                set_slot = 1;
+                slot_k = slot_min;
+            } else {
+                if (wm_choose_params(b->t_min, b->t_max, user_step, &wm_p,
+                                     opts != NULL ? opts->min_time_step_out : NULL) != 0)
+                    return BUILD_TIME_STEP_TOO_SMALL;
+                wm_ptr = &wm_p;
+            }
         }
 
         struct gpt2_writer *v2 = NULL;
         status = gpt2_writer_start_timed(out, b->total, pyr_thresh, wm_ptr, &tmp, (uint64_t)b->chunk_bytes, &v2);
         if (status != BUILD_OK)
             return status;
+        if (set_slot)
+            gpt2_writer_set_epoch_slot(v2, opts->grid_anchor, slot_k, b->t_min);
         if (b->run_count > 0) {
             struct stats s = {header, {0}, {0}, sys_calloc(HISTOGRAM_BUCKETS, sizeof(uint64_t)),
                               sys_calloc(HISTOGRAM_BUCKETS, sizeof(uint64_t))};

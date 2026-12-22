@@ -44,8 +44,8 @@
   <header id="bar">
     <strong>gpstiles</strong>
     <span class="badge">WASM · 100% Local</span>
-    <label class="btn" for="file-input">Open .gpt / .gpt2…</label>
-    <input id="file-input" type="file" accept=".gpt,.gpt2" multiple>
+    <label class="btn" for="file-input">Open .gpt / .gpt2 / .gpsm…</label>
+    <input id="file-input" type="file" accept=".gpt,.gpt2,.gpsm" multiple>
     <label class="ctrl" title="Copy into Origin Private File System so datasets survive page reloads">
       <input id="keep-opfs" type="checkbox"> Keep in browser (OPFS)
     </label>
@@ -55,7 +55,7 @@
   <main id="stage">
     <div id="dropzone">
       <div class="card">
-        <h1>Drop a <code>.gpt2</code> or <code>.gpt</code> file here</h1>
+        <h1>Drop a <code>.gpt2</code>, <code>.gpt</code>, or <code>.gpsm</code> manifest bundle here</h1>
         <p>Reads billion-point tiles, timelines, histograms, hotspots &amp; CSV exports directly in WebAssembly — zero server, zero upload. Default mode reads slices in place with zero copy; toggle <b>Keep in browser (OPFS)</b> to persist across reloads.</p>
         <div class="actions">
           <label class="btn" for="file-input">Choose files…</label>
@@ -99,7 +99,11 @@
     if (!entry) return;
     inflight.delete(msg.id);
     if (msg.ok) entry.resolve(msg);
-    else entry.reject(new Error(msg.error || "worker error"));
+    else {
+      const err = new Error(msg.error || "worker error");
+      if (Array.isArray(msg.consumedIndices)) err.consumedIndices = msg.consumedIndices;
+      entry.reject(err);
+    }
   };
 
   function setStatus(text, isErr) {
@@ -184,13 +188,59 @@
     if (keep && navigator.storage && typeof navigator.storage.persist === "function") {
       try { await navigator.storage.persist(); } catch {}
     }
+    const list = Array.from(files || []);
+    const manifests = list.filter((f) => String(f.name || "").toLowerCase().endsWith(".gpsm"));
     let lastList = currentDatasets;
-    for (const file of files) {
+    const consumedFiles = new Set();
+    const errs = [];
+    if (manifests.length > 0) {
+      const segFiles = list.filter((f) => String(f.name || "").toLowerCase().endsWith(".gpt2"));
+      for (const mf of manifests) {
+        setStatus(
+          keep
+            ? `Opening manifest ${mf.name} (session-only; manifests are not persisted in OPFS)…`
+            : `Opening manifest ${mf.name}…`,
+          false
+        );
+        try {
+          const res = await callWorker({ type: "open-manifest", manifestFile: mf, segmentFiles: segFiles });
+          lastList = res.datasets;
+          for (const ci of (res.consumedIndices || [])) {
+            if (segFiles[ci]) consumedFiles.add(segFiles[ci]);
+          }
+        } catch (err) {
+          if (err && Array.isArray(err.consumedIndices)) {
+            for (const ci of err.consumedIndices) {
+              if (segFiles[ci]) consumedFiles.add(segFiles[ci]);
+            }
+          }
+          errs.push(`${mf.name}: ${err && err.message ? err.message : String(err)}`);
+        }
+      }
+    }
+    const standalone = list.filter((f) => {
+      const bn = String(f.name || "").replace(/^.*[\\/]/, "");
+      const lo = bn.toLowerCase();
+      if (lo.endsWith(".gpsm")) return false;
+      if (consumedFiles.has(f)) return false;
+      return lo.endsWith(".gpt") || lo.endsWith(".gpt2") || manifests.length === 0;
+    });
+    for (const file of standalone) {
       setStatus(`Opening ${file.name}…`, false);
-      const res = await callWorker({ type: "open-file", file, keep });
-      lastList = res.datasets;
+      try {
+        const res = await callWorker({ type: "open-file", file, keep });
+        lastList = res.datasets;
+      } catch (err) {
+        errs.push(`${file.name}: ${err && err.message ? err.message : String(err)}`);
+      }
     }
     syncUi(lastList);
+    if (errs.length > 0) {
+      setStatus(errs.join("; "), true);
+      if (manifests.length === 0 && standalone.length === 1) throw new Error(errs[0]);
+    } else if (manifests.length > 0 && keep) {
+      setStatus("Opened manifest session-only (OPFS persistence applies to single .gpt/.gpt2 files).", false);
+    }
     return lastList;
   }
 

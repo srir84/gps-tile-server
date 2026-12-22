@@ -7,6 +7,8 @@ _gpsw_out_clear
 _gpsw_last_error
 _gpsw_zlib_version
 _gpsw_open
+_gpsw_open_manifest
+_gpsw_manifest_filenames
 _gpsw_close
 _gpsw_is_bad
 _gpsw_latch_mutated

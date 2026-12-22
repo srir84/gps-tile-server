@@ -17,6 +17,7 @@
 #define GPT2_VERSION 2u
 #define GPT2_HEADER_SIZE 512u
 #define GPT2_FLAG_WM_TIME 1u            /* header flags bit 0: Wavelet Matrix time index present */
+#define GPT2_FLAG_EPOCH_SLOT 2u         /* header flags bit 1: aligned 2^16-bucket epoch slot (requires bit 0) */
 #define GPT2_DEFAULT_PYR_THRESH 131072u /* 32 * 4096 points */
 #define GPT2_MIN_PYR_THRESH 4096u       /* >= 4096 rejects empty-sibling pidx entries against first_keys[] */
 #define GPT2_MAX_PYR_THRESH 131072u     /* caps sparse tile scans to at most 33 superblocks */
@@ -58,6 +59,26 @@ enum build_status gpt2_writer_start(FILE *out, uint64_t total_points, uint64_t p
 enum build_status gpt2_writer_start_timed(FILE *out, uint64_t total_points, uint64_t pyr_thresh,
                                           const struct wm_params *wm_p, const struct wm_tmp_factory *tmp,
                                           uint64_t mem_budget, struct gpt2_writer **w_out);
+
+/* Optional Step 38 epoch-slot metadata (valid iff GPT2_FLAG_EPOCH_SLOT is set in header flags). */
+struct gpt2_epoch_slot {
+    int has_slot;
+    int64_t grid_anchor;
+    int64_t slot_index;
+    int64_t t_data_min;
+    int64_t t_data_min_q;
+    int64_t t_data_max_q;
+};
+
+/* Exact overflow-free grid math: maps raw timestamp `ts` onto global grid `(anchor, step)` with
+ * 65,536-bucket slots (slot = floor_div(floor_div(ts - anchor, step), 65536), t_epoch = anchor + slot * 65536 * step).
+ * Returns 0 on success, or -1 if inputs or t_epoch fall outside [IMPORT_TIME_MIN, IMPORT_TIME_MAX] or step == 0. */
+int gpt2_compute_epoch_slot(int64_t anchor, uint32_t step, int64_t ts, int64_t *slot_out, int64_t *t_epoch_out);
+/* Exact overflow-free reverse map: computes t_epoch = anchor + slot * 65536 * step in [IMPORT_TIME_MIN, IMPORT_TIME_MAX]. */
+int gpt2_slot_epoch(int64_t anchor, uint32_t step, int64_t slot, int64_t *t_epoch_out);
+
+/* Tags an active timed writer to emit GPT2_FLAG_EPOCH_SLOT metadata in header bytes 380..403. */
+void gpt2_writer_set_epoch_slot(struct gpt2_writer *w, int64_t grid_anchor, int64_t slot_index, int64_t t_data_min);
 
 /* Pushes one sorted Z-order code (must be nondecreasing). Buffers 4,096 codes per FOR-64 superblock. */
 enum build_status gpt2_writer_push(struct gpt2_writer *w, uint64_t code);
@@ -107,6 +128,7 @@ void gpt2_purge_cache_id(const struct gpt2_file *g, uint64_t dataset_id);
 int gpt2_verify_open_header(const struct gpt2_file *g);
 int gpt2_fd(const struct gpt2_file *g);
 void gpt2_header_fingerprint(const struct gpt2_file *g, uint64_t *fp1, uint64_t *fp2);
+int gpt2_epoch_slot_info(const struct gpt2_file *g, struct gpt2_epoch_slot *out);
 
 /* ---- Per-Query Heap Cursor (thread-safe: one per query/thread, never shared) ---- */
 
@@ -146,6 +168,10 @@ int gpt2_tile_counts_time(const struct gpt2_file *g, unsigned zoom, uint32_t x, 
  * non-zero, 0 when the full range completes, or -1 on I/O/CRC error. */
 int gpt2_scan(struct gpt2_cursor *c, uint64_t first, uint64_t end,
               int (*fn)(const uint64_t *keys, size_t n, void *ctx), void *ctx);
+
+/* Reads, CRC-verifies, and decodes all n <= FOR64_SUPER sorted keys of superblock `blk_idx` into
+ * `keys_out` (sets *n_out = n). Returns 0 on success or -1 on error (see gpt2_cursor_error). */
+int gpt2_read_block_keys(struct gpt2_cursor *c, uint64_t blk_idx, uint64_t keys_out[FOR64_SUPER], size_t *n_out);
 
 /* Encodes an unsigned 64-bit integer as canonical LEB128 (1..10 bytes). Shared by pyramid blobs
  * and GPSCNT1 .counts tiles (step 33). */

@@ -867,7 +867,7 @@ static void polygon_10000_seeded_differential_v1_and_v2(void)
             CHECK_EQ_U64(exp_unfilt, res.hist.total);
             uint64_t exp_bins[AREA_HIST_MAX_BINS];
             memset(exp_bins, 0, sizeof exp_bins);
-            uint32_t b_per_bin = res.hist.bin_buckets;
+            uint64_t b_per_bin = res.hist.bin_buckets;
             for (size_t i = 0u; i < N; i++) {
                 if (oracle_covers_wn(&poly, (struct area_xy){recs[i].x, recs[i].y}))
                     exp_bins[recs[i].bkt / b_per_bin]++;

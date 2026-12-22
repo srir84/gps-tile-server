@@ -111,7 +111,7 @@ Exact section order and adjacency (no hidden gaps; `0..63` verified `0x00` align
 | 8 | 4 | `u32` | `version` | `2` (`0` = unfinished placeholder) |
 | 12 | 4 | `u32` | `header_size` | `512` |
 | 16 | 4 | `u32` | `header_crc32` | `crc32(0, hdr_with_16_19_zeroed, 512)` |
-| 20 | 4 | `u32` | `flags` | Bit 0 (`GPT2_FLAG_WM_TIME = 1`): WM present (requires `N > 0`). All other bits MUST be `0` |
+| 20 | 4 | `u32` | `flags` | Bit 0 (`GPT2_FLAG_WM_TIME = 1`): WM present (requires `N > 0`). Bit 1 (`GPT2_FLAG_EPOCH_SLOT = 2`): epoch-grid aligned segment (REQUIRES bit 0; `flags = 2` alone is invalid). Bits 2..31 MUST be `0` |
 | 24 | 8 | `u64` | `count` | Number of points `N` |
 | 32 | 16 | `4 × u32` | `bounds` | `min_x, min_y, max_x, max_y` (all `0` when `N == 0`; else exact point bounds) |
 | 48 | 16 | `4 × u32` | `view_box` | `view_min_x, view_min_y, view_max_x, view_max_y` (exact 5%-trimmed `cut = N // 20` 65,536-unit bucket box; all `0` when `N == 0`) |
@@ -130,11 +130,14 @@ Exact section order and adjacency (no hidden gaps; `0..63` verified `0x00` align
 | 340 | 4 | `u32` | `pidx_crc32` | `crc32(0, file[pidx_off .. pidx_off + 32 * P))` (`0` when `P == 0`) |
 | 344 | 8 | `u64` | `wm_off` | `0` if `!(flags & 1)`, else `align64(pidx_off + 32 * P)` |
 | 352 | 8 | `u64` | `wm_bytes` | `0` if `!(flags & 1)`, else `file_size - wm_off == wm_section_bytes(N, wm_bits)` |
-| 360 | 8 | `i64` | `t_epoch` | `0` if `!(flags & 1)`, else `t_min` in `[IMPORT_TIME_MIN, IMPORT_TIME_MAX]` |
+| 360 | 8 | `i64` | `t_epoch` | `0` if `!(flags & 1)`. If `flags == 1`: earliest quantized data timestamp `t_min` in `[IMPORT_TIME_MIN, IMPORT_TIME_MAX]`. If `flags == 3`: slot base `A + slot_index * 65536 * t_step` |
 | 368 | 4 | `u32` | `t_step` | `0` if `!(flags & 1)`, else `>= 1` |
 | 372 | 4 | `u32` | `wm_crc32` | `0` if `!(flags & 1)`, else `crc32(hdr192 \|\| chunk_crcs \|\| chunk_ones)` |
 | 376 | 4 | `u32` | `wm_bits` | `0` if `!(flags & 1)`, else canonical minimal width `max(1, bit_width(max_bucket))` in `1..16` |
-| 380 | 132 | bytes | `reserved` | All `0x00` |
+| 380 | 8 | `i64` | `grid_anchor` | `0` if `!(flags & 2)`, else global grid anchor `A` in `[IMPORT_TIME_MIN, IMPORT_TIME_MAX]` |
+| 388 | 8 | `i64` | `slot_index` | `0` if `!(flags & 2)`, else signed 65,536-bucket slot index `k` such that `t_epoch == A + k * 65536 * t_step` without `i64` overflow |
+| 396 | 8 | `i64` | `t_data_min` | `0` if `!(flags & 2)`, else earliest actual data timestamp in `[t_epoch, t_max]` whose floor bucket `min_bucket = floor((t_data_min - t_epoch) / t_step)` is occupied with zero points strictly below `min_bucket` |
+| 404 | 108 | bytes | `reserved` | All `0x00` (and bytes `380..403` MUST also be `0x00` whenever `!(flags & 2)`) |
 
 ### 4.2 `FOR-64` Superblocks (`[512 .. pyr_off)`)
 Superblock `b` (`0 <= b < B`) stores `n = min(4096, N - 4096*b)` sorted `uint64` codes across `nsb = ceil(n / 64)` sub-blocks (`1 <= nsb <= 64`):
@@ -189,7 +192,7 @@ Let `L = floor(N / 448) + 1` (`lines_per_level`) and `C = ceil(L / 64)` (`chunks
    - Input points `(code, ts)` are sorted ascending by `(code, ts)` (equal Morton codes tie-break ascending by raw `int64` timestamp). Each point `i ∈ [0, N)` receives quantized bucket `b_0[i] = floor((ts[i] - t_epoch) / t_step) ∈ [0, max_bucket]`.
    - At level `lv` (`0` = MSB bit `wm_bits - 1` down to `wm_bits - 1` = LSB bit `0`), bit `i` of bitvector `lv` is `(b_lv[i] >> (wm_bits - 1 - lv)) & 1`.
    - `zeros[lv]` is the count of `0`-bits in level `lv`. After emitting level `lv`, sequence `b_{lv+1}` is formed by **stable-partitioning** all entries with bit `0` (in original relative order, positions `[0 .. zeros[lv])`) before all entries with bit `1` (in original relative order, positions `[zeros[lv] .. N)`).
-   - **Domain & endpoint invariants:** Every encoded symbol MUST satisfy `0 <= b <= max_bucket`, AND both endpoint buckets `0` and `max_bucket` MUST appear at least once in `[0, N)` (matching `t_min` and `t_max`).
+   - **Domain & endpoint invariants:** Let `min_bucket = floor((t_data_min - t_epoch) / t_step)` when `(flags & 2) != 0`, else `0`. Every encoded symbol MUST satisfy `min_bucket <= b <= max_bucket` (zero points strictly below `min_bucket` or strictly above `max_bucket`), AND both endpoint buckets `min_bucket` and `max_bucket` MUST appear at least once in `[0, N)`.
 3. **Bitvector levels (`wm_bits * L * 64` bytes):**
    - Level `lv` contains `L` 64-byte `wm_line` structs:
      - `prefix1` (`u64` LE): cumulative count of `1`-bits in positions `[0 .. 448 * li)`.
@@ -239,7 +242,57 @@ Served by `GET/HEAD /tiles/{id}/{z}/{x}/{y}.counts[?t0=&t1=&v=]` with `Content-T
 
 ---
 
-## 6. Golden Conformance Vectors
+## 6. Opt-In Segment Manifest Format `.gpsm` (`GPSMAN1\0`)
+
+Opt-in append / retention / rolling-window container referencing `K ∈ [1, 64]` immutable, pairwise time-disjoint `GPT2_FLAG_EPOCH_SLOT` `.gpt2` segment files in the same directory. Single-file `.gpt2` remains the default layout. Exact byte length MUST equal `512 + 128 * seg_count`.
+
+### 6.1 512-Byte Little-Endian Header
+
+| Offset | Size | Type | Field | Rule |
+|---:|---:|---|---|---|
+| 0 | 8 | bytes | `magic` | `"GPSMAN1\0"` (`47 50 53 4D 41 4E 31 00`) |
+| 8 | 4 | `u32` | `version` | `1` |
+| 12 | 4 | `u32` | `header_size` | `512` |
+| 16 | 4 | `u32` | `header_crc32` | `crc32(0, hdr_with_16_19_zeroed, 512)` |
+| 20 | 4 | `u32` | `flags` | `0` (all flag bits currently reserved) |
+| 24 | 8 | `u64` | `generation` | Monotonic commit generation (`>= 1`) |
+| 32 | 4 | `u32` | `seg_count` | Number of segments `K` (`1 <= K <= 64`) |
+| 36 | 4 | `u32` | `entry_size` | `128` |
+| 40 | 4 | `u32` | `entries_crc32` | `crc32(0, entries[0 .. 128 * K))` |
+| 44 | 4 | `u32` | `grid_step` | Global quantization step `S >= 1` (seconds) |
+| 48 | 8 | `i64` | `grid_anchor` | Global grid anchor `A` in `[IMPORT_TIME_MIN, IMPORT_TIME_MAX]` |
+| 56 | 8 | `u64` | `total_points` | Exact sum of `entry[i].count` (`>= 1`) |
+| 64 | 16 | `4 × u32` | `bounds` | Global `min_x, min_y, max_x, max_y` across all segments |
+| 80 | 16 | `4 × u32` | `view_box` | Global 5%-trimmed opening box across all segments |
+| 96 | 200 | `25 × u64` | `max_pixel_count` | Exact global densest pixel per zoom `0..24` (computed via streaming K-way merge at commit) |
+| 296 | 8 | `i64` | `t_min_q` | Must equal `entry[0].t_data_min_q` (`>= IMPORT_TIME_MIN`) |
+| 304 | 8 | `i64` | `t_max_q` | Must equal `entry[K-1].t_data_max_q` (`<= IMPORT_TIME_MAX`, `>= t_min_q`) |
+| 312 | 8 | `u64` | `total_bytes` | Exact sum of `entry[i].file_size` |
+| 320 | 192 | bytes | `reserved` | All `0x00` |
+
+### 6.2 128-Byte Segment Entry (`entries[0..K-1]`, starting at offset 512)
+
+Entries MUST be sorted strictly ascending in quantized time with pairwise disjoint intervals (`entry[i].slot_index >= entry[i-1].slot_index` and `entry[i].t_data_min_q > entry[i-1].t_data_max_q`):
+
+| Offset | Size | Type | Field | Rule |
+|---:|---:|---|---|---|
+| 0 | 8 | `i64` | `slot_index` | Signed slot index `k` matching segment header |
+| 8 | 8 | `i64` | `t_epoch` | Exact `grid_anchor + slot_index * 65536 * grid_step` |
+| 16 | 8 | `i64` | `t_data_min_q` | Quantized minimum timestamp `t_epoch + min_bkt * grid_step` (`min_bkt ∈ [0, 65535]`) |
+| 24 | 8 | `i64` | `t_data_max_q` | Quantized maximum timestamp `t_epoch + max_bkt * grid_step` (`max_bkt ∈ [min_bkt, 65535]`) |
+| 32 | 8 | `u64` | `count` | Segment point count (`>= 1`) |
+| 40 | 8 | `u64` | `file_size` | Segment `.gpt2` byte length (`512 <= file_size <= INT64_MAX`) |
+| 48 | 8 | `u64` | `fp1` | First 64-bit word of segment `.gpt2` header fingerprint |
+| 56 | 8 | `u64` | `fp2` | Second 64-bit word of segment `.gpt2` header fingerprint |
+| 64 | 64 | bytes | `filename` | NUL-terminated basename (all trailing bytes after first `0x00` MUST be `0x00`), `[A-Za-z0-9._-]`, ending in `.gpt2`, not starting with `.`, no `/` or `..`, unique across entries. Committed files use content-addressed `<id>.s<slot>.<fp1>.gpt2` |
+
+### 6.3 Open & Durability Contract
+- Segment files MUST be opened strictly inside the manifest's pinned directory via `openat(dirfd, filename, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)` and verified to be regular files (`S_ISREG`) matching `file_size`, `count`, `fp1`, `fp2`, `grid_anchor`, `grid_step`, `slot_index`, `t_epoch`, `t_data_min_q`, and `t_data_max_q`.
+- Commits (`manifest add/drop`, `merge --compact`) and `manifest gc` serialize per manifest directory via an exclusive POSIX `fcntl(F_SETLKW)` write lock on `.gpstiles-manifest.lock`, stage manifest-owned temporary files at mode `0600` (`<base>.mtmp-XXXXXX`) inside the manifest directory, fully verify staged segments before publication, `fsync(tmp)`, atomically `renameat` over `MANIFEST.gpsm`, and `fsync(dirfd)`. `manifest gc` checks segment reachability across every `*.gpsm` in the directory (by filename and `(dev, ino)`) before removing unreferenced owned orphans or stale `.mtmp-XXXXXX` files.
+
+---
+
+## 7. Golden Conformance Vectors
 
 Committed under [`tests/golden/format/`](../tests/golden/format/) with JSON expectations (`manifest.json`), verified independently by both:
 - `python3 -I -B tools/format_ref.py test tests/golden/format`

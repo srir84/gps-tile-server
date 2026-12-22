@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -23,6 +24,7 @@
 #include "demo.h"
 #include "geo.h"
 #include "import.h"
+#include "manifest.h"
 #include "render.h"
 #include "server.h"
 #include "tilefile.h"
@@ -58,18 +60,24 @@ static void print_usage(void)
           "  where LON LAT --zoom Z   print the map tile zoom/x/y for a place\n"
           "  import (--lon-col C --lat-col C | --polyline C | --gpx | --raw 16|24) [--time-col C] [--delim D] [--skip N] [--strict] -o OUT.pts FILE...\n"
           "                           read CSV/TSV rows (column number or header name), polylines, GPX, or raw LE f64/i64 into .pts\n"
-          "  build [--mem SIZE] [--tmp DIR] [--format v1|v2] [--time-step S] -o OUT.gpt|.gpt2 IN.pts...\n"
+          "  build [--mem SIZE] [--tmp DIR] [--format v1|v2] [--time-step S | --grid A:S [--slot K]] -o OUT.gpt|.gpt2 IN.pts...\n"
           "                           sort the points into a .gpt (v1) or compressed .gpt2 (v2) file\n"
-          "  info FILE.gpt|.gpt2      print the point count, file size, bounds, start view and densest pixel per zoom\n"
-          "  verify FILE.gpt|.gpt2    verify every checksum, block, pyramid tile, and time index\n"
-          "  count FILE.gpt|.gpt2 (Z X Y | --bbox W,S,E,N) [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain]\n"
+          "  manifest (add|drop|gc) MANIFEST.gpsm ...\n"
+          "                           manage an opt-in disjoint time-epoch segment manifest (.gpsm)\n"
+          "  merge [--mem SIZE] [--tmp DIR] [--compact] [--grid A:S] [-o OUT.gpt2|.gpsm] INPUT...\n"
+          "                           merge .gpt2/.gpsm inputs into one .gpt2 or compact a .gpsm manifest by slot\n"
+          "  info FILE.gpt|.gpt2|.gpsm\n"
+          "                           print point count, file size, bounds, start view and densest pixel per zoom\n"
+          "  verify FILE.gpt|.gpt2|.gpsm\n"
+          "                           verify every checksum, block, pyramid tile, time index, and manifest\n"
+          "  count FILE.gpt|.gpt2|.gpsm (Z X Y | --bbox W,S,E,N) [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain]\n"
           "                           print the number of points in map tile Z/X/Y or bounding box\n"
-          "  render FILE.gpt|.gpt2 Z X Y [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain] -o OUT.png\n"
+          "  render FILE.gpt|.gpt2|.gpsm Z X Y [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain] -o OUT.png\n"
           "                           draw map tile Z/X/Y as a 256 x 256 heat-map PNG\n"
           "  bench FILE.gpt|.gpt2 [--t0 SEC --t1 SEC] [--cache-mib 64]\n"
           "                           time drawing tiles at each zoom: render only, no HTTP (p50/p99 in ms)\n"
           "  serve [--host 127.0.0.1] [--port 8080] [--timeout 10] [--cache-mib 64] [--access-log]\n"
-          "        [--cors ORIGIN] [--allow-host HOST] [--public-cache] FILE.gpt|.gpt2...\n"
+          "        [--cors ORIGIN] [--allow-host HOST] [--allow-frame-origin ORIGIN] [--public-cache] FILE.gpt|.gpt2|.gpsm...\n"
           "                           serve the datasets' tiles and info over HTTP (--port 0: any free port)\n"
           "\n"
           "Run 'gpstiles <command> --help' for command options.\n",
@@ -977,8 +985,31 @@ static int cmd_import(int argc, char **argv)
     return 0;
 }
 
-#define BUILD_USAGE "usage: gpstiles build [--mem SIZE] [--tmp DIR] [--format v1|v2] [--time-step S] -o OUT.gpt|.gpt2 IN.pts..."
+#define BUILD_USAGE \
+    "usage: gpstiles build [--mem SIZE] [--tmp DIR] [--format v1|v2] [--time-step S | --grid A:S [--slot K]] -o OUT.gpt|.gpt2 IN.pts..."
 #define MIB (1024ull * 1024ull)
+
+static int is_gpsm_path(const char *path)
+{
+    if (path == NULL)
+        return 0;
+    size_t len = strlen(path);
+    return len >= 5u && strcmp(path + len - 5u, ".gpsm") == 0;
+}
+
+static int parse_grid_arg(const char *value, int64_t *anchor_out, uint32_t *step_out)
+{
+    const char *colon = strchr(value, ':');
+    if (colon == NULL || colon == value || colon[1] == '\0' || strchr(colon + 1, ':') != NULL)
+        return -1;
+    size_t alen = (size_t)(colon - value);
+    if (alen >= 32u)
+        return -1;
+    char abuf[32];
+    memcpy(abuf, value, alen);
+    abuf[alen] = '\0';
+    return (parse_i64_cli(abuf, anchor_out) == 0 && parse_u32_pos(colon + 1, step_out) == 0) ? 0 : -1;
+}
 
 static int build_error(const char *what, const char *arg, const char *want)
 {
@@ -1121,6 +1152,10 @@ static int build_failed(enum build_status status, int error, const char *file, c
         fprintf(stderr, "gpstiles build: --time-step is too small for this time span (need at least %" PRIu32 " s)\n",
                 min_time_step);
         return 2;
+    case BUILD_BAD_GRID_SLOT:
+        fputs("gpstiles build: --grid input must be non-empty timed .pts falling inside one 65536-bucket slot (matching --slot if given)\n",
+              stderr);
+        return 2;
     case BUILD_NO_MEMORY:
     case BUILD_OK:
         break;
@@ -1239,6 +1274,9 @@ static int cmd_build(int argc, char **argv)
     enum build_format format = BUILD_FORMAT_V1;
     int format_explicit = 0;
     uint32_t time_step = 0u;
+    int has_grid = 0, has_slot = 0;
+    int64_t grid_anchor = 0, want_slot = 0;
+    uint32_t grid_step = 0u;
     int i = 1;
     for (; i < argc && argv[i][0] == '-'; i++) {
         const char *option = argv[i];
@@ -1263,6 +1301,18 @@ static int cmd_build(int argc, char **argv)
         } else if (strcmp(option, "--time-step") == 0) {
             if (parse_u32_pos(value, &time_step) != 0)
                 return build_error("--time-step", value, "want a whole number of seconds from 1 to 4294967295");
+        } else if (strcmp(option, "--grid") == 0) {
+            if (has_grid)
+                return build_error("--grid", value, "given more than once");
+            if (parse_grid_arg(value, &grid_anchor, &grid_step) != 0)
+                return build_error("--grid", value, "want ANCHOR:STEP where ANCHOR is signed Unix seconds and STEP >= 1");
+            has_grid = 1;
+        } else if (strcmp(option, "--slot") == 0) {
+            if (has_slot)
+                return build_error("--slot", value, "given more than once");
+            if (parse_i64_cli(value, &want_slot) != 0)
+                return build_error("--slot", value, "want a whole signed slot index");
+            has_slot = 1;
         } else if (strcmp(option, "-o") == 0) {
             if (value[0] == '\0')
                 return build_error("-o", value, "want a file name");
@@ -1276,6 +1326,22 @@ static int cmd_build(int argc, char **argv)
     if (out_path == NULL || file_count == 0) {
         fputs("gpstiles build: missing arguments (" BUILD_USAGE ")\n", stderr);
         return 2;
+    }
+    if (has_slot && !has_grid) {
+        fputs("gpstiles build: --slot requires --grid A:S\n", stderr);
+        return 2;
+    }
+    if (has_grid && time_step != 0u) {
+        fputs("gpstiles build: --grid cannot be combined with --time-step\n", stderr);
+        return 2;
+    }
+    if (has_grid) {
+        if (format_explicit && format != BUILD_FORMAT_V2) {
+            fputs("gpstiles build: --grid requires v2 .gpt2 format\n", stderr);
+            return 2;
+        }
+        format = BUILD_FORMAT_V2;
+        format_explicit = 1;
     }
     if (!format_explicit) {
         size_t out_len = strlen(out_path);
@@ -1306,7 +1372,7 @@ static int cmd_build(int argc, char **argv)
             goto done;
         }
     }
-    status = check_build_files(files, file_count, out_path, format, time_step, mem, &input_bytes);
+    status = check_build_files(files, file_count, out_path, format, has_grid ? grid_step : time_step, mem, &input_bytes);
     if (status != 0)
         goto done;
     status = 1;
@@ -1361,8 +1427,8 @@ static int cmd_build(int argc, char **argv)
             goto done;
         }
     }
-    if (time_step != 0u && !build_is_timed(b)) {
-        fputs("gpstiles build: --time-step requires timed .pts input from import --time-col\n", stderr);
+    if ((time_step != 0u || has_grid) && !build_is_timed(b)) {
+        fputs("gpstiles build: --time-step / --grid requires timed .pts input from import --time-col\n", stderr);
         status = 2;
         goto done;
     }
@@ -1372,10 +1438,14 @@ static int cmd_build(int argc, char **argv)
     struct build_finish_opts fopts = {
         .format = format,
         .pyr_thresh = 0,
-        .time_step = time_step,
+        .time_step = has_grid ? grid_step : time_step,
         .min_time_step_out = &min_step,
         .open_tmp = open_build_tmp,
         .tmp_ctx = &tctx,
+        .has_grid = has_grid,
+        .grid_anchor = grid_anchor,
+        .has_slot = has_slot,
+        .want_slot = want_slot,
     };
     enum build_status result = build_finish_opts(b, tmp.fp, &fopts, &header, &runs_used);
     status = result == BUILD_OK ? 0 : build_failed(result, errno, NULL, out_path, tmp_folder, min_step);
@@ -1436,7 +1506,7 @@ static const char *first_option(int argc, char **argv, int expected)
     return argv[expected < argc ? expected : argc - 1];
 }
 
-#define INFO_USAGE "usage: gpstiles info FILE.gpt"
+#define INFO_USAGE "usage: gpstiles info FILE.gpt|.gpt2|.gpsm"
 
 /* Prints NAME=west,south,east,north in degrees for a box in world units (y grows to the south). */
 static void print_box(const char *name, uint64_t count, uint32_t min_x, uint32_t min_y, uint32_t max_x,
@@ -1448,7 +1518,7 @@ static void print_box(const char *name, uint64_t count, uint32_t min_x, uint32_t
         printf("%s=%.6f,%.6f,%.6f,%.6f\n", name, geo_lon(min_x), geo_lat(max_y), geo_lon(max_x), geo_lat(min_y));
 }
 
-/* gpstiles info FILE.gpt: prints the header (DESIGN §9.1, §9.3), one key=value per line. */
+/* gpstiles info FILE.gpt|.gpt2|.gpsm: prints the header (DESIGN §9.1, §9.3), one key=value per line. */
 static int cmd_info(int argc, char **argv)
 {
     if (argc < 2) {
@@ -1457,6 +1527,28 @@ static int cmd_info(int argc, char **argv)
     }
     if (argv[1][0] == '-' || argc > 2)
         return bad_argument("info", "argument", first_option(argc, argv, 2), INFO_USAGE);
+    if (is_gpsm_path(argv[1])) {
+        struct manifest *m = NULL;
+        char err[192];
+        if (manifest_open(argv[1], NULL, &m, err, sizeof err) != 0)
+            return file_error("info", argv[1], err);
+        const struct build_header *h = &m->header;
+        printf("points=%" PRIu64 "\nbytes=%" PRIu64 "\n", h->count, m->total_bytes);
+        print_box("bounds", h->count, h->min_x, h->min_y, h->max_x, h->max_y);
+        print_box("view", h->count, h->view_min_x, h->view_min_y, h->view_max_x, h->view_max_y);
+        fputs("max_pixel=", stdout);
+        for (unsigned z = 0; z <= GEO_MAX_ZOOM; z++)
+            printf("%" PRIu64 "%s", h->max_pixel_count[z], z < GEO_MAX_ZOOM ? "," : "\n");
+        int64_t tmin = 0, tmax = 0;
+        uint32_t tstep = 0, tbits = 0;
+        (void)manifest_time_info(m, &tmin, &tmax, &tstep, &tbits);
+        printf("format=manifest\ngeneration=%" PRIu64 "\nsegments=%" PRIu32 "\ngrid_anchor=%" PRId64
+               "\ngrid_step=%" PRIu32 "\ntime_min=%" PRId64 "\ntime_max=%" PRId64 "\ntime_step=%" PRIu32
+               "\ntime_bits=%" PRIu32 "\n",
+               m->generation, m->seg_count, m->grid_anchor, m->grid_step, tmin, tmax, tstep, tbits);
+        manifest_close(m);
+        return 0;
+    }
     struct tilefile tf;
     if (open_gpt("info", argv[1], &tf) != 0)
         return 1;
@@ -1470,20 +1562,28 @@ static int cmd_info(int argc, char **argv)
     if (tf.format == TILEFILE_FORMAT_V2) {
         printf("format=2\nsuperblocks=%" PRIu64 "\npyramid_tiles=%" PRIu64 "\n",
                tilefile_superblocks(&tf), tilefile_pyramid_tiles(&tf));
+        struct gpt2_epoch_slot es;
+        int has_es = tilefile_epoch_slot_info(&tf, &es) != 0;
         int64_t tmin = 0, tmax = 0;
         uint32_t tstep = 0, tbits = 0;
         if (tilefile_time_info(&tf, &tmin, &tmax, &tstep, &tbits) == 0) {
+            if (has_es)
+                tmin = es.t_data_min_q;
             printf("time_min=%" PRId64 "\ntime_max=%" PRId64 "\ntime_step=%" PRIu32 "\ntime_bits=%" PRIu32 "\n",
                    tmin, tmax, tstep, tbits);
+        }
+        if (has_es) {
+            printf("grid_anchor=%" PRId64 "\nslot_index=%" PRId64 "\nt_data_min=%" PRId64 "\n", es.grid_anchor,
+                   es.slot_index, es.t_data_min);
         }
     }
     tilefile_close(&tf);
     return 0;
 }
 
-#define VERIFY_USAGE "usage: gpstiles verify FILE.gpt|.gpt2"
+#define VERIFY_USAGE "usage: gpstiles verify FILE.gpt|.gpt2|.gpsm"
 
-/* gpstiles verify FILE: full streaming integrity check (DESIGN §12.9, step 29). */
+/* gpstiles verify FILE: full streaming integrity check (DESIGN §12.9, step 29/38). */
 static int cmd_verify(int argc, char **argv)
 {
     if (argc < 2) {
@@ -1492,6 +1592,23 @@ static int cmd_verify(int argc, char **argv)
     }
     if (argv[1][0] == '-' || argc > 2)
         return bad_argument("verify", "argument", first_option(argc, argv, 2), VERIFY_USAGE);
+    if (is_gpsm_path(argv[1])) {
+        struct manifest_verify_result mr;
+        enum verify_status mst = manifest_verify_path(argv[1], &mr);
+        if (mst == VERIFY_OK) {
+            printf("ok format=manifest generation=%" PRIu64 " segments=%" PRIu32 " points=%" PRIu64 " bytes=%" PRIu64
+                   " fp=%016" PRIx64 "%016" PRIx64 " checksums=verified\n",
+                   mr.generation, mr.seg_count, mr.total_points, mr.total_bytes, mr.fp1, mr.fp2);
+            return 0;
+        }
+        char detail[256];
+        snprintf(detail, sizeof detail, "%s (%s): %s",
+                 mst == VERIFY_IO_ERROR || mst == VERIFY_NOT_REGULAR ? "I/O error"
+                 : mst == VERIFY_NO_MEMORY                           ? "out of memory"
+                                                                     : "corrupt",
+                 mr.section[0] != '\0' ? mr.section : "manifest", mr.message);
+        return file_error("verify", argv[1], detail);
+    }
     struct verify_result r;
     enum verify_status st = tilefile_verify_path(argv[1], &r);
     if (st == VERIFY_OK) {
@@ -1567,7 +1684,7 @@ static int parse_repeat(const char *command, const char *value, unsigned *out)
 }
 
 #define COUNT_USAGE \
-    "usage: gpstiles count FILE.gpt|.gpt2 (Z X Y | --bbox W,S,E,N) [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain]"
+    "usage: gpstiles count FILE.gpt|.gpt2|.gpsm (Z X Y | --bbox W,S,E,N) [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain]"
 
 /* gpstiles count FILE.gpt|.gpt2 (Z X Y | --bbox W,S,E,N) ...: prints the number of points in one tile or box. */
 static int cmd_count(int argc, char **argv)
@@ -1646,46 +1763,71 @@ static int cmd_count(int argc, char **argv)
     uint32_t x = 0, y = 0;
     if (!has_bbox && parse_tile("count", args + 1, &zoom, &x, &y) != 0)
         return 2;
-    struct tilefile tf;
-    if (open_gpt("count", args[0], &tf) != 0)
-        return 1;
-    if (has_t0 && !tilefile_has_time(&tf)) {
-        tilefile_close(&tf);
-        file_error("count", args[0], "has no time index");
-        return 2;
-    }
     struct blkcache *cache = NULL;
     if (cache_mib > 0u) {
         cache = blkcache_new(cache_mib);
-        if (cache == NULL) {
-            tilefile_close(&tf);
+        if (cache == NULL)
             return file_error("count", args[0], "out of memory");
-        }
-        tilefile_set_cache(&tf, cache);
     }
     uint64_t pts = 0;
     int rc = 0;
     struct tilefile_explain ex;
     memset(&ex, 0, sizeof ex);
-    for (unsigned rep = 0; rep < repeat; rep++) {
-        tilefile_explain_reset();
-        if (has_bbox) {
-            int arc = has_t0 ? area_count_checked_time(&tf, &box, t0, t1, &pts, NULL)
-                             : area_count_checked(&tf, &box, &pts, NULL);
-            rc = arc == AREA_OK ? 0 : arc == AREA_NO_MEMORY ? -2 : -1;
-        } else if (has_t0) {
-            rc = tilefile_count_tile_time(&tf, zoom, x, y, t0, t1, &pts);
-        } else {
-            uint64_t first = 0, end = 0;
-            rc = tilefile_find_tile(&tf, zoom, x, y, &first, &end);
-            pts = end - first;
+    if (is_gpsm_path(args[0])) {
+        struct manifest *m = NULL;
+        char err[192];
+        if (manifest_open(args[0], cache, &m, err, sizeof err) != 0) {
+            blkcache_free(cache);
+            return file_error("count", args[0], err);
         }
-        if (rc != 0)
-            break;
-        tilefile_explain_get(&ex);
+        for (unsigned rep = 0; rep < repeat; rep++) {
+            tilefile_explain_reset();
+            if (has_bbox) {
+                int arc = manifest_area_count(m, &box, has_t0, t0, t1, &pts);
+                rc = arc == AREA_OK ? 0 : arc == AREA_NO_MEMORY ? -2 : -1;
+            } else {
+                rc = manifest_count_tile_time(m, zoom, x, y, has_t0, t0, t1, &pts);
+            }
+            if (rc != 0)
+                break;
+            tilefile_explain_get(&ex);
+        }
+        manifest_close(m);
+        blkcache_free(cache);
+    } else {
+        struct tilefile tf;
+        if (open_gpt("count", args[0], &tf) != 0) {
+            blkcache_free(cache);
+            return 1;
+        }
+        if (has_t0 && !tilefile_has_time(&tf)) {
+            tilefile_close(&tf);
+            blkcache_free(cache);
+            file_error("count", args[0], "has no time index");
+            return 2;
+        }
+        if (cache != NULL)
+            tilefile_set_cache(&tf, cache);
+        for (unsigned rep = 0; rep < repeat; rep++) {
+            tilefile_explain_reset();
+            if (has_bbox) {
+                int arc = has_t0 ? area_count_checked_time(&tf, &box, t0, t1, &pts, NULL)
+                                 : area_count_checked(&tf, &box, &pts, NULL);
+                rc = arc == AREA_OK ? 0 : arc == AREA_NO_MEMORY ? -2 : -1;
+            } else if (has_t0) {
+                rc = tilefile_count_tile_time(&tf, zoom, x, y, t0, t1, &pts);
+            } else {
+                uint64_t first = 0, end = 0;
+                rc = tilefile_find_tile(&tf, zoom, x, y, &first, &end);
+                pts = end - first;
+            }
+            if (rc != 0)
+                break;
+            tilefile_explain_get(&ex);
+        }
+        tilefile_close(&tf);
+        blkcache_free(cache);
     }
-    tilefile_close(&tf);
-    blkcache_free(cache);
     if (rc != 0)
         return rc == -2 ? file_error("count", args[0], "out of memory")
                         : file_error("count", args[0], "broken .gpt: checksum mismatch or read error");
@@ -1696,7 +1838,7 @@ static int cmd_count(int argc, char **argv)
 }
 
 #define RENDER_USAGE \
-    "usage: gpstiles render FILE.gpt|.gpt2 Z X Y [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain] -o OUT.png"
+    "usage: gpstiles render FILE.gpt|.gpt2|.gpsm Z X Y [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain] -o OUT.png"
 
 /* gpstiles render FILE.gpt Z X Y ... -o OUT.png: draws one tile to a PNG file. */
 static int cmd_render(int argc, char **argv)
@@ -1778,38 +1920,91 @@ static int cmd_render(int argc, char **argv)
         status = bad_argument("render", "-o", out_path, "it is also the input file");
         goto render_done;
     }
-    struct tilefile tf;
-    if (open_gpt("render", args[0], &tf) != 0)
-        goto render_done;
-    if (has_t0 && !tilefile_has_time(&tf)) {
-        tilefile_close(&tf);
-        file_error("render", args[0], "has no time index");
-        status = 2;
-        goto render_done;
-    }
     if (cache_mib > 0u) {
         cache = blkcache_new(cache_mib);
         if (cache == NULL) {
-            tilefile_close(&tf);
             fputs("gpstiles render: out of memory\n", stderr);
             goto render_done;
         }
-        tilefile_set_cache(&tf, cache);
     }
     int rc = RENDER_OK;
-    for (unsigned rep = 0; rep < repeat; rep++) {
-        free(png);
-        png = NULL;
-        size = 0;
-        points = 0;
-        tilefile_explain_reset();
-        rc = has_t0 ? render_tile_time(&tf, zoom, x, y, t0, t1, &png, &size, &points)
-                    : render_tile(&tf, zoom, x, y, &png, &size, &points);
-        if (rc != RENDER_OK)
-            break;
-        tilefile_explain_get(&ex);
+    if (is_gpsm_path(args[0])) {
+        struct manifest *m = NULL;
+        char err[192];
+        if (manifest_open(args[0], cache, &m, err, sizeof err) != 0) {
+            file_error("render", args[0], err);
+            goto render_done;
+        }
+        /* Refuse to overwrite the manifest itself or any of its referenced segment files. */
+        struct stat out_st;
+        if (fstatat(tmp.dir_fd, tmp.out_name, &out_st, AT_SYMLINK_NOFOLLOW) == 0) {
+            int alias = (m->manifest_stat.valid && (uint64_t)out_st.st_dev == m->manifest_stat.dev &&
+                         (uint64_t)out_st.st_ino == m->manifest_stat.ino);
+            for (uint32_t si = 0u; !alias && si < m->seg_count; si++) {
+                if (m->segs[si].tf.open_stat.valid &&
+                    (uint64_t)out_st.st_dev == m->segs[si].tf.open_stat.dev &&
+                    (uint64_t)out_st.st_ino == m->segs[si].tf.open_stat.ino)
+                    alias = 1;
+            }
+            if (alias) {
+                manifest_close(m);
+                status = bad_argument("render", "-o", out_path, "it is an input manifest or segment file");
+                goto render_done;
+            }
+        }
+        int owned = 0;
+        uint64_t *counts = tilefile_counts_acquire(&owned);
+        if (counts == NULL) {
+            manifest_close(m);
+            fputs("gpstiles render: out of memory\n", stderr);
+            goto render_done;
+        }
+        for (unsigned rep = 0; rep < repeat; rep++) {
+            free(png);
+            png = NULL;
+            size = 0;
+            points = 0;
+            tilefile_explain_reset();
+            int crc = has_t0 ? manifest_tile_counts_time(m, zoom, x, y, t0, t1, counts, &points)
+                             : manifest_tile_counts(m, zoom, x, y, counts, &points);
+            if (crc != 0) {
+                rc = crc == -2 ? RENDER_NO_MEMORY : crc == -4 ? RENDER_IO_ERROR : RENDER_DATA_ERROR;
+                break;
+            }
+            if (render_png(counts, m->header.max_pixel_count[zoom], &png, &size) != 0) {
+                rc = RENDER_NO_MEMORY;
+                break;
+            }
+            tilefile_explain_get(&ex);
+        }
+        tilefile_counts_release(counts, owned);
+        manifest_close(m);
+    } else {
+        struct tilefile tf;
+        if (open_gpt("render", args[0], &tf) != 0)
+            goto render_done;
+        if (has_t0 && !tilefile_has_time(&tf)) {
+            tilefile_close(&tf);
+            file_error("render", args[0], "has no time index");
+            status = 2;
+            goto render_done;
+        }
+        if (cache != NULL)
+            tilefile_set_cache(&tf, cache);
+        for (unsigned rep = 0; rep < repeat; rep++) {
+            free(png);
+            png = NULL;
+            size = 0;
+            points = 0;
+            tilefile_explain_reset();
+            rc = has_t0 ? render_tile_time(&tf, zoom, x, y, t0, t1, &png, &size, &points)
+                        : render_tile(&tf, zoom, x, y, &png, &size, &points);
+            if (rc != RENDER_OK)
+                break;
+            tilefile_explain_get(&ex);
+        }
+        tilefile_close(&tf);
     }
-    tilefile_close(&tf);
     blkcache_free(cache);
     cache = NULL;
     if (rc != RENDER_OK) {
@@ -1824,7 +2019,19 @@ static int cmd_render(int argc, char **argv)
 render_done:
     blkcache_free(cache);
     status = close_temp("render", &tmp, out_path, status);
+    int render_lock = -1;
+    if (status == 0 && is_gpsm_path(args[0])) {
+        char cerr[192] = "";
+        render_lock = manifest_dir_lock(tmp.dir_fd, cerr, sizeof cerr);
+        if (render_lock < 0) {
+            status = file_error("render", out_path, cerr);
+        } else if (manifest_dir_refuses_clobber(tmp.dir_fd, tmp.out_name, cerr, sizeof cerr) != 0) {
+            status = bad_argument("render", "-o", out_path, cerr[0] != '\0' ? cerr : "refusing to overwrite manifest file");
+        }
+    }
     status = finish_temp("render", &tmp, out_path, status);
+    if (render_lock >= 0)
+        close(render_lock);
     free(png);
     if (status == 0) {
         printf("points=%" PRIu64 " bytes=%zu\n", points, size);
@@ -1959,8 +2166,195 @@ static int cmd_bench(int argc, char **argv)
     return 0;
 }
 
+#define MANIFEST_USAGE \
+    "usage: gpstiles manifest (add MANIFEST.gpsm SEG.gpt2... | drop MANIFEST.gpsm (--before SEC | --slot K | --file NAME) | gc MANIFEST.gpsm [--dry-run])"
+
+static int cmd_manifest(int argc, char **argv)
+{
+    if (argc < 2) {
+        fputs("gpstiles manifest: missing subcommand (" MANIFEST_USAGE ")\n", stderr);
+        return 2;
+    }
+    const char *sub = argv[1];
+    char err[192];
+    err[0] = '\0';
+    if (strcmp(sub, "add") == 0) {
+        if (argc < 4) {
+            fputs("gpstiles manifest add: missing arguments (usage: gpstiles manifest add MANIFEST.gpsm SEG.gpt2...)\n",
+                  stderr);
+            return 2;
+        }
+        for (int i = 2; i < argc; i++) {
+            if (argv[i][0] == '-')
+                return bad_argument("manifest", "argument", argv[i], MANIFEST_USAGE);
+        }
+        const char *mpath = argv[2];
+        if (!is_gpsm_path(mpath))
+            return bad_argument("manifest", "manifest", mpath, "want a NAME.gpsm path");
+        struct manifest_commit_info info;
+        if (manifest_cmd_add(mpath, (const char *const *)(argv + 3), (size_t)(argc - 3), &info, err, sizeof err) != 0)
+            return file_error("manifest", mpath, err[0] != '\0' ? err : "add failed");
+        printf("generation=%" PRIu64 " segments=%" PRIu32 " points=%" PRIu64 " bytes=%" PRIu64 "\n", info.generation,
+               info.seg_count, info.total_points, info.total_bytes);
+        return 0;
+    }
+    if (strcmp(sub, "drop") == 0) {
+        if (argc < 5) {
+            fputs("gpstiles manifest drop: missing arguments (usage: gpstiles manifest drop MANIFEST.gpsm (--before SEC | --slot K | --file NAME))\n",
+                  stderr);
+            return 2;
+        }
+        const char *mpath = argv[2];
+        if (!is_gpsm_path(mpath))
+            return bad_argument("manifest", "manifest", mpath, "want a NAME.gpsm path");
+        if (argc != 5)
+            return bad_argument("manifest", "argument", argv[5 < argc ? 5 : argc - 1], MANIFEST_USAGE);
+        enum manifest_drop_kind kind = 0;
+        int64_t num_arg = 0;
+        const char *file_arg = NULL;
+        if (strcmp(argv[3], "--before") == 0) {
+            if (parse_i64_cli(argv[4], &num_arg) != 0)
+                return bad_argument("manifest", "--before", argv[4], "want a whole signed integer (Unix seconds)");
+            kind = MANIFEST_DROP_BEFORE;
+        } else if (strcmp(argv[3], "--slot") == 0) {
+            if (parse_i64_cli(argv[4], &num_arg) != 0)
+                return bad_argument("manifest", "--slot", argv[4], "want a whole signed slot index");
+            kind = MANIFEST_DROP_SLOT;
+        } else if (strcmp(argv[3], "--file") == 0) {
+            if (argv[4][0] == '\0')
+                return bad_argument("manifest", "--file", argv[4], "want a segment filename");
+            file_arg = argv[4];
+            kind = MANIFEST_DROP_FILE;
+        } else {
+            return bad_argument("manifest", "argument", argv[3], MANIFEST_USAGE);
+        }
+        struct manifest_commit_info info;
+        uint32_t dropped = 0u;
+        if (manifest_cmd_drop(mpath, kind, num_arg, file_arg, &info, &dropped, err, sizeof err) != 0)
+            return file_error("manifest", mpath, err[0] != '\0' ? err : "drop failed");
+        printf("dropped=%" PRIu32 " generation=%" PRIu64 " segments=%" PRIu32 " points=%" PRIu64 " bytes=%" PRIu64 "\n",
+               dropped, info.generation, info.seg_count, info.total_points, info.total_bytes);
+        return 0;
+    }
+    if (strcmp(sub, "gc") == 0) {
+        int dry_run = 0;
+        const char *mpath = NULL;
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--dry-run") == 0 && !dry_run)
+                dry_run = 1;
+            else if (argv[i][0] != '-' && mpath == NULL)
+                mpath = argv[i];
+            else
+                return bad_argument("manifest", "argument", argv[i], MANIFEST_USAGE);
+        }
+        if (mpath == NULL) {
+            fputs("gpstiles manifest gc: missing arguments (usage: gpstiles manifest gc MANIFEST.gpsm [--dry-run])\n",
+                  stderr);
+            return 2;
+        }
+        if (!is_gpsm_path(mpath))
+            return bad_argument("manifest", "manifest", mpath, "want a NAME.gpsm path");
+        uint32_t removed = 0u, kept = 0u;
+        if (manifest_cmd_gc(mpath, dry_run, &removed, &kept, err, sizeof err) != 0)
+            return file_error("manifest", mpath, err[0] != '\0' ? err : "gc failed");
+        printf("removed=%" PRIu32 " kept=%" PRIu32 "%s\n", removed, kept, dry_run ? " dry_run=1" : "");
+        return 0;
+    }
+    return bad_argument("manifest", "subcommand", sub, "want add, drop, or gc");
+}
+
+#define MERGE_USAGE \
+    "usage: gpstiles merge [--mem SIZE] [--tmp DIR] [--compact] [--grid A:S] [-o OUT.gpt2|.gpsm] INPUT..."
+
+static int cmd_merge(int argc, char **argv)
+{
+    struct manifest_merge_opts opts;
+    memset(&opts, 0, sizeof opts);
+    opts.mem_bytes = 1024u * MIB;
+    int compact = 0;
+    const char *out_path = NULL;
+    int i = 1;
+    for (; i < argc && argv[i][0] == '-'; i++) {
+        const char *option = argv[i];
+        if (strcmp(option, "--compact") == 0) {
+            compact = 1;
+            continue;
+        }
+        if (i + 1 >= argc)
+            return bad_argument("merge", "argument", option, MERGE_USAGE);
+        const char *value = argv[++i];
+        if (strcmp(option, "--mem") == 0) {
+            if (parse_mem(value, &opts.mem_bytes) != 0)
+                return bad_argument("merge", "--mem", value, "want a size from 1M to 64G, like 512M or 1G");
+        } else if (strcmp(option, "--tmp") == 0) {
+            if (value[0] == '\0')
+                return bad_argument("merge", "--tmp", value, "want a folder");
+            opts.tmp_dir = value;
+        } else if (strcmp(option, "--grid") == 0) {
+            if (opts.has_grid)
+                return bad_argument("merge", "--grid", value, "given more than once");
+            if (parse_grid_arg(value, &opts.grid_anchor, &opts.grid_step) != 0)
+                return bad_argument("merge", "--grid", value,
+                                    "want ANCHOR:STEP where ANCHOR is signed Unix seconds and STEP >= 1");
+            opts.has_grid = 1;
+        } else if (strcmp(option, "-o") == 0) {
+            if (value[0] == '\0')
+                return bad_argument("merge", "-o", value, "want a file name");
+            out_path = value;
+        } else {
+            return bad_argument("merge", "argument", option, MERGE_USAGE);
+        }
+    }
+    char **inputs = argv + i;
+    int input_n = argc - i;
+    if (input_n == 0) {
+        fputs("gpstiles merge: missing arguments (" MERGE_USAGE ")\n", stderr);
+        return 2;
+    }
+    for (int k = 0; k < input_n; k++) {
+        if (inputs[k][0] == '-')
+            return bad_argument("merge", "argument", inputs[k], "options go before the input files");
+    }
+    char err[192];
+    err[0] = '\0';
+    if (compact) {
+        if (input_n != 1 || !is_gpsm_path(inputs[0]))
+            return bad_argument("merge", "--compact", inputs[0], "want one input MANIFEST.gpsm");
+        if (opts.has_grid) {
+            fputs("gpstiles merge: --compact preserves the manifest grid and cannot be combined with --grid\n", stderr);
+            return 2;
+        }
+        const char *dst = out_path != NULL ? out_path : inputs[0];
+        if (!is_gpsm_path(dst))
+            return bad_argument("merge", "-o", dst, "with --compact, want a NAME.gpsm output");
+        struct manifest_commit_info info;
+        uint32_t before_segs = 0u;
+        if (manifest_cmd_merge_compact(inputs[0], dst, &opts, &info, &before_segs, err, sizeof err) != 0)
+            return file_error("merge", dst, err[0] != '\0' ? err : "compaction failed");
+        printf("before_segments=%" PRIu32 " segments=%" PRIu32 " generation=%" PRIu64 " points=%" PRIu64 " bytes=%" PRIu64
+               "\n",
+               before_segs, info.seg_count, info.generation, info.total_points, info.total_bytes);
+        return 0;
+    }
+    if (out_path == NULL) {
+        fputs("gpstiles merge: missing -o OUT.gpt2 (" MERGE_USAGE ")\n", stderr);
+        return 2;
+    }
+    if (is_gpsm_path(out_path)) {
+        fputs("gpstiles merge: use --compact to write a .gpsm manifest, or -o OUT.gpt2 to merge into one .gpt2\n",
+              stderr);
+        return 2;
+    }
+    uint64_t pts = 0u, bytes = 0u;
+    if (manifest_cmd_merge_to_gpt2((const char *const *)inputs, (size_t)input_n, out_path, &opts, &pts, &bytes, err,
+                                   sizeof err) != 0)
+        return file_error("merge", out_path, err[0] != '\0' ? err : "merge failed");
+    printf("points=%" PRIu64 " bytes=%" PRIu64 "\n", pts, bytes);
+    return 0;
+}
+
 #define SERVE_USAGE \
-    "usage: gpstiles serve [--host 127.0.0.1] [--port 8080] [--timeout 10] [--cache-mib 64] [--access-log] [--cors ORIGIN] [--allow-host HOST] [--allow-frame-origin ORIGIN] [--public-cache] FILE.gpt|.gpt2..."
+    "usage: gpstiles serve [--host 127.0.0.1] [--port 8080] [--timeout 10] [--cache-mib 64] [--access-log] [--cors ORIGIN] [--allow-host HOST] [--allow-frame-origin ORIGIN] [--public-cache] FILE.gpt|.gpt2|.gpsm..."
 
 static int serve_error(const char *what, const char *arg, const char *want)
 {
@@ -2061,30 +2455,65 @@ static int cmd_serve(int argc, char **argv)
         return 2;
     }
     if (count > SERVER_MAX_DATASETS)
-        return serve_error("argument", argv[i + SERVER_MAX_DATASETS], "at most 32 .gpt files");
+        return serve_error("argument", argv[i + SERVER_MAX_DATASETS], "at most 32 dataset files");
     static struct dataset datasets[SERVER_MAX_DATASETS];
+    memset(datasets, 0, sizeof datasets);
+    size_t manifest_count = 0u, single_count = 0u;
     for (int d = 0; d < count; d++) {
         const char *path = argv[i + d], *slash = strrchr(path, '/');
         const char *name = slash != NULL ? slash + 1 : path;
         size_t length = strlen(name);
         size_t ext = 0;
-        if (length >= 6 && strcmp(name + length - 5, ".gpt2") == 0)
+        int is_man = 0;
+        if (length >= 6 && strcmp(name + length - 5, ".gpt2") == 0) {
             ext = 5;
-        else if (length >= 5 && strcmp(name + length - 4, ".gpt") == 0)
+        } else if (length >= 6 && strcmp(name + length - 5, ".gpsm") == 0) {
+            ext = 5;
+            is_man = 1;
+        } else if (length >= 5 && strcmp(name + length - 4, ".gpt") == 0) {
             ext = 4;
+        }
         if (ext == 0 || length - ext > SERVER_MAX_ID) {
             return serve_error("file name", path,
-                               "want NAME.gpt or NAME.gpt2: its NAME, 1 to 32 of a-z 0-9 - _, is the dataset id");
+                               "want NAME.gpt, NAME.gpt2, or NAME.gpsm: its NAME, 1 to 32 of a-z 0-9 - _, is the dataset id");
         }
         memcpy(datasets[d].id, name, length - ext);
         datasets[d].id[length - ext] = '\0';
         if (!server_valid_id(datasets[d].id)) {
             return serve_error("file name", path,
-                               "want NAME.gpt or NAME.gpt2: its NAME, 1 to 32 of a-z 0-9 - _, is the dataset id");
+                               "want NAME.gpt, NAME.gpt2, or NAME.gpsm: its NAME, 1 to 32 of a-z 0-9 - _, is the dataset id");
         }
         for (int e = 0; e < d; e++) {
             if (strcmp(datasets[e].id, datasets[d].id) == 0)
                 return serve_error("file name", path, "two files have the same dataset id");
+        }
+        if (is_man) {
+            datasets[d].manifest_path = path;
+            manifest_count++;
+        } else {
+            single_count++;
+        }
+    }
+    if (manifest_count > 0u) {
+        uint64_t need_fds = 64u + (uint64_t)SERVER_MAX_CONNECTIONS + (uint64_t)single_count +
+                            (uint64_t)manifest_count +
+                            2u * (1u + (uint64_t)MANIFEST_MAX_SEGMENTS) * (uint64_t)manifest_count;
+        struct rlimit rl;
+        if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+            rlim_t target = (rl.rlim_max != RLIM_INFINITY) ? rl.rlim_max : (rlim_t)need_fds;
+            if (target > rl.rlim_cur && (uint64_t)rl.rlim_cur < need_fds * 2u) {
+                if (target > (rlim_t)(need_fds * 2u))
+                    target = (rlim_t)(need_fds * 2u);
+                rl.rlim_cur = target;
+                (void)setrlimit(RLIMIT_NOFILE, &rl);
+            }
+            if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && (uint64_t)rl.rlim_cur < need_fds) {
+                fprintf(stderr,
+                        "gpstiles serve: RLIMIT_NOFILE (%" PRIu64 ") is too low for %zu manifest dataset(s) "
+                        "(need at least %" PRIu64 " open files; raise ulimit -n)\n",
+                        (uint64_t)rl.rlim_cur, manifest_count, need_fds);
+                return 1;
+            }
         }
     }
     struct blkcache *cache = NULL;
@@ -2096,9 +2525,13 @@ static int cmd_serve(int argc, char **argv)
         }
     }
     for (int d = 0; d < count; d++) {
+        if (datasets[d].manifest_path != NULL)
+            continue;
         if (open_gpt("serve", argv[i + d], &datasets[d].file) != 0) {
-            for (int e = 0; e < d; e++)
-                tilefile_close(&datasets[e].file);
+            for (int e = 0; e < d; e++) {
+                if (datasets[e].manifest_path == NULL)
+                    tilefile_close(&datasets[e].file);
+            }
             blkcache_free(cache);
             return 1;
         }
@@ -2114,8 +2547,10 @@ static int cmd_serve(int argc, char **argv)
         .frame_origin = frame_origin,
     };
     int rc = server_run_opts(host, (unsigned)port, (unsigned)timeout, datasets, (size_t)count, &sopts);
-    for (int d = 0; d < count; d++)
-        tilefile_close(&datasets[d].file);
+    for (int d = 0; d < count; d++) {
+        if (datasets[d].manifest_path == NULL)
+            tilefile_close(&datasets[d].file);
+    }
     blkcache_free(cache);
     return rc;
 }
@@ -2500,13 +2935,31 @@ int main(int argc, char **argv)
          "  --tmp DIR        directory for temporary sorted runs (default: beside -o)\n"
          "  --format v1|v2   output format (auto-selected as v2 when -o ends in .gpt2)\n"
          "  --time-step S    quantization step in seconds for timed .gpt2 builds (default auto)\n"
+         "  --grid A:S       align timed .gpt2 to global epoch grid (anchor A Unix sec, step S sec)\n"
+         "  --slot K         require --grid input to fall strictly inside signed slot index K\n"
          "  -o OUT           output .gpt or .gpt2 file (written atomically)\n"},
+        {"manifest", cmd_manifest,
+         MANIFEST_USAGE "\n"
+         "\nManage opt-in disjoint time-epoch segment manifests (.gpsm).\n"
+         "Subcommands:\n"
+         "  add MANIFEST.gpsm SEG.gpt2...              copy/validate segments and commit new manifest atomically\n"
+         "  drop MANIFEST.gpsm --before SEC|--slot K|--file NAME  drop matching segments (keeping >= 1)\n"
+         "  gc MANIFEST.gpsm [--dry-run]               remove unreferenced <id>.s<slot>.<fp>.gpt2 orphans\n"},
+        {"merge", cmd_merge,
+         MERGE_USAGE "\n"
+         "\nMerge .gpt2/.gpsm datasets into one .gpt2 or compact a .gpsm manifest's same-slot segments.\n"
+         "Options:\n"
+         "  --mem SIZE       memory budget, 1M..64G (default 1024M)\n"
+         "  --tmp DIR        temporary directory (default: beside -o)\n"
+         "  --compact        compact a single MANIFEST.gpsm by merging segments sharing a slot\n"
+         "  --grid A:S       emit an epoch-slot aligned .gpt2 when merging into a single file\n"
+         "  -o OUT           output .gpt2 (or .gpsm with --compact)\n"},
         {"info", cmd_info,
          INFO_USAGE "\n"
-         "\nPrint point count, byte size, geographic bounds, default start view, max pixel counts, and v2/time metadata.\n"},
+         "\nPrint point count, byte size, geographic bounds, default start view, max pixel counts, and v2/time/manifest metadata.\n"},
         {"verify", cmd_verify,
          VERIFY_USAGE "\n"
-         "\nStream-verify sort order, header stats, CRC-32 checksums, pyramid tiles, and wavelet time index.\n"},
+         "\nStream-verify sort order, header stats, CRC-32 checksums, pyramid tiles, wavelet time index, and manifests.\n"},
         {"count", cmd_count,
          COUNT_USAGE "\n"
          "\nCount points inside tile Z X Y or bounding box --bbox W,S,E,N, optionally filtered by --t0/--t1.\n"},
@@ -2518,16 +2971,17 @@ int main(int argc, char **argv)
          "\nBenchmark pure tile rendering (p50/p99/max ms) across zooms 0..24.\n"},
         {"serve", cmd_serve,
          SERVE_USAGE "\n"
-         "\nServe up to 32 .gpt/.gpt2 datasets over HTTP/1.1 with embedded map UI and REST API.\n"
+         "\nServe up to 32 .gpt/.gpt2/.gpsm datasets over HTTP/1.1 with embedded map UI and REST API.\n"
          "Options:\n"
-         "  --host IP          IPv4 address to listen on (default 127.0.0.1)\n"
-         "  --port P           TCP port, or 0 for any free port (default 8080)\n"
-         "  --timeout SEC      request timeout in seconds, 1..3600 (default 10)\n"
-         "  --cache-mib M      shared decompressed block cache MiB, 0..4096 (default 64)\n"
-         "  --access-log       emit one-line JSON access logs on stderr\n"
-         "  --cors ORIGIN      send Access-Control-Allow-Origin: ORIGIN and answer OPTIONS preflight\n"
-         "  --allow-host HOST  allow extra HTTP Host header hostname (repeatable, up to 16)\n"
-         "  --public-cache     send Cache-Control: public instead of private on versioned (?v=) tiles\n"},
+         "  --host IP                  IPv4 address to listen on (default 127.0.0.1)\n"
+         "  --port P                   TCP port, or 0 for any free port (default 8080)\n"
+         "  --timeout SEC              request timeout in seconds, 1..3600 (default 10)\n"
+         "  --cache-mib M              shared decompressed block cache MiB, 0..4096 (default 64)\n"
+         "  --access-log               emit one-line JSON access logs on stderr\n"
+         "  --cors ORIGIN              send Access-Control-Allow-Origin: ORIGIN and answer OPTIONS preflight\n"
+         "  --allow-host HOST          allow extra HTTP Host header hostname (repeatable, up to 16)\n"
+         "  --allow-frame-origin ORIG  allow embedding map UI inside an iframe from ORIG\n"
+         "  --public-cache             send Cache-Control: public instead of private on versioned (?v=) tiles\n"},
     };
     if (strcmp(argv[1], "help") == 0 || is_help_flag(argv[1])) {
         if (strcmp(argv[1], "help") == 0 && argc == 3) {

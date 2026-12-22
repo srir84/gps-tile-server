@@ -1,4 +1,4 @@
-/* fuzz_targets.h: shared entry points for the 5 libFuzzer targets and the standalone C11 corpus
+/* fuzz_targets.h: shared entry points for the 7 libFuzzer targets and the standalone C11 corpus
  * replay driver run in `make check`, `make sanitize`, and `make tsan` (DESIGN §12.9, TESTING §9). */
 #ifndef FUZZ_TARGETS_H
 #define FUZZ_TARGETS_H
@@ -12,10 +12,12 @@ int fuzz_wm_one(const uint8_t *data, size_t size);
 int fuzz_http_one(const uint8_t *data, size_t size);
 int fuzz_import_one(const uint8_t *data, size_t size);
 int fuzz_counts_one(const uint8_t *data, size_t size);
+int fuzz_manifest_one(const uint8_t *data, size_t size);
 
 uint64_t fuzz_gpt2_verified_hits(void);
 uint64_t fuzz_wm_open_hits(void);
 uint64_t fuzz_http_ok_hits(void);
 uint64_t fuzz_counts_ok_hits(void);
+uint64_t fuzz_manifest_ok_hits(void);
 
 #endif /* FUZZ_TARGETS_H */

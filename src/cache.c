@@ -444,9 +444,9 @@ struct blkcache_entry *blkcache_put(struct blkcache *c, struct blkcache_key key,
     return ret;
 }
 
-void blkcache_purge(struct blkcache *c, uint64_t dataset_id)
+static void blkcache_purge_impl(struct blkcache *c, uint64_t dataset_id, int clear_all)
 {
-    if (c == NULL || dataset_id == 0u)
+    if (c == NULL || (!clear_all && dataset_id == 0u))
         return;
     for (unsigned i = 0; i < BLKCACHE_SHARDS; i++) {
         struct cache_shard *s = &c->shards[i];
@@ -455,7 +455,7 @@ void blkcache_purge(struct blkcache *c, uint64_t dataset_id)
         size_t idx = 0u;
         while (idx < s->ring_cnt) {
             struct blkcache_entry *e = s->ring[idx];
-            if (e->key.dataset_id == dataset_id) {
+            if (clear_all || e->key.dataset_id == dataset_id) {
                 shard_unlink_locked(s, e);
                 e->hash_next = deferred_head;
                 deferred_head = e;
@@ -471,6 +471,16 @@ void blkcache_purge(struct blkcache *c, uint64_t dataset_id)
             deferred_head = next;
         }
     }
+}
+
+void blkcache_purge(struct blkcache *c, uint64_t dataset_id)
+{
+    blkcache_purge_impl(c, dataset_id, 0);
+}
+
+void blkcache_clear(struct blkcache *c)
+{
+    blkcache_purge_impl(c, 0u, 1);
 }
 
 size_t blkcache_used_bytes(const struct blkcache *c)

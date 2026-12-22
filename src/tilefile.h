@@ -73,6 +73,10 @@ enum tilefile_status tilefile_check(const unsigned char *data, size_t size, stru
 /* Opens and checks the .gpt (mmap) or .gpt2 (pure pread(), never mmap) at `path`. Only on
  * TILEFILE_OK is *tf filled and resources kept open until tilefile_close. */
 enum tilefile_status tilefile_open(const char *path, struct tilefile *tf);
+/* Opens a v2 .gpt2 from an already-open regular-file descriptor (e.g. openat(..., O_NOFOLLOW)).
+ * On TILEFILE_OK, *tf takes ownership of `fd` and records its fstat() snapshot. On error, caller still owns `fd`. */
+enum tilefile_status tilefile_open_v2_fd(int fd, uint64_t size, const struct tilefile_stat_snap *open_stat,
+                                         struct tilefile *tf);
 void tilefile_close(struct tilefile *tf);
 
 /* v2 metadata and cache helpers (return 0 / no-op for v1).
@@ -101,6 +105,8 @@ int tilefile_has_time(const struct tilefile *tf);
 const struct wm_index *tilefile_wm(const struct tilefile *tf);
 int tilefile_time_info(const struct tilefile *tf, int64_t *time_min, int64_t *time_max,
                        uint32_t *time_step, uint32_t *time_bits);
+struct gpt2_epoch_slot;
+int tilefile_epoch_slot_info(const struct tilefile *tf, struct gpt2_epoch_slot *out);
 /* Counts points of tile zoom/x/y within inclusive quantized [t0, t1] into *count_out.
  * Returns 0 on success, -1 on invalid tile/no-time/t0>t1, -2 on OOM, -3 on corrupt data, or -4 on I/O error. */
 int tilefile_count_tile_time(const struct tilefile *tf, unsigned zoom, uint32_t x, uint32_t y,

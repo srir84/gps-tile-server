@@ -35,7 +35,7 @@ function runExclusive(fn) {
 // Strict native server_valid_id() match: lowercase [a-z0-9_-]{1,32}
 function sanitizeDatasetId(filename) {
   let base = String(filename || "dataset").replace(/^.*[\\/]/, "");
-  base = base.replace(/\.(gpt2|gpt)$/i, "").toLowerCase();
+  base = base.replace(/\.(gpt2|gpsm|gpt)$/i, "").toLowerCase();
   base = base.replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
   if (!base) base = "dataset";
   if (base.length > 26) base = base.slice(0, 26);
@@ -176,7 +176,125 @@ function closeDatasetInternal(id) {
   if (!ds) return;
   datasets.delete(id);
   if (mod && ds.dsPtr) mod._gpsw_close(ds.dsPtr);
+  if (Array.isArray(ds.segHandles)) {
+    for (const sh of ds.segHandles) releaseHandle(sh);
+  }
   releaseHandle(ds.handle);
+}
+
+async function openManifestFiles(manifestFile, companionFiles) {
+  await ensureWasm();
+  const mSize = manifestFile.size;
+  if (!Number.isSafeInteger(mSize) || mSize < 512 || mSize > 65536) {
+    throw new Error("invalid .gpsm manifest file size");
+  }
+  const reader = new FileReaderSync();
+  const manBuf = new Uint8Array(reader.readAsArrayBuffer(manifestFile));
+  if (manBuf.byteLength !== mSize) throw new Error("manifest file changed during read");
+  const manPtr = mod._gpsw_alloc(manBuf.byteLength);
+  if (!manPtr) throw new Error("wasm OOM allocating manifest buffer");
+  let names = null;
+  try {
+    mod.HEAPU8.set(manBuf, manPtr);
+    if (mod._gpsw_manifest_filenames(manPtr, manBuf.byteLength) !== 0) {
+      throw new Error(lastError() || "invalid .gpsm manifest");
+    }
+    names = JSON.parse(dec.decode(readOutBytes()));
+  } finally {
+    mod._gpsw_free(manPtr);
+  }
+  if (!Array.isArray(names) || names.length === 0 || names.length > 64) {
+    throw new Error("manifest contains invalid segment list");
+  }
+  const byName = new Map();
+  const compList = companionFiles || [];
+  for (let i = 0; i < compList.length; i++) {
+    const f = compList[i];
+    if (f && f.name) byName.set(String(f.name).replace(/^.*[\\/]/, ""), { file: f, idx: i });
+  }
+  const matchedIndices = [];
+  for (const segName of names) {
+    const m = byName.get(segName);
+    if (m) matchedIndices.push(m.idx);
+  }
+  const segHandles = [];
+  const segSizes = [];
+  const manHandle = nextHandle++;
+  handles.set(manHandle, {
+    kind: "file",
+    file: manifestFile,
+    size: mSize,
+    lastModified: manifestFile.lastModified,
+    mutated: false,
+  });
+  try {
+    for (const segName of names) {
+      const m = byName.get(segName);
+      if (!m) throw new Error(`missing segment file '${segName}' for ${manifestFile.name}`);
+      const sf = m.file;
+      if (!Number.isSafeInteger(sf.size) || sf.size < 512) throw new Error(`invalid segment size for '${segName}'`);
+      const sh = nextHandle++;
+      handles.set(sh, { kind: "file", file: sf, size: sf.size, lastModified: sf.lastModified, mutated: false });
+      segHandles.push(sh);
+      segSizes.push(BigInt(sf.size));
+    }
+    const id = sanitizeDatasetId(manifestFile.name);
+    const mPtr = mod._gpsw_alloc(manBuf.byteLength);
+    const hPtr = mod._gpsw_alloc(segHandles.length * 4);
+    const sPtr = mod._gpsw_alloc(segHandles.length * 8);
+    if (!mPtr || !hPtr || !sPtr) {
+      if (mPtr) mod._gpsw_free(mPtr);
+      if (hPtr) mod._gpsw_free(hPtr);
+      if (sPtr) mod._gpsw_free(sPtr);
+      throw new Error("wasm OOM opening manifest");
+    }
+    let dsPtr = 0;
+    try {
+      mod.HEAPU8.set(manBuf, mPtr);
+      const dvH = new DataView(mod.HEAPU8.buffer, hPtr, segHandles.length * 4);
+      const dvS = new DataView(mod.HEAPU8.buffer, sPtr, segHandles.length * 8);
+      for (let i = 0; i < segHandles.length; i++) {
+        dvH.setInt32(i * 4, segHandles[i], true);
+        dvS.setBigUint64(i * 8, segSizes[i], true);
+      }
+      dsPtr = withCString(id, (idPtr) =>
+        mod._gpsw_open_manifest(mPtr, manBuf.byteLength, hPtr, sPtr, segHandles.length, idPtr)
+      );
+      if (!dsPtr) throw new Error(lastError() || "failed to open manifest");
+      if (mod._gpsw_info_json(dsPtr) !== 0) throw new Error(lastError() || "failed to serialize manifest metadata");
+      const infoObj = JSON.parse(dec.decode(readOutBytes()));
+      closeDatasetInternal(id);
+      const entry = {
+        id,
+        filename: manifestFile.name,
+        handle: manHandle,
+        segHandles,
+        consumedSegNames: names,
+        consumedSegIndices: matchedIndices,
+        dsPtr,
+        persisted: false,
+        opfsName: null,
+        infoObj,
+        vTag: infoObj.v || "",
+      };
+      datasets.set(id, entry);
+      return entry;
+    } catch (err) {
+      if (dsPtr) {
+        try { mod._gpsw_close(dsPtr); } catch {}
+      }
+      throw err;
+    } finally {
+      mod._gpsw_free(mPtr);
+      mod._gpsw_free(hPtr);
+      mod._gpsw_free(sPtr);
+    }
+  } catch (err) {
+    releaseHandle(manHandle);
+    for (const sh of segHandles) releaseHandle(sh);
+    if (err && typeof err === "object") err.consumedIndices = matchedIndices;
+    throw err;
+  }
 }
 
 function openHandleAsDataset(handle, size, id, filename, persisted, opfsName, publish = true) {
@@ -489,32 +607,41 @@ function formatServerTiming(durMs) {
 function probeHandleAlive(ds) {
   if (!ds || !mod) return false;
   if (mod._gpsw_is_bad(ds.dsPtr)) return false;
-  const h = handles.get(ds.handle);
-  if (!h || h.mutated) {
+  const list = Array.isArray(ds.segHandles)
+    ? (ds.handle >= 0 ? [ds.handle, ...ds.segHandles] : ds.segHandles)
+    : [ds.handle];
+  if (list.length === 0) {
     mod._gpsw_latch_mutated(ds.dsPtr);
     return false;
   }
-  if (h.kind === "file") {
-    try {
-      if (h.file.size !== h.size || (h.lastModified !== undefined && h.file.lastModified !== h.lastModified)) {
-        h.mutated = true;
-        mod._gpsw_latch_mutated(ds.dsPtr);
-        return false;
-      }
-      if (h.size > 0) {
-        const probeLen = Math.min(1, h.size);
-        const reader = new FileReaderSync();
-        const buf = reader.readAsArrayBuffer(h.file.slice(0, probeLen));
-        if (buf.byteLength !== probeLen) {
+  for (const hid of list) {
+    const h = handles.get(hid);
+    if (!h || h.mutated) {
+      mod._gpsw_latch_mutated(ds.dsPtr);
+      return false;
+    }
+    if (h.kind === "file") {
+      try {
+        if (h.file.size !== h.size || (h.lastModified !== undefined && h.file.lastModified !== h.lastModified)) {
           h.mutated = true;
           mod._gpsw_latch_mutated(ds.dsPtr);
           return false;
         }
+        if (h.size > 0) {
+          const probeLen = Math.min(1, h.size);
+          const reader = new FileReaderSync();
+          const buf = reader.readAsArrayBuffer(h.file.slice(0, probeLen));
+          if (buf.byteLength !== probeLen) {
+            h.mutated = true;
+            mod._gpsw_latch_mutated(ds.dsPtr);
+            return false;
+          }
+        }
+      } catch (_err) {
+        h.mutated = true;
+        mod._gpsw_latch_mutated(ds.dsPtr);
+        return false;
       }
-    } catch (_err) {
-      h.mutated = true;
-      mod._gpsw_latch_mutated(ds.dsPtr);
-      return false;
     }
   }
   return true;
@@ -575,6 +702,7 @@ function handleHttp(req) {
     if (search) return textResp(400, "datasets does not take query parameters");
     const items = [];
     for (const d of datasets.values()) {
+      if (!probeHandleAlive(d)) return textResp(500, "mutated or corrupt dataset");
       if (mod._gpsw_info_json(d.dsPtr) === 0) items.push(dec.decode(readOutBytes()));
     }
     const body = `{"datasets":[${items.join(",")}]}\n`;
@@ -599,6 +727,7 @@ function handleHttp(req) {
 
     if (sub === "") {
       if (search) return textResp(400, "dataset info does not take query parameters");
+      if (!probeHandleAlive(ds)) return textResp(500, "mutated or corrupt dataset");
       if (mod._gpsw_info_json(ds.dsPtr) !== 0) return textResp(500, lastError());
       const body = dec.decode(readOutBytes()) + "\n";
       return { status: 200, headers: { "Content-Type": "application/json", "Cache-Control": "no-cache" }, body: enc.encode(body).buffer };
@@ -861,6 +990,19 @@ self.onmessage = async (ev) => {
       self.postMessage(Object.assign({ id: msg.id, ok: true }, out));
       return;
     }
+    if (msg.type === "open-manifest") {
+      const out = await runExclusive(async () => {
+        const entry = await openManifestFiles(msg.manifestFile, msg.segmentFiles);
+        return {
+          dataset: summarizeDataset(entry),
+          consumed: entry.consumedSegNames || [],
+          consumedIndices: entry.consumedSegIndices || [],
+          datasets: listSummaries(),
+        };
+      });
+      self.postMessage(Object.assign({ id: msg.id, ok: true }, out));
+      return;
+    }
     if (msg.type === "open-file") {
       const out = await runExclusive(async () => {
         const entry = await openFile(msg.file, Boolean(msg.keep), (done, total) => {
@@ -884,6 +1026,11 @@ self.onmessage = async (ev) => {
       return;
     }
   } catch (err) {
-    self.postMessage({ id: msg.id, ok: false, error: err && err.message ? err.message : String(err) });
+    self.postMessage({
+      id: msg.id,
+      ok: false,
+      error: err && err.message ? err.message : String(err),
+      consumedIndices: err && Array.isArray(err.consumedIndices) ? err.consumedIndices : [],
+    });
   }
 };

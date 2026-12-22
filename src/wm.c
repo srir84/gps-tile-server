@@ -1552,21 +1552,23 @@ enum tilefile_status wm_open(int fd, const unsigned char *buf, uint64_t file_siz
         }
     }
 
-    /* Verify no stored value exceeds the declared max_bucket (prevents contradictory counts when
-     * max_bucket < 2^wm_bits - 1 and full-range [0, max_bucket] takes the unfiltered shortcut). */
+    /* When max_bucket < domain_max (2^wm_bits - 1), verify declared max_bucket is occupied and no
+     * stored value exceeds max_bucket (guards the unfiltered shortcut while keeping full-domain lazy). */
     uint32_t domain_max = (UINT32_C(1) << hdr_wm_bits) - 1u;
-    if (max_bucket < domain_max) {
+    if (n > 0u && max_bucket < domain_max) {
         struct wm_cursor *vc = wm_cursor_new(wm);
         if (vc == NULL) {
             wm_close(wm);
             return TILEFILE_NO_MEMORY;
         }
-        uint64_t above = 0;
-        int rc = wm_range_count(vc, 0u, n, max_bucket + 1u, domain_max, &above);
+        uint64_t at_max = 0u, above = 0u;
+        int rc = wm_range_count(vc, 0u, n, max_bucket, max_bucket, &at_max);
+        if (rc == 0)
+            rc = wm_range_count(vc, 0u, n, max_bucket + 1u, domain_max, &above);
         enum wm_err we = wm_cursor_error(vc);
         int werr = wm_cursor_errno(vc);
         wm_cursor_free(vc);
-        if (rc != 0 || above != 0u) {
+        if (rc != 0 || at_max == 0u || above != 0u) {
             wm_close(wm);
             if (rc != 0 && we == WM_E_NOMEM)
                 return TILEFILE_NO_MEMORY;

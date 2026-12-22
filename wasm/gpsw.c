@@ -18,6 +18,7 @@
 #include "countswire.h"
 #include "geo.h"
 #include "gpt2.h"
+#include "manifest.h"
 #include "render.h"
 #include "sys.h"
 #include "tilefile.h"
@@ -40,6 +41,7 @@
 
 struct gpsw_ds {
     struct tilefile tf;
+    struct manifest *man;
     unsigned char *v1_buf;
     char id[65];
     uint64_t fp1;
@@ -503,7 +505,7 @@ static int csv_emit_plain(uint32_t x, uint32_t y, void *context)
     return csv_append_bytes(c->out, row, (size_t)n);
 }
 
-static int csv_emit_timed(uint32_t x, uint32_t y, uint16_t bkt, void *context)
+static int csv_emit_ts(uint32_t x, uint32_t y, int64_t ts, void *context)
 {
     struct csv_ctx *c = context;
     const struct area_box *b = c->box;
@@ -518,13 +520,25 @@ static int csv_emit_timed(uint32_t x, uint32_t y, uint16_t bkt, void *context)
         return 1;
     n += 1 + m;
     row[n++] = ',';
-    int64_t ts = c->t_epoch + (int64_t)bkt * (int64_t)c->t_step;
     int tn = format_utc_sec(ts, row + n, sizeof row - (size_t)n - 1u);
     if (tn <= 0 || (size_t)(n + tn + 1) >= sizeof row)
         return 1;
     n += tn;
     row[n++] = '\n';
     return csv_append_bytes(c->out, row, (size_t)n);
+}
+
+static int csv_emit_timed(uint32_t x, uint32_t y, uint16_t bkt, void *context)
+{
+    struct csv_ctx *c = context;
+    int64_t ts = c->t_epoch + (int64_t)bkt * (int64_t)c->t_step;
+    return csv_emit_ts(x, y, ts, context);
+}
+
+static int csv_emit_man_plain(uint32_t x, uint32_t y, int64_t ts, void *context)
+{
+    (void)ts;
+    return csv_emit_plain(x, y, context);
 }
 
 /* ---- Exported WASM API ---- */
@@ -660,11 +674,66 @@ struct gpsw_ds *gpsw_open(int handle, uint64_t size, const char *id, int kind)
     return ds;
 }
 
+int gpsw_manifest_filenames(const unsigned char *man_buf, uint32_t man_len)
+{
+    clear_out();
+    struct manifest_wire w;
+    char err[192];
+    if (manifest_parse_buf(man_buf, (size_t)man_len, &w, err, sizeof err) != 0) {
+        set_err("%s", err[0] != '\0' ? err : "invalid .gpsm manifest");
+        return GPSW_E_CORRUPT;
+    }
+    struct text t = {0};
+    text_add(&t, "[");
+    for (uint32_t i = 0u; i < w.seg_count; i++)
+        text_add(&t, "%s\"%s\"", i > 0u ? "," : "", w.entries[i].filename);
+    text_add(&t, "]");
+    return commit_text(&t);
+}
+
+struct gpsw_ds *gpsw_open_manifest(const unsigned char *man_buf, uint32_t man_len, const int *seg_handles,
+                                   const uint64_t *seg_sizes, uint32_t seg_count, const char *id)
+{
+    clear_out();
+    tilefile_clear_error();
+    if (!valid_id(id) || man_buf == NULL || seg_handles == NULL || seg_sizes == NULL || seg_count == 0u ||
+        seg_count > MANIFEST_MAX_SEGMENTS) {
+        set_err("invalid manifest open arguments");
+        return NULL;
+    }
+    if (ensure_render_fp() != 0) {
+        set_err("out of memory computing render fingerprint");
+        return NULL;
+    }
+    struct manifest *man = NULL;
+    char err[192] = "";
+    if (manifest_open_handles(man_buf, (size_t)man_len, seg_handles, seg_sizes, seg_count, NULL, &man, err,
+                              sizeof err) != 0) {
+        set_err("%s", err[0] != '\0' ? err : "failed to open manifest");
+        return NULL;
+    }
+    struct gpsw_ds *ds = calloc(1, sizeof *ds);
+    if (ds == NULL) {
+        manifest_close(man);
+        set_err("out of memory");
+        return NULL;
+    }
+    snprintf(ds->id, sizeof ds->id, "%s", id);
+    ds->man = man;
+    ds->fp1 = man->fp1;
+    ds->fp2 = man->fp2;
+    compute_vtag(ds->fp1, ds->fp2, ds->v_tag);
+    return ds;
+}
+
 void gpsw_close(struct gpsw_ds *ds)
 {
     if (ds == NULL)
         return;
-    tilefile_close(&ds->tf);
+    if (ds->man != NULL)
+        manifest_close(ds->man);
+    else
+        tilefile_close(&ds->tf);
     free(ds->v1_buf);
     free(ds);
 }
@@ -757,7 +826,8 @@ int gpsw_info_json(const struct gpsw_ds *ds)
         set_err("null dataset handle");
         return GPSW_E_BAD_ARG;
     }
-    const struct build_header *h = &ds->tf.header;
+    const struct build_header *h = ds->man != NULL ? &ds->man->header : &ds->tf.header;
+    int is_v2 = (ds->man != NULL || ds->tf.format == TILEFILE_FORMAT_V2);
     struct text t = {0};
     text_add(&t, "{\"id\":\"%s\",\"points\":%" PRIu64 ",", ds->id, h->count);
     add_box(&t, "bounds", h->count, h->min_x, h->min_y, h->max_x, h->max_y);
@@ -766,16 +836,33 @@ int gpsw_info_json(const struct gpsw_ds *ds)
     text_add(&t, ",\"max_zoom\":%d,\"max_pixel\":[", GEO_MAX_ZOOM);
     for (unsigned z = 0u; z <= GEO_MAX_ZOOM; z++)
         text_add(&t, "%" PRIu64 "%s", h->max_pixel_count[z], z < GEO_MAX_ZOOM ? "," : "]");
-    text_add(&t, ",\"format\":%d", ds->tf.format == TILEFILE_FORMAT_V2 ? 2 : 1);
+    text_add(&t, ",\"format\":%d", is_v2 ? 2 : 1);
     if (ds->v_tag[0] != '\0')
         text_add(&t, ",\"v\":\"%s\"", ds->v_tag);
     int64_t tmin = 0, tmax = 0;
     uint32_t tstep = 0u, tbits = 0u;
-    if (tilefile_time_info(&ds->tf, &tmin, &tmax, &tstep, &tbits) == 0) {
+    int has_t = ds->man != NULL ? (manifest_time_info(ds->man, &tmin, &tmax, &tstep, &tbits) == 0)
+                                : (tilefile_time_info(&ds->tf, &tmin, &tmax, &tstep, &tbits) == 0);
+    if (has_t && ds->man == NULL) {
+        struct gpt2_epoch_slot es;
+        if (tilefile_epoch_slot_info(&ds->tf, &es))
+            tmin = es.t_data_min_q;
+    }
+    if (has_t) {
         text_add(&t, ",\"time\":{\"min\":%" PRId64 ",\"max\":%" PRId64 ",\"step\":%" PRIu32 ",\"bits\":%" PRIu32 "}",
                  tmin, tmax, tstep, tbits);
     }
-    if (ds->tf.format == TILEFILE_FORMAT_V2) {
+    if (ds->man != NULL) {
+        uint64_t sbs = 0u, pyrs = 0u;
+        for (uint32_t i = 0u; i < ds->man->seg_count; i++) {
+            sbs += tilefile_superblocks(&ds->man->segs[i].tf);
+            pyrs += tilefile_pyramid_tiles(&ds->man->segs[i].tf);
+        }
+        text_add(&t,
+                 ",\"storage\":{\"bytes\":%" PRIu64 ",\"superblocks\":%" PRIu64 ",\"pyramid_tiles\":%" PRIu64
+                 ",\"segments\":%" PRIu32 ",\"generation\":%" PRIu64 "}",
+                 ds->man->total_bytes, sbs, pyrs, ds->man->seg_count, ds->man->generation);
+    } else if (ds->tf.format == TILEFILE_FORMAT_V2) {
         text_add(&t, ",\"storage\":{\"bytes\":%" PRIu64 ",\"superblocks\":%" PRIu64 ",\"pyramid_tiles\":%" PRIu64 "}",
                  ds->tf.size, tilefile_superblocks(&ds->tf), tilefile_pyramid_tiles(&ds->tf));
     }
@@ -793,7 +880,8 @@ int gpsw_tilejson(const struct gpsw_ds *ds, const char *scheme, const char *host
         set_err("invalid scheme or host");
         return GPSW_E_BAD_ARG;
     }
-    const struct build_header *h = &ds->tf.header;
+    const struct build_header *h = ds->man != NULL ? &ds->man->header : &ds->tf.header;
+    int is_v2 = (ds->man != NULL || ds->tf.format == TILEFILE_FORMAT_V2);
     int has_v = (ds->v_tag[0] != '\0');
     struct text t = {0};
     text_add(&t, "{\"tilejson\":\"3.0.0\",\"name\":\"%s\",\"scheme\":\"xyz\",\"tiles\":[\"%s://%s/tiles/%s/{z}/{x}/{y}.png",
@@ -828,7 +916,7 @@ int gpsw_tilejson(const struct gpsw_ds *ds, const char *scheme, const char *host
         }
         text_add(&t, ",\"center\":[%.6f,%.6f,%u]", geo_lon(cx), geo_lat(cy), cz);
     }
-    text_add(&t, ",\"gpstiles\":{\"format\":%d", ds->tf.format == TILEFILE_FORMAT_V2 ? 2 : 1);
+    text_add(&t, ",\"gpstiles\":{\"format\":%d", is_v2 ? 2 : 1);
     if (has_v)
         text_add(&t, ",\"v\":\"%s\"", ds->v_tag);
     text_add(&t, ",\"counts\":\"%s://%s/tiles/%s/{z}/{x}/{y}.counts", scheme, host, ds->id);
@@ -839,7 +927,14 @@ int gpsw_tilejson(const struct gpsw_ds *ds, const char *scheme, const char *host
         text_add(&t, "%" PRIu64 "%s", h->max_pixel_count[z], z < GEO_MAX_ZOOM ? "," : "]");
     int64_t tmin = 0, tmax = 0;
     uint32_t tstep = 0u, tbits = 0u;
-    if (tilefile_time_info(&ds->tf, &tmin, &tmax, &tstep, &tbits) == 0) {
+    int has_t = ds->man != NULL ? (manifest_time_info(ds->man, &tmin, &tmax, &tstep, &tbits) == 0)
+                                : (tilefile_time_info(&ds->tf, &tmin, &tmax, &tstep, &tbits) == 0);
+    if (has_t && ds->man == NULL) {
+        struct gpt2_epoch_slot es;
+        if (tilefile_epoch_slot_info(&ds->tf, &es))
+            tmin = es.t_data_min_q;
+    }
+    if (has_t) {
         text_add(&t, ",\"time\":{\"min\":%" PRId64 ",\"max\":%" PRId64 ",\"step\":%" PRIu32 ",\"bits\":%" PRIu32 "}",
                  tmin, tmax, tstep, tbits);
     }
@@ -864,7 +959,7 @@ int gpsw_tile_png(struct gpsw_ds *ds, unsigned z, uint32_t x, uint32_t y, int ha
         set_err("t0b and t1b require t0 and t1");
         return GPSW_E_BAD_ARG;
     }
-    if ((has_time || has_diff) && !tilefile_has_time(&ds->tf)) {
+    if ((has_time || has_diff) && ds->man == NULL && !tilefile_has_time(&ds->tf)) {
         set_err("dataset has no time index");
         return GPSW_E_BAD_ARG;
     }
@@ -888,14 +983,19 @@ int gpsw_tile_png(struct gpsw_ds *ds, unsigned z, uint32_t x, uint32_t y, int ha
             return GPSW_E_NOMEM;
         }
         uint64_t pts_a = 0u, pts_b = 0u;
-        int rca = tilefile_tile_counts_time(&ds->tf, z, x, y, t0, t1, counts_a, &pts_a);
-        int rcb = rca == 0 ? tilefile_tile_counts_time(&ds->tf, z, x, y, t0b, t1b, counts_b, &pts_b) : rca;
+        int rca = ds->man != NULL ? manifest_tile_counts_time(ds->man, z, x, y, t0, t1, counts_a, &pts_a)
+                                  : tilefile_tile_counts_time(&ds->tf, z, x, y, t0, t1, counts_a, &pts_a);
+        int rcb = rca != 0          ? rca
+                  : ds->man != NULL ? manifest_tile_counts_time(ds->man, z, x, y, t0b, t1b, counts_b, &pts_b)
+                                    : tilefile_tile_counts_time(&ds->tf, z, x, y, t0b, t1b, counts_b, &pts_b);
         if (rca != 0 || rcb != 0) {
             free(counts_b);
             tilefile_counts_release(counts_a, owned_a);
             return latch_tilefile_rc(ds, rca != 0 ? rca : rcb);
         }
-        uint64_t scale = max_override > 0u ? max_override : ds->tf.header.max_pixel_count[z];
+        uint64_t scale = max_override > 0u ? max_override
+                         : ds->man != NULL ? ds->man->header.max_pixel_count[z]
+                                           : ds->tf.header.max_pixel_count[z];
         unsigned char *png = NULL;
         size_t sz = 0u;
         int prc = area_render_diff_png(counts_a, counts_b, scale, &png, &sz);
@@ -917,8 +1017,28 @@ int gpsw_tile_png(struct gpsw_ds *ds, unsigned z, uint32_t x, uint32_t y, int ha
     unsigned char *png = NULL;
     size_t sz = 0u;
     uint64_t points = 0u;
-    int rrc = has_time ? render_tile_time_max(&ds->tf, z, x, y, t0, t1, max_override, &png, &sz, &points)
+    int rrc = RENDER_OK;
+    if (ds->man != NULL) {
+        int owned = 0;
+        uint64_t *counts = tilefile_counts_acquire(&owned);
+        if (counts == NULL) {
+            set_err("out of memory");
+            return GPSW_E_NOMEM;
+        }
+        int crc = has_time ? manifest_tile_counts_time(ds->man, z, x, y, t0, t1, counts, &points)
+                           : manifest_tile_counts(ds->man, z, x, y, counts, &points);
+        if (crc != 0) {
+            tilefile_counts_release(counts, owned);
+            return latch_tilefile_rc(ds, crc);
+        }
+        uint64_t scale = max_override > 0u ? max_override : ds->man->header.max_pixel_count[z];
+        if (render_png(counts, scale, &png, &sz) != 0)
+            rrc = RENDER_NO_MEMORY;
+        tilefile_counts_release(counts, owned);
+    } else {
+        rrc = has_time ? render_tile_time_max(&ds->tf, z, x, y, t0, t1, max_override, &png, &sz, &points)
                        : render_tile_max(&ds->tf, z, x, y, max_override, &png, &sz, &points);
+    }
     if (rrc != RENDER_OK) {
         free(png);
         if (rrc == RENDER_BAD_TILE) {
@@ -950,7 +1070,7 @@ int gpsw_tile_counts(struct gpsw_ds *ds, unsigned z, uint32_t x, uint32_t y, int
         set_err("no such tile");
         return GPSW_E_BAD_TILE;
     }
-    if (has_time && !tilefile_has_time(&ds->tf)) {
+    if (has_time && ds->man == NULL && !tilefile_has_time(&ds->tf)) {
         set_err("dataset has no time index");
         return GPSW_E_BAD_ARG;
     }
@@ -966,7 +1086,10 @@ int gpsw_tile_counts(struct gpsw_ds *ds, unsigned z, uint32_t x, uint32_t y, int
     }
     uint64_t points = 0u;
     int crc = 0;
-    if (has_time) {
+    if (ds->man != NULL) {
+        crc = has_time ? manifest_tile_counts_time(ds->man, z, x, y, t0, t1, counts, &points)
+                       : manifest_tile_counts(ds->man, z, x, y, counts, &points);
+    } else if (has_time) {
         crc = tilefile_tile_counts_time(&ds->tf, z, x, y, t0, t1, counts, &points);
     } else if (ds->tf.format == TILEFILE_FORMAT_V2) {
         crc = tilefile_tile_counts_v2(&ds->tf, z, x, y, counts, &points);
@@ -999,7 +1122,7 @@ int gpsw_tile_etag(const struct gpsw_ds *ds, unsigned fmt, unsigned z, uint32_t 
     int hrc = check_healthy(ds);
     if (hrc != GPSW_OK)
         return hrc;
-    if (ds->tf.format != TILEFILE_FORMAT_V2)
+    if (ds->man == NULL && ds->tf.format != TILEFILE_FORMAT_V2)
         return GPSW_E_BAD_ARG;
     char etag[GPSW_ETAG_SIZE];
     compute_tile_etag(ds, fmt, z, x, y, has_time, t0, t1, has_max, max_scale, etag);
@@ -1016,8 +1139,8 @@ int gpsw_count(struct gpsw_ds *ds, const char *bbox_str, int has_time, int64_t t
     int hrc = check_healthy(ds);
     if (hrc != GPSW_OK)
         return hrc;
-    if (has_time && (!tilefile_has_time(&ds->tf) || t0 > t1)) {
-        set_err(!tilefile_has_time(&ds->tf) ? "dataset has no time index" : "t0 must be <= t1");
+    if (has_time && ((ds->man == NULL && !tilefile_has_time(&ds->tf)) || t0 > t1)) {
+        set_err((ds->man == NULL && !tilefile_has_time(&ds->tf)) ? "dataset has no time index" : "t0 must be <= t1");
         return GPSW_E_BAD_ARG;
     }
     struct area_box box;
@@ -1027,8 +1150,9 @@ int gpsw_count(struct gpsw_ds *ds, const char *bbox_str, int has_time, int64_t t
         return GPSW_E_BAD_ARG;
     }
     uint64_t found = 0u;
-    int arc = has_time ? area_count_checked_time(&ds->tf, &box, t0, t1, &found, NULL)
-                       : area_count_checked(&ds->tf, &box, &found, NULL);
+    int arc = ds->man != NULL ? manifest_area_count(ds->man, &box, has_time, t0, t1, &found)
+              : has_time      ? area_count_checked_time(&ds->tf, &box, t0, t1, &found, NULL)
+                              : area_count_checked(&ds->tf, &box, &found, NULL);
     if (arc != AREA_OK)
         return latch_area_rc(ds, arc);
     struct text t = {0};
@@ -1045,7 +1169,7 @@ int gpsw_histogram(struct gpsw_ds *ds, const char *bbox_str, uint32_t bins)
     int hrc = check_healthy(ds);
     if (hrc != GPSW_OK)
         return hrc;
-    if (!tilefile_has_time(&ds->tf)) {
+    if (ds->man == NULL && !tilefile_has_time(&ds->tf)) {
         set_err("dataset has no time index");
         return GPSW_E_BAD_ARG;
     }
@@ -1060,14 +1184,15 @@ int gpsw_histogram(struct gpsw_ds *ds, const char *bbox_str, uint32_t bins)
         return GPSW_E_BAD_ARG;
     }
     struct area_histogram hist;
-    int arc = area_histogram_checked(&ds->tf, &box, bins, &hist, NULL);
+    int arc = ds->man != NULL ? manifest_area_histogram(ds->man, &box, bins, &hist)
+                              : area_histogram_checked(&ds->tf, &box, bins, &hist, NULL);
     if (arc != AREA_OK)
         return latch_area_rc(ds, arc);
     struct text t = {0};
     text_add(&t,
              "{\"id\":\"%s\",\"requested_bins\":%" PRIu32 ",\"bins\":%" PRIu32 ",\"active_bins\":%" PRIu32
-             ",\"t_epoch\":%" PRId64 ",\"t_step\":%" PRIu32 ",\"t_max\":%" PRId64 ",\"max_bucket\":%" PRIu32
-             ",\"bin_buckets\":%" PRIu32 ",\"bin_seconds\":%" PRIu64 ",\"total\":%" PRIu64 ",\"counts\":[",
+             ",\"t_epoch\":%" PRId64 ",\"t_step\":%" PRIu32 ",\"t_max\":%" PRId64 ",\"max_bucket\":%" PRIu64
+             ",\"bin_buckets\":%" PRIu64 ",\"bin_seconds\":%" PRIu64 ",\"total\":%" PRIu64 ",\"counts\":[",
              ds->id, hist.requested_bins, hist.bins, hist.active_bins, hist.t_epoch, hist.t_step, hist.t_max,
              hist.max_bucket, hist.bin_buckets, hist.bin_seconds, hist.total);
     for (uint32_t j = 0u; j < hist.bins; j++)
@@ -1094,7 +1219,7 @@ int gpsw_hotspots(struct gpsw_ds *ds, const char *bbox_str, int has_time, int64_
         set_err("t0b and t1b require t0 and t1");
         return GPSW_E_BAD_ARG;
     }
-    if ((has_time || has_diff) && !tilefile_has_time(&ds->tf)) {
+    if ((has_time || has_diff) && ds->man == NULL && !tilefile_has_time(&ds->tf)) {
         set_err("dataset has no time index");
         return GPSW_E_BAD_ARG;
     }
@@ -1118,7 +1243,9 @@ int gpsw_hotspots(struct gpsw_ds *ds, const char *bbox_str, int has_time, int64_
         }
     }
     struct area_hotspots_result res;
-    int arc = area_hotspots_checked(&ds->tf, &box, has_time, t0, t1, has_diff, t0b, t1b, max_k, &res);
+    int arc = ds->man != NULL
+                  ? manifest_area_hotspots(ds->man, &box, has_time, t0, t1, has_diff, t0b, t1b, max_k, &res)
+                  : area_hotspots_checked(&ds->tf, &box, has_time, t0, t1, has_diff, t0b, t1b, max_k, &res);
     if (arc != AREA_OK)
         return latch_area_rc(ds, arc);
     struct text t = {0};
@@ -1179,7 +1306,7 @@ int gpsw_export_csv(struct gpsw_ds *ds, const char *bbox_str, int has_time, int6
         set_err("limit must be between 1 and 1000000");
         return GPSW_E_BAD_ARG;
     }
-    if ((has_time || include_time) && !tilefile_has_time(&ds->tf)) {
+    if ((has_time || include_time) && ds->man == NULL && !tilefile_has_time(&ds->tf)) {
         set_err("dataset has no time index");
         return GPSW_E_BAD_ARG;
     }
@@ -1194,15 +1321,16 @@ int gpsw_export_csv(struct gpsw_ds *ds, const char *bbox_str, int has_time, int6
         return GPSW_E_BAD_ARG;
     }
     uint64_t total = 0u;
-    int arc = has_time ? area_count_checked_time(&ds->tf, &box, t0, t1, &total, NULL)
-                       : area_count_checked(&ds->tf, &box, &total, NULL);
+    int arc = ds->man != NULL ? manifest_area_count(ds->man, &box, has_time, t0, t1, &total)
+              : has_time      ? area_count_checked_time(&ds->tf, &box, t0, t1, &total, NULL)
+                              : area_count_checked(&ds->tf, &box, &total, NULL);
     if (arc != AREA_OK)
         return latch_area_rc(ds, arc);
     uint64_t rows = total < (uint64_t)limit ? total : (uint64_t)limit;
 
     int64_t t_epoch = 0;
     uint32_t t_step = 0u;
-    if (include_time && tilefile_time_info(&ds->tf, &t_epoch, NULL, &t_step, NULL) != 0) {
+    if (include_time && ds->man == NULL && tilefile_time_info(&ds->tf, &t_epoch, NULL, &t_step, NULL) != 0) {
         ds->corrupt = 1;
         set_err("missing time metadata");
         return GPSW_E_CORRUPT;
@@ -1216,15 +1344,19 @@ int gpsw_export_csv(struct gpsw_ds *ds, const char *bbox_str, int has_time, int6
             set_err("out of memory");
             return GPSW_E_NOMEM;
         }
-        st = area_points_checked_time_bkt(&ds->tf, &box, has_time, t0, t1, rows, csv_emit_timed, &ctx, NULL);
+        st = ds->man != NULL
+                 ? manifest_area_points_export(ds->man, &box, has_time, t0, t1, rows, csv_emit_ts, &ctx, NULL)
+                 : area_points_checked_time_bkt(&ds->tf, &box, has_time, t0, t1, rows, csv_emit_timed, &ctx, NULL);
     } else {
         if (csv_append_bytes(&t, "lon,lat\n", 8u) != 0) {
             free(t.data);
             set_err("out of memory");
             return GPSW_E_NOMEM;
         }
-        st = has_time ? area_points_checked_time(&ds->tf, &box, t0, t1, rows, csv_emit_plain, &ctx, NULL)
-                      : area_points_checked(&ds->tf, &box, rows, csv_emit_plain, &ctx, NULL);
+        st = ds->man != NULL
+                 ? manifest_area_points_export(ds->man, &box, has_time, t0, t1, rows, csv_emit_man_plain, &ctx, NULL)
+             : has_time ? area_points_checked_time(&ds->tf, &box, t0, t1, rows, csv_emit_plain, &ctx, NULL)
+                        : area_points_checked(&ds->tf, &box, rows, csv_emit_plain, &ctx, NULL);
     }
     if (st < 0) {
         free(t.data);

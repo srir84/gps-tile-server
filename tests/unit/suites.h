@@ -36,5 +36,7 @@ extern const struct check_case format_golden_cases[];
 extern const size_t format_golden_cases_count;
 extern const struct check_case countswire_cases[];
 extern const size_t countswire_cases_count;
+extern const struct check_case manifest_cases[];
+extern const size_t manifest_cases_count;
 
 #endif

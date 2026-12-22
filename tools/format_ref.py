@@ -19,8 +19,9 @@ GPT_V1_MAGIC = b"GPSTILE\x00"
 GPT2_MAGIC = b"GPSTILE2"
 WM_MAGIC = b"GPSTWM1\x00"
 COUNTS_MAGIC = b"GPSCNT1\x00"
+MANIFEST_MAGIC = b"GPSMAN1\x00"
 
-VALID_KINDS = ("auto", "pts", "pts_timed", "pts_untimed", "gpt", "gpt2", "counts")
+VALID_KINDS = ("auto", "pts", "pts_timed", "pts_untimed", "gpt", "gpt2", "counts", "manifest")
 
 
 class FormatError(ValueError):
@@ -350,7 +351,15 @@ def _wm_rank1(lv_lines, pos: int) -> int:
     return r
 
 
-def decode_wm(section: bytes, n: int, hdr_t_epoch: int, hdr_t_step: int, hdr_wm_bits: int, hdr_wm_crc32: int) -> dict:
+def decode_wm(
+    section: bytes,
+    n: int,
+    hdr_t_epoch: int,
+    hdr_t_step: int,
+    hdr_wm_bits: int,
+    hdr_wm_crc32: int,
+    min_bucket: int = 0,
+) -> dict:
     if len(section) < 192:
         raise FormatError("WM section shorter than 192 bytes")
     if section[:8] != WM_MAGIC:
@@ -398,6 +407,8 @@ def decode_wm(section: bytes, n: int, hdr_t_epoch: int, hdr_t_step: int, hdr_wm_
     chunk_crcs = struct.unpack_from(f"<{hdr_wm_bits * cpl}I", section, crcs_off)
     chunk_ones = struct.unpack_from(f"<{hdr_wm_bits * cpl}H", section, ones_off)
 
+    if min_bucket > max_bucket:
+        raise FormatError(f"WM min_bucket={min_bucket} exceeds max_bucket={max_bucket}")
     levels = []
     a0, b0 = 0, n
     am, bm = 0, n
@@ -448,11 +459,18 @@ def decode_wm(section: bytes, n: int, hdr_t_epoch: int, hdr_t_step: int, hdr_wm_
         if running_ones != n - zeros[lv]:
             raise FormatError(f"WM total ones mismatch at level={lv}")
 
-        # Exact bucket-domain & endpoint-presence check matching src/verify.c:1207-1236 (O(1) per level).
+        # Exact bucket-domain & endpoint-presence check matching src/verify.c (O(1) per level).
         r1_a0 = _wm_rank1(lv_lines, a0)
         r1_b0 = _wm_rank1(lv_lines, b0)
-        a0 -= r1_a0
-        b0 -= r1_b0
+        bit_0 = (min_bucket >> (hdr_wm_bits - 1 - lv)) & 1
+        if bit_0 == 0:
+            a0 -= r1_a0
+            b0 -= r1_b0
+        else:
+            if (b0 - a0) != (r1_b0 - r1_a0):
+                raise FormatError(f"WM contains bucket strictly below min_bucket={min_bucket} at level={lv}")
+            a0 = zeros[lv] + r1_a0
+            b0 = zeros[lv] + r1_b0
 
         r1_am = _wm_rank1(lv_lines, am)
         r1_bm = _wm_rank1(lv_lines, bm)
@@ -468,7 +486,7 @@ def decode_wm(section: bytes, n: int, hdr_t_epoch: int, hdr_t_step: int, hdr_wm_
         levels.append(lv_lines)
 
     if b0 <= a0:
-        raise FormatError("WM has 0 points in bucket 0 (contradicts t_min)")
+        raise FormatError(f"WM has 0 points in min_bucket={min_bucket} (contradicts t_min/t_data_min)")
     if bm <= am:
         raise FormatError(f"WM has 0 points in max_bucket={max_bucket} (contradicts t_max)")
 
@@ -595,10 +613,18 @@ def decode_gpt2(data: bytes) -> dict:
     hdr_zero[16:20] = b"\x00\x00\x00\x00"
     if hdr_crc != u32_crc(bytes(hdr_zero)):
         raise FormatError(".gpt2 header CRC-32 mismatch")
-    if (flags & ~1) != 0:
+    if (flags & ~3) != 0:
         raise FormatError(f"unknown .gpt2 flag bits {flags:#x}")
-    if data[380:512] != b"\x00" * 132:
-        raise FormatError("non-zero reserved bytes in .gpt2 header")
+    has_wm = (flags & 1) != 0
+    has_slot = (flags & 2) != 0
+    if has_slot and not has_wm:
+        raise FormatError("unknown .gpt2 flag combination: EPOCH_SLOT requires WM_TIME")
+    if not has_slot:
+        if data[380:512] != b"\x00" * 132:
+            raise FormatError("non-zero reserved bytes in .gpt2 header")
+    else:
+        if data[404:512] != b"\x00" * 108:
+            raise FormatError("non-zero reserved bytes in .gpt2 header")
 
     bounds = struct.unpack_from("<4I", data, 32)
     view_box = struct.unpack_from("<4I", data, 48)
@@ -648,7 +674,6 @@ def decode_gpt2(data: bytes) -> dict:
     if pidx_end > file_size:
         raise FormatError("pyramid index past EOF")
 
-    has_wm = (flags & 1) != 0
     if not has_wm:
         if any(v != 0 for v in (wm_off, wm_bytes, t_epoch, t_step, wm_crc, wm_bits)):
             raise FormatError("non-zero WM header fields without WM flag")
@@ -662,6 +687,27 @@ def decode_gpt2(data: bytes) -> dict:
             raise FormatError("WM offset/size mismatch")
         if data[pidx_end:wm_off] != b"\x00" * (wm_off - pidx_end):
             raise FormatError("non-zero alignment padding before WM")
+
+    epoch_slot = None
+    min_bucket = 0
+    if has_slot:
+        grid_anchor, slot_index, t_data_min = struct.unpack_from("<qqq", data, 380)
+        if not (IMPORT_TIME_MIN <= grid_anchor <= IMPORT_TIME_MAX):
+            raise FormatError("epoch-slot grid_anchor out of range")
+        want_epoch = grid_anchor + slot_index * 65536 * t_step
+        if want_epoch < -(1 << 63) or want_epoch > (1 << 63) - 1 or want_epoch != t_epoch:
+            raise FormatError("epoch-slot t_epoch disagrees with grid_anchor/slot_index/t_step")
+        if t_data_min < t_epoch or t_data_min > IMPORT_TIME_MAX:
+            raise FormatError("epoch-slot t_data_min out of range")
+        min_bucket = (t_data_min - t_epoch) // t_step
+        if min_bucket > 65535:
+            raise FormatError("epoch-slot min_bucket exceeds 65535")
+        epoch_slot = {
+            "grid_anchor": grid_anchor,
+            "slot_index": slot_index,
+            "t_data_min": t_data_min,
+            "min_bucket": min_bucket,
+        }
 
     # Directory validation
     dir_bytes = data[dir_off:pidx_off]
@@ -724,7 +770,9 @@ def decode_gpt2(data: bytes) -> dict:
 
     wm_info = None
     if has_wm:
-        wm_info = decode_wm(data[wm_off:file_size], count, t_epoch, t_step, wm_bits, wm_crc)
+        wm_info = decode_wm(data[wm_off:file_size], count, t_epoch, t_step, wm_bits, wm_crc, min_bucket=min_bucket)
+        if has_slot and epoch_slot["t_data_min"] > wm_info["t_max"]:
+            raise FormatError("epoch-slot t_data_min exceeds WM t_max")
 
     return {
         "format": "gpt2",
@@ -737,6 +785,7 @@ def decode_gpt2(data: bytes) -> dict:
         "pidx_count": pidx_count,
         "codes": codes if count <= 100000 else None,
         "wm": wm_info,
+        "epoch_slot": epoch_slot,
     }
 
 
@@ -825,6 +874,137 @@ def decode_counts(data: bytes) -> dict:
     }
 
 
+def _valid_manifest_filename(name: str) -> bool:
+    if len(name) < 6 or len(name) >= 64 or not name.endswith(".gpt2") or name[0] == "." or ".." in name:
+        return False
+    for ch in name:
+        if not (ch.isalnum() or ch in "._-"):
+            return False
+    return True
+
+
+def decode_manifest(data: bytes) -> dict:
+    if len(data) < 512:
+        raise FormatError("manifest shorter than 512-byte header")
+    if data[:8] != MANIFEST_MAGIC:
+        raise FormatError("bad manifest magic")
+    ver, hdr_sz, hdr_crc, flags = struct.unpack_from("<IIII", data, 8)
+    if ver != 1:
+        raise FormatError(f"unsupported manifest version {ver}")
+    if hdr_sz != 512:
+        raise FormatError(f"bad manifest header_size {hdr_sz}")
+    hz = bytearray(data[:512])
+    hz[16:20] = b"\x00\x00\x00\x00"
+    if hdr_crc != u32_crc(bytes(hz)):
+        raise FormatError("manifest header CRC-32 mismatch")
+    if flags != 0:
+        raise FormatError(f"unknown manifest flags {flags:#x}")
+    if data[320:512] != b"\x00" * 192:
+        raise FormatError("non-zero reserved bytes in manifest header")
+
+    generation, seg_count, entry_size, entries_crc, grid_step, grid_anchor, total_points = struct.unpack_from(
+        "<QIIIIqQ", data, 24
+    )
+    bounds = struct.unpack_from("<4I", data, 64)
+    view_box = struct.unpack_from("<4I", data, 80)
+    max_px = struct.unpack_from("<25Q", data, 96)
+    t_min_q, t_max_q, total_bytes = struct.unpack_from("<qqQ", data, 296)
+
+    if generation == 0:
+        raise FormatError("manifest generation must be >= 1")
+    if not (1 <= seg_count <= 64):
+        raise FormatError(f"manifest seg_count {seg_count} out of range")
+    if entry_size != 128:
+        raise FormatError(f"bad manifest entry_size {entry_size}")
+    want_len = 512 + 128 * seg_count
+    if len(data) != want_len:
+        raise FormatError(f"manifest byte length {len(data)} != {want_len}")
+    if u32_crc(data[512:]) != entries_crc:
+        raise FormatError("manifest entries CRC-32 mismatch")
+    if grid_step == 0 or not (IMPORT_TIME_MIN <= grid_anchor <= IMPORT_TIME_MAX):
+        raise FormatError("invalid manifest grid anchor or step")
+    if total_points == 0:
+        raise FormatError("manifest total_points must be >= 1")
+    if not (IMPORT_TIME_MIN <= t_min_q <= t_max_q <= IMPORT_TIME_MAX):
+        raise FormatError("invalid manifest time span")
+    check_stats_basic(total_points, bounds, view_box, max_px)
+
+    entries = []
+    seen_names = set()
+    sum_pts = 0
+    sum_bytes = 0
+    for i in range(seg_count):
+        off = 512 + 128 * i
+        slot_index, t_epoch, t_dmin, t_dmax, cnt, fsize, fp1, fp2 = struct.unpack_from("<qqqqQQQQ", data, off)
+        want_ep = grid_anchor + slot_index * 65536 * grid_step
+        if want_ep < IMPORT_TIME_MIN or want_ep > IMPORT_TIME_MAX or want_ep != t_epoch:
+            raise FormatError(f"manifest segment {i} t_epoch disagrees with grid/slot")
+        if t_dmin < t_epoch or t_dmin > t_dmax or t_dmax > IMPORT_TIME_MAX:
+            raise FormatError(f"manifest segment {i} time range out of slot bounds")
+        dmin = t_dmin - t_epoch
+        dmax = t_dmax - t_epoch
+        if (dmin % grid_step) != 0 or (dmax % grid_step) != 0 or (dmax // grid_step) > 65535:
+            raise FormatError(f"manifest segment {i} quantized timestamps misaligned or > 65535 buckets")
+        if cnt == 0 or fsize < 512 or fsize > (1 << 63) - 1:
+            raise FormatError(f"manifest segment {i} invalid count or file_size")
+        sum_pts += cnt
+        sum_bytes += fsize
+        if i == 0 and t_dmin != t_min_q:
+            raise FormatError("manifest t_min_q disagrees with segment 0")
+        if i > 0:
+            prev = entries[-1]
+            if slot_index < prev["slot_index"] or t_dmin <= prev["t_data_max_q"]:
+                raise FormatError(f"manifest segments {i - 1} and {i} overlap or are out of order")
+        if i + 1 == seg_count and t_dmax != t_max_q:
+            raise FormatError("manifest t_max_q disagrees with last segment")
+        raw_fn = data[off + 64 : off + 128]
+        nul = raw_fn.find(0)
+        if nul < 0:
+            raise FormatError(f"manifest segment {i} filename not NUL-terminated")
+        if raw_fn[nul:] != b"\x00" * (64 - nul):
+            raise FormatError(f"manifest segment {i} non-zero filename padding")
+        try:
+            fname = raw_fn[:nul].decode("ascii")
+        except UnicodeDecodeError as exc:
+            raise FormatError(f"manifest segment {i} unsafe filename") from exc
+        if not _valid_manifest_filename(fname):
+            raise FormatError(f"manifest segment {i} unsafe filename")
+        if fname in seen_names:
+            raise FormatError("duplicate segment filename in manifest")
+        seen_names.add(fname)
+        entries.append(
+            {
+                "slot_index": slot_index,
+                "t_epoch": t_epoch,
+                "t_data_min_q": t_dmin,
+                "t_data_max_q": t_dmax,
+                "count": cnt,
+                "file_size": fsize,
+                "fp1": fp1,
+                "fp2": fp2,
+                "filename": fname,
+            }
+        )
+
+    if sum_pts != total_points:
+        raise FormatError("manifest total_points mismatch vs sum of segments")
+    if sum_bytes != total_bytes:
+        raise FormatError("manifest total_bytes mismatch vs sum of segments")
+
+    return {
+        "format": "manifest",
+        "generation": generation,
+        "seg_count": seg_count,
+        "grid_anchor": grid_anchor,
+        "grid_step": grid_step,
+        "count": total_points,
+        "total_bytes": total_bytes,
+        "t_min_q": t_min_q,
+        "t_max_q": t_max_q,
+        "entries": entries,
+    }
+
+
 def decode_auto(data: bytes, kind: str = "auto", filename: str = "") -> dict:
     if kind not in VALID_KINDS:
         raise FormatError(f"unknown --kind {kind!r} (expected one of {', '.join(VALID_KINDS)})")
@@ -836,6 +1016,8 @@ def decode_auto(data: bytes, kind: str = "auto", filename: str = "") -> dict:
         return decode_gpt2(data)
     if kind == "counts":
         return decode_counts(data)
+    if kind == "manifest":
+        return decode_manifest(data)
     # Fail-closed auto-dispatch: honor filename suffix if present, else require recognized magic.
     low = filename.lower()
     if low.endswith(".gpt2"):
@@ -846,6 +1028,8 @@ def decode_auto(data: bytes, kind: str = "auto", filename: str = "") -> dict:
         return decode_pts(data, force_kind="pts")
     if low.endswith(".counts"):
         return decode_counts(data)
+    if low.endswith(".gpsm"):
+        return decode_manifest(data)
     if data[:8] == GPT2_MAGIC:
         return decode_gpt2(data)
     if data[:8] == GPT_V1_MAGIC:
@@ -854,6 +1038,8 @@ def decode_auto(data: bytes, kind: str = "auto", filename: str = "") -> dict:
         return decode_pts(data, force_kind="pts")
     if data[:8] == COUNTS_MAGIC:
         return decode_counts(data)
+    if data[:8] == MANIFEST_MAGIC:
+        return decode_manifest(data)
     raise FormatError("unrecognized file magic/extension (pass explicit --kind)")
 
 
@@ -883,7 +1069,7 @@ def run_golden_suite(golden_dir: pathlib.Path) -> int:
                 assert res["max_cell"] == case["max_cell"], (case["name"], res["max_cell"], case["max_cell"])
             if "codec" in case:
                 assert res["codec"] == case["codec"], (case["name"], res["codec"], case["codec"])
-            for fk in ("z", "x", "y", "t0", "t1"):
+            for fk in ("z", "x", "y", "t0", "t1", "generation", "seg_count", "grid_anchor", "grid_step"):
                 if fk in case:
                     assert res[fk] == case[fk], (case["name"], fk, res[fk], case[fk])
             if "nz_sample" in case:

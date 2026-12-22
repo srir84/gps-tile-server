@@ -77,6 +77,8 @@ void blkcache_release(struct blkcache_entry *e);
 /* Evicts all unpinned entries belonging to `dataset_id` from the cache (and unlinks pinned ones
  * so they free as soon as holders release them). Safe to call concurrently. */
 void blkcache_purge(struct blkcache *c, uint64_t dataset_id);
+/* Evicts all entries from the cache (fallback when a view's purge ring overflows). */
+void blkcache_clear(struct blkcache *c);
 
 /* Diagnostic totals across all shards (thread-safe). */
 size_t blkcache_used_bytes(const struct blkcache *c);

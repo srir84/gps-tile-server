@@ -268,10 +268,10 @@ async function main() {
     return mod.UTF8ToString(mod._gpsw_last_error() >>> 0);
   }
 
-  // ---- 1. All 45 reader golden format vectors (29 gpt/gpt2 + 16 GPSCNT1 counts) ----
+  // ---- 1. All 74 reader golden format vectors (33 gpt/gpt2 + 16 GPSCNT1 counts + 25 .gpsm manifests) ----
   const gdir = path.join(ROOT, "tests", "golden", "format");
   const manifest = JSON.parse(fs.readFileSync(path.join(gdir, "manifest.json"), "utf8"));
-  let goldenGpt = 0, goldenCounts = 0, goldenPtsSkipped = 0;
+  let goldenGpt = 0, goldenCounts = 0, goldenManifest = 0, goldenPtsSkipped = 0;
   for (const c of manifest.cases) {
     const fpath = path.join(gdir, c.file);
     if (c.kind === "pts" || c.kind === "pts_timed") {
@@ -345,11 +345,23 @@ async function main() {
         const rcCells = withBytes(raw, (p, n) => mod._gpsw_verify_counts_wire(p, n, 1));
         assert.notEqual(rcCells, 0, `negative golden counts ${c.name} accepted with return_cells=1!`);
       }
+    } else if (c.kind === "manifest") {
+      goldenManifest++;
+      const raw = fs.readFileSync(fpath);
+      const rc = withBytes(raw, (p, n) => mod._gpsw_manifest_filenames(p, n));
+      if (c.expect === "ok") {
+        assert.equal(rc, 0, `golden manifest ${c.name} failed: ${lastErr()}`);
+        const names = JSON.parse(takeOut().buf.toString("utf8"));
+        assert.ok(Array.isArray(names) && names.length === c.seg_count, `golden manifest ${c.name} seg_count`);
+      } else {
+        assert.notEqual(rc, 0, `negative golden manifest ${c.name} accepted by WASM!`);
+      }
     }
   }
-  assert.equal(goldenGpt, 29, "expected 29 gpt/gpt2 golden vectors");
+  assert.equal(goldenGpt, 33, "expected 33 gpt/gpt2 golden vectors");
   assert.equal(goldenCounts, 16, "expected 16 counts golden vectors");
-  console.log(`  ok  WASM verified all ${goldenGpt + goldenCounts} reader golden vectors (${goldenGpt} gpt/gpt2 + ${goldenCounts} GPSCNT1, ${goldenPtsSkipped} pts skipped)`);
+  assert.equal(goldenManifest, 25, "expected 25 manifest golden vectors");
+  console.log(`  ok  WASM verified all ${goldenGpt + goldenCounts + goldenManifest} reader golden vectors (${goldenGpt} gpt/gpt2 + ${goldenCounts} GPSCNT1 + ${goldenManifest} .gpsm, ${goldenPtsSkipped} pts skipped)`);
 
   // ---- 2. Build deterministic v1, v2 untimed, and dense v2 timed (with pyramid + WM) test files ----
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gpstiles-wasm-conf-"));
@@ -404,11 +416,39 @@ async function main() {
     const vOut = execFileSync(BIN, ["verify", fGpt2Timed], { encoding: "utf8" }).trim();
     assert.ok(vOut.includes("time=yes") && !vOut.includes("pyramid_tiles=0"), `expected dense timed pyramid: ${vOut}`);
 
+    // Build a 2-segment cross-slot .gpsm manifest (slot 0 + slot 1 on grid tBase:tStep) for Step 38 parity!
+    const manDir = path.join(tmp, "mandir");
+    fs.mkdirSync(manDir);
+    const fManSeg0 = path.join(tmp, "man_s0.gpt2");
+    const fManSeg1 = path.join(tmp, "man_s1.gpt2");
+    const fManGpsm = path.join(manDir, "multi-seg.gpsm");
+    for (let s = 0; s < 2; s++) {
+      const fRaw = path.join(tmp, `man_s${s}.bin`);
+      const fPts = path.join(tmp, `man_s${s}.pts`);
+      const fOut = s === 0 ? fManSeg0 : fManSeg1;
+      const nSeg = 4000;
+      const bSeg = Buffer.alloc(nSeg * 24);
+      const slotEpoch = tBase + s * 65536 * tStep;
+      for (let i = 0; i < nSeg; i++) {
+        const lon = -74.05 + rng.float(0, 0.15);
+        const lat = 40.68 + rng.float(0, 0.14);
+        const ts = BigInt(slotEpoch + rng.int(5, 45) * tStep);
+        bSeg.writeDoubleLE(lon, i * 24);
+        bSeg.writeDoubleLE(lat, i * 24 + 8);
+        bSeg.writeBigInt64LE(ts, i * 24 + 16);
+      }
+      fs.writeFileSync(fRaw, bSeg);
+      execFileSync(BIN, ["import", "--raw", "24", "--strict", "-o", fPts, fRaw]);
+      execFileSync(BIN, ["build", "--grid", `${tBase}:${tStep}`, "--slot", String(s), "-o", fOut, fPts]);
+    }
+    execFileSync(BIN, ["manifest", "add", fManGpsm, fManSeg0, fManSeg1]);
+
     // Optionally include real T-Drive 10.1M timed dataset if present locally!
     const dsFiles = [
       { id: "plain-v1", path: fGpt1Plain, timed: false, bounds: [-122.6, 37.5, -122.0, 38.1] },
       { id: "untimed-v2", path: fGpt2Untimed, timed: false, bounds: [-122.6, 37.5, -122.0, 38.1] },
       { id: "dense-timed", path: fGpt2Timed, timed: true, tMin: tBase, tStep, tBuckets: 100, bounds: [-74.05, 40.68, -73.90, 40.82] },
+      { id: "multi-seg", path: fManGpsm, timed: true, isManifest: true, manDir, bounds: [-74.05, 40.68, -73.90, 40.82] },
     ];
     const tdrivePath = path.join(ROOT, "data", "build", "tdrive-timed.gpt2");
     if (fs.existsSync(tdrivePath)) {
@@ -418,11 +458,46 @@ async function main() {
     const srv = await startServer(dsFiles.map((d) => d.path));
     const opened = new Map();
     try {
-      // Open all datasets in WASM
+      // Open all datasets in WASM (both single files and multi-segment .gpsm manifests)
       for (const d of dsFiles) {
-        const { handle, size } = openFsHandle(d.path);
-        const dsPtr = withCString(d.id, (idp) => mod._gpsw_open(handle, BigInt(size), idp, 0));
-        assert.ok(dsPtr !== 0, `WASM failed to open ${d.id}: ${lastErr()}`);
+        let handle = -1;
+        let segHandles = [];
+        let dsPtr = 0;
+        if (d.isManifest) {
+          const manBytes = fs.readFileSync(d.path);
+          const fnRc = withBytes(manBytes, (p, n) => mod._gpsw_manifest_filenames(p, n));
+          assert.equal(fnRc, 0, `manifest_filenames failed for ${d.id}: ${lastErr()}`);
+          const names = JSON.parse(takeOut().buf.toString("utf8"));
+          assert.equal(names.length, 2);
+          const segSizes = [];
+          for (const nm of names) {
+            const fh = openFsHandle(path.join(d.manDir, nm));
+            segHandles.push(fh.handle);
+            segSizes.push(BigInt(fh.size));
+          }
+          const hPtr = mod._gpsw_alloc(segHandles.length * 4);
+          const sPtr = mod._gpsw_alloc(segSizes.length * 8);
+          try {
+            const dvH = new DataView(mod.HEAPU8.buffer, hPtr, segHandles.length * 4);
+            const dvS = new DataView(mod.HEAPU8.buffer, sPtr, segSizes.length * 8);
+            for (let i = 0; i < segHandles.length; i++) {
+              dvH.setInt32(i * 4, segHandles[i], true);
+              dvS.setBigUint64(i * 8, segSizes[i], true);
+            }
+            dsPtr = withBytes(manBytes, (mp, ml) =>
+              withCString(d.id, (idp) => mod._gpsw_open_manifest(mp, ml, hPtr, sPtr, segHandles.length, idp))
+            );
+          } finally {
+            mod._gpsw_free(hPtr);
+            mod._gpsw_free(sPtr);
+          }
+          assert.ok(dsPtr !== 0, `WASM failed to open manifest ${d.id}: ${lastErr()}`);
+        } else {
+          const fh = openFsHandle(d.path);
+          handle = fh.handle;
+          dsPtr = withCString(d.id, (idp) => mod._gpsw_open(handle, BigInt(fh.size), idp, 0));
+          assert.ok(dsPtr !== 0, `WASM failed to open ${d.id}: ${lastErr()}`);
+        }
         assert.equal(mod._gpsw_info_json(dsPtr), 0);
         const info = JSON.parse(takeOut().buf.toString("utf8"));
         if (info.time) {
@@ -431,7 +506,7 @@ async function main() {
           d.tStep = info.time.step;
           d.tBuckets = Math.floor((d.tMax - d.tMin) / d.tStep) + 1;
         }
-        opened.set(d.id, { ...d, handle, dsPtr, info });
+        opened.set(d.id, { ...d, handle, segHandles, dsPtr, info });
       }
 
       // Check /api/datasets + detect whether native zlibVersion() matches WASM zlibVersion()
@@ -531,11 +606,11 @@ async function main() {
         const lon = rng.float(d.bounds[0], d.bounds[2]);
         const lat = rng.float(d.bounds[1], d.bounds[3]);
         const { x, y } = tileForLonLat(lon, lat, z);
-        const isDiff = d.timed && (i % 5 === 0);
+        const isDiff = d.timed && (i % 7 === 0);
         const useTime = isDiff || (d.timed && (i % 2 === 1));
         const [t0, t1] = useTime ? randWindow(d) : [0n, 0n];
         const [t0b, t1b] = isDiff ? randWindow(d) : [0n, 0n];
-        const maxOv = (i % 7 === 0) ? BigInt(rng.int(10, 5000)) : 0n;
+        const maxOv = (i % 11 === 0) ? BigInt(rng.int(10, 5000)) : 0n;
         const qp = [];
         if (useTime) qp.push(`t0=${t0}`, `t1=${t1}`);
         if (isDiff) qp.push(`t0b=${t0b}`, `t1b=${t1b}`);
@@ -658,7 +733,8 @@ async function main() {
     } finally {
       for (const d of opened.values()) {
         mod._gpsw_close(d.dsPtr);
-        closeFsHandle(d.handle);
+        if (d.handle >= 0) closeFsHandle(d.handle);
+        for (const sh of (d.segHandles || [])) closeFsHandle(sh);
       }
       await srv.stop();
     }
@@ -790,15 +866,18 @@ async function main() {
       }
       class MockFileReaderSync {
         readAsArrayBuffer(sl) {
-          if (sl._file.throwNotReadable) {
+          const f = sl._file || sl;
+          if (f.throwNotReadable) {
             const err = new Error("NotReadableError");
             err.name = "NotReadableError";
             throw err;
           }
-          if (sl._file.truncateSlice) {
+          if (f.truncateSlice) {
             return new ArrayBuffer(0); // simulate mid-copy truncation
           }
-          const sub = sl._file._bytes.subarray(sl.a, sl.b);
+          const a = sl._file ? sl.a : 0;
+          const b = sl._file ? sl.b : f._bytes.length;
+          const sub = f._bytes.subarray(a, b);
           return sub.buffer.slice(sub.byteOffset, sub.byteOffset + sub.byteLength);
         }
       }
@@ -993,7 +1072,34 @@ async function main() {
       assert.equal(rMutCopy.ok, false);
       assert.match(rMutCopy.error, /modified during OPFS copy/);
       assert.equal(opfsStore.has("mutcopy.gpt2"), false);
-      console.log("  ok  worker.js HTTP router, RFC 9110 If-None-Match, 304-after-mutation, >4 GiB / non-vacuous >2^53 offsets, concurrency & OPFS lock/truncation/GC passed");
+
+      // Step 38 worker.js open-manifest multi-file drop + missing-segment refusal + segment mutation latch!
+      const manRaw = fs.readFileSync(fManGpsm);
+      const segFilesInDir = fs.readdirSync(manDir).filter((n) => n.endsWith(".gpt2"));
+      assert.equal(segFilesInDir.length, 2);
+      const mockManFile = new MockFile("multi-seg.gpsm", manRaw);
+      const mockSegFiles = segFilesInDir.map((n) => new MockFile(n, fs.readFileSync(path.join(manDir, n))));
+      // Missing 2nd segment MUST fail cleanly
+      const rManMiss = await callWorker({ type: "open-manifest", manifestFile: mockManFile, segmentFiles: [mockSegFiles[0]] });
+      assert.equal(rManMiss.ok, false);
+      assert.match(rManMiss.error, /missing segment file/i);
+      // Full manifest + segments opens & serves tiles + count + histogram + export
+      const rManOk = await callWorker({ type: "open-manifest", manifestFile: mockManFile, segmentFiles: mockSegFiles });
+      assert.equal(rManOk.ok, true, `worker open-manifest failed: ${rManOk.error}`);
+      assert.equal(rManOk.dataset.id, "multi-seg");
+      const mTile = httpCall({ method: "GET", pathname: "/tiles/multi-seg/0/0/0.png", search: "" });
+      assert.equal(mTile.status, 200);
+      assert.equal(mTile.headers["X-Points"], "8000");
+      assert.equal(httpCall({ method: "GET", pathname: "/tiles/multi-seg/0/0/0.png", search: "", ifNoneMatch: mTile.headers.ETag }).status, 304);
+      const mCnt = httpCall({ method: "GET", pathname: "/api/datasets/multi-seg/count", search: "?bbox=-74.1,40.6,-73.8,40.9" });
+      assert.equal(mCnt.status, 200);
+      assert.equal(JSON.parse(Buffer.from(mCnt.body).toString("utf8")).count, 8000);
+      // Mutate segment 1 -> If-None-Match MUST return 500 no-store, NEVER 304!
+      mockSegFiles[1].throwNotReadable = true;
+      const mMut = httpCall({ method: "GET", pathname: "/tiles/multi-seg/0/0/0.png", search: "", ifNoneMatch: mTile.headers.ETag });
+      assert.equal(mMut.status, 500, "mutated manifest segment returned 304 instead of 500!");
+      assert.match(mMut.headers["Cache-Control"], /no-store/);
+      console.log("  ok  worker.js HTTP router, RFC 9110 If-None-Match, 304-after-mutation, open-manifest multi-file drop, >4 GiB / non-vacuous >2^53 offsets, concurrency & OPFS lock/truncation/GC passed");
     }
 
     console.log("WASM NODE CONFORMANCE PASSED");

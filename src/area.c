@@ -786,6 +786,72 @@ int area_histogram_checked(const struct tilefile *tf, const struct area_box *box
     return AREA_OK;
 }
 
+int area_histogram_shift_checked(const struct tilefile *tf, const struct area_box *box, uint32_t shift,
+                                 uint64_t *bins_out, size_t bins_cap, uint64_t *total_out)
+{
+    if (total_out != NULL)
+        *total_out = 0u;
+    if (tf == NULL || box == NULL || bins_out == NULL || bins_cap == 0u || !tilefile_has_time(tf))
+        return AREA_DATA_ERROR;
+    const struct wm_index *wm = tilefile_wm(tf);
+    const struct wm_params *p = wm_get_params(wm);
+    if (p == NULL || p->wm_bits == 0u || p->wm_bits > WM_MAX_BITS)
+        return AREA_DATA_ERROR;
+    if (tf->header.count == 0u)
+        return AREA_OK;
+    if (shift >= p->wm_bits) {
+        uint64_t c = 0u;
+        int rc = area_count_checked(tf, box, &c, NULL);
+        if (rc != AREA_OK)
+            return rc;
+        bins_out[0] += c;
+        if (total_out != NULL)
+            *total_out = c;
+        return AREA_OK;
+    }
+    uint32_t depth = p->wm_bits - shift;
+    if (depth > 8u)
+        return AREA_DATA_ERROR;
+    uint32_t active = (p->max_bucket >> shift) + 1u;
+    if (active == 0u || (size_t)active > bins_cap)
+        return AREA_DATA_ERROR;
+
+    uint64_t local[AREA_HIST_MAX_BINS];
+    memset(local, 0, sizeof local);
+    struct time_count_walk w;
+    memset(&w, 0, sizeof w);
+    w.cur = gpt2_cursor_acquire(tf->v2);
+    w.wcur = wm_cursor_acquire(wm);
+    w.pool = area_iv_acquire();
+    w.box = box;
+    w.sx0 = geo_code(box->x0, 0u);
+    w.sx1 = geo_code(box->x1, 0u);
+    w.sy0 = geo_code(0u, box->y0);
+    w.sy1 = geo_code(0u, box->y1);
+    w.hist_counts = local;
+    w.hist_depth = depth;
+    w.hist_active = active;
+    if (w.cur == NULL || w.wcur == NULL || w.pool == NULL) {
+        area_iv_release(w.pool);
+        wm_cursor_release(w.wcur);
+        gpt2_cursor_release(w.cur);
+        tilefile_record_error("area", "out of memory allocating histogram state", 0, 0, ENOMEM);
+        return AREA_NO_MEMORY;
+    }
+    walk_timed_count(&w, 0, 0, 0, 0, 0, tf->header.count);
+    flush_count_intervals(&w);
+    area_iv_release(w.pool);
+    wm_cursor_release(w.wcur);
+    gpt2_cursor_release(w.cur);
+    if (w.failed)
+        return w.err_status;
+    for (uint32_t i = 0u; i < active; i++)
+        bins_out[i] += local[i];
+    if (total_out != NULL)
+        *total_out = w.found;
+    return AREA_OK;
+}
+
 /* ---- Timed CSV Export (retains subtree time pruning for selective-window row emission) ---- */
 
 struct time_walk {
@@ -1280,18 +1346,33 @@ static void pick_top_cells(const struct area_box *box, const uint64_t *cell_a, c
     }
 }
 
-int area_hotspots_checked(const struct tilefile *tf, const struct area_box *box, int has_time, int64_t t0, int64_t t1,
-                          int has_diff, int64_t t0b, int64_t t1b, uint32_t max_k, struct area_hotspots_result *out)
+static int hotspot_tf_tile_cb(void *ctx, unsigned z, uint32_t tx, uint32_t ty, int has_time, int64_t t0, int64_t t1,
+                              uint64_t counts[RENDER_PIXELS])
+{
+    return hotspot_tile_counts((const struct tilefile *)ctx, z, tx, ty, has_time, t0, t1, counts);
+}
+
+static int hotspot_tf_box_cb(void *ctx, const struct area_box *box, int has_time, int64_t t0, int64_t t1,
+                             uint64_t *count_out)
+{
+    const struct tilefile *tf = (const struct tilefile *)ctx;
+    return has_time ? area_count_checked_time(tf, box, t0, t1, count_out, NULL)
+                    : area_count_checked(tf, box, count_out, NULL);
+}
+
+int area_hotspots_with_ops(uint64_t total_count, int has_time_index, const struct area_box *box, int has_time,
+                           int64_t t0, int64_t t1, int has_diff, int64_t t0b, int64_t t1b, uint32_t max_k,
+                           const struct area_hotspot_ops *ops, struct area_hotspots_result *out)
 {
     if (out != NULL)
         memset(out, 0, sizeof *out);
-    if (tf == NULL || box == NULL || out == NULL)
+    if (ops == NULL || ops->tile_counts == NULL || ops->box_count == NULL || box == NULL || out == NULL)
         return AREA_DATA_ERROR;
     if (box->x0 > box->x1 || box->y0 > box->y1)
         return AREA_DATA_ERROR;
     if (has_diff && !has_time)
         return AREA_DATA_ERROR;
-    if (has_time && !tilefile_has_time(tf))
+    if (has_time && !has_time_index)
         return AREA_DATA_ERROR;
     if (has_time && t0 > t1)
         return AREA_DATA_ERROR;
@@ -1314,7 +1395,7 @@ int area_hotspots_checked(const struct tilefile *tf, const struct area_box *box,
         }
     }
     out->eval_zoom = z;
-    if (tf->header.count == 0u)
+    if (total_count == 0u)
         return AREA_OK;
 
     unsigned sh = 32u - z;
@@ -1367,11 +1448,11 @@ int area_hotspots_checked(const struct tilefile *tf, const struct area_box *box,
             if (px_hi > 255u)
                 px_hi = 255u;
 
-            rc = hotspot_tile_counts(tf, z, tx, ty, has_time, t0, t1, counts_a);
+            rc = ops->tile_counts(ops->ctx, z, tx, ty, has_time, t0, t1, counts_a);
             if (rc != AREA_OK)
                 goto cleanup;
             if (has_diff) {
-                rc = hotspot_tile_counts(tf, z, tx, ty, 1, t0b, t1b, counts_b);
+                rc = ops->tile_counts(ops->ctx, z, tx, ty, 1, t0b, t1b, counts_b);
                 if (rc != AREA_OK)
                     goto cleanup;
             }
@@ -1452,14 +1533,13 @@ int area_hotspots_checked(const struct tilefile *tf, const struct area_box *box,
                         .north = 0.0,
                     };
                     uint64_t exact_a = 0u;
-                    rc = has_time ? area_count_checked_time(tf, &cbox, t0, t1, &exact_a, NULL)
-                                  : area_count_checked(tf, &cbox, &exact_a, NULL);
+                    rc = ops->box_count(ops->ctx, &cbox, has_time, t0, t1, &exact_a);
                     if (rc != AREA_OK)
                         goto cleanup;
                     cell_a[ci] = exact_a;
                     if (has_diff) {
                         uint64_t exact_b = 0u;
-                        rc = area_count_checked_time(tf, &cbox, t0b, t1b, &exact_b, NULL);
+                        rc = ops->box_count(ops->ctx, &cbox, 1, t0b, t1b, &exact_b);
                         if (rc != AREA_OK)
                             goto cleanup;
                         cell_b[ci] = exact_b;
@@ -1514,6 +1594,23 @@ cleanup:
     free(counts_b);
     tilefile_counts_release(counts_a, owned_a);
     return rc;
+}
+
+int area_hotspots_checked(const struct tilefile *tf, const struct area_box *box, int has_time, int64_t t0, int64_t t1,
+                          int has_diff, int64_t t0b, int64_t t1b, uint32_t max_k, struct area_hotspots_result *out)
+{
+    if (tf == NULL) {
+        if (out != NULL)
+            memset(out, 0, sizeof *out);
+        return AREA_DATA_ERROR;
+    }
+    struct area_hotspot_ops ops = {
+        .tile_counts = hotspot_tf_tile_cb,
+        .box_count = hotspot_tf_box_cb,
+        .ctx = (void *)(uintptr_t)tf,
+    };
+    return area_hotspots_with_ops(tf->header.count, tilefile_has_time(tf), box, has_time, t0, t1, has_diff, t0b, t1b,
+                                  max_k, &ops, out);
 }
 
 static void diff_store_be32(unsigned char *p, uint32_t v)
@@ -1971,6 +2068,7 @@ struct poly_walk {
     struct wm_interval *iv;
     uint32_t iv_len;
     uint32_t iv_cap;
+    uint32_t iv_max;
     uint64_t cells_left;
     uint64_t lb_left;
     uint64_t geom_left;
@@ -2032,9 +2130,30 @@ static int poly_append_interval(struct poly_walk *w, uint64_t a, uint64_t b)
             return 0;
         }
     }
-    if (w->iv_len >= w->iv_cap) {
+    if (w->iv_len >= w->iv_max) {
         poly_set_limit(w, "polygon exceeded merged spatial interval limit");
         return -1;
+    }
+    if (w->iv_len >= w->iv_cap) {
+        uint32_t ncap = w->iv_cap == 0u ? 64u : (w->iv_cap <= w->iv_max / 2u ? w->iv_cap * 2u : w->iv_max);
+        if (ncap > w->iv_max)
+            ncap = w->iv_max;
+        size_t ncap_sz = ncap;
+        if (ncap_sz > SIZE_MAX / sizeof *w->iv) {
+            w->failed = 1;
+            w->err_status = AREA_NO_MEMORY;
+            tilefile_record_error("area", "out of memory", 0, 0, ENOMEM);
+            return -1;
+        }
+        struct wm_interval *next = sys_realloc(w->iv, (size_t)ncap * sizeof *w->iv);
+        if (next == NULL) {
+            w->failed = 1;
+            w->err_status = AREA_NO_MEMORY;
+            tilefile_record_error("area", "out of memory", 0, 0, ENOMEM);
+            return -1;
+        }
+        w->iv = next;
+        w->iv_cap = ncap;
     }
     w->iv[w->iv_len++] = (struct wm_interval){a, b};
     return 0;
@@ -2304,25 +2423,22 @@ enum area_status area_poly_query_limits(const struct tilefile *tf, const struct 
         wm_cursor_set_budget(wcur, &io_budget);
     }
 
-    if (lim.max_intervals > 0u) {
-        iv = poly_alloc_array((size_t)lim.max_intervals, sizeof *iv);
-        if (iv == NULL)
-            goto oom;
-    }
-
-    /* Phase 1: single quadtree spatial walk -> ordered, merged spatial intervals iv[0..iv_len). */
+    /* Phase 1: single quadtree spatial walk -> ordered, merged spatial intervals iv[0..iv_len).
+     * Grow pw.iv dynamically from 64 up to lim.max_intervals to avoid multi-MiB upfront reservations. */
     struct poly_walk pw;
     memset(&pw, 0, sizeof pw);
     pw.tf = tf;
     pw.cur = cur;
     pw.poly = poly;
-    pw.iv = iv;
-    pw.iv_cap = lim.max_intervals;
+    pw.iv = NULL;
+    pw.iv_cap = 0u;
+    pw.iv_max = lim.max_intervals;
     pw.cells_left = lim.max_cells;
     pw.lb_left = lim.max_lower_bounds;
     pw.geom_left = geom_left;
     pw.partial_pts_left = lim.max_partial_pts;
     poly_walk_node(&pw, 0u, 0u, 0u, 0u, 0u, tf->header.count);
+    iv = pw.iv;
     if (pw.failed) {
         st = pw.err_status;
         if (why_out != NULL && pw.why != NULL)
@@ -2546,6 +2662,74 @@ cleanup:
     wm_cursor_release(wcur);
     gpt2_cursor_release(cur);
     return st;
+}
+
+enum area_status area_poly_walk_budget(const struct tilefile *tf, const struct area_polygon *poly,
+                                       struct area_poly_limits *budget_io, struct wm_interval **iv_out,
+                                       uint32_t *iv_len_out, const char **why_out)
+{
+    if (iv_out != NULL)
+        *iv_out = NULL;
+    if (iv_len_out != NULL)
+        *iv_len_out = 0u;
+    if (why_out != NULL)
+        *why_out = NULL;
+    if (tf == NULL || poly == NULL || budget_io == NULL || iv_out == NULL || iv_len_out == NULL ||
+        poly->n < AREA_POLY_MIN_VERTS || poly->n > AREA_POLY_MAX_VERTS)
+        return AREA_BAD_POLY;
+    if (tf->header.count == 0u)
+        return AREA_OK;
+
+    struct wm_work_budget io_budget = {
+        .wm_positions_left = budget_io->max_wm_positions,
+        .payload_bytes_left = budget_io->max_payload_bytes,
+    };
+    struct gpt2_cursor *cur = NULL;
+    if (tf->format == TILEFILE_FORMAT_V2) {
+        cur = gpt2_cursor_acquire(tf->v2);
+        if (cur == NULL) {
+            tilefile_record_error("area", "out of memory", 0, 0, ENOMEM);
+            return AREA_NO_MEMORY;
+        }
+        gpt2_cursor_set_budget(cur, &io_budget);
+    }
+
+    struct poly_walk pw;
+    memset(&pw, 0, sizeof pw);
+    pw.tf = tf;
+    pw.cur = cur;
+    pw.poly = poly;
+    pw.iv = NULL;
+    pw.iv_cap = 0u;
+    pw.iv_max = budget_io->max_intervals;
+    pw.cells_left = budget_io->max_cells;
+    pw.lb_left = budget_io->max_lower_bounds;
+    pw.geom_left = budget_io->max_geom_ops;
+    pw.partial_pts_left = budget_io->max_partial_pts;
+    poly_walk_node(&pw, 0u, 0u, 0u, 0u, 0u, tf->header.count);
+    gpt2_cursor_release(cur);
+    struct wm_interval *iv = pw.iv;
+
+    budget_io->max_cells = pw.cells_left;
+    budget_io->max_lower_bounds = pw.lb_left;
+    budget_io->max_geom_ops = pw.geom_left;
+    budget_io->max_partial_pts = pw.partial_pts_left;
+    budget_io->max_wm_positions = io_budget.wm_positions_left;
+    budget_io->max_payload_bytes = io_budget.payload_bytes_left;
+    if (pw.failed) {
+        free(iv);
+        if (why_out != NULL && pw.why != NULL)
+            *why_out = pw.why;
+        return pw.err_status;
+    }
+    budget_io->max_intervals -= pw.iv_len;
+    if (pw.iv_len == 0u) {
+        free(iv);
+        iv = NULL;
+    }
+    *iv_out = iv;
+    *iv_len_out = pw.iv_len;
+    return AREA_OK;
 }
 
 enum area_status area_poly_query(const struct tilefile *tf, const struct area_polygon *poly,
