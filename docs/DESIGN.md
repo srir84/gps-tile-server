@@ -210,6 +210,7 @@ flowchart TB
 | `gpt2` | `.gpt2` out-of-RAM format & sparse pyramid | sorted stream → `.gpt2`; `pread()` + CRC32 queries | 20, 21, 25 |
 | `wm` | Optional Wavelet-Matrix time index | quantized timestamps → `GPSTWM1\0` section; `pread()` BFS range counts & extracts | 21, 24, 25 |
 | `cache` | Bounded 16-shard refcounted CLOCK checked-data cache | verified WM chunks, FOR-64 superblocks & pyramid blobs → 0-pread/0-CRC warm hits | 25 |
+| `threadctx` | One context per thread for everything that used to be static thread state | thread → query counters, last error, reusable buffers; freed when the thread ends | 40 |
 
 ---
 
@@ -743,6 +744,36 @@ The goal (approved by the developer 2026-12-17): eliminate every performance, ve
 | 28 | `/histogram` endpoint, opt-in `?max=N`, UI sparkline + play/pause + double-buffered swap + `AbortController` + URL hash + `?v=` immutable tiles, `tests/validate/step-28.sh` | `tests/validate/step-28.sh` · raw-CSV & ClickHouse `GROUP BY` parity · headless Chrome scrub | `Σ bins == /count` · viewport `/histogram ≤ 1 ms` · 12-tile × 60-frame p95 `≤ 16.7 ms` with 0 blank frames · shared URL restores exact view |
 | 29 | `gpstiles verify`, `src/sys.h` seam, 5 CRC-repairing libFuzzer targets + `gpt2_small` + 341-file replay corpus, SQLite Nth-fault injection (`1,368` sweeps), 1,000-run interrupted-build crash harness, profile-gated kernel check (`keep_clean_c11`), `tests/validate/step-29.sh` | `tests/validate/step-29.sh` · libFuzzer soak · fault & crash harnesses | `verify` catches 100% `.gpt2` single-bit flips (v1 `checksums=none`) · `≥ 24` CPU-h 0 crashes · 100% Nth-fault exact/clean · 1,000/1,000 interrupted builds safe |
 | 30 | Frozen 1.2B timed AIS + 668M timed NYC 4 GiB 5-engine benchmark + DuckDB oracle, multi-arch `release.sh` + CI, demo-first `README.md` + `bench/README.md`, `tests/validate/step-30.sh` | `tests/validate/step-30.sh` · `bench/run.py` · multi-arch package smoke tests | 1.2B AIS + 668M NYC built & served inside `4 GiB` `memory.peak`, 0 count/pixel mismatches · AIS timed box p50 `≤ 50 ms` / p95 `≤ 100 ms` · stripped binary `≤ 512 KiB` |
+
+### 12.10 Stage 10 steps (room to grow, repairs, embedding, analytics)
+
+Steps 31–38 (stages 8 and 9) are described in their [step reports](steps/README.md). Stage 10 is the roadmap the developer asked for on 2026-12-22, in three waves. Every step keeps the rules of this project: C11 and zlib only, one stripped binary `≤ 512 KiB`, immutable files, exact answers or an honest `422`, never an estimate.
+
+| Step | What we build | How we check it |
+|---|---|---|
+| **Wave 1 · foundation** | | |
+| 40 Room to grow | Per-thread state in one place (`threadctx`), shrunk page files, hidden symbols, cold code built for size, an arm64 Linux layout without 64 KiB steps; `tools/size-gate.sh` understands Mach-O pages | Same answers and speed as step 38 on the real datasets · page compared by acorn and Chrome · room for `≥ 40 KiB` more on every platform, proven by growing real programs · CI green |
+| 41 `.gpsm` repair | A local time base per segment (`GPT2_FLAG_LOCAL_WM_BASE`), global statistics without rereading history, optional untimed rollup | Same answers as one file · monthly NYC no larger than the single file · appending a day to 1.2 billion points reads `< 1 %` of it · full merge kept as the independent check |
+| 42 Same features everywhere | `poly` in WASM, Python, the `count` command and the page; `?snapshot=`; `--basemap`; `verify` reads each block once; corrected docs; 24 CPU-hours of manifest fuzzing | One set of questions asked through every surface gives one set of answers |
+| **Wave 2 · embedding** | | |
+| 43 `libgpstiles` | The reader as a C library with explicit contexts; exact time quantiles | Loaded and unloaded 1,000 times without a leak · quantiles = sorted times |
+| 44 Arrow and DuckDB | Arrow C stream, in-process Python, a DuckDB extension | Same rows as `export.csv` · joins checked against DuckDB on the raw data |
+| 45 Files on object storage | A paged metadata sidecar and a resumable reader, so a browser can query a remote file by range requests | Same answers as the local reader · changed file refused |
+| 46 WebGL map page | The page draws `.counts` tiles on the GPU | Pixel-identical colors to the PNG tiles |
+| **Wave 3 · analytics** | | |
+| 47 Fair race on NYC | A ClickHouse schema its authors would sign; optional time-first copy (`.gpti`) if it wins | Same answers from every engine · published losses included |
+| 48 Zones | Compiled multipolygons with holes and a cacheable `/zonal` | PostGIS agrees on every zone |
+| 49 Seconds | The remainder below the time step, so any second can be asked | Same as filtering the raw rows |
+| 50 Columns | Row-aligned categories and measures (sum, average, min, max) | DuckDB agrees |
+| 51 Entities and tracks | Exact distinct counts and per-vehicle tracks | DuckDB agrees |
+| **Last** | | |
+| 39 Bare metal | One run on NVMe and EBS, once all of the above is done | Raw results committed |
+
+Each step adds its row here when it is built:
+
+| Step | Builds | You validate by | Expected result |
+|---|---|---|---|
+| 40 | `src/threadctx.{h,c}`, `tools/minify.py`, a `tools/size-gate.sh` that reports the room left wherever bytes go, a packed arm64 layout in `tools/release.sh`, `-Oz` / `-Os` for rarely used files, `tests/validate/step-40.sh` | `tests/validate/step-40.sh` · `make check`, `sanitize`, `tsan` · both pinned manylinux images | No static thread state in `src/` · the page's script, styles and markup parse to the same trees · room `≥ 40 KiB` (`≥ 64 KiB` on Linux arm64) · 12 queries on AIS, NYC and T-Drive: same answers as step 38, no slower |
 
 ---
 

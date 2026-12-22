@@ -22,6 +22,7 @@
 #include "import.h"
 #include "read_batch.h"
 #include "sys.h"
+#include "threadctx.h"
 
 #define GPT2_CRC_CHUNK (16u * 1024u * 1024u)
 #ifndef GPT2_STAGE_SIZE
@@ -2369,32 +2370,9 @@ static void gpt2_cursor_unpin_all(struct gpt2_cursor *c)
     }
 }
 
-static pthread_once_t g_gpt2_tls_once = PTHREAD_ONCE_INIT;
-static pthread_key_t g_gpt2_tls_key;
-static int g_gpt2_tls_ready = 0;
-
-static void gpt2_tls_destroy(void *ptr)
+static void gpt2_cursor_destroy(void *ptr)
 {
     gpt2_cursor_free((struct gpt2_cursor *)ptr);
-}
-
-static void gpt2_tls_atexit(void)
-{
-    if (!g_gpt2_tls_ready)
-        return;
-    struct gpt2_cursor *c = pthread_getspecific(g_gpt2_tls_key);
-    if (c != NULL && !c->in_use) {
-        (void)pthread_setspecific(g_gpt2_tls_key, NULL);
-        gpt2_cursor_free(c);
-    }
-}
-
-static void gpt2_tls_init(void)
-{
-    if (pthread_key_create(&g_gpt2_tls_key, gpt2_tls_destroy) == 0) {
-        g_gpt2_tls_ready = 1;
-        (void)atexit(gpt2_tls_atexit);
-    }
 }
 
 struct gpt2_cursor *gpt2_cursor_new(const struct gpt2_file *g)
@@ -2440,36 +2418,30 @@ struct gpt2_cursor *gpt2_cursor_acquire(const struct gpt2_file *g)
 {
     if (g == NULL)
         return NULL;
-    pthread_once(&g_gpt2_tls_once, gpt2_tls_init);
-    if (g_gpt2_tls_ready) {
-        struct gpt2_cursor *c = pthread_getspecific(g_gpt2_tls_key);
-        if (c == NULL) {
-            c = gpt2_cursor_new(g);
-            if (c == NULL)
-                return NULL;
-            if (pthread_setspecific(g_gpt2_tls_key, c) == 0) {
-                c->tls_pooled = 1;
-                c->in_use = 1;
-            }
-            return c;
-        }
-        if (!c->in_use) {
-            c->g = g;
-            c->dataset_id = atomic_load_explicit(&g->dataset_id, memory_order_acquire);
-            memset(&c->err, 0, sizeof c->err);
-            c->clock = 0;
-            for (unsigned i = 0; i < GPT2_CACHE_SLOTS; i++) {
-                c->slot[i].blk_id = UINT64_MAX;
-                c->slot[i].stamp = 0;
-                c->slot[i].n = 0;
-                c->slot[i].raw_len = 0;
-            }
-            c->budget = NULL;
+    struct gpt2_cursor *c = threadctx_scratch(THREADCTX_GPT2_CURSOR);
+    if (c == NULL) {
+        c = gpt2_cursor_new(g);
+        if (c != NULL && threadctx_keep(THREADCTX_GPT2_CURSOR, c, gpt2_cursor_destroy) == 0) {
+            c->tls_pooled = 1;
             c->in_use = 1;
-            return c;
         }
+        return c;
     }
-    return gpt2_cursor_new(g);
+    if (c->in_use)
+        return gpt2_cursor_new(g);
+    c->g = g;
+    c->dataset_id = atomic_load_explicit(&g->dataset_id, memory_order_acquire);
+    memset(&c->err, 0, sizeof c->err);
+    c->clock = 0;
+    for (unsigned i = 0; i < GPT2_CACHE_SLOTS; i++) {
+        c->slot[i].blk_id = UINT64_MAX;
+        c->slot[i].stamp = 0;
+        c->slot[i].n = 0;
+        c->slot[i].raw_len = 0;
+    }
+    c->budget = NULL;
+    c->in_use = 1;
+    return c;
 }
 
 void gpt2_cursor_release(struct gpt2_cursor *c)

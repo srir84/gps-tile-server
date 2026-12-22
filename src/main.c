@@ -27,6 +27,7 @@
 #include "manifest.h"
 #include "render.h"
 #include "server.h"
+#include "threadctx.h"
 #include "tilefile.h"
 #include "verify.h"
 #include "version.h"
@@ -482,7 +483,7 @@ out_loop:
 /* The temp output being written, if any, pinned to its opened parent directory fd so renaming or
  * removing it stays in that directory even if a parent path component changes. If the program is
  * killed (Ctrl-C, kill, closing the terminal) the signal handler removes it with unlinkat. */
-static volatile int temp_dir_fd = -1;
+static volatile int temp_dir_fd; /* means something only while temp_name is set */
 static const char *volatile temp_name;
 
 static void on_fatal_signal(int sig)
@@ -2888,7 +2889,7 @@ static int is_help_flag(const char *arg)
     return strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0;
 }
 
-int main(int argc, char **argv)
+static int run(int argc, char **argv)
 {
     if (argc < 2) {
         fputs("gpstiles: missing command (try 'gpstiles help')\n", stderr);
@@ -3022,4 +3023,11 @@ int main(int argc, char **argv)
     printable_copy(name, sizeof name, argv[1]);
     fprintf(stderr, "gpstiles: unknown command '%s' (try 'gpstiles help')\n", name);
     return 2;
+}
+
+int main(int argc, char **argv)
+{
+    int status = run(argc, argv);
+    threadctx_end();
+    return status;
 }

@@ -387,7 +387,8 @@ def test_no_raw_libc_alloc_or_io_calls_in_fault_covered_modules():
     src/*.c modules that silently bypass SQLite-style Nth-fault injection (step 29)"""
     covered = [
         "src/area.c", "src/build.c", "src/cache.c", "src/gpt2.c", "src/import.c",
-        "src/main.c", "src/radix.c", "src/render.c", "src/tilefile.c", "src/verify.c", "src/wm.c",
+        "src/main.c", "src/radix.c", "src/render.c", "src/threadctx.c", "src/tilefile.c",
+        "src/verify.c", "src/wm.c",
     ]
     funcs = {
         "malloc", "calloc", "realloc", "strdup", "posix_memalign",

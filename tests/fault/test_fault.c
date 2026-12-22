@@ -33,6 +33,7 @@
 #include "radix.h"
 #include "render.h"
 #include "sys.h"
+#include "threadctx.h"
 #include "tilefile.h"
 #include "verify.h"
 #include "wm.h"
@@ -2069,6 +2070,45 @@ static void sweep_manifest_atomic_commit(void)
     fi_rm_tree_shallow(dir);
 }
 
+/* A new thread with no memory for its context: nothing crashes or claims a wrong reason, and it works once memory is back. */
+static void *no_context_worker(void *arg)
+{
+    int *ok = arg, owned = 0, freed_by_us = 0;
+    struct tilefile_explain ex;
+    fi_arm(FI_ALLOC, 1u, 1, FI_ACT_ENOMEM);
+    int none = threadctx_get() == NULL && threadctx_scratch(THREADCTX_COUNTS) == NULL &&
+               threadctx_keep(THREADCTX_COUNTS, &freed_by_us, free) == -1 && tilefile_counts_acquire(&owned) == NULL;
+    tilefile_clear_error();
+    tilefile_record_error("gpt2", "broken", 0u, 0, 0);
+    tilefile_explain_inc_ranks(5u);
+    tilefile_explain_get(&ex);
+    none = none && tilefile_last_error()[0] == '\0' && ex.ranks == 0u;
+    g_total_faults_injected += fi_injected(FI_ALLOC);
+    fi_disarm();
+    /* One failure only: asking for the lost error mustn't make a context, and the next error is kept. */
+    fi_arm(FI_ALLOC, 1u, 0, FI_ACT_ENOMEM);
+    tilefile_record_error("gpt2", "lost", 0u, 0, 0);
+    none = none && tilefile_last_error()[0] == '\0' && threadctx_peek() == NULL;
+    g_total_faults_injected += fi_injected(FI_ALLOC);
+    fi_disarm();
+    tilefile_record_error("gpt2", "kept", 0u, 0, 0);
+    none = none && strcmp(tilefile_last_error(), "gpt2: kept") == 0;
+    tilefile_clear_error();
+    uint64_t *counts = tilefile_counts_acquire(&owned);
+    *ok = none && counts != NULL && owned == 0 && threadctx_get() != NULL;
+    tilefile_counts_release(counts, owned);
+    return NULL;
+}
+
+static void test_thread_without_context(void)
+{
+    pthread_t tid;
+    int ok = 0;
+    if (pthread_create(&tid, NULL, no_context_worker, &ok) != 0 || pthread_join(tid, NULL) != 0 || !ok)
+        failf("threadctx", 1u, 1, "a thread without a context crashed, gave a wrong reason, or didn't recover");
+    g_total_sweeps++;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--leak-canary") == 0) {
@@ -2094,6 +2134,9 @@ int main(int argc, char **argv)
     size_t sm_pts_len = 0u, sm_v2_len = 0u;
     unsigned char *sm_pts = NULL;
     unsigned char *sm_v2 = build_ref(600u, 1, BUILD_FORMAT_V2, 4096u, &sm_v2_len, &sm_pts, &sm_pts_len);
+
+    /* 0. A thread that can't get its context */
+    test_thread_without_context();
 
     /* 1. Open & Verify sweeps */
     sweep_open_and_verify(v2_timed, v2_len, v1_untimed, v1_len);

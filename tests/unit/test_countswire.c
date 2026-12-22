@@ -10,6 +10,8 @@
 #include "countswire.h"
 #include "server.h"
 
+static char g_poly_text[SERVER_MAX_POLY_TEXT + 1]; /* where server_route() puts a decoded ?poly= */
+
 static void put_le32_t(unsigned char *p, uint32_t v)
 {
     p[0] = (unsigned char)v;
@@ -261,24 +263,24 @@ static void counts_tilejson_routing_etag_and_frame_origin(void)
     ds[0].file.format = TILEFILE_FORMAT_V2;
 
     /* .png vs .counts routing and query allowlist */
-    struct route rp = server_route("GET", "/tiles/demo/3/4/5.png?max=100", ds, 1u);
+    struct route rp = server_route("GET", "/tiles/demo/3/4/5.png?max=100", ds, 1u, g_poly_text);
     CHECK(rp.kind == ROUTE_TILE && rp.tile_fmt == 0u && rp.has_max == 1 && rp.max_scale == 100u);
 
-    struct route rc = server_route("GET", "/tiles/demo/3/4/5.counts?v=0123456789abcdef0123456789abcdef", ds, 1u);
+    struct route rc = server_route("GET", "/tiles/demo/3/4/5.counts?v=0123456789abcdef0123456789abcdef", ds, 1u, g_poly_text);
     CHECK(rc.kind == ROUTE_TILE && rc.tile_fmt == 1u && rc.zoom == 3u && rc.x == 4u && rc.y == 5u && rc.has_v == 1);
 
-    struct route rbad_max = server_route("GET", "/tiles/demo/3/4/5.counts?max=10", ds, 1u);
+    struct route rbad_max = server_route("GET", "/tiles/demo/3/4/5.counts?max=10", ds, 1u, g_poly_text);
     CHECK(rbad_max.kind == ROUTE_BAD_REQUEST);
-    struct route rbad_diff = server_route("GET", "/tiles/demo/3/4/5.counts?t0=1&t1=2&t0b=3&t1b=4", ds, 1u);
+    struct route rbad_diff = server_route("GET", "/tiles/demo/3/4/5.counts?t0=1&t1=2&t0b=3&t1b=4", ds, 1u, g_poly_text);
     CHECK(rbad_diff.kind == ROUTE_BAD_REQUEST);
 
     /* TileJSON routing: clean OK, any query string (even bare '?') -> 400, unknown id -> 404 */
-    struct route tj = server_route("GET", "/api/datasets/demo/tilejson.json", ds, 1u);
+    struct route tj = server_route("GET", "/api/datasets/demo/tilejson.json", ds, 1u, g_poly_text);
     CHECK(tj.kind == ROUTE_TILEJSON && tj.dataset == &ds[0]);
-    CHECK(server_route("HEAD", "/api/datasets/demo/tilejson.json", ds, 1u).kind == ROUTE_TILEJSON);
-    CHECK(server_route("GET", "/api/datasets/demo/tilejson.json?foo=1", ds, 1u).kind == ROUTE_BAD_REQUEST);
-    CHECK(server_route("GET", "/api/datasets/demo/tilejson.json?", ds, 1u).kind == ROUTE_BAD_REQUEST);
-    CHECK(server_route("GET", "/api/datasets/nope/tilejson.json", ds, 1u).kind == ROUTE_NOT_FOUND);
+    CHECK(server_route("HEAD", "/api/datasets/demo/tilejson.json", ds, 1u, g_poly_text).kind == ROUTE_TILEJSON);
+    CHECK(server_route("GET", "/api/datasets/demo/tilejson.json?foo=1", ds, 1u, g_poly_text).kind == ROUTE_BAD_REQUEST);
+    CHECK(server_route("GET", "/api/datasets/demo/tilejson.json?", ds, 1u, g_poly_text).kind == ROUTE_BAD_REQUEST);
+    CHECK(server_route("GET", "/api/datasets/nope/tilejson.json", ds, 1u, g_poly_text).kind == ROUTE_NOT_FOUND);
 
     /* ETag separation: PNG 'T' stays byte-identical to server_tile_etag_ex; counts 'C' is distinct */
     char et_old[SERVER_ETAG_SIZE], et_png[SERVER_ETAG_SIZE], et_cnt[SERVER_ETAG_SIZE];

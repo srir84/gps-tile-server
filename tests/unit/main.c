@@ -8,6 +8,7 @@ int main(void)
     if (status != 0)
         return status;
 
+    check_suite(threadctx_cases, threadctx_cases_count); /* first: its threads race to make the key */
     check_suite(runner_cases, runner_cases_count);
     check_suite(geo_cases, geo_cases_count);
     check_suite(import_cases, import_cases_count);

@@ -13,7 +13,7 @@ WORKDIR /src
 COPY Makefile ./
 COPY src ./src
 COPY www ./www
-COPY tools/embed.sh ./tools/embed.sh
+COPY tools/embed.sh tools/minify.py ./tools/
 ARG GPSTILES_VERSION=2.3.0
 RUN make --no-print-directory GPSTILES_VERSION="${GPSTILES_VERSION}" MODE_FLAGS="-O2" all && \
     strip --strip-all build/gpstiles

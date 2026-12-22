@@ -1,13 +1,13 @@
 /* render.c: tile drawing declared in render.h (DESIGN §5.5). */
 #include "render.h"
 #include <math.h>
-#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <zlib.h>
 #include "geo.h"
 #include "gpt2.h"
 #include "sys.h"
+#include "threadctx.h"
 
 /* Magenta → pink → red → orange → pale yellow, evenly spaced from t = 0 to t = 1 (the bright half of the
  * "magma" scale: even a single point stays visible on a dark base map). */
@@ -136,8 +136,8 @@ struct png_memo_entry {
     unsigned char index; /* 1..255 once assigned into PLTE, 0 before lookup */
 };
 
-/* Per-thread reusable scratch (~1.05 MiB + reusable zlib deflate state), freed automatically via
- * pthread_key_t destructor on thread exit: eliminates ~1.1 MiB/tile malloc/free churn (counts, raw,
+/* Per-thread reusable scratch (~1.05 MiB + reusable zlib deflate state), freed with the thread's
+ * context (threadctx.h): eliminates ~1.1 MiB/tile malloc/free churn (counts, raw,
  * staging, and zlib's ~260 KiB deflate tables) across worker-pool threads with zero shared state. */
 struct render_tls {
     uint64_t counts[RENDER_PIXELS];
@@ -158,10 +158,6 @@ struct render_tls {
     int zready_rgba;
 };
 
-static pthread_once_t render_tls_once = PTHREAD_ONCE_INIT;
-static pthread_key_t render_tls_key;
-static int render_tls_ready;
-
 static void render_tls_destroy(void *ptr)
 {
     struct render_tls *tls = ptr;
@@ -174,43 +170,16 @@ static void render_tls_destroy(void *ptr)
     free(tls);
 }
 
-static void render_tls_atexit(void)
-{
-    if (!render_tls_ready)
-        return;
-    struct render_tls *tls = pthread_getspecific(render_tls_key);
-    if (tls != NULL) {
-        (void)pthread_setspecific(render_tls_key, NULL);
-        render_tls_destroy(tls);
-    }
-}
-
-static void render_tls_init(void)
-{
-    render_tls_ready = (pthread_key_create(&render_tls_key, render_tls_destroy) == 0);
-    if (render_tls_ready)
-        (void)atexit(render_tls_atexit);
-}
-
 static struct render_tls *render_tls_get(int *owned_out)
 {
     *owned_out = 0;
-    pthread_once(&render_tls_once, render_tls_init);
-    if (render_tls_ready) {
-        struct render_tls *tls = pthread_getspecific(render_tls_key);
-        if (tls != NULL)
-            return tls;
-        tls = sys_calloc(1, sizeof *tls);
-        if (tls == NULL)
-            return NULL;
-        if (pthread_setspecific(render_tls_key, tls) == 0)
-            return tls;
-        free(tls);
-    }
-    struct render_tls *fallback = sys_calloc(1, sizeof *fallback);
-    if (fallback != NULL)
+    struct render_tls *tls = threadctx_scratch(THREADCTX_PNG);
+    if (tls != NULL)
+        return tls;
+    tls = sys_calloc(1, sizeof *tls);
+    if (tls != NULL && threadctx_keep(THREADCTX_PNG, tls, render_tls_destroy) != 0)
         *owned_out = 1;
-    return fallback;
+    return tls;
 }
 
 /* Prepares the thread-local reusable deflate stream for `color_type` (3 = indexed Z_RLE, 6 = RGBA

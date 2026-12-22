@@ -124,8 +124,7 @@ void wm_meta_fingerprint(const struct wm_index *wm, uint64_t *fp1, uint64_t *fp2
 const struct wm_params *wm_get_params(const struct wm_index *wm);
 
 /* Per-query heap cursor (one per query/thread, never shared).
- * wm_cursor_acquire / wm_cursor_release reuse one persistent thread-local cursor per worker thread
- * (freed via pthread_key_t destructor on thread exit, and atexit() on the main thread). */
+ * wm_cursor_acquire / wm_cursor_release reuse one cursor per thread, kept in its context (threadctx.h). */
 struct wm_cursor *wm_cursor_new(const struct wm_index *wm);
 void wm_cursor_free(struct wm_cursor *c);
 struct wm_cursor *wm_cursor_acquire(const struct wm_index *wm);

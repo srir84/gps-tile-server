@@ -38,10 +38,17 @@ GC_LDFLAGS := -Wl,--gc-sections
 endif
 B          ?= build
 MODE_FLAGS ?= $(CFLAGS)
-ALL_CFLAGS  = $(WARN) $(MODE_FLAGS) -ffunction-sections -fdata-sections -D_FILE_OFFSET_BITS=64 -pthread -MMD -MP -Isrc -Itests -I$(B)/gen
-# Optimize cold CLI/offline-ingest/control-plane/query-planner/framing objects for size on non-sanitizer builds
-# while keeping all core data-plane kernels (wm, gpt2, for64, radix, render, cache, geo) at full -O2.
-COLD_CFLAGS = $(if $(findstring -fsanitize,$(MODE_FLAGS)),$(ALL_CFLAGS),$(ALL_CFLAGS) -Os)
+ALL_CFLAGS  = $(WARN) $(MODE_FLAGS) -fvisibility=hidden -ffunction-sections -fdata-sections -D_FILE_OFFSET_BITS=64 -pthread -MMD -MP -Isrc -Itests -I$(B)/gen
+# How hard each file is squeezed on non-sanitizer builds (measured in docs/steps/step-40.md):
+#   -O2  the kernels that queries spend their time in: wm, gpt2, for64, radix, render, cache, geo (and everything not listed)
+#   -Os  query planning, import, build, verify, manifests: 12 KB smaller
+#   -Oz  the command line, HTTP framing with the export's row text, and the demo generator: 50 KB smaller (GCC: from 12 on)
+# Together they cost no speed: 12 kinds of query take as long as with -O2 everywhere, single ones -6% to +3%.
+SMALLEST_OBJ = $(patsubst %,$(B)/obj/src/%.o,main server demo)
+COLD_OBJ     = $(patsubst %,$(B)/obj/src/%.o,verify manifest tilefile build import area countswire)
+OZ          := $(shell $(CC) -Oz -E -x c /dev/null > /dev/null 2>&1 && echo -Oz || echo -Os)
+COLD_CFLAGS     = $(if $(findstring -fsanitize,$(MODE_FLAGS)),$(ALL_CFLAGS),$(ALL_CFLAGS) -Os)
+SMALLEST_CFLAGS = $(if $(findstring -fsanitize,$(MODE_FLAGS)),$(ALL_CFLAGS),$(ALL_CFLAGS) $(OZ))
 
 SRC      := $(wildcard src/*.c)
 LIB_SRC  := $(filter-out src/main.c,$(SRC))
@@ -66,7 +73,7 @@ objects = $(patsubst %.c,$(B)/obj/%.o,$(1))
 
 # Everything is rebuilt when the compiler or its flags change, so `make sanitize` can never
 # reuse objects built without sanitizers. Stamps are skipped during `make -n` dry runs.
-BUILD_CONFIG := $(CC) $(ALL_CFLAGS) $(COLD_CFLAGS) $(GC_LDFLAGS) $(LDLIBS)
+BUILD_CONFIG := $(CC) $(ALL_CFLAGS) $(COLD_CFLAGS) $(COLD_OBJ) $(OZ) $(SMALLEST_OBJ) $(GC_LDFLAGS) $(LDLIBS)
 CONFIG_STAMP := $(B)/.build-config
 VERSION_H    := $(B)/gen/version.h
 _DRY_RUN     := $(filter n -n,$(MAKEFLAGS))$(findstring n,$(firstword $(filter-out --% %=%,$(MAKEFLAGS))))
@@ -121,7 +128,7 @@ $(FAULT_CLI_BIN): $(patsubst %.c,$(B)/obj/fi/%.o,$(SRC)) $(B)/obj/tests/fault/fa
 	@mkdir -p $(dir $@)
 	$(CC) $(ALL_CFLAGS) $(GC_LDFLAGS) -o $@ $^ $(LDLIBS)
 
-$(B)/gen/www.c: $(WWW) tools/embed.sh
+$(B)/gen/www.c: $(WWW) tools/embed.sh tools/minify.py
 	@mkdir -p $(dir $@)
 	PYTHON="$(PYTHON)" sh tools/embed.sh $(WWW) > $@.tmp && mv $@.tmp $@
 
@@ -129,43 +136,13 @@ $(WWW_OBJ): $(B)/gen/www.c src/www.h $(CONFIG_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(ALL_CFLAGS) -c -o $@ $<
 
-$(B)/obj/src/main.o: src/main.c $(VERSION_H) $(CONFIG_STAMP)
-	@mkdir -p $(dir $@)
-	$(CC) $(COLD_CFLAGS) -c -o $@ $<
+$(B)/obj/src/main.o $(B)/obj/src/server.o: $(VERSION_H)
 
-$(B)/obj/src/server.o: src/server.c $(VERSION_H) $(CONFIG_STAMP)
+$(SMALLEST_OBJ): $(B)/obj/%.o: %.c $(CONFIG_STAMP)
 	@mkdir -p $(dir $@)
-	$(CC) $(COLD_CFLAGS) -c -o $@ $<
+	$(CC) $(SMALLEST_CFLAGS) -c -o $@ $<
 
-$(B)/obj/src/demo.o: src/demo.c $(CONFIG_STAMP)
-	@mkdir -p $(dir $@)
-	$(CC) $(COLD_CFLAGS) -c -o $@ $<
-
-$(B)/obj/src/verify.o: src/verify.c $(CONFIG_STAMP)
-	@mkdir -p $(dir $@)
-	$(CC) $(COLD_CFLAGS) -c -o $@ $<
-
-$(B)/obj/src/manifest.o: src/manifest.c $(CONFIG_STAMP)
-	@mkdir -p $(dir $@)
-	$(CC) $(COLD_CFLAGS) -c -o $@ $<
-
-$(B)/obj/src/tilefile.o: src/tilefile.c $(CONFIG_STAMP)
-	@mkdir -p $(dir $@)
-	$(CC) $(COLD_CFLAGS) -c -o $@ $<
-
-$(B)/obj/src/build.o: src/build.c $(CONFIG_STAMP)
-	@mkdir -p $(dir $@)
-	$(CC) $(COLD_CFLAGS) -c -o $@ $<
-
-$(B)/obj/src/import.o: src/import.c $(CONFIG_STAMP)
-	@mkdir -p $(dir $@)
-	$(CC) $(COLD_CFLAGS) -c -o $@ $<
-
-$(B)/obj/src/area.o: src/area.c $(CONFIG_STAMP)
-	@mkdir -p $(dir $@)
-	$(CC) $(COLD_CFLAGS) -c -o $@ $<
-
-$(B)/obj/src/countswire.o: src/countswire.c $(CONFIG_STAMP)
+$(COLD_OBJ): $(B)/obj/%.o: %.c $(CONFIG_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(COLD_CFLAGS) -c -o $@ $<
 
@@ -276,7 +253,7 @@ install: $(BIN)
 
 # Browser-local WebAssembly reader (step 36, excluded from default `make` and `tools/embed.sh` -> 0 B native growth).
 EMSDK_IMAGE ?= emscripten/emsdk@sha256:b65cf3fb6a6737d45401458342164e1e5a1f20b5917bc4dc6c445bae6a0f10c1
-WASM_SRC    := src/gpt2.c src/wm.c src/for64.c src/geo.c src/area.c src/render.c src/countswire.c src/tilefile.c src/cache.c src/import.c src/verify.c src/manifest.c wasm/io_wasm.c wasm/gpsw.c
+WASM_SRC    := src/gpt2.c src/wm.c src/for64.c src/geo.c src/area.c src/render.c src/countswire.c src/tilefile.c src/threadctx.c src/cache.c src/import.c src/verify.c src/manifest.c wasm/io_wasm.c wasm/gpsw.c
 WASM_FLAGS  := $(WARN) -Os -flto -DGPSTILES_WASM -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -Isrc -I$(B)/gen \
                -sUSE_ZLIB=1 -sFILESYSTEM=0 -sENVIRONMENT=worker,node -sMODULARIZE=1 -sEXPORT_NAME=createGpstiles \
                -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=2GB \

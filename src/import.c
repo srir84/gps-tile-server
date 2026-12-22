@@ -968,8 +968,8 @@ int import_stream_diag(FILE *in, FILE *out, const struct import_options *options
     }
 
     unsigned long line_number = 0;
-    char *line;
-    size_t length;
+    char *line = NULL;
+    size_t length = 0;
     for (;;) {
         int got = next_line(&reader, &line, &length);
         if (got == LINE_END)

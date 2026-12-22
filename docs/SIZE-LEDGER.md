@@ -23,6 +23,7 @@ Hard invariant: the stripped `gpstiles` release binary must remain **`<= 524,288
 | **Step 36 (Browser-local WASM reader `make wasm`)** | **`445,008 B`** (`+79,280 B` free) | **`461,392 B`** (`+62,896 B` free) | **`464,200 B`** (`+60,088 B` free) | **`61,848 B`** (`next_step=61,848 B`, 2 `LOAD`s `Align=0x10000`) | **`0 B` net native growth across all 3 platforms** (native `build/gpstiles` SHA-256 byte-identical before/after `make wasm`; `wasm/` excluded from default `make` and `tools/embed.sh`). Separate WASM artifact `wasm/dist/gpstiles.wasm` = **`231,040 B`** (`225.6 KiB <= 400 KiB` target, `gpstiles.js` = `9.4 KiB`). Tightened CI `manylinux_2_28-x86_64` cap to exact `445,008 B` |
 | **Step 37 (`v3.0.0` exact single-polygon `GET ?poly=`)** | **`461,392 B`** (`+62,896 B` free) | **`461,392 B`** (`+62,896 B` free) | **`464,408 B`** (`+59,880 B` free) | **`46,984 B`** (`next_step=46,984 B`, 2 `LOAD`s `Align=0x10000`) | Exact C11 integer polygon engine (`<= 64` vertices, `ST_Covers` semantics, 9 hard work budgets + HTTP `422`, `0 B` added to `.gpt2`), `conn::poly_buf` side buffer, generation-stamped ctime header verification, and direct open-fd pre-header/post-flush rechecks. x86_64 delta **`+16,384 B`** (exact Step 37 `461,392 B` ceiling, `+62,896 B` under `524,288 B`); arm64 **`+0 B`** file delta (`46,984 B` 64 KiB `ceiling_gap >= 8,192 B`); macOS arm64 **`+208 B`** (`464,408 B`) |
 | **Step 38 (`v3.0.0` opt-in disjoint epoch segments + `.gpsm` + `merge`)** | **`477,888 B`** (`+46,400 B` free) | **`461,512 B`** (`+62,776 B` free) | **`517,976 B`** (`+6,312 B` free) | **`14,888 B`** (`next_step=14,888 B`, 2 `LOAD`s `Align=0x10000`) | Opt-in `GPT2_FLAG_EPOCH_SLOT` (`--grid`/`--slot`), `.gpsm` manifest (`GPSMAN1\0`, `K <= 64`, `fcntl(F_SETLKW)` dir lock, stage-then-verify, cross-manifest `gc`), zero-sort M-way `merge --compact` / `merge -o`, live refcounted `dsview` hot-reload (off-reactor retire, `reload_reserved_fds`, `K=64` inline-304 `0.085 ms`), and WASM multi-file `.gpsm` drop (`wasm/dist/gpstiles.wasm` = **`249,826 B`** `<= 400 KiB`). Cold CLI/planner/framing objects (`main`, `server`, `manifest`, `verify`, `tilefile`, `build`, `import`, `area`, `countswire`, `demo`) compiled with `-Os` while all 7 core data-plane kernels (`wm`, `gpt2`, `for64`, `radix`, `render`, `cache`, `geo`) stay at `-O2`. x86_64 delta **`+16,496 B`** (`+3,984 B` under `481,872 B` cap); arm64 `ceiling_gap = 14,888 B >= 8,192 B`; all 3 platforms `<= 524,288 B` (`GLIBC <= 2.28`) |
+| **Step 40 (room to grow)** | **`473,592 B`** (`+50,696 B` free) | **`440,832 B`** (`+83,456 B` free) | **`471,320 B`** (`+52,968 B` free) | **`83,292 B`** (no padding in the file) | One context per thread instead of static thread state, shrunk page files, hidden symbols, `-Oz` / `-Os` for rarely used files, and an arm64 layout whose alignment is in memory only, so the file no longer grows in 64 KiB steps. **Room for more code and constants: `46,556 B` (`macos-arm64`), `83,292 B` (`linux-arm64`), `45,542 B` (`linux-x86_64`).** WASM is a separate artifact with its own 400 KiB limit |
 
 ## Step Budgets (v2.4.0 & v3.0.0)
 
@@ -39,3 +40,25 @@ Hard invariant: the stripped `gpstiles` release binary must remain **`<= 524,288
 | **39** | Bare-metal Linux NVMe + EBS gp3 + DuckDB/ClickHouse/PostGIS/Polygon benchmarks | `0 B` |
 
 Sum of all future feature caps (Steps 32–38): **`49,664 B` (`48.5 KiB`)**, comfortably inside all three platforms' measured headroom (`89.4 KiB` x86_64, `72.3 KiB` ARM64 64 KiB cliff `ceiling_gap`, `75.2 KiB` macOS arm64). Note: because ARM64 ELF and macOS Mach-O binaries step in `64 KiB` / `16 KiB` alignment quanta, per-step delta caps are tracked primarily on `linux-x86_64` (`4 KiB` alignment) and `size -A` `.text + .rodata + .data.rel.ro` sums, while `<= 524,288 B` and ARM64 `ceiling_gap` are enforced unconditionally on every platform.
+
+## Step budgets of stage 10 (steps 40–51)
+
+Free bytes are not room: parts of the file start on a new page, so one more byte can cost 16 KiB on macOS. Since step 40 the gate ([`tools/size-gate.sh`](../tools/size-gate.sh) `--min-gap plan`) measures **room**: how much code and constants can still be added, wherever they go, before the file passes 524,288 B. Its plan is what the steps still to come may add; each step lowers the plan by its own budget.
+
+| Step | Feature | May add |
+|---|---|---:|
+| **40** | Room to grow | re-baseline |
+| **41** | `.gpsm` repair: local time base, statistics by search, optional rollup | `<= +8,192 B` |
+| **42** | `poly` and `?snapshot=` on every surface, `--basemap` | `<= +6,144 B` |
+| **43** | `libgpstiles` (separate artifact); exact time quantiles in the program | `<= +2,048 B` |
+| **44** | Arrow and DuckDB (separate artifacts) | `0 B` |
+| **45** | Reading from object storage (WASM and a packer) | `0 B` |
+| **46** | WebGL map page, compressed inside the program | `<= +2,048 B` |
+| **47** | Time-first copy (`.gpti`), only if it wins its race | `<= +4,096 B` |
+| **48** | Zones: `.gpzone` and `/zonal` | `<= +6,144 B` |
+| **49** | Seconds below the time step | `<= +3,072 B` |
+| **50** | Columns and measures | `<= +6,144 B` |
+| **51** | Entities and tracks | `<= +3,072 B` |
+| | **Together** | **`40,960 B`** |
+
+The plan after step 40 is therefore `40,960 B` on `macos-arm64` and `linux-x86_64`. On `linux-arm64` it is `65,536 B`: the packed layout has to keep a whole 64 KiB step free, so that a build by an ordinary linker (Ubuntu's, a distribution's) still fits.

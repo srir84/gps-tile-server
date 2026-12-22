@@ -1468,8 +1468,8 @@ static void *popcnt_race_worker(void *arg)
 
 static void wm_popcount_dispatch_matches_scalar_swar(void)
 {
-    /* Run synchronized workers FIRST (before any serial wm_popcount64 / wm_has_hw_popcnt call in
-     * this process) so concurrent first-use pthread_once initialization is genuinely exercised. */
+    /* Forget which popcount this CPU has, so the workers really race to find out (earlier suites have asked). */
+    wm_set_sw_popcnt_for_test(0);
     _Atomic int go = 0;
     pthread_t tids[8];
     struct popcnt_race_arg args[8];
@@ -3922,7 +3922,7 @@ static void wm_read_batch_spans_carry_hit_fence_generation_and_corrupt(void)
 
 const struct check_case wm_cases[] = {
     {"wm_popcount_dispatch_matches_scalar_swar",
-     "broken x86-64 popcnt dispatch, wrong SWAR bitmask, untested software fallback, unsafe error sanitization, or first-use pthread_once data race across threads (step 24)",
+     "broken x86-64 popcnt dispatch, wrong SWAR bitmask, untested software fallback, unsafe error sanitization, or a data race when threads first ask which popcount the CPU has (step 24)",
      wm_popcount_dispatch_matches_scalar_swar},
     {"wm_params_and_filter_respect_quantized_interval_and_partition_additivity",
      "wrong bucket step selection, UB on negative/extreme timestamps, sub-step empty window returning points, or partition additivity broken at integer cuts (step 21)",

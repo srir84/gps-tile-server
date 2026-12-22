@@ -396,6 +396,17 @@ try:
     else:
         mmap_note = f"skipped mmap check on {sysname}"
 
+    # The page asks /healthz, which answers 503 once a damaged file was read: the browser gets a server without one.
+    proc.terminate()
+    proc.communicate()
+    proc = subprocess.Popen([gpstiles_bin, "serve", "--port", "0", str(v2_link), str(v1_link)],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    ready, _, _ = select.select([proc.stdout], [], [], 10)
+    line = proc.stdout.readline() if ready else ""
+    assert line.startswith("gpstiles serve: http://127.0.0.1:"), line
+    port = int(line.rsplit(":", 1)[1].strip().rstrip("/"))
+    assert get_simple("/healthz")[0] == 200
+
     if browser.available():
         loaded = """(() => { const t = [...document.querySelectorAll("#map .heat-tile img")];
           return t.length > 0 && t.every((i) => i.complete && i.naturalWidth === 256); })()"""

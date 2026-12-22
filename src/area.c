@@ -3,7 +3,6 @@
 
 #include <errno.h>
 #include <math.h>
-#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <zlib.h>
@@ -14,6 +13,7 @@
 #include "render.h"
 #include "wm.h"
 #include "sys.h"
+#include "threadctx.h"
 
 #define SCAN_LIMIT 64 /* an edge square with at most this many points is checked point by point */
 #ifndef TIME_COUNT_INIT_CAP
@@ -313,17 +313,13 @@ static enum area_status area_err_from_wm(enum wm_err we)
 }
 
 /* Reusable per-thread interval buffer for two-phase coalesced timed /count (0 malloc/free on
- * steady-state HTTP requests; freed via pthread_key_t destructor on thread exit and atexit). */
+ * steady-state HTTP requests; the thread's context frees it, threadctx.h). */
 struct area_iv_pool {
     struct wm_interval *iv;
     size_t cap;
     int tls_pooled;
     int in_use;
 };
-
-static pthread_once_t g_area_iv_once = PTHREAD_ONCE_INIT;
-static pthread_key_t g_area_iv_key;
-static int g_area_iv_ready = 0;
 
 static void area_iv_pool_free(struct area_iv_pool *p)
 {
@@ -333,55 +329,17 @@ static void area_iv_pool_free(struct area_iv_pool *p)
     free(p);
 }
 
-static void area_iv_tls_destroy(void *ptr)
+static void area_iv_destroy(void *ptr)
 {
     area_iv_pool_free((struct area_iv_pool *)ptr);
 }
 
-static void area_iv_tls_atexit(void)
-{
-    if (!g_area_iv_ready)
-        return;
-    struct area_iv_pool *p = pthread_getspecific(g_area_iv_key);
-    if (p != NULL && !p->in_use) {
-        (void)pthread_setspecific(g_area_iv_key, NULL);
-        area_iv_pool_free(p);
-    }
-}
-
-static void area_iv_tls_init(void)
-{
-    if (pthread_key_create(&g_area_iv_key, area_iv_tls_destroy) == 0) {
-        g_area_iv_ready = 1;
-        (void)atexit(area_iv_tls_atexit);
-    }
-}
-
 static struct area_iv_pool *area_iv_acquire(void)
 {
-    pthread_once(&g_area_iv_once, area_iv_tls_init);
-    if (g_area_iv_ready) {
-        struct area_iv_pool *p = pthread_getspecific(g_area_iv_key);
-        if (p == NULL) {
-            p = sys_calloc(1, sizeof *p);
-            if (p == NULL)
-                return NULL;
-            p->iv = sys_malloc(TIME_COUNT_INIT_CAP * sizeof *p->iv);
-            if (p->iv == NULL) {
-                free(p);
-                return NULL;
-            }
-            p->cap = TIME_COUNT_INIT_CAP;
-            if (pthread_setspecific(g_area_iv_key, p) == 0) {
-                p->tls_pooled = 1;
-                p->in_use = 1;
-            }
-            return p;
-        }
-        if (!p->in_use) {
-            p->in_use = 1;
-            return p;
-        }
+    struct area_iv_pool *kept = threadctx_scratch(THREADCTX_INTERVALS);
+    if (kept != NULL && !kept->in_use) {
+        kept->in_use = 1;
+        return kept;
     }
     struct area_iv_pool *p = sys_calloc(1, sizeof *p);
     if (p == NULL)
@@ -392,6 +350,10 @@ static struct area_iv_pool *area_iv_acquire(void)
         return NULL;
     }
     p->cap = TIME_COUNT_INIT_CAP;
+    if (kept == NULL && threadctx_keep(THREADCTX_INTERVALS, p, area_iv_destroy) == 0) {
+        p->tls_pooled = 1;
+        p->in_use = 1;
+    }
     return p;
 }
 

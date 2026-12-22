@@ -7,7 +7,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
-#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,39 +19,54 @@
 
 #include "gpt2.h"
 #include "sys.h"
+#include "threadctx.h"
 
-static _Thread_local char g_tilefile_last_err[192];
-static _Thread_local struct tilefile_explain g_tilefile_explain;
 static _Atomic uint64_t g_total_chunk_reads;
 static _Atomic uint64_t g_total_png_encodes;
 
 void tilefile_explain_reset(void)
 {
-    memset(&g_tilefile_explain, 0, sizeof g_tilefile_explain);
+    struct threadctx *t = threadctx_get();
+    if (t != NULL)
+        memset(&t->explain, 0, sizeof t->explain);
 }
 
 void tilefile_explain_get(struct tilefile_explain *out)
 {
-    if (out != NULL)
-        *out = g_tilefile_explain;
+    if (out == NULL)
+        return;
+    const struct threadctx *t = threadctx_get();
+    if (t != NULL)
+        *out = t->explain;
+    else
+        memset(out, 0, sizeof *out);
 }
 
 void tilefile_explain_add(const struct tilefile_explain *delta)
 {
-    if (delta == NULL)
+    struct threadctx *t = threadctx_get();
+    if (delta == NULL || t == NULL)
         return;
-    g_tilefile_explain.chunk_reads += delta->chunk_reads;
-    g_tilefile_explain.cache_hits += delta->cache_hits;
-    g_tilefile_explain.bytes_crc += delta->bytes_crc;
-    g_tilefile_explain.ranks += delta->ranks;
-    g_tilefile_explain.intervals += delta->intervals;
-    g_tilefile_explain.edges += delta->edges;
-    g_tilefile_explain.wm_extracts += delta->wm_extracts;
+    t->explain.chunk_reads += delta->chunk_reads;
+    t->explain.cache_hits += delta->cache_hits;
+    t->explain.bytes_crc += delta->bytes_crc;
+    t->explain.ranks += delta->ranks;
+    t->explain.intervals += delta->intervals;
+    t->explain.edges += delta->edges;
+    t->explain.wm_extracts += delta->wm_extracts;
 }
+
+/* Adds to one of this thread's counters (nothing to add to when the thread has no context). */
+#define COUNT_EXPLAIN(field, n)                 \
+    do {                                        \
+        struct threadctx *t_ = threadctx_get(); \
+        if (t_ != NULL)                         \
+            t_->explain.field += (n);           \
+    } while (0)
 
 void tilefile_explain_inc_chunk_reads(uint64_t n)
 {
-    g_tilefile_explain.chunk_reads += n;
+    COUNT_EXPLAIN(chunk_reads, n);
     atomic_fetch_add_explicit(&g_total_chunk_reads, n, memory_order_relaxed);
 }
 
@@ -73,32 +87,32 @@ uint64_t tilefile_total_png_encodes(void)
 
 void tilefile_explain_inc_cache_hits(uint64_t n)
 {
-    g_tilefile_explain.cache_hits += n;
+    COUNT_EXPLAIN(cache_hits, n);
 }
 
 void tilefile_explain_inc_bytes_crc(uint64_t n)
 {
-    g_tilefile_explain.bytes_crc += n;
+    COUNT_EXPLAIN(bytes_crc, n);
 }
 
 void tilefile_explain_inc_ranks(uint64_t n)
 {
-    g_tilefile_explain.ranks += n;
+    COUNT_EXPLAIN(ranks, n);
 }
 
 void tilefile_explain_inc_intervals(uint64_t n)
 {
-    g_tilefile_explain.intervals += n;
+    COUNT_EXPLAIN(intervals, n);
 }
 
 void tilefile_explain_inc_edges(uint64_t n)
 {
-    g_tilefile_explain.edges += n;
+    COUNT_EXPLAIN(edges, n);
 }
 
 void tilefile_explain_inc_wm_extracts(uint64_t n)
 {
-    g_tilefile_explain.wm_extracts += n;
+    COUNT_EXPLAIN(wm_extracts, n);
 }
 
 struct tilefile_counts_tls {
@@ -106,32 +120,9 @@ struct tilefile_counts_tls {
     int in_use;
 };
 
-static pthread_once_t g_tf_counts_once = PTHREAD_ONCE_INIT;
-static pthread_key_t g_tf_counts_key;
-static int g_tf_counts_ready = 0;
-
 static void tf_counts_destroy(void *ptr)
 {
     free(ptr);
-}
-
-static void tf_counts_atexit(void)
-{
-    if (!g_tf_counts_ready)
-        return;
-    struct tilefile_counts_tls *tls = pthread_getspecific(g_tf_counts_key);
-    if (tls != NULL && !tls->in_use) {
-        (void)pthread_setspecific(g_tf_counts_key, NULL);
-        free(tls);
-    }
-}
-
-static void tf_counts_init(void)
-{
-    if (pthread_key_create(&g_tf_counts_key, tf_counts_destroy) == 0) {
-        g_tf_counts_ready = 1;
-        (void)atexit(tf_counts_atexit);
-    }
 }
 
 uint64_t *tilefile_counts_acquire(int *owned_out)
@@ -139,21 +130,18 @@ uint64_t *tilefile_counts_acquire(int *owned_out)
     if (owned_out == NULL)
         return NULL;
     *owned_out = 0;
-    pthread_once(&g_tf_counts_once, tf_counts_init);
-    if (g_tf_counts_ready) {
-        struct tilefile_counts_tls *tls = pthread_getspecific(g_tf_counts_key);
-        if (tls == NULL) {
-            tls = sys_malloc(sizeof *tls);
-            if (tls != NULL) {
-                tls->in_use = 1;
-                if (pthread_setspecific(g_tf_counts_key, tls) == 0)
-                    return tls->counts;
-                free(tls);
-            }
-        } else if (!tls->in_use) {
+    struct tilefile_counts_tls *tls = threadctx_scratch(THREADCTX_COUNTS);
+    if (tls == NULL) {
+        tls = sys_malloc(sizeof *tls);
+        if (tls != NULL) {
             tls->in_use = 1;
-            return tls->counts;
+            if (threadctx_keep(THREADCTX_COUNTS, tls, tf_counts_destroy) == 0)
+                return tls->counts;
+            free(tls);
         }
+    } else if (!tls->in_use) {
+        tls->in_use = 1;
+        return tls->counts;
     }
     uint64_t *fallback = sys_malloc(256u * 256u * sizeof *fallback);
     if (fallback != NULL && owned_out != NULL)
@@ -169,22 +157,25 @@ void tilefile_counts_release(uint64_t *counts, int owned)
         free(counts);
         return;
     }
-    if (g_tf_counts_ready) {
-        struct tilefile_counts_tls *tls = pthread_getspecific(g_tf_counts_key);
-        if (tls != NULL && tls->counts == counts)
-            tls->in_use = 0;
-    }
+    struct tilefile_counts_tls *tls = threadctx_scratch(THREADCTX_COUNTS);
+    if (tls != NULL && tls->counts == counts)
+        tls->in_use = 0;
 }
 
 void tilefile_clear_error(void)
 {
-    g_tilefile_last_err[0] = '\0';
+    struct threadctx *t = threadctx_get();
+    if (t != NULL)
+        t->last_error[0] = '\0';
 }
 
 void tilefile_record_error(const char *source, const char *what, uint64_t where, int has_where, int sys_errno)
 {
-    if (g_tilefile_last_err[0] != '\0')
+    struct threadctx *t = threadctx_get();
+    if (t == NULL || t->last_error[0] != '\0')
         return; /* first error sticks until cleared */
+    char *text = t->last_error;
+    const size_t cap = sizeof t->last_error;
     const char *msg = what != NULL && what[0] != '\0' ? what : "unknown error";
     char errbuf[96];
     errbuf[0] = '\0';
@@ -195,34 +186,33 @@ void tilefile_record_error(const char *source, const char *what, uint64_t where,
     }
     int n = 0;
     if (source == NULL || source[0] == '\0') {
-        n = snprintf(g_tilefile_last_err, sizeof g_tilefile_last_err, "%s", msg);
+        n = snprintf(text, cap, "%s", msg);
     } else if (has_where && errbuf[0] != '\0') {
-        n = snprintf(g_tilefile_last_err, sizeof g_tilefile_last_err, "%s: %s (where=%" PRIu64 ", %s)",
-                     source, msg, where, errbuf);
+        n = snprintf(text, cap, "%s: %s (where=%" PRIu64 ", %s)", source, msg, where, errbuf);
     } else if (has_where) {
-        n = snprintf(g_tilefile_last_err, sizeof g_tilefile_last_err, "%s: %s (where=%" PRIu64 ")",
-                     source, msg, where);
+        n = snprintf(text, cap, "%s: %s (where=%" PRIu64 ")", source, msg, where);
     } else if (errbuf[0] != '\0') {
-        n = snprintf(g_tilefile_last_err, sizeof g_tilefile_last_err, "%s: %s (%s)", source, msg, errbuf);
+        n = snprintf(text, cap, "%s: %s (%s)", source, msg, errbuf);
     } else {
-        n = snprintf(g_tilefile_last_err, sizeof g_tilefile_last_err, "%s: %s", source, msg);
+        n = snprintf(text, cap, "%s: %s", source, msg);
     }
     if (n <= 0) {
-        g_tilefile_last_err[0] = '\0';
+        text[0] = '\0';
         return;
     }
-    size_t len = (size_t)n < sizeof g_tilefile_last_err ? (size_t)n : sizeof g_tilefile_last_err - 1u;
+    size_t len = (size_t)n < cap ? (size_t)n : cap - 1u;
     for (size_t i = 0; i < len; i++) {
-        unsigned char ch = (unsigned char)g_tilefile_last_err[i];
+        unsigned char ch = (unsigned char)text[i];
         if (ch < 0x20u || ch >= 0x7fu || ch == '"')
-            g_tilefile_last_err[i] = ' ';
+            text[i] = ' ';
     }
-    g_tilefile_last_err[len] = '\0';
+    text[len] = '\0';
 }
 
 const char *tilefile_last_error(void)
 {
-    return g_tilefile_last_err;
+    const struct threadctx *t = threadctx_peek(); /* no context: nothing recorded, or no memory to record it in */
+    return t != NULL ? t->last_error : "";
 }
 
 static uint32_t load_le32(const unsigned char *p)

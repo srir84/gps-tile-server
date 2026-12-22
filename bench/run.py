@@ -68,7 +68,7 @@ def git_info():
     r_st = run_cmd(["git", "status", "--porcelain"], cwd=ROOT, check=False, timeout=10)
     dirty = bool(r_st.stdout.decode("utf-8", errors="replace").strip()) if r_st.returncode == 0 else True
     r_src = run_cmd(
-        ["git", "status", "--porcelain", "--", "Makefile", "src", "www", "tools/embed.sh"],
+        ["git", "status", "--porcelain", "--", "Makefile", "src", "www", "tools/embed.sh", "tools/minify.py"],
         cwd=ROOT, check=False, timeout=10,
     )
     src_dirty = bool(r_src.stdout.decode("utf-8", errors="replace").strip()) if r_src.returncode == 0 else True

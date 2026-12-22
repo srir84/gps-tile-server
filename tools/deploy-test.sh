@@ -50,8 +50,17 @@ current() {
     readlink "$GPSTILES_HOME/current" 2> /dev/null
 }
 
-deploy() { # release name, program
-    GPSTILES_RELEASE=$1 GPSTILES_BINARY=$2 tools/deploy.sh deploy > "$work/deploy.out" 2>&1
+deploy() { # release name, program. Ended after two minutes, so that a program that hangs can't hang this test.
+    GPSTILES_RELEASE=$1 GPSTILES_BINARY=$2 tools/deploy.sh deploy > "$work/deploy.out" 2>&1 &
+    local deployer=$! watchdog status
+    { sleep 120; kill "$deployer"; sleep 10; kill -9 "$deployer"; } > /dev/null 2>&1 &
+    watchdog=$!
+    disown "$watchdog"
+    wait "$deployer"
+    status=$?
+    pkill -P "$watchdog" 2> /dev/null
+    kill "$watchdog" 2> /dev/null
+    return $status
 }
 
 # Two tiny datasets (v1 .gpt and v2 .gpt2, 3 points) and the test programs.
@@ -210,17 +219,19 @@ ok "a release failing as the service is rolled back to test-good-1, which answer
 # 5–7. Programs that exit at once, serve bad tiles, list no dataset, answer 200 for a bad URL, have no map page or
 # a wrong one, hang, or
 # hang and ignore SIGTERM are refused before the service is touched, and none is left running.
-start=$(date +%s)
+slowest=0
 for bad in exits bad-tiles corrupt-png missing-id no-404 no-page wrong-page hangs hangs-ignoring-term; do
+    start=$(date +%s)
     deploy "test-$bad" "$work/bin/$bad" && fail "the $bad program was accepted"
+    seconds=$(($(date +%s) - start))
+    [ $seconds -le $slowest ] || slowest=$seconds
+    [ $seconds -lt 30 ] || fail "refusing the $bad program took $seconds s: something waited for a program that hangs"
     grep -q "pre-flight" "$work/deploy.out" || fail "the $bad program wasn't caught by the pre-flight: $(tail -2 "$work/deploy.out")"
     [ "$(current)" = releases/test-good-1 ] || fail "the $bad program changed current"
 done
-seconds=$(($(date +%s) - start))
-[ $seconds -lt 90 ] || fail "refusing them took $seconds s"
 pgrep -f "$work/bin/" > /dev/null && fail "a refused program is still running: $(pgrep -fl "$work/bin/")"
 tools/deploy.sh smoke > /dev/null || fail "the service doesn't answer after the refused releases"
-ok "9 bad programs refused in the pre-flight ($seconds s), none left running, the service untouched"
+ok "9 bad programs refused in the pre-flight (the slowest in $slowest s), none left running, the service untouched"
 
 # 7b. A deploy interrupted (SIGTERM) after the switch puts the old release back and unlocks.
 GPSTILES_RELEASE=test-interrupted GPSTILES_BINARY=$work/bin/fails-as-service tools/deploy.sh deploy > "$work/deploy.out" 2>&1 &

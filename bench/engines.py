@@ -241,6 +241,7 @@ def compute_v2_src_fingerprint():
     files = [
         ROOT / "Makefile",
         ROOT / "tools/embed.sh",
+        ROOT / "tools/minify.py",
         ROOT / "bench/evict_check.c",
         ROOT / "bench/Dockerfile.gpstiles",
     ]

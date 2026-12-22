@@ -22,6 +22,7 @@
 #include "import.h"
 #include "read_batch.h"
 #include "sys.h"
+#include "threadctx.h"
 
 #define WM_CRC_CHUNK (16u * 1024u * 1024u)
 #define WM_STAGE_SIZE 65536u
@@ -82,23 +83,18 @@ uint32_t wm_popcount64_sw(uint64_t x)
 }
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__POPCNT__)
-static pthread_once_t g_wm_popcnt_once = PTHREAD_ONCE_INIT;
-static int g_wm_popcnt_real = 1;       /* 1=sw, 2=hw; initialized strictly inside pthread_once */
-static _Atomic int g_wm_popcnt_state = 0; /* 0=uninit, 1=sw, 2=hw */
+static _Atomic int g_wm_popcnt_state; /* 0=not asked yet, 1=software, 2=hardware */
 
-static void wm_x86_popcnt_init(void)
-{
-    __builtin_cpu_init();
-    g_wm_popcnt_real = __builtin_cpu_supports("popcnt") ? 2 : 1;
-    atomic_store_explicit(&g_wm_popcnt_state, g_wm_popcnt_real, memory_order_release);
-}
-
+/* Every thread that asks first gets the same answer from the CPU, so no lock or once-guard is needed. One that asked
+ * while a test forced an answer (wm_set_sw_popcnt_for_test) leaves that in place. */
 static inline int wm_x86_popcnt_supported(void)
 {
-    int s = atomic_load_explicit(&g_wm_popcnt_state, memory_order_acquire);
+    int s = atomic_load_explicit(&g_wm_popcnt_state, memory_order_relaxed);
     if (s == 0) {
-        pthread_once(&g_wm_popcnt_once, wm_x86_popcnt_init);
-        s = atomic_load_explicit(&g_wm_popcnt_state, memory_order_acquire);
+        __builtin_cpu_init();
+        const int cpu = __builtin_cpu_supports("popcnt") ? 2 : 1;
+        if (atomic_compare_exchange_strong_explicit(&g_wm_popcnt_state, &s, cpu, memory_order_relaxed, memory_order_relaxed))
+            s = cpu; /* else s is now what the other thread stored */
     }
     return s == 2;
 }
@@ -208,8 +204,7 @@ int wm_has_hw_popcnt(void)
 
 void wm_set_sw_popcnt_for_test(int enable)
 {
-    pthread_once(&g_wm_popcnt_once, wm_x86_popcnt_init);
-    atomic_store_explicit(&g_wm_popcnt_state, enable ? 1 : g_wm_popcnt_real, memory_order_release);
+    atomic_store_explicit(&g_wm_popcnt_state, enable ? 1 : 0, memory_order_relaxed); /* 0: ask the CPU again */
 }
 
 static uint32_t popcount64(uint64_t x)
@@ -1732,32 +1727,9 @@ static void wm_cursor_unpin_all(struct wm_cursor *c)
     c->lvl_pin_ds_id = 0u;
 }
 
-static pthread_once_t g_wm_tls_once = PTHREAD_ONCE_INIT;
-static pthread_key_t g_wm_tls_key;
-static int g_wm_tls_ready = 0;
-
-static void wm_tls_destroy(void *ptr)
+static void wm_cursor_destroy(void *ptr)
 {
     wm_cursor_free((struct wm_cursor *)ptr);
-}
-
-static void wm_tls_atexit(void)
-{
-    if (!g_wm_tls_ready)
-        return;
-    struct wm_cursor *c = pthread_getspecific(g_wm_tls_key);
-    if (c != NULL && !c->in_use) {
-        (void)pthread_setspecific(g_wm_tls_key, NULL);
-        wm_cursor_free(c);
-    }
-}
-
-static void wm_tls_init(void)
-{
-    if (pthread_key_create(&g_wm_tls_key, wm_tls_destroy) == 0) {
-        g_wm_tls_ready = 1;
-        (void)atexit(wm_tls_atexit);
-    }
 }
 
 static int wm_ensure_io(struct wm_cursor *c)
@@ -1842,34 +1814,28 @@ struct wm_cursor *wm_cursor_acquire(const struct wm_index *wm)
     if (wm == NULL)
         return NULL;
     int eager_io = wm_active_cache(wm) == NULL;
-    pthread_once(&g_wm_tls_once, wm_tls_init);
-    if (g_wm_tls_ready) {
-        struct wm_cursor *c = pthread_getspecific(g_wm_tls_key);
-        if (c == NULL) {
-            c = wm_cursor_alloc_internal(wm, eager_io);
-            if (c == NULL)
-                return NULL;
-            if (pthread_setspecific(g_wm_tls_key, c) == 0) {
-                c->tls_pooled = 1;
-                c->in_use = 1;
-            }
-            return c;
-        }
-        if (!c->in_use) {
-            c->wm = wm;
-            c->err = WM_OK;
-            c->sys_errno = 0;
-            c->io_reads = 0u;
-            c->level_regressions = 0u;
-            c->multi_span_batches = 0u;
-            c->byte_cap_carries = 0u;
-            c->last_level = -1;
-            c->budget = NULL;
+    struct wm_cursor *c = threadctx_scratch(THREADCTX_WM_CURSOR);
+    if (c == NULL) {
+        c = wm_cursor_alloc_internal(wm, eager_io);
+        if (c != NULL && threadctx_keep(THREADCTX_WM_CURSOR, c, wm_cursor_destroy) == 0) {
+            c->tls_pooled = 1;
             c->in_use = 1;
-            return c;
         }
+        return c;
     }
-    return wm_cursor_alloc_internal(wm, eager_io);
+    if (c->in_use)
+        return wm_cursor_alloc_internal(wm, eager_io);
+    c->wm = wm;
+    c->err = WM_OK;
+    c->sys_errno = 0;
+    c->io_reads = 0u;
+    c->level_regressions = 0u;
+    c->multi_span_batches = 0u;
+    c->byte_cap_carries = 0u;
+    c->last_level = -1;
+    c->budget = NULL;
+    c->in_use = 1;
+    return c;
 }
 
 void wm_cursor_release(struct wm_cursor *c)

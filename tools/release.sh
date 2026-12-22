@@ -153,14 +153,32 @@ else
     # binutils 2.41 separate-code does not add ~110 KiB of zero-page padding).
     mode_flags="-O2 -fPIE -fno-asynchronous-unwind-tables -fno-unwind-tables"
     gc_ldflags="-Wl,--gc-sections -pie -Wl,-z,relro,-z,now"
-    if [ "$arch_tag" = arm64 ]; then
-        gc_ldflags="$gc_ldflags -Wl,-z,noseparate-code"
-    fi
     build_cc="${RELEASE_CC:-cc}"
     case "$build_cc" in
         cc|gcc|clang) ;;
         *) die "RELEASE_CC must be cc, gcc, or clang (got '$build_cc')" ;;
     esac
+    if [ "$arch_tag" = arm64 ]; then
+        gc_ldflags="$gc_ldflags -Wl,-z,noseparate-code"
+        # The data made read-only at start (RELRO) must end on a 64 KiB page. GNU ld gets there by padding the FILE, up
+        # to 64 KiB of nothing. Its own link script with two edits pads in memory instead (what LLVM's lld does): same
+        # protection on every page size, no wasted bytes. A linker that prints another script keeps its own layout.
+        # ld lays the file out twice, so both edits must give the same address the second time.
+        printf 'int main(void) { return 0; }\n' > "$work/probe.c"
+        "$build_cc" $mode_flags $gc_ldflags -Wl,--verbose -o "$work/probe" "$work/probe.c" 2> /dev/null |
+            awk '/^=====/ { n++; next } n == 1' > "$work/default.ld"
+        page='CONSTANT (MAXPAGESIZE)'
+        sed -e "s/^  \\. = DATA_SEGMENT_ALIGN ($page, CONSTANT (COMMONPAGESIZE));\$/  __code_end = .;\\
+&\\
+  . = ALIGN (__code_end, $page) + (__code_end \\& ($page - 1));/" \
+            -e "s/^  \\. = DATA_SEGMENT_RELRO_END (.*, \\.);\$/  __relro_end = .;\\
+  .relro_padding (NOLOAD) : { . = ALIGN ($page); }\\
+  . = DATA_SEGMENT_RELRO_END (0, .);\\
+  . = . + (__relro_end \\& ($page - 1));/" "$work/default.ld" > "$work/packed.ld"
+        if [ "$(grep -c '__code_end = \.;\|__relro_end = \.;' "$work/packed.ld")" = 2 ]; then
+            gc_ldflags="$gc_ldflags -Wl,-T,$work/packed.ld"
+        fi
+    fi
 fi
 
 env -u MAKEFLAGS -u MFLAGS -u GNUMAKEFLAGS -u MAKEFILES -u CFLAGS -u CPPFLAGS -u LDFLAGS -u LDLIBS \
@@ -293,6 +311,8 @@ fi
 stripped_bytes=$(python3 -I -B -c 'import os, sys; print(os.path.getsize(sys.argv[1]))' "$stage/gpstiles") || exit 1
 [ "$stripped_bytes" -gt 0 ] && [ "$stripped_bytes" -le "$MAX_STRIPPED_BYTES" ] ||
     die "stripped binary size ${stripped_bytes} B exceeds ${MAX_STRIPPED_BYTES} B limit"
+GITHUB_STEP_SUMMARY='' bash "$ROOT/tools/size-gate.sh" --candidate "$stage/gpstiles" --max-bytes "$MAX_STRIPPED_BYTES" \
+    > "$work/gate.log" 2>&1 || die "$(grep 'ERROR' "$work/gate.log" || tail -3 "$work/gate.log")"
 LC_ALL=C grep -q 'src="/app.js"' "$stage/gpstiles" ||
     die "stripped release binary lost src=\"/app.js\" marker required by tools/deploy.sh has_page()"
 

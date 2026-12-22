@@ -178,8 +178,8 @@ uint64_t tilefile_total_chunk_reads(void);
 void tilefile_inc_png_encodes(uint64_t n);
 uint64_t tilefile_total_png_encodes(void);
 
-/* Thread-local reusable 65,536-pixel count buffer (512 KiB) for timed tile rendering
- * (avoids per-request 512 KiB malloc/munmap page-fault churn; freed on thread exit / atexit). */
+/* One reusable 65,536-pixel count buffer (512 KiB) per thread for timed tile rendering (no 512 KiB malloc and
+ * page faults per request); kept in the thread's context (threadctx.h, which frees it). */
 uint64_t *tilefile_counts_acquire(int *owned_out);
 void tilefile_counts_release(uint64_t *counts, int owned);
 

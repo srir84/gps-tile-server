@@ -224,7 +224,7 @@ int main(void)
 }
 EOF
 "${CC:-cc}" -std=c11 -O2 -D_FILE_OFFSET_BITS=64 -pthread -Isrc "$work/area_standalone.c" \
-    src/area.c src/tilefile.c src/gpt2.c src/wm.c src/cache.c src/for64.c src/geo.c src/import.c \
+    src/area.c src/tilefile.c src/threadctx.c src/gpt2.c src/wm.c src/cache.c src/for64.c src/geo.c src/import.c \
     -lm -lz -o "$work/area_standalone" || fail "standalone area.o link failed (countswire/server dependency leaked)"
 "$work/area_standalone" || fail "standalone area.o binary returned non-zero"
 ok "standalone area.o link intact (zero countswire.o / server.o dependency; shallow-CI safe)"

@@ -134,8 +134,8 @@ int gpt2_epoch_slot_info(const struct gpt2_file *g, struct gpt2_epoch_slot *out)
 
 struct gpt2_cursor *gpt2_cursor_new(const struct gpt2_file *g);
 void gpt2_cursor_free(struct gpt2_cursor *c);
-/* Persistent thread-local cursor pool (freed via pthread_key_t destructor on worker exit, and
- * atexit() on the main thread). Always resets sticky errors and private slots on acquire. */
+/* One cursor per thread, kept for reuse in the thread's context (threadctx.h, which frees it). Always resets
+ * sticky errors and private slots on acquire. */
 struct gpt2_cursor *gpt2_cursor_acquire(const struct gpt2_file *g);
 void gpt2_cursor_release(struct gpt2_cursor *c);
 void gpt2_cursor_set_budget(struct gpt2_cursor *c, struct wm_work_budget *budget);

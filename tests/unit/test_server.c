@@ -14,6 +14,8 @@
 #include "server.h"
 #include "wm.h"
 
+static char g_poly_text[SERVER_MAX_POLY_TEXT + 1]; /* where server_route() puts a decoded ?poly= */
+
 static void etag_compute_is_deterministic_and_sensitive_to_bytes_and_points(void)
 {
     char a[SERVER_ETAG_SIZE], b[SERVER_ETAG_SIZE], c[SERVER_ETAG_SIZE], d[SERVER_ETAG_SIZE];
@@ -140,10 +142,10 @@ static void prerender_tile_etag_and_render_fingerprint_are_deterministic(void)
 static void server_route_recognizes_metrics_endpoint(void)
 {
     struct dataset none = {0};
-    CHECK(server_route("GET", "/metrics", &none, 0).kind == ROUTE_METRICS);
-    CHECK(server_route("HEAD", "/metrics", &none, 0).kind == ROUTE_METRICS);
-    CHECK(server_route("POST", "/metrics", &none, 0).kind == ROUTE_BAD_METHOD);
-    CHECK(server_route("GET", "/metrics/extra", &none, 0).kind == ROUTE_NOT_FOUND);
+    CHECK(server_route("GET", "/metrics", &none, 0, g_poly_text).kind == ROUTE_METRICS);
+    CHECK(server_route("HEAD", "/metrics", &none, 0, g_poly_text).kind == ROUTE_METRICS);
+    CHECK(server_route("POST", "/metrics", &none, 0, g_poly_text).kind == ROUTE_BAD_METHOD);
+    CHECK(server_route("GET", "/metrics/extra", &none, 0, g_poly_text).kind == ROUTE_NOT_FOUND);
 }
 
 static void export_rate_floor_token_bucket_catches_tricklers_and_caps_bursts(void)
@@ -336,19 +338,19 @@ static void server_route_histogram_parser_validates_bbox_bins_and_rejects_time(v
 
     /* Valid bins=64, 128, 256 for GET and HEAD. */
     struct route r;
-    r = server_route("GET", "/api/datasets/timed/histogram?bbox=116,39,117,40&bins=64", ds, 2);
+    r = server_route("GET", "/api/datasets/timed/histogram?bbox=116,39,117,40&bins=64", ds, 2, g_poly_text);
     CHECK(r.kind == ROUTE_HISTOGRAM && r.dataset == &ds[0] && r.hist_bins == 64u);
-    r = server_route("HEAD", "/api/datasets/timed/histogram?bins=128&bbox=-180,-85,180,85", ds, 2);
+    r = server_route("HEAD", "/api/datasets/timed/histogram?bins=128&bbox=-180,-85,180,85", ds, 2, g_poly_text);
     CHECK(r.kind == ROUTE_HISTOGRAM && r.hist_bins == 128u);
-    r = server_route("GET", "/api/datasets/timed/histogram?bbox=0,0,1,1&bins=256", ds, 2);
+    r = server_route("GET", "/api/datasets/timed/histogram?bbox=0,0,1,1&bins=256", ds, 2, g_poly_text);
     CHECK(r.kind == ROUTE_HISTOGRAM && r.hist_bins == 256u);
 
     /* Bad methods / unknown dataset. */
-    CHECK(server_route("POST", "/api/datasets/timed/histogram?bbox=0,0,1,1&bins=64", ds, 2).kind == ROUTE_BAD_METHOD);
-    CHECK(server_route("GET", "/api/datasets/nope/histogram?bbox=0,0,1,1&bins=64", ds, 2).kind == ROUTE_NOT_FOUND);
+    CHECK(server_route("POST", "/api/datasets/timed/histogram?bbox=0,0,1,1&bins=64", ds, 2, g_poly_text).kind == ROUTE_BAD_METHOD);
+    CHECK(server_route("GET", "/api/datasets/nope/histogram?bbox=0,0,1,1&bins=64", ds, 2, g_poly_text).kind == ROUTE_NOT_FOUND);
 
     /* Untimed dataset -> 400. */
-    CHECK(server_route("GET", "/api/datasets/untimed/histogram?bbox=0,0,1,1&bins=64", ds, 2).kind == ROUTE_BAD_REQUEST);
+    CHECK(server_route("GET", "/api/datasets/untimed/histogram?bbox=0,0,1,1&bins=64", ds, 2, g_poly_text).kind == ROUTE_BAD_REQUEST);
 
     /* Invalid / missing / duplicate / non-canonical bins, unknown params (incl. t0/t1/limit), bad bbox -> 400. */
     static const char *const bad_urls[] = {
@@ -377,7 +379,7 @@ static void server_route_histogram_parser_validates_bbox_bins_and_rejects_time(v
         "/api/datasets/timed/export.csv?bbox=0,0,1,1&&limit=10",
     };
     for (size_t i = 0u; i < sizeof bad_urls / sizeof bad_urls[0]; i++)
-        CHECK(server_route("GET", bad_urls[i], ds, 2).kind == ROUTE_BAD_REQUEST);
+        CHECK(server_route("GET", bad_urls[i], ds, 2, g_poly_text).kind == ROUTE_BAD_REQUEST);
 
     tilefile_close(&ds[0].file);
     tilefile_close(&ds[1].file);
@@ -409,22 +411,22 @@ static void server_route_tile_parser_validates_max_v_and_rejects_unknown_params(
 
     /* Valid combinations: bare, ?v=1, ?v=<32hex>, ?max=1, ?max=UINT64_MAX, ?t0&t1&max&v. */
     struct route r;
-    r = server_route("GET", "/tiles/untimed/0/0/0.png", ds, 2);
+    r = server_route("GET", "/tiles/untimed/0/0/0.png", ds, 2, g_poly_text);
     CHECK(r.kind == ROUTE_TILE && r.has_max == 0 && r.has_v == 0 && r.has_time == 0);
-    r = server_route("GET", "/tiles/timed/0/0/0.png?", ds, 2);
+    r = server_route("GET", "/tiles/timed/0/0/0.png?", ds, 2, g_poly_text);
     CHECK(r.kind == ROUTE_TILE && r.has_max == 0 && r.has_v == 0 && r.has_time == 0);
 
-    r = server_route("GET", "/tiles/untimed/0/0/0.png?v=1", ds, 2);
+    r = server_route("GET", "/tiles/untimed/0/0/0.png?v=1", ds, 2, g_poly_text);
     CHECK(r.kind == ROUTE_TILE && r.has_v == 1 && strcmp(r.v_tag, "1") == 0);
 
-    r = server_route("GET", "/tiles/untimed/0/0/0.png?max=1", ds, 2);
+    r = server_route("GET", "/tiles/untimed/0/0/0.png?max=1", ds, 2, g_poly_text);
     CHECK(r.kind == ROUTE_TILE && r.has_max == 1 && r.max_scale == 1u);
 
-    r = server_route("GET", "/tiles/timed/0/0/0.png?max=18446744073709551615&v=0123456789abcdef0123456789abcdef", ds, 2);
+    r = server_route("GET", "/tiles/timed/0/0/0.png?max=18446744073709551615&v=0123456789abcdef0123456789abcdef", ds, 2, g_poly_text);
     CHECK(r.kind == ROUTE_TILE && r.has_max == 1 && r.max_scale == UINT64_MAX && r.has_v == 1 &&
           strcmp(r.v_tag, "0123456789abcdef0123456789abcdef") == 0);
 
-    r = server_route("GET", "/tiles/timed/0/0/0.png?t0=1700000000&t1=1700000060&max=42&v=Ab_1-z", ds, 2);
+    r = server_route("GET", "/tiles/timed/0/0/0.png?t0=1700000000&t1=1700000060&max=42&v=Ab_1-z", ds, 2, g_poly_text);
     CHECK(r.kind == ROUTE_TILE && r.has_time == 1 && r.t0 == 1700000000 && r.t1 == 1700000060 &&
           r.has_max == 1 && r.max_scale == 42u && r.has_v == 1 && strcmp(r.v_tag, "Ab_1-z") == 0);
 
@@ -457,7 +459,7 @@ static void server_route_tile_parser_validates_max_v_and_rejects_unknown_params(
         "/tiles/timed/0/0/0.png?max=5&&v=1",
     };
     for (size_t i = 0u; i < sizeof bad_tiles / sizeof bad_tiles[0]; i++)
-        CHECK(server_route("GET", bad_tiles[i], ds, 2).kind == ROUTE_BAD_REQUEST);
+        CHECK(server_route("GET", bad_tiles[i], ds, 2, g_poly_text).kind == ROUTE_BAD_REQUEST);
 
     tilefile_close(&ds[0].file);
     tilefile_close(&ds[1].file);
@@ -652,11 +654,11 @@ static void server_route_poly_selection_and_422_size_cap(void)
     CHECK(tilefile_check(v2buf, (size_t)sz, &ds[1].file) == TILEFILE_OK);
 
     /* Accepted poly on count, histogram, export (literal commas and %2C), plus HEAD. */
-    struct route r = server_route("GET", "/api/datasets/timed/count?poly=-1,0,1,0,0,1&t0=1&t1=2", ds, 2);
+    struct route r = server_route("GET", "/api/datasets/timed/count?poly=-1,0,1,0,0,1&t0=1&t1=2", ds, 2, g_poly_text);
     CHECK(r.kind == ROUTE_COUNT && r.has_poly == 1 && strcmp(r.poly_text, "-1,0,1,0,0,1") == 0 && r.has_time == 1);
-    r = server_route("HEAD", "/api/datasets/timed/histogram?poly=-1%2C0%2C1%2C0%2C0%2C1&bins=128", ds, 2);
+    r = server_route("HEAD", "/api/datasets/timed/histogram?poly=-1%2C0%2C1%2C0%2C0%2C1&bins=128", ds, 2, g_poly_text);
     CHECK(r.kind == ROUTE_HISTOGRAM && r.has_poly == 1 && strcmp(r.poly_text, "-1,0,1,0,0,1") == 0 && r.hist_bins == 128u);
-    r = server_route("GET", "/api/datasets/timed/export.csv?poly=-1,0,1,0,0,1&limit=50&include_time=1", ds, 2);
+    r = server_route("GET", "/api/datasets/timed/export.csv?poly=-1,0,1,0,0,1&limit=50&include_time=1", ds, 2, g_poly_text);
     CHECK(r.kind == ROUTE_EXPORT && r.has_poly == 1 && r.limit == 50u && r.include_time == 1);
 
     /* Exact 3199 decoded bytes accepted into route; 3200 decoded bytes -> ROUTE_UNPROCESSABLE (422);
@@ -665,36 +667,39 @@ static void server_route_poly_selection_and_422_size_cap(void)
     size_t p = (size_t)snprintf(url, sizeof url, "/api/datasets/timed/count?poly=");
     memset(url + p, '1', 3199u);
     url[p + 3199u] = '\0';
-    r = server_route("GET", url, ds, 2);
+    r = server_route("GET", url, ds, 2, g_poly_text);
     CHECK(r.kind == ROUTE_COUNT && r.has_poly == 1 && strlen(r.poly_text) == 3199u);
     url[p + 3199u] = '1';
     url[p + 3200u] = '\0';
-    r = server_route("GET", url, ds, 2);
+    r = server_route("GET", url, ds, 2, g_poly_text);
     CHECK(r.kind == ROUTE_UNPROCESSABLE && r.dataset == &ds[1]);
     memcpy(url + p + 3200u, "%00", 4u);
-    CHECK(server_route("GET", url, ds, 2).kind == ROUTE_BAD_REQUEST);
+    CHECK(server_route("GET", url, ds, 2, g_poly_text).kind == ROUTE_BAD_REQUEST);
     memcpy(url + p + 3200u, "%ZZ", 4u);
-    CHECK(server_route("GET", url, ds, 2).kind == ROUTE_BAD_REQUEST);
+    CHECK(server_route("GET", url, ds, 2, g_poly_text).kind == ROUTE_BAD_REQUEST);
     url[p + 3200u] = '\0';
 
     /* Reject mixed bbox+poly, missing both, duplicate poly, encoded NUL, bare/empty poly, hotspots/tile poly, POST. */
-    CHECK(server_route("GET", "/api/datasets/timed/count?bbox=0,0,1,1&poly=0,0,1,0,0,1", ds, 2).kind == ROUTE_BAD_REQUEST);
-    CHECK(server_route("GET", "/api/datasets/timed/count?t0=1&t1=2", ds, 2).kind == ROUTE_BAD_REQUEST);
-    CHECK(server_route("GET", "/api/datasets/timed/count?poly=0,0,1,0,0,1&poly=0,0,1,0,0,1", ds, 2).kind == ROUTE_BAD_REQUEST);
-    CHECK(server_route("GET", "/api/datasets/timed/count?poly=0%00,0,1,0,0,1", ds, 2).kind == ROUTE_BAD_REQUEST);
-    CHECK(server_route("GET", "/api/datasets/timed/count?poly=", ds, 2).kind == ROUTE_BAD_REQUEST);
-    CHECK(server_route("GET", "/api/datasets/timed/histogram?poly=0,0,1,0,0,1&bins=128&t0=1&t1=2", ds, 2).kind == ROUTE_BAD_REQUEST);
-    CHECK(server_route("GET", "/api/datasets/untimed/histogram?poly=0,0,1,0,0,1&bins=128", ds, 2).kind == ROUTE_BAD_REQUEST);
-    CHECK(server_route("GET", "/api/datasets/timed/hotspots?poly=0,0,1,0,0,1", ds, 2).kind == ROUTE_BAD_REQUEST);
-    CHECK(server_route("GET", "/tiles/timed/0/0/0.png?poly=0,0,1,0,0,1", ds, 2).kind == ROUTE_BAD_REQUEST);
-    CHECK(server_route("GET", "/tiles/timed/0/0/0.counts?poly=0,0,1,0,0,1", ds, 2).kind == ROUTE_BAD_REQUEST);
-    CHECK(server_route("POST", "/api/datasets/timed/count?poly=0,0,1,0,0,1", ds, 2).kind == ROUTE_BAD_METHOD);
+    CHECK(server_route("GET", "/api/datasets/timed/count?bbox=0,0,1,1&poly=0,0,1,0,0,1", ds, 2, g_poly_text).kind == ROUTE_BAD_REQUEST);
+    CHECK(server_route("GET", "/api/datasets/timed/count?t0=1&t1=2", ds, 2, g_poly_text).kind == ROUTE_BAD_REQUEST);
+    CHECK(server_route("GET", "/api/datasets/timed/count?poly=0,0,1,0,0,1&poly=0,0,1,0,0,1", ds, 2, g_poly_text).kind == ROUTE_BAD_REQUEST);
+    CHECK(server_route("GET", "/api/datasets/timed/count?poly=0%00,0,1,0,0,1", ds, 2, g_poly_text).kind == ROUTE_BAD_REQUEST);
+    CHECK(server_route("GET", "/api/datasets/timed/count?poly=", ds, 2, g_poly_text).kind == ROUTE_BAD_REQUEST);
+    /* No buffer for the text: refused, not written through NULL. */
+    CHECK(server_route("GET", "/api/datasets/timed/count?poly=0,0,1,0,0,1", ds, 2, NULL).kind == ROUTE_BAD_REQUEST);
+    CHECK(server_route("GET", "/api/datasets/timed/count?bbox=0,0,1,1", ds, 2, NULL).kind == ROUTE_COUNT);
+    CHECK(server_route("GET", "/api/datasets/timed/histogram?poly=0,0,1,0,0,1&bins=128&t0=1&t1=2", ds, 2, g_poly_text).kind == ROUTE_BAD_REQUEST);
+    CHECK(server_route("GET", "/api/datasets/untimed/histogram?poly=0,0,1,0,0,1&bins=128", ds, 2, g_poly_text).kind == ROUTE_BAD_REQUEST);
+    CHECK(server_route("GET", "/api/datasets/timed/hotspots?poly=0,0,1,0,0,1", ds, 2, g_poly_text).kind == ROUTE_BAD_REQUEST);
+    CHECK(server_route("GET", "/tiles/timed/0/0/0.png?poly=0,0,1,0,0,1", ds, 2, g_poly_text).kind == ROUTE_BAD_REQUEST);
+    CHECK(server_route("GET", "/tiles/timed/0/0/0.counts?poly=0,0,1,0,0,1", ds, 2, g_poly_text).kind == ROUTE_BAD_REQUEST);
+    CHECK(server_route("POST", "/api/datasets/timed/count?poly=0,0,1,0,0,1", ds, 2, g_poly_text).kind == ROUTE_BAD_METHOD);
 
     /* server_head_decide reports 422 for >3199 decoded bytes while keeping 414 for >=8192 request lines. */
     char head_buf[4096];
     int hn = snprintf(head_buf, sizeof head_buf, "GET %s HTTP/1.1\r\nHost: localhost\r\n\r\n", url);
     CHECK(hn > 0 && (size_t)hn < sizeof head_buf);
-    struct server_head_state st = {.used = (size_t)hn};
+    struct server_head_state st = {.used = (size_t)hn, .poly_text = g_poly_text};
     struct server_head_decision dec;
     server_head_decide(head_buf, &st, ds, 2, &dec);
     CHECK(dec.status == SERVER_HEAD_ERROR && dec.error_code == 422 && dec.route.dataset == &ds[1]);
@@ -702,7 +707,7 @@ static void server_route_poly_selection_and_422_size_cap(void)
     char big_head[SERVER_MAX_REQUEST + 1];
     size_t bp = (size_t)snprintf(big_head, sizeof big_head, "GET /api/datasets/timed/count?poly=");
     memset(big_head + bp, '1', SERVER_MAX_REQUEST - bp);
-    struct server_head_state bst = {.used = SERVER_MAX_REQUEST};
+    struct server_head_state bst = {.used = SERVER_MAX_REQUEST, .poly_text = g_poly_text};
     server_head_decide(big_head, &bst, ds, 2, &dec);
     CHECK(dec.status == SERVER_HEAD_ERROR && dec.error_code == 414);
 

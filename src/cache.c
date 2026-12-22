@@ -50,11 +50,11 @@ struct blkcache {
     struct cache_shard shards[BLKCACHE_SHARDS];
 };
 
-static _Atomic uint64_t g_next_ds_id = 1u;
+static _Atomic uint64_t g_last_ds_id; /* 0 = none given yet */
 
 uint64_t blkcache_next_dataset_id(void)
 {
-    return atomic_fetch_add_explicit(&g_next_ds_id, 1u, memory_order_relaxed);
+    return atomic_fetch_add_explicit(&g_last_ds_id, 1u, memory_order_relaxed) + 1u;
 }
 
 static uint64_t splitmix64(uint64_t x)

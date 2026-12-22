@@ -1,6 +1,6 @@
 # Step reports
 
-gpstiles is being built in small, reviewed steps across nine stages (v1 in stages 1–5; v2 in stage 6; world-class hardening & optimization in stage 7; v2.4.0 ecosystem & WASM in stage 8; v3.0.0 spatial/epoch moat in stage 9). Each report has the real command output, the bugs planted to prove the tests, and what the reviewers found.
+gpstiles is being built in small, reviewed steps across ten stages (v1 in stages 1–5; v2 in stage 6; world-class hardening & optimization in stage 7; v2.4.0 ecosystem & WASM in stage 8; v3.0.0 spatial/epoch moat in stage 9; embedding and analytics in stage 10). Each report has the real command output, the bugs planted to prove the tests, and what the reviewers found.
 
 | Stage | Step | Built |
 |---|---|---|
@@ -46,6 +46,7 @@ gpstiles is being built in small, reviewed steps across nine stages (v1 in stage
 | | [36](step-36.md) | Browser-local WASM reader (`make wasm`, `231 KiB` `.wasm`, `0 B` net native growth): synchronous `FileReaderSync` + persistent OPFS + multi-tab Service Worker driving unmodified `www/`, verified on 45 golden vectors, 2,000 live queries, 100 bit-flips, and headless Chrome (`v2.4.0` complete) |
 | 9 · v3.0.0 spatial & epochs | [37](step-37.md) | Exact single-polygon `GET ?poly=` (`/count`, `/histogram`, `/export.csv`, `0 B` `.gpt2` format change): exact C11 integer `ST_Covers` kernel (`<= 64` vertices), 9 hard work budgets + HTTP `422`, PostGIS SRID-0 40/40 differential, `461,392 B` x86_64 (`+62,896 B` headroom) |
 | | [38](step-38.md) | Opt-in immutable disjoint time-epoch segments (`build --grid/--slot`), `.gpsm` binary manifest (`K <= 64`, `fcntl(F_SETLKW)` dir lock, stage-then-verify, cross-manifest `gc`), live `dsview` hot-reload (`K=64` inline-304 `0.085 ms`), streaming M-way `merge`, and WASM multi-file `.gpsm` drop (`249.8 KiB` `.wasm`), `477,888 B` x86_64 (`+46,400 B` under `512 KiB` hard cap) |
+| 10 · room, embedding, analytics | [40](step-40.md) | Room to grow: one context per thread, shrunk page files, size settings per file and an arm64 layout without padding. macOS 517,976 → 471,320 B; room for 45 KB more code on every platform, checked by a gate that grows real programs |
 
 ## Where the evidence is
 

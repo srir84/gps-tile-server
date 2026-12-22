@@ -150,12 +150,13 @@ struct route {
     char v_tag[SERVER_VTAG_LEN + 1];
     int include_time;            /* 1 when opt-in &include_time=1 is set on ROUTE_EXPORT */
     int has_poly;                /* 1 when ?poly= replaces ?bbox= on COUNT, HISTOGRAM, or EXPORT */
-    const char *poly_text;       /* bounded decoded ?poly= (in conn::poly_buf or standalone TLS); validated on workers */
+    const char *poly_text;       /* decoded ?poly=, in the caller's buffer; checked on workers */
 };
 
-/* Standalone helpers borrow thread-local polygon text storage until the next call on that thread;
- * production server_run*() stores decoded ?poly= text in per-connection conn::poly_buf. */
-struct route server_route(const char *method, const char *target, const struct dataset *datasets, size_t count);
+/* The decoded ?poly= text goes to poly_text (SERVER_MAX_POLY_TEXT + 1 bytes), which must live as long as the route.
+ * With NULL, a request with ?poly= gets 400. */
+struct route server_route(const char *method, const char *target, const struct dataset *datasets, size_t count,
+                          char *poly_text);
 
 enum server_head_status {
     SERVER_HEAD_INCOMPLETE = 0, /* need more bytes */
@@ -167,6 +168,7 @@ struct server_head_state {
     size_t used;
     size_t scan_pos;
     int skipped_leading_crlf;
+    char *poly_text; /* as for server_route() */
 };
 
 enum server_http_method {

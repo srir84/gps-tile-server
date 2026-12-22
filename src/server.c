@@ -38,6 +38,8 @@
 #include "geo.h"
 #include "manifest.h"
 #include "render.h"
+#include "sys.h"
+#include "threadctx.h"
 #include "version.h"
 
 #ifndef GPSTILES_VERSION
@@ -718,9 +720,8 @@ static int valid_v_token(const char *s)
 
 /* Shared shape-parameter selector for /count, /histogram, and /export.csv (step 37):
  * requires exactly one of bbox or poly. Bbox is parsed inline (unchanged); poly is decoded once
- * into caller-provided `poly_buf[0..poly_cap)` and validated on workers, never on the reactor. */
-static int parse_shape_param(const char *query, struct route *r, char *poly_buf, size_t poly_cap,
-                             const char **why_out, int *is_422_out)
+ * into the caller's poly_text (SERVER_MAX_POLY_TEXT + 1 bytes) and validated on workers, never on the reactor. */
+static int parse_shape_param(const char *query, struct route *r, char *poly_text, const char **why_out, int *is_422_out)
 {
     *is_422_out = 0;
     int bare_b = 0, bare_p = 0;
@@ -755,7 +756,11 @@ static int parse_shape_param(const char *query, struct route *r, char *poly_buf,
         *why_out = "poly must list 3 to 64 lon,lat vertices";
         return -1;
     }
-    int found = query_value(query, "poly", poly_buf, poly_cap);
+    if (poly_text == NULL) {
+        *why_out = "poly isn't accepted here";
+        return -1;
+    }
+    int found = query_value(query, "poly", poly_text, SERVER_MAX_POLY_TEXT + 1u);
     if (found < 0) {
         if (found == QUERY_TOO_LONG) {
             *why_out = "poly exceeds 3199 decoded bytes";
@@ -765,16 +770,16 @@ static int parse_shape_param(const char *query, struct route *r, char *poly_buf,
         *why_out = found == QUERY_TWICE ? "poly is given more than once" : "poly has a bad %-escape";
         return -1;
     }
-    if (found == 0 || poly_buf[0] == '\0') {
+    if (found == 0 || poly_text[0] == '\0') {
         *why_out = "poly must list 3 to 64 lon,lat vertices";
         return -1;
     }
     r->has_poly = 1;
-    r->poly_text = poly_buf;
+    r->poly_text = poly_text;
     return 0;
 }
 
-static struct route histogram_route(const struct dataset *d, const char *query, char *poly_buf, size_t poly_cap)
+static struct route histogram_route(const struct dataset *d, const char *query, char *poly_text)
 {
     static const char *const hist_names[] = {"bbox", "poly", "bins", NULL};
     if (!known_parameters(query, hist_names))
@@ -802,7 +807,7 @@ static struct route histogram_route(const struct dataset *d, const char *query, 
 
     const char *why = "bbox=west,south,east,north is required";
     int is_422 = 0;
-    if (parse_shape_param(query, &r, poly_buf, poly_cap, &why, &is_422) != 0)
+    if (parse_shape_param(query, &r, poly_text, &why, &is_422) != 0)
         return (struct route){.kind = is_422 ? ROUTE_UNPROCESSABLE : ROUTE_BAD_REQUEST, .dataset = d, .message = why};
     return r;
 }
@@ -864,8 +869,7 @@ static struct route hotspots_route(const struct dataset *d, const char *query)
     return r;
 }
 
-static struct route box_route(enum route_kind kind, const struct dataset *d, const char *query,
-                              char *poly_buf, size_t poly_cap)
+static struct route box_route(enum route_kind kind, const struct dataset *d, const char *query, char *poly_text)
 {
     static const char *const count_names[] = {"bbox", "poly", "t0", "t1", NULL};
     static const char *const export_names[] = {"bbox", "poly", "limit", "t0", "t1", "include_time", NULL};
@@ -907,7 +911,7 @@ static struct route box_route(enum route_kind kind, const struct dataset *d, con
         }
     }
     int is_422 = 0;
-    if (parse_shape_param(query, &r, poly_buf, poly_cap, &why, &is_422) != 0)
+    if (parse_shape_param(query, &r, poly_text, &why, &is_422) != 0)
         return (struct route){.kind = is_422 ? ROUTE_UNPROCESSABLE : ROUTE_BAD_REQUEST, .dataset = d, .message = why};
     return r;
 }
@@ -918,16 +922,9 @@ static struct route box_route(enum route_kind kind, const struct dataset *d, con
 #define SERVER_NOINLINE
 #endif
 
-static _Thread_local char tls_poly_buf[SERVER_MAX_POLY_TEXT + 1];
-
-static SERVER_NOINLINE struct route server_route_into(const char *method, const char *target,
-                                                      const struct dataset *datasets, size_t count, char *poly_buf,
-                                                      size_t poly_cap)
+SERVER_NOINLINE struct route server_route(const char *method, const char *target, const struct dataset *datasets,
+                                          size_t count, char *poly_text)
 {
-    if (poly_buf == NULL || poly_cap == 0u) {
-        poly_buf = tls_poly_buf;
-        poly_cap = sizeof tls_poly_buf;
-    }
     if (strcmp(method, "GET") != 0 && strcmp(method, "HEAD") != 0)
         return error_route(ROUTE_BAD_METHOD, "only GET and HEAD are supported");
     size_t length = strcspn(target, "?");
@@ -967,10 +964,10 @@ static SERVER_NOINLINE struct route server_route_into(const char *method, const 
             return (struct route){.kind = ROUTE_TILEJSON, .dataset = d};
         }
         if (kind == ROUTE_HISTOGRAM)
-            return histogram_route(d, query, poly_buf, poly_cap);
+            return histogram_route(d, query, poly_text);
         if (kind == ROUTE_HOTSPOTS)
             return hotspots_route(d, query);
-        return box_route(kind, d, query, poly_buf, poly_cap);
+        return box_route(kind, d, query, poly_text);
     }
     if (length > sizeof tiles - 1 && memcmp(target, tiles, sizeof tiles - 1) == 0) {
         const char *part[4], *p = target + sizeof tiles - 1;
@@ -1053,11 +1050,6 @@ static SERVER_NOINLINE struct route server_route_into(const char *method, const 
         return r;
     }
     return error_route(ROUTE_NOT_FOUND, "not found");
-}
-
-struct route server_route(const char *method, const char *target, const struct dataset *datasets, size_t count)
-{
-    return server_route_into(method, target, datasets, count, NULL, 0u);
 }
 
 /* ---- Timing, HTTP Date, and Export-Writer Helpers ---- */
@@ -4890,10 +4882,9 @@ static int has_crlf(const char *buf, size_t used)
     return 0;
 }
 
-static SERVER_NOINLINE void head_decide_into(char *buf, struct server_head_state *st, const struct dataset *datasets,
+SERVER_NOINLINE void server_head_decide_opts(char *buf, struct server_head_state *st, const struct dataset *datasets,
                                              size_t count, const char *const *allow_hosts, size_t allow_host_count,
-                                             int allow_cors, char *poly_buf, size_t poly_cap,
-                                             struct server_head_decision *out)
+                                             int allow_cors, struct server_head_decision *out)
 {
     memset(out, 0, sizeof *out);
     if (buf == NULL || st == NULL) {
@@ -4981,7 +4972,7 @@ static SERVER_NOINLINE void head_decide_into(char *buf, struct server_head_state
             out->route = error_route(ROUTE_BAD_REQUEST, "request body not supported");
             return;
         }
-        out->route = server_route_into("GET", req.target, datasets, count, poly_buf, poly_cap);
+        out->route = server_route("GET", req.target, datasets, count, st->poly_text);
         out->is_options = 1;
         out->status = SERVER_HEAD_OK;
         out->head_len = hlen;
@@ -4992,7 +4983,7 @@ static SERVER_NOINLINE void head_decide_into(char *buf, struct server_head_state
         return;
     }
 
-    struct route r = server_route_into(req.method, req.target, datasets, count, poly_buf, poly_cap);
+    struct route r = server_route(req.method, req.target, datasets, count, st->poly_text);
     out->route = r;
     if (r.kind == ROUTE_BAD_METHOD) {
         out->status = SERVER_HEAD_ERROR;
@@ -5032,13 +5023,6 @@ static SERVER_NOINLINE void head_decide_into(char *buf, struct server_head_state
     out->host_len = req.host != NULL ? req.host_length : 0u;
     out->http11 = req.http11;
     out->keep_alive = req.saw_close ? 0 : (req.http11 ? 1 : req.saw_keep_alive);
-}
-
-void server_head_decide_opts(char *buf, struct server_head_state *st, const struct dataset *datasets,
-                             size_t count, const char *const *allow_hosts, size_t allow_host_count, int allow_cors,
-                             struct server_head_decision *out)
-{
-    head_decide_into(buf, st, datasets, count, allow_hosts, allow_host_count, allow_cors, NULL, 0u, out);
 }
 
 void server_head_decide(char *buf, struct server_head_state *st, const struct dataset *datasets, size_t count,
@@ -5339,10 +5323,10 @@ static void reactor_try_dispatch(struct server_ctx *s, struct conn *c, size_t *a
         .used = c->used,
         .scan_pos = c->scan_pos,
         .skipped_leading_crlf = c->skipped_leading_crlf,
+        .poly_text = c->poly_buf,
     };
     struct server_head_decision dec;
-    head_decide_into(c->buf, &hst, s->datasets, s->count, s->allow_hosts, s->allow_host_count, s->cors_enabled,
-                     c->poly_buf, sizeof c->poly_buf, &dec);
+    server_head_decide_opts(c->buf, &hst, s->datasets, s->count, s->allow_hosts, s->allow_host_count, s->cors_enabled, &dec);
     c->used = hst.used;
     c->scan_pos = hst.scan_pos;
     c->skipped_leading_crlf = hst.skipped_leading_crlf;

@@ -1,8 +1,13 @@
 #!/bin/bash
-# size-gate.sh: enforces the stripped gpstiles binary ceiling (<= 512 KiB), optional baseline delta cap,
-# and Linux AArch64 64 KiB ELF LOAD alignment cliff check across release tarballs or binaries.
+# size-gate.sh: enforces the stripped gpstiles binary ceiling (<= 512 KiB), an optional cap on growth over a baseline, and
+# a minimum of room: bytes of code and constants that can still be added, wherever they go, before the file passes the
+# ceiling. That is less than the free bytes, because parts of the file start on a new page (64 KiB on Linux AArch64, 16 KiB
+# on macOS, 4 KiB on x86-64). On Linux a pointer in a constant table takes 32 of these bytes: 8, and 24 to relocate it.
+# On macOS the first writable static that starts non-zero costs a whole page on top, so "plan" refuses one.
 # Usage: tools/size-gate.sh --candidate PATH [--baseline PATH] [--max-bytes 524288] [--max-delta N]
-#                           [--min-arm64-gap N] [--label NAME] [--summary-file PATH]
+#                           [--min-gap N|plan] [--min-arm64-gap N (AArch64 only)] [--label NAME] [--summary-file PATH]
+# "plan" is the room the steps still to come need on that platform: ROOM_PLAN below, from docs/SIZE-LEDGER.md. Each step
+# lowers it by what it was allowed to add.
 set -eu
 
 candidate=""
@@ -10,6 +15,7 @@ baseline=""
 max_bytes=524288
 max_delta=""
 min_arm64_gap=""
+min_gap=""
 label=""
 summary_file="${GITHUB_STEP_SUMMARY:-}"
 
@@ -25,10 +31,11 @@ while [ "$#" -gt 0 ]; do
         --max-bytes)      [ "$#" -ge 2 ] || die "missing value for --max-bytes"; max_bytes=$2; shift 2 ;;
         --max-delta)      [ "$#" -ge 2 ] || die "missing value for --max-delta"; max_delta=$2; shift 2 ;;
         --min-arm64-gap)  [ "$#" -ge 2 ] || die "missing value for --min-arm64-gap"; min_arm64_gap=$2; shift 2 ;;
+        --min-gap)        [ "$#" -ge 2 ] || die "missing value for --min-gap"; min_gap=$2; shift 2 ;;
         --label)          [ "$#" -ge 2 ] || die "missing value for --label"; label=$2; shift 2 ;;
         --summary-file)   [ "$#" -ge 2 ] || die "missing value for --summary-file"; summary_file=$2; shift 2 ;;
         -h|--help)
-            sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *) die "unknown argument: $1" ;;
@@ -62,16 +69,21 @@ if [ -n "$min_arm64_gap" ]; then
         ''|*[!0-9]*) die "bad --min-arm64-gap '$min_arm64_gap'" ;;
     esac
 fi
+case "$min_gap" in
+    plan) ;;
+    *[!0-9]*) die "bad --min-gap '$min_gap'" ;;
+esac
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/gpstiles-sizegate.XXXXXX") || exit 1
 trap 'rm -rf "$work"' EXIT
 
 PY=${PYTHON:-python3}
-"$PY" -I -B - "$work" "$candidate" "$baseline" "$max_bytes" "$max_delta" "$min_arm64_gap" "$label" "$summary_file" <<'PY'
+"$PY" -I -B - "$work" "$candidate" "$baseline" "$max_bytes" "$max_delta" "$min_arm64_gap" "$label" "$summary_file" "$min_gap" <<'PY'
 import os
 import pathlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -84,6 +96,8 @@ max_delta = int(sys.argv[5]) if sys.argv[5] != "" else None
 min_arm64_gap = int(sys.argv[6]) if sys.argv[6] != "" else None
 label = sys.argv[7] or cand_in.name
 summary_path = pathlib.Path(sys.argv[8]) if sys.argv[8] else None
+ROOM_PLAN = {"macOS": 40960, "AArch64": 65536, "X86-64": 40960}
+min_gap = sys.argv[9] or None  # a number of bytes, or "plan"
 
 
 def resolve_binary(src: pathlib.Path, tag: str) -> pathlib.Path:
@@ -102,6 +116,14 @@ def resolve_binary(src: pathlib.Path, tag: str) -> pathlib.Path:
     return src
 
 
+def room(headroom: int, spare: list, page: int) -> int:
+    """Bytes that can be added without passing the ceiling, wherever they go. `spare` holds the unused bytes at each place
+    where the next part of the file starts on a new page. Adding to one part can leave up to a page minus one unused there."""
+    if headroom < 0:
+        return headroom
+    return max(min([*spare, headroom]), headroom - sum(page - 1 - s for s in spare))
+
+
 def inspect_elf(bin_path: pathlib.Path, size_bytes: int, ceiling: int):
     if bin_path.read_bytes()[:4] != b"\x7fELF":
         return None
@@ -112,9 +134,11 @@ def inspect_elf(bin_path: pathlib.Path, size_bytes: int, ceiling: int):
     m_mach = re.search(r"Machine:\s*(.+)", hdr)
     machine = m_mach.group(1).strip() if m_mach else "unknown"
     ph = subprocess.check_output(["readelf", "-lW", str(bin_path)], text=True, env=c_env)
-    loads = []
+    loads, relro = [], None
     for ln in ph.splitlines():
         s = ln.strip()
+        if s.startswith("GNU_RELRO "):
+            relro = [int(x, 16) for x in s.split()[1:6]]  # offset, vaddr, paddr, bytes in the file, bytes in memory
         if not s.startswith("LOAD "):
             continue
         parts = s.split()
@@ -130,31 +154,68 @@ def inspect_elf(bin_path: pathlib.Path, size_bytes: int, ceiling: int):
         loads.append({"off": off, "vaddr": vaddr, "filesz": filesz, "memsz": memsz, "flg": flg, "align": align})
 
     info = {"is_elf": True, "machine": machine, "loads": loads}
-    if machine == "unknown":
-        info["uninspected"] = "could not parse ELF Machine header"
-    elif "AArch64" in machine and loads:
-        min_align = min(seg["align"] for seg in loads)
-        info["min_align"] = min_align
-        headroom = ceiling - size_bytes
-        if len(loads) == 1:
-            next_step_gap = max(0, headroom)
-            ceiling_gap = headroom
-        else:
-            step_gaps = [nxt["off"] - (cur["off"] + cur["filesz"]) for cur, nxt in zip(loads, loads[1:])]
-            next_step_gap = min(step_gaps)
-            if headroom < 0:
-                ceiling_gap = headroom
-            else:
-                extra_steps = headroom // 65536
-                # For 2-LOAD layouts, one boundary exists; for N>2 LOADs (e.g. 4-LOAD separate-code),
-                # simultaneous growth across N-1 boundaries can trigger N-1 64 KiB jumps at once.
-                boundaries = len(loads) - 1
-                safe_extra = extra_steps // boundaries
-                # Clamp to total file headroom so tail/.data growth is never overstated.
-                ceiling_gap = min(next_step_gap + safe_extra * 65536, headroom)
-        info["next_step_gap"] = next_step_gap
-        info["ceiling_gap"] = ceiling_gap
+    if machine == "unknown" or not loads:
+        info["uninspected"] = "could not parse its ELF headers"
+        return info
+    page = info["min_align"] = min(seg["align"] for seg in loads)
+    spare = []
+    for cur, nxt in zip(loads, loads[1:]):
+        gap = nxt["off"] - (cur["off"] + cur["filesz"])
+        # tools/release.sh pads the read-only-after-start data in memory: it starts right after the code in the file, and what
+        # follows it (if the C library's start-up files bring any .data) right after it.
+        in_memory = relro is not None and relro[0] in (cur["off"], nxt["off"]) and relro[4] > relro[3] and gap < 64
+        if not in_memory:
+            spare.append(gap % page)
+    info["packed"] = not spare
+    # Whatever grows can also move each later section to its next aligned address.
+    sections = subprocess.check_output(["readelf", "-SW", str(bin_path)], text=True, env=c_env)
+    shift = sum(max(0, int(ln.split()[-1]) - 1) for ln in sections.splitlines() if re.match(r"\s*\[ *\d+\]", ln))
+    info["ceiling_gap"] = room(ceiling - size_bytes - shift, spare, page)
+    if "AArch64" in machine:
+        # The rules the kernel loads by, for every page size arm64 Linux uses.
+        for page in (4096, 16384, 65536):
+            ends = 0
+            for seg in loads:
+                if (seg["off"] - seg["vaddr"]) % page or seg["vaddr"] // page * page < ends:
+                    info["unloadable"] = f"LOAD at {hex(seg['vaddr'])} can't be mapped with {page // 1024} KiB pages"
+                ends = (seg["vaddr"] + seg["memsz"] + page - 1) // page * page
+        if relro is None or (relro[1] + relro[4]) % 65536:
+            info["unprotected"] = "the read-only-after-start data doesn't end on a 64 KiB page: some kernels would leave it writable"
     return info
+
+
+def inspect_macho(bin_path: pathlib.Path, size_bytes: int, ceiling: int):
+    """The same for a 64-bit Mach-O program, read from its load commands (no otool needed)."""
+    data = bin_path.read_bytes()
+    if data[:4] != b"\xcf\xfa\xed\xfe":
+        return None
+    ncmds, cmd_bytes = struct.unpack_from("<II", data, 16)
+    page, at, spare, data_file_bytes = 16384, 32, {}, 0
+    for _ in range(ncmds):
+        cmd, size = struct.unpack_from("<II", data, at)
+        if cmd == 0x19:  # LC_SEGMENT_64, followed by its sections (80 bytes each)
+            name = data[at + 8 : at + 24].rstrip(b"\0").decode()
+            fileoff, filesize = struct.unpack_from("<QQ", data, at + 40)
+            if name == "__DATA":
+                data_file_bytes = filesize
+            if filesize > 0 and name != "__LINKEDIT":  # that one isn't rounded to a page
+                end = 32 + cmd_bytes + 32 if fileoff == 0 else 0  # the linker keeps 32 bytes free after the commands
+                for k in range(struct.unpack_from("<I", data, at + 64)[0]):
+                    sect = at + 72 + 80 * k
+                    align = 1 << struct.unpack_from("<I", data, sect + 52)[0]
+                    if data[sect + 64] in (1, 12, 18):  # filled with zeros at start: not in the file
+                        continue
+                    end = -(-end // align) * align + struct.unpack_from("<Q", data, sect + 40)[0]
+                    end += align - 1  # what goes before it can move it by this much more than its own size
+                spare[name] = max(0, filesize - end)
+        at += size
+    # Every added page of the file also adds to __LINKEDIT: 32 bytes of signature per 4 KiB, and a byte or two per function.
+    headroom = ceiling - size_bytes
+    return {
+        "text_spare": spare["__TEXT"],
+        "ceiling_gap": headroom if headroom < 0 else room(headroom, list(spare.values()), page) * 64 // 65,
+        "data_file_bytes": data_file_bytes,
+    }
 
 
 def section_summary(bin_path: pathlib.Path) -> str:
@@ -199,6 +260,7 @@ if base_in is not None:
 
 headroom = max_bytes - cand_bytes
 elf = inspect_elf(cand_bin, cand_bytes, max_bytes)
+macho = inspect_macho(cand_bin, cand_bytes, max_bytes)
 secs = section_summary(cand_bin)
 
 errors = []
@@ -210,31 +272,48 @@ if cand_bytes > max_bytes:
 if max_delta is not None and delta is not None and delta > max_delta:
     errors.append(f"delta {delta:+,} B (baseline {base_bytes:,} B -> {cand_bytes:,} B) exceeds +{max_delta:,} B cap")
 
-arm64_str = "n/a"
+gap, gap_str = None, "n/a"
 if elf and elf.get("uninspected"):
     reason = elf["uninspected"]
-    if min_arm64_gap is not None:
-        errors.append(f"ELF binary cannot be inspected ({reason}) while --min-arm64-gap is required")
+    if min_arm64_gap is not None or min_gap is not None:
+        errors.append(f"ELF binary cannot be inspected ({reason}) while a minimum of room is required")
     else:
         warnings.append(f"ELF binary not inspected ({reason})")
-elif elf and "AArch64" in elf.get("machine", ""):
-    if elf.get("min_align", 0) < 65536:
-        errors.append(f"AArch64 ELF LOAD alignment {hex(elf.get('min_align', 0))} < 0x10000")
-    if len(elf.get("loads", [])) > 2:
-        warnings.append(f"AArch64 ELF has {len(elf['loads'])} LOAD segments (expected 2; simultaneous segment growth divides 64 KiB steps)")
-    cgap = elf.get("ceiling_gap", 0)
-    ngap = elf.get("next_step_gap", 0)
-    arm64_str = f"ceiling_gap={cgap:,} B (next_64k_step_gap={ngap:,} B, loads={len(elf['loads'])})"
-    if min_arm64_gap is not None and cgap < min_arm64_gap:
-        errors.append(f"AArch64 ceiling gap {cgap:,} B < required {min_arm64_gap:,} B before 64 KiB cliff")
-    elif cgap < 8192:
-        warnings.append(f"AArch64 ceiling gap {cgap:,} B < 8,192 B warning threshold")
+elif elf:
+    gap = elf["ceiling_gap"]
+    loads = f"{len(elf['loads'])} LOAD segments"
+    gap_str = f"{loads}, no padding in the file" if elf["packed"] else f"{loads} on {elf['min_align'] // 1024} KiB pages"
+    if "AArch64" in elf["machine"]:
+        if elf["min_align"] < 65536:
+            errors.append(f"AArch64 ELF LOAD alignment {hex(elf['min_align'])} < 0x10000")
+        errors += [elf[k] for k in ("unloadable", "unprotected") if k in elf]
+        if min_arm64_gap is not None and gap < min_arm64_gap:
+            errors.append(f"AArch64 room of {gap:,} B < required {min_arm64_gap:,} B")
+elif macho:
+    gap = macho["ceiling_gap"]
+    gap_str = f"16 KiB pages, {macho['text_spare']:,} B free in the last code page"
+    if macho["data_file_bytes"] > 0:  # one non-zero static costs a whole page (step 40)
+        (errors if min_gap == "plan" else warnings).append(
+            f"__DATA takes {macho['data_file_bytes']:,} B of the file: some writable static starts non-zero (or is _Thread_local)")
+if gap is not None:
+    gap_str = f"ceiling_gap={gap:,} B ({gap_str})"
+    if min_gap == "plan":
+        platform = "macOS" if macho else next((k for k in ROOM_PLAN if k in elf["machine"]), None)
+        min_gap = ROOM_PLAN.get(platform)
+        if min_gap is None:
+            errors.append(f"no planned room for {elf['machine']}")
+    if min_gap is not None and gap < int(min_gap):
+        errors.append(f"room of {gap:,} B < required {int(min_gap):,} B")
+    elif gap < 8192:
+        warnings.append(f"room of {gap:,} B is less than 8,192 B")
+elif min_gap is not None and not elf:
+    errors.append("--min-gap needs an ELF or 64-bit Mach-O program")
 
 status = "FAIL" if errors else "PASS"
 delta_s = f"{delta:+,} B" if delta is not None else "n/a"
 print(
     f"size-gate [{status}] {label}: stripped={cand_bytes:,} B / {max_bytes:,} B "
-    f"(headroom={headroom:+,} B, delta={delta_s}, arm64={arm64_str})"
+    f"(headroom={headroom:+,} B, delta={delta_s}, {gap_str})"
 )
 if secs:
     print(f"size-gate sections: {secs}")
@@ -255,8 +334,8 @@ if summary_path is not None:
     ]
     if base_bytes is not None:
         lines.append(f"| Baseline → Delta | `{base_bytes:,} B` → `{delta:+,} B` |")
-    if arm64_str != "n/a":
-        lines.append(f"| ARM64 64 KiB cliff | `{arm64_str}` |")
+    if gap is not None:
+        lines.append(f"| Room | `{gap_str}` |")
     if secs:
         lines.append(f"| Sections | `{secs}` |")
     lines.append("")
