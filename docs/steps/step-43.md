@@ -129,6 +129,7 @@ Round 1: GPT 6.2 Astra, Claude Opus 5.5 and Claude Fable 5.2, each alone and rea
 | step 44's second review · Opus | Low: the design said that memory never depends on the data; the plan of a scan does | said, with its size |
 | step 44's second review · GPT 6.3 | Low: a quantile's rank followed DuckDB up to 2.0.0, where a share that a `double` can't hold gives the next point: 0.55 of 100 was the 56th | the rule of DuckDB 2.0.1: 2⁻⁵⁰ is forgiven. Shares written as decimals now give the same in all four versions tried |
 | after round 2 · our own run | Low (a test): loading and unloading the library 1,000 times failed under AddressSanitizer, whose own memory for each load was taken for ours; on macOS it can't unload at all | the test knows how much the sanitizer keeps, and is skipped with it on macOS |
+| after the push · GitHub's checks | High: the browser reader (`make wasm`) no longer compiled, because a constant was defined where only the program sees it. `make check` doesn't build that reader, and nobody had built it by hand after the last correction | corrected in the next commit. From now on `make check` compiles the browser reader's sources with the normal compiler, in half a second (`tests/e2e/test_wasm_sources.py`) |
 
 Left for the developer to decide: none.
 
@@ -234,5 +235,5 @@ Not deployed: `make deploy` waits for the developer's word. The program itself g
 - What was corrected after the second review, the wait in `verify` and the rank of a share among it, was not read by a third person or model.
 - No other language than C and Python has called the library.
 - Linux on x86-64 ran in CI and in an emulator, not on a machine of our own; macOS older than 15 wasn't tried (the library is built for 13).
-- The 24 CPU-hours of fuzzing (step 29) were still running when this was committed, and on step 42's sources. The new functions `wm_order_many()` and `wm_extract_many()` were fuzzed for minutes only.
+- The 24 CPU-hours of fuzzing (step 29) weren't run on this step's sources. On step 42's they ended after 20.8 hours without a crash (see its report). The new functions `wm_order_many()` and `wm_extract_many()` were fuzzed for minutes only.
 - Files on a network drive that disappears while a scan runs: only simulated, with reads that fail.

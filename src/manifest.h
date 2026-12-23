@@ -107,6 +107,7 @@ struct manifest_poly_result {
 
 int manifest_valid_filename(const char *name);
 #define MANIFEST_NEWER (-2) /* it, or a segment of it, is of a kind that this program doesn't know: not damaged */
+#define MANIFEST_RETRY (-1) /* instead of an errno: see manifest_open_at_stat() */
 /* 0, -1 or MANIFEST_NEWER. */
 int manifest_parse_buf(const unsigned char *buf, size_t len, struct manifest_wire *out, char *err, size_t err_cap);
 /* The notes of a manifest file that manifest_parse_buf took, in *room; NULL if it has none. */
@@ -130,7 +131,6 @@ int manifest_open_at(int dir_fd, const char *base_name, struct blkcache *cache, 
 /* Same as manifest_open_at(), also capturing fstat(mfd) into *seen_stat_out (if opened) and why it failed into
  * *err_errno_out: the errno of what couldn't be opened, read or allocated; MANIFEST_RETRY if everything could be read, but a
  * file doesn't fit the manifest (perhaps one of them is just being replaced); 0 if the manifest itself is wrong. */
-#define MANIFEST_RETRY (-1)
 int manifest_open_at_stat(int dir_fd, const char *base_name, struct blkcache *cache, struct manifest **out,
                           struct tilefile_stat_snap *seen_stat_out, int *err_errno_out, char *err, size_t err_cap);
 /* 0; or -1 or MANIFEST_NEWER, and then errno is 0 if everything could be read. */

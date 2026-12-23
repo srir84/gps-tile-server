@@ -135,7 +135,7 @@ The code was restored exactly afterwards: yes (scratch copies only).
 | `make wasm && bash tests/validate/step-42.sh` | `step 42: PASSED` | `step 42: PASSED`: on 10,064,891 points, as one file and as 7 days, the command, HTTP, Python and the browser reader count what NumPy counts in all 160 polygons (138 not empty, up to 1,100,176 points). Histograms and exported rows of 40 of them too; 12 forbidden polygons are refused by all four with the same words; after a day is dropped (2,771,081 → 2,462,469 points) the old version is refused |
 | `gpstiles serve data/build/tdrive-timed.gpt2`, press the polygon button, click three corners, press Enter | count, density and histogram of the shape; the address has `poly=` | looked at in Chrome: seven corners over the middle of Beijing give 1,307,321 points on 58.5 km², 22,362 per km², 18.9% of the view; the export link says "the first 65,536 of 1,307,321 points"; the address has `poly=116.348991,39.947911,…` |
 | `gpstiles serve --basemap none FILE` | the page without a background, and no request to another host | the same counts; Chrome asked no other host than 127.0.0.1, and the page has no switch for a background |
-| `bash tools/fuzz.sh soak 24.0` | no finding | still running when this was committed: 12 fuzzers, on exactly these sources. The result will be added here |
+| `bash tools/fuzz.sh soak 24.0` | no finding | no crash in 1,255,611,590 inputs, on exactly these sources. But the run ended early, after about 20.8 of the 24 CPU-hours: it reported nine inputs as too slow (10 to 48 seconds) while all 12 fuzzers had been moved to the computer's four slow cores, to make room for the tests of step 43. Run again alone, each of the nine takes 0 to 15 ms |
 
 ## Deploy (after approval)
 
@@ -159,7 +159,7 @@ Not deployed: `make deploy` waits for the developer's word. The running service 
 
 ## Not verified
 
-- **The 24 CPU-hours of fuzzing weren't over yet** when this was committed, see above. Two minutes of the HTTP fuzzer on the final code (6,117,181 requests) and all 380 stored inputs found nothing.
+- **The fuzzing ended after about 20.8 of 24 CPU-hours**, see above. A whole run is due with the sources of step 44, whose script no longer takes a fuzzer that has to wait for a processor for a finding.
 - Chrome is the only browser that was tried, with a mouse, keys and a simulated tap. Safari, Firefox and a real phone weren't.
 - `--basemap` was tried with the test's own small tile server, not with a real map service.
 - What the second review round led to is tested, but had no third reader.
