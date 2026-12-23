@@ -56,7 +56,7 @@ if [ -z "$PY" ]; then
         PY="$(command -v python3)"
     fi
 fi
-if "$PY" -c "import duckdb" >/dev/null 2>&1; then
+if "$PY" -I -c "import duckdb" >/dev/null 2>&1; then  # -I: or the folder duckdb/ here passes for it
     "$PY" -I -B "$ROOT/bench/nyc_monthly.py" smoke >/dev/null || fail "bench/nyc_monthly.py smoke failed"
     ok "bench/nyc_monthly.py synthetic smoke passed"
 else

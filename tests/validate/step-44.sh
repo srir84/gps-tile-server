@@ -18,7 +18,7 @@ skip() { echo "  SKIPPED ($*)"; exit 0; }
 work=$(mktemp -d "${TMPDIR:-/tmp}/gpstiles-step44.XXXXXX") || exit 1
 trap 'rm -rf "$work"' EXIT
 python=$ROOT/data/tools/venv/bin/python
-[ -x "$python" ] && "$python" -c 'import duckdb, numpy, pyarrow' 2> /dev/null || python=
+[ -x "$python" ] && "$python" -I -c 'import duckdb, numpy, pyarrow' 2> /dev/null || python=
 
 for i in 1 2; do
     RELEASE_DUCKDB_PYTHON=${python:-none} SOURCE_DATE_EPOCH=1700000000 bash tools/release.sh --package-only test "$work/release$i" > "$work/log" 2>&1 ||
@@ -39,7 +39,7 @@ GPSTILES_EXTENSION=$(ls "$work"/release/*/duckdb/gpstiles.duckdb_extension)
 mkdir -p build
 for p in "$python" ${STEP44_DUCKDB:-}; do
     said=$("$p" -B tests/duckdb/test_duckdb.py 2>&1) || fail "tests/duckdb/test_duckdb.py with $p: $(grep -v ^PASS <<< "$said" | tail -15)"
-    echo "  ok  $("$p" -c 'import duckdb; print("DuckDB", duckdb.__version__)'): $(tail -1 <<< "$said")"
+    echo "  ok  $("$p" -I -c 'import duckdb; print("DuckDB", duckdb.__version__)'): $(tail -1 <<< "$said")"
 done
 
 [ -f data/build/tdrive-timed.pts ] || skip "the rest: no data/build/tdrive-timed.pts"

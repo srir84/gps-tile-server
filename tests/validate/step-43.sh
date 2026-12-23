@@ -184,7 +184,7 @@ print(f"  ok  {len(asked)} boxes, polygons and time windows by 8 threads, on one
 print(f"  ok  {tables['scans']} scans of them: {tables['rows']:,} rows with place, time and number, the same as in the .pts file")
 
 venv = root / "data/tools/venv/bin/python"
-if venv.exists() and subprocess.run([venv, "-c", "import duckdb"], capture_output=True).returncode == 0:
+if venv.exists() and subprocess.run([venv, "-I", "-c", "import duckdb"], capture_output=True).returncode == 0:
     # With shares that are written as decimals DuckDB computes exactly, too; as DOUBLEs, versions before 2.0.1 make 0.55 of 100 the 56th
     ask = "import duckdb, json, sys\nfor line in sys.stdin:\n    q, t = json.loads(line)\n    print(json.dumps(duckdb.execute('SELECT quantile_disc(t, [' + ', '.join(f'{x}::DECIMAL(7,6)' for x in q) + ']) FROM (SELECT unnest(?::BIGINT[]) t)', [t]).fetchone()[0]))\n"
     some = sorted(quantiles_seen, key=lambda s: len(s[1]))[-60:]
