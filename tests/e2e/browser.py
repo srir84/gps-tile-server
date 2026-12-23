@@ -19,7 +19,8 @@ CHROME = os.environ.get("GPSTILES_CHROME", "/Applications/Google Chrome.app/Cont
 # Runs in the page before its own scripts: keeps every blocked load or script (CSP) for the tests to read,
 # and lets the browser's list of requests (Resource Timing) grow past its default 250.
 WEBGL = {  # how the page may draw: with its own loop, with WebGL computed by the processor, or by the graphics card
-    "none": ["--disable-gpu"], "software": ["--disable-gpu", "--enable-unsafe-swiftshader"],
+    "none": ["--disable-gpu", "--disable-software-rasterizer"],  # the second: Chrome 158 for Linux offers a computed one unasked, and logs that
+    "software": ["--disable-gpu", "--enable-unsafe-swiftshader"],
     "card": ["--use-angle=metal" if sys.platform == "darwin" else "--use-angle=default"]}
 PAGE_SETUP = """window.__violations = [];
 document.addEventListener("securitypolicyviolation", (e) => window.__violations.push(`${e.violatedDirective} ${e.blockedURI}`));

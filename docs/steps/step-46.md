@@ -79,6 +79,10 @@ FORMAT.md      229 of 229 golden files judged rightly by the independent Python 
 fuzzing        24.0 CPU-hours on these sources: 1,444,646,031 inputs, no finding (tools/fuzz.sh soak 24.0)
 ```
 
+**After the push CI found one thing more, in the tests.** GitHub's Chrome 158 for Linux offers a page a computed graphics card although nobody asked for one, and writes a warning about that into its log. About 40 tests that want a browser without WebGL also want an empty log, so they failed in five jobs. The page was right: it looks at the card's name and takes the loop. The tests' browser now turns the computed card off when they want none. The page's tests and `step-45.sh` pass here with Chromium 158, 161 and the Mac's Chrome 159.
+
+Repeating the tests on Linux showed a second one, older than this step: `test_a_slow_client_cannot_hold_a_connection_slot` failed now and then. It opens 136 connections at once. If the server is held up for a moment, Linux drops one attempt and tries again a second later, and by then the first client's time is over without a byte from it. Such a connection is closed without an answer, which is right. Now each client sends its first byte as soon as it is connected: 12 of 12 tries are right with a server that is held up on purpose, and a deadline that starts again with every byte is still caught.
+
 ## A mistake of step 43, corrected here
 
 `gpstiles verify` needed 16 MB for the Beijing taxis since step 43; its own limit from step 29 is 8 MiB. The answers were right. It went unnoticed because later steps ran only the fuzzing part of step 29's validator; step 45's report says so. Now it needs 8 MB for that file, 10.6 MB for New York's 668 million points and 12.2 MB for 1.2 billion ships, as fast as before. `step-29.sh` passes in full, with its old limit, and a unit test watches the memory itself.
@@ -330,7 +334,7 @@ WebKit 27.2 (Safari's engine) and Firefox 162, each with its graphics card and w
 ## Not verified
 
 - Safari itself, and a phone: only WebKit in Playwright on this Mac, and Chrome with a phone's screen size and touches.
-- A graphics card other than Apple's M3 Max. On Linux the tests ran in Chromium 161 with the loop and with a computed card.
+- A graphics card other than Apple's M3 Max. On Linux the tests ran in Chromium 158 and 161 with the loop and with a computed card.
 - Many hours of use: the memory was measured after about 400 frames and 1,000 tiles.
 
 ## Next

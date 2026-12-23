@@ -280,7 +280,12 @@ def test_a_slow_client_cannot_hold_a_connection_slot():
         with Server(path, extra=("--timeout", "1")) as server:
             # 136 clients dripping one byte every 0.3 s: more than the 128 slots, each well inside a per-byte timeout.
             t_connect = time.monotonic()
-            drips = [socket.create_connection(("127.0.0.1", server.port)) for _ in range(136)]
+            drips = []
+            for _ in range(136):
+                drips.append(socket.create_connection(("127.0.0.1", server.port)))
+                # A byte at once: if so many come faster than they are accepted, Linux makes one of them wait a second,
+                # and by then the first one's deadline is over. A client that has sent nothing gets no 408.
+                drips[-1].send(b"G")
             answered = {}
 
             def normal_request():
