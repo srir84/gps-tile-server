@@ -15,6 +15,7 @@ enum fi_class {
     FI_RENAME,
     FI_THREAD,
     FI_TMPFILE,
+    FI_STAT, /* fstat() */
     FI_CLASS_N
 };
 
@@ -22,6 +23,7 @@ enum fi_action {
     FI_ACT_NONE = 0,
     FI_ACT_ENOMEM,
     FI_ACT_EIO,
+    FI_ACT_ESTALE, /* a file on a network drive that isn't there any more */
     FI_ACT_ENOSPC,
     FI_ACT_EROFS,
     FI_ACT_EINVAL,

@@ -42,5 +42,7 @@ extern const struct check_case mapstats_cases[];
 extern const size_t mapstats_cases_count;
 extern const struct check_case manifest_cases[];
 extern const size_t manifest_cases_count;
+extern const struct check_case lib_cases[];
+extern const size_t lib_cases_count;
 
 #endif

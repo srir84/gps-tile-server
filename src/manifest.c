@@ -257,7 +257,7 @@ int manifest_parse_buf(const unsigned char *buf, size_t len, struct manifest_wir
     uint32_t ver = load_le32(buf + 8);
     if (ver != MANIFEST_VERSION) {
         man_set_err(err, err_cap, "unsupported manifest version %" PRIu32, ver);
-        return -1;
+        return MANIFEST_NEWER;
     }
     if (load_le32(buf + 12) != MANIFEST_HEADER_SIZE) {
         man_set_err(err, err_cap, "invalid manifest header_size");
@@ -274,7 +274,7 @@ int manifest_parse_buf(const unsigned char *buf, size_t len, struct manifest_wir
     uint32_t flags = load_le32(buf + 20);
     if ((flags & ~(MANIFEST_FLAG_ROLLUP | MANIFEST_FLAG_NOTES)) != 0u) {
         man_set_err(err, err_cap, "unknown manifest header flags");
-        return -1;
+        return MANIFEST_NEWER;
     }
     const int has_notes = (flags & MANIFEST_FLAG_NOTES) != 0u;
     for (size_t i = has_notes ? 324u : 320u; i < MANIFEST_HEADER_SIZE; i++) {
@@ -368,6 +368,10 @@ int manifest_parse_buf(const unsigned char *buf, size_t len, struct manifest_wir
         if (i == seg_count) {
             if (parse_rollup_covers(ep, seg_count, out, err, err_cap) != 0)
                 return -1;
+            if (e->file_size > UINT64_MAX - sum_bytes) {
+                man_set_err(err, err_cap, "manifest totals overflow");
+                return -1;
+            }
             break;
         }
         e->slot_index = (int64_t)load_le64(ep + 0);
@@ -590,6 +594,7 @@ static int manifest_build_from_wire(const unsigned char *man_buf, size_t man_len
                                     struct manifest **out, int *err_errno_out, char *err, size_t err_cap)
 {
     *out = NULL;
+    int rc = -1;
     uint32_t opened = 0u;
     struct manifest *m = sys_calloc(1, sizeof *m);
     if (m == NULL) {
@@ -635,35 +640,39 @@ static int manifest_build_from_wire(const unsigned char *man_buf, size_t man_len
 
         if (seg_sizes[i] != e->file_size) {
             if (err_errno_out != NULL)
-                *err_errno_out = EAGAIN;
+                *err_errno_out = MANIFEST_RETRY;
             man_set_err(err, err_cap, "segment %s size %" PRIu64 " != manifest %" PRIu64, e->filename, seg_sizes[i],
                         e->file_size);
             goto fail;
         }
+        errno = 0;
         enum tilefile_status st =
             tilefile_open_v2_fd(seg_fds[i], seg_sizes[i], seg_stats != NULL ? &seg_stats[i] : NULL, &s->tf);
+        const int open_errno = errno;
         if (st != TILEFILE_OK) {
             if (err_errno_out != NULL) {
                 if (st == TILEFILE_NO_MEMORY)
                     *err_errno_out = ENOMEM;
                 else if (st == TILEFILE_OPEN_ERROR)
-                    *err_errno_out = EIO;
+                    *err_errno_out = open_errno != 0 ? open_errno : EIO;
                 else
-                    *err_errno_out = EAGAIN;
+                    *err_errno_out = MANIFEST_RETRY;
             }
             man_set_err(err, err_cap, "segment %s failed to open as valid v2 .gpt2", e->filename);
+            if (st == TILEFILE_BAD_VERSION || st == TILEFILE_BAD_HEADER)
+                rc = MANIFEST_NEWER;
             goto fail;
         }
         opened = i + 1u; /* tilefile_close() now owns seg_fds[0..opened-1] */
         if (validate_open_segment(w, i, &s->tf, err, err_cap) != 0) {
             if (err_errno_out != NULL)
-                *err_errno_out = EAGAIN;
+                *err_errno_out = MANIFEST_RETRY;
             goto fail;
         }
     }
     if (m->rollup_covers != 0u && !rollup_has_the_box_of_its_segments(m)) {
         if (err_errno_out != NULL)
-            *err_errno_out = EAGAIN;
+            *err_errno_out = MANIFEST_RETRY;
         man_set_err(err, err_cap, "rollup %s doesn't hold the points of its segments", m->segs[m->seg_count].filename);
         goto fail;
     }
@@ -681,7 +690,7 @@ fail:
     }
     m->file_count = opened;
     manifest_close(m);
-    return -1;
+    return rc;
 
 close_fds:
     for (uint32_t i = 0u; i < w->file_count; i++) {
@@ -803,26 +812,7 @@ int manifest_time_info(const struct manifest *m, int64_t *time_min, int64_t *tim
 }
 
 #ifndef GPSTILES_WASM
-static void man_stat_to_snap(const struct stat *st, struct tilefile_stat_snap *out)
-{
-    memset(out, 0, sizeof *out);
-    out->dev = (uint64_t)st->st_dev;
-    out->ino = (uint64_t)st->st_ino;
-    out->size = st->st_size >= 0 ? (uint64_t)st->st_size : 0u;
-#ifdef __APPLE__
-    out->mtime_sec = (int64_t)st->st_mtimespec.tv_sec;
-    out->mtime_nsec = (int64_t)st->st_mtimespec.tv_nsec;
-    out->ctime_sec = (int64_t)st->st_ctimespec.tv_sec;
-    out->ctime_nsec = (int64_t)st->st_ctimespec.tv_nsec;
-#else
-    out->mtime_sec = (int64_t)st->st_mtim.tv_sec;
-    out->mtime_nsec = (int64_t)st->st_mtim.tv_nsec;
-    out->ctime_sec = (int64_t)st->st_ctim.tv_sec;
-    out->ctime_nsec = (int64_t)st->st_ctim.tv_nsec;
-#endif
-    out->valid = 1;
-}
-
+/* 0; or -1, and errno is 0 if the file ends before that. */
 static int man_pread_exact(int fd, unsigned char *dst, size_t len, uint64_t off)
 {
     size_t done = 0u;
@@ -830,6 +820,8 @@ static int man_pread_exact(int fd, unsigned char *dst, size_t len, uint64_t off)
         ssize_t r = sys_pread(fd, dst + done, len - done, (off_t)(off + done));
         if (r < 0 && errno == EINTR)
             continue;
+        if (r == 0)
+            errno = 0;
         if (r <= 0)
             return -1;
         done += (size_t)r;
@@ -849,7 +841,7 @@ static int man_openat_reg(int dir_fd, const char *name, struct stat *st_out, cha
         errno = e;
         return -1;
     }
-    if (fstat(fd, st_out) != 0) {
+    if (sys_fstat(fd, st_out) != 0) {
         int e = errno;
         close(fd);
         man_set_err(err, err_cap, "%s: fstat failed (%s)", name, strerror(e));
@@ -887,7 +879,7 @@ int manifest_open_at_stat(int dir_fd, const char *base_name, struct blkcache *ca
         return -1;
     }
     if (seen_stat_out != NULL)
-        man_stat_to_snap(&mst, seen_stat_out);
+        tilefile_stat_take(&mst, seen_stat_out);
     if ((uint64_t)mst.st_size < MANIFEST_HEADER_SIZE + MANIFEST_ENTRY_SIZE ||
         (uint64_t)mst.st_size > MANIFEST_MAX_FILE_SIZE) {
         close(mfd);
@@ -905,17 +897,18 @@ int manifest_open_at_stat(int dir_fd, const char *base_name, struct blkcache *ca
     }
     if (man_pread_exact(mfd, mbuf, mlen, 0u) != 0) {
         if (err_errno_out != NULL)
-            *err_errno_out = errno != 0 ? errno : EIO;
+            *err_errno_out = errno != 0 ? errno : MANIFEST_RETRY;
         free(mbuf);
         close(mfd);
         man_set_err(err, err_cap, "failed reading manifest bytes");
         return -1;
     }
     struct manifest_wire w;
-    if (manifest_parse_buf(mbuf, mlen, &w, err, err_cap) != 0) {
+    int rc = manifest_parse_buf(mbuf, mlen, &w, err, err_cap);
+    if (rc != 0) {
         free(mbuf);
         close(mfd);
-        return -1;
+        return rc;
     }
 
     int seg_fds[MANIFEST_MAX_FILES];
@@ -940,19 +933,18 @@ int manifest_open_at_stat(int dir_fd, const char *base_name, struct blkcache *ca
         }
         seg_fds[i] = sfd;
         seg_sizes[i] = (uint64_t)sst.st_size;
-        man_stat_to_snap(&sst, &seg_stats[i]);
+        tilefile_stat_take(&sst, &seg_stats[i]);
     }
 
     struct manifest *m = NULL;
-    int rc = manifest_build_from_wire(mbuf, mlen, &w, seg_fds, seg_sizes, seg_stats, cache, &m, err_errno_out, err,
-                                      err_cap);
+    rc = manifest_build_from_wire(mbuf, mlen, &w, seg_fds, seg_sizes, seg_stats, cache, &m, err_errno_out, err, err_cap);
     free(mbuf);
     if (rc != 0) {
         close(mfd);
-        return -1;
+        return rc;
     }
     m->manifest_fd = mfd;
-    man_stat_to_snap(&mst, &m->manifest_stat);
+    tilefile_stat_take(&mst, &m->manifest_stat);
     *out = m;
     return 0;
 }
@@ -975,6 +967,7 @@ static int split_dir_base(const char *path, int *dir_fd_out, const char **base_o
     const char *base = slash != NULL ? slash + 1 : path;
     if (base[0] == '\0' || strcmp(base, ".") == 0 || strcmp(base, "..") == 0) {
         man_set_err(err, err_cap, "path names a folder, not a file");
+        errno = EISDIR;
         return -1;
     }
     char *dir = NULL;
@@ -1000,6 +993,7 @@ static int split_dir_base(const char *path, int *dir_fd_out, const char **base_o
     free(dir);
     if (dfd < 0) {
         man_set_err(err, err_cap, "can't open directory (%s)", strerror(e));
+        errno = e;
         return -1;
     }
     *dir_fd_out = dfd;
@@ -1009,12 +1003,78 @@ static int split_dir_base(const char *path, int *dir_fd_out, const char **base_o
 
 int manifest_open(const char *path, struct blkcache *cache, struct manifest **out, char *err, size_t err_cap)
 {
-    int dfd = -1;
+    int dfd = -1, reason = 0;
     const char *base = NULL;
     if (split_dir_base(path, &dfd, &base, err, err_cap) != 0)
         return -1;
-    int rc = manifest_open_at(dfd, base, cache, out, err, err_cap);
+    int rc = manifest_open_at_stat(dfd, base, cache, out, NULL, &reason, err, err_cap);
     close(dfd);
+    errno = reason == MANIFEST_RETRY ? 0 : reason;
+    return rc;
+}
+
+/* A second handle for an open file, and what the file is like now. Returns it, or -1 and errno. */
+static int man_dup_stat(int fd, uint64_t *size_out, struct tilefile_stat_snap *snap_out)
+{
+    struct stat st;
+    const int d = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (d < 0 || sys_fstat(d, &st) != 0) {
+        const int e = errno;
+        if (d >= 0)
+            close(d);
+        errno = e;
+        return -1;
+    }
+    tilefile_stat_take(&st, snap_out);
+    *size_out = snap_out->size;
+    return d;
+}
+
+int manifest_reopen(const struct manifest *m, struct manifest **out, char *err, size_t err_cap)
+{
+    *out = NULL;
+    const size_t len = MANIFEST_HEADER_SIZE + (size_t)m->file_count * MANIFEST_ENTRY_SIZE + (m->has_notes ? MAPSTATS_NOTES_SIZE : 0u);
+    int fds[MANIFEST_MAX_FILES], rc = -1, reason = 0;
+    uint64_t sizes[MANIFEST_MAX_FILES], man_size = 0u;
+    struct tilefile_stat_snap snaps[MANIFEST_MAX_FILES], man_snap;
+    struct manifest_wire w;
+    unsigned char *buf = sys_malloc(len);
+    const int mfd = buf != NULL ? man_dup_stat(m->manifest_fd, &man_size, &man_snap) : -1;
+    if (buf == NULL) {
+        reason = ENOMEM;
+    } else if (mfd < 0 || man_pread_exact(mfd, buf, len, 0u) != 0) {
+        reason = errno;
+        man_set_err(err, err_cap, "the manifest is shorter than it was");
+    } else if (man_size != len) {
+        man_set_err(err, err_cap, "the manifest has another size than when it was opened");
+    } else if (manifest_parse_buf(buf, len, &w, err, err_cap) == 0) {
+        if (w.file_count != m->file_count) {
+            man_set_err(err, err_cap, "the manifest has another number of files than when it was opened");
+        } else {
+            uint32_t n = 0u;
+            for (; n < w.file_count && (fds[n] = man_dup_stat(gpt2_fd(m->segs[n].tf.v2), &sizes[n], &snaps[n])) >= 0; n++)
+                ;
+            if (n == w.file_count) {
+                rc = manifest_build_from_wire(buf, len, &w, fds, sizes, snaps, NULL, out, &reason, err, err_cap);
+            } else {
+                reason = errno;
+                while (n > 0u)
+                    close(fds[--n]);
+            }
+        }
+    }
+    if (rc == 0) {
+        (*out)->manifest_fd = mfd;
+        (*out)->manifest_stat = man_snap;
+    } else if (mfd >= 0) {
+        close(mfd);
+    }
+    free(buf);
+    if (reason == MANIFEST_RETRY)
+        reason = 0;
+    if (reason != 0)
+        man_set_err(err, err_cap, "%s", strerror(reason));
+    errno = reason;
     return rc;
 }
 
@@ -1026,10 +1086,10 @@ enum tilefile_stat_cmp manifest_check_stat_all(const struct manifest *m, struct 
     enum tilefile_stat_cmp worst = TILEFILE_STAT_UNCHANGED;
     if (m->manifest_fd >= 0 && man_stat != NULL && man_stat->valid) {
         struct stat st;
-        if (fstat(m->manifest_fd, &st) != 0)
+        if (sys_fstat(m->manifest_fd, &st) != 0)
             return TILEFILE_STAT_MUTATED;
         struct tilefile_stat_snap cur;
-        man_stat_to_snap(&st, &cur);
+        tilefile_stat_take(&st, &cur);
         enum tilefile_stat_cmp cmp = tilefile_stat_compare(man_stat, &cur);
         if (cmp == TILEFILE_STAT_MUTATED)
             return TILEFILE_STAT_MUTATED;
@@ -1089,12 +1149,10 @@ static int seg_overlaps_time(const struct manifest_seg *s, int has_time, int64_t
     return !(s->t_data_max_q < t0 || s->t_data_min_q > t1);
 }
 
-/* The files that together hold the points of a time window (or of all time), each point once. The rollup stands in for the
- * segments it covers if the window holds all their points; it is the only file to ask without the window. */
-static uint32_t man_files_to_ask(const struct manifest *m, int has_time, int64_t t0, int64_t t1,
-                                 uint32_t files[MANIFEST_MAX_FILES])
+uint32_t manifest_files_to_ask(const struct manifest *m, int by_time, int has_time, int64_t t0, int64_t t1,
+                               uint32_t files[MANIFEST_MAX_FILES])
 {
-    uint64_t covers = m->rollup_covers;
+    uint64_t covers = by_time ? 0u : m->rollup_covers;
     for (uint32_t i = 0u; has_time && i < m->seg_count; i++) {
         if (((covers >> i) & 1u) != 0u && (m->segs[i].t_data_min_q < t0 || m->segs[i].t_data_max_q > t1))
             covers = 0u;
@@ -1119,7 +1177,7 @@ static int manifest_tile_counts_core(const struct manifest *m, unsigned zoom, ui
     *points_out = 0u;
 
     uint32_t active[MANIFEST_MAX_FILES];
-    const uint32_t na = man_files_to_ask(m, has_time, t0, t1, active);
+    const uint32_t na = manifest_files_to_ask(m, 0, has_time, t0, t1, active);
     if (na == 0u)
         return 0;
 
@@ -1174,7 +1232,7 @@ int manifest_count_tile_time(const struct manifest *m, unsigned zoom, uint32_t x
         return -1;
     uint64_t total = 0u;
     uint32_t files[MANIFEST_MAX_FILES];
-    const uint32_t n = man_files_to_ask(m, has_time, t0, t1, files);
+    const uint32_t n = manifest_files_to_ask(m, 0, has_time, t0, t1, files);
     for (uint32_t k = 0u; k < n; k++) {
         const struct tilefile *tf = &m->segs[files[k]].tf;
         uint64_t pts = 0u;
@@ -1201,7 +1259,7 @@ int manifest_area_count(const struct manifest *m, const struct area_box *box, in
         return AREA_DATA_ERROR;
     uint64_t total = 0u;
     uint32_t files[MANIFEST_MAX_FILES];
-    const uint32_t n = man_files_to_ask(m, has_time, t0, t1, files);
+    const uint32_t n = manifest_files_to_ask(m, 0, has_time, t0, t1, files);
     for (uint32_t k = 0u; k < n; k++) {
         const struct tilefile *tf = &m->segs[files[k]].tf;
         uint64_t pts = 0u;
@@ -1817,14 +1875,6 @@ enum area_status manifest_poly_query_limits(const struct manifest *m, const stru
     else
         area_poly_default_limits(&rem);
 
-    uint64_t val_pairs = (uint64_t)poly->n * (uint64_t)(poly->n - 3u) / 2u;
-    if (val_pairs > rem.max_geom_ops) {
-        if (why_out != NULL)
-            *why_out = "polygon query exceeded work limit";
-        return AREA_LIMIT;
-    }
-    rem.max_geom_ops -= val_pairs;
-
     struct manifest_poly_result local;
     memset(&local, 0, sizeof local);
     struct area_hist_map map[MANIFEST_MAX_SEGMENTS];
@@ -1849,28 +1899,14 @@ enum area_status manifest_poly_query_limits(const struct manifest *m, const stru
 
     /* Phase 1: shared spatial walk across the files that hold the points, using ONE request-wide budget. Histograms and
      * exports need each point's time or segment, which a rollup doesn't have. */
-    uint32_t files[MANIFEST_MAX_FILES], n = 0u;
-    if (req->bins == 0u && !req->export_rows) {
-        n = man_files_to_ask(m, req->has_time, req->t0, req->t1, files);
-    } else {
-        for (uint32_t i = 0u; i < m->seg_count; i++) {
-            if (seg_overlaps_time(&m->segs[i], req->has_time, req->t0, req->t1))
-                files[n++] = i;
-        }
-    }
-    /* A walk stops at squares of a few points. K files of N/K points stop earlier than one file of N points, and need about
-     * sqrt(K) times its work in all: with limits that grow like this, they answer the same polygons. */
-    if (limits == NULL) {
-        uint32_t f = 1u;
-        while (f * f < n)
-            f++;
-        rem.max_cells *= f;
-        rem.max_lower_bounds *= f;
-        rem.max_geom_ops *= f;
-        rem.max_partial_pts *= f;
-        rem.max_intervals *= f;
-        rem.max_wm_positions *= f;
-        rem.max_payload_bytes *= f;
+    uint32_t files[MANIFEST_MAX_FILES];
+    const uint32_t n = manifest_files_to_ask(m, req->bins != 0u || req->export_rows, req->has_time, req->t0, req->t1, files);
+    if (limits == NULL)
+        area_poly_grow_limits(&rem, n, req->effort);
+    if (area_poly_charge_shape(poly, &rem.max_geom_ops) != 0) {
+        if (why_out != NULL)
+            *why_out = "polygon query exceeded work limit";
+        return AREA_LIMIT;
     }
     uint32_t any_iv = 0u;
     for (uint32_t k = 0u; k < n; k++) {
@@ -2373,6 +2409,95 @@ static void verify_name_file(struct manifest_verify_result *out, const struct ma
         snprintf(out->section, sizeof out->section, "rollup");
 }
 
+/* A file isn't what it was when the verification began; or, with e, can't be read or looked at again. */
+static enum verify_status verify_moved(struct manifest_verify_result *out, int e)
+{
+    out->status = e != 0 ? VERIFY_IO_ERROR : VERIFY_CORRUPT;
+    out->sys_errno = e;
+    snprintf(out->section, sizeof out->section, "manifest");
+    snprintf(out->message, sizeof out->message, "manifest or segment %s%s",
+             e != 0 ? "can't be read again: " : "changed concurrently during verify", e != 0 ? strerror(e) : "");
+    return out->status;
+}
+
+/* Reads and checks everything once. */
+static enum verify_status verify_files(const struct manifest *m, struct manifest_verify_result *out)
+{
+    memset(out, 0, sizeof *out);
+    out->status = VERIFY_OK;
+    char err[192] = "";
+    const struct tilefile *tfs[MANIFEST_MAX_FILES];
+    for (uint32_t i = 0u; i < m->file_count; i++) {
+        tfs[i] = &m->segs[i].tf;
+        struct verify_result vr;
+        enum verify_status vs = tilefile_verify_fd(gpt2_fd(m->segs[i].tf.v2), m->segs[i].file_size, &vr);
+        if (vs != VERIFY_OK) {
+            out->status = vs;
+            out->sys_errno = vr.sys_errno;
+            verify_name_file(out, m, i);
+            snprintf(out->message, sizeof out->message, "%.63s: %.120s", m->segs[i].filename, vr.message);
+            return out->status;
+        }
+        if (vr.fp1 != m->segs[i].fp1 || vr.fp2 != m->segs[i].fp2 || vr.count != m->segs[i].count) {
+            out->status = VERIFY_CORRUPT;
+            verify_name_file(out, m, i);
+            snprintf(out->message, sizeof out->message, "%s: verified fingerprint/count differs from manifest",
+                     m->segs[i].filename);
+            return out->status;
+        }
+    }
+
+    struct build_header got_hdr;
+    struct mapstats_notes notes;
+    int gsrc = mapstats_read_all(tfs, m->seg_count, m->file_count > m->seg_count ? tfs[m->seg_count] : NULL,
+                                 m->rollup_covers, m->has_notes ? &m->notes : NULL, &notes, &got_hdr, err, sizeof err);
+    if (gsrc != 0) {
+        const int io = gsrc <= MAPSTATS_UNREADABLE;
+        out->status = gsrc == -2 ? VERIFY_NO_MEMORY : io ? VERIFY_IO_ERROR : VERIFY_CORRUPT;
+        out->sys_errno = io ? MAPSTATS_UNREADABLE - gsrc : 0;
+        snprintf(out->section, sizeof out->section, "stats");
+        snprintf(out->message, sizeof out->message, "%s", err);
+        return out->status;
+    }
+    if (memcmp(&got_hdr, &m->header, sizeof got_hdr) != 0) {
+        out->status = VERIFY_CORRUPT;
+        snprintf(out->section, sizeof out->section, "stats");
+        snprintf(out->message, sizeof out->message, "manifest global bounds/view/max_pixel_count disagrees with segments");
+        return out->status;
+    }
+    errno = 0;
+    return manifest_verify_open_headers(m) != 0 ? verify_moved(out, errno) : VERIFY_OK;
+}
+
+enum verify_status manifest_verify(const struct manifest *m, struct manifest_verify_result *out)
+{
+    struct tilefile_stat_snap man_st = m->manifest_stat, seg_sts[MANIFEST_MAX_FILES];
+    for (uint32_t i = 0u; i < m->file_count; i++)
+        seg_sts[i] = m->segs[i].tf.open_stat;
+    enum tilefile_stat_cmp now = TILEFILE_STAT_CTIME_ONLY;
+    for (int tries = 0; now == TILEFILE_STAT_CTIME_ONLY; tries++) {
+        if (tries == MANIFEST_VERIFY_TRIES)
+            return verify_moved(out, 0);
+        tilefile_stat_settle(&man_st, 1u);
+        tilefile_stat_settle(seg_sts, m->file_count);
+        if (verify_files(m, out) != VERIFY_OK)
+            return out->status;
+        errno = 0;
+        now = manifest_check_stat_all(m, &man_st, seg_sts);
+    }
+    if (now == TILEFILE_STAT_MUTATED)
+        return verify_moved(out, errno);
+
+    out->generation = m->generation;
+    out->seg_count = m->seg_count;
+    out->total_points = m->header.count;
+    out->total_bytes = m->total_bytes;
+    out->rollup_segments = count_bits(m->rollup_covers);
+    out->fp1 = m->fp1;
+    out->fp2 = m->fp2;
+    return VERIFY_OK;
+}
+
 enum verify_status manifest_verify_path(const char *path, struct manifest_verify_result *out)
 {
     memset(out, 0, sizeof *out);
@@ -2399,70 +2524,9 @@ enum verify_status manifest_verify_path(const char *path, struct manifest_verify
     }
     close(dfd);
 
-    struct tilefile_stat_snap man_st = m->manifest_stat;
-    struct tilefile_stat_snap seg_sts[MANIFEST_MAX_FILES];
-    const struct tilefile *tfs[MANIFEST_MAX_FILES];
-    for (uint32_t i = 0u; i < m->file_count; i++) {
-        seg_sts[i] = m->segs[i].tf.open_stat;
-        tfs[i] = &m->segs[i].tf;
-        struct verify_result vr;
-        enum verify_status vs = tilefile_verify_fd(gpt2_fd(m->segs[i].tf.v2), m->segs[i].file_size, &vr);
-        if (vs != VERIFY_OK) {
-            out->status = vs;
-            verify_name_file(out, m, i);
-            snprintf(out->message, sizeof out->message, "%.63s: %.120s", m->segs[i].filename, vr.message);
-            manifest_close(m);
-            return out->status;
-        }
-        if (vr.fp1 != m->segs[i].fp1 || vr.fp2 != m->segs[i].fp2 || vr.count != m->segs[i].count) {
-            out->status = VERIFY_CORRUPT;
-            verify_name_file(out, m, i);
-            snprintf(out->message, sizeof out->message, "%s: verified fingerprint/count differs from manifest",
-                     m->segs[i].filename);
-            manifest_close(m);
-            return out->status;
-        }
-    }
-
-    struct build_header got_hdr;
-    struct mapstats_notes notes;
-    int gsrc = mapstats_read_all(tfs, m->seg_count, m->file_count > m->seg_count ? tfs[m->seg_count] : NULL,
-                                 m->rollup_covers, m->has_notes ? &m->notes : NULL, &notes, &got_hdr, err, sizeof err);
-    if (gsrc != 0) { /* every file was fine a moment ago, so one that can't be read now isn't called corrupt */
-        out->status = gsrc == -2 ? VERIFY_NO_MEMORY : gsrc == -1 ? VERIFY_IO_ERROR : VERIFY_CORRUPT;
-        snprintf(out->section, sizeof out->section, "stats");
-        snprintf(out->message, sizeof out->message, "%s", err);
-        manifest_close(m);
-        return out->status;
-    }
-    if (memcmp(&got_hdr, &m->header, sizeof got_hdr) != 0) {
-        out->status = VERIFY_CORRUPT;
-        snprintf(out->section, sizeof out->section, "stats");
-        snprintf(out->message, sizeof out->message, "manifest global bounds/view/max_pixel_count disagrees with segments");
-        manifest_close(m);
-        return out->status;
-    }
-    errno = 0;
-    if (manifest_check_stat_all(m, &man_st, seg_sts) == TILEFILE_STAT_MUTATED ||
-        manifest_verify_open_headers(m) != 0) {
-        const int e = errno; /* 0: it could be read, but it isn't what it was */
-        out->status = e != 0 ? VERIFY_IO_ERROR : VERIFY_CORRUPT;
-        snprintf(out->section, sizeof out->section, "manifest");
-        snprintf(out->message, sizeof out->message, "manifest or segment %s%s",
-                 e != 0 ? "can't be read again: " : "changed concurrently during verify", e != 0 ? strerror(e) : "");
-        manifest_close(m);
-        return out->status;
-    }
-
-    out->generation = m->generation;
-    out->seg_count = m->seg_count;
-    out->total_points = m->header.count;
-    out->total_bytes = m->total_bytes;
-    out->rollup_segments = count_bits(m->rollup_covers);
-    out->fp1 = m->fp1;
-    out->fp2 = m->fp2;
+    manifest_verify(m, out);
     manifest_close(m);
-    return VERIFY_OK;
+    return out->status;
 }
 
 struct cand_seg {
@@ -2759,7 +2823,7 @@ static int man_take_staged(int dfd, const struct staged *f, const char *label, c
     if (strrchr(label, '/') != NULL) /* a long path would leave no room for the reason */
         label = strrchr(label, '/') + 1;
     struct tilefile_stat_snap snap;
-    man_stat_to_snap(&f->st, &snap);
+    tilefile_stat_take(&f->st, &snap);
     struct tilefile tf;
     int opened = 0;
     if (f->vr.status != VERIFY_OK) {
@@ -3771,7 +3835,7 @@ int manifest_cmd_rollup(const char *manifest_path, const struct manifest_merge_o
     if (manifest_open_at(dfd, base, NULL, &m, err, err_cap) != 0)
         goto done;
     /* An older rollup and the segments it doesn't cover hold all points, in fewer files. */
-    const uint32_t n = man_files_to_ask(m, 0, 0, 0, files);
+    const uint32_t n = manifest_files_to_ask(m, 0, 0, 0, 0, files);
     if (n < 2u) { /* one segment, or a rollup of them all: nothing to gain */
         if (info_out != NULL)
             *info_out = (struct manifest_commit_info){.generation = m->generation,
@@ -4066,7 +4130,7 @@ int manifest_cmd_merge_to_gpt2(const char *const *inputs, size_t input_n, const 
             goto done;
         }
         struct tilefile_stat_snap vsnap;
-        man_stat_to_snap(&vst, &vsnap);
+        tilefile_stat_take(&vst, &vsnap);
         struct tilefile vtf;
         if (tilefile_open_v2_fd(vfd, (uint64_t)vst.st_size, &vsnap, &vtf) != TILEFILE_OK) {
             close(vfd);

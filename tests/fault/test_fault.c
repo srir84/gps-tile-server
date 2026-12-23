@@ -21,6 +21,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "../../include/gpstiles.h"
 #include "area.h"
 #include "build.h"
 #include "cache.h"
@@ -1685,12 +1686,12 @@ static void fi_assert_no_tmp(const char *dir, const char *label, uint64_t n)
     closedir(d);
 }
 
-static int fi_build_slot_seg(const char *path, int64_t anchor, uint32_t step, int64_t day_base, size_t npts)
+static int fi_build_seg(const char *path, int64_t anchor, uint32_t step, int64_t slot, int64_t day_base, size_t npts)
 {
     fi_disarm();
     FILE *in = tmpfile();
     FILE *runs = tmpfile();
-    FILE *out = fopen(path, "wb");
+    FILE *out = fopen(path, "w+b"); /* the writer reads larger files back */
     if (in == NULL || runs == NULL || out == NULL) {
         if (in)
             fclose(in);
@@ -1729,7 +1730,7 @@ static int fi_build_slot_seg(const char *path, int64_t anchor, uint32_t step, in
         .has_grid = 1,
         .grid_anchor = anchor,
         .has_slot = 1,
-        .want_slot = 0,
+        .want_slot = slot,
     };
     struct build_header hdr;
     size_t runs_used = 0u;
@@ -1748,6 +1749,11 @@ fail:
     fclose(out);
     unlink(path);
     return -1;
+}
+
+static int fi_build_slot_seg(const char *path, int64_t anchor, uint32_t step, int64_t day_base, size_t npts)
+{
+    return fi_build_seg(path, anchor, step, 0, day_base, npts);
 }
 
 static unsigned char *fi_read_file_bytes(const char *path, size_t *len_out)
@@ -2253,6 +2259,383 @@ static void test_thread_without_context(void)
     g_total_sweeps++;
 }
 
+/* ---- 12. The library (step 43): every kind of question, while each allocation and each read fails in turn ---- */
+
+struct lib_answers {
+    uint64_t tile[65536], hist[8], points, boxed, starred, total, asked, rows, most, sum;
+    int64_t time[3];
+};
+
+/* Asks everything once. Returns the first error's code, or 0; what the header promises about errors holds, or failf(). */
+static int lib_ask(gpstiles_dataset *ds, int verify, struct lib_answers *a, gpstiles_error *e)
+{
+    /* fi_build_seg() puts its points at -157.5..-157.412, 82.665..82.676, and into the first 600 steps of a slot. */
+    static const double corner[] = {-157.49, 82.666, -157.42, 82.668, -157.43, 82.6755, -157.46, 82.671};
+    static const double share[] = {0.1, 0.5, 1.0};
+    static uint32_t x[700], y[700];
+    static int64_t t[700];
+    const int64_t anchor = 1700000000, step = 60;
+    int64_t edge[9];
+    for (int i = 0; i < 8; i++)
+        edge[i] = anchor + 80 * i * step;
+    edge[8] = anchor + (65536 + 600) * step;
+    const gpstiles_where box = {.struct_size = sizeof box,
+                                .use = GPSTILES_WHERE_BBOX | GPSTILES_WHERE_TIME,
+                                .west = -157.49,
+                                .south = 82.667,
+                                .east = -157.43,
+                                .north = 82.675,
+                                .t0 = anchor + 100 * step,
+                                .t1 = anchor + (65536 + 300) * step};
+    const gpstiles_where star = {.struct_size = sizeof star,
+                                 .use = GPSTILES_WHERE_POLYGON | GPSTILES_WHERE_TIME,
+                                 .corners = corner,
+                                 .corner_count = 4u,
+                                 .t0 = box.t0,
+                                 .t1 = box.t1};
+    const gpstiles_where when = {.struct_size = sizeof when, .use = GPSTILES_WHERE_TIME, .t0 = box.t0, .t1 = box.t1};
+    gpstiles_scan *s[2] = {(gpstiles_scan *)&ds, NULL};
+    memset(a, 0, sizeof *a);
+    memset(e, 0, sizeof *e);
+    int rc = verify ? gpstiles_verify(ds, e) : 0;
+    if (rc == 0)
+        rc = gpstiles_count(ds, NULL, &a->points, e);
+    if (rc == 0)
+        rc = gpstiles_count(ds, &box, &a->boxed, e);
+    if (rc == 0)
+        rc = gpstiles_count(ds, &star, &a->starred, e);
+    if (rc == 0 && (rc = gpstiles_time_histogram(ds, &star, edge, 9u, a->hist, e)) != 0 && a->hist[0] + a->hist[1] != 0u)
+        failf("lib", 0, 0, "half a histogram was written");
+    if (rc == 0 && (rc = gpstiles_time_quantiles(ds, &box, share, 3u, a->time, &a->asked, e)) != 0 &&
+        a->time[0] + (int64_t)a->asked != 0)
+        failf("lib", 0, 0, "half of the quantiles were written");
+    if (rc == 0 && (rc = gpstiles_tile_counts(ds, 1u, 0u, 0u, &when, a->tile, &a->total, e)) != 0) {
+        for (int i = 0; i < 65536; i++) {
+            if (a->tile[i] != 0u)
+                failf("lib", 0, 0, "half a tile was written");
+        }
+    }
+    if (rc == 0) {
+        rc = gpstiles_scan_open(ds, &star, &s[0], &a->most, e);
+        if (rc != 0 && s[0] != NULL)
+            failf("lib", 0, 0, "a scan that wasn't opened isn't NULL");
+        if (rc == 0 && gpstiles_scan_fork(s[0], &s[1], e) != 0)
+            rc = e->code;
+        int done[2] = {0};
+        for (int i = 0; rc == 0 && done[0] + done[1] < 2; i ^= 1) {
+            gpstiles_batch b = {.struct_size = sizeof b, .capacity = 700u, .x = x, .y = y, .time = t};
+            const int got = gpstiles_scan_next(s[i], &b, e);
+            done[i] |= got == GPSTILES_DONE;
+            for (uint32_t k = 0u; got == 0 && k < b.rows; k++)
+                a->sum += (uint64_t)x[k] * 3u + (uint64_t)y[k] * 5u + (uint64_t)t[k] * 7u;
+            a->rows += got == 0 ? b.rows : 0u;
+            if (got < 0) {
+                gpstiles_error other;
+                rc = got;
+                if (gpstiles_scan_next(s[i ^ 1], &b, &other) != rc || strcmp(other.message, e->message) != 0)
+                    failf("lib", 0, 0, "the other handle of a broken scan doesn't give the same error");
+            }
+        }
+        gpstiles_scan_close(s[0]);
+        gpstiles_scan_close(s[1]);
+    }
+    if (rc != 0 && (e->code != rc || e->message[0] == '\0'))
+        failf("lib", 0, rc, "an error without its code or its text");
+    if (threadctx_peek() != NULL)
+        failf("lib", 0, 0, "the library left its context in the thread");
+    return rc;
+}
+
+static int lib_open(const char *path, gpstiles_dataset **ds, gpstiles_error *e)
+{
+    *ds = (gpstiles_dataset *)ds;
+    memset(e, 0, sizeof *e);
+    const int rc = gpstiles_open(path, NULL, ds, e);
+    if ((rc != 0) != (*ds == NULL) || e->code != rc || threadctx_peek() != NULL)
+        failf("lib", 0, rc, "a dataset that wasn't opened isn't NULL, or an error without its code");
+    return rc;
+}
+
+/* Changes a file while it is read. */
+struct meddler {
+    const char *path;
+    char moved[96];
+    uint64_t at; /* the read during which it does, or 0 for every one */
+    off_t flip;  /* the byte that changes, or -1: only the name changes, and changes back */
+};
+
+static void fi_flip(const char *path, off_t at)
+{
+    struct stat st;
+    unsigned char b = 0u;
+    const int fd = open(path, O_RDWR);
+    if (fd < 0 || fstat(fd, &st) != 0 || pread(fd, &b, 1u, at) != 1)
+        failf("lib_change", 0, 0, "can't read the file");
+    b ^= 0x10u;
+    if (pwrite(fd, &b, 1u, at) != 1 || close(fd) != 0)
+        failf("lib_change", 0, 0, "can't write into the file");
+#ifdef __APPLE__
+    const struct timespec times[2] = {st.st_atimespec, st.st_mtimespec};
+#else
+    const struct timespec times[2] = {st.st_atim, st.st_mtim};
+#endif
+    if (utimensat(AT_FDCWD, path, times, 0) != 0) /* nobody can tell by its date */
+        failf("lib_change", 0, 0, "can't set the file's time");
+}
+
+static void meddle(uint64_t call, void *arg)
+{
+    struct meddler *m = arg;
+    if (m->at != 0u && call != m->at)
+        return;
+    if (m->flip >= 0)
+        fi_flip(m->path, m->flip);
+    else if (rename(m->path, m->moved) != 0 || rename(m->moved, m->path) != 0)
+        failf("lib_change", call, 0, "can't rename the file");
+}
+
+/* One byte of a file changes during gpstiles_verify(), whichever of its reads that is, and the file's date is put back: verify
+ * must not call it sound. A file that is only renamed is; one that never comes to rest is refused. */
+static void sweep_verify_while_a_file_changes(const char *opened, const char *changed)
+{
+    struct stat st;
+    gpstiles_dataset *ds;
+    gpstiles_error e;
+    if (lib_open(opened, &ds, &e) != 0 || stat(changed, &st) != 0)
+        failf("lib_change", 0, 0, e.message);
+    struct meddler m = {.path = changed};
+    snprintf(m.moved, sizeof m.moved, "%s.moved", changed);
+    fi_reset_all();
+    if (gpstiles_verify(ds, &e) != 0)
+        failf("lib_change", 0, 0, e.message);
+    const uint64_t reads = fi_calls(FI_PREAD);
+    const off_t flips[] = {-1, 600 < st.st_size ? 600 : 100, st.st_size / 2, st.st_size - 5};
+    for (size_t f = 0u; f < sizeof flips / sizeof flips[0]; f++) {
+        m.flip = flips[f];
+        for (m.at = 1u; m.at <= reads; m.at++) {
+            fi_reset_all();
+            fi_set_pread_hook(meddle, &m);
+            const int rc = gpstiles_verify(ds, &e);
+            fi_disarm();
+            if (m.flip >= 0)
+                fi_flip(changed, m.flip);
+            g_total_sweeps++;
+            g_total_faults_injected++;
+            if (m.flip < 0 ? rc != 0 : rc != GPSTILES_ERR_CORRUPT)
+                failf("lib_change", m.at, (int)f, rc != 0 ? e.message : "a file with a wrong byte is called sound");
+        }
+        if (gpstiles_verify(ds, &e) != 0)
+            failf("lib_change", 0, (int)f, "the file is as it was, and refused");
+    }
+    m = (struct meddler){.path = changed, .flip = -1, .at = 0u};
+    snprintf(m.moved, sizeof m.moved, "%s.moved", changed);
+    fi_reset_all();
+    fi_set_pread_hook(meddle, &m);
+    const int rc = gpstiles_verify(ds, &e);
+    const uint64_t took = fi_calls(FI_PREAD);
+    fi_disarm();
+    if (rc != GPSTILES_ERR_CORRUPT || took > 4u * reads + 8u)
+        failf("lib_change", took, rc, "a file that is renamed all the time isn't refused, or late");
+    gpstiles_close(ds);
+}
+
+/* While one handle waits for its first rows, another one gives all others and is done. Then the first one's read fails: the rows
+ * of the second one are a part of the answer, and only the first one's error says so. */
+struct late_reader {
+    gpstiles_scan *other;
+    uint64_t rows, calls;
+    int rc;
+};
+
+static void read_all_others(uint64_t call, void *arg)
+{
+    struct late_reader *l = arg;
+    (void)call;
+    if (l->calls++ != 0u)
+        return; /* its own reads come here, too */
+    static uint32_t x[700];
+    gpstiles_batch b = {.struct_size = sizeof b, .capacity = 700u, .x = x};
+    while ((l->rc = gpstiles_scan_next(l->other, &b, NULL)) == GPSTILES_OK)
+        l->rows += b.rows;
+}
+
+static void lib_scan_fails_in_the_first_batch(const char *path, uint64_t points)
+{
+    static uint32_t x[700];
+    gpstiles_dataset *ds;
+    gpstiles_error e, again;
+    gpstiles_scan *a = NULL, *b = NULL;
+    if (lib_open(path, &ds, &e) != 0 || gpstiles_scan_open(ds, NULL, &a, NULL, &e) != 0 || gpstiles_scan_fork(a, &b, &e) != 0)
+        failf("lib_first_batch", 0, 0, e.message);
+    struct late_reader late = {.other = b};
+    gpstiles_batch batch = {.struct_size = sizeof batch, .capacity = 700u, .x = x};
+    fi_reset_all();
+    fi_arm(FI_PREAD, 1u, 0, FI_ACT_EIO); /* the first read is a's; the others are b's */
+    fi_set_pread_hook(read_all_others, &late);
+    const int rc = gpstiles_scan_next(a, &batch, &e);
+    fi_disarm();
+    if (late.rc != GPSTILES_DONE || late.rows == 0u || late.rows >= points)
+        failf("lib_first_batch", late.rows, late.rc, "the other handle should give a part of the rows, and be done");
+    if (rc != GPSTILES_ERR_IO || e.system_error != EIO || gpstiles_scan_next(a, &batch, &again) != rc || strcmp(again.message, e.message) != 0 ||
+        gpstiles_scan_next(b, &batch, &again) != rc || strcmp(again.message, e.message) != 0)
+        failf("lib_first_batch", 1u, rc, "the error of the first handle isn't the scan's");
+    gpstiles_scan_close(a);
+    gpstiles_scan_close(b);
+    gpstiles_close(ds);
+}
+
+static void sweep_library(void)
+{
+    char dir[] = "/tmp/gpstiles_fi_lib_XXXXXX";
+    if (mkdtemp(dir) == NULL)
+        failf("lib_setup", 0, 0, "mkdtemp failed");
+    const int64_t anchor = 1700000000, step = 60, slot = step * 65536;
+    char seg[2][96], man[96], err[256] = "";
+    snprintf(seg[0], sizeof seg[0], "%s/a.gpt2", dir);
+    snprintf(seg[1], sizeof seg[1], "%s/b.gpt2", dir);
+    snprintf(man, sizeof man, "%s/m.gpsm", dir);
+    const char *const add[] = {seg[0], seg[1]};
+    struct manifest_commit_info ci;
+    const struct manifest_merge_opts opts = {.mem_bytes = 1u << 20};
+    if (fi_build_slot_seg(seg[0], anchor, (uint32_t)step, anchor, 4500u) != 0 ||
+        fi_build_seg(seg[1], anchor, (uint32_t)step, 1, anchor + slot, 900u) != 0 ||
+        manifest_cmd_add(man, add, 2u, &ci, err, sizeof err) != 0 || manifest_cmd_rollup(man, &opts, &ci, err, sizeof err) != 0)
+        failf("lib_setup", 0, 0, err[0] != '\0' ? err : "can't build the segments");
+    threadctx_end(); /* what building left in this thread */
+    const char *const path[] = {seg[0], man};
+    struct lib_answers *want = malloc(sizeof *want), *got = malloc(sizeof *got);
+    if (want == NULL || got == NULL)
+        failf("lib_setup", 0, 0, "out of memory");
+    const struct {
+        enum fi_class cls;
+        enum fi_action act;
+        int sticky, code; /* the error it must be, or 0: none, the library copes */
+        int system_error;
+    } mode[] = {{FI_ALLOC, FI_ACT_ENOMEM, 0, GPSTILES_ERR_MEMORY, ENOMEM}, {FI_ALLOC, FI_ACT_ENOMEM, 1, GPSTILES_ERR_MEMORY, ENOMEM},
+                {FI_PREAD, FI_ACT_EIO, 0, GPSTILES_ERR_IO, EIO},           {FI_PREAD, FI_ACT_ESTALE, 1, GPSTILES_ERR_IO, ESTALE},
+                {FI_PREAD, FI_ACT_EOF, 1, GPSTILES_ERR_CORRUPT, 0},        {FI_PREAD, FI_ACT_SHORT, 0, 0, 0},
+                {FI_PREAD, FI_ACT_EINTR, 0, 0, 0},                         {FI_STAT, FI_ACT_ESTALE, 0, GPSTILES_ERR_IO, ESTALE}};
+    for (int p = 0; p < 2; p++) {
+        gpstiles_dataset *ds;
+        gpstiles_error e;
+        fi_reset_all();
+        if (lib_open(path[p], &ds, &e) != 0 || lib_ask(ds, 1, want, &e) != 0)
+            failf("lib_setup", 0, p, e.message);
+        gpstiles_close(ds);
+        if (want->points != (p == 0 ? 4500u : 5400u) || want->boxed == 0u || want->starred == 0u ||
+            want->rows != want->starred || want->asked != want->boxed || want->most != want->rows)
+            failf("lib_setup", 0, p, "the questions find nothing, or contradict each other");
+        const int fds = fi_open_fds();
+        for (size_t m = 0u; m < sizeof mode / sizeof mode[0]; m++) {
+            for (uint64_t n = 1u;; n++) {
+                fi_reset_all();
+                fi_arm(mode[m].cls, n, mode[m].sticky, mode[m].act);
+                int rc = lib_open(path[p], &ds, &e);
+                if (rc == 0)
+                    rc = lib_ask(ds, 1, got, &e);
+                const uint64_t inj = fi_injected(mode[m].cls);
+                fi_disarm();
+                g_total_sweeps++;
+                g_total_faults_injected += inj;
+                const int fine = rc == 0 && memcmp(want, got, sizeof *got) == 0;
+                /* Memory that can't be had may be done without. A read that ends early can be a file cut short or a disk's fault. */
+                if (inj == 0u           ? !fine
+                    : mode[m].code == 0 ? !fine
+                                        : !(rc == mode[m].code || (fine && mode[m].cls == FI_ALLOC) ||
+                                            (mode[m].act == FI_ACT_EOF && rc == GPSTILES_ERR_IO)))
+                    failf(p == 0 ? "lib_gpt2" : "lib_gpsm", n, (int)m,
+                          rc != 0 ? e.message
+                          : fine  ? "a failure without an error"
+                                  : "a wrong answer");
+                if (rc != 0 && mode[m].act != FI_ACT_EOF && e.system_error != mode[m].system_error)
+                    failf("lib_errno", n, e.system_error, e.message);
+                if (rc != 0 && ds != NULL && (lib_ask(ds, 1, got, &e) != 0 || memcmp(want, got, sizeof *got) != 0))
+                    failf("lib_again", n, (int)m, "the same dataset doesn't answer once the fault is gone");
+                gpstiles_close(ds);
+                if (fi_open_fds() != fds)
+                    failf("lib_fds", n, (int)m, "a file is still open");
+                if (inj == 0u)
+                    break;
+            }
+        }
+    }
+    lib_scan_fails_in_the_first_batch(man, want->points); /* its two segments are two pieces of the scan */
+    /* The manifest has copies of its segments. */
+    struct manifest *m = NULL;
+    char copy[96] = "";
+    if (manifest_open(man, NULL, &m, err, sizeof err) != 0)
+        failf("lib_change", 0, 0, err);
+    snprintf(copy, sizeof copy, "%s/%.60s", dir, m->segs[1].filename);
+    manifest_close(m);
+    threadctx_end();
+    sweep_verify_while_a_file_changes(seg[0], seg[0]);
+    sweep_verify_while_a_file_changes(man, copy);
+    sweep_verify_while_a_file_changes(man, man);
+    free(got);
+    free(want);
+    fi_rm_tree_shallow(dir);
+}
+
+/* Many questions about the times of many short intervals. wm_order_many() answers those about ranks by looking at every point,
+ * and those about buckets in two walks: they need tables and reads that the small files above don't make it ask for. */
+static void sweep_order_many(void)
+{
+    enum { POINTS = 80000, PIECES = POINTS / 4, ASK = 100 };
+    char dir[] = "/tmp/gpstiles_fi_order_XXXXXX", path[96];
+    struct tilefile tf;
+    struct wm_interval *iv = malloc(PIECES * sizeof *iv);
+    if (iv == NULL || mkdtemp(dir) == NULL)
+        failf("order_setup", 0, 0, "no memory or folder");
+    snprintf(path, sizeof path, "%s/a.gpt2", dir);
+    if (fi_build_seg(path, 1700000000, 60u, 0, 1700000000, POINTS) != 0 || tilefile_open(path, &tf) != TILEFILE_OK)
+        failf("order_setup", 0, 0, "can't build the file");
+    for (uint64_t i = 0u; i < PIECES; i++) /* half of them end where the next one begins */
+        iv[i] = (struct wm_interval){4u * i, 4u * i + 3u + i % 2u};
+    struct wm_order want[2][ASK], got[ASK];
+    const struct {
+        enum fi_class cls;
+        enum fi_action act;
+        enum wm_err err; /* WM_OK: the reader copes */
+    } mode[] = {{FI_ALLOC, FI_ACT_ENOMEM, WM_E_NOMEM}, {FI_PREAD, FI_ACT_EIO, WM_E_IO}, {FI_PREAD, FI_ACT_SHORT, WM_OK}};
+    for (int by_rank = 0; by_rank < 2; by_rank++) {
+        for (size_t m = 0u; m < sizeof mode / sizeof mode[0]; m++) {
+            for (uint64_t n = 0u;; n++) { /* 0: nothing fails */
+                for (uint32_t i = 0u; i < ASK; i++)
+                    got[i] = (struct wm_order){.rank = by_rank ? 600u * i : 0u, .bucket = by_rank ? 0u : 6u * i};
+                fi_reset_all();
+                if (n > 0u)
+                    fi_arm(mode[m].cls, n, 0, mode[m].act);
+                struct wm_cursor *c = wm_cursor_new(tilefile_wm(&tf));
+                struct wm_work_budget left = {.wm_positions_left = UINT64_MAX, .payload_bytes_left = UINT64_MAX};
+                wm_cursor_set_budget(c, &left);
+                const int rc = c != NULL ? wm_order_many(c, iv, PIECES, got, ASK, by_rank) : -1;
+                const enum wm_err e = c != NULL ? wm_cursor_error(c) : WM_E_NOMEM;
+                const uint64_t inj = fi_injected(mode[m].cls);
+                fi_disarm();
+                wm_cursor_free(c);
+                g_total_sweeps++;
+                g_total_faults_injected += inj;
+                if (n == 0u && m == 0u) {
+                    memcpy(want[by_rank], got, sizeof got);
+                    if (by_rank && UINT64_MAX - left.wm_positions_left != POINTS / 8u * 7u * (uint64_t)wm_get_params(tilefile_wm(&tf))->wm_bits)
+                        failf("order_setup", 0, by_rank, "that wasn't answered by looking at every point");
+                }
+                const int fine = rc == 0 && memcmp(want[by_rank], got, sizeof got) == 0;
+                if (inj == 0u || mode[m].err == WM_OK ? !fine : rc != -1 || e != mode[m].err)
+                    failf("order_many", n, (int)m, rc == 0 ? "a wrong answer, or a failure without an error" : "a wrong error");
+                if (n > 0u && inj == 0u)
+                    break;
+            }
+        }
+    }
+    /* Times come round every 600 points, so each of the 100 questions has the same share of the points before it. */
+    if (want[0][99].rank < POINTS / 4u * 3u || want[0][99].rank > POINTS || want[1][99].bucket < 500u)
+        failf("order_setup", 0, 0, "the questions find too little");
+    tilefile_close(&tf);
+    free(iv);
+    fi_rm_tree_shallow(dir);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--leak-canary") == 0) {
@@ -2324,6 +2707,10 @@ int main(int argc, char **argv)
 
     /* 11. Step 38 Manifest atomic commit (>= 1,000 sweeps) + manifest query fault sweeps */
     sweep_manifest_atomic_commit();
+
+    /* 12. Step 43: the library */
+    sweep_library();
+    sweep_order_many();
 
     free(v2_timed);
     free(v1_untimed);

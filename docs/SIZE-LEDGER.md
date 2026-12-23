@@ -26,6 +26,7 @@ Hard invariant: the stripped `gpstiles` release binary must remain **`<= 524,288
 | **Step 40 (room to grow)** | **`473,592 B`** (`+50,696 B` free) | **`440,832 B`** (`+83,456 B` free) | **`471,320 B`** (`+52,968 B` free) | **`83,292 B`** (no padding in the file) | One context per thread instead of static thread state, shrunk page files, hidden symbols, `-Oz` / `-Os` for rarely used files, and an arm64 layout whose alignment is in memory only, so the file no longer grows in 64 KiB steps. **Room for more code and constants: `46,556 B` (`macos-arm64`), `83,292 B` (`linux-arm64`), `45,542 B` (`linux-x86_64`).** WASM is a separate artifact with its own 400 KiB limit |
 | **Step 41 (segments repaired)** | **`481,768 B`** (`+42,520 B` free) | **`449,920 B`** (`+74,368 B` free) | **`471,288 B`** (`+53,000 B` free) | **`74,204 B`** (no padding in the file) | Local start of a segment's time index, statistics from notes in the manifest, optional rollup, faster `verify`, several threads for adding and merging. **Room left: `36,950 B` (`macos-arm64`), `74,204 B` (`linux-arm64`), `37,894 B` (`linux-x86_64`).** On macOS that is `9,606 B` less than after step 40, `1,414 B` over the step's budget; the plan for the later steps still fits |
 | **Step 42 (the same features everywhere)** | **`485,872 B`** (`+38,416 B` free) | **`454,168 B`** (`+70,120 B` free) | **`487,864 B`** (`+36,424 B` free) | **`69,956 B`** (no padding in the file) | Polygons in the command and drawn on the page, `snapshot=`, `--basemap`. **Room left: `32,815 B` (`macos-arm64`), `69,956 B` (`linux-arm64`), `33,510 B` (`linux-x86_64`).** That is `4,135 B` to `4,384 B` less than after step 41, within the step's budget. The macOS file grew by a whole 16 KiB page, and `16,133 B` of it are free for the next steps |
+| **Step 43 (libgpstiles)** | **`485,872 B`** (`+38,416 B` free) | **`455,176 B`** (`+69,112 B` free) | **`487,864 B`** (`+36,424 B` free) | **`68,948 B`** (no padding in the file) | The engine as a C library, exact quantiles of time, many rows' times at once. The library is a file of its own and not in this table. **Room left: `32,649 B` (`macos-arm64`), `68,948 B` (`linux-arm64`), `33,222 B` (`linux-x86_64`).** That is `166 B` to `1,008 B` less than after step 42, within the step's budget of 2,048 B |
 
 ## Step Budgets (v2.4.0 & v3.0.0)
 
@@ -52,7 +53,7 @@ Free bytes are not room: parts of the file start on a new page, so one more byte
 | **40** | Room to grow | re-baseline |
 | **41** | `.gpsm` repair: local time base, statistics from notes, optional rollup | `<= +8,192 B` |
 | **42** | `poly` and `?snapshot=` on every surface, `--basemap` | `<= +6,144 B` |
-| **43** | `libgpstiles` (separate artifact); exact time quantiles in the program | `<= +2,048 B` |
+| **43** | `libgpstiles` (separate artifact), which alone has the exact time quantiles | `<= +2,048 B` |
 | **44** | Arrow and DuckDB (separate artifacts) | `0 B` |
 | **45** | Reading from object storage (WASM and a packer) | `0 B` |
 | **46** | WebGL map page, compressed inside the program | `<= +2,048 B` |
@@ -63,4 +64,4 @@ Free bytes are not room: parts of the file start on a new page, so one more byte
 | **51** | Entities and tracks | `<= +3,072 B` |
 | | **Together** | **`40,960 B`** |
 
-The plan after step 40 was therefore `40,960 B` on `macos-arm64` and `linux-x86_64`; after step 41 it is `32,768 B`, after step 42 `26,624 B`. On `linux-arm64` it stays `65,536 B`: the packed layout has to keep a whole 64 KiB step free, so that a build by an ordinary linker (Ubuntu's, a distribution's) still fits.
+The plan after step 40 was therefore `40,960 B` on `macos-arm64` and `linux-x86_64`; after step 41 it is `32,768 B`, after step 42 `26,624 B`, after step 43 `24,576 B`. On `linux-arm64` it stays `65,536 B`: the packed layout has to keep a whole 64 KiB step free, so that a build by an ordinary linker (Ubuntu's, a distribution's) still fits.

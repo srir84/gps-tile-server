@@ -215,6 +215,8 @@ flowchart TB
 | `mapstats` | What the map needs to know about several files together: bounds, start view, the most points in one pixel per zoom | files, and notes about those that were there before → exact numbers and new notes, from the files that change alone, or by reading all | 41 |
 | `parallel` | Independent jobs on several threads | a number of jobs → all done, in any order | 41 |
 | `tempfile` | Temporary files that don't outlive the program | name → open file, removed if a signal ends the program | 41 |
+| `rows` | The rows of a dataset that answer a question of the library | place and time window → counts between any times, quantiles, the pieces of a scan | 43 |
+| `lib` | The functions of `include/gpstiles.h` (§9.5); not in the program | a C program's call → checked arguments → the modules above | 43 |
 
 ---
 
@@ -480,6 +482,23 @@ Summary of formats:
 | Z-order code | x in even bits, y in odd bits → 64 bits |
 | Precision | ~1 cm (finer than GPS) |
 | Tile of a point at zoom z | top `2z` bits of its code |
+
+### 9.5 The C library (step 43)
+
+`make lib` compiles the same sources into `build/lib/libgpstiles.a` and a shared library. Its interface is one header of 17 functions, [`include/gpstiles.h`](../include/gpstiles.h), which is also its manual: open, count, histogram, quantiles, tile counts, and scans that several threads read together.
+
+| Promise | How it is kept |
+|---|---|
+| **A guest** in somebody else's program: no threads of its own, no signal or exit handlers, no output | `GPSTILES_LIB` makes `parallel_run()` work on the calling thread. A test reads which system functions the library imports |
+| **Leaves nothing behind**, so `dlclose()` is safe | A call borrows its context (`threadctx`) from the dataset and gives it back; a scan handle has its own. The one pthread key goes with the last dataset |
+| **The same answers** as the server | It calls the same functions with the same limits. `effort` multiplies the limits for a polygon, and no limit of the server's exports applies to scans |
+| **Any edges, any quantiles, exactly** | `wm_order_many()` goes down the time index once for many questions: how many rows are earlier than bucket b (a histogram), or which bucket has the r-th earliest row (a quantile). It keeps at most 65,536 runs of rows in memory. A histogram of a place with more takes them a part at a time and adds up. Quantiles can't be added up, so then it asks a few of them at a time, or, if the runs are short, looks at the time of every row, which is faster |
+| **Rows for many threads**, each exactly once, with the point's number in the dataset | A plan lists chunks of up to 4,096 rows of one superblock, already without those that have no row in the time window. Handles take pieces from one counter: neighboring chunks of one file, up to 4,096 of them, for which at most 262,144 rows are read. The times of a piece are read together, level by level down the index: chunk by chunk takes about ten times as long |
+| **Damage is never answered from** | An error in one handle ends the scan for all of them with the same message |
+| **A file that changes while it is checked** isn't called sound | Sizes and dates are compared before and after. Linux dates changes by a clock that ticks every 1 to 10 ms, so `gpstiles_verify()` and `gpstiles verify` wait for the next tick before they read (`tilefile_stat_settle()`) |
+| **Memory has a limit** | A polygon has the server's limits, times `effort`. The edges of a box can cut the points into at most 4,194,304 runs. Only a scan's plan grows with the answer: 16 bytes for each chunk of up to 4,096 rows, so 4 MB for a billion |
+
+Symbols other than `gpstiles_*` are hidden, in the static library too: it holds one object that has been linked already.
 
 ---
 
@@ -812,6 +831,7 @@ Each step adds its row here when it is built:
 | 40 | `src/threadctx.{h,c}`, `tools/minify.py`, a `tools/size-gate.sh` that reports the room left wherever bytes go, a packed arm64 layout in `tools/release.sh`, `-Oz` / `-Os` for rarely used files, `tests/validate/step-40.sh` | `tests/validate/step-40.sh` · `make check`, `sanitize`, `tsan` · both pinned manylinux images | No static thread state in `src/` · the page's script, styles and markup parse to the same trees · room `≥ 40 KiB` (`≥ 64 KiB` on Linux arm64) · 12 queries on AIS, NYC and T-Drive: same answers as step 38, no slower |
 | 41 | `GPT2_FLAG_LOCAL_WM_BASE` (a segment's time index counts from inside its slot, in as few bits as its data needs), `src/mapstats.{h,c}` and notes in the manifest (exact statistics from the files that change), `gpstiles merge --rollup`, a faster `verify`, `tests/validate/step-41.sh` | `tests/validate/step-41.sh`, with `STEP41_LARGE=1` for NYC and AIS · `make check`, `sanitize`, `tsan` · `make wasm` and its test | One file, segments, and segments with a rollup answer hundreds of random questions alike on T-Drive and NYC · NYC in months takes no more disk than one file · a map of all time with a rollup is as fast as one file · adding a day to five months of AIS reads `< 1 %` of them · 129 golden files read alike by C and Python |
 | 42 | `count --poly`, `poly=` and `snapshot=` in Python and in the browser reader, a polygon tool on the page, `?snapshot=` and `409` in the server, `serve --basemap`, a byte limit for `examples/gpstiles-counts.js`, `tests/validate/step-42.sh` | `tests/validate/step-42.sh` · `make check`, `sanitize`, `tsan` · `make wasm` and its test · `bash tools/fuzz.sh soak 24.0` | The same random polygons give the same counts from the command, HTTP, Python, the browser reader and a count of the points in Python · a stale snapshot is `409` everywhere, also while a manifest changes · with `--basemap none` Chrome asks no other host · 24 CPU-hours of fuzzing without a finding |
+| 43 | `include/gpstiles.h`, `src/lib.c`, `src/rows.{h,c}`, `wm_order_many()`, contexts that a call borrows, `make lib`, `examples/library/`, `tests/lib/`, `tests/validate/step-43.sh` | `tests/validate/step-43.sh` · `make check`, `sanitize`, `tsan` | The library answers random questions like HTTP and like DuckDB on the raw points, quantiles included · 1,000 times loaded, used and unloaded without a leak · every row exactly once with 1 to 16 threads · it imports no function that starts threads, installs handlers, prints or exits |
 
 ---
 

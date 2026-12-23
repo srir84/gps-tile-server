@@ -50,8 +50,8 @@ OZ          := $(shell $(CC) -Oz -E -x c /dev/null > /dev/null 2>&1 && echo -Oz 
 COLD_CFLAGS     = $(if $(findstring -fsanitize,$(MODE_FLAGS)),$(ALL_CFLAGS),$(ALL_CFLAGS) -Os)
 SMALLEST_CFLAGS = $(if $(findstring -fsanitize,$(MODE_FLAGS)),$(ALL_CFLAGS),$(ALL_CFLAGS) $(OZ))
 
-SRC      := $(wildcard src/*.c)
-LIB_SRC  := $(filter-out src/main.c,$(SRC))
+SRC      := $(filter-out src/lib.c,$(wildcard src/*.c))
+LIB_SRC  := $(filter-out src/main.c,$(SRC)) src/lib.c
 UNIT_SRC := $(wildcard tests/unit/*.c) tests/check.c
 FUZZ_SRC := tests/fuzz/fuzz_for64.c tests/fuzz/fuzz_gpt2.c tests/fuzz/fuzz_wm.c tests/fuzz/fuzz_http.c tests/fuzz/fuzz_import.c tests/fuzz/fuzz_counts.c tests/fuzz/fuzz_manifest.c
 
@@ -66,14 +66,35 @@ DEMO_GEN        := $(B)/demo-gen
 FUZZ_REPLAY_BIN := $(B)/tests/fuzz_replay
 FAULT_UNIT_BIN  := $(B)/tests/fault_unit
 FAULT_CLI_BIN   := $(B)/tests/gpstiles-fi
+LIB_CONTRACT_BIN := $(B)/tests/contract
+LIB_UNLOAD_BIN  := $(B)/tests/unload
 # Test-only fault-injection flags (linked only into build/*/tests/{fault_unit,gpstiles-fi}).
 FAULT_CFLAGS     = $(ALL_CFLAGS) -DGPSTILES_FAULT_INJECT -Itests/fault
 
 objects = $(patsubst %.c,$(B)/obj/%.o,$(1))
 
+# libgpstiles, include/gpstiles.h (make lib): the same sources once more, position-independent and without threads of their
+# own. Everything but gpstiles_*() stays hidden: in the .a too, which is one object that has been linked already.
+SO_SRC    := $(patsubst %,src/%.c,area build cache for64 geo gpt2 import lib manifest mapstats parallel radix rows tempfile threadctx tilefile verify wm)
+SO_OBJ    := $(patsubst %.c,$(B)/obj/so/%.o,$(SO_SRC))
+SO_CFLAGS  = $(ALL_CFLAGS) -fPIC -DGPSTILES_LIB '-DGPSTILES_API=__attribute__((visibility("default")))'
+ifeq ($(UNAME_S),Darwin)
+SO_NAME   := libgpstiles.1.dylib
+SO_LINK   := libgpstiles.dylib
+SO_LDFLAGS = -dynamiclib -Wl,-install_name,@rpath/$(SO_NAME) -Wl,-compatibility_version,1 -Wl,-current_version,1 -Wl,-dead_strip \
+             -Wl,-headerpad_max_install_names
+HIDE       = true
+else
+SO_NAME   := libgpstiles.so.1
+SO_LINK   := libgpstiles.so
+# -z defs: a function that is missing stops the build here, not a host program later. Clang leaves a sanitizer's own to the host.
+SO_LDFLAGS = -shared -Wl,-soname,$(SO_NAME) -Wl,--gc-sections -Wl,-z,relro,-z,now $(if $(findstring -fsanitize,$(MODE_FLAGS)),,-Wl,-z,defs)
+HIDE       = objcopy --localize-hidden
+endif
+
 # Everything is rebuilt when the compiler or its flags change, so `make sanitize` can never
 # reuse objects built without sanitizers. Stamps are skipped during `make -n` dry runs.
-BUILD_CONFIG := $(CC) $(ALL_CFLAGS) $(COLD_CFLAGS) $(COLD_OBJ) $(OZ) $(SMALLEST_OBJ) $(GC_LDFLAGS) $(LDLIBS)
+BUILD_CONFIG := $(CC) $(ALL_CFLAGS) $(COLD_CFLAGS) $(COLD_OBJ) $(OZ) $(SMALLEST_OBJ) $(GC_LDFLAGS) $(SO_LDFLAGS) $(LDLIBS)
 CONFIG_STAMP := $(B)/.build-config
 VERSION_H    := $(B)/gen/version.h
 _DRY_RUN     := $(filter n -n,$(MAKEFLAGS))$(findstring n,$(firstword $(filter-out --% %=%,$(MAKEFLAGS))))
@@ -87,6 +108,29 @@ $(shell mkdir -p "$(B)/gen" && rhash=$$(LC_ALL=C sh -c 'cat src/*.c src/*.h 2>/d
 endif
 
 all: $(BIN)
+
+lib: $(B)/lib/$(SO_NAME) $(B)/lib/libgpstiles.a
+
+$(B)/lib/$(SO_NAME): $(SO_OBJ)
+	@mkdir -p $(dir $@)
+	$(CC) $(ALL_CFLAGS) $(SO_LDFLAGS) -o $@ $^ $(LDLIBS)
+	@ln -sf $(SO_NAME) $(B)/lib/$(SO_LINK)
+
+$(B)/lib/libgpstiles.a: $(SO_OBJ)
+	@mkdir -p $(dir $@)
+	$(CC) -r -nostdlib -o $(B)/obj/so/gpstiles.o $^
+	$(HIDE) $(B)/obj/so/gpstiles.o
+	@rm -f $@
+	$(AR) rcs $@ $(B)/obj/so/gpstiles.o
+
+# Two programs that know the library only from its header: one is linked with it, the other one loads and unloads it.
+$(LIB_CONTRACT_BIN): tests/lib/contract.c include/gpstiles.h $(B)/lib/libgpstiles.a
+	@mkdir -p $(dir $@)
+	$(CC) $(WARN) $(MODE_FLAGS) -pthread -Iinclude -o $@ tests/lib/contract.c $(B)/lib/libgpstiles.a $(LDLIBS)
+
+$(LIB_UNLOAD_BIN): tests/lib/unload.c include/gpstiles.h $(CONFIG_STAMP)
+	@mkdir -p $(dir $@)
+	$(CC) $(WARN) $(MODE_FLAGS) -pthread -Iinclude -o $@ tests/lib/unload.c -ldl -lm
 
 $(BIN): $(call objects,$(SRC)) $(WWW_OBJ)
 	@mkdir -p $(dir $@)
@@ -136,7 +180,11 @@ $(WWW_OBJ): $(B)/gen/www.c src/www.h $(CONFIG_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(ALL_CFLAGS) -c -o $@ $<
 
-$(B)/obj/src/main.o $(B)/obj/src/server.o: $(VERSION_H)
+$(B)/obj/src/main.o $(B)/obj/src/server.o $(B)/obj/src/lib.o $(B)/obj/so/src/lib.o $(B)/obj/fi/src/lib.o: $(VERSION_H)
+
+$(B)/obj/so/%.o: %.c $(CONFIG_STAMP)
+	@mkdir -p $(dir $@)
+	$(CC) $(SO_CFLAGS) -c -o $@ $<
 
 $(SMALLEST_OBJ): $(B)/obj/%.o: %.c $(CONFIG_STAMP)
 	@mkdir -p $(dir $@)
@@ -150,7 +198,7 @@ $(B)/obj/%.o: %.c $(CONFIG_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(ALL_CFLAGS) -c -o $@ $<
 
-check: $(BIN) $(UNIT_BIN) $(SELF_BIN) $(DEMO_GEN) $(FUZZ_REPLAY_BIN) $(FAULT_UNIT_BIN) $(FAULT_CLI_BIN)
+check: $(BIN) $(UNIT_BIN) $(SELF_BIN) $(DEMO_GEN) $(FUZZ_REPLAY_BIN) $(FAULT_UNIT_BIN) $(FAULT_CLI_BIN) $(LIB_CONTRACT_BIN) $(LIB_UNLOAD_BIN) lib
 	@$(UNIT_BIN)
 	@$(FUZZ_REPLAY_BIN) tests/fuzz/corpus
 	@$(FAULT_UNIT_BIN)
@@ -251,6 +299,11 @@ install: $(BIN)
 	install -d "$(DESTDIR)$(PREFIX)/bin"
 	install -m 0755 $(BIN) "$(DESTDIR)$(PREFIX)/bin/gpstiles"
 
+# The library, its header and a pkg-config file: `make lib && sudo make install-lib`. Then, with
+# PKG_CONFIG_PATH=/usr/local/lib/pkgconfig if pkg-config doesn't look there: cc program.c $(pkg-config --cflags --libs gpstiles)
+install-lib: lib
+	@bash tools/install-lib.sh "$(B)" "$(PREFIX)" "$(DESTDIR)"
+
 # Browser-local WebAssembly reader (step 36, excluded from default `make` and `tools/embed.sh` -> 0 B native growth).
 EMSDK_IMAGE ?= emscripten/emsdk@sha256:b65cf3fb6a6737d45401458342164e1e5a1f20b5917bc4dc6c445bae6a0f10c1
 WASM_SRC    := src/gpt2.c src/wm.c src/for64.c src/geo.c src/area.c src/render.c src/countswire.c src/tilefile.c src/threadctx.c src/cache.c src/import.c src/verify.c src/manifest.c src/mapstats.c wasm/io_wasm.c wasm/gpsw.c
@@ -291,6 +344,6 @@ demo: demo-build
 	@echo "Serving 2,000,000 synthetic timed global flights (diurnal wave) at http://127.0.0.1:$${GPSTILES_PORT:-8080}/ (Ctrl-C to stop)"
 	@$(BIN) serve --port "$${GPSTILES_PORT:-8080}" $(B)/demo/synthetic-flights.gpt2
 
--include $(patsubst %.c,$(B)/obj/%.d,$(SRC) $(UNIT_SRC) $(FUZZ_SRC) tests/fuzz/replay.c tests/fault/fault_inject.c tests/selftest/always_fails.c) $(patsubst %.c,$(B)/obj/fi/%.d,$(SRC) tests/fault/test_fault.c)
+-include $(patsubst %.c,$(B)/obj/%.d,$(SRC) src/lib.c $(UNIT_SRC) $(FUZZ_SRC) tests/fuzz/replay.c tests/fault/fault_inject.c tests/selftest/always_fails.c) $(patsubst %.c,$(B)/obj/fi/%.d,$(SRC) src/lib.c tests/fault/test_fault.c) $(SO_OBJ:.o=.d)
 
-.PHONY: all wasm check sanitize tsan check-data verify hooks install clean demo-build demo deploy-test deploy rollback undeploy status release-test release
+.PHONY: all lib install-lib wasm check sanitize tsan check-data verify hooks install clean demo-build demo deploy-test deploy rollback undeploy status release-test release

@@ -28,106 +28,8 @@
 #include "manifest.h"
 #include "mapstats.h"
 #include "tilefile.h"
+#include "unit_files.h"
 #include "verify.h"
-
-struct pt_rec {
-    uint64_t code;
-    int64_t ts;
-};
-
-static void put_le64_u(unsigned char *p, uint64_t v)
-{
-    for (unsigned k = 0u; k < 8u; k++)
-        p[k] = (unsigned char)(v >> (8u * k));
-}
-
-static FILE *ut_open_tmp(void *ctx)
-{
-    (void)ctx;
-    return tmpfile();
-}
-
-static int build_epoch_gpt2_file(const char *path, const struct pt_rec *pts, size_t n, int has_grid, int64_t anchor,
-                                 uint32_t step, int has_slot, int64_t slot, uint64_t pyr_thresh)
-{
-    FILE *in = tmpfile();
-    FILE *runs = tmpfile();
-    FILE *out = fopen(path, "w+b"); /* the writer reads larger files back */
-    if (in == NULL || runs == NULL || out == NULL) {
-        if (in)
-            fclose(in);
-        if (runs)
-            fclose(runs);
-        if (out)
-            fclose(out);
-        return -1;
-    }
-    unsigned char thdr[IMPORT_TIMED_HEADER_SIZE];
-    import_encode_timed_header(thdr, (uint64_t)n);
-    if (fwrite(thdr, 1u, sizeof thdr, in) != sizeof thdr)
-        goto fail;
-    for (size_t i = 0u; i < n; i++) {
-        unsigned char rec[16];
-        put_le64_u(rec, pts[i].code);
-        put_le64_u(rec + 8, (uint64_t)pts[i].ts);
-        if (fwrite(rec, 1u, sizeof rec, in) != sizeof rec)
-            goto fail;
-    }
-    if (fflush(in) != 0 || fseeko(in, 0, SEEK_SET) != 0)
-        goto fail;
-    struct build *b = build_start(65536u, runs);
-    if (b == NULL || build_add_mode(b, in, 2) != BUILD_OK) {
-        build_free(b);
-        goto fail;
-    }
-    struct build_finish_opts opts = {
-        .format = BUILD_FORMAT_V2,
-        .pyr_thresh = pyr_thresh,
-        .time_step = step,
-        .min_time_step_out = NULL,
-        .open_tmp = ut_open_tmp,
-        .tmp_ctx = NULL,
-        .has_grid = has_grid,
-        .grid_anchor = anchor,
-        .has_slot = has_slot,
-        .want_slot = slot,
-    };
-    struct build_header hdr;
-    size_t runs_used = 0u;
-    enum build_status st = build_finish_opts(b, out, &opts, &hdr, &runs_used);
-    build_free(b);
-    fclose(in);
-    fclose(runs);
-    if (fclose(out) != 0 || st != BUILD_OK) {
-        unlink(path);
-        return -1;
-    }
-    return 0;
-fail:
-    fclose(in);
-    fclose(runs);
-    fclose(out);
-    unlink(path);
-    return -1;
-}
-
-static void rm_tree_shallow(const char *dir)
-{
-    DIR *d = opendir(dir);
-    if (d != NULL) {
-        struct dirent *de;
-        while ((de = readdir(d)) != NULL) {
-            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
-                continue;
-            char p[512];
-            int n = snprintf(p, sizeof p, "%s/%s", dir, de->d_name);
-            if (n > 0 && (size_t)n < sizeof p)
-                (void)unlink(p);
-        }
-        closedir(d);
-    }
-    (void)rmdir(dir);
-}
 
 static void manifest_grid_slot_math_edge_cases(void)
 {
@@ -268,6 +170,12 @@ static void gpt2_slot_wm_params_counts_from_the_best_place(void)
     CHECK(gpt2_slot_wm_params(0, 0u, 0, 0, 1, &p) == -1);
     CHECK(gpt2_slot_wm_params(IMPORT_TIME_MAX - 5, 60u, 0, IMPORT_TIME_MAX, IMPORT_TIME_MAX + 1, &p) == -1);
     CHECK(gpt2_slot_wm_params(IMPORT_TIME_MAX - 5, 60u, 0, IMPORT_TIME_MAX, IMPORT_TIME_MAX, &p) == 0 && p.wm_bits == 1u);
+}
+
+static FILE *ut_open_tmp(void *ctx)
+{
+    (void)ctx;
+    return tmpfile();
 }
 
 /* Writes a slot file again the way step 38 did: its time index counts from the slot's start. */
@@ -1444,6 +1352,20 @@ static void manifest_refuses_what_would_answer_wrongly(void)
     CHECK(manifest_open(other, NULL, &m, err, sizeof err) != 0 && strstr(err, "doesn't hold the points of its segments") != NULL);
     CHECK(unlink(other) == 0);
     w.rollup_covers = 3u;
+
+    /* Sizes that fit in 64 bits without the rollup's, but not with it. */
+    struct manifest_wire big = w;
+    big.entries[0].file_size = big.entries[1].file_size = big.entries[3].file_size = (uint64_t)INT64_MAX;
+    big.entries[2].file_size = GPT2_HEADER_SIZE;
+    big.entries[0].file_size -= GPT2_HEADER_SIZE;
+    big.total_bytes = 2u * (uint64_t)INT64_MAX;
+    write_wire(dir, "big.gpsm", &big, &notes, other);
+    CHECK(manifest_open(other, NULL, &m, err, sizeof err) != 0 && strstr(err, "totals overflow") != NULL);
+    big.file_count = big.seg_count;
+    big.rollup_covers = 0u;
+    write_wire(dir, "big.gpsm", &big, &notes, other); /* and without it, the sizes are only not those of the files */
+    CHECK(manifest_open(other, NULL, &m, err, sizeof err) != 0 && strstr(err, "totals overflow") == NULL && strstr(err, "size") != NULL);
+    CHECK(unlink(other) == 0);
 
     /* A densest pixel of the finest zoom that fits each file but not all of them, with notes that say the same: joining the
      * files shows it, and must not end in a manifest that nobody can open. */

@@ -11,10 +11,14 @@ enum { KEY_NONE, KEY_BEING_MADE, KEY_READY };
 
 static pthread_key_t g_key;
 static _Atomic int g_key_state; /* zero-initialized, unlike pthread_once_t on macOS: costs no bytes in the program */
+static _Atomic int g_holds_locked;
+static uint32_t g_holds;
 
 static void threadctx_destroy(void *ptr)
 {
     struct threadctx *t = ptr;
+    if (t == NULL)
+        return;
     for (int i = 0; i < THREADCTX_SLOTS; i++) {
         if (t->scratch[i] != NULL)
             t->destroy[i](t->scratch[i]);
@@ -79,4 +83,48 @@ void threadctx_end(void)
         (void)pthread_setspecific(g_key, NULL);
         threadctx_destroy(t);
     }
+}
+
+struct threadctx *threadctx_new(void)
+{
+    return sys_calloc(1, sizeof(struct threadctx));
+}
+
+void threadctx_free(struct threadctx *t)
+{
+    threadctx_destroy(t);
+}
+
+int threadctx_swap(struct threadctx *t, struct threadctx **before)
+{
+    if (!key_ready())
+        return -1;
+    *before = pthread_getspecific(g_key);
+    return pthread_setspecific(g_key, t) == 0 ? 0 : -1;
+}
+
+static void lock_holds(void)
+{
+    while (atomic_exchange_explicit(&g_holds_locked, 1, memory_order_acquire) != 0)
+        sched_yield();
+}
+
+int threadctx_hold(void)
+{
+    lock_holds();
+    const int ready = key_ready();
+    g_holds += (uint32_t)ready;
+    atomic_store_explicit(&g_holds_locked, 0, memory_order_release);
+    return ready ? 0 : -1;
+}
+
+void threadctx_drop(void)
+{
+    lock_holds();
+    if (--g_holds == 0u) {
+        const pthread_key_t key = g_key;
+        atomic_store_explicit(&g_key_state, KEY_NONE, memory_order_release);
+        (void)pthread_key_delete(key);
+    }
+    atomic_store_explicit(&g_holds_locked, 0, memory_order_release);
 }

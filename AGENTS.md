@@ -17,6 +17,7 @@ Use only these to build, test, review and deploy. Build and test commands exist 
 | Command | Does |
 |---|---|
 | `make` | Build `build/gpstiles` |
+| `make lib` / `make install-lib` | Build the C library (`include/gpstiles.h`, from step 43) in `build/lib/` / install it with its header and a pkg-config file under `PREFIX` |
 | `make check` | Build + unit, random-input, bad-input and end-to-end tests (about 2 minutes, no `data/` needed) |
 | `make sanitize` | Same tests under AddressSanitizer + UndefinedBehaviorSanitizer |
 | `make tsan` | Same tests under ThreadSanitizer (`-O2 -g -fsanitize=thread`, from step 24) |

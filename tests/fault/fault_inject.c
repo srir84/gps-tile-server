@@ -204,6 +204,8 @@ static int action_errno(enum fi_action act, int fallback)
         return ENOMEM;
     case FI_ACT_EIO:
         return EIO;
+    case FI_ACT_ESTALE:
+        return ESTALE;
     case FI_ACT_ENOSPC:
         return ENOSPC;
     case FI_ACT_EROFS:
@@ -406,12 +408,22 @@ int sys_posix_memalign(void **memptr, size_t alignment, size_t size)
     return posix_memalign(memptr, alignment, size);
 }
 
+int sys_fstat(int fd, struct stat *st)
+{
+    const enum fi_action act = fi_step(FI_STAT);
+    if (act != FI_ACT_NONE) {
+        errno = action_errno(act, EIO);
+        return -1;
+    }
+    return fstat(fd, st);
+}
+
 ssize_t sys_pread(int fd, void *buf, size_t count, off_t offset)
 {
     enum fi_action act = fi_step(FI_PREAD);
     if (g_pread_hook != NULL)
         g_pread_hook(fi_calls(FI_PREAD), g_pread_hook_ctx);
-    if (act == FI_ACT_EIO || act == FI_ACT_EINTR) {
+    if (act == FI_ACT_EIO || act == FI_ACT_ESTALE || act == FI_ACT_EINTR) {
         errno = action_errno(act, EIO);
         return -1;
     }

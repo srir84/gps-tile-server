@@ -3118,6 +3118,216 @@ static unsigned char *build_raw_wm_index(const uint16_t *buckets, uint64_t n, ui
     return sec;
 }
 
+static int by_u16(const void *a, const void *b)
+{
+    return (int)*(const uint16_t *)a - (int)*(const uint16_t *)b;
+}
+
+/* The points of random intervals in the order of time, against sorting them. */
+static void wm_order_many_matches_sorting(void)
+{
+    enum { SMALL = 6000, LARGE = 600000, ASK = 4000, PIECES = 60000 };
+    static uint16_t b[LARGE], sorted[LARGE];
+    static struct wm_order ask[ASK];
+    static struct wm_interval iv[PIECES];
+    unsigned one_walk = 0u, several_walks = 0u, read = 0u, empty = 0u;
+    for (unsigned round = 0u; round < 166u; round++) {
+        const int large = round >= 160u, short_ones = round % 2u == 0u; /* large: more points than one walk has room for */
+        const size_t N = large ? LARGE : SMALL, most = large ? PIECES : 300u;
+        const uint32_t bits = large ? 16u - round % 3u : 1u + round % 16u, all = UINT32_C(1) << bits;
+        const uint32_t lo = (uint32_t)(check_rand() % all), span = 1u + (uint32_t)(check_rand() % (all - lo));
+        const uint32_t kinds = round % 3u == 0u ? 1u + (uint32_t)(check_rand() % 5u) : span; /* few times, or all of them */
+        for (size_t i = 0u; i < N; i++)
+            b[i] = (uint16_t)(lo + check_rand() % kinds * (span / kinds));
+        b[N - 1] = (uint16_t)(all - 1u); /* so that the index needs all its bits */
+        struct wm_index *wm = NULL;
+        unsigned char *sec = build_raw_wm_index(b, N, bits, all - 1u, 0, 60u, &wm, NULL);
+        CHECK(sec != NULL && wm != NULL);
+        struct wm_cursor *c = wm_cursor_new(wm);
+        CHECK(c != NULL);
+        size_t k = 0u, n = 0u;
+        const uint64_t gap = large ? 6u : 1u + round % 40u, longest = large ? (short_ones ? 8u : 400u) : round % 7u == 0u ? 2000u : 30u;
+        for (uint64_t at = 0u; k < most && at < N; k++) {
+            uint64_t a = at + check_rand() % gap, e = a + check_rand() % longest;
+            if (large && short_ones && k == 100u)
+                e = a + WM_EXTRACT_LIMIT + 5000u; /* one that isn't read at once */
+            iv[k] = (struct wm_interval){a < N ? a : N, e < N ? e : N};
+            at = iv[k].b;
+            for (uint64_t p = iv[k].a; p < iv[k].b; p++)
+                sorted[n++] = b[p];
+        }
+        qsort(sorted, n, sizeof sorted[0], by_u16);
+
+        const size_t m = large && !short_ones ? 100u : large || round % 4u == 0u ? ASK : 1u + check_rand() % 40u;
+        one_walk += n <= 65536u && m * k > 65536u;
+        several_walks += n > 65536u && m * k > 65536u && n / k >= m / 8u;
+        struct wm_work_budget left = {.wm_positions_left = UINT64_MAX, .payload_bytes_left = UINT64_MAX};
+        wm_cursor_set_budget(c, &left);
+        for (size_t i = 0u; i < m; i++) /* ascending, with repetitions: which point, or which bucket up to 2^bits */
+            ask[i] = (struct wm_order){.rank = i * n / m, .bucket = 77u};
+        CHECK(n > 0u && wm_order_many(c, iv, k, ask, m, 1) == 0);
+        const int each = UINT64_MAX - left.wm_positions_left == (uint64_t)n * bits; /* that is what looking at every point costs */
+        CHECK(!large || each == short_ones);
+        read += large && each;
+        for (size_t i = 0u; i < m; i++)
+            CHECK(ask[i].bucket == sorted[ask[i].rank]);
+        for (size_t i = 0u; i < m; i++)
+            ask[i] = (struct wm_order){.rank = 77u, .bucket = (uint32_t)((uint64_t)i * all / (m > 1u ? m - 1u : 1u))};
+        left.wm_positions_left = UINT64_MAX;
+        CHECK(wm_order_many(c, iv, k, ask, m, 0) == 0);
+        CHECK(UINT64_MAX - left.wm_positions_left <= 2u * (uint64_t)n * bits); /* two for a point at each level, or fewer */
+        size_t below = 0u;
+        for (size_t i = 0u; i < m; i++) {
+            while (below < n && sorted[below] < ask[i].bucket)
+                below++;
+            CHECK_EQ_U64(ask[i].rank, below);
+        }
+
+        /* Without a point every rank is 0 and there is no bucket to ask for; wrong questions are refused. */
+        ask[0] = (struct wm_order){.rank = 5u, .bucket = all};
+        CHECK(wm_order_many(c, iv, 0u, ask, 1u, 0) == 0 && ask[0].rank == 0u);
+        empty++;
+        ask[0].rank = 0u;
+        CHECK(wm_order_many(c, iv, 0u, ask, 1u, 1) == -1 && wm_cursor_error(c) == WM_E_ARG);
+        ask[0].rank = n;
+        CHECK(wm_order_many(c, iv, k, ask, 1u, 1) == -1 && wm_cursor_error(c) == WM_E_ARG);
+        ask[0].bucket = all + 1u;
+        CHECK(wm_order_many(c, iv, k, ask, 1u, 0) == -1 && wm_cursor_error(c) == WM_E_ARG);
+        ask[0] = (struct wm_order){.rank = 1u, .bucket = 1u};
+        ask[1] = (struct wm_order){.rank = 0u, .bucket = 0u};
+        CHECK(wm_order_many(c, iv, k, ask, 2u, 0) == -1 && wm_order_many(c, iv, k, ask, 2u, 1) == -1);
+        wm_cursor_free(c);
+        wm_close(wm);
+        free(sec);
+    }
+    CHECK(one_walk > 10u && several_walks == 3u && read == 3u && empty == 166u); /* or the test shows nothing */
+}
+
+/* 1 if what wm_extract_many() gave for a point in bucket `b` is right. */
+static int extracted_right(uint16_t got, uint16_t b, uint32_t lo, uint32_t hi, int exact)
+{
+    const int inside = b >= lo && b <= hi;
+    return inside == (got >= lo && got <= hi) && (!inside || !exact || got == b);
+}
+
+/* The buckets of many intervals at once, all of them or a window of time, against the points one by one: without a cache, with
+ * a cold one, a warm one and one that is too small. */
+static void wm_extract_many_matches_the_points(void)
+{
+    enum { N = 130000, IV = 5000 }; /* a chunk has 28,672 points: five of them in every level */
+    static uint16_t b[N], got[N];
+    static struct wm_interval iv[IV];
+    unsigned merged = 0u, empty = 0u, over_chunks = 0u, half = 0u;
+    for (unsigned round = 0u; round < 64u; round++) {
+        const uint32_t bits = 1u + round % 16u, all = UINT32_C(1) << bits, most = all - 1u - (uint32_t)(check_rand() % (all / 2u));
+        const int in_order = round % 5u == 0u; /* as in data that was sorted by time: whole chunks of 0s and of 1s */
+        for (size_t i = 0u; i < N; i++)
+            b[i] = (uint16_t)(in_order ? i * (most + 1u) / N : check_rand() % (most + 1u));
+        b[check_rand() % N] = (uint16_t)most;
+        struct wm_index *wm = NULL;
+        unsigned char *sec = build_raw_wm_index(b, N, bits, most, 0, 60u, &wm, NULL);
+        CHECK(sec != NULL && wm != NULL);
+        struct wm_cursor *c = wm_cursor_new(wm);
+        struct blkcache *cache = blkcache_new(1u); /* 1 MiB: a level takes 18 KiB, so 16 of them fit */
+        CHECK(c != NULL && cache != NULL);
+
+        size_t k = 0u, n = 0u;
+        const uint64_t gap = round % 3u == 0u ? 1u : 1u + check_rand() % 300u;
+        const uint64_t len = round % 7u == 0u ? 60000u : 1u + check_rand() % 200u;
+        for (uint64_t at = 0u; k < IV && at < N; k++) {
+            const uint64_t a = at + check_rand() % gap, e = a + check_rand() % (len + 1u);
+            iv[k] = (struct wm_interval){a < N ? a : N, e < N ? e : N};
+            merged += k > 0u && iv[k].a == iv[k - 1u].b;
+            empty += iv[k].a == iv[k].b;
+            over_chunks += iv[k].b > iv[k].a && iv[k].a / 28672u != (iv[k].b - 1u) / 28672u;
+            at = iv[k].b;
+            n += (size_t)(iv[k].b - iv[k].a);
+        }
+        for (unsigned ask = 0u; ask < 12u; ask++) {
+            const int exact = ask % 2u == 0u;
+            const uint32_t x = (uint32_t)(check_rand() % all), y = (uint32_t)(check_rand() % all);
+            const uint32_t lo = ask < 4u ? 0u : ask < 6u ? x : x < y ? x : y;
+            const uint32_t hi = ask < 2u ? UINT32_MAX : ask < 4u ? y : ask < 6u ? all - 1u : x < y ? y : x;
+            wm_set_cache(wm, ask % 3u == 0u ? NULL : cache, 77u + round);
+            memset(got, 0xee, sizeof got);
+            CHECK(wm_extract_many(c, iv, k, lo, hi, exact, got) == 0);
+            size_t at = 0u, wrong = 0u;
+            for (size_t i = 0u; i < k; i++) {
+                for (uint64_t p = iv[i].a; p < iv[i].b; p++, at++) {
+                    wrong += !extracted_right(got[at], b[p], lo, hi, exact);
+                    half += b[p] < lo || b[p] > hi;
+                }
+            }
+            CHECK(at == n && wrong == 0u && (n == N || got[n] == 0xeeeeu));
+        }
+        wm_set_cache(wm, NULL, 0u);
+
+        /* Neighbouring chunks take one read, and a point one position of the budget for each bit. */
+        tilefile_explain_reset();
+        CHECK(wm_extract(c, 0u, N, got) == 0 && memcmp(got, b, sizeof b) == 0);
+        struct tilefile_explain ex;
+        tilefile_explain_get(&ex);
+        CHECK(ex.chunk_reads == bits && ex.wm_extracts == 1u);
+        struct wm_work_budget left = {.wm_positions_left = (uint64_t)N * bits, .payload_bytes_left = UINT64_MAX};
+        wm_cursor_set_budget(c, &left);
+        CHECK(wm_extract(c, 0u, N, got) == 0 && left.wm_positions_left == 0u);
+        CHECK(wm_extract(c, 0u, 1u, got) == -1 && wm_cursor_error(c) == WM_E_LIMIT);
+        wm_cursor_set_budget(c, NULL);
+
+        /* Wrong questions. */
+        const struct wm_interval back[2] = {{10u, 20u}, {19u, 30u}}, turned = {5u, 4u}, beyond = {N - 1u, N + 1u};
+        CHECK(wm_extract_many(c, back, 2u, 0u, 1u, 1, got) == -1 && wm_cursor_error(c) == WM_E_ARG);
+        CHECK(wm_extract_many(c, &turned, 1u, 0u, 1u, 1, got) == -1 && wm_cursor_error(c) == WM_E_ARG);
+        CHECK(wm_extract_many(c, &beyond, 1u, 0u, 1u, 1, got) == -1 && wm_cursor_error(c) == WM_E_ARG);
+        CHECK(wm_extract_many(c, back, 1u, 1u, 0u, 1, got) == -1 && wm_extract_many(c, back, 1u, 0u, 1u, 1, NULL) == -1);
+        CHECK(wm_extract_many(c, NULL, 0u, 0u, 1u, 1, NULL) == 0 && wm_cursor_error(c) == WM_OK);
+
+        /* A wrong bit: whoever needs its chunk is told, also after others had right answers from the cache. */
+        const unsigned d = (unsigned)(check_rand() % bits);
+        const uint64_t lines = N / WM_LINE_BITS + 1u, chunk = check_rand() % 4u;
+        const uint64_t at = WM_HEADER_SIZE + d * lines * WM_LINE_BYTES + chunk * 4096u + check_rand() % 4096u;
+        sec[at] ^= 0x10u;
+        const struct wm_interval all_points = {0u, N};
+        CHECK(wm_extract_many(c, &all_points, 1u, 0u, UINT32_MAX, 1, got) == -1 && wm_cursor_error(c) == WM_E_CORRUPT);
+        wm_set_cache(wm, cache, 1077u + round); /* another number: nothing is in the cache */
+        CHECK(wm_extract_many(c, &all_points, 1u, 0u, UINT32_MAX, 1, got) == -1 && wm_cursor_error(c) == WM_E_CORRUPT);
+        CHECK(wm_extract_many(c, &all_points, 1u, 0u, UINT32_MAX, 1, got) == -1 && wm_cursor_error(c) == WM_E_CORRUPT);
+        sec[at] ^= 0x10u;
+        CHECK(wm_extract_many(c, &all_points, 1u, 0u, UINT32_MAX, 1, got) == 0 && memcmp(got, b, sizeof b) == 0);
+        wm_set_cache(wm, NULL, 0u);
+        wm_cursor_free(c);
+        wm_close(wm);
+        blkcache_free(cache);
+        free(sec);
+    }
+    CHECK(merged > 100u && empty > 100u && over_chunks > 20u && half > 1000000u); /* or the test shows nothing */
+}
+
+/* More points than WM_EXTRACT_LIMIT at once are refused, and that many are not. */
+static void wm_extract_many_has_a_limit(void)
+{
+    enum { N = WM_EXTRACT_LIMIT + 1 };
+    uint16_t *b = malloc(N * sizeof *b), *got = malloc(N * sizeof *got);
+    CHECK(b != NULL && got != NULL);
+    for (size_t i = 0u; b != NULL && i < N; i++)
+        b[i] = (uint16_t)(check_rand() % 1000u);
+    b[7] = 999u;
+    struct wm_index *wm = NULL;
+    unsigned char *sec = build_raw_wm_index(b, N, 10u, 999u, 0, 1u, &wm, NULL);
+    CHECK(sec != NULL && wm != NULL);
+    struct wm_cursor *c = wm_cursor_new(wm);
+    CHECK(c != NULL);
+    const struct wm_interval too_many[2] = {{0u, 5u}, {5u, N}}, most[2] = {{0u, 5u}, {6u, N}};
+    CHECK(wm_extract_many(c, too_many, 2u, 0u, UINT32_MAX, 1, got) == -1 && wm_cursor_error(c) == WM_E_ARG);
+    CHECK(wm_extract_many(c, most, 2u, 0u, UINT32_MAX, 1, got) == 0);
+    CHECK(memcmp(got, b, 5u * sizeof *b) == 0 && memcmp(got + 5, b + 6, (N - 6u) * sizeof *b) == 0);
+    wm_cursor_free(c);
+    wm_close(wm);
+    free(sec);
+    free(got);
+    free(b);
+}
+
 /* Windows of prefixes, down to the last level (depth 16 has 65,536 prefixes, only 256 of which are asked for). */
 static void wm_histogram_window_matches_brute_force_and_refuses_points_outside(void)
 {
@@ -4021,6 +4231,15 @@ const struct check_case wm_cases[] = {
     {"timed_pyramid_solver_adaptive_and_cut_corruption_rejected",
      "missing tile_lo offset on z>=1 dense pyramid tiles, direct 1x1 or 4x4->1x1 adaptive solver bug, forged sum-preserving 5+5->6+4 pyramid redistribution slipping past cold or post-untimed-warm verify_pyr_pixel_cuts, or corrupt superblock skipped on empty-window/sparse timed tiles (step 26)",
      timed_pyramid_solver_adaptive_and_cut_corruption_rejected},
+    {"wm_extract_many_matches_the_points",
+     "a row with another row's time, a row in the time window taken for one outside, or a time read from a damaged part (step 43)",
+     wm_extract_many_matches_the_points},
+    {"wm_extract_many_has_a_limit",
+     "more points than there is room for (step 43)",
+     wm_extract_many_has_a_limit},
+    {"wm_order_many_matches_sorting",
+     "a time quantile one point too early or late, equal times or questions answered differently, a bucket number whose last bits are zero counted one level too early, or questions lost when they need several walks (step 43)",
+     wm_order_many_matches_sorting},
     {"wm_histogram_window_matches_brute_force_and_refuses_points_outside",
      "a histogram of a segment that starts inside its slot shifted by a bin, points outside the asked window dropped or counted elsewhere, or a node limit too small for a window's levels (step 41)",
      wm_histogram_window_matches_brute_force_and_refuses_points_outside},

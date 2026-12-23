@@ -45,6 +45,11 @@ int area_parse_bbox(const char *text, struct area_box *box, const char **why)
         }
         p += length + 1;
     }
+    return area_make_bbox(v, box, why);
+}
+
+int area_make_bbox(const double v[4], struct area_box *box, const char **why)
+{
     double west = v[0], south = v[1], east = v[2], north = v[3];
     if (!geo_valid_lon(west) || !geo_valid_lon(east) || !geo_valid_lat(south) || !geo_valid_lat(north)) {
         *why = "bbox outside the map: longitude -180 to 180, latitude -85.05112877980659 to 85.05112877980659";
@@ -377,6 +382,8 @@ struct time_count_walk {
     struct area_stats *stats;
     struct area_iv_pool *pool;
     size_t len;
+    int collect; /* keep all intervals, at most `keep`, instead of counting them a batch at a time */
+    size_t keep;
     uint64_t found;
     uint64_t *hist_counts; /* non-NULL in histogram mode: hist->n counts */
     const struct area_hist_map *hist;
@@ -436,12 +443,13 @@ static int ensure_count_slack(struct time_count_walk *w, size_t slack)
         return -1;
     if (w->len + slack <= w->pool->cap)
         return 0;
-    if (w->pool->cap < TIME_COUNT_BATCH_CAP) {
+    const size_t most = w->collect ? w->keep + SCAN_LIMIT + 1u : TIME_COUNT_BATCH_CAP; /* no slack is larger */
+    if (w->pool->cap < most) {
         size_t new_cap = w->pool->cap * 2u;
         if (new_cap < w->len + slack)
             new_cap = w->len + slack;
-        if (new_cap > TIME_COUNT_BATCH_CAP)
-            new_cap = TIME_COUNT_BATCH_CAP;
+        if (new_cap > most)
+            new_cap = most;
         if (new_cap >= w->len + slack) {
             struct wm_interval *ni = sys_realloc(w->pool->iv, new_cap * sizeof *ni);
             if (ni == NULL) {
@@ -474,6 +482,11 @@ static int append_count_interval(struct time_count_walk *w, uint64_t a, uint64_t
             w->pool->iv[w->len - 1u].b = b;
             return 0;
         }
+    }
+    if (w->collect && w->len == w->keep) {
+        w->failed = 1;
+        w->err_status = AREA_LIMIT;
+        return -1;
     }
     if (w->len >= w->pool->cap) {
         w->failed = 1;
@@ -638,6 +651,30 @@ int area_count_checked_time(const struct tilefile *tf, const struct area_box *bo
         return w.err_status;
     if (count_out != NULL)
         *count_out = w.found;
+    return AREA_OK;
+}
+
+int area_box_rows(const struct tilefile *tf, const struct area_box *box, size_t max, struct wm_interval **iv_out,
+                  size_t *n_out)
+{
+    struct area_iv_pool pool = {.iv = NULL, .cap = 0u};
+    struct time_count_walk w = {.cur = gpt2_cursor_acquire(tf->v2), .pool = &pool, .box = box, .collect = 1, .keep = max};
+    w.sx0 = geo_code(box->x0, 0u);
+    w.sx1 = geo_code(box->x1, 0u);
+    w.sy0 = geo_code(0u, box->y0);
+    w.sy1 = geo_code(0u, box->y1);
+    *iv_out = NULL;
+    *n_out = 0u;
+    if (w.cur == NULL)
+        return AREA_NO_MEMORY;
+    walk_timed_count(&w, 0, 0, 0, 0, 0, tf->header.count);
+    gpt2_cursor_release(w.cur);
+    if (w.failed) {
+        free(pool.iv);
+        return w.err_status;
+    }
+    *iv_out = pool.iv;
+    *n_out = w.len;
     return AREA_OK;
 }
 
@@ -1689,6 +1726,30 @@ void area_poly_default_limits(struct area_poly_limits *out)
     };
 }
 
+void area_poly_grow_limits(struct area_poly_limits *l, uint32_t files, uint32_t effort)
+{
+    uint32_t f = 1u;
+    while (f * f < files)
+        f++;
+    f *= effort > 1u ? effort : 1u;
+    l->max_cells *= f;
+    l->max_lower_bounds *= f;
+    l->max_geom_ops *= f;
+    l->max_partial_pts *= f;
+    l->max_intervals *= f;
+    l->max_wm_positions *= f;
+    l->max_payload_bytes *= f;
+}
+
+int area_poly_charge_shape(const struct area_polygon *poly, uint64_t *geom_ops)
+{
+    const uint64_t pairs = (uint64_t)poly->n * (poly->n - 3u) / 2u;
+    if (pairs > *geom_ops)
+        return -1;
+    *geom_ops -= pairs;
+    return 0;
+}
+
 #if defined(__GNUC__) || defined(__clang__)
 #define AREA_NOINLINE __attribute__((noinline))
 #else
@@ -1778,6 +1839,13 @@ static int poly_valid_coord_token(const char *p, size_t len)
     return i == len;
 }
 
+static enum area_status bad_poly(const char **why_out, const char *why)
+{
+    if (why_out != NULL)
+        *why_out = why;
+    return AREA_BAD_POLY;
+}
+
 enum area_status area_parse_poly_msg(const char *s, struct area_polygon *out, const char **why_out)
 {
     if (out != NULL)
@@ -1795,20 +1863,13 @@ enum area_status area_parse_poly_msg(const char *s, struct area_polygon *out, co
             *why_out = "poly exceeds 3199 decoded bytes";
         return AREA_LIMIT;
     }
-    if (slen == 0u) {
-        if (why_out != NULL)
-            *why_out = "poly must list 3 to 64 lon,lat vertices";
-        return AREA_BAD_POLY;
-    }
+    if (slen == 0u)
+        return bad_poly(why_out, "poly must list 3 to 64 lon,lat vertices");
 
-    struct area_polygon poly;
-    memset(&poly, 0, sizeof poly);
+    double v[2u * AREA_POLY_MAX_VERTS];
     const char *p = s;
     const char *end = s + slen;
-    uint32_t n = 0u;
-    int expect_lat = 0;
-    int too_many = 0;
-    double lon_val = 0.0;
+    uint32_t n = 0u; /* numbers */
 
     for (;;) {
         const char *comma = memchr(p, ',', (size_t)(end - p));
@@ -1822,66 +1883,54 @@ enum area_status area_parse_poly_msg(const char *s, struct area_polygon *out, co
         double val = 0.0;
         if (import_parse_number(num, tlen, &val) != 0)
             return AREA_BAD_POLY;
-        if (!expect_lat) {
-            if (!geo_valid_lon(val))
-                return AREA_BAD_POLY;
-            lon_val = val;
-            expect_lat = 1;
-        } else {
-            if (!geo_valid_lat(val))
-                return AREA_BAD_POLY;
-            if (n < AREA_POLY_MAX_VERTS) {
-                uint32_t wx = (lon_val == 180.0) ? UINT32_MAX : geo_world_x(lon_val);
-                uint32_t wy = geo_world_y(val);
-                poly.v[n] = (struct area_xy){wx, wy};
-                if (n == 0u) {
-                    poly.bounds.x0 = poly.bounds.x1 = wx;
-                    poly.bounds.y0 = poly.bounds.y1 = wy;
-                    poly.bounds.west = poly.bounds.east = lon_val;
-                    poly.bounds.south = poly.bounds.north = val;
-                } else {
-                    if (wx < poly.bounds.x0)
-                        poly.bounds.x0 = wx;
-                    if (wx > poly.bounds.x1)
-                        poly.bounds.x1 = wx;
-                    if (wy < poly.bounds.y0)
-                        poly.bounds.y0 = wy;
-                    if (wy > poly.bounds.y1)
-                        poly.bounds.y1 = wy;
-                    if (lon_val < poly.bounds.west)
-                        poly.bounds.west = lon_val;
-                    if (lon_val > poly.bounds.east)
-                        poly.bounds.east = lon_val;
-                    if (val < poly.bounds.south)
-                        poly.bounds.south = val;
-                    if (val > poly.bounds.north)
-                        poly.bounds.north = val;
-                }
-                n++;
-            } else {
-                too_many = 1;
-            }
-            expect_lat = 0;
-        }
+        if (!((n & 1u) != 0u ? geo_valid_lat(val) : geo_valid_lon(val)))
+            return bad_poly(why_out, "a corner of the polygon is outside the map");
+        if (n < 2u * AREA_POLY_MAX_VERTS)
+            v[n] = val;
+        n++;
         if (comma == NULL)
             break;
         p = comma + 1;
     }
+    return (n & 1u) != 0u ? AREA_BAD_POLY : area_make_poly(v, n / 2u, out, why_out);
+}
 
-    if (expect_lat != 0)
-        return AREA_BAD_POLY;
-    if (too_many) {
-        if (why_out != NULL)
-            *why_out = "polygon exceeds 64 vertices";
+enum area_status area_make_poly(const double *lonlat, uint32_t n, struct area_polygon *out, const char **why_out)
+{
+    if (out != NULL)
+        memset(out, 0, sizeof *out);
+    if (n > AREA_POLY_MAX_VERTS) {
+        (void)bad_poly(why_out, "polygon exceeds 64 vertices");
         return AREA_LIMIT;
     }
-    if (n < AREA_POLY_MIN_VERTS || poly.bounds.x1 - poly.bounds.x0 > (UINT32_C(1) << 31))
-        return AREA_BAD_POLY;
+    struct area_polygon poly;
+    memset(&poly, 0, sizeof poly);
+    struct area_box *b = &poly.bounds;
+    *b = (struct area_box){.x0 = UINT32_MAX, .y0 = UINT32_MAX, .west = 180.0, .south = 90.0, .east = -180.0, .north = -90.0};
+    for (uint32_t i = 0u; i < n; i++) {
+        const double lon = lonlat[2u * i], lat = lonlat[2u * i + 1u];
+        if (!geo_valid_lon(lon) || !geo_valid_lat(lat))
+            return bad_poly(why_out, "a corner of the polygon is outside the map");
+        const uint32_t x = lon == 180.0 ? UINT32_MAX : geo_world_x(lon), y = geo_world_y(lat);
+        poly.v[i] = (struct area_xy){x, y};
+        b->x0 = x < b->x0 ? x : b->x0;
+        b->x1 = x > b->x1 ? x : b->x1;
+        b->y0 = y < b->y0 ? y : b->y0;
+        b->y1 = y > b->y1 ? y : b->y1;
+        b->west = lon < b->west ? lon : b->west;
+        b->east = lon > b->east ? lon : b->east;
+        b->south = lat < b->south ? lat : b->south;
+        b->north = lat > b->north ? lat : b->north;
+    }
+    if (n < AREA_POLY_MIN_VERTS)
+        return bad_poly(why_out, "a polygon has 3 to 64 corners");
+    if (poly.bounds.x1 - poly.bounds.x0 > (UINT32_C(1) << 31))
+        return bad_poly(why_out, "the polygon is wider than 180 degrees");
 
     for (uint32_t i = 0u; i < n; i++) {
         for (uint32_t j = i + 1u; j < n; j++) {
             if (poly.v[i].x == poly.v[j].x && poly.v[i].y == poly.v[j].y)
-                return AREA_BAD_POLY;
+                return bad_poly(why_out, "two corners of the polygon are at one place");
         }
     }
     for (uint32_t i = 0u; i < n; i++) {
@@ -1889,7 +1938,7 @@ enum area_status area_parse_poly_msg(const char *s, struct area_polygon *out, co
         struct area_xy curr = poly.v[i];
         struct area_xy next = poly.v[i + 1u == n ? 0u : i + 1u];
         if (poly_orient(prev, curr, next) == 0)
-            return AREA_BAD_POLY;
+            return bad_poly(why_out, "three corners in a row are on one line");
     }
     for (uint32_t i = 0u; i < n; i++) {
         uint32_t in = i + 1u == n ? 0u : i + 1u;
@@ -1898,7 +1947,7 @@ enum area_status area_parse_poly_msg(const char *s, struct area_polygon *out, co
                 continue; /* skip cyclic neighbor sharing v[0] */
             uint32_t jn = j + 1u == n ? 0u : j + 1u;
             if (poly_segs_intersect(poly.v[i], poly.v[in], poly.v[j], poly.v[jn]))
-                return AREA_BAD_POLY;
+                return bad_poly(why_out, "two sides of the polygon cross or touch");
         }
     }
 
@@ -2290,10 +2339,12 @@ enum area_status area_poly_query_limits(const struct tilefile *tf, const struct 
         return AREA_BAD_POLY;
 
     struct area_poly_limits lim;
-    if (limits != NULL)
+    if (limits != NULL) {
         lim = *limits;
-    else
+    } else {
         area_poly_default_limits(&lim);
+        area_poly_grow_limits(&lim, 1u, req->effort);
+    }
 
     struct area_poly_result local;
     memset(&local, 0, sizeof local);
@@ -2312,13 +2363,11 @@ enum area_status area_poly_query_limits(const struct tilefile *tf, const struct 
     }
 
     uint64_t geom_left = lim.max_geom_ops;
-    uint64_t val_pairs = (uint64_t)poly->n * (uint64_t)(poly->n - 3u) / 2u;
-    if (val_pairs > geom_left) {
+    if (area_poly_charge_shape(poly, &geom_left) != 0) {
         if (why_out != NULL)
             *why_out = POLY_LIMIT_WORK;
         return AREA_LIMIT;
     }
-    geom_left -= val_pairs;
 
     if (tf->header.count == 0u || (req->has_time && flt.empty)) {
         *out = local;

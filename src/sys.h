@@ -13,6 +13,7 @@
 #if (defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200809L) || defined(_DARWIN_C_SOURCE) || defined(_DEFAULT_SOURCE)
 #define SYS_HAS_POSIX 1
 #include <pthread.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 #else
@@ -35,6 +36,7 @@ FILE *sys_tmpfile(void);
 char *sys_strdup(const char *s);
 int sys_posix_memalign(void **memptr, size_t alignment, size_t size);
 ssize_t sys_pread(int fd, void *buf, size_t count, off_t offset);
+int sys_fstat(int fd, struct stat *st);
 static inline int sys_close(int fd)
 {
     return close(fd);
@@ -112,6 +114,11 @@ int sys_close(int fd);
 static inline ssize_t sys_pread(int fd, void *buf, size_t count, off_t offset)
 {
     return pread(fd, buf, count, offset);
+}
+
+static inline int sys_fstat(int fd, struct stat *st)
+{
+    return fstat(fd, st);
 }
 
 static inline int sys_close(int fd)

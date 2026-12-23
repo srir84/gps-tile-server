@@ -20,7 +20,7 @@
 #define WM_IO_MAX (256u * 1024u)  /* max coalesced pread() size */
 #define WM_GAP_LINES 8u           /* merge reads separated by <= 8 lines (512 B) */
 #define WM_EXTRACT_MAX 4096u      /* points a query extracts in one wm_extract() batch */
-#define WM_EXTRACT_LIMIT 65536u   /* most points wm_extract() takes: for reading a whole index */
+#define WM_EXTRACT_LIMIT 262144u  /* most points wm_extract() takes. The more at once, the less each one costs */
 
 enum wm_err {
     WM_OK = 0,
@@ -171,6 +171,17 @@ int wm_range_count_partition(struct wm_cursor *c, const uint64_t *pts, size_t k,
 int wm_histogram_window(struct wm_cursor *c, const struct wm_interval *iv, size_t k, uint32_t depth, uint32_t first,
                         uint32_t n, uint64_t *counts);
 
+/* Questions about the points of k sorted, non-overlapping intervals in the order of their times, answered in one walk down
+ * the index. The questions come in ascending order.
+ *   by_rank 1: ask[i].bucket = the bucket of the point with ask[i].rank points before it; rank < the points in iv
+ *   by_rank 0: ask[i].rank = how many of the points are in a bucket below ask[i].bucket; bucket <= 2^wm_bits
+ * Returns 0 or -1 on error. */
+struct wm_order {
+    uint64_t rank;
+    uint32_t bucket;
+};
+int wm_order_many(struct wm_cursor *c, const struct wm_interval *iv, size_t k, struct wm_order *ask, size_t m, int by_rank);
+
 /* Recovers bucket[pos] for a single position pos < n. Returns 0 or -1 on error. */
 int wm_access(struct wm_cursor *c, uint64_t pos, uint16_t *bucket_out);
 
@@ -182,6 +193,12 @@ int wm_select(struct wm_cursor *c, uint16_t bucket, uint64_t kth, int *found_out
 /* Extracts bucket[a..b) into out[0..b-a) in ascending position order (b - a <= WM_EXTRACT_LIMIT).
  * Returns 0 or -1 on error. */
 int wm_extract(struct wm_cursor *c, uint64_t a, uint64_t b, uint16_t *out);
+
+/* The same for the points of k sorted, non-overlapping intervals, one interval after the other (WM_EXTRACT_LIMIT points in all),
+ * of which only those in the buckets lo..hi count: any other gets a bucket outside lo..hi. With exact == 0 one that counts
+ * may get another bucket in lo..hi than its own. Points leave the walk as soon as that much is known. */
+int wm_extract_many(struct wm_cursor *c, const struct wm_interval *iv, size_t k, uint32_t lo, uint32_t hi, int exact,
+                    uint16_t *out);
 
 /* Invokes fn(pos, bucket, ctx) for every pos in [a, b) with lo <= bucket <= hi in ascending pos
  * order. Stops early and returns 1 if fn returns non-zero, 0 on completion, or -1 on error. */

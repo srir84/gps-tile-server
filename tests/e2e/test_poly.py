@@ -660,10 +660,16 @@ def test_cli_poly_refusals():
         ]:
             result = run_cli(["count", dataset, *args], check=False)
             assert result.returncode == 2 and reason in result.stderr and not result.stdout
-        for bad in ("1,1,2", "1,1,2,2", "1,1,1,1,2,2", "1,1,2,1,3,1",
-                    "1,1,4,4,1,4,4,1", "1e-07,1,2,1,2,2", "181,1,2,1,2,2"):
+        for bad, reason in (("1,1,2", "invalid polygon"),
+                            ("1e-07,1,2,1,2,2", "invalid polygon"),
+                            ("1,1,2,2", "a polygon has 3 to 64 corners"),
+                            ("1,1,1,1,2,2", "two corners of the polygon are at one place"),
+                            ("1,1,2,1,3,1", "three corners in a row are on one line"),
+                            ("1,1,4,4,1,4,4,1", "two sides of the polygon cross or touch"),
+                            ("181,1,2,1,2,2", "a corner of the polygon is outside the map"),
+                            ("-100,1,100,1,2,2", "the polygon is wider than 180 degrees")):
             result = run_cli(["count", dataset, "--poly", bad], check=False)
-            assert result.returncode == 2 and "(invalid polygon)" in result.stderr and not result.stdout
+            assert result.returncode == 2 and f"({reason})" in result.stderr and not result.stdout, (bad, result.stderr)
         for poly, reason in (("1" * 3200, "poly exceeds 3199 decoded bytes"),
                              (",".join(["1,1"] * 65), "polygon exceeds 64 vertices")):
             result = run_cli(["count", dataset, "--poly", poly], check=False)

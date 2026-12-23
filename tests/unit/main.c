@@ -1,6 +1,7 @@
 /* Unit test entry point: runs every suite in suites.h and prints one summary line. */
 #include "check.h"
 #include "suites.h"
+#include "threadctx.h"
 
 int main(void)
 {
@@ -27,5 +28,8 @@ int main(void)
     check_suite(countswire_cases, countswire_cases_count);
     check_suite(mapstats_cases, mapstats_cases_count);
     check_suite(manifest_cases, manifest_cases_count);
+    if (threadctx_hold() != 0) /* or the library's last drop would forget this thread's context, which other suites made */
+        return 1;
+    check_suite(lib_cases, lib_cases_count);
     return check_report("unit");
 }

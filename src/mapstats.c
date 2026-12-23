@@ -96,7 +96,7 @@ int mapstats_from_notes(const struct mapstats_notes *notes, struct build_header 
 #ifndef GPSTILES_WASM
 /* ---- Reading points ---- */
 
-unsigned mapstats_parts;
+unsigned mapstats_parts = 0u;
 
 struct peak {
     uint64_t count, pixel;
@@ -184,11 +184,18 @@ static void take_codes(struct share *s, const uint64_t *codes, size_t n)
     s->t.count += n;
 }
 
+/* Why a cursor couldn't read: -2 (no memory), -1 (damaged), or MAPSTATS_UNREADABLE minus the errno. */
+static int unread(const struct gpt2_cursor *c)
+{
+    const struct gpt2_error *e = gpt2_cursor_error(c);
+    return e->code == GPT2_E_NOMEM ? -2 : e->code == GPT2_E_IO ? MAPSTATS_UNREADABLE - e->sys_errno : -1;
+}
+
 /* The place of the first point whose code isn't below `code`. */
 static int place_of(const struct tilefile *tf, uint64_t code, uint64_t *place)
 {
     struct gpt2_cursor *c = gpt2_cursor_acquire(tf->v2);
-    int rc = c == NULL ? -2 : gpt2_lower_bound(c, 0u, tf->header.count, code, place, NULL) != 0 ? -1 : 0;
+    int rc = c == NULL ? -2 : gpt2_lower_bound(c, 0u, tf->header.count, code, place, NULL) != 0 ? unread(c) : 0;
     gpt2_cursor_release(c);
     return rc;
 }
@@ -199,7 +206,7 @@ static int refill(struct source *f)
     if (f->at == f->end)
         return 0;
     struct gpt2_cursor *c = gpt2_cursor_acquire(f->tf->v2);
-    int rc = c == NULL ? -2 : gpt2_read_block_keys(c, f->at / FOR64_SUPER, f->codes, &f->have);
+    int rc = c == NULL ? -2 : gpt2_read_block_keys(c, f->at / FOR64_SUPER, f->codes, &f->have) != 0 ? unread(c) : 0;
     gpt2_cursor_release(c);
     if (rc != 0)
         return rc;
@@ -237,7 +244,7 @@ static uint64_t *merge_pieces(uint64_t *a, uint64_t *b, size_t *end, size_t piec
     return a;
 }
 
-/* 0 if the next n codes of the rollup are these, -3 if not, -1 or -2 if it can't be read. */
+/* 0 if the next n codes of the rollup are these, -3 if not, or as unread(). */
 static int compare_rollup(struct source *f, const uint64_t *codes, size_t n)
 {
     while (n > 0u) {
@@ -375,8 +382,7 @@ static void join_shares(struct share *const *share, unsigned n, struct tally *t)
         end_pixel(t, z, open[z].count, open[z].pixel);
 }
 
-/* Reads every point of the files into *t, which is all zeros. Returns 0, -1 (a file can't be read or is damaged), -2 (no
- * memory) or -3 (the rollup has other points). */
+/* Reads every point of the files into *t, which is all zeros. Returns 0, -3 (the rollup has other points), or as unread(). */
 static int read_points(const struct reading *r, struct tally *t)
 {
     enum { PER_SHARE = 64 };
@@ -487,7 +493,7 @@ static int points_in(const struct tally *t, unsigned z, uint64_t pixel, const st
 }
 
 /* Takes the points of some files, whose tally is t, to those the notes are about, or away from them. Returns 0, 1 if those
- * points can't have been among them, or -1 or -2 if a file can't be read. */
+ * points can't have been among them, or as unread(). */
 static int change_notes(struct mapstats_notes *notes, const struct tally *t, const struct tilefile *const *files, uint32_t n,
                         int away)
 {
@@ -588,13 +594,17 @@ int mapstats_read_all(const struct tilefile *const *files, uint32_t n, const str
         rc = got < 0 ? got : got > 0 || remains != 0u ? -4 : 0;
     }
     free(t);
+    if (rc <= MAPSTATS_UNREADABLE && err != NULL && err_cap > 0u) {
+        snprintf(err, err_cap, "a segment or the rollup can't be read: %s", strerror(MAPSTATS_UNREADABLE - rc));
+        return rc;
+    }
     set_err(err, err_cap,
-            rc == -1   ? "a segment or the rollup can't be read, or is damaged"
+            rc == -1   ? "a segment or the rollup is damaged"
             : rc == -2 ? "out of memory while reading all points"
             : rc == -3 ? "the rollup's points aren't those of its segments"
             : rc == -4 ? "the manifest's notes about its densest pixels or view box are wrong"
                        : "");
-    return rc < -3 ? -3 : rc;
+    return rc == -4 ? -3 : rc;
 }
 
 int mapstats_change(const struct tilefile *const *files, const unsigned char *fresh, uint32_t n,

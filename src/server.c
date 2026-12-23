@@ -3968,33 +3968,6 @@ static void *export_worker_main(void *arg)
     return NULL;
 }
 
-static void srv_stat_to_snap(const struct stat *st, struct tilefile_stat_snap *out)
-{
-    memset(out, 0, sizeof *out);
-    out->dev = (uint64_t)st->st_dev;
-    out->ino = (uint64_t)st->st_ino;
-    out->size = st->st_size >= 0 ? (uint64_t)st->st_size : 0u;
-#ifdef __APPLE__
-    out->mtime_sec = (int64_t)st->st_mtimespec.tv_sec;
-    out->mtime_nsec = (int64_t)st->st_mtimespec.tv_nsec;
-    out->ctime_sec = (int64_t)st->st_ctimespec.tv_sec;
-    out->ctime_nsec = (int64_t)st->st_ctimespec.tv_nsec;
-#else
-    out->mtime_sec = (int64_t)st->st_mtim.tv_sec;
-    out->mtime_nsec = (int64_t)st->st_mtim.tv_nsec;
-    out->ctime_sec = (int64_t)st->st_ctim.tv_sec;
-    out->ctime_nsec = (int64_t)st->st_ctim.tv_nsec;
-#endif
-    out->valid = 1;
-}
-
-static int srv_snaps_same(const struct tilefile_stat_snap *a, const struct tilefile_stat_snap *b)
-{
-    return a->valid && b->valid && a->dev == b->dev && a->ino == b->ino && a->size == b->size &&
-           a->mtime_sec == b->mtime_sec && a->mtime_nsec == b->mtime_nsec && a->ctime_sec == b->ctime_sec &&
-           a->ctime_nsec == b->ctime_nsec;
-}
-
 static int reload_queue_init(struct reload_queue *q)
 {
     memset(q, 0, sizeof *q);
@@ -4364,11 +4337,11 @@ static void reactor_try_queue_reload(struct server_ctx *s, size_t ds_idx)
     if (fstatat(ds->dir_fd, ds->manifest_base, &path_st, AT_SYMLINK_NOFOLLOW) != 0)
         return;
     struct tilefile_stat_snap ps;
-    srv_stat_to_snap(&path_st, &ps);
+    tilefile_stat_take(&path_st, &ps);
     const struct tilefile_stat_snap *open_st = &ds->view->man->manifest_stat;
     if (ps.dev == open_st->dev && ps.ino == open_st->ino)
         return;
-    if (srv_snaps_same(&ps, &ds->failed_reload_stat))
+    if (tilefile_stat_compare(&ps, &ds->failed_reload_stat) == TILEFILE_STAT_UNCHANGED)
         return;
     if (ds->reload_inflight) {
         ds->reload_again = 1;

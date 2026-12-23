@@ -1,9 +1,14 @@
 /* Unit and random tests for src/tilefile.c (TESTING.md §9, step 3b): tile slices against slow counts
  * and against their 4 smaller tiles, code ranges with equal codes, and broken files refused. */
+#define _POSIX_C_SOURCE 200809L /* mkstemp, pwrite, clock_gettime with -std=c11 */
+
 #include "suites.h"
 
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "build.h"
 #include "geo.h"
@@ -335,6 +340,52 @@ static void stat_compare_detects_mutation_vs_ctime_only_and_v1_no_fd(void)
     CHECK(tilefile_header_fingerprint(&tf, &fp1, &fp2) == -1);
 }
 
+static double now_s(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
+
+static void a_file_that_changes_after_settling_gets_another_date(void)
+{
+    /* Real files: two changes with settling in between always have two dates. */
+    char path[] = "/tmp/gpstiles_ut_settle_XXXXXX";
+    const int fd = mkstemp(path);
+    CHECK(fd >= 0);
+    for (int i = 0; i < 100; i++) {
+        struct tilefile_stat_snap a, b;
+        struct stat st;
+        CHECK(pwrite(fd, "a", 1u, 0) == 1 && fstat(fd, &st) == 0);
+        tilefile_stat_take(&st, &a);
+        tilefile_stat_settle(&a, 1u);
+        CHECK(pwrite(fd, "b", 1u, 0) == 1 && fstat(fd, &st) == 0);
+        tilefile_stat_take(&st, &b);
+        CHECK(a.ctime_sec != b.ctime_sec || a.ctime_nsec != b.ctime_nsec);
+    }
+    CHECK(close(fd) == 0 && unlink(path) == 0);
+
+    /* Made-up dates, the one that takes longest among others. */
+    const double t = now_s();
+    const int64_t sec = (int64_t)t;
+    struct tilefile_stat_snap s[3] = {{.ctime_sec = sec - 60, .ctime_nsec = 1, .valid = 1}, {.ctime_sec = sec - 60, .valid = 1}};
+    s[2] = s[0];
+    tilefile_stat_settle(s, 3u);
+    CHECK(now_s() - t < 1.0); /* long ago: at once */
+    const double soon = now_s() + 0.08;
+    s[1] = (struct tilefile_stat_snap){.ctime_sec = (int64_t)soon, .ctime_nsec = (int64_t)((soon - (double)(int64_t)soon) * 1e9) | 1, .valid = 1};
+    tilefile_stat_settle(s, 3u);
+    CHECK(now_s() > soon);
+    const double whole = now_s();
+    s[1] = (struct tilefile_stat_snap){.ctime_sec = (int64_t)whole, .valid = 1}; /* a file system that keeps whole or even seconds */
+    tilefile_stat_settle(s, 3u);
+    CHECK(now_s() >= (double)((int64_t)whole + 2));
+    const double future = now_s();
+    s[1].ctime_sec = (int64_t)future + 3600; /* the clock was set back */
+    tilefile_stat_settle(s, 3u);
+    CHECK(now_s() - future < 60.0);
+}
+
 const struct check_case tilefile_cases[] = {
     {"a_tile_count_is_the_slow_count_and_the_sum_of_its_4_children",
      "a tile's slice off by one at either end, x/y swapped in the tile code, or the first/last tile of the world lost",
@@ -351,5 +402,8 @@ const struct check_case tilefile_cases[] = {
     {"stat_compare_detects_mutation_vs_ctime_only_and_v1_no_fd",
      "fstat comparison confusing ctime-only chmod/rename with data mutation, missing mtime/size/ino changes, or reporting a v2 fingerprint for v1 .gpt (step 27)",
      stat_compare_detects_mutation_vs_ctime_only_and_v1_no_fd},
+    {"a_file_that_changes_after_settling_gets_another_date",
+     "a file that changes twice within one tick of the kernel's clock keeps its date, and verify calls it sound with a wrong byte (Linux); an endless wait after the clock was set back (step 43)",
+     a_file_that_changes_after_settling_gets_another_date},
 };
 const size_t tilefile_cases_count = sizeof tilefile_cases / sizeof tilefile_cases[0];

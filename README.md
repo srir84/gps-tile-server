@@ -45,6 +45,31 @@ gpstiles serve trips.gpt2    # → http://127.0.0.1:8080  (add --cors, --allow-h
 
 Use `--delim tab` for TSV, `--gpx` for GPX tracks, or pipe straight from archives (`unzip -p big.zip | gpstiles import … /dev/stdin`). Run `gpstiles <command> --help` for full options.
 
+### Ask from your own program
+
+`make lib` builds the same reader as a C library, without a server in between: 17 functions, and [one header](include/gpstiles.h) that is also the manual.
+
+```c
+gpstiles_dataset *ships;
+gpstiles_error err;
+if (gpstiles_open("ships.gpsm", NULL, &ships, &err) != GPSTILES_OK)
+    return fprintf(stderr, "%s\n", err.message), 1;
+gpstiles_where harbor = {.struct_size = sizeof harbor, .use = GPSTILES_WHERE_BBOX, .west = -74.1, .south = 40.6, .east = -73.9, .north = 40.8};
+const double share[] = {0.5, 0.95};
+int64_t when[2];
+uint64_t n;
+gpstiles_time_quantiles(ships, &harbor, share, 2, when, &n, &err);   // exact, like SQL's percentile_disc
+```
+
+It counts, makes histograms between any times you choose (days, months, shifts), finds exact quantiles of time, and hands out rows to as many threads as you like, each row once. It starts no threads, installs no handlers and leaves nothing behind when it is unloaded, so it can live inside a database or an interpreter.
+
+```bash
+make lib && sudo make install-lib     # into /usr/local; anywhere else: make install-lib PREFIX=$HOME/.local
+cc -o count examples/library/count.c $(pkg-config --cflags --libs gpstiles)
+```
+
+If `pkg-config` doesn't find it (on Fedora, or with another `PREFIX`), say where it is: `export PKG_CONFIG_PATH=/usr/local/lib/pkgconfig`. [`examples/library/count.c`](examples/library/count.c) is a complete program.
+
 ## Benchmarks
 
 Every number below is measured inside strictly sequential Docker containers capped at **`4 GiB` RAM (`swap=0`, 4 CPUs)** over **600 frozen, non-tile-aligned held-out spatio-temporal boxes** (`6 classes × 100 boxes`) per dataset, verified with **`0` OOM kills** and **`0` count/pixel mismatches** against independent raw-data oracles (DuckDB over raw Parquet; standalone C11 scanner over raw zips/CSVs).
@@ -96,11 +121,11 @@ Number map squares in a "Z" pattern: two bits per zoom pick a quarter, so **ever
 
 **Start reading the C code at:**
 - [`geo_code()` in `src/geo.c`](src/geo.c#L74) — 64-bit Morton Z-order bit interleaving
-- [`gpt2_tile_counts()` in `src/gpt2.c`](src/gpt2.c#L3203) — `.gpt2` sparse-pyramid + superblock tile renderer
+- [`gpt2_tile_counts()` in `src/gpt2.c`](src/gpt2.c#L3204) — `.gpt2` sparse-pyramid + superblock tile renderer
 - [`count_cell()` in `src/render.c`](src/render.c#L26) — 30-line implicit quadtree subdivision (v1 `.gpt` engine)
 - [`for64_encode_super()` in `src/for64.c`](src/for64.c#L116) — superblocked Frame-of-Reference delta compression
-- [`wm_range_count_many()` in `src/wm.c`](src/wm.c#L3136) — level-synchronous empty-dropping Wavelet-Matrix time engine
-- [`server_run()` in `src/server.c`](src/server.c#L5619) — non-blocking HTTP/1.1 keep-alive `poll()` reactor + isolated worker pools
+- [`wm_range_count_many()` in `src/wm.c`](src/wm.c#L3109) — level-synchronous empty-dropping Wavelet-Matrix time engine
+- [`server_run()` in `src/server.c`](src/server.c#L5592) — non-blocking HTTP/1.1 keep-alive `poll()` reactor + isolated worker pools
 
 ## Real-world gallery
 

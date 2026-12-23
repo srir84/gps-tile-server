@@ -1,7 +1,7 @@
 /* threadctx.h: the one context each thread keeps: scratch it reuses between queries (cursors, count grid,
  * interval buffer, PNG encoder), its last error text and its EXPLAIN counters, all behind a single pthread key.
- * No _Thread_local, static initializer or atexit() anywhere. The key is never deleted: a library that can be unloaded
- * will need a call for that first (step 43). */
+ * No _Thread_local, static initializer or atexit() anywhere. The program never deletes the key; libgpstiles, which can be
+ * unloaded, does it when nothing is open any more, and lends its threads a context only for the time of a call. */
 #ifndef THREADCTX_H
 #define THREADCTX_H
 
@@ -19,6 +19,7 @@ enum threadctx_slot {
 struct threadctx {
     struct tilefile_explain explain;
     char last_error[192];
+    int last_errno; /* that came with it, or 0 */
     void *scratch[THREADCTX_SLOTS];
     void (*destroy[THREADCTX_SLOTS])(void *); /* frees the matching scratch */
 };
@@ -40,5 +41,16 @@ void *threadctx_scratch(enum threadctx_slot slot);
 /* Frees the calling thread's context now. Threads that end do this by themselves; the main thread,
  * which returns from main() instead, calls it last. Using the context again afterwards makes a new one. */
 void threadctx_end(void);
+
+/* ---- For the library (step 43) ---- */
+
+/* A context that belongs to no thread yet, or NULL; and its end. */
+struct threadctx *threadctx_new(void);
+void threadctx_free(struct threadctx *t);
+/* Gives the calling thread the context `t` (NULL: none) and puts the one it had into *before. 0, or -1: nothing changed. */
+int threadctx_swap(struct threadctx *t, struct threadctx **before);
+/* The pthread key exists from the first hold (0, or -1 if the process has none left) to the drop that matches it. */
+int threadctx_hold(void);
+void threadctx_drop(void);
 
 #endif

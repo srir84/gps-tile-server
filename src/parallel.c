@@ -28,6 +28,9 @@ static void *work_main(void *arg)
 void parallel_run(size_t jobs, void (*job)(void *ctx, size_t i), void *ctx)
 {
     struct work w = {.jobs = jobs, .job = job, .ctx = ctx};
+#ifdef GPSTILES_LIB /* a library starts no threads in somebody else's program */
+    work_main(&w);
+#else
     pthread_t thread[RADIX_MAX_THREADS];
     size_t threads = radix_default_threads(), started = 0u;
     if (threads > jobs)
@@ -42,4 +45,5 @@ void parallel_run(size_t jobs, void (*job)(void *ctx, size_t i), void *ctx)
     work_main(&w);
     for (size_t i = 0u; i < started; i++)
         pthread_join(thread[i], NULL);
+#endif
 }

@@ -1845,26 +1845,6 @@ enum verify_status tilefile_verify_fd(int fd, uint64_t file_size, struct verify_
 }
 
 #ifndef GPSTILES_WASM
-static void vr_stat_snap(const struct stat *st, struct tilefile_stat_snap *out)
-{
-    memset(out, 0, sizeof *out);
-    out->dev = (uint64_t)st->st_dev;
-    out->ino = (uint64_t)st->st_ino;
-    out->size = st->st_size >= 0 ? (uint64_t)st->st_size : 0u;
-#ifdef __APPLE__
-    out->mtime_sec = (int64_t)st->st_mtime;
-    out->mtime_nsec = (int64_t)st->st_mtimensec;
-    out->ctime_sec = (int64_t)st->st_ctime;
-    out->ctime_nsec = (int64_t)st->st_ctimensec;
-#else
-    out->mtime_sec = (int64_t)st->st_mtim.tv_sec;
-    out->mtime_nsec = (int64_t)st->st_mtim.tv_nsec;
-    out->ctime_sec = (int64_t)st->st_ctim.tv_sec;
-    out->ctime_nsec = (int64_t)st->st_ctim.tv_nsec;
-#endif
-    out->valid = 1;
-}
-
 enum verify_status tilefile_verify_path(const char *path, struct verify_result *out)
 {
     struct verify_result local;
@@ -1902,7 +1882,8 @@ enum verify_status tilefile_verify_path(const char *path, struct verify_result *
     }
     uint64_t fsize = (uint64_t)st0.st_size;
     struct tilefile_stat_snap snap0;
-    vr_stat_snap(&st0, &snap0);
+    tilefile_stat_take(&st0, &snap0);
+    tilefile_stat_settle(&snap0, 1u);
 
     size_t hdr_n = fsize < GPT2_HEADER_SIZE ? (size_t)fsize : GPT2_HEADER_SIZE;
     unsigned char hdr0[GPT2_HEADER_SIZE];
@@ -1922,12 +1903,8 @@ enum verify_status tilefile_verify_path(const char *path, struct verify_result *
     int modified = 0;
     if (fstat_ok) {
         struct tilefile_stat_snap snap1;
-        vr_stat_snap(&st1, &snap1);
-        if (snap0.dev != snap1.dev || snap0.ino != snap1.ino || snap0.size != snap1.size ||
-            snap0.mtime_sec != snap1.mtime_sec || snap0.mtime_nsec != snap1.mtime_nsec ||
-            snap0.ctime_sec != snap1.ctime_sec || snap0.ctime_nsec != snap1.ctime_nsec) {
-            modified = 1;
-        }
+        tilefile_stat_take(&st1, &snap1);
+        modified = tilefile_stat_compare(&snap0, &snap1) != TILEFILE_STAT_UNCHANGED;
     }
     if (st == VERIFY_OK) {
         if (!fstat_ok) {
@@ -1942,10 +1919,8 @@ enum verify_status tilefile_verify_path(const char *path, struct verify_result *
                     struct stat st_tr;
                     if (fstat(fd, &st_tr) == 0) {
                         struct tilefile_stat_snap snap_tr;
-                        vr_stat_snap(&st_tr, &snap_tr);
-                        if (snap0.dev != snap_tr.dev || snap0.ino != snap_tr.ino || snap0.size != snap_tr.size ||
-                            snap0.mtime_sec != snap_tr.mtime_sec || snap0.mtime_nsec != snap_tr.mtime_nsec ||
-                            snap0.ctime_sec != snap_tr.ctime_sec || snap0.ctime_nsec != snap_tr.ctime_nsec) {
+                        tilefile_stat_take(&st_tr, &snap_tr);
+                        if (tilefile_stat_compare(&snap0, &snap_tr) != TILEFILE_STAT_UNCHANGED) {
                             r->status = VERIFY_OK;
                             vr_set_err(r, VERIFY_IO_ERROR, "file", 0, "file modified during verify");
                         }
@@ -1961,10 +1936,8 @@ enum verify_status tilefile_verify_path(const char *path, struct verify_result *
                     vr_set_err(r, VERIFY_IO_ERROR, "file", e, "post-verify fstat failed: %s", strerror(e));
                 } else {
                     struct tilefile_stat_snap snap2;
-                    vr_stat_snap(&st2, &snap2);
-                    if (snap0.dev != snap2.dev || snap0.ino != snap2.ino || snap0.size != snap2.size ||
-                        snap0.mtime_sec != snap2.mtime_sec || snap0.mtime_nsec != snap2.mtime_nsec ||
-                        snap0.ctime_sec != snap2.ctime_sec || snap0.ctime_nsec != snap2.ctime_nsec) {
+                    tilefile_stat_take(&st2, &snap2);
+                    if (tilefile_stat_compare(&snap0, &snap2) != TILEFILE_STAT_UNCHANGED) {
                         vr_set_err(r, VERIFY_IO_ERROR, "file", 0, "file modified during verify");
                     } else if (stat(path, &st_path) != 0 || (uint64_t)st_path.st_dev != snap0.dev ||
                                (uint64_t)st_path.st_ino != snap0.ino) {

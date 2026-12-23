@@ -463,6 +463,25 @@ static void exercise_wm_queries(const struct wm_index *wm, const uint8_t ctrl[FU
             fuzz_abort();
     }
 
+    /* 6. wm_extract_many: the same points in three parts, one of them left out, and only those in the window lo..hi */
+    const uint64_t third = (eb - a) / 3u;
+    const struct wm_interval piece[3] = {{a, a + third}, {a + third, a + 2u * third}, {a + 2u * third + (third > 0u), eb}};
+    for (int exact = 0; exact < 2; exact++) {
+        const int r_x = wm_extract_many(c, piece, 3u, lo, hi, exact, ex);
+        if (oracle == NULL)
+            continue;
+        if (r_x != 0)
+            fuzz_abort();
+        size_t at = 0u;
+        for (unsigned i = 0u; i < 3u; i++) {
+            for (uint64_t at_pos = piece[i].a; at_pos < piece[i].b; at_pos++, at++) {
+                const int inside = oracle[at_pos] >= lo && oracle[at_pos] <= hi;
+                if (inside != (ex[at] >= lo && ex[at] <= hi) || (inside && exact && ex[at] != oracle[at_pos]))
+                    fuzz_abort();
+            }
+        }
+    }
+
     struct range_pos_ctx rp = {
         .oracle = oracle, .lo_pos = a, .hi_pos = b, .lo_b = lo, .hi_b = hi, .seen = 0u, .prev_pos = 0u, .have_prev = 0};
     int r_rp = wm_range_positions(c, a, b, lo, hi, range_pos_cb, &rp);

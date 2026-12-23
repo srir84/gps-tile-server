@@ -19,6 +19,8 @@ struct area_box {
 /* Turns bbox=w,s,e,n text into a box (DESIGN §9.2): four plain decimal numbers, each in the valid input
  * range (§9.4), w ≤ e and s ≤ n. Returns 0, or -1 with *why saying what is wrong. */
 int area_parse_bbox(const char *text, struct area_box *box, const char **why);
+/* The same from numbers: west, south, east, north. */
+int area_make_bbox(const double v[4], struct area_box *box, const char **why);
 
 /* Work counters filled by area_count_stats / area_count_checked. */
 struct area_stats {
@@ -87,6 +89,11 @@ struct area_histogram {
     uint64_t counts[AREA_HIST_MAX_BINS];
 };
 
+/* The rows of a .gpt2 inside `box`, as sorted intervals: *iv_out (the caller frees it) and *n_out. AREA_LIMIT if there would
+ * be more than `max` of them, 0 or more. (step 43) */
+struct wm_interval;
+int area_box_rows(const struct tilefile *tf, const struct area_box *box, size_t max, struct wm_interval **iv_out,
+                  size_t *n_out);
 int area_histogram_checked(const struct tilefile *tf, const struct area_box *box, uint32_t req_bins,
                            struct area_histogram *out, struct area_stats *stats);
 
@@ -191,6 +198,7 @@ struct area_poly_request {
     int64_t t0, t1;
     uint32_t bins;  /* zero except histogram (64, 128, or 256) */
     uint32_t limit; /* zero except export */
+    uint32_t effort; /* for area_poly_grow_limits, if no other limits are given; 0 is 1 */
 };
 
 struct area_poly_result {
@@ -213,8 +221,17 @@ struct area_poly_limits {
 };
 
 void area_poly_default_limits(struct area_poly_limits *out);
+/* The limits for a polygon asked of `files` files together, `effort` times as high as usual. A walk stops at squares of a few
+ * points. K files of N/K points stop earlier than one file of N points, and need about sqrt(K) times its work in all: with
+ * limits that grow like this, they answer the same polygons. The limit on exported rows stays. */
+void area_poly_grow_limits(struct area_poly_limits *l, uint32_t files, uint32_t effort);
+/* Takes the look at every pair of sides off a question's geometry operations, once the limits have grown. Returns -1 if there
+ * are fewer. */
+int area_poly_charge_shape(const struct area_polygon *poly, uint64_t *geom_ops);
 enum area_status area_parse_poly(const char *s, struct area_polygon *out);
 enum area_status area_parse_poly_msg(const char *s, struct area_polygon *out, const char **why_out);
+/* The same from numbers: n pairs of longitude and latitude. */
+enum area_status area_make_poly(const double *lonlat, uint32_t n, struct area_polygon *out, const char **why_out);
 enum area_status area_poly_query(const struct tilefile *tf, const struct area_polygon *poly,
                                  const struct area_poly_request *req, struct area_poly_result *out);
 enum area_status area_poly_query_limits(const struct tilefile *tf, const struct area_polygon *poly,
@@ -223,7 +240,6 @@ enum area_status area_poly_query_limits(const struct tilefile *tf, const struct 
                                         struct area_poly_result *out, const char **why_out);
 /* Runs Phase 1 polygon spatial walk on one tilefile against an in-out request-wide budget (shared across
  * manifest segments in step 38). On AREA_OK, caller frees *iv_out. Validation pairs are NOT debited here. */
-struct wm_interval;
 enum area_status area_poly_walk_budget(const struct tilefile *tf, const struct area_polygon *poly,
                                        struct area_poly_limits *budget_io, struct wm_interval **iv_out,
                                        uint32_t *iv_len_out, const char **why_out);

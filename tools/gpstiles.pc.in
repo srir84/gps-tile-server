@@ -1,0 +1,9 @@
+# gpstiles.pc.in: what tools/install-lib.sh tells pkg-config about libgpstiles (step 43).
+prefix=@PREFIX@
+
+Name: gpstiles
+Description: Exact questions to .gpt2 and .gpsm files of GPS points
+Version: @VERSION@
+Cflags: -I${prefix}/include
+Libs: -L${prefix}/lib @RPATH@-lgpstiles
+Libs.private: -lz -lm -lpthread

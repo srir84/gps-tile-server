@@ -106,6 +106,8 @@ struct manifest_poly_result {
 /* ---- Pure Wire Parsing & Validation (fuzzed directly by fuzz_manifest) ---- */
 
 int manifest_valid_filename(const char *name);
+#define MANIFEST_NEWER (-2) /* it, or a segment of it, is of a kind that this program doesn't know: not damaged */
+/* 0, -1 or MANIFEST_NEWER. */
 int manifest_parse_buf(const unsigned char *buf, size_t len, struct manifest_wire *out, char *err, size_t err_cap);
 /* The notes of a manifest file that manifest_parse_buf took, in *room; NULL if it has none. */
 const struct mapstats_notes *manifest_load_notes(const struct manifest_wire *w, const unsigned char *buf, size_t len,
@@ -125,11 +127,17 @@ int manifest_open_handles(const unsigned char *man_buf, size_t man_len, const in
 /* Opens a manifest inside pinned directory `dir_fd` via openat(..., O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) + S_ISREG. */
 int manifest_open_at(int dir_fd, const char *base_name, struct blkcache *cache, struct manifest **out, char *err,
                      size_t err_cap);
-/* Same as manifest_open_at(), also capturing fstat(mfd) into *seen_stat_out (if opened) and POSIX errno into
- * *err_errno_out (0 on permanent wire/format validation failure, >0 on transient I/O/missing/resource errors). */
+/* Same as manifest_open_at(), also capturing fstat(mfd) into *seen_stat_out (if opened) and why it failed into
+ * *err_errno_out: the errno of what couldn't be opened, read or allocated; MANIFEST_RETRY if everything could be read, but a
+ * file doesn't fit the manifest (perhaps one of them is just being replaced); 0 if the manifest itself is wrong. */
+#define MANIFEST_RETRY (-1)
 int manifest_open_at_stat(int dir_fd, const char *base_name, struct blkcache *cache, struct manifest **out,
                           struct tilefile_stat_snap *seen_stat_out, int *err_errno_out, char *err, size_t err_cap);
+/* 0; or -1 or MANIFEST_NEWER, and then errno is 0 if everything could be read. */
 int manifest_open(const char *path, struct blkcache *cache, struct manifest **out, char *err, size_t err_cap);
+/* The same open files once more, without a cache, and with what they say and how long they are now: to verify a manifest that
+ * is in use. Returns and errno as for manifest_open(). */
+int manifest_reopen(const struct manifest *m, struct manifest **out, char *err, size_t err_cap);
 /* Checks fstat() on the open manifest fd AND the fds of all its files against recorded snapshots.
  * Updates *man_stat and seg_stats[i] on TILEFILE_STAT_CTIME_ONLY; returns MUTATED if any fd mutated. */
 enum tilefile_stat_cmp manifest_check_stat_all(const struct manifest *m, struct tilefile_stat_snap *man_stat,
@@ -151,6 +159,11 @@ void manifest_rotate_cache_epoch(const struct manifest *m, uint64_t prev_ids_out
 void manifest_purge_cache_ids(const struct manifest *m, const uint64_t *ids, uint32_t n);
 /* The rollup, or NULL; and how many segments it covers. */
 const struct manifest_seg *manifest_rollup(const struct manifest *m, uint32_t *segments_out);
+/* The files that together hold the points of a time window (or of all time), each point once. The rollup stands in for the
+ * segments it covers if the window holds all their points; it is the only file to ask without the window. With by_time,
+ * for whoever wants to know each point's time: only segments, in the order of their times. Returns how many. */
+uint32_t manifest_files_to_ask(const struct manifest *m, int by_time, int has_time, int64_t t0, int64_t t1,
+                               uint32_t files[MANIFEST_MAX_FILES]);
 int manifest_time_info(const struct manifest *m, int64_t *time_min, int64_t *time_max, uint32_t *time_step,
                        uint32_t *time_bits);
 
@@ -188,11 +201,16 @@ struct manifest_verify_result {
     uint32_t rollup_segments; /* how many segments the rollup covers; 0 without one */
     uint64_t fp1;
     uint64_t fp2;
+    int sys_errno; /* with VERIFY_IO_ERROR, or 0 if it isn't known */
     char section[32];
     char message[192];
 };
 
 enum verify_status manifest_verify_path(const char *path, struct manifest_verify_result *out);
+/* The same for one that is open. Reads its points through its cache, if it has one. If a file is renamed or removed meanwhile,
+ * or somebody writes into it and sets its time back, its ctime shows it: then all is read again, up to so many times in all. */
+#define MANIFEST_VERIFY_TRIES 3
+enum verify_status manifest_verify(const struct manifest *m, struct manifest_verify_result *out);
 
 struct manifest_commit_info {
     uint64_t generation;

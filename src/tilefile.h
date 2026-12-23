@@ -92,6 +92,15 @@ void tilefile_purge_cache(const struct tilefile *tf);
 void tilefile_purge_cache_id(const struct tilefile *tf, uint64_t dataset_id);
 int tilefile_verify_open_header(const struct tilefile *tf);
 int tilefile_header_fingerprint(const struct tilefile *tf, uint64_t *fp1, uint64_t *fp2);
+#ifndef GPSTILES_WASM
+struct stat;
+/* What fstat() or stat() said about a file, for tilefile_stat_compare(). */
+void tilefile_stat_take(const struct stat *st, struct tilefile_stat_snap *out);
+/* Call this between looking at n files and reading them. It waits until a file that changes from now on gets another ctime than
+ * the one in `snaps`: Linux dates changes by a clock that stands still for 1 to 10 ms, and some file systems keep only whole
+ * or even seconds. Files that weren't changed just now are not waited for, and none for more than 3 seconds. */
+void tilefile_stat_settle(const struct tilefile_stat_snap *snaps, uint32_t n);
+#endif
 enum tilefile_stat_cmp tilefile_stat_compare(const struct tilefile_stat_snap *base,
                                              const struct tilefile_stat_snap *cur);
 enum tilefile_stat_cmp tilefile_check_stat_against(const struct tilefile *tf,

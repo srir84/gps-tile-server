@@ -46,8 +46,9 @@ uint32_t mapstats_bucket_of_rank(const uint64_t *hist, uint64_t rank);
 int mapstats_from_notes(const struct mapstats_notes *notes, struct build_header *h);
 
 /* Reads every point of all files. `rollup` (or NULL) must hold the same points as the files whose bits are set in `covers`,
- * and `check` (or NULL) must be true notes about all files. Returns 0, -1 (a file can't be read or is damaged), -2 (no
- * memory) or -3 (another rollup, or untrue notes), with the reason in err. */
+ * and `check` (or NULL) must be true notes about all files. Returns 0, -1 (a file is damaged), -2 (no memory), -3 (another
+ * rollup, or untrue notes) or MAPSTATS_UNREADABLE minus the errno (a file can't be read), with the reason in err. */
+#define MAPSTATS_UNREADABLE (-1000)
 int mapstats_read_all(const struct tilefile *const *files, uint32_t n, const struct tilefile *rollup, uint64_t covers,
                       const struct mapstats_notes *check, struct mapstats_notes *notes, struct build_header *h, char *err,
                       size_t err_cap);

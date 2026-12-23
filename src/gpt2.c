@@ -321,8 +321,6 @@ static enum tilefile_status decode_gpt2_header(const unsigned char in[GPT2_HEADE
         return TILEFILE_UNFINISHED; /* report unfinished before checking CRC */
     if (version != GPT2_VERSION)
         return TILEFILE_BAD_VERSION;
-    if (load_le32(in + 12) != GPT2_HEADER_SIZE)
-        return TILEFILE_BAD_HEADER;
 
     unsigned char copy[GPT2_HEADER_SIZE];
     memcpy(copy, in, GPT2_HEADER_SIZE);
@@ -330,6 +328,9 @@ static enum tilefile_status decode_gpt2_header(const unsigned char in[GPT2_HEADE
     uint32_t want_crc = crc32_chunked(0, copy, GPT2_HEADER_SIZE);
     if (want_crc != load_le32(in + 16))
         return TILEFILE_CORRUPT;
+    /* From here on, what doesn't fit was written like that: BAD_HEADER, no damage. */
+    if (load_le32(in + 12) != GPT2_HEADER_SIZE)
+        return TILEFILE_BAD_HEADER;
 
     uint32_t flags = load_le32(in + 20);
     if ((flags & ~(GPT2_FLAG_WM_TIME | GPT2_FLAG_EPOCH_SLOT | GPT2_FLAG_LOCAL_WM_BASE)) != 0u)

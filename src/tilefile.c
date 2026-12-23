@@ -14,6 +14,7 @@
 #ifndef GPSTILES_WASM
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #endif
 #include <unistd.h>
 
@@ -176,6 +177,7 @@ void tilefile_record_error(const char *source, const char *what, uint64_t where,
         return; /* first error sticks until cleared */
     char *text = t->last_error;
     const size_t cap = sizeof t->last_error;
+    t->last_errno = sys_errno;
     const char *msg = what != NULL && what[0] != '\0' ? what : "unknown error";
     char errbuf[96];
     errbuf[0] = '\0';
@@ -296,7 +298,7 @@ enum tilefile_status tilefile_check(const unsigned char *data, size_t size, stru
 }
 
 #ifndef GPSTILES_WASM
-static void stat_to_snap(const struct stat *st, struct tilefile_stat_snap *out)
+void tilefile_stat_take(const struct stat *st, struct tilefile_stat_snap *out)
 {
     memset(out, 0, sizeof *out);
     out->dev = (uint64_t)st->st_dev;
@@ -314,6 +316,30 @@ static void stat_to_snap(const struct stat *st, struct tilefile_stat_snap *out)
     out->ctime_nsec = (int64_t)st->st_ctim.tv_nsec;
 #endif
     out->valid = 1;
+}
+
+void tilefile_stat_settle(const struct tilefile_stat_snap *snaps, uint32_t n)
+{
+#ifdef CLOCK_REALTIME_COARSE
+    const clockid_t dates = CLOCK_REALTIME_COARSE; /* Linux takes its dates from this one */
+#else
+    const clockid_t dates = CLOCK_REALTIME;
+#endif
+    for (int ms = 0; ms < 2500; ms++) { /* a date from the future (the clock was set back) must not hold us up */
+        struct timespec now;
+        if (clock_gettime(dates, &now) != 0)
+            return;
+        uint32_t i = 0u;
+        for (; i < n; i++) {
+            const int64_t sec = snaps[i].ctime_sec + (snaps[i].ctime_nsec == 0 ? 2 : 0);
+            if ((int64_t)now.tv_sec < sec || ((int64_t)now.tv_sec == sec && (int64_t)now.tv_nsec <= snaps[i].ctime_nsec))
+                break;
+        }
+        if (i == n)
+            return;
+        const struct timespec one_ms = {.tv_sec = 0, .tv_nsec = 1000000};
+        (void)nanosleep(&one_ms, NULL);
+    }
 }
 
 /* Closes fd, keeping errno, and returns status. */
@@ -371,7 +397,7 @@ enum tilefile_status tilefile_open(const char *path, struct tilefile *tf)
         tf->map = NULL;
         tf->size = size;
         tf->v2 = v2; /* owns fd */
-        stat_to_snap(&st, &tf->open_stat);
+        tilefile_stat_take(&st, &tf->open_stat);
         return TILEFILE_OK;
     }
 
@@ -409,7 +435,7 @@ enum tilefile_status tilefile_open(const char *path, struct tilefile *tf)
     }
     tf->map = map;
     tf->v1_fd_plus1 = fd + 1; /* kept open for fstat() mutation detection in /healthz */
-    stat_to_snap(&st, &tf->open_stat);
+    tilefile_stat_take(&st, &tf->open_stat);
     return TILEFILE_OK;
 }
 #else
@@ -555,10 +581,10 @@ enum tilefile_stat_cmp tilefile_check_stat_against(const struct tilefile *tf,
     if (fd < 0)
         return TILEFILE_STAT_NO_FD;
     struct stat st;
-    if (fstat(fd, &st) != 0)
+    if (sys_fstat(fd, &st) != 0)
         return TILEFILE_STAT_MUTATED;
     struct tilefile_stat_snap cur;
-    stat_to_snap(&st, &cur);
+    tilefile_stat_take(&st, &cur);
     if (cur_out != NULL)
         *cur_out = cur;
     return tilefile_stat_compare(base, &cur);

@@ -212,7 +212,7 @@ static int push_task(struct sort_task **arr, size_t *len, size_t *cap, struct so
 
 unsigned radix_default_threads(void)
 {
-#ifdef _SC_NPROCESSORS_ONLN
+#if defined(_SC_NPROCESSORS_ONLN) && !defined(GPSTILES_LIB)
     long cpus = sysconf(_SC_NPROCESSORS_ONLN);
     if (cpus <= 1)
         return 1u;
