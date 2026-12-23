@@ -4,16 +4,21 @@ Builds valid .pts/.gpt/.gpt2 fixtures using build/gpstiles and applies single-de
 mutations (recomputing outer CRCs where needed so each negative vector reaches its
 exact target validation check, never failing on an accidental earlier CRC check).
 """
+import importlib.util
 import json
 import pathlib
 import struct
 import subprocess
 import tempfile
+import types
 import zlib
 
 import format_ref
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+_spec = importlib.util.spec_from_file_location("make_site", ROOT / "tools" / "site.py")  # not "site": Python has its own
+make_site = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(make_site)
 BIN = ROOT / "build" / "gpstiles"
 OUT = ROOT / "tests" / "golden" / "format"
 
@@ -85,6 +90,78 @@ def with_time_index(gpt2: bytes, slot_buckets: list, step: int, t_max: int, bits
     struct.pack_into("<QqIII", b, 352, len(wm), t_epoch, step, crc32(head + crcs + ones), bits)
     repair_gpt2_hdr_crc(b)
     return bytes(b)
+
+
+def sidecar_pages(side: bytes) -> list:
+    """(table 0..2, where ROOT has its CRC-32, where it begins, its size) of each page of a sidecar with one file."""
+    root = struct.unpack_from("<Q", side, 64 + 24 + 8)[0]
+    at = root + 8 + 64 + 512 + 192 * (struct.unpack_from("<I", side, root + 8 + 64 + 20)[0] & 1)
+    out = []
+    for table, (entry, extra) in enumerate(((20, 8), (32, 0), (6, 0))):
+        per_page, pages, off = struct.unpack_from("<IIQ", side, root + 8 + 16 + 16 * table)
+        for i in range(pages):
+            out.append((table, at, off + i * (per_page * entry + extra), per_page * entry + extra))
+            at += 12
+    return out
+
+
+class Pieces:
+    """A sidecar taken apart. bytes() puts it together again, whatever was changed, with the offsets and checksums that belong to it.
+    files: for each its fingerprint, its headers and three tables with their pages and what each starts with. A table that is `like`
+    another one has no pages of its own, and says that it lies where that one does. cut: the last thing done to ROOT."""
+
+    def __init__(self, side: bytes) -> None:
+        self.start = bytearray(side[:64])
+        self.mani, root, self.hist, _ = (bytearray(side[off : off + size]) for off, size in (struct.unpack_from("<QQ", side, 72 + 24 * i) for i in range(4)))
+        self.first, self.files, self.cut = root[:8], [], lambda root: root
+        n = struct.unpack_from("<I", root)[0]
+        at = 8 + 64 * n
+        for i in range(n):
+            size = 512 + 192 * (struct.unpack_from("<I", root, at + 20)[0] & 1)
+            self.files.append(types.SimpleNamespace(fp=root[8 + 64 * i : 24 + 64 * i], heads=root[at : at + size], tables=[]))
+            at += size
+        for i, f in enumerate(self.files):
+            for k, (entry, extra) in enumerate(((20, 8), (32, 0), (6, 0))):
+                per_page, pages, off = struct.unpack_from("<IIQ", root, 24 + 64 * i + 16 * k)
+                size = per_page * entry + extra
+                f.tables.append(types.SimpleNamespace(per_page=per_page, off=off, like=None, pages=[bytearray(side[off + j * size : off + j * size + size]) for j in range(pages)],
+                                                      starts=[struct.unpack_from("<Q", root, at + 12 * j + 4)[0] for j in range(pages)]))
+                at += 12 * pages
+
+    def __bytes__(self) -> bytes:
+        tables = [t for f in self.files for t in f.tables]
+
+        def root() -> bytes:
+            places = (f.fp + b"".join(struct.pack("<IIQ", t.per_page, len(t.pages), (t.like or t).off) for t in f.tables) for f in self.files)
+            records = (struct.pack("<IQ", crc32(bytes(page)), start) for t in tables for page, start in zip(t.pages, t.starts))
+            return bytes(self.cut(bytes(self.first) + b"".join(places) + b"".join(f.heads for f in self.files) + b"".join(records)))
+
+        begin, pages = 512 + len(self.mani) + len(root()) + len(self.hist), b""
+        for t in sorted((t for t in tables if t.pages and not t.like), key=lambda t: t.off):
+            t.off = begin + len(pages)
+            pages += b"".join(t.pages)
+        out, at = self.start.ljust(512, b"\0"), 512
+        for i, (name, part) in enumerate(zip((b"MANI", b"ROOT", b"HIST", b"PAGE"), (self.mani, root(), self.hist, pages))):
+            struct.pack_into("<4sIQQ", out, 64 + 24 * i, name, 0, at, len(part))
+            out += part
+            at += len(part)
+        struct.pack_into("<Q", out, 48, len(out))
+        return repair_sidecar_sections(out)
+
+
+def repair_sidecar(buf: bytearray) -> bytes:
+    """All checksums of a sidecar with one file, from the pages up to the header."""
+    for _, at, off, size in sidecar_pages(buf):
+        struct.pack_into("<I", buf, at, crc32(bytes(buf[off : off + size])))
+    return repair_sidecar_sections(buf)
+
+
+def repair_sidecar_sections(buf: bytearray) -> bytes:
+    for i in range(4):
+        off, size = struct.unpack_from("<QQ", buf, 64 + 24 * i + 8)
+        struct.pack_into("<I", buf, 64 + 24 * i + 4, crc32(bytes(buf[off : off + size])))
+    struct.pack_into("<I", buf, 508, crc32(bytes(buf[:508])))
+    return bytes(buf)
 
 
 def encode_leb128(v: int) -> bytes:
@@ -896,6 +973,321 @@ def main() -> int:
         bad_notes("n47_notes_rest_too_large", "aren't in a noted pixel", (rest, 1))
         near = [edge + 2 + k for k in range(256) if word[edge + 2 + k]]  # move a point between two buckets inside the box
         bad_notes("n48_notes_edges_disagree", "differently", (near[-1], word[near[-1]] - 1), (near[-1] - 1, word[near[-1] - 1] + 1))
+
+        # ---- 8. Sidecars .gpri (step 45) ----
+        # reader: what the browser reader does with a wrong one. "open": it refuses it. "use": it opens it, and refuses what it
+        # reads from the wrong page. "trusts": it can't see it from the pages that a question needs, and answers all the same.
+        # "repeats": it can't see it, either, and a histogram of all points is wrong then (docs/FORMAT.md 7.5).
+        def sidecar_of(path: pathlib.Path, *entries: int, histograms=lambda h: h) -> bytes:
+            plain = make_site.sidecar
+            make_site.sidecar = lambda parts, fp, count, size, manifest, hist: plain(parts, fp, count, size, manifest, histograms(hist), entries)
+            try:  # small pages: small vectors with many of them
+                return make_site.Dataset(str(BIN), path).sidecar
+            finally:
+                make_site.sidecar = plain
+
+        parents = {}  # sidecar -> the data that it belongs to, and for a .gpsm {a name in it: that file here}
+
+        def add_sidecar(name: str, path: pathlib.Path, *entries: int, **extra) -> bytes:
+            side = sidecar_of(path, *entries)
+            if "parent" in extra:
+                parents[side] = {k: extra[k] for k in ("parent", "names") if k in extra}
+            add(name, f"{name}.gpri", "sidecar", "ok", side, format="sidecar", **extra)
+            return side
+
+        untimed = add_sidecar("sidecar_untimed", OUT / "gpt2_untimed_65pts.gpt2", 2, 3, 64, count=65, files=1, pages=1, parent="gpt2_untimed_65pts.gpt2")
+        timed = add_sidecar("sidecar_timed", OUT / "gpt2_timed_wm.gpt2", 2, 3, 64, count=10, files=1, pages=1 + 4, parent="gpt2_timed_wm.gpt2")
+        dense = add_sidecar("sidecar_dense", OUT / "gpt2_pyr_131072.gpt2", 5, 4, 64, count=131072, files=1, pages=7 + 7, parent="gpt2_pyr_131072.gpt2")
+        add_sidecar("sidecar_empty", OUT / "gpt2_empty.gpt2", 2, 3, 64, count=0, files=1, pages=0, parent="gpt2_empty.gpt2")
+        levels = [struct.unpack_from("<I", p.read_bytes(), 376)[0] for p in (g2_es, g2_es2_local, g2_es3)]  # wm_bits
+        without = man_dir / "without.gpsm"  # its notes would be most of the sidecar
+        without.write_bytes(without_notes(man_roll))
+        named = format_ref.decode_manifest(without.read_bytes())
+        belong = {}
+        for e, golden in zip([*named["entries"], named["rollup"]], ("gpt2_segment_1", "gpt2_segment_2", "gpt2_segment_3", "gpt2_rollup_of_1_and_3")):
+            belong[e["filename"]] = f"{golden}.gpt2"
+            data = (man_dir / e["filename"]).read_bytes()
+            add(golden, f"{golden}.gpt2", "gpt2", "ok", data, format="gpt2", count=e["count"])
+        rolled = add_sidecar("sidecar_manifest", without, 1, 1, 64, count=23, files=4, pages=3 + sum(levels) + 1,
+                             parent="manifest_3seg_rollup_of_two.gpsm", names=belong)
+
+        # Eight superblocks and a time index of two chunks on each level. Few places: then the points take little room.
+        raw_l, pts_l, g2_l = tmp / "l.bin", tmp / "l.pts", OUT / "gpt2_two_chunks.gpt2"
+        raw_l.write_bytes(b"".join(struct.pack("<ddq", i % 8 * 10 + 5, i % 8 * 5 + 5, 1700000000 + i * 31 % 900) for i in range(30000)))
+        subprocess.run([str(BIN), "import", "--raw", "24", "-o", str(pts_l), str(raw_l)], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run([str(BIN), "build", "--time-step", "60", "-o", str(g2_l), str(pts_l)], check=True, stdout=subprocess.DEVNULL)
+        add("gpt2_two_chunks", g2_l.name, "gpt2", "ok", g2_l.read_bytes(), format="gpt2", count=30000, pidx_count=0)
+        long = add_sidecar("sidecar_long", g2_l, 3, 1, 64, count=30000, files=1, pages=3 + 4, parent=g2_l.name)
+        add_sidecar("sidecar_larger_pages", g2_l, 8, 1, 128, count=30000, files=1, pages=1 + 4, parent=g2_l.name)
+        other = bytearray(dense)  # the directory before the pyramid's index
+        at = struct.unpack_from("<Q", dense, 64 + 24 + 8)[0] + 8 + 16
+        (_, n_dir, dir_at), (_, n_tiles, tiles_at) = (struct.unpack_from("<IIQ", dense, at + 16 * k) for k in (0, 1))
+        size_dir, size_tiles = n_dir * (5 * 20 + 8), n_tiles * 4 * 32
+        assert tiles_at + size_tiles == dir_at and dir_at + size_dir == len(dense)
+        other[tiles_at:] = dense[dir_at:] + dense[tiles_at:dir_at]
+        struct.pack_into("<Q", other, at + 8, tiles_at)
+        struct.pack_into("<Q", other, at + 16 + 8, tiles_at + size_dir)
+        add("sidecar_other_order", "sidecar_other_order.gpri", "sidecar", "ok", repair_sidecar_sections(other), format="sidecar", count=131072,
+            files=1, pages=7 + 7, parent="gpt2_pyr_131072.gpt2")
+        # Points for 67 chunks: two pages on each level. The file itself would be too large for this folder.
+        raw_v, pts_v, g2_v = tmp / "v.bin", tmp / "v.pts", tmp / "v.gpt2"
+        raw_v.write_bytes(b"".join(struct.pack("<ddq", i % 8 * 10 + 5, i % 8 * 5 + 5, 1700000000 + i * 31 % 900) for i in range(1_900_000)))
+        subprocess.run([str(BIN), "import", "--raw", "24", "-o", str(pts_v), str(raw_v)], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run([str(BIN), "build", "--time-step", "60", "-o", str(g2_v), str(pts_v)], check=True, stdout=subprocess.DEVNULL)
+        add_sidecar("sidecar_two_pages_a_level", g2_v, 204, 128, 64, count=1_900_000, files=1, pages=3 + 2 + 2 * 4)
+
+        def bad_sidecar(vector: str, match: str, reader: str, side: bytes, *changes, repair=repair_sidecar, cut: int = 0) -> None:
+            """A sidecar with some bytes changed: each (offset, new bytes)."""
+            b, name = bytearray(side), f"sidecar_{vector}"
+            for off, new in changes:
+                assert b[off : off + len(new)] != new, name
+                b[off : off + len(new)] = new
+            wrong = repair(b) if repair else bytes(b)
+            add(name, f"{name}.gpri", "sidecar", "err", wrong[: len(wrong) - cut], error_match=match, reader=reader, **parents[side])
+
+        def flip(side: bytes, off: int) -> tuple:
+            return off, bytes([side[off] ^ 1])
+
+        root, hist, page = (struct.unpack_from("<Q", timed, 64 + 24 * i + 8)[0] for i in (1, 2, 3))
+        table = root + 8 + 16  # the record of the directory
+        bad_sidecar("n01_short", "shorter than 512", "open", timed, repair=None, cut=len(timed) - 511)
+        bad_sidecar("n02_magic", "magic", "open", timed, (7, b"2"))
+        bad_sidecar("n03_header_crc", "header CRC-32", "open", timed, flip(timed, 40), repair=None)
+        bad_sidecar("n04_version", "version", "open", timed, (8, struct.pack("<I", 2)))
+        bad_sidecar("n05_kind", "kind", "open", timed, (12, b"GPRJ"))
+        bad_sidecar("n06_reserved", "reserved", "open", timed, (400, b"\1"))
+        bad_sidecar("n07_reserved_count", "reserved", "open", timed, (60, b"\1"))
+        bad_sidecar("n08_five_sections", "sections", "open", timed, (56, struct.pack("<I", 5)))
+        bad_sidecar("n09_cut_off", "size", "use", timed, repair=None, cut=1)
+        bad_sidecar("n10_section_name", "isn't where", "open", timed, (64 + 24, b"ROOF"))
+        bad_sidecar("n11_section_gap", "isn't where", "open", timed, (64 + 48 + 8, struct.pack("<Q", hist + 1)))
+        bad_sidecar("n12_root_crc", "ROOT CRC-32", "open", timed, flip(timed, root + 100), repair=None)
+        bad_sidecar("n13_histogram_crc", "HIST CRC-32", "open", timed, flip(timed, hist + 20), repair=None)
+        bad_sidecar("n14_two_files", "number of files", "open", timed, (root, struct.pack("<I", 2)))
+        bad_sidecar("n15_root_reserved", "number of files", "open", timed, (root + 4, b"\1"))
+        bad_sidecar("n16_fingerprint", "another fingerprint", "open", timed, flip(timed, root + 8))
+        bad_sidecar("n17_file_header", ".gpt2 header CRC-32", "open", timed, flip(timed, root + 8 + 64 + 40))
+        bad_sidecar("n18_count", "count or data size", "open", timed, (32, struct.pack("<Q", 11)))
+        bad_sidecar("n19_no_room_in_pages", "leave a gap", "open", timed, (table, struct.pack("<II", 0, 0)), repair=repair_sidecar_sections)
+        bad_sidecar("n20_table_outside", "leave a gap", "open", timed, (table + 8, struct.pack("<Q", len(timed) - 8)), repair=repair_sidecar_sections)
+        pages = sidecar_pages(timed)
+        bad_sidecar("n21_page_crc", "page 0 CRC-32", "use", timed, flip(timed, pages[0][2]), repair=repair_sidecar_sections)
+        bad_sidecar("n22_not_filled_up", "filled up with zeros", "trusts", timed, (pages[0][2] + 8, b"\1"))
+        bad_sidecar("n23_first_entry", "starts with", "use", timed, flip(timed, pages[0][1] + 4))
+        bad_sidecar("n24_another_index", "aren't the file's", "use", timed, flip(timed, pages[0][2] + pages[0][3] - 8))
+        bad_sidecar("n25_histogram_total", "doesn't have all points", "open", timed, (hist, struct.pack("<Q", struct.unpack_from("<Q", timed, hist)[0] + 1)))
+        wrong = sidecar_of(OUT / "gpt2_timed_wm.gpt2", 2, 3, 64, histograms=lambda h: h[:-8])
+        parents[wrong] = parents[timed]
+        bad_sidecar("n26_histogram_size", "have 3576 bytes", "open", wrong, repair=None)
+        page_size, whole_size = struct.unpack_from("<Q", dense, 64 + 72 + 16)[0], struct.unpack_from("<Q", dense, 48)[0]
+        longer = dense + bytes(8)
+        parents[longer] = parents[dense]
+        bad_sidecar("n27_more_than_pages", "don't fill PAGE", "open", longer, (64 + 72 + 16, struct.pack("<Q", page_size + 8)),
+                    (48, struct.pack("<Q", whole_size + 8)))
+        tiles = [p for p in sidecar_pages(dense) if p[0] == 1]
+        bad_sidecar("n28_tile_elsewhere", "aren't the file's", "use", dense, flip(dense, tiles[1][2] + 15))
+        pages = sidecar_pages(long)
+        times = [p for p in pages if p[0] == 2]
+        bad_sidecar("n29_ones_before", "time index page 1 starts", "open", long, flip(long, times[1][1] + 4))
+        bad_sidecar("n30_block_ends", "doesn't go on", "use", long, flip(long, pages[1][2] + 3 * 8))
+        bad_sidecar("n31_manifest_crc", "MANI CRC-32", "open", rolled, flip(rolled, 600), repair=None)
+        wrong = sidecar_of(OUT / "gpt2_untimed_65pts.gpt2", 2, 3, 64, histograms=lambda h: struct.pack("<Q", 65).ljust(512, b"\0") * 7)
+        parents[wrong] = parents[untimed]
+        bad_sidecar("n32_times_without_times", "points without times", "open", wrong, repair=None)
+        wrong = sidecar_of(g2_l, 3, 1, 1)
+        parents[wrong] = parents[long]
+        bad_sidecar("n33_one_chunk_in_a_page", "pages of 1 chunks", "open", wrong, repair=None)
+        root = struct.unpack_from("<Q", untimed, 64 + 24 + 8)[0]
+        bad_sidecar("n34_empty_table_elsewhere", "without pages", "open", untimed, (root + 8 + 32 + 8, struct.pack("<Q", 512)))
+        bad_sidecar("n35_ones_dont_add_up", "aren't the file's", "use", long, flip(long, times[0][2] + 4 * 64))
+        counts = struct.unpack_from("<448Q", timed, hist)
+
+        def moved(to: int, first: int) -> tuple:
+            """One point in bin 0 of the histogram that begins with number `first` goes to bin `to`."""
+            return tuple((hist + 8 * (first + i), struct.pack("<Q", counts[first + i] + d)) for i, d in ((0, -1), (to, 1)))
+
+        assert counts[0] > 1 and not any(counts[20:64]) and counts[1]
+        bad_sidecar("n36_histogram_too_late", "outside the data's time", "repeats", timed, *moved(63, 0))
+        bad_sidecar("n37_histograms_disagree", "disagrees with the one of 64", "repeats", timed, *moved(1, 64))
+        same_size = sidecar_of(OUT / "gpt2_pyr_131072.gpt2", 14, 9, 64)  # three pages of 288 bytes for each table
+        parents[same_size] = parents[dense]
+        at = struct.unpack_from("<Q", same_size, 64 + 24 + 8)[0] + 8 + 16
+        bad_sidecar("n38_tables_overlap", "overlap or leave a gap", "open", same_size, (at + 8, bytes(same_size[at + 16 + 8 : at + 16 + 16])),
+                    repair=repair_sidecar_sections)
+        b, at = bytearray(untimed), root + 8 + 64 + 512 + 12  # one page more: its record comes after the only one there is
+        b[at:at] = bytes(12)
+        struct.pack_into("<IIQ", b, root + 8 + 16 + 32, 64, 1, len(b))
+        b += bytes(6 * 64)
+        directory_at = struct.unpack_from("<Q", b, root + 8 + 16 + 8)[0] + 12
+        for off, value in ((48, len(b)), (64 + 24 + 16, at + 12 - root), (64 + 48 + 8, at + 12), (64 + 72 + 8, at + 12),
+                           (64 + 72 + 16, len(b) - at - 12), (root + 8 + 16 + 8, directory_at)):
+            struct.pack_into("<Q", b, off, value)
+        parents[bytes(b)] = parents[untimed]
+        bad_sidecar("n39_time_index_of_no_times", "time index has 1 pages", "open", bytes(b))
+        bad_sidecar("n40_blob_one_byte_further", "aren't the file's", "use", dense, flip(dense, tiles[1][2] + 8))
+        last = pages[2][2] + 8  # the second entry of the directory's last page: the last superblock's first key
+        bad_sidecar("n41_key_too_large", "aren't the file's", "use", long, (last, b"\xff" * 8))
+
+        def file_header(side: bytes, i: int) -> int:
+            """Where the header of file i lies."""
+            at = struct.unpack_from("<Q", side, 64 + 24 + 8)[0]
+            at += 8 + 64 * struct.unpack_from("<I", side, at)[0]
+            for _ in range(i):
+                at += 512 + 192 * (struct.unpack_from("<I", side, at + 20)[0] & 1)
+            return at
+
+        def bad_file_header(vector: str, match: str, side: bytes, i: int, off: int, new: bytes) -> None:
+            """A sidecar whose copy of file i's header, or of its time index's, isn't as FORMAT.md 4 says, but has the right checksums."""
+            at = file_header(side, i)
+
+            def repair(b: bytearray) -> bytes:
+                struct.pack_into("<I", b, at + 16, 0)
+                struct.pack_into("<I", b, at + 16, crc32(bytes(b[at : at + 512])))
+                return repair_sidecar_sections(b)
+
+            bad_sidecar(vector, match, "open", side, (at + off, new), repair=repair)
+
+        bad_file_header("n42_header_reserved", "reserved bytes in .gpt2 header", timed, 0, 400, b"\1")
+        bad_file_header("n43_time_header_reserved", "reserved bytes in WM header", timed, 0, 512 + 60, b"\1")
+        bad_file_header("n44_last_bucket", "max_bucket", timed, 0, 512 + 48, bytes([timed[file_header(timed, 0) + 512 + 48] - 1]))
+        bad_sidecar("n45_manifest_data_size", "data size isn't the files'", "open", rolled, (40, struct.pack("<Q", struct.unpack_from("<Q", rolled, 40)[0] + 1)),
+                    repair=repair_sidecar_sections)
+        bad_sidecar("n46_manifest_count", "isn't the manifest's", "open", rolled, (32, struct.pack("<Q", 24)), repair=repair_sidecar_sections)
+        first_time = struct.unpack_from("<q", rolled, file_header(rolled, 0) + 396)[0]
+        bad_file_header("n47_segment_begins_later", "other times than the manifest", rolled, 0, 396, struct.pack("<q", first_time + 60))
+
+        # One for each rule that no example above breaks alone. These have the right size and checksums everywhere.
+        def header_crc(b: bytearray) -> bytes:
+            struct.pack_into("<I", b, 508, crc32(bytes(b[:508])))
+            return bytes(b)
+
+        def sections(*of: tuple) -> bytes:
+            return b"".join(struct.pack("<4sIQQ", name, 0, off, size) for name, (off, size) in zip((b"MANI", b"ROOT", b"HIST", b"PAGE"), of))
+
+        bad_sidecar("n48_sections_wrap_below_the_first", "size mismatch", "open", timed, (48, struct.pack("<Q", 100)),
+                    (64, sections((512, 2**64 - 412), (100, 0), (100, 0), (100, 0))), repair=header_crc)
+        bad_sidecar("n49_sections_wrap_around", "isn't where", "open", timed, (64, sections((512, 0), (512, 2**64 - 12), (500, 0), (500, len(timed) - 500))),
+                    repair=header_crc)
+        longer = timed + bytes(8)
+        parents[longer] = parents[timed]
+        bad_sidecar("n50_more_than_its_sections", "don't fill the file", "open", longer, (48, struct.pack("<Q", len(longer))), repair=header_crc)
+
+        def wrong_sidecar(vector: str, match: str, reader: str, side: bytes, change) -> None:
+            p, name = Pieces(side), f"sidecar_{vector}"
+            assert bytes(p) == side, name
+            change(p, *p.files[0].tables)
+            add(name, f"{name}.gpri", "sidecar", "err", bytes(p), error_match=match, reader=reader, **parents[side])
+
+        def put(page: bytearray, form: str, off: int, *values: int) -> None:
+            assert struct.unpack_from(form, page, off) != values
+            struct.pack_into(form, page, off, *values)
+
+        def without_pages(p: Pieces) -> None:
+            p.hist = b""
+            for t in (t for f in p.files for t in f.tables):
+                t.per_page, t.off, t.pages, t.starts = 0, 0, [], []
+
+        def no_pages(t) -> None:
+            t.per_page, t.off, t.pages, t.starts = 0, 0, [], []
+
+        def one_less(t) -> None:
+            t.pages.pop(), t.starts.pop()
+
+        def one_more(t, times: int = 1) -> None:
+            t.pages += t.pages[-1:] * times
+            t.starts += t.starts[-1:] * times
+
+        def swap(of: list, a: int, b: int) -> None:
+            assert of[a] != of[b]
+            of[a], of[b] = of[b], of[a]
+
+        def histogram(p: Pieces, *changes: tuple) -> None:
+            for i, by in changes:
+                struct.pack_into("<Q", p.hist, 8 * i, struct.unpack_from("<Q", p.hist, 8 * i)[0] + by)
+
+        def n51(p, directory, tiles, times):  # 20 times this and 8 are 12 in 32 bits
+            directory.per_page, directory.pages = 214748365, [bytearray(12)]
+        wrong_sidecar("n51_page_size_wraps_around", "leave a gap", "open", timed, n51)
+        empty = (OUT / "sidecar_empty.gpri").read_bytes()
+        parents[empty] = {"parent": "gpt2_empty.gpt2"}
+        wrong_sidecar("n52_room_for_entries_but_no_pages", "directory has 0 pages of 2", "open", empty, lambda p, directory, *_: setattr(directory, "per_page", 2))
+        wrong_sidecar("n53_no_place_but_an_offset", "time index without pages", "open", untimed, lambda p, d, t, times: setattr(times, "off", 512))
+        wrong_sidecar("n54_root_ends_in_a_file_header", "number of files", "open", empty, lambda p, *_: setattr(p, "cut", lambda root: root[:-12]))
+
+        def n55(p, *_):
+            without_pages(p)
+            p.cut = lambda root: root[:8]
+        wrong_sidecar("n55_root_without_its_files", "number of files", "open", rolled, n55)
+
+        def n56(p, *_):
+            without_pages(p)
+            p.cut = lambda root: root[: 8 + 4 * 64 + len(p.files[0].heads)]
+        wrong_sidecar("n56_root_with_one_header_of_four", "number of files", "open", rolled, n56)
+        wrong_sidecar("n57_one_page_not_in_the_root", "root ends too early", "open", untimed, lambda p, *_: setattr(p, "cut", lambda root: root[:-12]))
+        wrong_sidecar("n58_more_in_the_root", "trailing bytes", "open", untimed, lambda p, *_: setattr(p, "cut", lambda root: root + bytes(12)))
+
+        def n59(p, directory, tiles, times):
+            tiles.like, tiles.pages, tiles.starts = directory, directory.pages, [0, *tiles.starts[1:]]
+        wrong_sidecar("n59_two_tables_in_one_place", "overlap or leave a gap", "open", same_size, n59)
+        wrong_sidecar("n60_histogram_wraps_around", "of 64 bins doesn't have all points", "open", timed, lambda p, *_: histogram(p, (0, 2**63), (1, 2**63)))
+        for number, bins, first in ((61, 64, 0), (62, 128, 64), (63, 256, 192)):
+            wrong_sidecar(f"n{number}_a_point_missing_in_{bins}_bins", f"of {bins} bins doesn't have all points", "open", timed,
+                          lambda p, *_, first=first: histogram(p, (first, -1)))
+        wrong_sidecar("n64_directory_page_missing", "directory has 2 pages", "open", long, lambda p, directory, *_: one_less(directory))
+        wrong_sidecar("n65_pyramid_page_missing", "pyramid index has 6 pages", "open", dense, lambda p, d, tiles, _: one_less(tiles))
+        wrong_sidecar("n66_no_directory", "directory has 0 pages", "open", untimed, lambda p, directory, *_: no_pages(directory))
+        wrong_sidecar("n67_no_pyramid_index", "pyramid index has 0 pages", "open", dense, lambda p, d, tiles, _: no_pages(tiles))
+        wrong_sidecar("n68_directory_starts_descend", "directory page 1 starts", "open", long, lambda p, directory, *_: swap(directory.starts, 1, 2))
+        wrong_sidecar("n69_pyramid_starts_later", "pyramid index page 0 starts", "open", dense, lambda p, d, tiles, _: tiles.starts.__setitem__(0, 1))
+        wrong_sidecar("n70_pyramid_starts_descend", "pyramid index page 1 starts", "open", dense, lambda p, d, tiles, _: swap(tiles.starts, 1, 2))
+        # A page of `long`'s directory: three first keys, four offsets, three checksums. Its blocks have 1,114 to 1,153 bytes, the last one 231.
+        offs = struct.unpack_from("<9Q", g2_l.read_bytes(), struct.unpack_from("<Q", g2_l.read_bytes(), 312)[0] + 8 * 8)
+        wrong_sidecar("n71_first_block_begins_later", "aren't the file's", "use", long, lambda p, directory, *_: put(directory.pages[0], "<Q", 24, 520))
+        wrong_sidecar("n72_last_block_ends_later", "aren't the file's", "use", long, lambda p, directory, *_: put(directory.pages[2], "<Q", 24 + 16, offs[8] + 8))
+        wrong_sidecar("n73_block_too_short", "aren't the file's", "use", long, lambda p, directory, *_: put(directory.pages[1], "<Q", 24 + 8, offs[3] + 8))
+        wrong_sidecar("n74_block_ends_before_it_begins", "aren't the file's", "use", long, lambda p, directory, *_: put(directory.pages[1], "<Q", 24 + 8, offs[5] + 8))
+
+        def n75(p, directory, *_):
+            a, b = struct.unpack_from("<2Q", directory.pages[1], 8)
+            put(directory.pages[1], "<2Q", 8, b, a)
+        wrong_sidecar("n75_first_keys_descend", "aren't the file's", "use", long, n75)
+        wrong_sidecar("n76_pyramid_page_starts_earlier", "pyramid index page 1 starts", "use", dense, lambda p, d, tiles, _: tiles.starts.__setitem__(1, tiles.starts[1] - 1))
+        wrong_sidecar("n77_tile_of_the_next_page", "aren't the file's", "use", dense, lambda p, d, tiles, _: put(tiles.pages[0], "<Q", 3 * 32, tiles.starts[1]))
+        wrong_sidecar("n78_first_blob_too_short", "aren't the file's", "use", dense, lambda p, d, tiles, _: put(tiles.pages[0], "<I", 24, 8))
+        wrong_sidecar("n79_times_without_an_index", "time index has 0 pages", "open", timed, lambda p, d, t, times: no_pages(times))
+        wrong_sidecar("n80_a_page_too_many_for_its_levels", "time index has 5 pages", "open", timed, lambda p, d, t, times: one_more(times))
+        wrong_sidecar("n81_twice_the_pages", "time index has 8 pages", "open", timed, lambda p, d, t, times: one_more(times, 4))
+
+        def n82(p, d, t, times):  # the second chunk has 1,328 bits
+            for page in times.pages:
+                first, second = struct.unpack_from("<2H", page, 4 * 64)
+                if first + second >= 1400 + 700:
+                    return put(page, "<2H", 4 * 64, first + second - 1400, 1400)
+            raise AssertionError("no level has enough 1-bits")
+        wrong_sidecar("n82_more_ones_than_bits", "aren't the file's", "use", long, n82)
+        wrong_sidecar("n83_second_half_of_the_fingerprint", "another fingerprint", "open", timed, lambda p, *_: put(p.files[0].fp, "<Q", 8, 1))
+        wrong_sidecar("n84_count_without_times", "count or data size", "open", untimed, lambda p, *_: put(p.start, "<Q", 32, 66))
+        third = struct.unpack_from("<Q", dense, tiles[0][2] + 2 * 32 + 8)[0]  # where the pixels of zoom 2 begin; behind them come those of zoom 1
+        wrong_sidecar("n85_blobs_overlap", "aren't the file's", "use", dense, lambda p, d, tiles, _: put(tiles.pages[0], "<Q", 2 * 32 + 8, third + 1))
+
+        # The same as seeds for tests/fuzz/fuzz_sidecar.c, each with its files.
+        seeds = ROOT / "tests" / "fuzz" / "corpus" / "sidecar"
+        seeds.mkdir(parents=True, exist_ok=True)
+
+        def seed(name: str, side: bytes, *files: pathlib.Path, plain: int = 0) -> None:
+            data = [side, *(f.read_bytes() for f in files)]
+            sizes = [len(d) for d in data] + [0] * (4 - len(data))
+            (seeds / f"seed_{name}.bin").write_bytes(struct.pack("<4IQB7x", *sizes, len(name), plain) + b"".join(data))
+
+        for c in cases:
+            if c["kind"] == "sidecar" and "parent" in c and "names" not in c and c.get("reader") in (None, "use"):
+                seed(c["name"].removeprefix("sidecar_"), (OUT / c["file"]).read_bytes(), OUT / c["parent"])
+                if c["name"] in ("sidecar_timed", "sidecar_dense"):
+                    seed(c["name"].removeprefix("sidecar_") + "_plain", b"", OUT / c["parent"], plain=1)
+        two = man_dir / "two.gpsm"  # two segments and their rollup
+        two.write_bytes(roll_bytes)
+        named = format_ref.decode_manifest(roll_bytes)
+        seed("manifest", sidecar_of(two, 1, 1, 64), *(man_dir / e["filename"] for e in [*named["entries"], named["rollup"]]))
 
     (OUT / "manifest.json").write_text(json.dumps({"cases": cases}, indent=2) + "\n", encoding="utf-8")
     print(f"gen_golden_format: wrote {len(cases)} vectors to {OUT}")

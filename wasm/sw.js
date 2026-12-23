@@ -1,13 +1,15 @@
 /* sw.js: multi-tab-safe Service Worker bridging same-origin /api/*, /tiles/*, /healthz,
- * /metrics from the unmodified www/ map UI (served at origin root /) to each tab's
- * dedicated gpstiles WASM Worker (step 36). */
+ * /metrics from the www/ map UI to each tab's dedicated gpstiles WASM Worker (step 36). The
+ * page may lie in any folder of a web server (step 45): of a client that it controls, a service
+ * worker gets all requests, whatever their paths are. */
 "use strict";
+
+const FOLDER = new URL("./", self.location).pathname;
 
 // Per-tab worker port table so multiple open tabs on the same origin never clobber each other.
 const tabPorts = new Map();     // tabId -> { port, pending: Map<id, {resolve,reject}>, shellClientId }
 const clientToTab = new Map();  // clientId (parent shell OR child map.html iframe) -> tabId
 const needPortLocks = new Map(); // key ("all" or tabId) -> Promise
-let latestTabId = null;
 let nextReqId = 1;
 
 function rejectPending(entry, reason) {
@@ -24,10 +26,6 @@ function detachTab(tabId, reason) {
   tabPorts.delete(tabId);
   rejectPending(entry, reason);
   try { entry.port.close(); } catch {}
-  if (latestTabId === tabId) {
-    const keys = [...tabPorts.keys()];
-    latestTabId = keys.length ? keys[keys.length - 1] : null;
-  }
 }
 
 function attachPort(tabId, shellClientId, port) {
@@ -38,12 +36,15 @@ function attachPort(tabId, shellClientId, port) {
   }
   const entry = { port, pending: new Map(), shellClientId: shellClientId || null };
   tabPorts.set(tabId, entry);
-  latestTabId = tabId;
   if (shellClientId) clientToTab.set(shellClientId, tabId);
   port.onmessage = (ev) => {
     const msg = ev.data || {};
     const p = entry.pending.get(msg.id);
     if (!p) return;
+    if (msg.busy) {
+      p.wait(); // it is still reading from the server that has the data
+      return;
+    }
     entry.pending.delete(msg.id);
     p.resolve(msg);
   };
@@ -96,27 +97,21 @@ self.addEventListener("message", (ev) => {
   }
 });
 
-async function resolveTabIdForClient(clientId) {
-  if (clientId && clientToTab.has(clientId)) return clientToTab.get(clientId);
-  if (clientId && self.clients && typeof self.clients.get === "function") {
-    try {
-      const cl = await self.clients.get(clientId);
-      if (cl && cl.url) {
-        const u = new URL(cl.url);
-        const tab = u.searchParams.get("tab");
-        if (tab) {
-          clientToTab.set(clientId, tab);
-          return tab;
-        }
-      }
-    } catch {}
-  }
-  // Never cross-route an unknown client to another tab when multiple tabs are attached.
-  return tabPorts.size === 1 ? latestTabId : null;
+// The tab that a page is in: "" if it is a page of ours, but hasn't said its tab since this service worker started, null if it is
+// another one. Where this folder is all of a web site, that may have pages of its own, and its own /api/... and /tiles/...
+async function tabOfClient(clientId) {
+  if (clientToTab.has(clientId)) return clientToTab.get(clientId);
+  const client = clientId ? await self.clients.get(clientId).catch(() => null) : null;
+  if (!client) return null;
+  const { pathname, searchParams } = new URL(client.url);
+  const page = pathname.startsWith(FOLDER) ? pathname.slice(FOLDER.length).replace(/\.html$/, "") : null; // some hosts take the ".html" off
+  if (!["", "index", "map"].includes(page)) return null;
+  const tab = page === "map" && searchParams.get("tab") || "";
+  if (tab) clientToTab.set(clientId, tab);
+  return tab;
 }
 
-async function ensureTabEntry(clientId) {
-  let tabId = await resolveTabIdForClient(clientId);
+async function ensureTabEntry(clientId, tabId) {
   if (tabId && tabPorts.has(tabId)) {
     return { tabId, entry: tabPorts.get(tabId) };
   }
@@ -131,7 +126,7 @@ async function ensureTabEntry(clientId) {
       }
       const deadline = Date.now() + 3000;
       while (Date.now() < deadline) {
-        const resolved = (clientId && clientToTab.get(clientId)) || tabId || (tabPorts.size === 1 ? latestTabId : null);
+        const resolved = tabId || clientToTab.get(clientId);
         if (resolved && tabPorts.has(resolved)) return;
         await new Promise((r) => setTimeout(r, 25));
       }
@@ -141,26 +136,30 @@ async function ensureTabEntry(clientId) {
     needPortLocks.set(lockKey, p);
   }
   await needPortLocks.get(lockKey);
-  tabId = await resolveTabIdForClient(clientId);
+  tabId = tabId || clientToTab.get(clientId);
   if (tabId && tabPorts.has(tabId)) {
     return { tabId, entry: tabPorts.get(tabId) };
   }
   return null;
 }
 
-function shouldIntercept(url) {
-  if (url.origin !== self.location.origin) return false;
-  const p = url.pathname;
-  return (
-    p === "/api/datasets" ||
-    p.startsWith("/api/datasets/") ||
-    p.startsWith("/tiles/") ||
-    p === "/healthz" ||
-    p === "/metrics"
-  );
+// What a request asks the reader for: {pathname, search}, as the native server knows them, or null. The map asks for these paths
+// wherever this folder is, also if that has such a path itself. Links in the map lead to LINK (wasm/index.html), or else no service
+// worker would get the click, or another one, and nobody would know the tab: that is said there, too.
+const API = /^\/(?:api\/datasets(?:\/[\w-]+(?:\/[\w.-]+)?)?|tiles\/[^/]+\/[^/]+\/[^/]+\/[^/]+|healthz|metrics)$/;
+const LINK = `${FOLDER}gpstiles-answer`;
+const OWN = /^(?:leaflet\/)?[\w.-]+\.(?:js|css|html|json|wasm)$/; // the files of the pages, in this folder
+function questionOf(url) {
+  if (url.origin !== self.location.origin) return null;
+  const tab = url.pathname === LINK && url.searchParams.get("tab"), { pathname, search } = tab ? new URL(url.searchParams.get("to"), url.origin) : url;
+  if (!tab && pathname.startsWith(FOLDER) && OWN.test(pathname.slice(FOLDER.length))) return null;
+  return API.test(pathname) ? { pathname, search, tab } : null;
 }
 
-async function handleApiFetch(request, clientId) {
+async function handleApiFetch(request, clientId, { pathname, search, tab }) {
+  const url = new URL(request.url);
+  tab = tab || await tabOfClient(clientId);
+  if (tab === null) return fetch(request);
   const method = request.method.toUpperCase();
   if (method !== "GET" && method !== "HEAD") {
     return new Response("405 method not allowed\n", {
@@ -173,7 +172,7 @@ async function handleApiFetch(request, clientId) {
       },
     });
   }
-  const target = await ensureTabEntry(clientId);
+  const target = await ensureTabEntry(clientId, tab);
   if (!target) {
     return new Response("503 wasm engine not attached\n", {
       status: 503,
@@ -185,17 +184,22 @@ async function handleApiFetch(request, clientId) {
     });
   }
   const { tabId, entry } = target;
-  const url = new URL(request.url);
   const id = nextReqId++;
   const inm = request.headers.get("If-None-Match") || "";
   const respMsg = await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      entry.pending.delete(id);
-      // Clear dead port so subsequent fetches immediately trigger need-port recovery.
-      if (tabPorts.get(tabId) === entry) detachTab(tabId, "worker timeout");
-      reject(new Error("worker timeout"));
-    }, 30000);
+    let timer = 0;
+    const wait = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        entry.pending.delete(id);
+        // Clear dead port so subsequent fetches immediately trigger need-port recovery.
+        if (tabPorts.get(tabId) === entry) detachTab(tabId, "worker timeout");
+        reject(new Error("worker timeout"));
+      }, 30000);
+    };
+    wait();
     entry.pending.set(id, {
+      wait,
       resolve: (m) => { clearTimeout(timer); resolve(m); },
       reject: (e) => { clearTimeout(timer); reject(e); },
     });
@@ -204,11 +208,12 @@ async function handleApiFetch(request, clientId) {
         type: "http",
         id,
         method,
-        pathname: url.pathname,
-        search: url.search,
+        pathname,
+        search,
         scheme: url.protocol.replace(":", ""),
         host: url.host,
         ifNoneMatch: inm,
+        ask: request.headers.get("X-Ask") || "", // the page's number for it, to stop it
       });
     } catch (err) {
       clearTimeout(timer);
@@ -237,13 +242,14 @@ async function handleApiFetch(request, clientId) {
 self.addEventListener("fetch", (ev) => {
   const url = new URL(ev.request.url);
   // Associate child map.html iframe's resultingClientId with its parent shell's tabId.
-  if (url.origin === self.location.origin && url.pathname === "/map.html") {
+  if (url.origin === self.location.origin && url.pathname === `${FOLDER}map.html`) {
     const tab = url.searchParams.get("tab");
     if (tab && ev.resultingClientId) {
       clientToTab.set(ev.resultingClientId, tab);
     }
     return;
   }
-  if (!shouldIntercept(url)) return;
-  ev.respondWith(handleApiFetch(ev.request, ev.clientId));
+  // The worker that reads the data asks for parts of files, and whoever uploaded them may call a folder "tiles".
+  const question = ev.request.headers.has("Range") ? null : questionOf(url);
+  if (question) ev.respondWith(handleApiFetch(ev.request, ev.clientId, question));
 });

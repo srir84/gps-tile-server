@@ -96,6 +96,9 @@ int area_box_rows(const struct tilefile *tf, const struct area_box *box, size_t 
                   size_t *n_out);
 int area_histogram_checked(const struct tilefile *tf, const struct area_box *box, uint32_t req_bins,
                            struct area_histogram *out, struct area_stats *stats);
+#ifdef GPSTILES_WASM
+int area_histogram_bins(const struct tilefile *tf, uint32_t req_bins, struct area_histogram *out); /* its bins without counts */
+#endif
 
 /* A timed file on its time grid: where the grid starts, and the grid buckets of the file's own bucket 0 (`base`), of its
  * first point (`lo`) and of its last (`hi`). A file without an epoch slot is its own grid: base = lo = 0. */

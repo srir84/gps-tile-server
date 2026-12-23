@@ -1158,6 +1158,952 @@
       "kind": "manifest",
       "expect": "err",
       "error_match": "differently"
+    },
+    {
+      "name": "sidecar_untimed",
+      "file": "sidecar_untimed.gpri",
+      "kind": "sidecar",
+      "expect": "ok",
+      "format": "sidecar",
+      "count": 65,
+      "files": 1,
+      "pages": 1,
+      "parent": "gpt2_untimed_65pts.gpt2"
+    },
+    {
+      "name": "sidecar_timed",
+      "file": "sidecar_timed.gpri",
+      "kind": "sidecar",
+      "expect": "ok",
+      "format": "sidecar",
+      "count": 10,
+      "files": 1,
+      "pages": 5,
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_dense",
+      "file": "sidecar_dense.gpri",
+      "kind": "sidecar",
+      "expect": "ok",
+      "format": "sidecar",
+      "count": 131072,
+      "files": 1,
+      "pages": 14,
+      "parent": "gpt2_pyr_131072.gpt2"
+    },
+    {
+      "name": "sidecar_empty",
+      "file": "sidecar_empty.gpri",
+      "kind": "sidecar",
+      "expect": "ok",
+      "format": "sidecar",
+      "count": 0,
+      "files": 1,
+      "pages": 0,
+      "parent": "gpt2_empty.gpt2"
+    },
+    {
+      "name": "gpt2_segment_1",
+      "file": "gpt2_segment_1.gpt2",
+      "kind": "gpt2",
+      "expect": "ok",
+      "format": "gpt2",
+      "count": 10
+    },
+    {
+      "name": "gpt2_segment_2",
+      "file": "gpt2_segment_2.gpt2",
+      "kind": "gpt2",
+      "expect": "ok",
+      "format": "gpt2",
+      "count": 8
+    },
+    {
+      "name": "gpt2_segment_3",
+      "file": "gpt2_segment_3.gpt2",
+      "kind": "gpt2",
+      "expect": "ok",
+      "format": "gpt2",
+      "count": 5
+    },
+    {
+      "name": "gpt2_rollup_of_1_and_3",
+      "file": "gpt2_rollup_of_1_and_3.gpt2",
+      "kind": "gpt2",
+      "expect": "ok",
+      "format": "gpt2",
+      "count": 15
+    },
+    {
+      "name": "sidecar_manifest",
+      "file": "sidecar_manifest.gpri",
+      "kind": "sidecar",
+      "expect": "ok",
+      "format": "sidecar",
+      "count": 23,
+      "files": 4,
+      "pages": 14,
+      "parent": "manifest_3seg_rollup_of_two.gpsm",
+      "names": {
+        "roll.s0.b0e7726eea23487c.gpt2": "gpt2_segment_1.gpt2",
+        "roll.s1.f9875160ddbda927.gpt2": "gpt2_segment_2.gpt2",
+        "roll.s2.8f17da1f57fa9214.gpt2": "gpt2_segment_3.gpt2",
+        "roll.rollup.5b6a7ebc066bc924.gpt2": "gpt2_rollup_of_1_and_3.gpt2"
+      }
+    },
+    {
+      "name": "gpt2_two_chunks",
+      "file": "gpt2_two_chunks.gpt2",
+      "kind": "gpt2",
+      "expect": "ok",
+      "format": "gpt2",
+      "count": 30000,
+      "pidx_count": 0
+    },
+    {
+      "name": "sidecar_long",
+      "file": "sidecar_long.gpri",
+      "kind": "sidecar",
+      "expect": "ok",
+      "format": "sidecar",
+      "count": 30000,
+      "files": 1,
+      "pages": 7,
+      "parent": "gpt2_two_chunks.gpt2"
+    },
+    {
+      "name": "sidecar_larger_pages",
+      "file": "sidecar_larger_pages.gpri",
+      "kind": "sidecar",
+      "expect": "ok",
+      "format": "sidecar",
+      "count": 30000,
+      "files": 1,
+      "pages": 5,
+      "parent": "gpt2_two_chunks.gpt2"
+    },
+    {
+      "name": "sidecar_other_order",
+      "file": "sidecar_other_order.gpri",
+      "kind": "sidecar",
+      "expect": "ok",
+      "format": "sidecar",
+      "count": 131072,
+      "files": 1,
+      "pages": 14,
+      "parent": "gpt2_pyr_131072.gpt2"
+    },
+    {
+      "name": "sidecar_two_pages_a_level",
+      "file": "sidecar_two_pages_a_level.gpri",
+      "kind": "sidecar",
+      "expect": "ok",
+      "format": "sidecar",
+      "count": 1900000,
+      "files": 1,
+      "pages": 13
+    },
+    {
+      "name": "sidecar_n01_short",
+      "file": "sidecar_n01_short.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "shorter than 512",
+      "reader": "open",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n02_magic",
+      "file": "sidecar_n02_magic.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "magic",
+      "reader": "open",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n03_header_crc",
+      "file": "sidecar_n03_header_crc.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "header CRC-32",
+      "reader": "open",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n04_version",
+      "file": "sidecar_n04_version.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "version",
+      "reader": "open",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n05_kind",
+      "file": "sidecar_n05_kind.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "kind",
+      "reader": "open",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n06_reserved",
+      "file": "sidecar_n06_reserved.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "reserved",
+      "reader": "open",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n07_reserved_count",
+      "file": "sidecar_n07_reserved_count.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "reserved",
+      "reader": "open",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n08_five_sections",
+      "file": "sidecar_n08_five_sections.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "sections",
+      "reader": "open",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n09_cut_off",
+      "file": "sidecar_n09_cut_off.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "size",
+      "reader": "use",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n10_section_name",
+      "file": "sidecar_n10_section_name.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "isn't where",
+      "reader": "open",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n11_section_gap",
+      "file": "sidecar_n11_section_gap.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "isn't where",
+      "reader": "open",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n12_root_crc",
+      "file": "sidecar_n12_root_crc.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "ROOT CRC-32",
+      "reader": "open",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n13_histogram_crc",
+      "file": "sidecar_n13_histogram_crc.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "HIST CRC-32",
+      "reader": "open",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n14_two_files",
+      "file": "sidecar_n14_two_files.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "number of files",
+      "reader": "open",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n15_root_reserved",
+      "file": "sidecar_n15_root_reserved.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "number of files",
+      "reader": "open",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n16_fingerprint",
+      "file": "sidecar_n16_fingerprint.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "another fingerprint",
+      "reader": "open",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n17_file_header",
+      "file": "sidecar_n17_file_header.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": ".gpt2 header CRC-32",
+      "reader": "open",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n18_count",
+      "file": "sidecar_n18_count.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "count or data size",
+      "reader": "open",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n19_no_room_in_pages",
+      "file": "sidecar_n19_no_room_in_pages.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "leave a gap",
+      "reader": "open",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n20_table_outside",
+      "file": "sidecar_n20_table_outside.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "leave a gap",
+      "reader": "open",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n21_page_crc",
+      "file": "sidecar_n21_page_crc.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "page 0 CRC-32",
+      "reader": "use",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n22_not_filled_up",
+      "file": "sidecar_n22_not_filled_up.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "filled up with zeros",
+      "reader": "trusts",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n23_first_entry",
+      "file": "sidecar_n23_first_entry.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "starts with",
+      "reader": "use",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n24_another_index",
+      "file": "sidecar_n24_another_index.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "aren't the file's",
+      "reader": "use",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n25_histogram_total",
+      "file": "sidecar_n25_histogram_total.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "doesn't have all points",
+      "reader": "open",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n26_histogram_size",
+      "file": "sidecar_n26_histogram_size.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "have 3576 bytes",
+      "reader": "open",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n27_more_than_pages",
+      "file": "sidecar_n27_more_than_pages.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "don't fill PAGE",
+      "reader": "open",
+      "parent": "gpt2_pyr_131072.gpt2"
+    },
+    {
+      "name": "sidecar_n28_tile_elsewhere",
+      "file": "sidecar_n28_tile_elsewhere.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "aren't the file's",
+      "reader": "use",
+      "parent": "gpt2_pyr_131072.gpt2"
+    },
+    {
+      "name": "sidecar_n29_ones_before",
+      "file": "sidecar_n29_ones_before.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "time index page 1 starts",
+      "reader": "open",
+      "parent": "gpt2_two_chunks.gpt2"
+    },
+    {
+      "name": "sidecar_n30_block_ends",
+      "file": "sidecar_n30_block_ends.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "doesn't go on",
+      "reader": "use",
+      "parent": "gpt2_two_chunks.gpt2"
+    },
+    {
+      "name": "sidecar_n31_manifest_crc",
+      "file": "sidecar_n31_manifest_crc.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "MANI CRC-32",
+      "reader": "open",
+      "parent": "manifest_3seg_rollup_of_two.gpsm",
+      "names": {
+        "roll.s0.b0e7726eea23487c.gpt2": "gpt2_segment_1.gpt2",
+        "roll.s1.f9875160ddbda927.gpt2": "gpt2_segment_2.gpt2",
+        "roll.s2.8f17da1f57fa9214.gpt2": "gpt2_segment_3.gpt2",
+        "roll.rollup.5b6a7ebc066bc924.gpt2": "gpt2_rollup_of_1_and_3.gpt2"
+      }
+    },
+    {
+      "name": "sidecar_n32_times_without_times",
+      "file": "sidecar_n32_times_without_times.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "points without times",
+      "reader": "open",
+      "parent": "gpt2_untimed_65pts.gpt2"
+    },
+    {
+      "name": "sidecar_n33_one_chunk_in_a_page",
+      "file": "sidecar_n33_one_chunk_in_a_page.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "pages of 1 chunks",
+      "reader": "open",
+      "parent": "gpt2_two_chunks.gpt2"
+    },
+    {
+      "name": "sidecar_n34_empty_table_elsewhere",
+      "file": "sidecar_n34_empty_table_elsewhere.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "without pages",
+      "reader": "open",
+      "parent": "gpt2_untimed_65pts.gpt2"
+    },
+    {
+      "name": "sidecar_n35_ones_dont_add_up",
+      "file": "sidecar_n35_ones_dont_add_up.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "aren't the file's",
+      "reader": "use",
+      "parent": "gpt2_two_chunks.gpt2"
+    },
+    {
+      "name": "sidecar_n36_histogram_too_late",
+      "file": "sidecar_n36_histogram_too_late.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "outside the data's time",
+      "reader": "repeats",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n37_histograms_disagree",
+      "file": "sidecar_n37_histograms_disagree.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "disagrees with the one of 64",
+      "reader": "repeats",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n38_tables_overlap",
+      "file": "sidecar_n38_tables_overlap.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "overlap or leave a gap",
+      "reader": "open",
+      "parent": "gpt2_pyr_131072.gpt2"
+    },
+    {
+      "name": "sidecar_n39_time_index_of_no_times",
+      "file": "sidecar_n39_time_index_of_no_times.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "time index has 1 pages",
+      "reader": "open",
+      "parent": "gpt2_untimed_65pts.gpt2"
+    },
+    {
+      "name": "sidecar_n40_blob_one_byte_further",
+      "file": "sidecar_n40_blob_one_byte_further.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "aren't the file's",
+      "reader": "use",
+      "parent": "gpt2_pyr_131072.gpt2"
+    },
+    {
+      "name": "sidecar_n41_key_too_large",
+      "file": "sidecar_n41_key_too_large.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "aren't the file's",
+      "reader": "use",
+      "parent": "gpt2_two_chunks.gpt2"
+    },
+    {
+      "name": "sidecar_n42_header_reserved",
+      "file": "sidecar_n42_header_reserved.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "reserved bytes in .gpt2 header",
+      "reader": "open",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n43_time_header_reserved",
+      "file": "sidecar_n43_time_header_reserved.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "reserved bytes in WM header",
+      "reader": "open",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n44_last_bucket",
+      "file": "sidecar_n44_last_bucket.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "max_bucket",
+      "reader": "open",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n45_manifest_data_size",
+      "file": "sidecar_n45_manifest_data_size.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "data size isn't the files'",
+      "reader": "open",
+      "parent": "manifest_3seg_rollup_of_two.gpsm",
+      "names": {
+        "roll.s0.b0e7726eea23487c.gpt2": "gpt2_segment_1.gpt2",
+        "roll.s1.f9875160ddbda927.gpt2": "gpt2_segment_2.gpt2",
+        "roll.s2.8f17da1f57fa9214.gpt2": "gpt2_segment_3.gpt2",
+        "roll.rollup.5b6a7ebc066bc924.gpt2": "gpt2_rollup_of_1_and_3.gpt2"
+      }
+    },
+    {
+      "name": "sidecar_n46_manifest_count",
+      "file": "sidecar_n46_manifest_count.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "isn't the manifest's",
+      "reader": "open",
+      "parent": "manifest_3seg_rollup_of_two.gpsm",
+      "names": {
+        "roll.s0.b0e7726eea23487c.gpt2": "gpt2_segment_1.gpt2",
+        "roll.s1.f9875160ddbda927.gpt2": "gpt2_segment_2.gpt2",
+        "roll.s2.8f17da1f57fa9214.gpt2": "gpt2_segment_3.gpt2",
+        "roll.rollup.5b6a7ebc066bc924.gpt2": "gpt2_rollup_of_1_and_3.gpt2"
+      }
+    },
+    {
+      "name": "sidecar_n47_segment_begins_later",
+      "file": "sidecar_n47_segment_begins_later.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "other times than the manifest",
+      "reader": "open",
+      "parent": "manifest_3seg_rollup_of_two.gpsm",
+      "names": {
+        "roll.s0.b0e7726eea23487c.gpt2": "gpt2_segment_1.gpt2",
+        "roll.s1.f9875160ddbda927.gpt2": "gpt2_segment_2.gpt2",
+        "roll.s2.8f17da1f57fa9214.gpt2": "gpt2_segment_3.gpt2",
+        "roll.rollup.5b6a7ebc066bc924.gpt2": "gpt2_rollup_of_1_and_3.gpt2"
+      }
+    },
+    {
+      "name": "sidecar_n48_sections_wrap_below_the_first",
+      "file": "sidecar_n48_sections_wrap_below_the_first.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "size mismatch",
+      "reader": "open",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n49_sections_wrap_around",
+      "file": "sidecar_n49_sections_wrap_around.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "isn't where",
+      "reader": "open",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n50_more_than_its_sections",
+      "file": "sidecar_n50_more_than_its_sections.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "don't fill the file",
+      "reader": "open",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n51_page_size_wraps_around",
+      "file": "sidecar_n51_page_size_wraps_around.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "leave a gap",
+      "reader": "open",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n52_room_for_entries_but_no_pages",
+      "file": "sidecar_n52_room_for_entries_but_no_pages.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "directory has 0 pages of 2",
+      "reader": "open",
+      "parent": "gpt2_empty.gpt2"
+    },
+    {
+      "name": "sidecar_n53_no_place_but_an_offset",
+      "file": "sidecar_n53_no_place_but_an_offset.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "time index without pages",
+      "reader": "open",
+      "parent": "gpt2_untimed_65pts.gpt2"
+    },
+    {
+      "name": "sidecar_n54_root_ends_in_a_file_header",
+      "file": "sidecar_n54_root_ends_in_a_file_header.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "number of files",
+      "reader": "open",
+      "parent": "gpt2_empty.gpt2"
+    },
+    {
+      "name": "sidecar_n55_root_without_its_files",
+      "file": "sidecar_n55_root_without_its_files.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "number of files",
+      "reader": "open",
+      "parent": "manifest_3seg_rollup_of_two.gpsm",
+      "names": {
+        "roll.s0.b0e7726eea23487c.gpt2": "gpt2_segment_1.gpt2",
+        "roll.s1.f9875160ddbda927.gpt2": "gpt2_segment_2.gpt2",
+        "roll.s2.8f17da1f57fa9214.gpt2": "gpt2_segment_3.gpt2",
+        "roll.rollup.5b6a7ebc066bc924.gpt2": "gpt2_rollup_of_1_and_3.gpt2"
+      }
+    },
+    {
+      "name": "sidecar_n56_root_with_one_header_of_four",
+      "file": "sidecar_n56_root_with_one_header_of_four.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "number of files",
+      "reader": "open",
+      "parent": "manifest_3seg_rollup_of_two.gpsm",
+      "names": {
+        "roll.s0.b0e7726eea23487c.gpt2": "gpt2_segment_1.gpt2",
+        "roll.s1.f9875160ddbda927.gpt2": "gpt2_segment_2.gpt2",
+        "roll.s2.8f17da1f57fa9214.gpt2": "gpt2_segment_3.gpt2",
+        "roll.rollup.5b6a7ebc066bc924.gpt2": "gpt2_rollup_of_1_and_3.gpt2"
+      }
+    },
+    {
+      "name": "sidecar_n57_one_page_not_in_the_root",
+      "file": "sidecar_n57_one_page_not_in_the_root.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "root ends too early",
+      "reader": "open",
+      "parent": "gpt2_untimed_65pts.gpt2"
+    },
+    {
+      "name": "sidecar_n58_more_in_the_root",
+      "file": "sidecar_n58_more_in_the_root.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "trailing bytes",
+      "reader": "open",
+      "parent": "gpt2_untimed_65pts.gpt2"
+    },
+    {
+      "name": "sidecar_n59_two_tables_in_one_place",
+      "file": "sidecar_n59_two_tables_in_one_place.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "overlap or leave a gap",
+      "reader": "open",
+      "parent": "gpt2_pyr_131072.gpt2"
+    },
+    {
+      "name": "sidecar_n60_histogram_wraps_around",
+      "file": "sidecar_n60_histogram_wraps_around.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "of 64 bins doesn't have all points",
+      "reader": "open",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n61_a_point_missing_in_64_bins",
+      "file": "sidecar_n61_a_point_missing_in_64_bins.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "of 64 bins doesn't have all points",
+      "reader": "open",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n62_a_point_missing_in_128_bins",
+      "file": "sidecar_n62_a_point_missing_in_128_bins.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "of 128 bins doesn't have all points",
+      "reader": "open",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n63_a_point_missing_in_256_bins",
+      "file": "sidecar_n63_a_point_missing_in_256_bins.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "of 256 bins doesn't have all points",
+      "reader": "open",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n64_directory_page_missing",
+      "file": "sidecar_n64_directory_page_missing.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "directory has 2 pages",
+      "reader": "open",
+      "parent": "gpt2_two_chunks.gpt2"
+    },
+    {
+      "name": "sidecar_n65_pyramid_page_missing",
+      "file": "sidecar_n65_pyramid_page_missing.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "pyramid index has 6 pages",
+      "reader": "open",
+      "parent": "gpt2_pyr_131072.gpt2"
+    },
+    {
+      "name": "sidecar_n66_no_directory",
+      "file": "sidecar_n66_no_directory.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "directory has 0 pages",
+      "reader": "open",
+      "parent": "gpt2_untimed_65pts.gpt2"
+    },
+    {
+      "name": "sidecar_n67_no_pyramid_index",
+      "file": "sidecar_n67_no_pyramid_index.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "pyramid index has 0 pages",
+      "reader": "open",
+      "parent": "gpt2_pyr_131072.gpt2"
+    },
+    {
+      "name": "sidecar_n68_directory_starts_descend",
+      "file": "sidecar_n68_directory_starts_descend.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "directory page 1 starts",
+      "reader": "open",
+      "parent": "gpt2_two_chunks.gpt2"
+    },
+    {
+      "name": "sidecar_n69_pyramid_starts_later",
+      "file": "sidecar_n69_pyramid_starts_later.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "pyramid index page 0 starts",
+      "reader": "open",
+      "parent": "gpt2_pyr_131072.gpt2"
+    },
+    {
+      "name": "sidecar_n70_pyramid_starts_descend",
+      "file": "sidecar_n70_pyramid_starts_descend.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "pyramid index page 1 starts",
+      "reader": "open",
+      "parent": "gpt2_pyr_131072.gpt2"
+    },
+    {
+      "name": "sidecar_n71_first_block_begins_later",
+      "file": "sidecar_n71_first_block_begins_later.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "aren't the file's",
+      "reader": "use",
+      "parent": "gpt2_two_chunks.gpt2"
+    },
+    {
+      "name": "sidecar_n72_last_block_ends_later",
+      "file": "sidecar_n72_last_block_ends_later.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "aren't the file's",
+      "reader": "use",
+      "parent": "gpt2_two_chunks.gpt2"
+    },
+    {
+      "name": "sidecar_n73_block_too_short",
+      "file": "sidecar_n73_block_too_short.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "aren't the file's",
+      "reader": "use",
+      "parent": "gpt2_two_chunks.gpt2"
+    },
+    {
+      "name": "sidecar_n74_block_ends_before_it_begins",
+      "file": "sidecar_n74_block_ends_before_it_begins.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "aren't the file's",
+      "reader": "use",
+      "parent": "gpt2_two_chunks.gpt2"
+    },
+    {
+      "name": "sidecar_n75_first_keys_descend",
+      "file": "sidecar_n75_first_keys_descend.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "aren't the file's",
+      "reader": "use",
+      "parent": "gpt2_two_chunks.gpt2"
+    },
+    {
+      "name": "sidecar_n76_pyramid_page_starts_earlier",
+      "file": "sidecar_n76_pyramid_page_starts_earlier.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "pyramid index page 1 starts",
+      "reader": "use",
+      "parent": "gpt2_pyr_131072.gpt2"
+    },
+    {
+      "name": "sidecar_n77_tile_of_the_next_page",
+      "file": "sidecar_n77_tile_of_the_next_page.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "aren't the file's",
+      "reader": "use",
+      "parent": "gpt2_pyr_131072.gpt2"
+    },
+    {
+      "name": "sidecar_n78_first_blob_too_short",
+      "file": "sidecar_n78_first_blob_too_short.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "aren't the file's",
+      "reader": "use",
+      "parent": "gpt2_pyr_131072.gpt2"
+    },
+    {
+      "name": "sidecar_n79_times_without_an_index",
+      "file": "sidecar_n79_times_without_an_index.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "time index has 0 pages",
+      "reader": "open",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n80_a_page_too_many_for_its_levels",
+      "file": "sidecar_n80_a_page_too_many_for_its_levels.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "time index has 5 pages",
+      "reader": "open",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n81_twice_the_pages",
+      "file": "sidecar_n81_twice_the_pages.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "time index has 8 pages",
+      "reader": "open",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n82_more_ones_than_bits",
+      "file": "sidecar_n82_more_ones_than_bits.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "aren't the file's",
+      "reader": "use",
+      "parent": "gpt2_two_chunks.gpt2"
+    },
+    {
+      "name": "sidecar_n83_second_half_of_the_fingerprint",
+      "file": "sidecar_n83_second_half_of_the_fingerprint.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "another fingerprint",
+      "reader": "open",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n84_count_without_times",
+      "file": "sidecar_n84_count_without_times.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "count or data size",
+      "reader": "open",
+      "parent": "gpt2_untimed_65pts.gpt2"
+    },
+    {
+      "name": "sidecar_n85_blobs_overlap",
+      "file": "sidecar_n85_blobs_overlap.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "aren't the file's",
+      "reader": "use",
+      "parent": "gpt2_pyr_131072.gpt2"
     }
   ]
 }

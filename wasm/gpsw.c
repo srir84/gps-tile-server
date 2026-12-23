@@ -15,10 +15,13 @@
 
 #include "area.h"
 #include "build.h"
+#include "cache.h"
 #include "countswire.h"
 #include "geo.h"
 #include "gpt2.h"
 #include "manifest.h"
+#include "pixels.h"
+#include "remote_set.h"
 #include "render.h"
 #include "sys.h"
 #include "tilefile.h"
@@ -35,6 +38,7 @@
 
 #define GPSW_V1_MAX_BYTES (512u * 1024u * 1024u)
 #define GPSW_READ_CHUNK (16u * 1024u * 1024u)
+#define GPSW_CACHE_MIB 64u
 #define GPSW_MAX_EXPORT 1000000u
 #define GPSW_MAX_CSV_BYTES (128u * 1024u * 1024u)
 #define GPSW_VTAG_LEN 32u
@@ -50,6 +54,7 @@ struct gpsw_ds {
     char v_tag[GPSW_VTAG_LEN + 1u];
     int corrupt;
     int mutated;
+    struct remote_set *remote; /* the dataset lies on a server */
 };
 
 static unsigned char *g_out_buf = NULL;
@@ -328,6 +333,27 @@ static int check_healthy(const struct gpsw_ds *ds)
     return GPSW_OK;
 }
 
+void gpsw_remote_begin(void);
+
+/* Every question starts here. A run for a dataset on a server can end anywhere, for example because the page doesn't want the
+ * answer any more. What it has noted by then isn't about any other dataset. */
+static void start(const struct gpsw_ds *ds)
+{
+    clear_out();
+    if (ds == NULL || ds->remote == NULL)
+        gpsw_remote_begin();
+}
+
+/* A dataset that turned out damaged stays closed. Not so on a server: its pieces can be fetched again. And while some are
+ * missing, an error says nothing. */
+static void latch(const struct gpsw_ds *ds, int *flag)
+{
+    if (ds->remote == NULL)
+        *flag = 1;
+    else if (remote_missing == 0u)
+        remote_damaged++;
+}
+
 static int latch_tilefile_rc(struct gpsw_ds *ds, int rc)
 {
     if (rc == 0)
@@ -342,11 +368,11 @@ static int latch_tilefile_rc(struct gpsw_ds *ds, int rc)
         return GPSW_E_NOMEM;
     }
     if (rc == -4) {
-        ds->mutated = 1;
+        latch(ds, &ds->mutated);
         set_err("%s", detail[0] != '\0' ? detail : "read error");
         return GPSW_E_IO;
     }
-    ds->corrupt = 1;
+    latch(ds, &ds->corrupt);
     set_err("%s", detail[0] != '\0' ? detail : "corrupt dataset");
     return GPSW_E_CORRUPT;
 }
@@ -361,11 +387,11 @@ static int latch_area_rc(struct gpsw_ds *ds, int arc)
         return GPSW_E_NOMEM;
     }
     if (arc == AREA_IO_ERROR) {
-        ds->mutated = 1;
+        latch(ds, &ds->mutated);
         set_err("%s", detail[0] != '\0' ? detail : "read error");
         return GPSW_E_IO;
     }
-    ds->corrupt = 1;
+    latch(ds, &ds->corrupt);
     set_err("%s", detail[0] != '\0' ? detail : "corrupt dataset");
     return GPSW_E_CORRUPT;
 }
@@ -490,6 +516,8 @@ static int csv_append_bytes(struct text *t, const char *s, size_t len)
 
 static int csv_emit_plain(uint32_t x, uint32_t y, void *context)
 {
+    if (remote_missing != 0u)
+        return 0; /* nobody will read these rows */
     struct csv_ctx *c = context;
     const struct area_box *b = c->box;
     char row[128];
@@ -508,6 +536,8 @@ static int csv_emit_plain(uint32_t x, uint32_t y, void *context)
 
 static int csv_emit_ts(uint32_t x, uint32_t y, int64_t ts, void *context)
 {
+    if (remote_missing != 0u)
+        return 0;
     struct csv_ctx *c = context;
     const struct area_box *b = c->box;
     char row[160];
@@ -554,9 +584,9 @@ void gpsw_free(void *ptr)
     free(ptr);
 }
 
-uint32_t gpsw_out_ptr(void)
+const unsigned char *gpsw_out_ptr(void)
 {
-    return (uint32_t)(uintptr_t)g_out_buf;
+    return g_out_buf;
 }
 
 uint32_t gpsw_out_len(void)
@@ -584,9 +614,50 @@ const char *gpsw_zlib_version(void)
     return zlibVersion();
 }
 
+static struct gpsw_ds *new_ds(const char *id)
+{
+    struct gpsw_ds *ds = calloc(1, sizeof *ds);
+    if (ds == NULL)
+        set_err("out of memory");
+    else
+        snprintf(ds->id, sizeof ds->id, "%s", id);
+    return ds;
+}
+
+/* Checked pieces of all datasets, never made-up ones: a question goes through the same ones many times, and each of its runs does.
+ * Without room for it, everything is only slower. */
+static struct blkcache *cache;
+
+static struct gpsw_ds *with_cache(struct gpsw_ds *ds)
+{
+    if (cache == NULL)
+        cache = blkcache_new(GPSW_CACHE_MIB);
+    if (ds->man != NULL)
+        manifest_set_cache(ds->man, cache);
+    else
+        tilefile_set_cache(&ds->tf, cache);
+    return ds;
+}
+
+static struct gpsw_ds *open_v2(int handle, uint64_t size, const char *id)
+{
+    struct gpsw_ds *ds = new_ds(id);
+    if (ds == NULL)
+        return NULL;
+    if (tilefile_open_v2_fd(handle, size, NULL, &ds->tf) != TILEFILE_OK) {
+        const char *det = tilefile_last_error();
+        set_err("%s", det[0] != '\0' ? det : "invalid .gpt2 file");
+        free(ds);
+        return NULL;
+    }
+    (void)tilefile_header_fingerprint(&ds->tf, &ds->fp1, &ds->fp2);
+    compute_vtag(ds->fp1, ds->fp2, ds->v_tag);
+    return with_cache(ds);
+}
+
 struct gpsw_ds *gpsw_open(int handle, uint64_t size, const char *id, int kind)
 {
-    clear_out();
+    start(NULL);
     tilefile_clear_error();
     if (handle < 0 || !valid_id(id) || kind < 0 || kind > 2) {
         set_err("invalid open arguments");
@@ -607,52 +678,29 @@ struct gpsw_ds *gpsw_open(int handle, uint64_t size, const char *id, int kind)
         }
     }
 
-    struct gpsw_ds *ds = calloc(1, sizeof *ds);
-    if (ds == NULL) {
-        set_err("out of memory");
-        return NULL;
-    }
-    snprintf(ds->id, sizeof ds->id, "%s", id);
-
     if (want_probe == 8u && memcmp(probe, GPT2_MAGIC, 8u) == 0) {
         if (kind == 1) {
-            free(ds);
             set_err("expected v1 .gpt, got v2 .gpt2");
             return NULL;
         }
-        struct gpt2_file *v2 = NULL;
-        struct build_header hdr;
-        enum tilefile_status st = gpt2_open_fd(handle, size, &v2, &hdr);
-        if (st != TILEFILE_OK) {
-            const char *det = tilefile_last_error();
-            set_err("%s", det[0] != '\0' ? det : "invalid .gpt2 file");
-            free(ds);
-            return NULL;
-        }
-        ds->tf.header = hdr;
-        ds->tf.format = TILEFILE_FORMAT_V2;
-        ds->tf.size = size;
-        ds->tf.v2 = v2;
-        (void)tilefile_header_fingerprint(&ds->tf, &ds->fp1, &ds->fp2);
-        compute_vtag(ds->fp1, ds->fp2, ds->v_tag);
-        return ds;
+        return open_v2(handle, size, id);
     }
 
     if (want_probe < 8u || memcmp(probe, BUILD_MAGIC, 8u) != 0) {
-        free(ds);
         set_err("not a .gpt or .gpt2 file");
         return NULL;
     }
     if (kind == 2) {
-        free(ds);
         set_err("expected v2 .gpt2, got v1 .gpt");
         return NULL;
     }
     if (size > GPSW_V1_MAX_BYTES) {
-        free(ds);
         set_err("v1 .gpt exceeds 512 MiB browser limit; convert to .gpt2");
         return NULL;
     }
+    struct gpsw_ds *ds = new_ds(id);
+    if (ds == NULL)
+        return NULL;
     ds->v1_buf = malloc(size == 0u ? 1u : (size_t)size);
     if (ds->v1_buf == NULL) {
         free(ds);
@@ -692,10 +740,9 @@ int gpsw_manifest_filenames(const unsigned char *man_buf, uint32_t man_len)
     return commit_text(&t);
 }
 
-struct gpsw_ds *gpsw_open_manifest(const unsigned char *man_buf, uint32_t man_len, const int *handles,
-                                   const uint64_t *sizes, uint32_t file_count, const char *id)
+static struct gpsw_ds *open_manifest(const unsigned char *man_buf, uint32_t man_len, const int *handles,
+                                     const uint64_t *sizes, uint32_t file_count, const char *id)
 {
-    clear_out();
     tilefile_clear_error();
     if (!valid_id(id) || man_buf == NULL || handles == NULL || sizes == NULL || file_count == 0u ||
         file_count > MANIFEST_MAX_FILES) {
@@ -713,30 +760,146 @@ struct gpsw_ds *gpsw_open_manifest(const unsigned char *man_buf, uint32_t man_le
         set_err("%s", err[0] != '\0' ? err : "failed to open manifest");
         return NULL;
     }
-    struct gpsw_ds *ds = calloc(1, sizeof *ds);
+    struct gpsw_ds *ds = new_ds(id);
     if (ds == NULL) {
         manifest_close(man);
-        set_err("out of memory");
         return NULL;
     }
-    snprintf(ds->id, sizeof ds->id, "%s", id);
     ds->man = man;
     ds->fp1 = man->fp1;
     ds->fp2 = man->fp2;
     compute_vtag(ds->fp1, ds->fp2, ds->v_tag);
-    return ds;
+    return with_cache(ds);
+}
+
+struct gpsw_ds *gpsw_open_manifest(const unsigned char *man_buf, uint32_t man_len, const int *handles,
+                                   const uint64_t *sizes, uint32_t file_count, const char *id)
+{
+    start(NULL);
+    return open_manifest(man_buf, man_len, handles, sizes, file_count, id);
 }
 
 void gpsw_close(struct gpsw_ds *ds)
 {
+    pixels_forget(ds);
     if (ds == NULL)
         return;
     if (ds->man != NULL)
         manifest_close(ds->man);
     else
         tilefile_close(&ds->tf);
+    remote_set_free(ds->remote);
     free(ds->v1_buf);
     free(ds);
+}
+
+/* ---- Datasets on a server (step 45). The host asks a question as often as it takes: gpsw_remote_begin(), the question, and if
+ * something was missing, it fetches what gps_have() and gps_read() were asked for and does it again. ---- */
+
+void gpsw_remote_begin(void)
+{
+    remote_run++;
+    remote_missing = remote_damaged = 0u;
+    remote_enough = 0;
+}
+
+uint32_t gpsw_remote_missing(void)
+{
+    return remote_missing;
+}
+
+int gpsw_remote_damaged(void)
+{
+    return remote_damaged != 0u;
+}
+
+/* What the start of a sidecar says (at least 512 bytes): how much of it gpsw_open_remote() needs, and where the manifest is, which
+ * names the files to open. */
+int gpsw_remote_info(const unsigned char *buf, uint32_t len)
+{
+    clear_out();
+    struct remote_header h;
+    char err[96] = "";
+    if (buf == NULL || remote_parse_header(buf, len, &h, err, sizeof err) != 0) {
+        set_err("%s", err[0] != '\0' ? err : "empty sidecar");
+        return GPSW_E_CORRUPT;
+    }
+    struct text t = {0};
+    text_add(&t, "{\"root_end\":%" PRIu64 ",\"bytes\":%" PRIu64 ",\"parent_bytes\":%" PRIu64 ",\"manifest_at\":%" PRIu64
+                 ",\"manifest_bytes\":%" PRIu64 "}",
+             h.page.off, h.size, h.parent_size, h.mani.off, h.mani.bytes);
+    return commit_text(&t);
+}
+
+/* Opens a dataset on a server: `side` is the handle of its sidecar, whose first len bytes are in buf. head: the first bytes of
+ * the .gpt2 or .gpsm itself, at least 512. handles: its files, in the manifest's order. size: of the .gpt2. Without a sidecar
+ * (len 0), head has to be all of a .gpsm, and whole indexes are read: it returns NULL until they are here. */
+struct gpsw_ds *gpsw_open_remote(const unsigned char *buf, uint32_t len, int side, const unsigned char *head, uint32_t head_len,
+                                 const int *handles, uint32_t files, uint64_t size, const char *id)
+{
+    clear_out();
+    tilefile_clear_error();
+    if (!valid_id(id) || handles == NULL || files == 0u || files > MANIFEST_MAX_FILES || (len != 0u && buf == NULL) ||
+        head == NULL || head_len < REMOTE_HEADER_BYTES) {
+        set_err("invalid open arguments");
+        return NULL;
+    }
+    if (ensure_render_fp() != 0) {
+        set_err("out of memory computing render fingerprint");
+        return NULL;
+    }
+    struct remote_header h = {0};
+    char err[192] = "";
+    struct remote_set *set = NULL;
+    const unsigned char *man = memcmp(head, MANIFEST_MAGIC, 8) == 0 ? head : NULL;
+    uint64_t man_len = man != NULL ? head_len : 0u;
+    if (len == 0u) {
+        set = remote_set_plain(handles, files);
+    } else if (remote_parse_header(buf, len, &h, err, sizeof err) == 0) {
+        set = remote_set_new(buf, len, side, head, handles, files, err, sizeof err);
+        man = h.mani.bytes != 0u ? buf + h.mani.off : NULL;
+        man_len = h.mani.bytes;
+    }
+    if (set == NULL) {
+        set_err("%s", err[0] != '\0' ? err : "out of memory");
+        return NULL;
+    }
+    struct gpsw_ds *ds = NULL;
+    if (man != NULL) {
+        struct manifest_wire w;
+        uint64_t sizes[MANIFEST_MAX_FILES];
+        if (manifest_parse_buf(man, (size_t)man_len, &w, err, sizeof err) != 0) {
+            set_err("%s", err);
+        } else {
+            size = 0u; /* the manifest's own sum is without its rollup */
+            for (uint32_t i = 0u; i < files; i++) {
+                sizes[i] = w.entries[i].file_size;
+                size += sizes[i];
+            }
+            ds = open_manifest(man, (uint32_t)man_len, handles, sizes, files, id);
+        }
+    } else if (files == 1u) {
+        ds = open_v2(handles[0], size, id);
+    } else {
+        set_err("there is no manifest");
+    }
+    if (ds != NULL && len != 0u &&
+        (ds->fp1 != h.fp1 || ds->fp2 != h.fp2 || size != h.parent_size ||
+         (ds->man != NULL ? ds->man->header.count : ds->tf.header.count) != h.count)) {
+        gpsw_close(ds);
+        ds = NULL;
+        set_err("the sidecar belongs to another file");
+    }
+    if (ds != NULL && remote_noted() != 0u) { /* what was read of its index is partly made up */
+        gpsw_close(ds);
+        ds = NULL;
+        set_err("not all of its index is here yet");
+    }
+    if (ds == NULL)
+        remote_set_free(set);
+    else
+        ds->remote = set;
+    return ds;
 }
 
 int gpsw_is_bad(const struct gpsw_ds *ds)
@@ -758,7 +921,7 @@ void gpsw_latch_mutated(struct gpsw_ds *ds)
 
 int gpsw_verify_handle(int handle, uint64_t size)
 {
-    clear_out();
+    start(NULL);
     tilefile_clear_error();
     if (handle < 0) {
         set_err("invalid handle");
@@ -822,7 +985,7 @@ int gpsw_verify_counts_wire(const unsigned char *buf, uint32_t len, int return_c
 
 int gpsw_info_json(const struct gpsw_ds *ds)
 {
-    clear_out();
+    start(ds);
     if (ds == NULL) {
         set_err("null dataset handle");
         return GPSW_E_BAD_ARG;
@@ -878,7 +1041,7 @@ int gpsw_info_json(const struct gpsw_ds *ds)
 
 int gpsw_tilejson(const struct gpsw_ds *ds, const char *scheme, const char *host)
 {
-    clear_out();
+    start(ds);
     int hrc = check_healthy(ds);
     if (hrc != GPSW_OK)
         return hrc;
@@ -948,10 +1111,66 @@ int gpsw_tilejson(const struct gpsw_ds *ds, const char *scheme, const char *host
     return commit_text(&t);
 }
 
+static int count_tile(void *owner, unsigned z, uint32_t x, uint32_t y, int has_time, int64_t t0, int64_t t1,
+                      uint64_t counts[RENDER_PIXELS], uint64_t *points)
+{
+    const struct gpsw_ds *ds = owner;
+    if (ds->man != NULL)
+        return has_time ? manifest_tile_counts_time(ds->man, z, x, y, t0, t1, counts, points)
+                        : manifest_tile_counts(ds->man, z, x, y, counts, points);
+    if (has_time)
+        return tilefile_tile_counts_time(&ds->tf, z, x, y, t0, t1, counts, points);
+    if (ds->tf.format == TILEFILE_FORMAT_V2)
+        return tilefile_tile_counts_v2(&ds->tf, z, x, y, counts, points);
+    area_v1_tile_counts(&ds->tf, z, x, y, counts, points);
+    return 0;
+}
+
+static struct pixels_source source_of(struct gpsw_ds *ds)
+{
+    return (struct pixels_source){.owner = ds, .tile = count_tile};
+}
+
+/* Of a dataset on a server, the last tiles are kept: their pixels also answer what else the page asks about its view. */
+static int tile_points(struct gpsw_ds *ds, unsigned z, uint32_t x, uint32_t y, int has_time, int64_t t0, int64_t t1,
+                       uint64_t counts[RENDER_PIXELS], uint64_t *points)
+{
+    const struct pixels_source from = source_of(ds);
+    return ds->remote != NULL ? pixels_tile(&from, z, x, y, has_time, t0, t1, counts, points)
+                              : count_tile(ds, z, x, y, has_time, t0, t1, counts, points);
+}
+
+static int area_code(int rc)
+{
+    return rc == 0 ? AREA_OK : rc == -2 ? AREA_NO_MEMORY : rc == -4 ? AREA_IO_ERROR : AREA_DATA_ERROR;
+}
+
+static int count_box(void *owner, const struct area_box *box, int has_time, int64_t t0, int64_t t1, uint64_t *found)
+{
+    struct gpsw_ds *ds = owner;
+    if (ds->remote != NULL) {
+        const struct pixels_source from = source_of(ds);
+        int err = 0;
+        const int done = pixels_count(&from, box, has_time, t0, t1, found, &err);
+        if (done != 0)
+            return done > 0 ? AREA_OK : area_code(err);
+    }
+    return ds->man != NULL ? manifest_area_count(ds->man, box, has_time, t0, t1, found)
+           : has_time      ? area_count_checked_time(&ds->tf, box, t0, t1, found, NULL)
+                           : area_count_checked(&ds->tf, box, found, NULL);
+}
+
+static int hotspot_tile(void *owner, unsigned z, uint32_t x, uint32_t y, int has_time, int64_t t0, int64_t t1,
+                        uint64_t counts[RENDER_PIXELS])
+{
+    uint64_t points = 0u;
+    return area_code(tile_points(owner, z, x, y, has_time, t0, t1, counts, &points));
+}
+
 int gpsw_tile_png(struct gpsw_ds *ds, unsigned z, uint32_t x, uint32_t y, int has_time, int64_t t0, int64_t t1,
                   int has_diff, int64_t t0b, int64_t t1b, uint64_t max_override)
 {
-    clear_out();
+    start(ds);
     tilefile_clear_error();
     tilefile_explain_reset();
     int hrc = check_healthy(ds);
@@ -989,11 +1208,8 @@ int gpsw_tile_png(struct gpsw_ds *ds, unsigned z, uint32_t x, uint32_t y, int ha
             return GPSW_E_NOMEM;
         }
         uint64_t pts_a = 0u, pts_b = 0u;
-        int rca = ds->man != NULL ? manifest_tile_counts_time(ds->man, z, x, y, t0, t1, counts_a, &pts_a)
-                                  : tilefile_tile_counts_time(&ds->tf, z, x, y, t0, t1, counts_a, &pts_a);
-        int rcb = rca != 0          ? rca
-                  : ds->man != NULL ? manifest_tile_counts_time(ds->man, z, x, y, t0b, t1b, counts_b, &pts_b)
-                                    : tilefile_tile_counts_time(&ds->tf, z, x, y, t0b, t1b, counts_b, &pts_b);
+        int rca = tile_points(ds, z, x, y, 1, t0, t1, counts_a, &pts_a);
+        int rcb = rca != 0 ? rca : tile_points(ds, z, x, y, 1, t0b, t1b, counts_b, &pts_b);
         if (rca != 0 || rcb != 0) {
             free(counts_b);
             tilefile_counts_release(counts_a, owned_a);
@@ -1024,20 +1240,21 @@ int gpsw_tile_png(struct gpsw_ds *ds, unsigned z, uint32_t x, uint32_t y, int ha
     size_t sz = 0u;
     uint64_t points = 0u;
     int rrc = RENDER_OK;
-    if (ds->man != NULL) {
+    if (ds->man != NULL || ds->remote != NULL) {
         int owned = 0;
         uint64_t *counts = tilefile_counts_acquire(&owned);
         if (counts == NULL) {
             set_err("out of memory");
             return GPSW_E_NOMEM;
         }
-        int crc = has_time ? manifest_tile_counts_time(ds->man, z, x, y, t0, t1, counts, &points)
-                           : manifest_tile_counts(ds->man, z, x, y, counts, &points);
+        int crc = tile_points(ds, z, x, y, has_time, t0, t1, counts, &points);
         if (crc != 0) {
             tilefile_counts_release(counts, owned);
             return latch_tilefile_rc(ds, crc);
         }
-        uint64_t scale = max_override > 0u ? max_override : ds->man->header.max_pixel_count[z];
+        uint64_t scale = max_override > 0u ? max_override
+                         : ds->man != NULL ? ds->man->header.max_pixel_count[z]
+                                           : ds->tf.header.max_pixel_count[z];
         if (render_png(counts, scale, &png, &sz) != 0)
             rrc = RENDER_NO_MEMORY;
         tilefile_counts_release(counts, owned);
@@ -1066,7 +1283,7 @@ int gpsw_tile_png(struct gpsw_ds *ds, unsigned z, uint32_t x, uint32_t y, int ha
 
 int gpsw_tile_counts(struct gpsw_ds *ds, unsigned z, uint32_t x, uint32_t y, int has_time, int64_t t0, int64_t t1)
 {
-    clear_out();
+    start(ds);
     tilefile_clear_error();
     tilefile_explain_reset();
     int hrc = check_healthy(ds);
@@ -1091,17 +1308,7 @@ int gpsw_tile_counts(struct gpsw_ds *ds, unsigned z, uint32_t x, uint32_t y, int
         return GPSW_E_NOMEM;
     }
     uint64_t points = 0u;
-    int crc = 0;
-    if (ds->man != NULL) {
-        crc = has_time ? manifest_tile_counts_time(ds->man, z, x, y, t0, t1, counts, &points)
-                       : manifest_tile_counts(ds->man, z, x, y, counts, &points);
-    } else if (has_time) {
-        crc = tilefile_tile_counts_time(&ds->tf, z, x, y, t0, t1, counts, &points);
-    } else if (ds->tf.format == TILEFILE_FORMAT_V2) {
-        crc = tilefile_tile_counts_v2(&ds->tf, z, x, y, counts, &points);
-    } else {
-        area_v1_tile_counts(&ds->tf, z, x, y, counts, &points);
-    }
+    int crc = tile_points(ds, z, x, y, has_time, t0, t1, counts, &points);
     if (crc != 0) {
         tilefile_counts_release(counts, owned);
         return latch_tilefile_rc(ds, crc);
@@ -1124,7 +1331,7 @@ int gpsw_tile_counts(struct gpsw_ds *ds, unsigned z, uint32_t x, uint32_t y, int
 int gpsw_tile_etag(const struct gpsw_ds *ds, unsigned fmt, unsigned z, uint32_t x, uint32_t y, int has_time, int64_t t0,
                    int64_t t1, int has_max, uint64_t max_scale)
 {
-    clear_out();
+    start(ds);
     int hrc = check_healthy(ds);
     if (hrc != GPSW_OK)
         return hrc;
@@ -1147,7 +1354,7 @@ static int count_json(const struct gpsw_ds *ds, uint64_t found)
 
 int gpsw_count(struct gpsw_ds *ds, const char *bbox_str, int has_time, int64_t t0, int64_t t1)
 {
-    clear_out();
+    start(ds);
     tilefile_clear_error();
     tilefile_explain_reset();
     int hrc = check_healthy(ds);
@@ -1164,9 +1371,7 @@ int gpsw_count(struct gpsw_ds *ds, const char *bbox_str, int has_time, int64_t t
         return GPSW_E_BAD_ARG;
     }
     uint64_t found = 0u;
-    int arc = ds->man != NULL ? manifest_area_count(ds->man, &box, has_time, t0, t1, &found)
-              : has_time      ? area_count_checked_time(&ds->tf, &box, t0, t1, &found, NULL)
-                              : area_count_checked(&ds->tf, &box, &found, NULL);
+    int arc = count_box(ds, &box, has_time, t0, t1, &found);
     if (arc != AREA_OK)
         return latch_area_rc(ds, arc);
     return count_json(ds, found);
@@ -1190,7 +1395,7 @@ static int histogram_json(const struct gpsw_ds *ds, const struct area_histogram 
 
 int gpsw_histogram(struct gpsw_ds *ds, const char *bbox_str, uint32_t bins)
 {
-    clear_out();
+    start(ds);
     tilefile_clear_error();
     tilefile_explain_reset();
     int hrc = check_healthy(ds);
@@ -1211,8 +1416,15 @@ int gpsw_histogram(struct gpsw_ds *ds, const char *bbox_str, uint32_t bins)
         return GPSW_E_BAD_ARG;
     }
     struct area_histogram hist;
-    int arc = ds->man != NULL ? manifest_area_histogram(ds->man, &box, bins, &hist)
+    int arc;
+    if (ds->remote != NULL && ds->remote->hist != NULL && box.x0 == 0u && box.y0 == 0u && box.x1 == UINT32_MAX && box.y1 == UINT32_MAX) {
+        /* The whole world: to count it would take most of the time index, so the sidecar has it. */
+        arc = ds->man != NULL ? manifest_histogram_bins(ds->man, bins, &hist) : area_histogram_bins(&ds->tf, bins, &hist);
+        hist.total = remote_hist(ds->remote, bins, hist.counts);
+    } else {
+        arc = ds->man != NULL ? manifest_area_histogram(ds->man, &box, bins, &hist)
                               : area_histogram_checked(&ds->tf, &box, bins, &hist, NULL);
+    }
     if (arc != AREA_OK)
         return latch_area_rc(ds, arc);
     return histogram_json(ds, &hist);
@@ -1221,7 +1433,7 @@ int gpsw_histogram(struct gpsw_ds *ds, const char *bbox_str, uint32_t bins)
 int gpsw_hotspots(struct gpsw_ds *ds, const char *bbox_str, int has_time, int64_t t0, int64_t t1, int has_diff,
                   int64_t t0b, int64_t t1b, uint32_t max_k)
 {
-    clear_out();
+    start(ds);
     tilefile_clear_error();
     tilefile_explain_reset();
     int hrc = check_healthy(ds);
@@ -1259,7 +1471,12 @@ int gpsw_hotspots(struct gpsw_ds *ds, const char *bbox_str, int has_time, int64_
         }
     }
     struct area_hotspots_result res;
-    int arc = ds->man != NULL
+    const struct area_hotspot_ops ops = {.tile_counts = hotspot_tile, .box_count = count_box, .ctx = ds};
+    int arc = ds->remote != NULL
+                  ? area_hotspots_with_ops(ds->man != NULL ? ds->man->header.count : ds->tf.header.count,
+                                           ds->man != NULL || tilefile_has_time(&ds->tf), &box, has_time, t0, t1, has_diff, t0b,
+                                           t1b, max_k, &ops, &res)
+              : ds->man != NULL
                   ? manifest_area_hotspots(ds->man, &box, has_time, t0, t1, has_diff, t0b, t1b, max_k, &res)
                   : area_hotspots_checked(&ds->tf, &box, has_time, t0, t1, has_diff, t0b, t1b, max_k, &res);
     if (arc != AREA_OK)
@@ -1364,7 +1581,7 @@ static int poly_csv(struct gpsw_ds *ds, const struct area_poly_result *res, cons
 int gpsw_poly(struct gpsw_ds *ds, const char *s, int has_time, int64_t t0, int64_t t1, uint32_t bins,
               uint32_t limit, int include_time, int headers_only)
 {
-    clear_out();
+    start(ds);
     tilefile_clear_error();
     tilefile_explain_reset();
     int rc = check_healthy(ds);
@@ -1397,7 +1614,7 @@ int gpsw_poly(struct gpsw_ds *ds, const char *s, int has_time, int64_t t0, int64
 int gpsw_export_csv(struct gpsw_ds *ds, const char *bbox_str, int has_time, int64_t t0, int64_t t1, uint32_t limit,
                     int include_time)
 {
-    clear_out();
+    start(ds);
     tilefile_clear_error();
     tilefile_explain_reset();
     int hrc = check_healthy(ds);
@@ -1427,6 +1644,8 @@ int gpsw_export_csv(struct gpsw_ds *ds, const char *bbox_str, int has_time, int6
                               : area_count_checked(&ds->tf, &box, &total, NULL);
     if (arc != AREA_OK)
         return latch_area_rc(ds, arc);
+    if (remote_missing != 0u)
+        return GPSW_E_IO; /* how many rows to look for isn't known yet */
     uint64_t rows = total < (uint64_t)limit ? total : (uint64_t)limit;
 
     int64_t t_epoch = 0;
@@ -1446,7 +1665,7 @@ int gpsw_export_csv(struct gpsw_ds *ds, const char *bbox_str, int has_time, int6
             return GPSW_E_NOMEM;
         }
         st = ds->man != NULL
-                 ? manifest_area_points_export(ds->man, &box, has_time, t0, t1, rows, csv_emit_ts, &ctx, NULL)
+                 ? manifest_area_points_export(ds->man, &box, has_time, t0, t1, 1, rows, csv_emit_ts, &ctx, NULL)
                  : area_points_checked_time_bkt(&ds->tf, &box, has_time, t0, t1, rows, csv_emit_timed, &ctx, NULL);
     } else {
         if (csv_append_bytes(&t, "lon,lat\n", 8u) != 0) {
@@ -1455,7 +1674,7 @@ int gpsw_export_csv(struct gpsw_ds *ds, const char *bbox_str, int has_time, int6
             return GPSW_E_NOMEM;
         }
         st = ds->man != NULL
-                 ? manifest_area_points_export(ds->man, &box, has_time, t0, t1, rows, csv_emit_man_plain, &ctx, NULL)
+                 ? manifest_area_points_export(ds->man, &box, has_time, t0, t1, 0, rows, csv_emit_man_plain, &ctx, NULL)
              : has_time ? area_points_checked_time(&ds->tf, &box, t0, t1, rows, csv_emit_plain, &ctx, NULL)
                         : area_points_checked(&ds->tf, &box, rows, csv_emit_plain, &ctx, NULL);
     }
@@ -1480,10 +1699,15 @@ int gpsw_explain_json(void)
 {
     struct tilefile_explain ex;
     tilefile_explain_get(&ex);
+    struct blkcache_stats cs = {0};
+    if (cache != NULL)
+        blkcache_stats_snapshot(cache, &cs);
     clear_out();
     struct text t = {0};
     text_add(&t, "{\"chunk_reads\":%" PRIu64 ",\"cache_hits\":%" PRIu64 ",\"bytes_crc\":%" PRIu64
-                 ",\"ranks\":%" PRIu64 ",\"intervals\":%" PRIu64 ",\"edges\":%" PRIu64 ",\"wm_extracts\":%" PRIu64 "}",
-             ex.chunk_reads, ex.cache_hits, ex.bytes_crc, ex.ranks, ex.intervals, ex.edges, ex.wm_extracts);
+                 ",\"ranks\":%" PRIu64 ",\"intervals\":%" PRIu64 ",\"edges\":%" PRIu64 ",\"wm_extracts\":%" PRIu64
+                 ",\"cache\":[%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "]}",
+             ex.chunk_reads, ex.cache_hits, ex.bytes_crc, ex.ranks, ex.intervals, ex.edges, ex.wm_extracts, cs.used_bytes, cs.capacity_bytes,
+             cs.hits, cs.misses);
     return commit_text(&t);
 }

@@ -34,6 +34,7 @@
 #include "import.h"
 #include "mapstats.h"
 #include "parallel.h"
+#include "remote.h"
 #include "sys.h"
 #include "tempfile.h"
 #include "wm.h"
@@ -646,9 +647,12 @@ static int manifest_build_from_wire(const unsigned char *man_buf, size_t man_len
             goto fail;
         }
         errno = 0;
+        const uint64_t noted_before = remote_noted();
         enum tilefile_status st =
             tilefile_open_v2_fd(seg_fds[i], seg_sizes[i], seg_stats != NULL ? &seg_stats[i] : NULL, &s->tf);
         const int open_errno = errno;
+        if (st != TILEFILE_OK && remote_noted() != noted_before)
+            continue; /* it lies on a server, and something isn't here yet, so this is no verdict: what do the others need? */
         if (st != TILEFILE_OK) {
             if (err_errno_out != NULL) {
                 if (st == TILEFILE_NO_MEMORY)
@@ -669,6 +673,10 @@ static int manifest_build_from_wire(const unsigned char *man_buf, size_t man_len
                 *err_errno_out = MANIFEST_RETRY;
             goto fail;
         }
+    }
+    if (remote_noted() != 0u) {
+        man_set_err(err, err_cap, "not all of the files' indexes are here yet");
+        goto fail;
     }
     if (m->rollup_covers != 0u && !rollup_has_the_box_of_its_segments(m)) {
         if (err_errno_out != NULL)
@@ -1311,6 +1319,14 @@ static int manifest_hist_prep(const struct manifest *m, uint32_t req_bins, struc
     return rc;
 }
 
+#ifdef GPSTILES_WASM
+int manifest_histogram_bins(const struct manifest *m, uint32_t req_bins, struct area_histogram *out)
+{
+    struct area_hist_map map[MANIFEST_MAX_SEGMENTS];
+    return manifest_hist_prep(m, req_bins, out, map);
+}
+#endif
+
 int manifest_area_histogram(const struct manifest *m, const struct area_box *box, uint32_t req_bins,
                             struct area_histogram *out)
 {
@@ -1387,6 +1403,8 @@ struct seg_box_iter {
     int sp;
     uint64_t sl_pos, sl_end;
     int sl_inside;
+    int include_time;
+    uint32_t step; /* how many points to look at next: no more than rows are wanted, at first */
     struct box_pt buf[MAN_ITER_BUF];
     size_t head, len;
     int eof;
@@ -1419,7 +1437,7 @@ static int box_scan_fill_cb(const uint64_t *keys, size_t n, void *uctx)
     int64_t ep = wp->t_epoch;
     uint64_t step = (uint64_t)wp->t_step;
     for (size_t i = 0u; i < n; i++) {
-        uint16_t bkt = sf->bkts[sf->cur_pos - sf->base_pos];
+        uint16_t bkt = sf->bkts != NULL ? sf->bkts[sf->cur_pos - sf->base_pos] : 0u;
         sf->cur_pos++;
         if (it->flt.active && (bkt < it->flt.lo || bkt > it->flt.hi))
             continue;
@@ -1441,11 +1459,13 @@ static MAN_NOINLINE int seg_box_iter_refill(struct seg_box_iter *it)
     it->len = 0u;
     uint16_t bkts[MAN_ITER_BUF];
     const struct area_box *b = it->box;
+    const int need_bkt = it->flt.active || it->include_time;
 
     while (it->len == 0u) {
         if (it->sl_pos < it->sl_end) {
             uint64_t rem = it->sl_end - it->sl_pos;
-            uint64_t take = rem > MAN_ITER_BUF ? MAN_ITER_BUF : rem;
+            uint64_t take = rem > it->step ? it->step : rem;
+            it->step = it->step > MAN_ITER_BUF / 2u ? MAN_ITER_BUF : it->step * 2u;
             if (it->flt.active && take >= 64u) {
                 uint64_t sub = 0u;
                 if (wm_range_count(it->wcur, it->sl_pos, it->sl_pos + take, it->flt.lo, it->flt.hi, &sub) != 0) {
@@ -1457,11 +1477,13 @@ static MAN_NOINLINE int seg_box_iter_refill(struct seg_box_iter *it)
                     continue;
                 }
             }
-            if (wm_extract(it->wcur, it->sl_pos, it->sl_pos + take, bkts) != 0) {
+            const struct wm_interval iv = {it->sl_pos, it->sl_pos + take};
+            if (need_bkt && wm_extract_many(it->wcur, &iv, 1u, it->flt.lo, it->flt.hi, it->include_time, bkts) != 0) {
                 it->err = map_wm_pts_err(wm_cursor_error(it->wcur));
                 return -1;
             }
-            struct box_scan_fill sf = {.it = it, .bkts = bkts, .base_pos = it->sl_pos, .cur_pos = it->sl_pos};
+            struct box_scan_fill sf = {
+                .it = it, .bkts = need_bkt ? bkts : NULL, .base_pos = it->sl_pos, .cur_pos = it->sl_pos};
             if (gpt2_scan(it->cur, it->sl_pos, it->sl_pos + take, box_scan_fill_cb, &sf) < 0) {
                 it->err = map_gpt2_pts_err(gpt2_cursor_error(it->cur)->code);
                 return -1;
@@ -1577,7 +1599,7 @@ static void box_heap_sift(size_t *heap, size_t n, const struct seg_box_iter *its
 }
 
 enum area_points_status manifest_area_points_export(const struct manifest *m, const struct area_box *box, int has_time,
-                                                    int64_t t0, int64_t t1, uint64_t limit,
+                                                    int64_t t0, int64_t t1, int include_time, uint64_t limit,
                                                     int (*emit)(uint32_t x, uint32_t y, int64_t ts_sec, void *ctx),
                                                     void *ctx, uint64_t *emitted_out)
 {
@@ -1601,6 +1623,8 @@ enum area_points_status manifest_area_points_export(const struct manifest *m, co
         struct seg_box_iter *it = &its[i];
         it->seg = &m->segs[i];
         it->box = box;
+        it->include_time = include_time;
+        it->step = limit < MAN_ITER_BUF ? (uint32_t)limit : MAN_ITER_BUF;
         const struct wm_index *wm = tilefile_wm(&it->seg->tf);
         if (has_time) {
             if (wm_make_filter(wm_get_params(wm), t0, t1, &it->flt) != 0) {
@@ -1609,6 +1633,8 @@ enum area_points_status manifest_area_points_export(const struct manifest *m, co
             }
             if (it->flt.empty)
                 continue;
+        } else {
+            it->flt.hi = UINT16_MAX;
         }
         it->cur = gpt2_cursor_new(it->seg->tf.v2);
         it->wcur = wm_cursor_new(wm);
@@ -1781,7 +1807,9 @@ static MAN_NOINLINE int seg_poly_iter_refill(struct seg_poly_iter *it, uint64_t 
             take = *considered_left;
         *considered_left -= take;
         if (need_bkt) {
-            if (wm_extract(it->wcur, it->pos, it->pos + take, bkts) != 0) {
+            const struct wm_interval part = {it->pos, it->pos + take};
+            const uint32_t lo = it->flt.active ? it->flt.lo : 0u, hi = it->flt.active ? it->flt.hi : UINT16_MAX;
+            if (wm_extract_many(it->wcur, &part, 1u, lo, hi, it->include_time, bkts) != 0) {
                 it->err = map_wm_area_err(wm_cursor_error(it->wcur));
                 return -1;
             }

@@ -51,6 +51,7 @@ gpstiles is being built in small, reviewed steps across ten stages (v1 in stages
 | | [42](step-42.md) | Same features everywhere: `poly` in the browser reader, Python, `count` and a drawing tool on the page; `?snapshot=` answers about the version you name or `409`; `--basemap URL\|none` |
 | | [43](step-43.md) | `libgpstiles`: the reader as a C library with one header and 17 functions: counts, histograms between any times, exact time quantiles, tiles, rows for many threads; no threads, handlers or output of its own |
 | | [44](step-44.md) | Three ways into the library without C and without a server: rows as an Arrow stream, Python answers in its own process, and a DuckDB extension whose functions work on the file where it lies |
+| | [45](step-45.md) | A map as a folder on any web server or object storage: the browser fetches only the parts of the files that an answer needs, checks each, and computes exact answers itself; `tools/site.py` makes the folder |
 
 ## Where the evidence is
 

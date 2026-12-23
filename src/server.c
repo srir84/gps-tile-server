@@ -2442,7 +2442,7 @@ static int export_csv(struct log_queue *log_q, struct client *client, const stru
                         break;
                 }
             } else if (man != NULL) {
-                st = manifest_area_points_export(man, &r->box, r->has_time, r->t0, r->t1, rows,
+                st = manifest_area_points_export(man, &r->box, r->has_time, r->t0, r->t1, r->include_time, rows,
                                                  r->include_time ? add_row_ts : add_row_man_notime, c, NULL);
             } else if (r->include_time) {
                 st = area_points_checked_time_bkt(&r->dataset->file, &r->box, r->has_time, r->t0, r->t1, rows,

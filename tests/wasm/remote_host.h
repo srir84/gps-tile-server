@@ -1,0 +1,668 @@
+/* remote_host.h: the page's part, for programs that try the browser reader's C code (wasm/gpsw.c) on this machine (step 45). It has
+ * files that lie "on a server": a byte can be read only after it was asked for and delivered, and is garbage before that, so
+ * reading one too early shows. And it has random questions. Used by remote_test.c and tests/fuzz/fuzz_sidecar.c. */
+#ifndef REMOTE_HOST_H
+#define REMOTE_HOST_H
+
+#include <inttypes.h>
+#include <math.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define GPS_ABSENT (-INT32_MAX) /* wasm/io_wasm.c */
+#define MAX_FILES 140
+#define MAX_WANTS 65536u
+#define PLACES 512
+
+/* ---- wasm/gpsw.c, as the page's worker sees it ---- */
+struct gpsw_ds;
+const unsigned char *gpsw_out_ptr(void);
+uint32_t gpsw_out_len(void);
+uint64_t gpsw_out_u64(int idx);
+const char *gpsw_last_error(void);
+struct gpsw_ds *gpsw_open(int handle, uint64_t size, const char *id, int kind);
+int gpsw_manifest_filenames(const unsigned char *man_buf, uint32_t man_len);
+struct gpsw_ds *gpsw_open_manifest(const unsigned char *man_buf, uint32_t man_len, const int *handles, const uint64_t *sizes,
+                                   uint32_t file_count, const char *id);
+struct gpsw_ds *gpsw_open_remote(const unsigned char *buf, uint32_t len, int side, const unsigned char *head, uint32_t head_len,
+                                 const int *handles, uint32_t files, uint64_t size, const char *id);
+int gpsw_remote_info(const unsigned char *buf, uint32_t len);
+void gpsw_remote_begin(void);
+uint32_t gpsw_remote_missing(void);
+int gpsw_remote_damaged(void);
+void gpsw_close(struct gpsw_ds *ds);
+int gpsw_info_json(const struct gpsw_ds *ds);
+int gpsw_tilejson(const struct gpsw_ds *ds, const char *scheme, const char *host);
+int gpsw_tile_png(struct gpsw_ds *ds, unsigned z, uint32_t x, uint32_t y, int has_time, int64_t t0, int64_t t1, int has_diff,
+                  int64_t t0b, int64_t t1b, uint64_t max_override);
+int gpsw_tile_counts(struct gpsw_ds *ds, unsigned z, uint32_t x, uint32_t y, int has_time, int64_t t0, int64_t t1);
+int gpsw_count(struct gpsw_ds *ds, const char *bbox_str, int has_time, int64_t t0, int64_t t1);
+int gpsw_histogram(struct gpsw_ds *ds, const char *bbox_str, uint32_t bins);
+int gpsw_hotspots(struct gpsw_ds *ds, const char *bbox_str, int has_time, int64_t t0, int64_t t1, int has_diff, int64_t t0b,
+                  int64_t t1b, uint32_t max_k);
+int gpsw_poly(struct gpsw_ds *ds, const char *s, int has_time, int64_t t0, int64_t t1, uint32_t bins, uint32_t limit,
+              int include_time, int headers_only);
+int gpsw_export_csv(struct gpsw_ds *ds, const char *bbox_str, int has_time, int64_t t0, int64_t t1, uint32_t limit,
+                    int include_time);
+
+/* ---- The host: files, of which some lie "on a server" ---- */
+struct host_file {
+    const unsigned char *data;
+    unsigned char *got; /* what was delivered; NULL: the file is here */
+    uint64_t *have;     /* a bit for each byte of it */
+    uint64_t size;
+    int is_side; /* a sidecar */
+};
+struct want {
+    int handle;
+    uint64_t off, len;
+};
+static struct host_file files[MAX_FILES];
+static int file_count;
+static struct want wants[MAX_WANTS];
+static size_t want_count;
+static uint64_t delivered, waves, runs;
+static int opening; /* the most waves that opening a dataset took */
+static int damage;  /* some pieces come with a wrong byte */
+static int lasting; /* what lies on the server is wrong itself */
+static int lying;   /* and its checksums hide that */
+static int steady;  /* every question starts with nothing, and all it asks for comes at once */
+static uint64_t wrong_total, wrong_in_data; /* pieces that the reader called wrong; those that weren't a sidecar's */
+static size_t enough; /* wants in one run */
+
+int32_t gps_have(int32_t handle, uint64_t off, uint64_t len, int32_t ask);
+int32_t gps_read(int32_t handle, void *ptr, uint32_t len, uint64_t off);
+void gps_wrong(int32_t handle, uint64_t off, uint64_t len);
+
+static void die(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fputc('\n', stderr);
+    exit(1);
+}
+
+static uint64_t rng_state = 1u;
+
+static uint64_t rnd(void)
+{
+    uint64_t z = (rng_state += UINT64_C(0x9e3779b97f4a7c15));
+    z = (z ^ (z >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)) * UINT64_C(0x94d049bb133111eb);
+    return z ^ (z >> 31);
+}
+
+static uint64_t below(uint64_t n)
+{
+    return rnd() % n;
+}
+
+static double unit(void)
+{
+    return (double)(rnd() >> 11) / 9007199254740992.0;
+}
+
+/* A walk asks for the same missing piece again and again. */
+static void note(int handle, uint64_t off, uint64_t len)
+{
+    static struct {
+        uint64_t run;
+        struct want w;
+    } seen[2u * MAX_WANTS];
+    uint64_t at = (off * UINT64_C(0x9e3779b97f4a7c15) ^ len ^ (uint64_t)handle << 40) % (2u * MAX_WANTS);
+    for (; seen[at].run == runs; at = (at + 1u) % (2u * MAX_WANTS))
+        if (seen[at].w.handle == handle && seen[at].w.off == off && seen[at].w.len == len)
+            return;
+    if (want_count == MAX_WANTS)
+        die("more than %u pieces wanted at once", MAX_WANTS);
+    wants[want_count++] = (struct want){handle, off, len};
+    seen[at].run = runs;
+    seen[at].w = wants[want_count - 1u];
+}
+
+enum { AWAY, HERE, LOOK };
+
+/* Bytes from..to-1 of a file are here from now on, or not. LOOK: are they? */
+static int mark(const struct host_file *f, uint64_t from, uint64_t to, int what)
+{
+    for (uint64_t end = 0u; from < to; from = end) {
+        end = (from / 64u + 1u) * 64u < to ? (from / 64u + 1u) * 64u : to;
+        uint64_t *word = &f->have[from / 64u];
+        const uint64_t mask = UINT64_MAX >> (64u - (end - from)) << from % 64u;
+        if (what == LOOK && (*word & mask) != mask)
+            return 0;
+        *word = what == HERE ? *word | mask : what == AWAY ? *word & ~mask : *word;
+    }
+    return 1;
+}
+
+int32_t gps_have(int32_t handle, uint64_t off, uint64_t len, int32_t ask)
+{
+    const struct host_file *f = &files[handle];
+    if (f->got == NULL || off > f->size || len > f->size - off || mark(f, off, off + len, LOOK))
+        return 1; /* also what is past its end: reading it says so */
+    if (ask != 0 && want_count >= enough)
+        return -1;
+    if (ask != 0)
+        note(handle, off, len);
+    return 0;
+}
+
+int32_t gps_read(int32_t handle, void *ptr, uint32_t len, uint64_t off)
+{
+    const struct host_file *f = &files[handle];
+    if (off > f->size)
+        return -5;
+    const uint64_t n = f->size - off < len ? f->size - off : len;
+    if (gps_have(handle, off, n, 1) != 1)
+        return GPS_ABSENT;
+    memcpy(ptr, (f->got != NULL ? f->got : f->data) + off, (size_t)n);
+    return (int32_t)n;
+}
+
+static uint32_t get32(const unsigned char *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static uint64_t get64(const unsigned char *p)
+{
+    return (uint64_t)get32(p) | (uint64_t)get32(p + 4) << 32;
+}
+
+static int differs(const struct host_file *f, uint64_t off, uint64_t len)
+{
+    return memcmp(f->got + off, f->data + off, (size_t)len) != 0;
+}
+
+/* Whether these bytes, all of which are in the file, came wrong, and have a checksum of their own (docs/FORMAT.md, 4 and 7): only
+ * then can anybody say so. */
+static int is_piece(const struct host_file *f, uint64_t off, uint64_t len)
+{
+    const unsigned char *p = f->data;
+    if (memcmp(p, "GPSSIDE1", 8u) == 0) { /* a page of one of its tables */
+        const unsigned char *root = p + get64(p + 96);
+        for (uint32_t i = 0u; i < 3u * get32(root); i++) {
+            const unsigned char *t = root + 8 + 64u * (i / 3u) + 16u + 16u * (i % 3u);
+            const uint64_t bytes = (uint64_t)get32(t) * (i % 3u == 0u ? 20u : i % 3u == 1u ? 32u : 6u) + (i % 3u == 0u ? 8u : 0u), at = get64(t + 8);
+            if (len == bytes && off >= at && (off - at) % bytes == 0u && (off - at) / bytes < get32(t + 4))
+                return differs(f, off, len);
+        }
+        return 0;
+    }
+    const uint64_t blocks = get64(p + 280), tiles = get64(p + 288), pyramid = get64(p + 304), dir = get64(p + 312), index = get64(p + 320);
+    const uint64_t times = get64(p + 344), lines = get64(p + 24) / 448u + 1u, tables = 6u * get32(p + 376) * ((lines + 63u) / 64u);
+    const int time_index = times != 0u && (off == times || off == f->size - tables); /* its header and its tables have one CRC-32 */
+    if (time_index)
+        return len == (off == times ? 192u : tables) && (differs(f, times, 192u) || differs(f, f->size - tables, tables));
+    if (!differs(f, off, len))
+        return 0;
+    if (off == 0u) /* the header */
+        return len == 512u;
+    if (off < pyramid) { /* a block of points */
+        const unsigned char *offs = p + dir + 8u * blocks;
+        uint64_t lo = 0u, hi = blocks;
+        while (lo + 1u < hi) {
+            const uint64_t mid = (lo + hi) / 2u;
+            if (get64(offs + 8u * mid) <= off)
+                lo = mid;
+            else
+                hi = mid;
+        }
+        return off == get64(offs + 8u * lo) && len == get64(offs + 8u * lo + 8u) - off;
+    }
+    if (off < dir) { /* a tile of the pyramid */
+        for (const unsigned char *t = p + index; t < p + index + 32u * tiles; t += 32)
+            if (get64(t + 8) == off)
+                return len == get32(t + 24);
+        return 0;
+    }
+    if (off == dir)
+        return len == index - dir;
+    if (times == 0u || off < times)
+        return (off == index && len == 32u * tiles) || (times != 0u && off == index + 32u * tiles && len == times - off);
+    const uint64_t at = (off - times - 192u) % (64u * lines), rest = 64u * lines - at; /* in its level: 64 lines */
+    return at % 4096u == 0u && len == (rest < 4096u ? rest : 4096u);
+}
+
+/* The reader says that these bytes are wrong. Then they have to come again. */
+void gps_wrong(int32_t handle, uint64_t off, uint64_t len)
+{
+    struct host_file *f = &files[handle];
+    wrong_total++;
+    wrong_in_data += !f->is_side;
+    if (lasting && (off > f->size || len > f->size - off))
+        return; /* the file ends too early */
+    if (f->got == NULL || off > f->size || len > f->size - off || (!lasting && !is_piece(f, off, len)))
+        die("the reader calls %" PRIu64 " bytes at %" PRIu64 " of file %d wrong, but they are right, or have no checksum of their own", len, off, (int)handle);
+    mark(f, off, off + len, AWAY);
+    memset(f->got + off, 0xa5, (size_t)len);
+}
+
+static void begin(void)
+{
+    enough = !steady && below(3u) == 0u ? 1u + (size_t)below(500u) : MAX_WANTS;
+    runs++;
+    want_count = 0u;
+    gpsw_remote_begin();
+}
+
+/* A file, from now on `data`. remote: it lies on a server, and nothing of it is here yet. */
+static int add_bytes(const unsigned char *data, uint64_t size, int remote)
+{
+    if (file_count == MAX_FILES)
+        die("more than %d files", MAX_FILES);
+    struct host_file *f = &files[file_count];
+    *f = (struct host_file){.data = data, .size = size};
+    if (remote) {
+        f->got = malloc((size_t)size + 1u);
+        f->have = calloc((size_t)(size / 64u) + 1u, sizeof *f->have);
+        if (f->got == NULL || f->have == NULL)
+            die("out of memory");
+        memset(f->got, 0xa5, (size_t)size);
+    }
+    return file_count++;
+}
+
+static void forget(void)
+{
+    for (int i = 0; i < file_count; i++) {
+        if (files[i].got != NULL) {
+            memset(files[i].got, 0xa5, (size_t)files[i].size);
+            mark(&files[i], 0u, files[i].size, AWAY);
+        }
+    }
+}
+
+/* Brings what was asked for, or only some of it, with some bytes around it. */
+static void deliver(void)
+{
+    const int all = steady || below(4u) != 0u;
+    const uint64_t around = !steady && below(3u) == 0u ? below(20000u) : 0u;
+    if (want_count == 0u)
+        return; /* only something wrong, which the next run asks for */
+    const size_t at_least = (size_t)below(want_count);
+    waves++;
+    for (size_t i = 0u; i < want_count; i++) {
+        struct host_file *f = &files[wants[i].handle];
+        if (!all && i != at_least && below(2u) == 0u)
+            continue;
+        const uint64_t from = wants[i].off - (wants[i].off < around ? wants[i].off : around);
+        const uint64_t end = wants[i].off + wants[i].len + around, to = end < f->size ? end : f->size;
+        memcpy(f->got + from, f->data + from, (size_t)(to - from));
+        mark(f, from, to, HERE);
+        delivered += to - from;
+        if (damage && below(want_count < 4u ? 4u : want_count) == 0u)
+            f->got[from + below(to - from)] ^= (unsigned char)(1u << below(8u));
+    }
+}
+
+/* ---- Datasets ---- */
+struct data {
+    struct gpsw_ds *here, *there;
+    const unsigned char *head; /* the .gpsm, or the start of the .gpt2 */
+    uint64_t size;             /* of the .gpsm or the .gpt2 */
+    uint32_t head_len, parts, start; /* start: how much of the sidecar the reader opens it with */
+    int handles[MAX_FILES / 2], side; /* on the server. side: -1 without a sidecar */
+    double box[4]; /* west, south, east, north */
+    struct {
+        double lon, lat;
+        int64_t ts;
+    } place[PLACES]; /* of points in the file */
+    int places, has_time;
+    int64_t t_min, t_max, t_step;
+};
+
+/* The reader gets the first `len` bytes of the sidecar in memory of exactly that size, and only while it opens the dataset: so ASan
+ * sees a read past their end, or after that. */
+static struct gpsw_ds *open_with(const struct data *d, uint32_t len, uint32_t parts)
+{
+    unsigned char *const start = len != 0u ? malloc(len) : NULL;
+    if (len != 0u && start == NULL)
+        die("out of memory");
+    if (len != 0u)
+        memcpy(start, files[d->side].data, len);
+    struct gpsw_ds *const ds = gpsw_open_remote(start, len, d->side, d->head, d->head_len, d->handles, parts, d->size, "x");
+    free(start);
+    return ds;
+}
+
+/* Opens it on the server, as often as it takes. NULL if it could, else why not. (With a wrong sidecar the page would then open the
+ * dataset without one: that is another --plain here.) */
+static const char *open_there(struct data *d)
+{
+    const struct host_file *side = d->side < 0 ? NULL : &files[d->side];
+    if (d->there != NULL)
+        gpsw_close(d->there);
+    d->there = NULL;
+    uint32_t len = 0u;
+    if (side != NULL) {
+        uint64_t root_end = 0u, bytes = 0u;
+        if (gpsw_remote_info(side->data, (uint32_t)(side->size < 65536u ? side->size : 65536u)) != 0)
+            return gpsw_last_error();
+        if (sscanf((const char *)gpsw_out_ptr(), "{\"root_end\":%" SCNu64 ",\"bytes\":%" SCNu64, &root_end, &bytes) != 2)
+            die("%s", (const char *)gpsw_out_ptr());
+        if (root_end > side->size || (bytes != side->size && !lasting))
+            return "the sidecar ends too early";
+        len = d->start = (uint32_t)root_end;
+    }
+    const uint64_t wrong_before = wrong_total;
+    for (int tries = 0;; tries++) {
+        const uint64_t wrong = wrong_total;
+        begin();
+        d->there = open_with(d, len, d->parts);
+        const int done = d->there != NULL, missing = gpsw_remote_missing() != 0u, damaged = gpsw_remote_damaged();
+        if (done && (missing || damaged))
+            die("a dataset is open although its index isn't all here, and right");
+        if (done || side != NULL || (!missing && !damaged) || (lasting && wrong_total - wrong_before >= 3u)) {
+            opening = tries > opening ? tries : opening;
+            return done ? NULL : gpsw_last_error();
+        }
+        if (want_count == 0u && wrong_total == wrong)
+            die("a dataset doesn't open, and the reader doesn't say what is missing or wrong: %s", gpsw_last_error());
+        if (tries == 5000)
+            die("a dataset isn't open after %d tries", tries);
+        deliver();
+    }
+}
+
+static double number_after(const char *text, const char *name, int index)
+{
+    const char *p = strstr(text, name);
+    if (p == NULL)
+        die("%s isn't in %s", name, text);
+    p += strlen(name);
+    while (index-- > 0)
+        p = strchr(p, ',') + 1;
+    return strtod(p, NULL);
+}
+
+/* 2008-02-02T15:36:08Z in a line of CSV -> seconds since 1970 */
+static int64_t time_in(const char *line)
+{
+    int y = 1970, mo = 1, day = 1, h = 0, mi = 0, s = 0;
+    const char *t = strchr(line, 'T');
+    while (t != NULL && t > line && t[-1] != ',')
+        t--;
+    if (t == NULL || sscanf(t, "%d-%d-%dT%d:%d:%d", &y, &mo, &day, &h, &mi, &s) != 6)
+        die("no time in %.60s", line);
+    const int64_t of_year = (153 * (mo + (mo > 2 ? -3 : 9)) + 2) / 5 + day - 1, year = y - (mo <= 2);
+    return (year * 365 + year / 4 - year / 100 + year / 400 + of_year - 719468) * 86400 + h * 3600 + mi * 60 + s;
+}
+
+/* What the dataset says about itself. */
+static void describe(struct data *d, struct gpsw_ds *ds)
+{
+    if (gpsw_info_json(ds) != 0)
+        die("%s", gpsw_last_error());
+    const char *info = (const char *)gpsw_out_ptr();
+    const int empty = strstr(info, "\"bounds\":null") != NULL;
+    for (int i = 0; i < 4; i++)
+        d->box[i] = empty ? (i % 2 == 0 ? 180.0 : 85.0) * (i < 2 ? -1.0 : 1.0) : number_after(info, "\"bounds\":[", i);
+    d->has_time = strstr(info, "\"time\":") != NULL;
+    if (d->has_time) {
+        d->t_min = (int64_t)number_after(info, "\"time\":{\"min\":", 0);
+        d->t_max = (int64_t)number_after(info, "\"max\":", 0);
+        d->t_step = (int64_t)number_after(info, "\"step\":", 0);
+    }
+}
+
+/* Questions that aren't about nothing need places and times of points. This takes some from a box. */
+static void add_places(struct data *d, const char *box, int upto, uint32_t rows)
+{
+    if (gpsw_export_csv(d->here, box, 0, 0, 0, rows, d->has_time) != 0)
+        return;
+    const char *line = (const char *)gpsw_out_ptr();
+    while ((line = strchr(line, '\n')) != NULL && line[1] != '\0' && d->places < upto) {
+        d->place[d->places].lon = number_after(line, "\n", 0);
+        d->place[d->places].lat = number_after(line, "\n", 1);
+        d->place[d->places++].ts = d->has_time ? time_in(line + 1) : 0;
+        line++;
+    }
+}
+
+/* ---- Questions ---- */
+struct question {
+    int kind, has_time, has_diff, include_time, headers_only;
+    unsigned z;
+    uint32_t x, y, bins, limit, k;
+    int64_t t0, t1, t0b, t1b;
+    char shape[2048], says[2400];
+};
+
+static int64_t near_ts; /* of the point that the question is about */
+
+static void random_place(const struct data *d, double *lon, double *lat)
+{
+    near_ts = d->t_min + (int64_t)below((uint64_t)(d->t_max - d->t_min) + 1u);
+    if (d->places > 0 && below(8u) != 0u) {
+        const int i = (int)below((uint64_t)d->places);
+        const double spread = below(2u) == 0u ? 0.0 : pow(10.0, -1.0 - 5.0 * unit());
+        *lon = d->place[i].lon + spread * (unit() - 0.5);
+        *lat = d->place[i].lat + spread * (unit() - 0.5);
+        near_ts = d->place[i].ts;
+    } else {
+        *lon = d->box[0] + unit() * (d->box[2] - d->box[0]);
+        *lat = d->box[1] + unit() * (d->box[3] - d->box[1]);
+    }
+    *lon = fmin(fmax(*lon, -180.0), 180.0);
+    *lat = fmin(fmax(*lat, -85.05), 85.05);
+}
+
+static void random_times(const struct data *d, int64_t *t0, int64_t *t1)
+{
+    const int64_t span = d->t_max - d->t_min + 1;
+    const uint64_t length = (uint64_t)((double)span * pow(10.0, -4.0 * unit()));
+    switch (below(10u)) {
+    case 0u:
+        *t0 = INT64_MIN;
+        *t1 = INT64_MAX;
+        return;
+    case 1u: /* one second */
+        *t0 = *t1 = near_ts;
+        return;
+    case 2u: /* nothing */
+        *t0 = d->t_max + d->t_step + 5;
+        *t1 = *t0 + 100;
+        return;
+    case 3u:
+        *t0 = d->t_min - 7;
+        *t1 = near_ts;
+        return;
+    case 4u:
+        *t0 = near_ts;
+        *t1 = d->t_max + 7;
+        return;
+    case 5u:
+        *t0 = d->t_min + (int64_t)below((uint64_t)span);
+        *t1 = *t0 + (int64_t)length;
+        return;
+    default:
+        *t0 = near_ts - (int64_t)below(length + 1u);
+        *t1 = *t0 + (int64_t)length;
+    }
+}
+
+static const double PI = 3.14159265358979323846;
+
+/* As www/app.js asks about its view, and about the pixel under the mouse: from the middle of the first unit to that of the last. */
+static void random_view(double lon, double lat, char *out, size_t cap)
+{
+    const double world = 4294967296.0, z = (double)below(22u), pixel = ldexp(1.0, 24 - (int)z), across = ldexp(1.0, 8 + (int)z);
+    const double w = below(4u) == 0u ? 1.0 : 1.0 + (double)below(1600u), h = w == 1.0 ? 1.0 : 1.0 + (double)below(1000u);
+    const double x = floor((lon + 180.0) / 360.0 * across), y = floor((1.0 - asinh(tan(lat * PI / 180.0)) / PI) / 2.0 * across);
+    const double x0 = fmax(0.0, x - floor(unit() * w)), y0 = fmax(0.0, y - floor(unit() * h));
+    const double x1 = fmin(across, x0 + w) * pixel - 0.5, y1 = fmin(across, y0 + h) * pixel - 0.5;
+    snprintf(out, cap, "%.9f,%.9f,%.9f,%.9f", (x0 * pixel + 0.5) / world * 360.0 - 180.0,
+             atan(sinh(PI * (1.0 - 2.0 * y1 / world))) * 180.0 / PI, x1 / world * 360.0 - 180.0,
+             atan(sinh(PI * (1.0 - 2.0 * (y0 * pixel + 0.5) / world))) * 180.0 / PI);
+}
+
+static void random_box(const struct data *d, double lon, double lat, char *out, size_t cap)
+{
+    const double w = 360.0 * pow(10.0, -6.0 * unit()), h = w * (0.2 + unit());
+    if (below(3u) == 0u)
+        random_view(lon, lat, out, cap);
+    else if (below(16u) == 0u) /* the page asks for the times of all points like this */
+        snprintf(out, cap, "-180,-85.05112877980659,180,85.05112877980659");
+    else if (below(16u) == 0u)
+        snprintf(out, cap, "%.9f,%.9f,%.9f,%.9f", d->box[0], d->box[1], d->box[2], d->box[3]);
+    else
+        snprintf(out, cap, "%.6f,%.6f,%.6f,%.6f", fmax(-180.0, lon - w * unit()), fmax(-85.05, lat - h * unit()),
+                 fmin(180.0, lon + w * unit()), fmin(85.05, lat + h * unit()));
+}
+
+static void random_question(const struct data *d, struct question *q)
+{
+    static const uint32_t BINS[3] = {64u, 128u, 256u};
+    memset(q, 0, sizeof *q);
+    q->kind = (int)below(20u);
+    double lon, lat;
+    random_place(d, &lon, &lat);
+    q->has_time = d->has_time && below(3u) != 0u;
+    if (q->has_time)
+        random_times(d, &q->t0, &q->t1);
+    q->has_diff = q->has_time && below(4u) == 0u;
+    if (q->has_diff)
+        random_times(d, &q->t0b, &q->t1b);
+    if (q->kind < 9) { /* a tile */
+        q->z = (unsigned)below(25u);
+        const double n = (double)(UINT32_C(1) << q->z), rad = lat * PI / 180.0;
+        q->x = (uint32_t)fmin(n - 1.0, fmax(0.0, (lon + 180.0) / 360.0 * n));
+        q->y = (uint32_t)fmin(n - 1.0, fmax(0.0, (1.0 - log(tan(rad) + 1.0 / cos(rad)) / PI) / 2.0 * n));
+        q->limit = below(3u) == 0u ? 1u + (uint32_t)below(1000u) : 0u; /* max= */
+        snprintf(q->says, sizeof q->says, "tile %u/%" PRIu32 "/%" PRIu32 " %s", q->z, q->x, q->y, q->kind < 5 ? "counts" : "png");
+        return;
+    }
+    random_box(d, lon, lat, q->shape, sizeof q->shape);
+    q->bins = BINS[below(3u)];
+    q->k = 1u + (uint32_t)below(8u);
+    q->limit = 1u + (uint32_t)below(below(4u) == 0u ? 20000u : 200u);
+    q->include_time = d->has_time && below(2u) == 0u;
+    if (q->kind >= 16) { /* a star, whose rays never cross */
+        const double r = 60.0 * pow(10.0, -5.0 * unit());
+        const int corners = 3 + (int)below(9u);
+        size_t at = 0u;
+        for (int i = 0; i < corners; i++) {
+            const double angle = 2.0 * PI * (i + 0.8 * unit()) / corners, ray = r * (0.3 + unit());
+            at += (size_t)snprintf(q->shape + at, sizeof q->shape - at, "%s%.6f,%.6f", i > 0 ? "," : "",
+                                   fmin(180.0, fmax(-180.0, lon + ray * cos(angle))), fmin(85.05, fmax(-85.05, lat + ray * sin(angle))));
+        }
+        q->headers_only = below(8u) == 0u;
+        q->bins = below(3u) == 0u && d->has_time ? q->bins : 0u;
+        q->limit = q->bins == 0u && below(2u) == 0u ? q->limit : 0u;
+        q->has_time = q->has_time && q->bins == 0u;
+    }
+    static const char *const KIND[11] = {"count", "count", "count", "histogram", "hotspots", "hotspots", "export", "poly", "poly", "poly", "poly"};
+    snprintf(q->says, sizeof q->says, "%s %s bins=%" PRIu32 " limit=%" PRIu32 " k=%" PRIu32 " times=%d head=%d", KIND[q->kind - 9], q->shape,
+             q->bins, q->limit, q->k, q->include_time, q->headers_only);
+}
+
+/* The question before, about another time: as a page asks when somebody drags one end of its timeline. */
+static void next_question(const struct data *d, struct question *q)
+{
+    if (q->says[0] == '\0' || !d->has_time || q->kind == 12 || (q->kind >= 16 && q->bins != 0u) || below(3u) != 0u) {
+        random_question(d, q);
+        return;
+    }
+    const struct question was = *q;
+    random_times(d, &q->t0, &q->t1);
+    q->has_time = 1;
+    if (was.has_time && below(4u) == 0u)
+        q->has_time = q->has_diff = 0;
+    else if (was.has_time && below(2u) == 0u)
+        q->t0 = was.t0 < q->t1 ? was.t0 : q->t1;
+    else if (was.has_time)
+        q->t1 = was.t1 > q->t0 ? was.t1 : q->t0;
+}
+
+static int ask(struct gpsw_ds *ds, const struct question *q)
+{
+    if (q->kind < 5)
+        return gpsw_tile_counts(ds, q->z, q->x, q->y, q->has_time, q->t0, q->t1);
+    if (q->kind < 9)
+        return gpsw_tile_png(ds, q->z, q->x, q->y, q->has_time, q->t0, q->t1, q->has_diff, q->t0b, q->t1b, q->limit);
+    if (q->kind < 12)
+        return gpsw_count(ds, q->shape, q->has_time, q->t0, q->t1);
+    if (q->kind == 12)
+        return gpsw_histogram(ds, q->shape, q->bins);
+    if (q->kind < 15)
+        return gpsw_hotspots(ds, q->shape, q->has_time, q->t0, q->t1, q->has_diff, q->t0b, q->t1b, q->k);
+    if (q->kind == 15)
+        return gpsw_export_csv(ds, q->shape, q->has_time, q->t0, q->t1, q->limit, q->include_time);
+    return gpsw_poly(ds, q->shape, q->has_time, q->t0, q->t1, q->bins, q->limit, q->include_time, q->headers_only);
+}
+
+struct answer {
+    int rc;
+    uint32_t len;
+    uint64_t u[3];
+    unsigned char *bytes;
+    char error[256];
+};
+
+static void take_answer(struct answer *a, int rc)
+{
+    a->rc = rc;
+    a->len = rc == 0 ? gpsw_out_len() : 0u;
+    for (int i = 0; i < 3; i++)
+        a->u[i] = rc == 0 ? gpsw_out_u64(i) : 0u;
+    a->bytes = malloc((size_t)a->len + 1u);
+    if (a->bytes == NULL)
+        die("out of memory");
+    if (a->len != 0u)
+        memcpy(a->bytes, gpsw_out_ptr(), a->len);
+    a->bytes[a->len] = '\0';
+    snprintf(a->error, sizeof a->error, "%s", rc != 0 ? gpsw_last_error() : "");
+}
+
+static const char *text_of(const struct answer *a)
+{
+    return a->bytes[0] >= ' ' && a->bytes[0] < 127u ? (const char *)a->bytes : "(not text)";
+}
+
+static int same_answer(const struct answer *a, const struct answer *b)
+{
+    return a->rc == b->rc && a->len == b->len && memcmp(a->bytes, b->bytes, a->len) == 0 && memcmp(a->u, b->u, sizeof a->u) == 0 &&
+           strcmp(a->error, b->error) == 0;
+}
+
+enum outcome { ANSWERED, SPOILED, GIVEN_UP };
+
+/* Asks the dataset on the server as often as it takes. SPOILED: it says that something is wrong, and that stays so. GIVEN_UP: the
+ * page doesn't want the answer any more. Whatever the last run left behind then must not matter to the next question. */
+static enum outcome ask_there(const struct data *d, const struct question *q, struct answer *got, uint64_t *rounds)
+{
+    const uint64_t wrong_before = wrong_total;
+    for (uint64_t round = 0u;; round++) {
+        const uint64_t wrong = wrong_total;
+        begin();
+        const int rc = ask(d->there, q);
+        *rounds = round;
+        if (gpsw_remote_missing() == 0u && !gpsw_remote_damaged()) {
+            take_answer(got, rc);
+            return ANSWERED;
+        }
+        if (gpsw_remote_damaged() && wrong_total == wrong) {
+            if (lying)
+                return SPOILED;
+            die("%s: something is wrong, but the reader doesn't say what: %s", q->says, gpsw_last_error());
+        }
+        if (want_count == 0u && wrong_total == wrong)
+            die("%s: something is missing, but nothing is asked for", q->says);
+        if (lasting && wrong_total - wrong_before >= 3u)
+            return SPOILED;
+        if (below(50u) == 0u)
+            return GIVEN_UP;
+        if (round == 5000u)
+            die("%s: no answer after %" PRIu64 " rounds", q->says, round);
+        deliver();
+    }
+}
+
+#endif

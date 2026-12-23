@@ -4,7 +4,7 @@
 [![release](https://img.shields.io/github/v/release/srir84/gps-tile-server)](https://github.com/srir84/gps-tile-server/releases)
 [![license: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-Turn billions of GPS points into an interactive heat map with time scrubbing, exact box counts, time histograms, and streamed CSV export — without running a database. One `≤ 512 KiB` C11 binary (`zlib` only) and one immutable compressed `.gpt2` file per dataset, serving 1.22 billion timed points out-of-RAM inside a 4 GiB cap.
+Turn billions of GPS points into an interactive heat map with time scrubbing, exact box counts, time histograms, and streamed CSV export — without running a database. One `≤ 512 KiB` C11 binary (`zlib` only) and one immutable compressed `.gpt2` file per dataset, serving 1.22 billion timed points out-of-RAM inside a 4 GiB cap. Or no server at all: the same file can [lie on any web host](#put-the-map-on-any-web-server), and the browser reads the parts that it needs.
 
 ![Interactive time scrubbing over 1.22 billion timed NOAA AIS ship positions in one 4.88 GiB .gpt2 file: Lake Superior shipping stops in mid-January and resumes in late March](docs/images/readme-ais-scrub.gif)
 <sub><b>1.22 billion timed NOAA AIS ship positions</b> (US waters, Jan–May 2023) in one <code>4.88 GiB</code> <code>.gpt2</code> file (<code>4.30 B/pt</code>). Above: scrubbing a 14-day window across the embedded Wavelet Matrix. In the 4 GiB held-out benchmark below (600 non-tile-aligned 1h/1d boxes), the same file answers at <b><code>5.79 ms</code> p50 / <code>17.87 ms</code> p95</b> (<code>164.4 MiB</code> peak process RSS / <code>VmHWM</code>).</sub>
@@ -103,6 +103,68 @@ cc -o count examples/library/count.c $(pkg-config --cflags --libs gpstiles)
 
 If `pkg-config` doesn't find it (on Fedora, or with another `PREFIX`), say where it is: `export PKG_CONFIG_PATH=/usr/local/lib/pkgconfig`. [`examples/library/count.c`](examples/library/count.c) is a complete program.
 
+### Put the map on any web server
+
+No program of ours has to run there. The folder below can lie on a static web host or in object storage: the reader runs in the visitor's browser, fetches only the parts of the file that an answer needs, checks each of them, and computes the same exact answers as `gpstiles serve`.
+
+```bash
+make && make wasm                                # once; `make wasm` needs Emscripten or Docker
+python3 tools/site.py site/ ships.gpt2           # the page, your data, and a small index beside it
+python3 tools/site.py site/ --serve 8000         # look at it on this computer. Then upload the folder
+```
+
+The page shows tiles of any time window, exact counts in boxes and polygons, histograms, hotspots and CSV exports. Three things differ from `gpstiles serve`:
+
+- The timeline shows all points, not those in view, until you draw a box.
+- A question that needs more than 64 MB of the file is refused, never answered in part. Ask about a smaller place or a shorter time.
+- There is no "Copy API": nobody else could use the address.
+
+| The host needs | Because |
+|---|---|
+| HTTPS | Browsers allow service workers only there, and on `localhost` |
+| HTTP `Range` requests | The reader asks for parts of files. Nearly all hosts send them. Tried: nginx, Caddy, and object storage with S3's interface (SeaweedFS). From others, such as `python3 -m http.server`, it fetches a dataset of up to 64 MB whole |
+| Room for large files | GitHub Pages, for example, takes files of up to 100 MB |
+| CORS, if the data lie on another host than the page | `python3 tools/site.py --index-only ships.gpt2` writes the small index beside them, and `?url=https://…/ships.gpt2` opens them in any such page, if their host allows it |
+
+<details><summary>On Amazon S3, and when you replace data</summary>
+
+- Use the bucket's normal address, `https://BUCKET.s3.REGION.amazonaws.com/index.html`. Its *website* address has no HTTPS.
+- Everybody has to be allowed to read the files. A new bucket doesn't allow that.
+- For data on another host than the page, this is the bucket's CORS setting:
+  ```json
+  [{"AllowedOrigins": ["https://maps.example.org"], "AllowedMethods": ["GET"], "AllowedHeaders": ["Range"]}]
+  ```
+- New data for the same address, on any host: upload the `.gpt2` files first, then the `.gpsm`, and the `.gpri` last. Pages that are open notice it and go on with the new data.
+
+</details>
+
+Cut long data into pieces of time, and add one file for all time. Then a question about one day leaves the rest alone:
+
+```bash
+gpstiles build --grid 0:300 -o week-01.gpt2 day-01.pts day-02.pts …    # one for each week; --grid says START:STEP, the same for all
+gpstiles manifest add ships.gpsm week-*.gpt2
+gpstiles merge --rollup ships.gpsm
+python3 tools/site.py site/ ships.gpsm
+```
+
+(The grid has a border every 65,536 steps, here every 227 days. `build` refuses a file that crosses one: end it there, and begin another.)
+
+<details><summary>What visitors wait for</summary>
+
+The 1.2 billion ship positions take 7.8 GB: 22 weekly files, and one for all times. This is what a visitor waits for over a line of 40 ms per round trip and 50 Mbit/s (simulated on one Mac):
+
+| | Wait | Fetched |
+|---|---:|---:|
+| First visit in Chrome, until the map is drawn | 1.0 s | 2.9 MB |
+| Second visit | 0.2 s | 0.2 MB |
+| An exact count of a place in a window of time | half within 0.25 s, 95 % within 0.8 s | 0.8 MB (median) |
+| New York in one week: 35 tiles, count, hotspots, histogram | 1.3 to 2.1 s | 6 to 11 MB |
+| The whole US in one week | 7.5 s | 44 MB |
+
+How it works, and what happens when a server fails or the data are replaced: [`docs/DESIGN.md`](docs/DESIGN.md) section 9.7.
+
+</details>
+
 ## Benchmarks
 
 Every number below is measured inside strictly sequential Docker containers capped at **`4 GiB` RAM (`swap=0`, 4 CPUs)** over **600 frozen, non-tile-aligned held-out spatio-temporal boxes** (`6 classes × 100 boxes`) per dataset, verified with **`0` OOM kills** and **`0` count/pixel mismatches** against independent raw-data oracles (DuckDB over raw Parquet; standalone C11 scanner over raw zips/CSVs).
@@ -134,6 +196,7 @@ All three datasets also built and passed `gpstiles verify` inside the same `4 Gi
 | PostGIS | Transactional CRUD, polygons/lines, spatial joins, CRS reprojection | Strictly read-only Web Mercator points + optional bucketed time; `29×–38×` smaller disk (`4.88` vs `186.43 GiB` on AIS) and `42×–94×` lower warm median latency |
 | [datamaps](https://github.com/e-n-f/datamaps) (Erica Fischer) | Minimalist CLI dot-density PNGs over an `mmap`-ed Z-order file | Builds on the same sorted Z-order idea; adds compressed `pread()` `.gpt2` with per-block CRC-32, exact box/hover counts, Wavelet-Matrix time filtering & histograms, streamed CSV export, GPX/quoted-CSV import, and an embedded Leaflet UI |
 | tippecanoe | Pre-built vector tiles with per-feature attributes (often dropping points at low zooms) | Draws every point on demand from sorted Z-order slices + sparse dense-tile pyramids with no point dropping |
+| [PMTiles](https://github.com/protomaps/PMTiles) | Ready-made tiles of any kind, straight from object storage | The [same way of hosting](#put-the-map-on-any-web-server), but the file holds the points, not pictures or shapes made of them: every time window, count, histogram and export is computed from them in the browser, exactly |
 | datashader | Arbitrary Python/Dask/Numba rasterization pipelines | Same aggregate-every-point heat map as a `≤ 512 KiB` standalone C server |
 
 ## How it works
@@ -154,10 +217,10 @@ Number map squares in a "Z" pattern: two bits per zoom pick a quarter, so **ever
 
 **Start reading the C code at:**
 - [`geo_code()` in `src/geo.c`](src/geo.c#L74) — 64-bit Morton Z-order bit interleaving
-- [`gpt2_tile_counts()` in `src/gpt2.c`](src/gpt2.c#L3204) — `.gpt2` sparse-pyramid + superblock tile renderer
+- [`gpt2_tile_counts()` in `src/gpt2.c`](src/gpt2.c#L3545) — `.gpt2` sparse-pyramid + superblock tile renderer
 - [`count_cell()` in `src/render.c`](src/render.c#L26) — 30-line implicit quadtree subdivision (v1 `.gpt` engine)
 - [`for64_encode_super()` in `src/for64.c`](src/for64.c#L116) — superblocked Frame-of-Reference delta compression
-- [`wm_range_count_many()` in `src/wm.c`](src/wm.c#L3109) — level-synchronous empty-dropping Wavelet-Matrix time engine
+- [`wm_range_count_many()` in `src/wm.c`](src/wm.c#L3348) — level-synchronous empty-dropping Wavelet-Matrix time engine
 - [`server_run()` in `src/server.c`](src/server.c#L5592) — non-blocking HTTP/1.1 keep-alive `poll()` reactor + isolated worker pools
 
 ## Real-world gallery
@@ -251,7 +314,7 @@ gpstiles serve data/build/uber.gpt2
 - **Docker:** [`Dockerfile`](Dockerfile) builds a multi-stage minimal image (`debian:bookworm-slim` + `tini` + `zlib1g`, non-root user, `/healthz` ready).
 - **Linux systemd:** hardened unit in [`packaging/gpstiles.service`](packaging/gpstiles.service).
 - **macOS launchd:** `make deploy` / `make status` / `make rollback` / `make undeploy` (reads `.gpt`/`.gpt2` paths from `~/.local/gpstiles/datasets.conf`).
-- **Verification suite:** `make check` (unit tests, the fuzz corpus of 7 targets, every read, write and allocation failing in turn, end-to-end tests, headless Chrome), `make sanitize` (ASan + UBSan), `make tsan` (ThreadSanitizer), `make release-test` (reproducible archive `<= 512 KiB` stripped), `make check-data` (real datasets vs `awk`/Python/DuckDB).
+- **Verification suite:** `make check` (unit tests, the fuzz corpus of 8 targets, every read, write and allocation failing in turn, end-to-end tests, headless Chrome), `make sanitize` (ASan + UBSan), `make tsan` (ThreadSanitizer), `make release-test` (reproducible archive `<= 512 KiB` stripped), `make check-data` (real datasets vs `awk`/Python/DuckDB).
 - **Docs & history:** architecture in [`docs/DESIGN.md`](docs/DESIGN.md), test strategy in [`docs/TESTING.md`](docs/TESTING.md), benchmarks in [`bench/README.md`](bench/README.md), build log in [`docs/steps/`](docs/steps/README.md).
 
 </details>
@@ -263,6 +326,7 @@ gpstiles serve data/build/uber.gpt2
 - **Single-line CSV only:** embedded commas and escaped `""` inside quoted fields are parsed, and text after a quoted word belongs to the field (`"LANDON" LOBSTAH`; with `--polyline` such a row is malformed); multiline fields spanning a raw `\n` inside quotes, and rows where it isn't clear which comma ends a field, are counted as malformed.
 - **Read-only, IPv4, no TLS:** listens on `127.0.0.1` by default; terminate TLS at a reverse proxy (`--allow-host`, `--cors`, `--public-cache`).
 - **VM-cold caveat:** Docker benchmarks on macOS evict Linux-VM page cache (`0.0%` resident via `mincore()`), but macOS may still cache `Docker.raw` on the host; bare-metal Linux NVMe cold benchmarks are separate.
+- **Maps on a web host:** a question that needs more than 64 MB of the data is refused (`422`): cut long data into weeks or months.
 - **v1 `.gpt` legacy format:** memory-mapped with no block checksums (don't overwrite in place while serving). Use `.gpt2` for all new datasets.
 - **Only `(0, 0)` is skipped:** exact 0° latitude or 0° longitude points are kept; without internet, or with `serve --basemap none`, the map has a dark background.
 

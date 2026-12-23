@@ -1,12 +1,13 @@
 #!/bin/bash
 # tools/fuzz.sh: build, smoke-test, soak (>= 24.0 real measured CPU-hours), and coverage-preserving
-# merge-minimize the 7 Clang libFuzzer targets with CRC-repairing custom mutators (DESIGN §12.9, TESTING §9).
+# merge-minimize the 8 Clang libFuzzer targets with CRC-repairing custom mutators (DESIGN §12.9, TESTING §9).
 # Usage:
 #   bash tools/fuzz.sh build [extra_cflags...]
 #   bash tools/fuzz.sh smoke [seconds_per_target]
 #   bash tools/fuzz.sh soak [target_cpu_hours]      # default 24.0 real measured CPU-hours (>= 86,400 CPU-s)
 #   bash tools/fuzz.sh soak-wall <wall_seconds>     # short fixed-wall dry-run check
 #   bash tools/fuzz.sh merge <work_corpus_dir> <dest_corpus_dir>
+#   bash tools/fuzz.sh evidence                     # the hash that a soak's evidence is bound to
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -36,14 +37,15 @@ compute_source_sha256() {
     LC_ALL=C sh -c 'cat src/*.c src/*.h 2>/dev/null' | (sha256sum 2>/dev/null || shasum -a 256) | awk '{print $1}'
 }
 
-# Evidence hash covers production C sources, ALL fuzz targets/mutators/oracles, fuzz.sh build flags,
-# and embedded www/ assets so any change to either target or fuzzer invalidates stale soak evidence!
+# Evidence hash covers production C sources, the browser reader's, ALL fuzz targets/mutators/oracles, fuzz.sh build
+# flags, and embedded www/ assets so any change to either target or fuzzer invalidates stale soak evidence!
 compute_evidence_sha256() {
     python3 -I -B - <<'PY'
 import glob, hashlib
 files = sorted(set(
     glob.glob("src/*.c") + glob.glob("src/*.h") +
     glob.glob("tests/fuzz/*.c") + glob.glob("tests/fuzz/*.h") +
+    glob.glob("wasm/*.c") + glob.glob("wasm/*.h") + ["tests/wasm/remote_host.h"] +
     ["tools/fuzz.sh", "www/index.html", "www/app.css", "www/app.js"]
 ))
 h = hashlib.sha256()
@@ -58,7 +60,8 @@ PY
 
 FUZZ_CC="$(pick_fuzz_cc)" || { echo "fuzz.sh: no Clang with libFuzzer found" >&2; exit 2; }
 OUT_DIR="${FUZZ_OUT_DIR:-build/fuzz}"
-ALL_TARGETS=(for64 gpt2 wm http import counts manifest)
+ALL_TARGETS=(for64 gpt2 wm http import counts manifest sidecar)
+WASM_SRC="$(sed -n 's/^WASM_SRC *:= *//p' Makefile)" # the sidecar's target reads files with the browser reader
 
 build_targets_into() {
     local dest="$1"
@@ -86,14 +89,28 @@ build_targets_into() {
     "$FUZZ_CC" $flags -c -o "$dest/obj/www.o" "$dest/gen/www.c"
     lib_objs+=("$dest/obj/www.o")
 
+    local wasm_objs=() as_wasm="-DGPSTILES_WASM -D_POSIX_C_SOURCE=200809L"
+    if [[ " $target_list " == *" sidecar "* ]]; then
+        mkdir -p "$dest/obj/wasm"
+        for src in $WASM_SRC; do
+            local obj="$dest/obj/wasm/$(basename "$src" .c).o"
+            "$FUZZ_CC" $flags $as_wasm -c -o "$obj" "$src"
+            wasm_objs+=("$obj")
+        done
+    fi
+
     local count=0
     for t in $target_list; do
         local fsrc="tests/fuzz/fuzz_${t}.c"
-        local fbin="$dest/fuzz_${t}"
+        local fbin="$dest/fuzz_${t}" objs=("${lib_objs[@]}") more=""
+        if [ "$t" = sidecar ]; then
+            objs=("${wasm_objs[@]}")
+            more="$as_wasm"
+        fi
         "$FUZZ_CC" -std=c11 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror -O1 -g -fno-omit-frame-pointer \
             -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all -D_FILE_OFFSET_BITS=64 -DGPSTILES_LIBFUZZER \
-            -pthread -Isrc -Itests -Itests/fuzz -I"$dest/gen" $extra_flags \
-            -o "$fbin" "$fsrc" "${lib_objs[@]}" -lm -lz
+            -pthread -Isrc -Itests -Itests/fuzz -I"$dest/gen" $extra_flags $more \
+            -o "$fbin" "$fsrc" "${objs[@]}" -lm -lz
         count=$((count + 1))
     done
     echo "fuzz.sh: built ${count} libFuzzer target(s) in $dest using $FUZZ_CC ($extra_flags)"
@@ -155,7 +172,7 @@ run_soak_impl() {
     mkdir -p "$work" "$logs"
     cp -R tests/fuzz/corpus/* "$work/"
 
-    # Launch 12 independent libFuzzer workers (1 per core on 12-core Apple Silicon -> ~98% CPU efficiency)
+    # Launch 14 independent libFuzzer workers (up to 1 per core: ~98% CPU efficiency on Apple Silicon with 14 or more)
     # and run rounds until measured process CPU-time (ru_utime + ru_stime via os.wait4) meets target!
     python3 -I -B - "$OUT_DIR" "${OUT_DIR}_small" "$work" "$logs" "$mode" "$val" "$rhash" "$ehash" "$git_head" <<'PY'
 import glob, json, math, os, re, signal, subprocess, sys, time, zlib
@@ -172,6 +189,7 @@ plan = [
     ("import",     out_dir,   1, 16384),
     ("counts",     out_dir,   1, 65536),
     ("manifest",   out_dir,   1, 65536),
+    ("sidecar",    out_dir,   2, 65536),
 ]
 total_workers = sum(w for _, _, w, _ in plan)
 
@@ -459,11 +477,14 @@ case "$cmd" in
     soak-wall)
         run_soak_impl "wall_sec" "${1:-10}"
         ;;
+    evidence)
+        compute_evidence_sha256
+        ;;
     merge)
         run_merge "${1:?work_corpus_dir}" "${2:-tests/fuzz/corpus}"
         ;;
     *)
-        echo "usage: bash tools/fuzz.sh <build|smoke|soak|soak-wall|merge> [args...]" >&2
+        echo "usage: bash tools/fuzz.sh <build|smoke|soak|soak-wall|merge|evidence> [args...]" >&2
         exit 2
         ;;
 esac

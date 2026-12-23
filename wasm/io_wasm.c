@@ -9,11 +9,14 @@
 #include <stdint.h>
 #include <sys/types.h>
 
+#include "remote.h"
 #include "sys.h"
 
 /* Provided by wasm/io_library.js -> Module.gpsRead(handle, ptr, len, off).
- * Returns bytes read [0..len], or negative POSIX errno (e.g. -EIO = -5) on error/mutation. */
-extern int32_t gps_read(int32_t handle, uint32_t ptr, uint32_t len, uint64_t off);
+ * Returns bytes read [0..len], or negative POSIX errno (e.g. -EIO = -5) on error/mutation, or GPS_ABSENT if the file lies on a
+ * server and these bytes aren't here: then the host has noted that they are wanted. */
+#define GPS_ABSENT (-INT32_MAX)
+extern int32_t gps_read(int32_t handle, void *ptr, uint32_t len, uint64_t off);
 
 ssize_t sys_pread(int fd, void *buf, size_t count, off_t offset)
 {
@@ -34,7 +37,12 @@ ssize_t sys_pread(int fd, void *buf, size_t count, off_t offset)
     size_t req = count;
     if (req > (size_t)INT32_MAX)
         req = (size_t)INT32_MAX;
-    int32_t got = gps_read((int32_t)fd, (uint32_t)(uintptr_t)buf, (uint32_t)req, (uint64_t)offset);
+    int32_t got = gps_read((int32_t)fd, buf, (uint32_t)req, (uint64_t)offset);
+    if (got == GPS_ABSENT) {
+        remote_missing++;
+        errno = EAGAIN;
+        return -1;
+    }
     if (got < 0) {
         int err = (got == INT32_MIN) ? EIO : -got;
         errno = (err > 0) ? err : EIO;

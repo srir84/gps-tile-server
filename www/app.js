@@ -243,6 +243,17 @@ function maybeRefreshVersion(ds, resp) {
     }
   }).catch(() => again(2000)).finally(() => { metaRefreshInflight = false; });
 }
+// Whether `answers`, which shall make one picture or one list, are of two versions. Then they are asked for `again`, by when the new
+// version is known. Only once for each version, though: a proxy may have changed the header that tells them apart.
+const mixedIn = {};
+function areMixed(what, ds, answers, again) {
+  const others = ds.v ? answers.filter((r) => !(r.headers.get("Cache-Control") || "").includes("immutable")) : [];
+  if (others.length > 0) maybeRefreshVersion(ds, others[0]);
+  if (others.length === 0 || others.length === answers.length || mixedIn[what] === ds) return false;
+  mixedIn[what] = ds;
+  setTimeout(again, 300);
+  return true;
+}
 
 function decodeBlobToImage(blob) {
   return new Promise((resolve, reject) => {
@@ -617,7 +628,8 @@ async function runScrubFrame() {
   let committed = false;
   const checkCache = !playing && !brushDrag;
   try {
-    let totalPts = 0, staleVersion = false, lastSt = null, liveCount = 0;
+    let totalPts = 0, lastSt = null, liveCount = 0;
+    const answers = [];
     const fetched = await Promise.all([...byPath.entries()].map(async ([path, els]) => {
       let absUrl = "", prevResN = 0, ft0 = 0;
       if (checkCache) {
@@ -631,7 +643,7 @@ async function runScrubFrame() {
         err.httpStatus = resp.status;
         throw err;
       }
-      if (ds.v && !(resp.headers.get("Cache-Control") || "").includes("immutable")) staleVersion = true;
+      answers.push(resp);
       const pts = Number(resp.headers.get("X-Points") || 0);
       totalPts += pts;
       const st = checkCache ? parseServerTiming(resp.headers.get("Server-Timing")) : null;
@@ -649,7 +661,7 @@ async function runScrubFrame() {
     }));
 
     if (scrub.activeRun !== myRun || epoch !== scrub.epoch || state.current !== ds || map.getZoom() !== z || ctrl.signal.aborted) return;
-    if (staleVersion) maybeRefreshVersion(ds, { headers: new Headers() });
+    if (areMixed("frame", ds, answers, scheduleScrubFrame)) return;
     const readyMs = performance.now() - frameStart;
 
     await new Promise((resolve) => {
@@ -787,12 +799,13 @@ function syncTimeScope() {
   const el = $("time-scope"), hm = $("time-hist-mode");
   if (!el) return;
   const hasBox = !!state.boxHist;
-  el.textContent = hasBox ? "BOX + VIEW" : "VIEW";
+  const all = !!(state.current && state.current.remote), seen = all ? "all points" : "viewport"; // see loadHistogram()
+  el.textContent = (hasBox ? "BOX + " : "") + (all ? "ALL" : "VIEW");
   el.classList.toggle("box-scope", hasBox);
   el.title = hasBox
-    ? (state.histMode === "shape" ? "Amber: box shape; Teal: viewport shape (each scaled to its own peak)"
-      : "Amber: box count; Teal: viewport count (shared absolute scale)")
-    : "Temporal distribution for points currently in viewport";
+    ? (state.histMode === "shape" ? `Amber: box shape; Teal: ${seen} shape (each scaled to its own peak)`
+      : `Amber: box count; Teal: ${seen} count (shared absolute scale)`)
+    : all ? "Temporal distribution of all points" : "Temporal distribution for points currently in viewport";
   if (hm) {
     hm.hidden = !hasBox;
     hm.textContent = state.histMode === "shape" ? "Shape" : "Abs";
@@ -973,7 +986,8 @@ function updateSparkHoverText() {
 function loadHistogram() {
   if (histCtrl) { histCtrl.abort(); histCtrl = null; }
   if (!state.current || !state.time) { state.hist = null; refreshPeaks(); drawSparkline(); return; }
-  const boxes = viewBoxes(), ask = ++histAsked;
+  // Of files on a web server, the histogram of a view that moves would be a lot to fetch; that of all points comes with them.
+  const boxes = state.current.remote ? [unitBox(0, 0, WORLD - 1, WORLD - 1)] : viewBoxes(), ask = ++histAsked;
   if (boxes.length === 0) { state.hist = null; refreshPeaks(); drawSparkline(); return; }
   const ctrl = new AbortController();
   histCtrl = ctrl;
@@ -1661,14 +1675,16 @@ function loadHotspots() {
     if (f) extra.push(`t0=${f.t0}`, `t1=${f.t1}`);
   }
   if (ds.v) extra.push(`v=${ds.v}`);
-  const suffix = extra.join("&");
+  const suffix = extra.join("&"), answers = [];
   Promise.all(boxes.map((bbox) =>
     fetch(`/api/datasets/${ds.id}/hotspots?${bbox}&${suffix}`, { signal: ctrl.signal }).then((r) => {
       if (!r.ok) throw r.status;
+      answers.push(r);
       return r.json();
     })
   )).then((docs) => {
     if (ask !== hsAsked || state.current !== ds || playing || brushDrag) return;
+    if (areMixed("hotspots", ds, answers, () => { if (ask === hsAsked) loadHotspots(); })) return;
     if (docs.length === 1) { renderHotspots(docs[0]); return; }
     const merged = {
       id: ds.id, mode: docs[0].mode, eval_zoom: docs[0].eval_zoom,
@@ -2240,7 +2256,7 @@ function exportLink(id, boxes, n, tq) {
   const link = $("export"), copyBtn = $("box-copy"), rows = Math.min(n, maxRows(boxes));
   lastExport = { id, boxes, n, tq };
   link.hidden = n === 0 || boxes.length !== 1;
-  copyBtn.hidden = boxes.length !== 1;
+  copyBtn.hidden = boxes.length !== 1 || !!window.pageAddress; // in the browser reader no one else can ask at such an address
   $("export-time-wrap").hidden = link.hidden || !state.time;
   syncBoxActions();
   if (boxes.length === 2) $("box-text").textContent += " · across the 180° line: draw one box on each side to export";
@@ -2293,7 +2309,7 @@ $("box-copy").addEventListener("click", () => {
 });
 $("copy-link").addEventListener("click", () => {
   writeAddress(true);
-  copyWithFeedback($("copy-link"), location.href, "Copy link");
+  copyWithFeedback($("copy-link"), (window.pageAddress || location).href, "Copy link"); // the browser reader has its own
 });
 $("fit-view").addEventListener("click", () => {
   const d = state.current;

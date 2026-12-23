@@ -1132,3 +1132,74 @@ def test_the_page_draws_a_histogram_where_its_points_are():
                 assert not chrome.problems(), chrome.problems()
         finally:
             stop_server(proc)
+
+
+def test_the_page_shows_nothing_of_two_versions_at_once():
+    """catches: a frame of tiles or a list of hotspots shown although some of its answers are of the data before a commit and the others of those after it; or a page that asks again without end when a proxy has changed the header that tells them apart (step 45)"""
+    if not browser.available():
+        return "SKIPPED: no Google Chrome"
+    with tempfile.TemporaryDirectory(prefix="gpstiles-e2e-mixed-") as td:
+        work, anchor = pathlib.Path(td), 1700000000
+        # On both sides of the 180 line: there a view has two boxes, and a list of hotspots needs two answers.
+        points = [(side * (180 - 0.7 * (i % 23)), -20 + 0.9 * (i % 41), anchor + 60 * (i % 100)) for i in range(4000) for side in (-1, 1)]
+        run_cli(["manifest", "add", work / "page.gpsm", build_epoch_seg(work, "a", points, grid=f"{anchor}:60")])
+        proc, port = start_server([work / "page.gpsm"])
+        try:
+            with browser.Browser(1200, 800) as chrome:
+                chrome.open(f"http://127.0.0.1:{port}/#page/4/0.00/180.00")
+                chrome.wait("state.time && document.querySelectorAll('#map .heat-tile img').length > 8 && document.getElementById('hotspots-list').textContent.length > 20")
+                # Until the time `until`, every second answer of a frame and of a list is of another version. It says 777 points.
+                chrome.js("""(() => {
+                    window.asked = { tiles: 0, hotspots: 0 }; window.until = 0; window.shown = new Set(); window.frames = 0;
+                    const real = window.fetch;
+                    window.fetch = async (url, init) => {
+                        const kind = url.startsWith("/tiles/") ? "tiles" : url.includes("/hotspots") ? "hotspots" : "";
+                        const other = kind && ++window.asked[kind] % 2 === 0 && performance.now() < window.until, r = await real(url, init);
+                        if (!other) return r;
+                        const headers = new Headers(r.headers), body = kind === "tiles" ? await r.blob() : await r.json();
+                        headers.set("Cache-Control", "no-cache");
+                        headers.set("X-Points", "777");
+                        if (kind === "hotspots") for (const h of body.hotspots) h.count = 777;
+                        return new Response(kind === "tiles" ? body : JSON.stringify(body), { headers });
+                    };
+                    window.addEventListener("gpstiles:frame", (e) => { if (e.detail.fetched) window.frames++; });
+                    new MutationObserver(() => {
+                        for (const el of document.querySelectorAll("#map .heat-tile")) window.shown.add(el.dataset.points);
+                        if (document.getElementById("hotspots-list").textContent.includes("777")) window.shown.add("a hotspot of 777");
+                    }).observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ["data-points"], characterData: true });
+                    return 0;
+                })()""")
+
+                def frame(to, until):
+                    """Moves the slider's end. -> how many tiles were asked for until a frame was shown, and what was seen since the start"""
+                    before = chrome.js("window.asked.tiles")
+                    shown = chrome.js("window.frames")
+                    chrome.js(f"""(() => {{ window.until = {until}; const b = document.getElementById("time-to"); b.value = "{to}";
+                        b.dispatchEvent(new Event("change", {{ bubbles: true }})); return 0; }})()""")
+                    chrome.wait(f"window.frames > {shown}")
+                    time.sleep(0.6)
+                    assert chrome.js("window.frames") == shown + 1
+                    return chrome.js("window.asked.tiles") - before, set(chrome.js("[...window.shown]"))
+
+                def hotspots(until):
+                    """-> how many lists were asked for until one was shown, and whether one with an answer of another version was"""
+                    before = chrome.js("window.asked.hotspots")
+                    chrome.js(f"window.shown.clear(); document.getElementById('hotspots-list').textContent = ''; window.until = {until}; loadHotspots(); 0")
+                    chrome.wait("document.getElementById('hotspots-list').textContent.length > 20")
+                    time.sleep(0.6)
+                    return chrome.js("window.asked.hotspots") - before, chrome.js("window.shown.has('a hotspot of 777')")
+
+                assert hotspots(0) == (2, False)
+                assert hotspots("performance.now() + 200") == (4, False)
+                assert hotspots("Infinity") == (2, True)  # a header that is always wrong: it was told once
+                chrome.js("window.shown.clear(); 0")
+
+                once, seen = frame(80, 0)
+                assert once >= 8 and "777" not in seen, (once, seen)
+                asked, seen = frame(60, "performance.now() + 200")
+                assert asked == 2 * once and "777" not in seen, f"{asked} tiles asked for instead of twice {once}; seen: {seen}"
+                asked, seen = frame(40, "Infinity")
+                assert asked == once and "777" in seen, f"{asked} tiles asked for instead of {once}"
+                assert not chrome.problems(), chrome.problems()
+        finally:
+            stop_server(proc)

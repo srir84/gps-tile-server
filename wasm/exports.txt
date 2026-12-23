@@ -10,6 +10,11 @@ _gpsw_open
 _gpsw_open_manifest
 _gpsw_manifest_filenames
 _gpsw_close
+_gpsw_remote_info
+_gpsw_open_remote
+_gpsw_remote_begin
+_gpsw_remote_missing
+_gpsw_remote_damaged
 _gpsw_is_bad
 _gpsw_latch_mutated
 _gpsw_verify_handle

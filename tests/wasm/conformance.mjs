@@ -268,10 +268,10 @@ async function main() {
     return mod.UTF8ToString(mod._gpsw_last_error() >>> 0);
   }
 
-  // ---- 1. All 98 reader golden format vectors (45 gpt/gpt2 + 16 GPSCNT1 counts + 37 .gpsm manifests) ----
+  // ---- 1. All golden vectors of the formats that the reader reads ----
   const gdir = path.join(ROOT, "tests", "golden", "format");
   const manifest = JSON.parse(fs.readFileSync(path.join(gdir, "manifest.json"), "utf8"));
-  let goldenGpt = 0, goldenCounts = 0, goldenManifest = 0, goldenPtsSkipped = 0;
+  let goldenGpt = 0, goldenCounts = 0, goldenManifest = 0, goldenPtsSkipped = 0, goldenSidecars = 0;
   for (const c of manifest.cases) {
     const fpath = path.join(gdir, c.file);
     if (c.kind === "pts" || c.kind === "pts_timed") {
@@ -356,12 +356,23 @@ async function main() {
       } else {
         assert.notEqual(rc, 0, `negative golden manifest ${c.name} accepted by WASM!`);
       }
+    } else if (c.kind === "sidecar") {
+      // Only their first 512 bytes: tests/e2e/test_remote.py opens them and asks them questions.
+      goldenSidecars++;
+      const raw = fs.readFileSync(fpath);
+      const rc = withBytes(raw, (p, n) => mod._gpsw_remote_info(p, n));
+      if (/^sidecar_n(0[1-8]|1[01]|4[89]|50)_/.test(c.name)) assert.notEqual(rc, 0, `golden sidecar ${c.name} accepted by WASM!`);
+      else {
+        assert.equal(rc, 0, `golden sidecar ${c.name} failed: ${lastErr()}`);
+        assert.equal(JSON.parse(takeOut().buf.toString("utf8")).bytes, raw.length + (c.name === "sidecar_n09_cut_off" ? 1 : 0));
+      }
     }
   }
-  assert.equal(goldenGpt, 45, "expected 45 gpt/gpt2 golden vectors");
+  assert.equal(goldenGpt, 50, "expected 50 gpt/gpt2 golden vectors");
+  assert.equal(goldenSidecars, 94, "expected 94 sidecar golden vectors");
   assert.equal(goldenCounts, 16, "expected 16 counts golden vectors");
   assert.equal(goldenManifest, 56, "expected 56 manifest golden vectors");
-  console.log(`  ok  WASM verified all ${goldenGpt + goldenCounts + goldenManifest} reader golden vectors (${goldenGpt} gpt/gpt2 + ${goldenCounts} GPSCNT1 + ${goldenManifest} .gpsm, ${goldenPtsSkipped} pts skipped)`);
+  console.log(`  ok  WASM verified all ${goldenGpt + goldenCounts + goldenManifest + goldenSidecars} reader golden vectors (${goldenGpt} gpt/gpt2 + ${goldenCounts} GPSCNT1 + ${goldenManifest} .gpsm + ${goldenSidecars} .gpri, ${goldenPtsSkipped} pts skipped)`);
 
   // ---- 2. Build deterministic v1, v2 untimed, and dense v2 timed (with pyramid + WM) test files ----
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gpstiles-wasm-conf-"));
@@ -919,9 +930,13 @@ async function main() {
         Boolean,
         RegExp,
         decodeURIComponent,
+        AbortController,
+        URL,
+        setTimeout,
       };
       vm.createContext(sandbox);
-      vm.runInContext(fs.readFileSync(path.join(ROOT, "wasm", "worker.js"), "utf8"), sandbox, { filename: "wasm/worker.js" });
+      for (const name of ["remote.js", "worker.js"])
+        vm.runInContext(fs.readFileSync(path.join(ROOT, "wasm", name), "utf8"), sandbox, { filename: `wasm/${name}` });
 
       let mid = 1;
       const callWorker = (payload) => new Promise((resolve) => {

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """format_ref.py: independent stdlib-only reference decoder and verifier for docs/FORMAT.md
-(.pts untimed/timed, .gpt v1, and .gpt2 v2 including FOR-64, sparse pyramid, and GPSTWM1 WM).
+(.pts untimed/timed, .gpt v1, .gpt2 v2 including FOR-64, sparse pyramid, and GPSTWM1 WM, .counts, .gpsm, and .gpri sidecars).
 Compatible with Python 3.9+ (including macOS /usr/bin/python3).
 Usage:
-  python3 -I -B tools/format_ref.py verify FILE [--kind pts|pts_timed|pts_untimed|gpt|gpt2|counts]
+  python3 -I -B tools/format_ref.py verify FILE [--kind pts|pts_timed|pts_untimed|gpt|gpt2|counts|manifest|sidecar]
   python3 -I -B tools/format_ref.py test tests/golden/format
 """
 import collections
@@ -11,6 +11,7 @@ import json
 import pathlib
 import struct
 import sys
+import types
 import zlib
 
 IMPORT_TIME_MIN = -62135596800
@@ -21,8 +22,9 @@ GPT2_MAGIC = b"GPSTILE2"
 WM_MAGIC = b"GPSTWM1\x00"
 COUNTS_MAGIC = b"GPSCNT1\x00"
 MANIFEST_MAGIC = b"GPSMAN1\x00"
+SIDECAR_MAGIC = b"GPSSIDE1"
 
-VALID_KINDS = ("auto", "pts", "pts_timed", "pts_untimed", "gpt", "gpt2", "counts", "manifest")
+VALID_KINDS = ("auto", "pts", "pts_timed", "pts_untimed", "gpt", "gpt2", "counts", "manifest", "sidecar")
 
 
 class FormatError(ValueError):
@@ -352,15 +354,8 @@ def _wm_rank1(lv_lines, pos: int) -> int:
     return r
 
 
-def decode_wm(
-    section: bytes,
-    n: int,
-    hdr_t_epoch: int,
-    hdr_t_step: int,
-    hdr_wm_bits: int,
-    hdr_wm_crc32: int,
-    min_bucket: int = 0,
-) -> dict:
+def decode_wm_header(section: bytes, n: int, hdr_t_epoch: int, hdr_t_step: int, hdr_wm_bits: int):
+    """The 192 bytes before the time index's lines, and what can be checked with them and the file's header."""
     if len(section) < 192:
         raise FormatError("WM section shorter than 192 bytes")
     if section[:8] != WM_MAGIC:
@@ -389,7 +384,20 @@ def decode_wm(
                 raise FormatError("WM zeros[lv] > n")
         elif zeros[lv] != 0:
             raise FormatError("non-zero unused WM zeros entry")
+    return t_min, t_max, max_bucket, zeros
 
+
+def decode_wm(
+    section: bytes,
+    n: int,
+    hdr_t_epoch: int,
+    hdr_t_step: int,
+    hdr_wm_bits: int,
+    hdr_wm_crc32: int,
+    min_bucket: int = 0,
+) -> dict:
+    t_min, t_max, max_bucket, zeros = decode_wm_header(section, n, hdr_t_epoch, hdr_t_step, hdr_wm_bits)
+    lpl = n // 448 + 1
     cpl = (lpl + 63) // 64
     lines_bytes = hdr_wm_bits * lpl * 64
     crcs_bytes = hdr_wm_bits * cpl * 4
@@ -609,7 +617,52 @@ def local_time_base(first: int, last: int) -> tuple:
     raise FormatError(f"no local time base for buckets {first}..{last}")
 
 
-def decode_gpt2(data: bytes) -> dict:
+def _mix64(x: int) -> int:
+    x ^= x >> 30
+    x = x * 0xBF58476D1CE4E5B9 & 0xFFFFFFFFFFFFFFFF
+    x ^= x >> 27
+    x = x * 0x94D049BB133111EB & 0xFFFFFFFFFFFFFFFF
+    return x ^ x >> 31
+
+
+def _hash_words(words, a: int, b: int):
+    """The two halves of a fingerprint (docs/FORMAT.md 4.7) after some 64-bit words."""
+    for v in words:
+        a = _mix64(a ^ v)
+        b = _mix64(b + v + 0x9E3779B97F4A7C15 & 0xFFFFFFFFFFFFFFFF)
+    return a, b
+
+
+def _end_hash(a: int, b: int):
+    return _mix64(a ^ b >> 13), _mix64(b ^ (a << 7 & 0xFFFFFFFFFFFFFFFF))
+
+
+def gpt2_fingerprint(head: bytes, first_keys, block_offs, block_crcs, pidx: bytes, time_head: bytes, chunk_crcs, chunk_ones):
+    words = [*struct.unpack("<64Q", head), len(first_keys)]
+    for key, crc, a, b in zip(first_keys, block_crcs, block_offs, block_offs[1:]):
+        words += (key, crc << 32 | b - a)
+    words.append(len(pidx) // 32)
+    for key, _, _, size, crc in struct.iter_unpack("<QQQII", pidx):
+        words += (key, crc << 32 | size)
+    if not time_head:
+        return _end_hash(*_hash_words([*words, 0], 0xCBF29CE484222325, 0x243F6A8885A308D3))
+    count, epoch, step, bits = struct.unpack_from("<Q", head, 24)[0], *struct.unpack_from("<QI4xI", head, 360)
+    times = [count, epoch, step, bits, struct.unpack_from("<I", time_head, 48)[0], *struct.unpack_from(f"<{bits}Q", time_head, 64)]
+    times += [crc << 32 | ones for crc, ones in zip(chunk_crcs, chunk_ones)]
+    times = _hash_words(times, 0x517CC1B727220A95, 0x9E3779B97F4A7C15)
+    return _end_hash(*_hash_words([*words, 1, *times], 0xCBF29CE484222325, 0x243F6A8885A308D3))
+
+
+def manifest_fingerprint(data: bytes, seg_count: int, entries: int):
+    words = [*struct.unpack_from("<64Q", data), seg_count]
+    for i in range(entries):
+        e = struct.unpack_from("<8Q", data, 512 + 128 * i)
+        words += (e[0], *e[2:])  # all but t_epoch
+    return _end_hash(*_hash_words(words, 0x736F6D6570736575, 0x646F72616E646F6D))
+
+
+def decode_gpt2_header(data: bytes, size: int) -> types.SimpleNamespace:
+    """The first 512 bytes of a .gpt2 of `size` bytes, and what can be checked with them alone."""
     if len(data) < 512:
         raise FormatError(".gpt2 shorter than 512 bytes")
     if data[:8] != GPT2_MAGIC:
@@ -677,7 +730,7 @@ def decode_gpt2(data: bytes) -> dict:
         raise FormatError(f"pidx_count {pidx_count} exceeds max_pidx {max_pidx}")
     if (count < pyr_thresh and pidx_count != 0) or (count >= pyr_thresh and pidx_count == 0):
         raise FormatError("pidx_count inconsistent with count and pyr_thresh")
-    if sb_off != 512 or file_size != len(data):
+    if sb_off != 512 or file_size != size:
         raise FormatError("sb_off or file_size mismatch")
     if not (512 <= pyr_off <= dir_off <= pidx_off <= file_size):
         raise FormatError("section offsets out of order")
@@ -698,8 +751,9 @@ def decode_gpt2(data: bytes) -> dict:
         exp_wm_off = (pidx_end + 63) & ~63
         if wm_off != exp_wm_off or wm_off + wm_bytes != file_size:
             raise FormatError("WM offset/size mismatch")
-        if data[pidx_end:wm_off] != b"\x00" * (wm_off - pidx_end):
-            raise FormatError("non-zero alignment padding before WM")
+        lines = count // 448 + 1
+        if wm_bytes != 192 + wm_bits * (64 * lines + 6 * ((lines + 63) // 64)):
+            raise FormatError("WM section byte length mismatch")
 
     epoch_slot = None
     min_bucket = 0
@@ -726,10 +780,38 @@ def decode_gpt2(data: bytes) -> dict:
             "t_data_min": t_data_min,
             "min_bucket": min_bucket,
         }
+    return types.SimpleNamespace(
+        flags=flags, count=count, bounds=bounds, view_box=view_box, max_px=max_px, pyr_thresh=pyr_thresh, block_count=block_count,
+        pidx_count=pidx_count, pyr_off=pyr_off, dir_off=dir_off, pidx_off=pidx_off, pidx_end=pidx_end, file_size=file_size, dir_crc=dir_crc,
+        pidx_crc=pidx_crc, wm_off=wm_off, t_epoch=t_epoch, t_step=t_step, wm_crc=wm_crc, wm_bits=wm_bits, has_wm=has_wm,
+        has_local_base=has_local_base, min_bucket=min_bucket, epoch_slot=epoch_slot)
+
+
+def check_slot_times(h, t_max: int) -> None:
+    """What a file with an epoch slot says about its times, against the last of them."""
+    if h.epoch_slot is None:
+        return
+    if h.epoch_slot["t_data_min"] > t_max:
+        raise FormatError("epoch-slot t_data_min exceeds WM t_max")
+    if h.has_local_base:
+        start = h.epoch_slot["start"]
+        first, last = (h.epoch_slot["t_data_min"] - start) // h.t_step, (t_max - start) // h.t_step
+        if last > 65535:
+            raise FormatError("local time base: the last bucket lies outside the epoch slot")
+        if (h.wm_bits, (h.t_epoch - start) // h.t_step) != local_time_base(first, last):
+            raise FormatError(f"local time base isn't the one for buckets {first}..{last}")
+
+
+def decode_gpt2(data: bytes) -> dict:
+    h = decode_gpt2_header(data, len(data))
+    flags, count, bounds, view_box, max_px, block_count, pidx_count = h.flags, h.count, h.bounds, h.view_box, h.max_px, h.block_count, h.pidx_count
+    pyr_thresh, pyr_off, dir_off = h.pyr_thresh, h.pyr_off, h.dir_off
+    if h.has_wm and any(data[h.pidx_end : h.wm_off]):
+        raise FormatError("non-zero alignment padding before WM")
 
     # Directory validation
-    dir_bytes = data[dir_off:pidx_off]
-    if u32_crc(dir_bytes) != dir_crc:
+    dir_bytes = data[dir_off : h.pidx_off]
+    if u32_crc(dir_bytes) != h.dir_crc:
         raise FormatError("directory CRC-32 mismatch")
     first_keys = struct.unpack_from(f"<{block_count}Q", dir_bytes, 0) if block_count else ()
     block_offs = struct.unpack_from(f"<{block_count + 1}Q", dir_bytes, 8 * block_count)
@@ -758,13 +840,13 @@ def decode_gpt2(data: bytes) -> dict:
     check_stats_exact(codes, bounds, view_box, max_px, allow_legacy_1pct=False)
 
     # Pyramid index + blobs validation
-    pidx_bytes = data[pidx_off:pidx_end]
+    pidx_bytes = data[h.pidx_off : h.pidx_end]
     pidx_entries = []
     if pidx_count == 0:
-        if pidx_crc != 0 or pyr_off != dir_off:
+        if h.pidx_crc != 0 or pyr_off != dir_off:
             raise FormatError("non-empty pyramid data when pidx_count == 0")
     else:
-        if u32_crc(pidx_bytes) != pidx_crc:
+        if u32_crc(pidx_bytes) != h.pidx_crc:
             raise FormatError("pyramid index CRC-32 mismatch")
         prev_tk = -1
         for p in range(pidx_count):
@@ -787,21 +869,13 @@ def decode_gpt2(data: bytes) -> dict:
     _verify_pyramid_against_codes(codes, pidx_entries, data, pyr_off, dir_off, pyr_thresh, max_px)
 
     wm_info = None
-    if has_wm:
-        wm_info = decode_wm(data[wm_off:file_size], count, t_epoch, t_step, wm_bits, wm_crc, min_bucket=min_bucket)
+    if h.has_wm:
+        wm_info = decode_wm(data[h.wm_off :], count, h.t_epoch, h.t_step, h.wm_bits, h.wm_crc, min_bucket=h.min_bucket)
         times = wm_info["buckets"]  # None for more than 100,000 points: `gpstiles verify` checks their order too
         for i in range(1, count if times is not None else 1):
             if codes[i] == codes[i - 1] and times[i] < times[i - 1]:
                 raise FormatError(f"points {i - 1} and {i} at one place are out of time order")
-        if has_slot and epoch_slot["t_data_min"] > wm_info["t_max"]:
-            raise FormatError("epoch-slot t_data_min exceeds WM t_max")
-        if has_local_base:
-            first = (epoch_slot["t_data_min"] - slot_start) // t_step
-            last = (wm_info["t_max"] - slot_start) // t_step
-            if last > 65535:
-                raise FormatError("local time base: the last bucket lies outside the epoch slot")
-            if (wm_bits, (t_epoch - slot_start) // t_step) != local_time_base(first, last):
-                raise FormatError(f"local time base isn't the one for buckets {first}..{last}")
+        check_slot_times(h, wm_info["t_max"])
 
     return {
         "format": "gpt2",
@@ -814,7 +888,7 @@ def decode_gpt2(data: bytes) -> dict:
         "pidx_count": pidx_count,
         "codes": codes if count <= 100000 else None,
         "wm": wm_info,
-        "epoch_slot": epoch_slot,
+        "epoch_slot": h.epoch_slot,
     }
 
 
@@ -1137,6 +1211,204 @@ def decode_manifest(data: bytes) -> dict:
     }
 
 
+def _sidecar_table(name: str, page: bytes, page_off: int, record: bytes, pages_root: bytes, entries: int, sizes, levels: int = 1):
+    """One table of a file, from its pages: its arrays, put together again.
+    sizes: the bytes of an entry in each of the page's arrays. levels: each one begins with a new page."""
+    per_page, pages, off = struct.unpack("<IIQ", record)
+    if (per_page == 0) != (entries == 0) or pages != (levels * -(-entries // per_page) if per_page else 0):
+        raise FormatError(f"sidecar {name} has {pages} pages of {per_page} for {levels} x {entries} entries")
+    if not pages:
+        if off:
+            raise FormatError(f"sidecar {name} without pages has an offset")
+        return [b"" for _ in sizes]
+    if name == "time index" and (per_page % 64 or per_page > 65536):
+        raise FormatError(f"sidecar time index has pages of {per_page} chunks")
+    page_bytes = sum(per_page * size + extra for size, extra in sizes)
+    if page_bytes > 1 << 20:
+        raise FormatError(f"sidecar {name} page of more than 1 MiB")
+    if off < page_off or off + pages * page_bytes > page_off + len(page):
+        raise FormatError(f"sidecar {name} lies outside PAGE")
+    arrays, starts, ones = [b"" for _ in sizes], [], 0
+    for i in range(pages):
+        at = off - page_off + i * page_bytes
+        raw = page[at : at + page_bytes]
+        crc, start = struct.unpack_from("<IQ", pages_root, 12 * i)
+        if u32_crc(raw) != crc:
+            raise FormatError(f"sidecar {name} page {i} CRC-32 mismatch")
+        in_level = i % (pages // levels)
+        used = min(per_page, entries - in_level * per_page)
+        at = 0
+        for k, (size, extra) in enumerate(sizes):
+            if any(raw[at + used * size + extra : at + per_page * size + extra]):
+                raise FormatError(f"sidecar {name} page {i} isn't filled up with zeros")
+            part = raw[at : at + used * size + extra]
+            if extra and in_level and arrays[k][-extra:] != part[:extra]:
+                raise FormatError(f"sidecar {name} page {i} doesn't go on where the one before it ends")
+            arrays[k] += part[extra if in_level else 0 :]
+            at += per_page * size + extra
+        if name == "time index":
+            first, ones = (ones if in_level else 0), (ones if in_level else 0) + sum(struct.unpack(f"<{used}H", raw[4 * per_page : 4 * per_page + 2 * used]))
+        else:
+            first = struct.unpack_from("<Q", raw)[0]
+        if start != first:
+            raise FormatError(f"sidecar {name} page {i} starts with {first}, not {start}")
+        starts.append(start)
+    return arrays
+
+
+def _sidecar_histograms(data: bytes, count: int, first: int, last: int) -> None:
+    """How many of all points lie in each of 64, 128 and 256 bins of 2^s buckets, where s is the smallest that suffices. first, last: the
+    first and the last bucket with a point. The first bin begins at the last multiple of its length before `first`."""
+    if len(data) != 8 * (64 + 128 + 256):
+        raise FormatError(f"sidecar histograms have {len(data)} bytes")
+    numbers, before = struct.unpack("<448Q", data), None
+    for bins, at in ((64, 0), (128, 64), (256, 192)):
+        counts, shift = numbers[at : at + bins], 0
+        while (last >> shift) - (first >> shift) >= bins:
+            shift += 1
+        used = (last >> shift) - (first >> shift) + 1
+        if sum(counts) != count:
+            raise FormatError(f"sidecar histogram of {bins} bins doesn't have all points")
+        if any(counts[used:]) or not counts[0] or not counts[used - 1]:
+            raise FormatError(f"sidecar histogram of {bins} bins has points outside the data's time, or none at one of its ends")
+        if before:
+            coarser, wider = [0] * len(before[0]), before[1]
+            for i, n in enumerate(counts[:used]):
+                coarser[((first >> shift) + i >> wider - shift) - (first >> wider)] += n
+            if coarser != list(before[0]):
+                raise FormatError(f"sidecar histogram of {bins} bins disagrees with the one of {bins // 2}")
+        before = counts, shift
+
+
+def _first_and_last_bucket(head: bytes, time_head: bytes):
+    """Of a file's points, on its time grid: that begins with the file's slot, or without one with its first point."""
+    epoch, step = struct.unpack_from("<qI", head, 360)
+    last = struct.unpack_from("<I", time_head, 48)[0]
+    if not struct.unpack_from("<I", head, 20)[0] & 2:
+        return 0, last
+    anchor, slot, first = struct.unpack_from("<qqq", head, 380)
+    start = anchor + slot * 65536 * step
+    return (first - start) // step, (epoch - start) // step + last
+
+
+def decode_sidecar(data: bytes) -> dict:
+    """The whole .gpri, without its data: the indexes in it must have the checksums that the files' own headers say."""
+    if len(data) < 512:
+        raise FormatError("sidecar shorter than 512-byte header")
+    if data[:8] != SIDECAR_MAGIC:
+        raise FormatError("bad sidecar magic")
+    if u32_crc(data[:508]) != struct.unpack_from("<I", data, 508)[0]:
+        raise FormatError("sidecar header CRC-32 mismatch")
+    version, kind, fp1, fp2, count, data_bytes, size, sections, reserved = struct.unpack_from("<I4sQQQQQII", data, 8)
+    if version != 1 or kind != b"GPRI":
+        raise FormatError(f"unsupported sidecar version {version} or kind {kind!r}")
+    if reserved or any(data[160:508]):
+        raise FormatError("non-zero reserved bytes in sidecar header")
+    if sections != 4 or size != len(data):
+        raise FormatError("sidecar sections or size mismatch")
+    parts, at = {}, 512
+    for i, want in enumerate((b"MANI", b"ROOT", b"HIST", b"PAGE")):
+        name, crc, off, length = struct.unpack_from("<4sIQQ", data, 64 + 24 * i)
+        if name != want or off != at or off + length > size:
+            raise FormatError(f"sidecar section {want.decode()} isn't where it must be")
+        parts[want] = data[off : off + length]
+        if u32_crc(parts[want]) != crc:
+            raise FormatError(f"sidecar section {want.decode()} CRC-32 mismatch")
+        at += length
+    if at != size or size - len(parts[b"PAGE"]) > 4 << 20:
+        raise FormatError("sidecar sections don't fill the file, or its pages begin too late")
+
+    manifest, root, page_off = parts[b"MANI"], parts[b"ROOT"], size - len(parts[b"PAGE"])
+    named = None
+    if manifest:
+        man = decode_manifest(manifest)
+        named = man["entries"] + ([man["rollup"]] if man["rollup"] else [])
+        if man["count"] != count:
+            raise FormatError("sidecar count isn't the manifest's")
+    files, reserved = struct.unpack_from("<II", root) if len(root) >= 8 else (0, 0)
+    if reserved or files != (len(named) if named else 1) or len(root) < 8 + files * 576:
+        raise FormatError("sidecar root has the wrong number of files")
+
+    at, heads = 8 + 64 * files, []
+    for i in range(files):
+        head = root[at : at + 512]
+        at += 512
+        try:
+            h = decode_gpt2_header(head, struct.unpack_from("<Q", head, 328)[0] if len(head) == 512 else 0)
+            time_head = root[at : at + 192 * h.has_wm]
+            if h.has_wm:
+                _, t_max, *_ = decode_wm_header(time_head, h.count, h.t_epoch, h.t_step, h.wm_bits)
+                check_slot_times(h, t_max)
+        except FormatError as exc:
+            raise FormatError(f"sidecar file {i}: {exc}") from exc
+        at += len(time_head)
+        if named and i < man["seg_count"]:
+            slot = h.epoch_slot or dict.fromkeys(("slot_index", "grid_anchor", "start", "t_data_min"), 0)
+            times = [t - (t - slot["start"]) % man["grid_step"] for t in (slot["t_data_min"], t_max if h.has_wm else 0)]
+            if (slot["slot_index"], slot["grid_anchor"], h.t_step, *times) != (named[i]["slot_index"], man["grid_anchor"], man["grid_step"],
+                                                                              named[i]["t_data_min_q"], named[i]["t_data_max_q"]):
+                raise FormatError(f"sidecar file {i} has other times than the manifest says")
+        elif named and h.has_wm:
+            raise FormatError("sidecar has a rollup with times")
+        heads.append((h, head, time_head))
+    end, extents = page_off, []
+    for i in range(3 * files):
+        per_page, pages, off = struct.unpack_from("<IIQ", root, 8 + 64 * (i // 3) + 16 + 16 * (i % 3))
+        if pages:
+            extents.append((off, off + pages * (per_page * (20, 32, 6)[i % 3] + (8, 0, 0)[i % 3])))
+    for a, b in sorted(extents):
+        if a != end:
+            raise FormatError("sidecar tables overlap or leave a gap")
+        end = b
+    if end != size:
+        raise FormatError("sidecar tables don't fill PAGE")
+    total = sizes_total = page_count = 0
+    for i, (h, head, time_head) in enumerate(heads):
+        file_fp1, file_fp2 = struct.unpack_from("<QQ", root, 8 + 64 * i)
+        chunks = -(-(h.count // 448 + 1) // 64) if time_head else 0
+        if (file_fp1, file_fp2) != ((named[i]["fp1"], named[i]["fp2"]) if named else (fp1, fp2)):
+            raise FormatError(f"sidecar file {i} has another fingerprint")
+        if named and (h.count, h.file_size) != (named[i]["count"], named[i]["file_size"]):
+            raise FormatError(f"sidecar file {i} isn't the one in the manifest")
+        tables = []
+        for k, (name, entries, sizes, levels) in enumerate((("directory", h.block_count, ((8, 0), (8, 8), (4, 0)), 1), ("pyramid index", h.pidx_count, ((32, 0),), 1),
+                                                            ("time index", chunks, ((4, 0), (2, 0)), h.wm_bits or 1))):
+            record = root[8 + 64 * i + 16 + 16 * k : 8 + 64 * i + 32 + 16 * k]
+            pages = struct.unpack_from("<I", record, 4)[0]
+            if at + 12 * pages > len(root):
+                raise FormatError("sidecar root ends too early")
+            arrays = _sidecar_table(name, parts[b"PAGE"], page_off, record, root[at : at + 12 * pages], entries, sizes, levels)
+            at += 12 * pages
+            page_count += pages
+            tables.append(arrays)
+        directory = b"".join(tables[0]) or struct.pack("<Q", 512)  # no superblocks: block_offs[0] alone, which isn't in the sidecar
+        if u32_crc(directory) != h.dir_crc or u32_crc(tables[1][0]) != h.pidx_crc or (time_head and u32_crc(time_head + b"".join(tables[2])) != h.wm_crc):
+            raise FormatError(f"sidecar indexes of file {i} aren't the file's")
+        keys, offs, crcs = (struct.unpack(f"<{len(t) // n}{c}", t) for t, n, c in zip(tables[0], (8, 8, 4), "QQI"))
+        ones = (struct.unpack(f"<{len(t) // n}{c}", t) for t, n, c in zip(tables[2], (4, 2), "IH"))
+        if gpt2_fingerprint(head, keys, offs, crcs, tables[1][0], time_head, *ones) != (file_fp1, file_fp2):
+            raise FormatError(f"sidecar file {i} has another fingerprint than its indexes say")
+        total += h.count
+        sizes_total += h.file_size
+    if at != len(root):
+        raise FormatError("trailing bytes in sidecar root")
+    if sizes_total != data_bytes or (not named and total != count):
+        raise FormatError("sidecar count or data size isn't the files'")
+    if named and manifest_fingerprint(manifest, man["seg_count"], files) != (fp1, fp2):
+        raise FormatError("sidecar has another fingerprint than its manifest")
+    if any(time_head for *_, time_head in heads):
+        if named:
+            start = named[0]["t_epoch"]
+            span = ((man[t] - start) // man["grid_step"] for t in ("t_min_q", "t_max_q"))
+        else:
+            span = _first_and_last_bucket(*heads[0][1:])
+        _sidecar_histograms(parts[b"HIST"], count, *span)
+    elif parts[b"HIST"]:
+        raise FormatError("sidecar has histograms of points without times")
+    return {"format": "sidecar", "count": count, "files": files, "pages": page_count, "data_bytes": data_bytes, "fp1": fp1, "fp2": fp2,
+            "manifest": man if named else None}
+
+
 def decode_auto(data: bytes, kind: str = "auto", filename: str = "") -> dict:
     if kind not in VALID_KINDS:
         raise FormatError(f"unknown --kind {kind!r} (expected one of {', '.join(VALID_KINDS)})")
@@ -1150,6 +1422,8 @@ def decode_auto(data: bytes, kind: str = "auto", filename: str = "") -> dict:
         return decode_counts(data)
     if kind == "manifest":
         return decode_manifest(data)
+    if kind == "sidecar":
+        return decode_sidecar(data)
     # Fail-closed auto-dispatch: honor filename suffix if present, else require recognized magic.
     low = filename.lower()
     if low.endswith(".gpt2"):
@@ -1162,6 +1436,8 @@ def decode_auto(data: bytes, kind: str = "auto", filename: str = "") -> dict:
         return decode_counts(data)
     if low.endswith(".gpsm"):
         return decode_manifest(data)
+    if low.endswith(".gpri"):
+        return decode_sidecar(data)
     if data[:8] == GPT2_MAGIC:
         return decode_gpt2(data)
     if data[:8] == GPT_V1_MAGIC:
@@ -1172,6 +1448,8 @@ def decode_auto(data: bytes, kind: str = "auto", filename: str = "") -> dict:
         return decode_counts(data)
     if data[:8] == MANIFEST_MAGIC:
         return decode_manifest(data)
+    if data[:8] == SIDECAR_MAGIC:
+        return decode_sidecar(data)
     raise FormatError("unrecognized file magic/extension (pass explicit --kind)")
 
 
@@ -1201,7 +1479,7 @@ def run_golden_suite(golden_dir: pathlib.Path) -> int:
                 assert res["max_cell"] == case["max_cell"], (case["name"], res["max_cell"], case["max_cell"])
             if "codec" in case:
                 assert res["codec"] == case["codec"], (case["name"], res["codec"], case["codec"])
-            for fk in ("z", "x", "y", "t0", "t1", "generation", "seg_count", "grid_anchor", "grid_step", "rollup_covers", "has_notes"):
+            for fk in ("z", "x", "y", "t0", "t1", "generation", "seg_count", "grid_anchor", "grid_step", "rollup_covers", "has_notes", "files", "pages"):
                 if fk in case:
                     assert res[fk] == case[fk], (case["name"], fk, res[fk], case[fk])
             if "nz_sample" in case:
@@ -1230,7 +1508,7 @@ def main(argv) -> int:
         kind = "auto"
         if len(argv) == 5:
             if argv[3] != "--kind" or argv[4] not in VALID_KINDS or argv[4] == "auto":
-                sys.stderr.write("usage: format_ref.py verify FILE [--kind pts|pts_timed|pts_untimed|gpt|gpt2|counts]\n")
+                sys.stderr.write("usage: format_ref.py verify FILE [--kind pts|pts_timed|pts_untimed|gpt|gpt2|counts|manifest|sidecar]\n")
                 return 2
             kind = argv[4]
         fp = pathlib.Path(argv[2])
@@ -1244,7 +1522,7 @@ def main(argv) -> int:
         return 0
     if len(argv) == 3 and argv[1] == "test":
         return run_golden_suite(pathlib.Path(argv[2]))
-    sys.stderr.write("usage: format_ref.py verify FILE [--kind pts|pts_timed|pts_untimed|gpt|gpt2] | test GOLDEN_DIR\n")
+    sys.stderr.write("usage: format_ref.py verify FILE [--kind pts|pts_timed|pts_untimed|gpt|gpt2|counts|manifest|sidecar] | test GOLDEN_DIR\n")
     return 2
 
 

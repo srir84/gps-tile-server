@@ -1,6 +1,6 @@
 # `gpstiles` Binary File Formats (Frozen Specification)
 
-This document is the authoritative byte-level specification for all `gpstiles` binary formats: `.pts`, `.gpt` (v1), `.gpt2` (v2, including `FOR-64`, sparse Morton pyramid, and the `GPSTWM1\0` Wavelet Matrix), and the headerless `import --raw 16|24` stream.
+This document is the authoritative byte-level specification for all `gpstiles` binary formats: `.pts`, `.gpt` (v1), `.gpt2` (v2, including `FOR-64`, sparse Morton pyramid, and the `GPSTWM1\0` Wavelet Matrix), `.counts`, `.gpsm`, the sidecar `.gpri`, and the headerless `import --raw 16|24` stream.
 
 Independent reference decoder: [`tools/format_ref.py`](../tools/format_ref.py) (stdlib-only Python 3).  
 Golden conformance vectors: [`tests/golden/format/`](../tests/golden/format/).
@@ -215,6 +215,24 @@ Let `lo = floor((t_data_min - E) / t_step)` and `hi = floor((t_max - E) / t_step
 
 `base` is a multiple of `2^(wm_bits - 1)` so that a histogram over many segments stays exact and cheap: its bins, `2^s` buckets wide and counted from `E`, never begin inside a node of a segment's index.
 
+### 4.7 Fingerprint
+
+128 bits that say whether two files are the same, without reading all of either: they are computed from the header and the indexes, which have a CRC-32 of every other piece in them. `gpstiles verify` prints them (`fp=`, first `fp1`, then `fp2`, 16 hexadecimal digits each), a `.gpsm` has those of its files (§6.2), and a sidecar those of what it belongs to (§7). They find mistakes, not forgeries: whoever wants two files with the same fingerprint can make them.
+
+All arithmetic is on `u64` and wraps around. A state `(a, b)` takes one word `v` after the other, and at the end gives the fingerprint:
+
+```text
+mix(x):   x ^= x >> 30;  x *= 0xbf58476d1ce4e5b9;  x ^= x >> 27;  x *= 0x94d049bb133111eb;  return x ^ (x >> 31)
+take(v):  a = mix(a ^ v);  b = mix(b + v + 0x9e3779b97f4a7c15)
+end:      fp1 = mix(a ^ (b >> 13));  fp2 = mix(b ^ (a << 7))
+```
+
+| Of | `a`, `b` at the start | The words, in this order |
+|---|---|---|
+| a `.gpt2` | `0xcbf29ce484222325`, `0x243f6a8885a308d3` | The header as 64 words. `B`. For each superblock: `first_keys[i]`, then `block_crcs[i] << 32 \| (block_offs[i+1] - block_offs[i])`. `P`. For each dense tile: `tile_key`, then `blob_crc32 << 32 \| comp_len`. Without a time index: `0`. With one: `1`, then the `a` and the `b` of its own state (the next row), which has no end step |
+| its time index | `0x517cc1b727220a95`, `0x9e3779b97f4a7c15` | `N`, `t_epoch`, `t_step`, `wm_bits`, `max_bucket`, `zeros[0 .. wm_bits)`. For each chunk of each level: `chunk_crc << 32 \| chunk_ones` |
+| a `.gpsm` | `0x736f6d6570736575`, `0x646f72616e646f6d` | The header as 64 words. `K`. For each entry, a rollup's last: its first 64 bytes as 8 words, without the second one (`t_epoch`) |
+
 ---
 
 ## 5. Numerical `.counts` Tile Wire Format (`GPSCNT1`)
@@ -337,6 +355,8 @@ A question about all time asks every segment. A rollup is one more `.gpt2` file 
 - A manifest without notes is valid. `gpstiles` writes them with every commit, and reads all points once for a manifest that has none.
 - `gpstiles verify` counts every number in them again. Later commits build on the notes, so if they turn out to be false although their checksum is right, add the segments to a new manifest: its notes come from the points.
 
+A manifest has a fingerprint of its own (§4.7): it changes with every commit that changes an answer.
+
 ### 6.5 Open & Durability Contract
 - Segment files MUST be opened strictly inside the manifest's pinned directory via `openat(dirfd, filename, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)` and verified to be regular files (`S_ISREG`) matching `file_size`, `count`, `fp1`, `fp2`, `grid_anchor`, `grid_step`, `slot_index`, the slot's start, `t_data_min_q`, and `t_data_max_q`.
 - Commits (`manifest add/drop`, `merge --compact/--rollup`) and `manifest gc` serialize per manifest directory via an exclusive POSIX `fcntl(F_SETLKW)` write lock on `.gpstiles-manifest.lock`, stage manifest-owned temporary files at mode `0600` (`<base>.mtmp-XXXXXX`) inside the manifest directory, `fsync` each, and read every byte of a staged segment or rollup back and verify it. Only then, with signals held back, the new files get their final names (`renameat`), `fsync(dirfd)` brings all names the new manifest needs to disk, the new `MANIFEST.gpsm` is written, read back and atomically renamed over the old, and `fsync(dirfd)` runs again. If only that last `fsync` fails, the command reports an error although the new manifest is in place; both it and the old one are complete, and no file of either is removed.
@@ -345,7 +365,103 @@ A question about all time asks every segment. A rollup is one more `.gpt2` file 
 
 ---
 
-## 7. Golden Conformance Vectors
+## 7. Sidecar Format `.gpri` (`GPSSIDE1`)
+
+A `.gpt2` or a `.gpsm` can lie on any web server or in object storage: a reader fetches parts of it with HTTP `Range` requests (`tools/site.py`, DESIGN §9.7). For that it has to know where the answer to a question lies, which is what the files' indexes say: the directory (§4.3), the pyramid index (§4.4), and the checksums and 1-bits of the time index's chunks (§4.5). For 1,216,355,854 points in 23 files they have 17 MB, and one CRC-32 covers each of them as a whole.
+
+A sidecar is a copy of these indexes, cut into pages with a CRC-32 each. A reader fetches its start, and then only the pages that a question needs. It only repeats what the data says, so a reader that finds anything wrong with it goes on without it (§7.5). By convention it lies next to the data: `ais.gpsm.gpri` for `ais.gpsm`. All its numbers are little-endian.
+
+```text
+[0 .. 512)      512-byte header
+MANI            a copy of the .gpsm; empty for a single .gpt2
+ROOT            what each file is, and where in the sidecar the pages of its indexes are
+HIST            histograms of all points over time; empty without times
+PAGE            the pages
+```
+
+### 7.1 512-Byte Header
+
+| Offset | Size | Type | Field | Rule |
+|---:|---:|---|---|---|
+| 0 | 8 | bytes | `magic` | `"GPSSIDE1"` (`47 50 53 53 49 44 45 31`) |
+| 8 | 4 | `u32` | `version` | `1` |
+| 12 | 4 | bytes | `kind` | `"GPRI"` (`47 50 52 49`). Other kinds of sidecar will have other names here and the same 64 bytes before their sections |
+| 16 | 16 | `2 × u64` | `fp1`, `fp2` | The dataset's fingerprint (§4.7). For a single `.gpt2` it is also the one in `ROOT` |
+| 32 | 8 | `u64` | `count` | The dataset's number of points. A rollup repeats some of them: they count once |
+| 40 | 8 | `u64` | `data_bytes` | The size of the `.gpt2`. For a `.gpsm`: of all files that it names, a rollup's included |
+| 48 | 8 | `u64` | `sidecar_bytes` | The size of the sidecar |
+| 56 | 4 | `u32` | `sections` | `4` |
+| 60 | 4 | bytes | `reserved` | All `0x00` |
+| 64 | 96 | `4 × 24` | `section` | For `MANI`, `ROOT`, `HIST` and `PAGE`, in this order: its name (4 bytes), its CRC-32 (`u32`), its offset (`u64`) and its size (`u64`). The first one begins at 512, each other one where the one before it ends, and the last one ends with the file. `PAGE` MUST begin at `4194304` or before |
+| 160 | 348 | bytes | `reserved` | All `0x00` |
+| 508 | 4 | `u32` | `header_crc32` | `crc32(0, sidecar[0 .. 508))` |
+
+### 7.2 `ROOT`
+
+| Bytes | Content |
+|---|---|
+| 4, 4 | `files` (`u32`, `1..65`): for a `.gpsm` its segments and its rollup, in the order of their entries. Then a `u32` that MUST be `0` |
+| `files × 64` | For each file: its fingerprint `fp1`, `fp2` (`2 × u64`; the same as in its entry in the `.gpsm`), and where its three tables are: directory, pyramid index, time index. Each is `per_page` (`u32`), `pages` (`u32`) and `offset` (`u64`, from the start of the sidecar) |
+| for each file | The first 512 bytes of the file, and if it has a time index, the first 192 bytes of that |
+| `12` for each page | First all pages of file 0 (directory, pyramid index, time index), then those of file 1, and so on. For each its CRC-32 (`u32`) and `starts` (`u64`): the first `first_keys` in it, the first `tile_key` in it, or how many 1-bits its level has before it (`0` for the first page of each level) |
+
+### 7.3 `PAGE`
+
+A page has room for `per_page` entries of its table. All pages of a table have the same size, at most 1 MiB, and lie one after the other. What a table's last page (time index: the last one of each level) doesn't need is `0x00`. The tables can come in any order, and together they fill `PAGE`.
+
+| Table | Entries | A page |
+|---|---|---|
+| Directory | superblocks | `per_page × u64` `first_keys`, `(per_page + 1) × u64` `block_offs`, `per_page × u32` `block_crcs`. After the last offset of a page comes one more: where the next page's first block begins, or `pyr_off` in the last page. If that has `n < per_page` superblocks, it is the one at place `n`, and zeros follow |
+| Pyramid index | dense tiles | `per_page` of the 32-byte entries of §4.4 |
+| Time index | chunks | `per_page × u32` `chunk_crcs`, `per_page × u16` `chunk_ones`. The levels follow one another as in §4.5, the most significant bit first, and each begins with a new page. `per_page` is a multiple of 64, at most 65,536 |
+
+- A table without entries has `per_page = pages = offset = 0` (a file without points: its `block_offs[0] = 512` isn't in the sidecar). Any other one has exactly as many pages as its entries need.
+- Put together again, the tables MUST have the checksums in the file's own header: `dir_crc32`, `pidx_crc32`, `wm_crc32`. A reader that has only some of the pages can't check that; whoever makes the sidecar MUST have checked the whole file before (`gpstiles verify`).
+- `tools/site.py` puts 204 superblocks, 128 tiles or 640 chunks into a page, which are 4 KiB or a little less. It takes twice, four times, … up to 64 times as many as long as the parts before `PAGE` have more than 96 KiB, and the list of pages in `ROOT` more than 32 KiB of that. So the first 128 KiB of a sidecar are enough to open the dataset, whether it has a billion points or 65 files.
+
+### 7.4 `HIST`
+
+Empty if the points have no times. Else 448 numbers (`u64`, 3,584 bytes): how many of all points lie in each of 64 bins of time, then in each of 128, then in each of 256. They are the `counts` that `gpstiles serve` gives for the whole world (DESIGN §9.2), and would take all of the time index to compute.
+
+Which times a bin has follows from the headers. Let `lo` and `hi` be the first and the last bucket with a point:
+
+| Dataset | Buckets are counted from | `lo` | `hi` |
+|---|---|---|---|
+| `.gpt2` with `flags = 1` | `t_epoch` | `0` | `max_bucket` |
+| `.gpt2` with a slot (`flags = 3` or `7`) | the slot's start `E` | `floor((t_data_min - E) / t_step)` | `(t_epoch - E) / t_step + max_bucket` |
+| `.gpsm` | the first segment's slot, `entry[0].t_epoch` | `(t_min_q - entry[0].t_epoch) / grid_step` | `(t_max_q - entry[0].t_epoch) / grid_step` |
+
+For `n` bins let `s` be the smallest number with `(hi >> s) - (lo >> s) < n`. Then bin `i` has the points of the buckets from `((lo >> s) + i) << s` to the start of the next bin. Every bin after `(hi >> s) - (lo >> s)` is `0`; that one and the first aren't. Each histogram has all `count` points, and what lies in a bin of a coarser one lies in the bins of the finer one that have the same times.
+
+### 7.5 What a Reader Checks
+
+Nobody needs a sidecar to answer. Whenever one of its rules is broken, its `version` or `kind` is unknown, or it belongs to other data, a reader SHOULD do what it does where there is none: read the indexes in the data. It MUST NOT answer from a mixture. A reader checks:
+
+1. The header by the rules of §7.1, and the CRC-32 of `MANI`, `ROOT` and `HIST`.
+2. Whether it belongs to the data. For that it fetches the first 512 bytes of the `.gpt2` or `.gpsm` itself, which MUST be those in `ROOT` or `MANI`. They have the checksums of all indexes or entries in them, so then these are the same, too.
+3. The files' headers and the `.gpsm` by the rules of §4 and §6. The number of points, the size and the fingerprints MUST agree with them.
+4. Each page that it fetches: its CRC-32 in `ROOT`, and that its first entry is the one that `starts` says. `first_keys` MUST NOT descend (they repeat where more than 4,096 points lie at one place), `tile_key` and `block_offs` MUST ascend, from page to page as well, and everything MUST lie where §4 puts it: superblocks between 512 and `pyr_off`, each with a length that is possible, the pyramid's blobs of each zoom one after the other.
+5. The data itself, as ever: each superblock, pyramid blob and chunk that it uses, against the CRC-32 in the index. So data that was replaced in the meantime is refused, not mixed.
+
+What it can't see without reading much more. For all of this it trusts whoever made the sidecar and the file:
+
+| Not seen | What a wrong one does |
+|---|---|
+| `starts` of a page that it doesn't fetch; the zeros after a table's last entry | A place is looked for in the wrong page, or a tile is taken for empty; nothing |
+| The numbers in `HIST`, beyond their sums | A wrong histogram of all points |
+| The fingerprints. They cover the checksums of all indexes, of which a reader sees some | Pieces that the reader kept from another version are taken for this one's, until their CRC-32 is compared |
+| For a `.gpsm`: whether the headers of its files are those in `ROOT` | A file that was replaced: its pieces don't fit the checksums |
+| Whether the indexes, the pyramid's counts, `t_data_min` and `max_bucket` are those of the points | An empty tile where there are points, or a wrong count |
+
+`gpstiles verify` finds the last ones, because it reads the whole file.
+
+### 7.6 Changing Data that Others Read
+
+A sidecar belongs to one version of its data, so it has to be made again after every commit to a `.gpsm` (`tools/site.py` does). For whoever copies them to a server: first the new `.gpt2` files, which have names that nobody uses yet, then the `.gpsm`, and last its `.gpri`. Old files can go when no page is open that still reads them; a reader that misses one opens the dataset again.
+
+---
+
+## 8. Golden Conformance Vectors
 
 Committed under [`tests/golden/format/`](../tests/golden/format/) with JSON expectations (`manifest.json`), verified independently by both:
 - `python3 -I -B tools/format_ref.py test tests/golden/format`

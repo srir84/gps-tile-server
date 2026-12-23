@@ -179,10 +179,14 @@ int manifest_area_count(const struct manifest *m, const struct area_box *box, in
                         uint64_t *count_out);
 int manifest_area_histogram(const struct manifest *m, const struct area_box *box, uint32_t req_bins,
                             struct area_histogram *out);
+#ifdef GPSTILES_WASM
+int manifest_histogram_bins(const struct manifest *m, uint32_t req_bins, struct area_histogram *out); /* its bins without counts */
+#endif
 int manifest_area_hotspots(const struct manifest *m, const struct area_box *box, int has_time, int64_t t0, int64_t t1,
                            int has_diff, int64_t t0b, int64_t t1b, uint32_t max_k, struct area_hotspots_result *out);
+/* Rows in the order of their places, and of their times at one place. Without include_time a row's ts_sec means nothing. */
 enum area_points_status manifest_area_points_export(const struct manifest *m, const struct area_box *box, int has_time,
-                                                    int64_t t0, int64_t t1, uint64_t limit,
+                                                    int64_t t0, int64_t t1, int include_time, uint64_t limit,
                                                     int (*emit)(uint32_t x, uint32_t y, int64_t ts_sec, void *ctx),
                                                     void *ctx, uint64_t *emitted_out);
 enum area_status manifest_poly_query_limits(const struct manifest *m, const struct area_polygon *poly,

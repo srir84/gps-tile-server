@@ -268,3 +268,10 @@ jobs:
           STEP36_REQUIRE_ALL: "1"
           STEP36_CHROME: /usr/bin/google-chrome
         run: bash tests/validate/step-36.sh
+      - name: Maps from a web server that breaks, is slow and has new data all of a sudden (Step 45)
+        env:
+          GPSTILES_CHROME: /usr/bin/google-chrome
+        run: |
+          set -o pipefail
+          bash tests/validate/step-45.sh | tee build/step-45.txt
+          ! grep SKIPPED build/step-45.txt

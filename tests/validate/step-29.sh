@@ -491,24 +491,9 @@ else
     add_skip "real T-Drive 10.1M kernel profile gate (missing data/build/tdrive-timed.gpt2)"
 fi
 
-echo "=== step-29: >= 24.0 real CPU-hour libFuzzer soak evidence (bound to current src+fuzz+www SHA-256) ==="
+echo "=== step-29: >= 24.0 real CPU-hour libFuzzer soak evidence (bound to the current src, wasm, fuzz and www) ==="
 CUR_RHASH="$(LC_ALL=C sh -c 'cat src/*.c src/*.h 2>/dev/null' | (sha256sum 2>/dev/null || shasum -a 256) | awk '{print $1}')"
-CUR_EHASH="$(python3 -I -B - <<'PY'
-import glob, hashlib
-files = sorted(set(
-    glob.glob("src/*.c") + glob.glob("src/*.h") +
-    glob.glob("tests/fuzz/*.c") + glob.glob("tests/fuzz/*.h") +
-    ["tools/fuzz.sh", "www/index.html", "www/app.css", "www/app.js"]
-))
-h = hashlib.sha256()
-for p in files:
-    h.update(p.encode("utf-8") + b"\0")
-    with open(p, "rb") as f:
-        h.update(f.read())
-    h.update(b"\0")
-print(h.hexdigest())
-PY
-)"
+CUR_EHASH="$(bash tools/fuzz.sh evidence)"
 if [ ! -f build/fuzz/soak_logs/soak_summary.json ]; then
     echo "FAIL: missing build/fuzz/soak_logs/soak_summary.json (run 'bash tools/fuzz.sh soak 24.0')" >&2
     exit 1
@@ -523,12 +508,12 @@ assert s["failures"] == 0, s
 assert s["total_cpu_sec"] >= 86400.0 and s["total_cpu_hours"] >= 24.0, s
 crashes = glob.glob("build/fuzz/soak_logs/crash_*")
 assert not crashes, f"crash artifacts present in soak_logs: {crashes}"
-for req in ("gpt2", "gpt2_small", "wm", "for64", "http", "import"):
+for req in ("gpt2", "gpt2_small", "wm", "for64", "http", "import", "counts", "manifest", "sidecar"):
     assert req in s["targets"] and s["targets"][req]["execs"] > 0, (req, s)
 print(
     f"  ok  libFuzzer soak verified on exact frozen evidence {cur_ehash[:12]} (src {cur_rhash[:12]}): "
     f"{s['total_cpu_hours']:.3f} CPU-hours ({s['total_cpu_sec']:.1f} CPU-s >= 86,400), "
-    f"{s['total_execs']:,} execs, 6/6 target groups, 0 crashes/hangs/mismatches"
+    f"{s['total_execs']:,} execs, 9/9 target groups, 0 crashes/hangs/mismatches"
 )
 PY
 

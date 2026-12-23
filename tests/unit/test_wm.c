@@ -3304,6 +3304,50 @@ static void wm_extract_many_matches_the_points(void)
 }
 
 /* More points than WM_EXTRACT_LIMIT at once are refused, and that many are not. */
+static void wm_window_up_to_the_last_bucket_has_one_border(void)
+{
+    enum { N = 130000, BITS = 16 };
+    static uint16_t b[N], got[N];
+    const uint32_t most = 40000u, lo = 23457u; /* both borders end with a 1: they are looked for down to the last level */
+    for (size_t i = 0u; i < N; i++)
+        b[i] = (uint16_t)(i % 1000u == 7u ? most : check_rand() % (most + 1u));
+    struct wm_index *wm = NULL;
+    unsigned char *sec = build_raw_wm_index(b, N, BITS, most, 0, 60u, &wm, NULL);
+    CHECK(sec != NULL && wm != NULL);
+    struct wm_cursor *c = wm_cursor_new(wm);
+    CHECK(c != NULL);
+    const struct wm_interval iv[2] = {{1000u, 1900u}, {70001u, 129000u}};
+    struct tilefile_explain ex;
+    uint64_t ranks[3], reads[3], n[2], total;
+    const uint32_t end[3] = {most - 2u, most, UINT32_MAX};
+    for (unsigned ask = 0u; ask < 3u; ask++) {
+        uint64_t want[2] = {0u, 0u};
+        for (unsigned j = 0u; j < 2u; j++)
+            for (uint64_t p = iv[j].a; p < iv[j].b; p++)
+                want[j] += b[p] >= lo && b[p] <= end[ask];
+        tilefile_explain_reset();
+        CHECK(wm_range_count_many(c, iv, 2u, lo, end[ask], n) == 0 && n[0] == want[0] && n[1] == want[1]);
+        CHECK(wm_range_count_total(c, iv, 2u, lo, end[ask], &total) == 0 && total == want[0] + want[1]);
+        tilefile_explain_get(&ex);
+        ranks[ask] = ex.ranks;
+        tilefile_explain_reset();
+        CHECK(wm_extract_many(c, iv, 2u, 32768u, end[ask], 0, got) == 0);
+        tilefile_explain_get(&ex);
+        reads[ask] = ex.chunk_reads;
+        for (size_t i = 0u; i < 900u; i++)
+            CHECK((got[i] >= 32768u && got[i] <= end[ask]) == (b[1000u + i] >= 32768u && b[1000u + i] <= end[ask]));
+    }
+    CHECK(ranks[1] <= 2u * 2u * 2u * BITS && ranks[2] == ranks[1] && ranks[0] > ranks[1] * 3u / 2u); /* two calls, two ends each */
+    CHECK(reads[1] <= 2u && reads[2] == reads[1] && reads[0] >= BITS); /* the first bit says it all */
+    tilefile_explain_reset();
+    CHECK(wm_range_count_total(c, iv, 2u, 0u, most, &total) == 0 && total == 900u + 58999u);
+    tilefile_explain_get(&ex);
+    CHECK_EQ_U64(0u, ex.ranks);
+    wm_cursor_free(c);
+    wm_close(wm);
+    free(sec);
+}
+
 static void wm_extract_many_has_a_limit(void)
 {
     enum { N = WM_EXTRACT_LIMIT + 1 };
@@ -4234,6 +4278,9 @@ const struct check_case wm_cases[] = {
     {"wm_extract_many_matches_the_points",
      "a row with another row's time, a row in the time window taken for one outside, or a time read from a damaged part (step 43)",
      wm_extract_many_matches_the_points},
+    {"wm_window_up_to_the_last_bucket_has_one_border",
+     "the last seven days counted without the last bucket's points, or their end looked for in every level though nothing is later: a request each in the browser reader (step 45)",
+     wm_window_up_to_the_last_bucket_has_one_border},
     {"wm_extract_many_has_a_limit",
      "more points than there is room for (step 43)",
      wm_extract_many_has_a_limit},

@@ -218,6 +218,7 @@ flowchart TB
 | `rows` | The rows of a dataset that answer a question of the library | place and time window → counts between any times, quantiles, the pieces of a scan | 43 |
 | `lib` | The functions of `include/gpstiles.h` (§9.5); not in the program | a C program's call → checked arguments → the modules above | 43 |
 | `arrow` | A scan as an Arrow stream; not in the program | the wanted columns → batches that belong to the reader | 44 |
+| `wasm/` | The browser reader (`make wasm`): the modules above as WebAssembly, a worker that gives them files from this computer or a web server (§9.7), and a service worker that answers the page's requests | the page's requests → the server's answers | 36, 45 |
 
 ---
 
@@ -514,6 +515,70 @@ Three ways into the library for people who don't write C. None of them starts a 
 
 A scan decodes only what is asked for: without `lon`, `lat`, `x`, `y` and `geometry` it reads no positions, and without `time` it reads times only to find the points of a time window. So `count(*)` over a whole file reads neither.
 
+### 9.7 Data on a web server (step 45)
+
+`python3 tools/site.py site/ ais.gpsm taxis.gpt2` makes a folder for any web server or object storage: the page with the browser reader (`make wasm`), the data, and beside each dataset its sidecar. No program of ours runs there. The browser fetches parts of the files (HTTP `Range`) and computes every answer itself.
+
+![Sequence diagram](diagrams/DESIGN-d7-85e05d10.png)
+
+<details><summary>Diagram source (mermaid — sequence diagram)</summary>
+
+```mermaid
+sequenceDiagram
+  participant P as Map page
+  participant R as Browser reader
+  participant S as Any web server
+  P->>R: how many ships here, that week?
+  R->>R: run 1 notes 6 pieces that aren't here
+  R->>S: asks for all 6 at once
+  S-->>R: 6 pieces, each checked by its CRC-32
+  R->>R: run 2 notes 9 more
+  R->>S: asks for all 9 at once
+  S-->>R: 9 pieces
+  R->>R: run 3 has everything
+  R-->>P: the exact number
+```
+
+</details>
+
+| Part | Job |
+|---|---|
+| The sidecar, `ais.gpsm.gpri` ([FORMAT.md](FORMAT.md) section 7) | The indexes of all files of a dataset, cut into pages with a CRC-32 each: of about 4 KiB, larger ones for large data. Its first 128 KiB open the dataset |
+| `src/remote.h`, `wasm/remote.c` | What the C code does where a piece isn't here |
+| `wasm/worker.js` | Asks the C code again until an answer is whole |
+| `wasm/remote.js` | Fetches: asks for all pieces at once, up to 100 at the same time. Joins neighbors, and more distant ones if there would be over 48 requests. Tries again, and keeps pieces in the browser |
+| `wasm/sw.js` | Hands the map's questions to the worker. A click on an export leads to `gpstiles-answer?tab=…` in the page's own folder, so it is clear which tab's data are meant |
+| `wasm/pixels.c` | Counts a view from the pixels of its tiles |
+| `wasm/page.py` | Writes the two pages: they work in any folder, and say themselves which scripts may run (Content-Security-Policy), because a web host doesn't |
+
+**How a run gets on without the data.** The C code never waits. Where a piece is missing, it notes that and goes on with content that could stand there. So one run finds most of what a question needs, not just the first piece: in the time index it follows both ends of an interval down all levels. Within a run a file looks like one consistent file, whose pieces are real or made up, but always the same. If anything was missing, the run's result is thrown away. The answer comes from a run that had only real pieces, and each of them has passed its CRC-32. Nothing waits in a thread or shares memory, so the web server needs no special headers.
+
+**Only what the answer needs.** An export looks up a row's time only as far as it takes to see whether the window has it, and all of it only with `include_time=1`. It starts with as many points as rows are wanted. A window up to the end of the data, "the last seven days", needs only its start looked for. The server does the same. Pieces of the time index that were checked stay unpacked in a cache of 64 MiB, never made-up ones.
+
+| If | Then |
+|---|---|
+| A piece has the wrong CRC-32 | The reader names that piece, and it is fetched again, up to 3 times. Then the dataset is opened again, because the file may have been replaced. If that doesn't help, the question fails (500) |
+| The data are replaced while a page is open | A question that needs nothing new is still answered from the old data. Any other one finds that the old index doesn't fit the new data, and the dataset is opened again. No answer mixes the two, and no frame of the time slider. Only after the map was moved a new tile can be newer than its neighbors, until the page has read the new version. ETags aren't compared: servers and caches change or drop them, and every byte has a CRC-32 anyway |
+| The server is busy (429, 5xx), or can't be reached | 5 tries with longer and longer pauses, then 503 |
+| It says nothing | A request without an answer, or with less than 1 KB in 20 seconds, is given up: 3 times, then 504. Requests that wait for their turn behind others to the same server aren't taken for silent |
+| It breaks off in the middle | What came is kept, and the rest asked for. If it goes silent there 3 times, 502 |
+| It can't send parts of files | A dataset with up to 64 MB in all its files is fetched whole, each file once for all questions, and a larger one refused |
+| One of several datasets is slow | After 3 seconds the page shows those that are open, and the others when they come |
+| There is no sidecar, or it doesn't fit the data | The files are opened from their own indexes: first all headers, then all indexes, then a look into each time index. That takes 0.3 seconds for T-Drive's 10 million points, 5 seconds for 1.2 billion ships |
+| One question needs more than 64 MB | 422: ask about a smaller place or a shorter time |
+| Many questions at once need more than 256 MB of memory | The oldest goes on, the others wait until it is done |
+| The page has moved on | Requests that nobody waits for any more are stopped, but a file that comes as a whole is finished: the next question needs it, too |
+
+| What the page shows | Where it comes from |
+|---|---|
+| Count and hotspots of a view | The pixels of the tiles that it shows anyway: a view is made of whole pixels. A box or polygon that somebody draws is counted exactly at its edges, as everywhere |
+| Timeline | Of all points, which lies ready in the sidecar. Of a box, if one is drawn |
+| All time | For a `.gpsm` its rollup (`gpstiles merge --rollup`), otherwise each segment |
+| A week | Only the segments that it touches. So long data should be cut into weeks or months (`build --grid`) |
+| A second visit | The browser's own store (Cache Storage): up to 256 MB of pieces, of which the oldest go first |
+
+Data on another origin than the page need that server's permission (CORS): `Access-Control-Allow-Origin`, and `Range` among the headers it allows. The page opens them with `?url=https://…/ships.gpt2` and names their host. Its own host gets the visitor's cookies, so a map can lie behind a login; other hosts get none.
+
 ---
 
 ## 10. Folder layout
@@ -531,9 +596,10 @@ gps-tile-server/
 │   ├── diagrams/            rendered diagrams
 │   └── steps/               TEMPLATE.md + step-N.md review package per step
 ├── .claude/settings.json    Stop hook for Claude agents          (step 0b)
-├── tools/                   stop-gate.sh, review.sh, pre-commit, deploy scripts
+├── tools/                   stop-gate.sh, review.sh, pre-commit, deploy scripts, site.py (a map as a folder, step 45)
 ├── src/                     C source (modules in section 6)
 ├── www/                     map page (index.html, app.css, app.js) + leaflet/, compiled into the program
+├── wasm/                    the browser reader (steps 36 and 45); dist/ is made by `make wasm`, NOT in git
 ├── tests/                   layout in TESTING.md section 5
 │   ├── check.h, check.c     tiny C test runner
 │   ├── unit/                C unit + random + bad-input tests
@@ -847,6 +913,7 @@ Each step adds its row here when it is built:
 | 42 | `count --poly`, `poly=` and `snapshot=` in Python and in the browser reader, a polygon tool on the page, `?snapshot=` and `409` in the server, `serve --basemap`, a byte limit for `examples/gpstiles-counts.js`, `tests/validate/step-42.sh` | `tests/validate/step-42.sh` · `make check`, `sanitize`, `tsan` · `make wasm` and its test · `bash tools/fuzz.sh soak 24.0` | The same random polygons give the same counts from the command, HTTP, Python, the browser reader and a count of the points in Python · a stale snapshot is `409` everywhere, also while a manifest changes · with `--basemap none` Chrome asks no other host · 24 CPU-hours of fuzzing without a finding |
 | 43 | `include/gpstiles.h`, `src/lib.c`, `src/rows.{h,c}`, `wm_order_many()`, contexts that a call borrows, `make lib`, `examples/library/`, `tests/lib/`, `tests/validate/step-43.sh` | `tests/validate/step-43.sh` · `make check`, `sanitize`, `tsan` | The library answers random questions like HTTP and like DuckDB on the raw points, quantiles included · 1,000 times loaded, used and unloaded without a leak · every row exactly once with 1 to 16 threads · it imports no function that starts threads, installs handlers, prints or exits |
 | 44 | `gpstiles_scan_to_arrow()` (`src/arrow.c`), `python/src/gpstiles/_lib.py`, `duckdb/`, a release package with the library and the extension (`tools/release-lib.sh`), `tests/duckdb/`, `tests/validate/step-44.sh` | `tests/validate/step-44.sh` · `make check`, `sanitize`, `tsan` · the wheels workflow | The same 2,000 questions give the same answers from HTTP, the browser reader, Python and DuckDB · DuckDB's joins with our file = DuckDB alone on the raw points · rows in Python `≥ 20` times faster than as CSV from the server · one extension file works in DuckDB 1.2 to 2.0 |
+| 45 | `tools/site.py`, the `.gpri` sidecar ([FORMAT.md](FORMAT.md) section 7), `src/remote.h`, `wasm/{remote,pixels}.c`, `wasm/remote.js`, a page that lies in any folder and opens `site.json` or `?url=`, `tests/e2e/test_remote.py`, `tests/fuzz/fuzz_sidecar.c`, `tests/validate/step-45.sh` | `tests/validate/step-45.sh` · `make check`, `sanitize`, `tsan` · `make wasm` and its test · `bash tools/fuzz.sh soak 24.0` | 2,000 random questions get the answers of gpstiles' own server, while every tenth answer of the web server is a wrong one · replaced or damaged data: an error, never another answer · over a line of 40 ms and 50 Mbit/s a view of the whole world takes `≤ 1 MiB`, and 95 of 100 counts of a place in a window of time come within 1 s · the program grows by less than 1 KiB |
 
 ---
 
@@ -895,7 +962,8 @@ Each step adds its row here when it is built:
 | Filter by other columns (fare, vehicle) | Later; needs a new index design |
 | Linux-only speedups (io_uring, O_DIRECT) | Not built (see Linux) |
 | Linux | The program, `make check`, `make sanitize`, and `make tsan` pass in GitHub Actions across Linux x86-64 (gcc and clang), Linux arm64 (clang), and macOS arm64 (clang) on every push (`.github/workflows/linux.yml`; it found two macOS-only habits, now fixed: a `--mem` larger than the machine's memory, and `fetch-ais.sh`'s `date -j` and `stat -f`). The service (launchd), the release package and the data checks (bsdtar's `tar -xOf F '*.csv.gz'`, `ls -lnT`) are still macOS only |
-| Logins, HTTPS, public hosting | Not planned (local tool) |
+| Public hosting | As a folder on any web server (§9.7, step 45). The program itself stays a local tool |
+| Logins, HTTPS | Not planned: a proxy or the web server has them |
 
 ---
 

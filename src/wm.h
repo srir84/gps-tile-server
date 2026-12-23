@@ -99,6 +99,10 @@ int wm_make_filter(const struct wm_params *p, int64_t t0, int64_t t1, struct wm_
 
 /* Exact on-disk WM section byte length for n points and wm_bits (0 on invalid args or overflow). */
 uint64_t wm_section_bytes(uint64_t n, uint32_t wm_bits);
+#ifdef GPSTILES_WASM
+/* The bytes at its end: a CRC-32 and a number of 1-bits for each chunk. */
+uint64_t wm_tables_bytes(uint64_t n, uint32_t wm_bits);
+#endif
 
 /* Heap bytes held by the WM chunk-CRC table for n points and wm_bits. */
 uint64_t wm_meta_bytes(uint64_t n, uint32_t wm_bits);
@@ -175,7 +179,7 @@ int wm_histogram_window(struct wm_cursor *c, const struct wm_interval *iv, size_
  * the index. The questions come in ascending order.
  *   by_rank 1: ask[i].bucket = the bucket of the point with ask[i].rank points before it; rank < the points in iv
  *   by_rank 0: ask[i].rank = how many of the points are in a bucket below ask[i].bucket; bucket <= 2^wm_bits
- * Returns 0 or -1 on error. */
+ * Returns 0 or -1 on error. (Not in the browser reader, like the next two functions and wm_range_positions().) */
 struct wm_order {
     uint64_t rank;
     uint32_t bucket;

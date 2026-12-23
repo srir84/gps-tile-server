@@ -1,6 +1,7 @@
-/* replay.c: standalone C11 corpus replay driver and deterministic seed generator for the 5
+/* replay.c: standalone C11 corpus replay driver and deterministic seed generator for the
  * libFuzzer targets (DESIGN §12.9, TESTING §9). Compiles with plain cc (no libFuzzer runtime)
- * and runs in `make check`, `make sanitize`, and `make tsan`.
+ * and runs in `make check`, `make sanitize`, and `make tsan`. With GPSTILES_WASM it is a program of its own, for the target that
+ * is built from the browser reader's sources.
  * catches: regressions against fuzz-discovered edge cases or vacuous replay corpora (0 valid opens). */
 #define _POSIX_C_SOURCE 200809L
 
@@ -12,14 +13,16 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#include "fuzz_targets.h"
+#ifndef GPSTILES_WASM
 #include "build.h"
 #include "for64.h"
-#include "fuzz_targets.h"
 #include "geo.h"
 #include "gpt2.h"
 #include "import.h"
 #include "manifest.h"
 #include "wm.h"
+#endif
 
 struct target_entry {
     const char *name;
@@ -27,6 +30,9 @@ struct target_entry {
 };
 
 static const struct target_entry TARGETS[] = {
+#ifdef GPSTILES_WASM
+    {"sidecar", fuzz_sidecar_one},
+#else
     {"for64", fuzz_for64_one},
     {"gpt2", fuzz_gpt2_one},
     {"wm", fuzz_wm_one},
@@ -34,6 +40,7 @@ static const struct target_entry TARGETS[] = {
     {"import", fuzz_import_one},
     {"counts", fuzz_counts_one},
     {"manifest", fuzz_manifest_one},
+#endif
 };
 
 static int cmp_str(const void *a, const void *b)
@@ -72,6 +79,7 @@ static uint8_t *read_file_all(const char *path, size_t *len_out)
     return buf;
 }
 
+#ifndef GPSTILES_WASM
 static int write_file_all(const char *path, const uint8_t *buf, size_t len)
 {
     FILE *f = fopen(path, "wb");
@@ -361,6 +369,8 @@ static int gen_seeds(const char *root)
     return 0;
 }
 
+#endif
+
 static int replay_dir(const struct target_entry *t, const char *dir_path, size_t *ran_out)
 {
     DIR *d = opendir(dir_path);
@@ -428,8 +438,10 @@ static int replay_dir(const struct target_entry *t, const char *dir_path, size_t
 
 int main(int argc, char **argv)
 {
+#ifndef GPSTILES_WASM
     if (argc == 3 && strcmp(argv[1], "--gen-seeds") == 0)
         return gen_seeds(argv[2]);
+#endif
 
     const char *root = argc >= 2 ? argv[1] : "tests/fuzz/corpus";
     size_t total = 0u;
@@ -441,6 +453,13 @@ int main(int argc, char **argv)
             return 1;
         total += ran;
     }
+#ifdef GPSTILES_WASM
+    if (fuzz_sidecar_answers() < 28u) {
+        fprintf(stderr, "fuzz-replay: vacuous corpus (%" PRIu64 " answers compared)\n", fuzz_sidecar_answers());
+        return 1;
+    }
+    printf("fuzz-replay %zu sidecars passed (%" PRIu64 " answers the same as the files' own)\n", total, fuzz_sidecar_answers());
+#else
     if (fuzz_gpt2_verified_hits() < 3u || fuzz_wm_open_hits() < 3u || fuzz_http_ok_hits() < 3u ||
         fuzz_counts_ok_hits() < 3u || fuzz_manifest_ok_hits() < 3u) {
         fprintf(stderr,
@@ -454,5 +473,6 @@ int main(int argc, char **argv)
            " http_ok=%" PRIu64 " counts_ok=%" PRIu64 " manifest_ok=%" PRIu64 ")\n",
            total, fuzz_gpt2_verified_hits(), fuzz_wm_open_hits(), fuzz_http_ok_hits(), fuzz_counts_ok_hits(),
            fuzz_manifest_ok_hits());
+#endif
     return 0;
 }

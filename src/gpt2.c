@@ -21,6 +21,7 @@
 #include "geo.h"
 #include "import.h"
 #include "read_batch.h"
+#include "remote.h"
 #include "sys.h"
 #include "threadctx.h"
 
@@ -1275,7 +1276,42 @@ struct gpt2_file {
     struct blkcache *cache;          /* optional shared checked-data CLOCK cache (borrowed) */
     _Atomic int bypass_cache;        /* non-zero after on-disk mutation/corruption: skip blkcache */
     _Atomic int verified_disabled;   /* non-zero after ctime/mutation/corruption: ignore sb/pidx verified bits */
+#ifdef GPSTILES_WASM
+    struct remote_index *remote;     /* the file lies on a server */
+#endif
 };
+
+/* ---- Files on a server (remote.h): what the reader asks before it uses a piece. All of it is constant in the native program. ---- */
+
+#ifdef GPSTILES_WASM
+#define SET_REMOTE(g, ix) ((g)->remote = (ix))
+#define ON_SERVER(g) ((g)->remote != NULL)
+#define HAS_SIDECAR(g) (ON_SERVER(g) && (g)->remote->head != NULL)
+#define TILE_UNKNOWN(idx) ((idx) == SIZE_MAX) /* after find_pidx(): the page that says whether the tile is dense isn't here */
+static enum tilefile_status remote_tables(struct gpt2_file *g);
+static void remote_fingerprint(const struct gpt2_file *g, uint64_t *fp1, uint64_t *fp2);
+static int remote_tile_page(const struct gpt2_file *g, uint64_t tile_key, size_t *lo, size_t *hi);
+static void need_first_keys(const struct gpt2_file *g, uint64_t first, uint64_t last, uint64_t key);
+static int tile_ends_absent(const struct gpt2_file *g, uint64_t low, uint64_t high);
+static int block_absent(const struct gpt2_file *g, uint64_t b);
+static int blocks_absent(const struct gpt2_file *g, uint64_t first, uint64_t last);
+static int blob_absent(const struct gpt2_file *g, const struct gpt2_pentry *pe);
+static int make_up_block(struct gpt2_cursor *c, uint64_t b, size_t bn, const unsigned char **raw_out, size_t *len_out, size_t *bn_out);
+#else
+#define SET_REMOTE(g, ix) ((void)0)
+#define ON_SERVER(g) 0
+#define HAS_SIDECAR(g) 0
+#define TILE_UNKNOWN(idx) 0
+#define remote_tables(g) TILEFILE_OK
+#define remote_fingerprint(g, fp1, fp2) ((void)0)
+#define remote_tile_page(g, tile_key, lo, hi) 1
+#define need_first_keys(g, first, last, key) ((void)0)
+#define tile_ends_absent(g, low, high) 0
+#define block_absent(g, b) 0
+#define blocks_absent(g, first, last) 0
+#define blob_absent(g, pe) 0
+#define make_up_block(c, b, bn, raw_out, len_out, bn_out) (-1)
+#endif
 
 static struct blkcache *gpt2_active_cache(const struct gpt2_file *g)
 {
@@ -1398,6 +1434,8 @@ static void bitset_set(_Atomic uint32_t *bits, uint64_t idx)
 
 static int gpt2_verified_test(const struct gpt2_file *g, const _Atomic uint32_t *bits, uint64_t idx)
 {
+    if (ON_SERVER(g))
+        return 1; /* that is for `gpstiles verify` to find out: it takes reading most of the file */
     if (atomic_load_explicit(&g->bypass_cache, memory_order_acquire) != 0 ||
         atomic_load_explicit(&g->verified_disabled, memory_order_acquire) != 0)
         return 0;
@@ -1440,6 +1478,10 @@ static int gpt2_read_source(const struct gpt2_file *g, unsigned char *dst, size_
 static const struct gpt2_pentry *find_pidx(const struct gpt2_file *g, uint64_t tile_key, size_t *idx_out)
 {
     size_t lo = 0, hi = (size_t)g->pidx_count;
+    if (!remote_tile_page(g, tile_key, &lo, &hi)) {
+        *idx_out = SIZE_MAX;
+        return NULL;
+    }
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2u;
         if (g->pidx[mid].tile_key < tile_key)
@@ -2028,6 +2070,235 @@ done:
     return st;
 }
 
+#ifdef GPSTILES_WASM
+/* ---- Files on a server: the index page by page ---- */
+
+static uint64_t pages_for(uint64_t n, const struct remote_table *t)
+{
+    return t->per_page == 0u ? 0u : (n + t->per_page - 1u) / t->per_page;
+}
+
+/* No code in the file is larger than the one of its box's corner. */
+static uint64_t largest_code(const struct gpt2_file *g)
+{
+    return geo_code(g->header.max_x, g->header.max_y);
+}
+
+/* The tables of a file with a sidecar are as large as ever, but nothing in them is real yet. Of the first keys there are
+ * estimates that lie between the starts of the pages around them. */
+static enum tilefile_status remote_tables(struct gpt2_file *g)
+{
+    const struct remote_table *dir = &g->remote->dir, *tiles = &g->remote->tiles;
+    const uint64_t nb = g->block_count, np = g->pidx_count;
+    if (nb >= SIZE_MAX / sizeof *g->first_keys || np >= SIZE_MAX / sizeof *g->pidx)
+        return TILEFILE_NO_MEMORY;
+    if (dir->pages != pages_for(nb, dir) || tiles->pages != pages_for(np, tiles) || (nb > 0u && dir->pages == 0u) ||
+        (np > 0u && tiles->pages == 0u))
+        return TILEFILE_CORRUPT;
+    g->first_keys = sys_malloc((size_t)(nb + 1u) * sizeof *g->first_keys);
+    g->block_offs = sys_calloc((size_t)(nb + 1u), sizeof *g->block_offs);
+    g->block_crcs = sys_calloc((size_t)(nb + 1u), sizeof *g->block_crcs);
+    g->pidx = sys_calloc((size_t)(np + 1u), sizeof *g->pidx);
+    if (g->first_keys == NULL || g->block_offs == NULL || g->block_crcs == NULL || g->pidx == NULL)
+        return TILEFILE_NO_MEMORY;
+    g->block_offs[nb] = g->pyr_off;
+    for (uint32_t p = 0u; p < dir->pages; p++) {
+        const uint64_t at = (uint64_t)p * dir->per_page, n = nb - at < dir->per_page ? nb - at : dir->per_page;
+        const uint64_t from = remote_page_start(dir, p);
+        const uint64_t to = p + 1u < dir->pages ? remote_page_start(dir, p + 1u) : largest_code(g);
+        if (to < from)
+            return TILEFILE_CORRUPT;
+        for (uint64_t i = 0u; i < n; i++)
+            g->first_keys[at + i] = from + (to - from) / n * i;
+    }
+    for (uint32_t p = 0u; p < tiles->pages; p++) {
+        if (p == 0u ? remote_page_start(tiles, 0u) != 0u : remote_page_start(tiles, p) <= remote_page_start(tiles, p - 1u))
+            return TILEFILE_CORRUPT;
+    }
+    g->max_comp = GPT2_MAX_PYR_BLOB;
+    return TILEFILE_OK;
+}
+
+static void remote_fingerprint(const struct gpt2_file *g, uint64_t *fp1, uint64_t *fp2)
+{
+    if (fp1 != NULL)
+        *fp1 = g->remote->fp1;
+    if (fp2 != NULL)
+        *fp2 = g->remote->fp2;
+}
+
+/* What the directory says of the blocks in this page is real: the page is here, or comes in now. */
+static int dir_page_known(const struct gpt2_file *g, uint32_t page)
+{
+    const struct remote_table *t = &g->remote->dir;
+    if (t->pages == 0u || t->here[page])
+        return 1;
+    const unsigned char *keys = remote_page(g->remote, t, page);
+    if (keys == NULL)
+        return 0;
+    const unsigned char *offs = keys + 8u * (size_t)t->per_page, *crcs = offs + 8u * ((size_t)t->per_page + 1u);
+    const uint64_t at = (uint64_t)page * t->per_page, nb = g->block_count;
+    const size_t n = nb - at < t->per_page ? (size_t)(nb - at) : t->per_page;
+    const int last = page + 1u == t->pages;
+    const uint64_t end = load_le64(offs + 8u * n);
+    int fits = load_le64(keys) == remote_page_start(t, page) &&
+               (page != 0u || load_le64(offs) == GPT2_HEADER_SIZE) && (last ? end == g->pyr_off : end < g->pyr_off) &&
+               load_le64(keys + 8u * (n - 1u)) <= (last ? largest_code(g) : remote_page_start(t, page + 1u));
+    for (size_t i = 0u; fits && i < n; i++) {
+        const uint64_t len = load_le64(offs + 8u * (i + 1u)) - load_le64(offs + 8u * i); /* too large if it ends before it begins */
+        const size_t bn = last && i + 1u == n ? (size_t)(g->header.count - (nb - 1u) * FOR64_SUPER) : FOR64_SUPER;
+        fits = len >= for64_min_bytes(bn) && len <= for64_max_bytes(bn) &&
+               (i == 0u || load_le64(keys + 8u * i) >= load_le64(keys + 8u * (i - 1u)));
+    }
+    /* Where a neighbour is here, both say the same of the place where they meet. */
+    if (!fits || (page > 0u && t->here[page - 1u] && g->block_offs[at] != load_le64(offs)) ||
+        (!last && t->here[page + 1u] && g->block_offs[at + n] != end)) {
+        remote_bad_page(g->remote, t, page);
+        return 0;
+    }
+    for (size_t i = 0u; i < n; i++) {
+        g->first_keys[at + i] = load_le64(keys + 8u * i);
+        g->block_offs[at + i] = load_le64(offs + 8u * i);
+        g->block_crcs[at + i] = load_le32(crcs + 4u * i);
+    }
+    g->block_offs[at + n] = end;
+    t->here[page] = 1u;
+    return 1;
+}
+
+/* The tiles' pixels lie in the file from the last zoom to the first, those of one zoom in the index's order, and without gaps. So
+ * entry i-1 says where the ones of entry i begin, or, if a new zoom starts with it, before which place they end. */
+static int blob_in_order(const struct gpt2_file *g, size_t i)
+{
+    const struct gpt2_pentry *a = &g->pidx[i - 1u], *b = &g->pidx[i];
+    return a->tile_key >> 48 == b->tile_key >> 48 ? b->file_off == a->file_off + a->comp_len : b->file_off + b->comp_len <= a->file_off;
+}
+
+/* Narrows a search for a tile in the pyramid's index down to the one page that can have it. 0: the page isn't here. */
+static int remote_tile_page(const struct gpt2_file *g, uint64_t tile_key, size_t *lo, size_t *hi)
+{
+    if (!ON_SERVER(g) || g->remote->tiles.pages == 0u)
+        return 1;
+    const struct remote_table *t = &g->remote->tiles;
+    const uint32_t page = remote_find(t, 0u, t->pages, tile_key);
+    *lo = (size_t)page * t->per_page;
+    *hi = *hi - *lo < t->per_page ? *hi : *lo + t->per_page;
+    if (t->here[page])
+        return 1;
+    const unsigned char *p = remote_page(g->remote, t, page);
+    if (p == NULL)
+        return 0;
+    const struct gpt2_hdr_meta m = {.pyr_off = g->pyr_off, .dir_off = g->dir_off};
+    int fits = load_le64(p) == remote_page_start(t, page) &&
+               (page + 1u == t->pages || load_le64(p + 32u * (*hi - *lo - 1u)) < remote_page_start(t, page + 1u));
+    for (size_t i = *lo; fits && i < *hi; i++) {
+        const unsigned char *rec = p + 32u * (i - *lo);
+        const uint64_t before = i == *lo ? (i == 0u ? 0u : load_le64(rec) - 1u) : g->pidx[i - 1u].tile_key;
+        g->pidx[i] = (struct gpt2_pentry){.tile_key = load_le64(rec), .file_off = load_le64(rec + 8), .tile_points = load_le64(rec + 16),
+                                          .comp_len = load_le32(rec + 24), .crc32 = load_le32(rec + 28)};
+        const struct gpt2_pentry *e = &g->pidx[i];
+        fits = pidx_rec_basic_ok(g, &m, i, before, e->tile_key, e->file_off, e->tile_points, e->comp_len) &&
+               (i == 0u ? e->file_off + e->comp_len == g->dir_off : (i == *lo && !t->here[page - 1u]) || blob_in_order(g, i));
+    }
+    if (!fits || (page + 1u < t->pages && t->here[page + 1u] && !blob_in_order(g, *hi))) {
+        remote_bad_page(g->remote, t, page);
+        return 0;
+    }
+    t->here[page] = 1u;
+    return 1;
+}
+
+/* A search for `key` among the first keys of the blocks first..last needs the real ones of a single page: of the last that
+ * starts at `key` or before. The estimates in all others lie on the right side of `key`. */
+static void need_first_keys(const struct gpt2_file *g, uint64_t first, uint64_t last, uint64_t key)
+{
+    if (!ON_SERVER(g) || g->remote->dir.pages == 0u)
+        return;
+    const struct remote_table *t = &g->remote->dir;
+    const uint32_t page = remote_find(t, 0u, t->pages, key);
+    if (page >= first / t->per_page && page <= last / t->per_page && remote_page_start(t, page) <= key)
+        (void)dir_page_known(g, page);
+}
+
+/* The directory's entries of the blocks with the codes low..high aren't all here. If there are more of them than a sparse tile
+ * can have, none are asked for: they aren't needed then, and a file that lacks the dense tile is found out without them. */
+static int tile_ends_absent(const struct gpt2_file *g, uint64_t low, uint64_t high)
+{
+    if (!ON_SERVER(g) || g->remote->dir.pages == 0u)
+        return 0;
+    const struct remote_table *t = &g->remote->dir;
+    const uint32_t a = low == 0u ? 0u : remote_find(t, 0u, t->pages, low - 1u), b = remote_find(t, 0u, t->pages, high);
+    const uint64_t most = (g->pyr_thresh - 2u) / FOR64_SUPER + 2u;
+    int absent = 0;
+    for (uint32_t page = a; page <= b && b - a <= 1u + most / t->per_page; page++)
+        absent |= !dir_page_known(g, page);
+    return absent;
+}
+
+static int block_absent(const struct gpt2_file *g, uint64_t b)
+{
+    if (!ON_SERVER(g))
+        return 0;
+    if (g->remote->dir.pages != 0u && !dir_page_known(g, (uint32_t)(b / g->remote->dir.per_page)))
+        return 1;
+    return !remote_have(g->remote, g->fd, g->block_offs[b], g->block_offs[b + 1u] - g->block_offs[b], 1);
+}
+
+/* The bytes of the blocks first..last, whose directory entries are real, aren't all here. */
+static int blocks_absent(const struct gpt2_file *g, uint64_t first, uint64_t last)
+{
+    return ON_SERVER(g) &&
+           !remote_have(g->remote, g->fd, g->block_offs[first], g->block_offs[last + 1u] - g->block_offs[first], 1);
+}
+
+static int blob_absent(const struct gpt2_file *g, const struct gpt2_pentry *pe)
+{
+    return ON_SERVER(g) && !remote_have(g->remote, g->fd, pe->file_off, pe->comp_len, 1);
+}
+
+/* Without a sidecar all of a file's index is read when it is opened: what lies between the pyramid and the time index's lines, and
+ * the tables at its end. Asks for both at once: else each 64 KiB of them would take a round trip. */
+static int index_absent(const struct gpt2_file *g, const struct gpt2_hdr_meta *m)
+{
+    if (!ON_SERVER(g) || g->remote->head != NULL)
+        return 0;
+    const int timed = (m->flags & GPT2_FLAG_WM_TIME) != 0u;
+    const uint64_t end = timed ? m->wm_off + WM_HEADER_SIZE : g->file_size;
+    const uint64_t tables = timed ? wm_tables_bytes(g->header.count, m->wm_bits) : 0u;
+    const int first = remote_have(g->remote, g->fd, m->dir_off, end - m->dir_off, 1);
+    const int last = tables == 0u || remote_have(g->remote, g->fd, g->file_size - tables, tables, 1);
+    return !first || !last;
+}
+
+/* Without a sidecar there is one CRC-32 for each part of the index, so all of a part that turns out wrong has to come again. Not
+ * if something was noted since `before`: then it isn't all here yet, or it is known what is wrong. */
+static void index_wrong(const struct remote_index *ix, int fd, enum tilefile_status st, uint64_t before, uint64_t from, uint64_t to)
+{
+    if (ix != NULL && ix->head == NULL && st == TILEFILE_CORRUPT && remote_noted() == before)
+        remote_wrong(fd, from, to - from);
+}
+
+static void time_index_wrong(const struct gpt2_file *g, const struct gpt2_hdr_meta *m, enum tilefile_status st, uint64_t before)
+{
+    if (!ON_SERVER(g) || HAS_SIDECAR(g) || st != TILEFILE_CORRUPT || remote_noted() != before)
+        return;
+    const uint64_t tables = wm_tables_bytes(g->header.count, m->wm_bits);
+    remote_wrong(g->fd, m->wm_off, WM_HEADER_SIZE); /* the two have one CRC-32 */
+    remote_wrong(g->fd, g->file_size - tables, tables);
+}
+
+static enum tilefile_status header_state(const unsigned char head[GPT2_HEADER_SIZE])
+{
+    static const unsigned char ZERO[4];
+    const uint32_t crc = crc32_chunked(crc32_chunked(crc32_chunked(0u, head, 16u), ZERO, 4u), head + 20, GPT2_HEADER_SIZE - 20u);
+    return crc == load_le32(head + 16) ? TILEFILE_OK : TILEFILE_CORRUPT;
+}
+#else
+#define index_absent(g, m) 0
+#define index_wrong(ix, fd, st, before, from, to) ((void)0)
+#define time_index_wrong(g, m, st, before) ((void)0)
+#endif
+
 static enum tilefile_status gpt2_open_common(int fd, const unsigned char *buf, uint64_t file_size,
                                              struct gpt2_file **out, struct build_header *header_out)
 {
@@ -2061,9 +2332,14 @@ static enum tilefile_status gpt2_open_common(int fd, const unsigned char *buf, u
         return TILEFILE_NOT_GPT;
     }
 
+    struct remote_index *const remote = buf == NULL ? remote_index_of(fd) : NULL;
+    const int has_sidecar = remote != NULL && remote->head != NULL;
+    const uint64_t noted_before = remote_noted();
     unsigned char hbuf[GPT2_HEADER_SIZE];
     if (buf != NULL) {
         memcpy(hbuf, buf, GPT2_HEADER_SIZE);
+    } else if (has_sidecar) {
+        memcpy(hbuf, remote->head, GPT2_HEADER_SIZE);
     } else {
         int eof = 0, sys_err = 0;
         if (pread_exact_fd(fd, hbuf, GPT2_HEADER_SIZE, 0, file_size, &eof, &sys_err) != 0) {
@@ -2077,8 +2353,10 @@ static enum tilefile_status gpt2_open_common(int fd, const unsigned char *buf, u
     struct build_header hdr;
     struct gpt2_hdr_meta meta;
     enum tilefile_status st = decode_gpt2_header(hbuf, file_size, &hdr, &meta);
-    if (st != TILEFILE_OK)
+    if (st != TILEFILE_OK) {
+        index_wrong(remote, fd, header_state(hbuf), noted_before, 0u, GPT2_HEADER_SIZE);
         return st;
+    }
 
     struct gpt2_file *g = sys_calloc(1, sizeof *g);
     if (g == NULL)
@@ -2095,6 +2373,7 @@ static enum tilefile_status gpt2_open_common(int fd, const unsigned char *buf, u
     g->max_comp = 0;
     atomic_store_explicit(&g->dataset_id, blkcache_next_dataset_id(), memory_order_relaxed);
     memcpy(g->open_hdr, hbuf, GPT2_HEADER_SIZE);
+    SET_REMOTE(g, remote);
 
     unsigned char *chunk_buf = NULL;
     int need_stage = !gpt2_use_fast_le_load(g) ||
@@ -2109,15 +2388,18 @@ static enum tilefile_status gpt2_open_common(int fd, const unsigned char *buf, u
         }
     }
 
-    st = load_and_validate_dir(g, &meta, chunk_buf);
-    if (st == TILEFILE_OK)
+    st = index_absent(g, &meta) ? TILEFILE_OPEN_ERROR : has_sidecar ? remote_tables(g) : load_and_validate_dir(g, &meta, chunk_buf);
+    index_wrong(remote, fd, st, noted_before, meta.dir_off, meta.pidx_off);
+    if (st == TILEFILE_OK && !has_sidecar) {
         st = load_and_validate_pidx(g, &meta, chunk_buf);
+        index_wrong(remote, fd, st, noted_before, meta.pidx_off, meta.pidx_off + meta.pidx_count * GPT2_PENTRY_WIRE_SIZE);
+    }
     free(chunk_buf);
 
     if (st == TILEFILE_OK && (meta.flags & GPT2_FLAG_WM_TIME) != 0u) {
         uint64_t end_pidx = meta.pidx_off + meta.pidx_count * GPT2_PENTRY_WIRE_SIZE;
         size_t pad = (size_t)(meta.wm_off - end_pidx);
-        if (pad > 0u) {
+        if (pad > 0u && !has_sidecar) {
             unsigned char pbuf[64];
             struct gpt2_error io_err = {0};
             if (gpt2_read_source(g, pbuf, pad, end_pidx, &io_err, 0, "wm padding read failed") != 0) {
@@ -2129,11 +2411,13 @@ static enum tilefile_status gpt2_open_common(int fd, const unsigned char *buf, u
                         break;
                     }
                 }
+                index_wrong(remote, fd, st, noted_before, end_pidx, meta.wm_off);
             }
         }
         if (st == TILEFILE_OK) {
             st = wm_open(fd, buf, file_size, hdr.count, meta.wm_off, meta.wm_bytes, (int64_t)meta.t_epoch_bits,
                          meta.t_step, meta.wm_bits, meta.wm_crc32, &g->wm);
+            time_index_wrong(g, &meta, st, noted_before);
             if (st == TILEFILE_OK && (meta.flags & GPT2_FLAG_EPOCH_SLOT) != 0u) {
                 const struct wm_params *wp = wm_get_params(g->wm);
                 struct wm_params want;
@@ -2144,20 +2428,21 @@ static enum tilefile_status gpt2_open_common(int fd, const unsigned char *buf, u
                     st = TILEFILE_CORRUPT; /* a time index that starts anywhere else would break histograms */
                 } else {
                     /* Verify claimed min_bucket via 2 O(log U) WM rank queries so tampered t_data_min
-                     * can never silently prune real earlier points during serving or WASM queries. */
+                     * can never silently prune real earlier points during serving or WASM queries.
+                     * (A sidecar was made from a file that was verified: tools/site.py.) */
                     uint16_t min_bkt = (uint16_t)((uint64_t)(meta.t_data_min - wp->t_epoch) / wp->t_step);
                     struct wm_cursor *wc = wm_cursor_new(g->wm);
                     if (wc == NULL) {
                         st = TILEFILE_NO_MEMORY;
                     } else {
-                        uint64_t below = 0u, at_min = 0u;
-                        int rc1 = (min_bkt > 0u) ? wm_range_count(wc, 0u, hdr.count, 0u, (uint16_t)(min_bkt - 1u), &below) : 0;
-                        int rc2 = (rc1 == 0) ? wm_range_count(wc, 0u, hdr.count, min_bkt, min_bkt, &at_min) : -1;
+                        uint64_t below = 0u, at_min = has_sidecar ? 1u : 0u;
+                        int rc1 = (min_bkt > 0u && !has_sidecar) ? wm_range_count(wc, 0u, hdr.count, 0u, (uint16_t)(min_bkt - 1u), &below) : 0;
+                        int rc2 = has_sidecar ? 0 : (rc1 == 0) ? wm_range_count(wc, 0u, hdr.count, min_bkt, min_bkt, &at_min) : -1;
                         if (rc1 != 0 || rc2 != 0) {
                             enum wm_err we = wm_cursor_error(wc);
                             st = we == WM_E_NOMEM ? TILEFILE_NO_MEMORY : we == WM_E_IO ? TILEFILE_OPEN_ERROR : TILEFILE_CORRUPT;
-                        } else if (below != 0u || at_min == 0u) {
-                            st = TILEFILE_CORRUPT;
+                        } else if ((below != 0u || at_min == 0u) && remote_noted() == noted_before) {
+                            st = TILEFILE_CORRUPT; /* (while something is made up there is no verdict) */
                         } else {
                             g->has_epoch_slot = 1;
                             g->grid_anchor = meta.grid_anchor;
@@ -2337,6 +2622,10 @@ void gpt2_header_fingerprint(const struct gpt2_file *g, uint64_t *fp1, uint64_t 
             *fp1 = 0u;
         if (fp2 != NULL)
             *fp2 = 0u;
+        return;
+    }
+    if (HAS_SIDECAR(g)) {
+        remote_fingerprint(g, fp1, fp2);
         return;
     }
     gpt2_compute_fingerprint(g, fp1, fp2);
@@ -2622,6 +2911,49 @@ static struct blkcache_key pyr_cache_key(const struct gpt2_file *g, size_t pe_id
     };
 }
 
+#ifdef GPSTILES_WASM
+/* Stands in for superblock b, which isn't here: as many keys, spread evenly from its first one to the next block's. It stays in
+ * its slot until the cursor is given back, so in one run a block is always the same one. */
+static int make_up_block(struct gpt2_cursor *c, uint64_t b, size_t bn, const unsigned char **raw_out, size_t *len_out, size_t *bn_out)
+{
+    const struct gpt2_file *g = c->g;
+    if (remote_enough) {
+        cursor_set_err(c, GPT2_E_IO, EAGAIN, "superblock isn't here yet", b);
+        return -1;
+    }
+    struct sb_slot *s = NULL;
+    for (unsigned i = 0; i < GPT2_CACHE_SLOTS; i++) {
+        if (c->slot[i].blk_id == b)
+            s = &c->slot[i];
+    }
+    if (s == NULL) {
+        if (cursor_ensure_raw_pool(c) != 0 || cursor_ensure_tmp_keys(c) != 0)
+            return -1;
+        const uint64_t from = g->first_keys[b], next = b + 1u < g->block_count ? g->first_keys[b + 1u] : largest_code(g);
+        for (size_t i = 0u; i < bn; i++)
+            c->tmp_keys[i] = from + (next > from ? (next - from) / bn * i : 0u);
+        s = &c->slot[pick_lru_slot(c)];
+        s->blk_id = UINT64_MAX;
+        size_t len = 0u;
+        if (for64_encode_super(c->tmp_keys, bn, s->raw, FOR64_MAX_SUPER_BYTES, &len) != 0) {
+            cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock can't be made up", b);
+            return -1;
+        }
+        s->blk_id = b;
+        s->n = (uint32_t)bn;
+        s->raw_len = (uint32_t)len;
+    }
+    s->stamp = ++c->clock;
+    if (raw_out != NULL)
+        *raw_out = s->raw;
+    if (len_out != NULL)
+        *len_out = s->raw_len;
+    if (bn_out != NULL)
+        *bn_out = bn;
+    return 0;
+}
+#endif
+
 /* Fetches verified canonical compressed FOR-64 bytes for superblock `b`.
  * Lifetime contract:
  * - When `allow_cursor_pin != 0` and `g->cache != NULL` (>= 2 MiB), `*raw_out` may be borrowed
@@ -2642,6 +2974,8 @@ static int sb_fetch_verified(struct gpt2_cursor *c, uint64_t b, int allow_cursor
         return -1;
     }
     size_t bn = sb_point_count(g, b);
+    if (block_absent(g, b))
+        return make_up_block(c, b, bn, raw_out, len_out, bn_out);
     uint64_t off = g->block_offs[b];
     uint64_t clen = g->block_offs[b + 1u] - off;
 
@@ -2714,6 +3048,7 @@ static int sb_fetch_verified(struct gpt2_cursor *c, uint64_t b, int allow_cursor
         tilefile_explain_inc_chunk_reads(1u);
         tilefile_explain_inc_bytes_crc(clen);
         if (crc32_chunked(0, dst, (size_t)clen) != g->block_crcs[b]) {
+            remote_wrong(g->fd, off, clen);
             blkcache_release(ent);
             cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock CRC-32 mismatch", b);
             return -1;
@@ -2783,6 +3118,7 @@ static int sb_fetch_verified(struct gpt2_cursor *c, uint64_t b, int allow_cursor
     tilefile_explain_inc_chunk_reads(1u);
     tilefile_explain_inc_bytes_crc(clen);
     if (crc32_chunked(0, s->raw, (size_t)clen) != g->block_crcs[b]) {
+        remote_wrong(g->fd, off, clen);
         cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock CRC-32 mismatch", b);
         return -1;
     }
@@ -2856,6 +3192,9 @@ int gpt2_lower_bound(struct gpt2_cursor *c, uint64_t lo, uint64_t hi, uint64_t v
     uint64_t probes = 0;
     uint64_t s_lo = lo / FOR64_SUPER;
     uint64_t s_hi = (hi - 1u) / FOR64_SUPER;
+
+    if (value > 0u)
+        need_first_keys(g, s_lo, s_hi, value - 1u);
 
     /* Find first superblock j in [s_lo, s_hi] with first_keys[j] >= value (pure RAM, 0 I/O). */
     uint64_t sl = s_lo, sr = s_hi + 1u;
@@ -3049,6 +3388,7 @@ static int decode_pyr_blob(struct gpt2_cursor *c, unsigned zoom, const struct gp
     if (check_crc) {
         tilefile_explain_inc_bytes_crc((uint64_t)e->comp_len);
         if (crc32_chunked(0, blob, e->comp_len) != e->crc32) {
+            remote_wrong(c->g->fd, e->file_off, e->comp_len);
             cursor_set_err(c, GPT2_E_CORRUPT, 0, "pyramid tile CRC-32 mismatch", e->tile_key);
             return -1;
         }
@@ -3184,6 +3524,7 @@ static int verify_and_decode_sb_keys(struct gpt2_cursor *c, uint64_t k, const un
     size_t bn = sb_point_count(g, k);
     tilefile_explain_inc_bytes_crc((uint64_t)clen);
     if (crc32_chunked(0, raw, clen) != g->block_crcs[k]) {
+        remote_wrong(g->fd, g->block_offs[k], clen);
         cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock CRC-32 mismatch", k);
         return -1;
     }
@@ -3245,6 +3586,8 @@ int gpt2_tile_counts(struct gpt2_cursor *c, unsigned zoom, uint32_t x, uint32_t 
             }
             bitset_set(g->pidx_verified, pe_idx);
         }
+        if (blob_absent(g, pe))
+            return 0;
         if (gpt2_load_pyr_blob(c, zoom, pe_idx, pe, tile_key, counts, NULL, 0u, NULL, NULL) != 0) {
             memset(counts, 0, GPT2_TILE_PIXELS * sizeof counts[0]);
             return -1;
@@ -3254,6 +3597,8 @@ int gpt2_tile_counts(struct gpt2_cursor *c, unsigned zoom, uint32_t x, uint32_t 
     }
 
     /* Fast path 2: sparse tile (< pyr_thresh pts) -> find overlapping superblocks via first_keys[]. */
+    if (tile_ends_absent(g, low, high) || TILE_UNKNOWN(pe_idx))
+        return 0;
     uint64_t nb = g->block_count;
     uint64_t bl = 0, br = nb;
     while (bl < br) {
@@ -3301,6 +3646,8 @@ int gpt2_tile_counts(struct gpt2_cursor *c, unsigned zoom, uint32_t x, uint32_t 
         cursor_set_err(c, GPT2_E_CORRUPT, 0, "dense tile missing from pyramid", tile_key);
         return -1;
     }
+    if (blocks_absent(g, s_lo, s_hi))
+        return 0;
 
     unsigned shift = 24u - zoom;
     uint64_t total = 0;
@@ -3744,7 +4091,7 @@ int gpt2_tile_counts_time(const struct gpt2_file *g, unsigned zoom, uint32_t x, 
 
     if (g->header.count == 0u)
         return 0;
-    if (g->wm == NULL) {
+    if (g->wm == NULL || (ON_SERVER(g) && !flt->active && !flt->empty)) { /* all points: the timed way below needs more pieces */
         if (!flt->active) {
             struct gpt2_cursor *cur = gpt2_cursor_acquire(g);
             if (cur == NULL) {
@@ -3792,6 +4139,12 @@ int gpt2_tile_counts_time(const struct gpt2_file *g, unsigned zoom, uint32_t x, 
     uint64_t raw_total = tile_hi - tile_lo;
     size_t pe_idx = 0u;
     const struct gpt2_pentry *pe = find_pidx(g, tile_key, &pe_idx);
+    if (remote_missing != 0u && pe != NULL) { /* made-up ends: at least as far apart as they are to be */
+        const uint64_t last_lo = g->header.count - pe->tile_points;
+        tile_lo = tile_lo < last_lo ? tile_lo : last_lo;
+        tile_hi = tile_lo + pe->tile_points;
+        raw_total = pe->tile_points;
+    }
     if (pe != NULL) {
         if (raw_total != pe->tile_points) {
             gpt2_fail_err(err_out, GPT2_E_CORRUPT, "pyramid tile point count disagrees with superblocks", tile_key,
@@ -3799,9 +4152,9 @@ int gpt2_tile_counts_time(const struct gpt2_file *g, unsigned zoom, uint32_t x, 
             rc = -1;
             goto cleanup;
         }
-        if (!bitset_test(g->pidx_verified, pe_idx))
+        if (!bitset_test(g->pidx_verified, pe_idx) && remote_missing == 0u)
             bitset_set(g->pidx_verified, pe_idx);
-    } else if (raw_total >= g->pyr_thresh) {
+    } else if (raw_total >= g->pyr_thresh && remote_missing == 0u) {
         gpt2_fail_err(err_out, GPT2_E_CORRUPT, "dense tile missing from pyramid", tile_key, 1, 0);
         rc = -1;
         goto cleanup;
@@ -3821,9 +4174,11 @@ int gpt2_tile_counts_time(const struct gpt2_file *g, unsigned zoom, uint32_t x, 
             rc = -1;
             goto cleanup;
         }
-        if (tile_total == 0u)
+        if (tile_total == 0u && remote_missing == 0u)
             goto cleanup;
     }
+    if (pe != NULL ? blob_absent(g, pe) : remote_missing != 0u && (raw_total >= g->pyr_thresh || TILE_UNKNOWN(pe_idx)))
+        goto cleanup; /* the pixels can't be made up */
 
     /* Populate compact sorted Morton pixel counts (cells, row_idx, raw_cnt, pts[], nb4). */
     size_t ne = 0u, nb4 = 0u;

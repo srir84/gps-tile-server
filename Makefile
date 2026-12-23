@@ -55,6 +55,10 @@ LIB_SRC  := $(filter-out src/main.c,$(SRC)) src/lib.c src/arrow.c
 UNIT_SRC := $(wildcard tests/unit/*.c) tests/check.c
 FUZZ_SRC := tests/fuzz/fuzz_for64.c tests/fuzz/fuzz_gpt2.c tests/fuzz/fuzz_wm.c tests/fuzz/fuzz_http.c tests/fuzz/fuzz_import.c tests/fuzz/fuzz_counts.c tests/fuzz/fuzz_manifest.c
 
+# The browser reader's sources (make wasm), and the program that tries them on this machine (tests/e2e/test_remote.py).
+WASM_SRC := src/gpt2.c src/wm.c src/for64.c src/geo.c src/area.c src/render.c src/countswire.c src/tilefile.c src/threadctx.c src/cache.c src/import.c src/verify.c src/manifest.c src/mapstats.c wasm/io_wasm.c wasm/remote.c wasm/pixels.c wasm/gpsw.c
+WASM_OBJ  = $(patsubst %.c,$(B)/obj/wasm/%.o,$(WASM_SRC))
+
 # The map page and Leaflet, compiled into the program (src/www.h, tools/embed.sh).
 WWW      := www/index.html www/app.css www/app.js www/leaflet/leaflet.css www/leaflet/leaflet.js
 WWW_OBJ  := $(B)/obj/www.o
@@ -68,6 +72,8 @@ FAULT_UNIT_BIN  := $(B)/tests/fault_unit
 FAULT_CLI_BIN   := $(B)/tests/gpstiles-fi
 LIB_CONTRACT_BIN := $(B)/tests/contract
 LIB_UNLOAD_BIN  := $(B)/tests/unload
+REMOTE_TEST_BIN := $(B)/tests/remote
+SIDECAR_REPLAY_BIN := $(B)/tests/sidecar_replay
 # Test-only fault-injection flags (linked only into build/*/tests/{fault_unit,gpstiles-fi}).
 FAULT_CFLAGS     = $(ALL_CFLAGS) -DGPSTILES_FAULT_INJECT -Itests/fault
 
@@ -108,7 +114,7 @@ $(error $(_ver_len_err))
 endif
 ifeq ($(_DRY_RUN),)
 $(shell mkdir -p $(B) && echo '$(BUILD_CONFIG)' | cmp -s - $(CONFIG_STAMP) || echo '$(BUILD_CONFIG)' > $(CONFIG_STAMP))
-$(shell mkdir -p "$(B)/gen" && rhash=$$(LC_ALL=C sh -c 'cat src/*.c src/*.h 2>/dev/null' | (sha256sum 2>/dev/null || shasum -a 256) | awk '{print $$1}'); want=$$(printf "\043define GPSTILES_VERSION \"%s\"\n\043define GPSTILES_RENDER_SRC_HASH \"%s\"\n" "$(_ver_raw)" "$$rhash"); if [ ! -f "$(VERSION_H)" ] || [ "$$(cat "$(VERSION_H)")" != "$$want" ]; then printf "%s\n" "$$want" > "$(VERSION_H)" && rm -f "$(B)/obj/src/main.o" "$(B)/obj/src/server.o" "$(B)/obj/fi/src/main.o" "$(B)/obj/fi/src/server.o" "$(BIN)" "$(UNIT_BIN)" "$(FUZZ_REPLAY_BIN)" "$(FAULT_UNIT_BIN)" "$(FAULT_CLI_BIN)"; fi)
+$(shell mkdir -p "$(B)/gen" && rhash=$$(LC_ALL=C sh -c 'cat src/*.c src/*.h 2>/dev/null' | (sha256sum 2>/dev/null || shasum -a 256) | awk '{print $$1}'); want=$$(printf "\043define GPSTILES_VERSION \"%s\"\n\043define GPSTILES_RENDER_SRC_HASH \"%s\"\n" "$(_ver_raw)" "$$rhash"); if [ ! -f "$(VERSION_H)" ] || [ "$$(cat "$(VERSION_H)")" != "$$want" ]; then printf "%s\n" "$$want" > "$(VERSION_H)" && rm -f "$(B)/obj/src/main.o" "$(B)/obj/src/server.o" "$(B)/obj/fi/src/main.o" "$(B)/obj/fi/src/server.o" "$(B)/obj/wasm/wasm/gpsw.o" "$(BIN)" "$(UNIT_BIN)" "$(FUZZ_REPLAY_BIN)" "$(FAULT_UNIT_BIN)" "$(FAULT_CLI_BIN)" "$(REMOTE_TEST_BIN)" "$(SIDECAR_REPLAY_BIN)"; fi)
 endif
 
 all: $(BIN)
@@ -170,6 +176,18 @@ $(FUZZ_REPLAY_BIN): $(call objects,$(LIB_SRC) $(FUZZ_SRC) tests/fuzz/replay.c) $
 	@mkdir -p $(dir $@)
 	$(CC) $(ALL_CFLAGS) -o $@ $^ $(LDLIBS)
 
+$(B)/obj/wasm/%.o: %.c $(CONFIG_STAMP)
+	@mkdir -p $(dir $@)
+	$(CC) $(ALL_CFLAGS) -DGPSTILES_WASM -D_POSIX_C_SOURCE=200809L -c -o $@ $<
+
+$(REMOTE_TEST_BIN): $(WASM_OBJ) $(B)/obj/wasm/tests/wasm/remote_test.o
+	@mkdir -p $(dir $@)
+	$(CC) $(ALL_CFLAGS) -o $@ $^ $(LDLIBS)
+
+$(SIDECAR_REPLAY_BIN): $(WASM_OBJ) $(B)/obj/wasm/tests/fuzz/fuzz_sidecar.o $(B)/obj/wasm/tests/fuzz/replay.o
+	@mkdir -p $(dir $@)
+	$(CC) $(ALL_CFLAGS) -o $@ $^ $(LDLIBS)
+
 $(B)/obj/fi/src/main.o: src/main.c $(VERSION_H) $(CONFIG_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(FAULT_CFLAGS) -c -o $@ $<
@@ -198,7 +216,7 @@ $(WWW_OBJ): $(B)/gen/www.c src/www.h $(CONFIG_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(ALL_CFLAGS) -c -o $@ $<
 
-$(B)/obj/src/main.o $(B)/obj/src/server.o $(B)/obj/src/lib.o $(B)/obj/so/src/lib.o $(B)/obj/fi/src/lib.o: $(VERSION_H)
+$(B)/obj/src/main.o $(B)/obj/src/server.o $(B)/obj/src/lib.o $(B)/obj/so/src/lib.o $(B)/obj/fi/src/lib.o $(B)/obj/wasm/wasm/gpsw.o: $(VERSION_H)
 
 $(B)/obj/so/%.o: %.c $(CONFIG_STAMP)
 	@mkdir -p $(dir $@)
@@ -216,11 +234,12 @@ $(B)/obj/%.o: %.c $(CONFIG_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(ALL_CFLAGS) -c -o $@ $<
 
-check: $(BIN) $(UNIT_BIN) $(SELF_BIN) $(DEMO_GEN) $(FUZZ_REPLAY_BIN) $(FAULT_UNIT_BIN) $(FAULT_CLI_BIN) $(LIB_CONTRACT_BIN) $(LIB_UNLOAD_BIN) lib
+check: $(BIN) $(UNIT_BIN) $(SELF_BIN) $(DEMO_GEN) $(FUZZ_REPLAY_BIN) $(FAULT_UNIT_BIN) $(FAULT_CLI_BIN) $(LIB_CONTRACT_BIN) $(LIB_UNLOAD_BIN) $(REMOTE_TEST_BIN) $(SIDECAR_REPLAY_BIN) lib
 	@$(UNIT_BIN)
 	@$(FUZZ_REPLAY_BIN) tests/fuzz/corpus
+	@$(SIDECAR_REPLAY_BIN) tests/fuzz/corpus
 	@$(FAULT_UNIT_BIN)
-	@GPSTILES_BIN=$(BIN) GPSTILES_FI_BIN=$(FAULT_CLI_BIN) CHECK_SELFTEST_BIN=$(SELF_BIN) $(PYTHON) -I -B tests/e2e/run.py
+	@GPSTILES_BIN=$(BIN) GPSTILES_FI_BIN=$(FAULT_CLI_BIN) GPSTILES_REMOTE_BIN=$(REMOTE_TEST_BIN) CHECK_SELFTEST_BIN=$(SELF_BIN) $(PYTHON) -I -B tests/e2e/run.py
 	@echo "ALL PASSED ($(B))"
 
 sanitize:
@@ -324,7 +343,6 @@ install-lib: lib
 
 # Browser-local WebAssembly reader (step 36, excluded from default `make` and `tools/embed.sh` -> 0 B native growth).
 EMSDK_IMAGE ?= emscripten/emsdk@sha256:b65cf3fb6a6737d45401458342164e1e5a1f20b5917bc4dc6c445bae6a0f10c1
-WASM_SRC    := src/gpt2.c src/wm.c src/for64.c src/geo.c src/area.c src/render.c src/countswire.c src/tilefile.c src/threadctx.c src/cache.c src/import.c src/verify.c src/manifest.c src/mapstats.c wasm/io_wasm.c wasm/gpsw.c
 WASM_FLAGS  := $(WARN) -Os -flto -DGPSTILES_WASM -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -Isrc -I$(B)/gen \
                -sUSE_ZLIB=1 -sFILESYSTEM=0 -sENVIRONMENT=worker,node -sMODULARIZE=1 -sEXPORT_NAME=createGpstiles \
                -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=2GB \
@@ -332,7 +350,7 @@ WASM_FLAGS  := $(WARN) -Os -flto -DGPSTILES_WASM -D_POSIX_C_SOURCE=200809L -D_FI
                -sEXPORTED_RUNTIME_METHODS=HEAPU8,UTF8ToString \
                --js-library wasm/io_library.js
 
-wasm: $(WASM_SRC) wasm/exports.txt wasm/io_library.js wasm/index.html wasm/worker.js wasm/sw.js $(WWW) $(VERSION_H)
+wasm: $(WASM_SRC) wasm/exports.txt wasm/io_library.js wasm/index.html wasm/page.py wasm/worker.js wasm/remote.js wasm/sw.js $(WWW) $(VERSION_H)
 	@mkdir -p wasm/dist/leaflet $(B)/emcache
 	@if command -v emcc >/dev/null 2>&1; then \
 		emcc --cache "$(CURDIR)/$(B)/emcache" $(WASM_FLAGS) $(WASM_SRC) -o wasm/dist/gpstiles.js; \
@@ -342,8 +360,10 @@ wasm: $(WASM_SRC) wasm/exports.txt wasm/io_library.js wasm/index.html wasm/worke
 	else \
 		echo "make wasm: need emcc in PATH or running Docker ($(EMSDK_IMAGE))" >&2; exit 1; \
 	fi
-	@cp wasm/index.html wasm/worker.js wasm/sw.js wasm/dist/
-	@cp www/index.html wasm/dist/map.html
+	@cat wasm/remote.js wasm/dist/gpstiles.js wasm/worker.js > wasm/dist/worker.js # one file comes sooner than three
+	@python3 -B wasm/page.py # index.html and map.html
+	@cp wasm/sw.js wasm/dist/
+	@echo '{"datasets":[]}' > wasm/dist/site.json # tools/site.py lists data here
 	@cp www/app.css www/app.js wasm/dist/
 	@cp www/leaflet/leaflet.css www/leaflet/leaflet.js wasm/dist/leaflet/
 	@ls -lh wasm/dist/gpstiles.wasm wasm/dist/gpstiles.js
@@ -362,6 +382,6 @@ demo: demo-build
 	@echo "Serving 2,000,000 synthetic timed global flights (diurnal wave) at http://127.0.0.1:$${GPSTILES_PORT:-8080}/ (Ctrl-C to stop)"
 	@$(BIN) serve --port "$${GPSTILES_PORT:-8080}" $(B)/demo/synthetic-flights.gpt2
 
--include $(patsubst %.c,$(B)/obj/%.d,$(SRC) src/lib.c src/arrow.c $(UNIT_SRC) $(FUZZ_SRC) tests/fuzz/replay.c tests/fault/fault_inject.c tests/selftest/always_fails.c) $(patsubst %.c,$(B)/obj/fi/%.d,$(SRC) src/lib.c src/arrow.c tests/fault/test_fault.c) $(SO_OBJ:.o=.d)
+-include $(patsubst %.c,$(B)/obj/%.d,$(SRC) src/lib.c src/arrow.c $(UNIT_SRC) $(FUZZ_SRC) tests/fuzz/replay.c tests/fault/fault_inject.c tests/selftest/always_fails.c) $(patsubst %.c,$(B)/obj/fi/%.d,$(SRC) src/lib.c src/arrow.c tests/fault/test_fault.c) $(SO_OBJ:.o=.d) $(WASM_OBJ:.o=.d) $(patsubst %,$(B)/obj/wasm/tests/%.d,wasm/remote_test fuzz/fuzz_sidecar fuzz/replay)
 
 .PHONY: all lib install-lib duckdb wasm check sanitize tsan check-data verify hooks install clean demo-build demo deploy-test deploy rollback undeploy status release-test release

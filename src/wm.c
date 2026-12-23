@@ -21,6 +21,7 @@
 #include "cache.h"
 #include "import.h"
 #include "read_batch.h"
+#include "remote.h"
 #include "sys.h"
 #include "threadctx.h"
 
@@ -386,6 +387,14 @@ uint64_t wm_section_bytes(uint64_t n, uint32_t wm_bits)
     uint64_t total = 0;
     return wm_layout(n, wm_bits, NULL, NULL, NULL, NULL, &total) == 0 ? total : 0u;
 }
+
+#ifdef GPSTILES_WASM
+uint64_t wm_tables_bytes(uint64_t n, uint32_t wm_bits)
+{
+    uint64_t cpl = 0;
+    return wm_layout(n, wm_bits, NULL, &cpl, NULL, NULL, NULL) == 0 ? wm_bits * cpl * 6u : 0u;
+}
+#endif
 
 uint64_t wm_meta_bytes(uint64_t n, uint32_t wm_bits)
 {
@@ -971,6 +980,9 @@ struct wm_index {
     struct blkcache *cache;  /* optional shared checked-data CLOCK cache (borrowed) */
     _Atomic uint64_t dataset_id; /* monotonic handle ID for cache keys (rotated on ctime-only) */
     _Atomic int bypass_cache; /* non-zero after on-disk mutation/corruption: skip blkcache */
+#ifdef GPSTILES_WASM
+    struct remote_index *remote; /* the file lies on a server */
+#endif
 };
 
 static struct blkcache *wm_active_cache(const struct wm_index *wm)
@@ -988,11 +1000,6 @@ static struct blkcache_key wm_cache_key_id(uint64_t dataset_id, unsigned d, uint
         .section = BLKCACHE_WM_CHUNK,
         .level = (uint16_t)d,
     };
-}
-
-static struct blkcache_key wm_cache_key(const struct wm_index *wm, unsigned d, uint64_t chk)
-{
-    return wm_cache_key_id(atomic_load_explicit(&wm->dataset_id, memory_order_acquire), d, chk);
 }
 
 #ifdef __linux__
@@ -1270,6 +1277,127 @@ static inline int eval_chunk_ranks(const struct wm_line *lines, uint64_t chk_lo_
                                  ranks_done_io, end_out);
 }
 
+#ifdef GPSTILES_WASM
+/* ---- Files on a server (remote.h). What the index knows of the chunks comes page by page, and the chunks one by one. ---- */
+
+#define SET_REMOTE(wm, ix) ((wm)->remote = (ix))
+#define WM_CHUNK_BYTES ((size_t)WM_CHUNK_LINES * WM_LINE_BYTES)
+#define REMOTE_MAX_CHUNKS 65536u /* in one page, so that the products below stay under 2^64 */
+
+struct chunk_span {
+    uint32_t page;          /* its number among all levels' pages */
+    uint64_t from, to;      /* its chunks: from..to-1 of the level */
+    uint64_t before, after; /* the level's 1-bits before it, and up to its end: both are exact */
+};
+
+static struct chunk_span remote_chunks(const struct wm_index *wm, const struct remote_table *t, unsigned d, uint32_t page)
+{
+    const uint32_t of_level = t->pages / wm->params.wm_bits, i = d * of_level + page;
+    struct chunk_span s = {.page = i, .from = (uint64_t)page * t->per_page, .to = wm->cpl, .before = remote_page_start(t, i),
+                           .after = wm->n - wm->zeros[d]};
+    if (page + 1u < of_level) {
+        s.to = s.from + t->per_page;
+        s.after = remote_page_start(t, i + 1u);
+    }
+    return s;
+}
+
+/* The tables of a file with a sidecar are as large as ever, but hold estimates at first: the 1-bits between the starts of two
+ * pages are taken to lie evenly. */
+static enum tilefile_status remote_tables(struct wm_index *wm, struct remote_index *ix)
+{
+    const struct remote_table *t = &ix->time;
+    const unsigned levels = wm->params.wm_bits;
+    if (t->per_page == 0u || t->per_page % 64u != 0u || t->per_page > REMOTE_MAX_CHUNKS || t->pages % levels != 0u ||
+        t->pages / levels != (wm->cpl + t->per_page - 1u) / t->per_page)
+        return TILEFILE_CORRUPT;
+    if (wm->cpl > SIZE_MAX / 8u / WM_MAX_BITS)
+        return TILEFILE_NO_MEMORY;
+    wm->chunk_crcs = sys_calloc((size_t)levels * (size_t)wm->cpl, sizeof *wm->chunk_crcs);
+    wm->chunk_ones = sys_calloc((size_t)levels * (size_t)wm->cpl, sizeof *wm->chunk_ones);
+    wm->super_prefix1 = sys_calloc((size_t)levels * (size_t)wm->scpl, sizeof *wm->super_prefix1);
+    if (wm->chunk_crcs == NULL || wm->chunk_ones == NULL || wm->super_prefix1 == NULL)
+        return TILEFILE_NO_MEMORY;
+    for (unsigned d = 0u; d < levels; d++) {
+        for (uint32_t page = 0u; page < t->pages / levels; page++) {
+            const struct chunk_span s = remote_chunks(wm, t, d, page);
+            const uint64_t first_bit = s.from * WM_CHUNK_LINES * WM_LINE_BITS;
+            const uint64_t bits = (s.to - 1u) * WM_CHUNK_LINES * WM_LINE_BITS + chunk_bits(wm, s.to - 1u) - first_bit;
+            if (s.after - s.before > bits /* or it is after < before */ || (page == 0u && s.before != 0u))
+                return TILEFILE_CORRUPT;
+            uint64_t seen = 0u, given = 0u;
+            for (uint64_t k = s.from; k < s.to; k++) {
+                if (k % 64u == 0u)
+                    wm->super_prefix1[(size_t)d * (size_t)wm->scpl + (size_t)(k / 64u)] = s.before + given;
+                seen += chunk_bits(wm, k);
+                const uint64_t upto = bits == 0u ? 0u : seen * (s.after - s.before) / bits;
+                wm->chunk_ones[(size_t)d * (size_t)wm->cpl + (size_t)k] = (uint16_t)(upto - given);
+                given = upto;
+            }
+        }
+    }
+    wm->remote = ix;
+    return TILEFILE_OK;
+}
+
+/* What the tables say of a chunk is real: its page is here, or comes in now. 0: it is an estimate. */
+static int remote_chunk_known(const struct wm_index *wm, unsigned d, uint64_t chk)
+{
+    const struct remote_table *t = &wm->remote->time;
+    if (t->pages == 0u)
+        return 1;
+    const struct chunk_span s = remote_chunks(wm, t, d, (uint32_t)(chk / t->per_page));
+    if (t->here[s.page])
+        return 1;
+    const unsigned char *crcs = remote_page(wm->remote, t, s.page);
+    if (crcs == NULL)
+        return 0;
+    const unsigned char *ones = crcs + 4u * (size_t)t->per_page;
+    uint64_t sum = s.before;
+    int fits = 1;
+    for (uint64_t k = s.from; k < s.to; k++) {
+        const uint16_t n = load_le16(ones + 2u * (size_t)(k - s.from));
+        fits &= n <= chunk_bits(wm, k);
+        sum += n;
+    }
+    if (!fits || sum != s.after) {
+        remote_bad_page(wm->remote, t, s.page);
+        return 0;
+    }
+    sum = s.before;
+    for (uint64_t k = s.from; k < s.to; k++) {
+        const size_t at = (size_t)d * (size_t)wm->cpl + (size_t)k;
+        if (k % 64u == 0u)
+            wm->super_prefix1[(size_t)d * (size_t)wm->scpl + (size_t)(k / 64u)] = sum;
+        wm->chunk_crcs[at] = load_le32(crcs + 4u * (size_t)(k - s.from));
+        wm->chunk_ones[at] = load_le16(ones + 2u * (size_t)(k - s.from));
+        sum += wm->chunk_ones[at];
+    }
+    t->here[s.page] = 1u;
+    return 1;
+}
+
+/* Lines for a chunk that isn't here: as many 1-bits as the tables say, evenly spread. All checks but the CRC-32 hold for them. */
+static void remote_make_up(const struct wm_index *wm, unsigned d, uint64_t chk, unsigned char *raw, size_t bytes)
+{
+    const uint64_t bits = chunk_bits(wm, chk), ones = wm->chunk_ones[(size_t)d * (size_t)wm->cpl + (size_t)chk];
+    const uint64_t before = chunk_prefix1(wm, d, chk);
+    uint64_t seen = 0u, given = 0u;
+    for (const unsigned char *end = raw + bytes; raw < end; raw += WM_LINE_BYTES) {
+        store_le64(raw, before + given);
+        for (unsigned k = 1u; k <= 7u; k++) {
+            seen += bits - seen < 64u ? bits - seen : 64u;
+            const uint64_t upto = bits == 0u ? 0u : seen * ones / bits, n = upto - given;
+            store_le64(raw + 8u * k, n == 64u ? UINT64_MAX : (UINT64_C(1) << n) - 1u); /* the first n bits of this word */
+            given = upto;
+        }
+    }
+}
+#else
+#define SET_REMOTE(wm, ix) ((void)0)
+#define remote_tables(wm, ix) TILEFILE_OK
+#endif
+
 enum tilefile_status wm_open(int fd, const unsigned char *buf, uint64_t file_size, uint64_t n,
                              uint64_t wm_off, uint64_t wm_bytes, int64_t hdr_t_epoch, uint32_t hdr_t_step,
                              uint32_t hdr_wm_bits, uint32_t hdr_wm_crc32, struct wm_index **out)
@@ -1298,11 +1426,15 @@ enum tilefile_status wm_open(int fd, const unsigned char *buf, uint64_t file_siz
     wm->lpl = lpl;
     wm->cpl = cpl;
     wm->scpl = (cpl + 63u) / 64u;
+    struct remote_index *const remote = buf == NULL ? remote_index_of(fd) : NULL;
+    const int has_sidecar = remote != NULL && remote->head != NULL;
 
     enum wm_err io_err = WM_OK;
     int sys_err = 0;
     unsigned char hdr[WM_HEADER_SIZE];
-    if (wm_read_src(wm, hdr, WM_HEADER_SIZE, wm_off, &io_err, &sys_err) != 0) {
+    if (has_sidecar) {
+        memcpy(hdr, remote->time_head, sizeof hdr);
+    } else if (wm_read_src(wm, hdr, WM_HEADER_SIZE, wm_off, &io_err, &sys_err) != 0) {
         free(stage);
         free(wm);
         if (io_err == WM_E_IO) {
@@ -1366,9 +1498,20 @@ enum tilefile_status wm_open(int fd, const unsigned char *buf, uint64_t file_siz
         }
     }
 
+    if (has_sidecar) {
+        free(stage);
+        const enum tilefile_status st = remote_tables(wm, remote);
+        if (st != TILEFILE_OK)
+            wm_close(wm);
+        else
+            *out = wm;
+        return st;
+    }
+
     /* Verify first line (prefix1 == 0) and last line (exact total_ones & zero tail bits) of every
-     * level BEFORE allocating chunk tables (rejects zeroed sparse holes in O(wm_bits) I/O). */
-    for (unsigned d = 0; d < hdr_wm_bits; d++) {
+     * level BEFORE allocating chunk tables (rejects zeroed sparse holes in O(wm_bits) I/O). Over a network
+     * that would take a round trip for each: there, a chunk's lines are checked when it comes. */
+    for (unsigned d = 0; d < hdr_wm_bits && remote == NULL; d++) {
         unsigned char raw[WM_LINE_BYTES];
         struct wm_line line;
         if (wm_read_src(wm, raw, WM_LINE_BYTES, wm->lvl_off[d], &io_err, &sys_err) != 0 ||
@@ -1562,7 +1705,10 @@ enum tilefile_status wm_open(int fd, const unsigned char *buf, uint64_t file_siz
     }
 
     /* When max_bucket < domain_max (2^wm_bits - 1), verify declared max_bucket is occupied and no
-     * stored value exceeds max_bucket (guards the unfiltered shortcut while keeping full-domain lazy). */
+     * stored value exceeds max_bucket (guards the unfiltered shortcut and open_end() while keeping full-domain lazy).
+     * The first count has what lies above in it, too: with nothing there it is exact. */
+    SET_REMOTE(wm, remote);
+    const uint64_t noted_before = remote_noted(); /* with something made up there is no verdict: the caller asks again */
     uint32_t domain_max = (UINT32_C(1) << hdr_wm_bits) - 1u;
     if (n > 0u && max_bucket < domain_max) {
         struct wm_cursor *vc = wm_cursor_new(wm);
@@ -1577,7 +1723,7 @@ enum tilefile_status wm_open(int fd, const unsigned char *buf, uint64_t file_siz
         enum wm_err we = wm_cursor_error(vc);
         int werr = wm_cursor_errno(vc);
         wm_cursor_free(vc);
-        if (rc != 0 || at_max == 0u || above != 0u) {
+        if (rc != 0 || ((at_max == 0u || above != 0u) && remote_noted() == noted_before)) {
             wm_close(wm);
             if (rc != 0 && we == WM_E_NOMEM)
                 return TILEFILE_NO_MEMORY;
@@ -1688,6 +1834,9 @@ const struct wm_params *wm_get_params(const struct wm_index *wm)
 struct wm_cursor {
     const struct wm_index *wm;
     unsigned char *io; /* 64-byte aligned WM_IO_MAX bytes on heap */
+#ifdef GPSTILES_WASM
+    uint64_t made_up; /* bit i: the i-th chunk in io isn't here yet, and stands in for the file's */
+#endif
     void *room; /* what wm_extract_many() works in */
     size_t room_bytes;
     /* Empty-dropping batched range-count scratch (active intervals per branch + deduped endpoints). */
@@ -2079,6 +2228,39 @@ static int ensure_u_cap(struct wm_cursor *c, size_t need)
     return 0;
 }
 
+#ifdef GPSTILES_WASM
+#define MADE_UP(c, raw) (((c)->made_up >> ((size_t)((raw) - (c)->io) / WM_CHUNK_BYTES)) & 1u)
+
+/* Fills c->io with the chunks of level d from `chk` on. If the file lies on a server, each one is the file's if it is here, and
+ * made up if not. In one run a chunk is always the same one, so whatever is counted fits together. */
+static int wm_read_chunks(const struct wm_index *wm, struct wm_cursor *c, unsigned d, uint64_t chk, size_t bytes, uint64_t off,
+                          enum wm_err *err, int *sys_err)
+{
+    c->made_up = 0u;
+    if (wm->remote == NULL)
+        return wm_read_src(wm, c->io, bytes, off, err, sys_err);
+    for (size_t at = 0u; at < bytes; at += WM_CHUNK_BYTES, chk++) {
+        const size_t len = bytes - at < WM_CHUNK_BYTES ? bytes - at : WM_CHUNK_BYTES;
+        const int known = remote_chunk_known(wm, d, chk);
+        if (!remote_have(wm->remote, wm->fd, off + at, len, 0) || !known) {
+            if (remote_enough) {
+                *err = WM_E_IO;
+                *sys_err = EAGAIN;
+                return -1;
+            }
+            remote_make_up(wm, d, chk, c->io + at, len);
+            c->made_up |= UINT64_C(1) << (at / WM_CHUNK_BYTES);
+        } else if (wm_read_src(wm, c->io + at, len, off + at, err, sys_err) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+#else
+#define MADE_UP(c, raw) 0
+#define wm_read_chunks(wm, c, d, chk, bytes, off, err, sys_err) wm_read_src(wm, (c)->io, bytes, off, err, sys_err)
+#endif
+
 /* Reads lines covering [want_lo, want_hi) of level d into 64B-aligned c->io, ALWAYS widening to
  * whole 64-line (4 KiB) chunks, ALWAYS verifying chunk CRC-32 on the freshly read bytes, and
  * ALWAYS verifying exact line-by-line prefix1 continuity against chunk_prefix1 + chunk_ones!
@@ -2109,7 +2291,7 @@ static int read_verified_lines(struct wm_cursor *c, unsigned d, uint64_t want_lo
     enum wm_err read_err = WM_OK;
     int read_errno = 0;
     uint64_t rd_off = wm->lvl_off[d] + rd_lo * WM_LINE_BYTES;
-    if (wm_read_src(wm, c->io, bytes, rd_off, &read_err, &read_errno) != 0) {
+    if (wm_read_chunks(wm, c, d, chk_lo, bytes, rd_off, &read_err, &read_errno) != 0) {
         wm_set_err_at(c, read_err, read_errno,
                       read_err == WM_E_IO ? "pread I/O error" : "truncated wavelet-matrix read", rd_off, 1);
         return -1;
@@ -2130,7 +2312,8 @@ static int read_verified_lines(struct wm_cursor *c, unsigned d, uint64_t want_lo
         size_t off = (size_t)(cl0 - rd_lo) * WM_LINE_BYTES;
         size_t clen = (size_t)(cl1 - cl0) * WM_LINE_BYTES;
         tilefile_explain_inc_bytes_crc((uint64_t)clen);
-        if (crc32_chunked(0u, c->io + off, clen) != wm->chunk_crcs[gchk]) {
+        if (!MADE_UP(c, c->io + off) && crc32_chunked(0u, c->io + off, clen) != wm->chunk_crcs[gchk]) {
+            remote_wrong(wm->fd, rd_off + off, clen);
             wm_set_err_at(c, WM_E_CORRUPT, 0, "chunk CRC-32 mismatch", gchk, 1);
             return -1;
         }
@@ -2172,7 +2355,8 @@ static int wm_verify_chunk_into(struct wm_cursor *c, unsigned d, uint64_t chk, c
         cl1 = wm->lpl;
     size_t clen = (size_t)(cl1 - cl0) * WM_LINE_BYTES;
     tilefile_explain_inc_bytes_crc((uint64_t)clen);
-    if (crc32_chunked(0u, raw_chunk, clen) != wm->chunk_crcs[gchk]) {
+    if (!MADE_UP(c, raw_chunk) && crc32_chunked(0u, raw_chunk, clen) != wm->chunk_crcs[gchk]) {
+        remote_wrong(wm->fd, wm->lvl_off[d] + cl0 * WM_LINE_BYTES, clen);
         wm_set_err_at(c, WM_E_CORRUPT, 0, "chunk CRC-32 mismatch", gchk, 1);
         return -1;
     }
@@ -2199,13 +2383,14 @@ static int wm_verify_chunk_into(struct wm_cursor *c, unsigned d, uint64_t chk, c
     return 0;
 }
 
+#ifndef GPSTILES_WASM
 /* Fetches one verified decoded WM chunk from cache, or reads + verifies + admits it on miss.
  * Caller MUST call blkcache_release(*ent_out) when done. Requires wm->cache != NULL. */
 static int wm_fetch_chunk_cached(struct wm_cursor *c, struct blkcache *cache, unsigned d, uint64_t chk,
                                  struct blkcache_entry **ent_out)
 {
     const struct wm_index *wm = c->wm;
-    struct blkcache_key key = wm_cache_key(wm, d, chk);
+    struct blkcache_key key = wm_cache_key_id(atomic_load_explicit(&wm->dataset_id, memory_order_acquire), d, chk);
     struct blkcache_entry *ent = blkcache_get(cache, key);
     if (ent != NULL) {
         tilefile_explain_inc_cache_hits(1u);
@@ -2227,7 +2412,7 @@ static int wm_fetch_chunk_cached(struct wm_cursor *c, struct blkcache *cache, un
     }
     enum wm_err read_err = WM_OK;
     int read_errno = 0;
-    if (wm_read_src(wm, c->io, clen, rd_off, &read_err, &read_errno) != 0) {
+    if (wm_read_chunks(wm, c, d, chk, clen, rd_off, &read_err, &read_errno) != 0) {
         wm_set_err_at(c, read_err, read_errno,
                       read_err == WM_E_IO ? "pread I/O error" : "truncated wavelet-matrix read", rd_off, 1);
         return -1;
@@ -2254,6 +2439,7 @@ static int wm_fetch_chunk_cached(struct wm_cursor *c, struct blkcache *cache, un
         wm_fadvise_dontneed(wm, rd_off, clen);
     return 0;
 }
+#endif
 
 struct wm_miss_span {
     uint64_t chk_lo;
@@ -2559,7 +2745,7 @@ restart_policy:;
                 const ReadSpan *rs = &rb.v[si];
                 enum wm_err read_err = WM_OK;
                 int read_errno = 0;
-                if (wm_read_src(wm, c->io, rs->len, rs->off, &read_err, &read_errno) != 0) {
+                if (wm_read_chunks(wm, c, d, sp->chk_lo, rs->len, rs->off, &read_err, &read_errno) != 0) {
                     blkcache_release(prefetched);
                     wm_set_err_at(c, read_err, read_errno,
                                   read_err == WM_E_IO ? "pread I/O error" : "truncated wavelet-matrix read", rs->off,
@@ -2606,7 +2792,7 @@ restart_policy:;
                         k = k_end;
                     }
                     int admitted = 0;
-                    if (wm_active_cache(wm) == cache &&
+                    if (!MADE_UP(c, raw_chunk) && wm_active_cache(wm) == cache &&
                         atomic_load_explicit(&wm->dataset_id, memory_order_acquire) == snap_ds_id) {
                         (void)blkcache_put(cache, wm_cache_key_id(snap_ds_id, d, cidx), ce, 0, &admitted);
                     } else {
@@ -2851,6 +3037,13 @@ static int bfs_one_branch(struct wm_cursor *c, struct wm_interval *iv, uint32_t 
         n = next_n;
     }
     return 0;
+}
+
+/* No point is later than the last bucket (wm_open() has checked it). So a window up to there, "the last seven days", has no end,
+ * and only its start has to be looked for. */
+static uint32_t open_end(const struct wm_cursor *c, uint32_t hi)
+{
+    return c != NULL && c->wm != NULL && hi >= c->wm->params.max_bucket ? UINT32_MAX : hi;
 }
 
 static int wm_range_count_core(struct wm_cursor *c, const struct wm_interval *iv, size_t k, uint32_t lo,
@@ -3106,16 +3299,68 @@ static int wm_range_count_core(struct wm_cursor *c, const struct wm_interval *iv
     return 0;
 }
 
+#ifdef GPSTILES_WASM
+#define LOOK_AHEAD 64u /* ends of intervals */
+
+/* The few points of a small interval easily seem to be all in the other half if a chunk is made up. The count above ends there,
+ * and would ask for one more level in each run. Where the ends of an interval lead to is known better, whether there is anything
+ * between them or not: so some are followed down to the last level, along the path of `bound`. (The browser reader doesn't have
+ * wm_select(), wm_access(), wm_range_positions() and wm_order_many(), which look at one place at a time.) */
+static void look_ahead(struct wm_cursor *c, const struct wm_interval *iv, size_t k, uint64_t bound)
+{
+    const struct wm_index *wm = c->wm;
+    if (wm->remote == NULL || bound == 0u || bound >> wm->params.wm_bits != 0u || ensure_u_cap(c, LOOK_AHEAD) != 0)
+        return;
+    const int last = last_one_level((uint32_t)bound, wm->params.wm_bits);
+    const size_t step = (k - 1u) / (LOOK_AHEAD / 2u) + 1u;
+    size_t n = 0u;
+    for (size_t i = 0u; i < k; i += step) {
+        const uint64_t ends[2] = {iv[i].a, iv[i].b};
+        for (unsigned j = 0u; j < 2u; j++)
+            if (n == 0u || ends[j] > c->u_pos[n - 1u])
+                c->u_pos[n++] = ends[j];
+    }
+    for (unsigned d = 0u; (int)d <= last; d++) {
+        if (level_rank1_sorted(c, d, c->u_pos, n, c->u_r1) != 0)
+            return;
+        const int one = (bound >> (wm->params.wm_bits - 1u - d)) & 1u;
+        size_t m = 0u;
+        for (size_t i = 0u; i < n; i++) {
+            const uint64_t to = one ? wm->zeros[d] + c->u_r1[i] : c->u_pos[i] - c->u_r1[i];
+            if (m == 0u || to > c->u_pos[m - 1u])
+                c->u_pos[m++] = to;
+        }
+        n = m;
+    }
+}
+
+#define LOOK_AHEAD_IF_LOST(c, iv, k, lo, hi)                                                                                    \
+    do {                                                                                                                       \
+        if (remote_missing != 0u && (c) != NULL && (k) != 0u && !remote_enough) {                                               \
+            look_ahead(c, iv, k, lo);                                                                                           \
+            look_ahead(c, iv, k, (uint64_t)(hi) + 1u);                                                                          \
+        }                                                                                                                      \
+    } while (0)
+#else
+#define LOOK_AHEAD_IF_LOST(c, iv, k, lo, hi) ((void)0)
+#endif
+
 int wm_range_count_many(struct wm_cursor *c, const struct wm_interval *iv, size_t k,
                         uint32_t lo, uint32_t hi, uint64_t *counts)
 {
-    return wm_range_count_core(c, iv, k, lo, hi, counts, NULL);
+    hi = open_end(c, hi);
+    const int rc = wm_range_count_core(c, iv, k, lo, hi, counts, NULL);
+    LOOK_AHEAD_IF_LOST(c, iv, k, lo, hi);
+    return rc;
 }
 
 int wm_range_count_total(struct wm_cursor *c, const struct wm_interval *iv, size_t k,
                          uint32_t lo, uint32_t hi, uint64_t *total_out)
 {
-    return wm_range_count_core(c, iv, k, lo, hi, NULL, total_out);
+    hi = open_end(c, hi);
+    const int rc = wm_range_count_core(c, iv, k, lo, hi, NULL, total_out);
+    LOOK_AHEAD_IF_LOST(c, iv, k, lo, hi);
+    return rc;
 }
 
 #ifndef WM_HIST_NODE_CAP
@@ -3333,6 +3578,7 @@ int wm_histogram_window(struct wm_cursor *c, const struct wm_interval *iv, size_
     return 0;
 }
 
+#ifndef GPSTILES_WASM
 /* A node of the index with questions in it: ask[lo..hi). Its points come after `base` others in the order of time. */
 struct order_node {
     uint64_t base, zeros;
@@ -3571,6 +3817,7 @@ int wm_order_many(struct wm_cursor *c, const struct wm_interval *iv, size_t k, s
     free(nodes);
     return rc;
 }
+#endif /* !GPSTILES_WASM */
 
 /* Fused single-pass update & branchless compaction for a contiguous partition pos[0..n] (n + 1
  * strictly increasing endpoints). Hoists bit/sign/keep_next outside the inner loop and uses
@@ -4068,6 +4315,7 @@ int wm_range_count(struct wm_cursor *c, uint64_t a, uint64_t b, uint32_t lo, uin
     return wm_range_count_many(c, &iv, 1u, lo, hi, out);
 }
 
+#ifndef GPSTILES_WASM
 int wm_access(struct wm_cursor *c, uint64_t pos, uint16_t *bucket_out)
 {
     if (c != NULL) {
@@ -4130,6 +4378,7 @@ int wm_access(struct wm_cursor *c, uint64_t pos, uint16_t *bucket_out)
     *bucket_out = val;
     return 0;
 }
+#endif
 
 /* ---- The buckets of many points ---- */
 
@@ -4215,7 +4464,7 @@ static int reader_read(struct chunk_reader *r, uint64_t chk, const struct wm_run
     }
     enum wm_err err = WM_OK;
     int sys_err = 0;
-    if (wm_read_src(wm, c->io, bytes, off, &err, &sys_err) != 0) {
+    if (wm_read_chunks(wm, c, r->level, chk, bytes, off, &err, &sys_err) != 0) {
         wm_set_err_at(c, err, sys_err, err == WM_E_IO ? "pread I/O error" : "truncated wavelet-matrix read", off, 1);
         return -1;
     }
@@ -4259,7 +4508,7 @@ static const struct wm_line *reader_chunk(struct chunk_reader *r, uint64_t chk, 
     }
     if (wm_verify_chunk_into(c, r->level, chk, raw, blkcache_data_mut(r->held), &r->ones) != 0)
         return NULL;
-    if (reader_may_cache(r)) {
+    if (!MADE_UP(c, raw) && reader_may_cache(r)) {
         int admitted = 0;
         r->held = blkcache_put(r->cache, wm_cache_key_id(r->dataset_id, r->level, chk), r->held, 1, &admitted);
         const uint64_t off = c->wm->lvl_off[r->level] + first * WM_LINE_BYTES;
@@ -4351,6 +4600,7 @@ int wm_extract_many(struct wm_cursor *c, const struct wm_interval *iv, size_t k,
         return -1;
     struct wm_run *run = c->room, *next = run + most, *next1 = next + most;
     uint32_t *who = (uint32_t *)(void *)(next1 + most), *zero = who + m, *one = zero + m;
+    hi = open_end(c, hi); /* or the group with the last bucket and unused ones after it doesn't lie inside */
     const struct wm_extract x = {.lo = lo, .hi = hi, .exact = exact, .out = out};
     const uint16_t outside = lo > 0u || hi >= wm->params.max_bucket ? 0u : (uint16_t)(hi + 1u);
     size_t n = 0u;
@@ -4365,6 +4615,8 @@ int wm_extract_many(struct wm_cursor *c, const struct wm_interval *iv, size_t k,
         out[i] = outside;
     }
 
+    const uint64_t noted = remote_noted();
+    unsigned lost = bits; /* the first level with a chunk that isn't here yet */
     uint64_t ranks = 0u;
     int rc = 0;
     for (unsigned d = 0u; rc == 0 && d < bits && n > 0u; d++) {
@@ -4437,10 +4689,26 @@ level_done:
         struct wm_run *swap_run = run;
         run = next;
         next = swap_run;
+        if (rc == 0 && remote_noted() != noted) {
+            if (lost == bits)
+                lost = d;
+            /* Under a made-up chunk a lone point goes one way or the other. One level further down that is worth a try. After that
+             * it would nearly always be asked for chunks that nobody needs: so the buckets are made up, too. */
+            if (lost < d && nz + no < 2u * n) {
+                for (size_t i = 0u, at = 0u; i < n; i++)
+                    for (uint32_t j = 0u; j < run[i].n; j++, at++)
+                        out[who[at]] = (uint16_t)((run[i].prefix << left) + ((at * 40503u >> 4) & ((UINT32_C(1) << left) - 1u)));
+                break;
+            }
+        }
     }
     tilefile_explain_inc_ranks(ranks);
     for (size_t i = 0u; rc == 0 && i < m; i++) {
         if (out[i] > wm->params.max_bucket) {
+            if (remote_noted() != noted) {
+                out[i] = (uint16_t)wm->params.max_bucket;
+                continue;
+            }
             wm_set_err(c, WM_E_CORRUPT, 0);
             rc = -1;
         }
@@ -4454,6 +4722,7 @@ int wm_extract(struct wm_cursor *c, uint64_t a, uint64_t b, uint16_t *out)
     return wm_extract_many(c, &iv, 1u, 0u, UINT32_MAX, 1, out);
 }
 
+#ifndef GPSTILES_WASM
 static unsigned select_bit_in_u64(uint64_t word, unsigned kth)
 {
     for (unsigned bit = 0; bit < 64u; bit++) {
@@ -4663,3 +4932,4 @@ int wm_range_positions(struct wm_cursor *c, uint64_t a, uint64_t b, uint32_t lo,
     free(batch);
     return rc;
 }
+#endif /* !GPSTILES_WASM */

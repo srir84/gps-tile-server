@@ -61,9 +61,9 @@ static size_t count_manifest_cases(void)
     free(raw);
     size_t n = 0u;
     const char *p = s;
-    while ((p = strstr(p, "\"file\":")) != NULL) {
-        n++;
-        p += 7;
+    while ((p = strstr(p, "\"kind\": \"")) != NULL) {
+        p += 9;
+        n += strncmp(p, "sidecar\"", 8) != 0; /* read by the browser reader only: tests/e2e/test_remote.py */
     }
     free(s);
     return n;
@@ -268,9 +268,14 @@ static void golden_gpt2_vectors_match_format_spec(void)
         {"gpt2_local_base_past_the_slot.gpt2", 0, 0u, 0u, 0, "header"},
         {"gpt2_local_base_one_bit_too_early.gpt2", 0, 0u, 0u, 0, "header"},
         {"gpt2_times_out_of_order.gpt2", 0, 0u, 0u, 0, "wm_chunk"},
+        {"gpt2_two_chunks.gpt2", 1, 30000u, 0u, 1, NULL},
+        {"gpt2_segment_1.gpt2", 1, 10u, 0u, 1, NULL},
+        {"gpt2_segment_2.gpt2", 1, 8u, 0u, 1, NULL},
+        {"gpt2_segment_3.gpt2", 1, 5u, 0u, 1, NULL},
+        {"gpt2_rollup_of_1_and_3.gpt2", 1, 15u, 0u, 0, NULL},
     };
-    /* Total vectors across all 5 suites (12 + 6 + 39 + 16 + 56 = 129) MUST match manifest.json exactly. */
-    CHECK_EQ_U64(129u, (uint64_t)count_manifest_cases());
+    /* Total vectors across all 5 suites (12 + 6 + 44 + 16 + 56 = 134) MUST match manifest.json exactly. */
+    CHECK_EQ_U64(134u, (uint64_t)count_manifest_cases());
 
     for (size_t i = 0u; i < sizeof cases / sizeof cases[0]; i++) {
         size_t len = 0u;
@@ -328,6 +333,15 @@ static void golden_gpt2_vectors_match_format_spec(void)
                         seen |= UINT32_C(1) << (want[p] - 1001u);
                     }
                     CHECK(seen == 0x7Fu);
+                    wm_cursor_free(wc);
+                } else if (strcmp(cases[i].file, "gpt2_two_chunks.gpt2") == 0) {
+                    /* Point i is at place i % 8 of 8, in second i * 31 % 900: so these times are in both chunks of each level. */
+                    uint64_t have = 0u, want = 0u;
+                    for (uint64_t k = 0u; k < 30000u; k++)
+                        want += k * 31u % 900u >= 240u && k * 31u % 900u < 540u;
+                    struct wm_cursor *wc = wm_cursor_new(gpt2_wm(tf.v2));
+                    CHECK(wc != NULL && wm_range_count(wc, 0u, 30000u, 4u, 8u, &have) == 0);
+                    CHECK_EQ_U64(want, have);
                     wm_cursor_free(wc);
                 } else if (strcmp(cases[i].file, "gpt2_pyr_131072.gpt2") == 0) {
                     uint64_t c0 = 0u, cm = 0u, cl = 0u;

@@ -10,6 +10,7 @@
 #include "geo.h"
 #include "gpt2.h"
 #include "import.h"
+#include "remote.h"
 #include "render.h"
 #include "wm.h"
 #include "sys.h"
@@ -797,6 +798,14 @@ static int area_hist_prep(const struct tilefile *tf, uint32_t req_bins, struct a
     return rc == AREA_OK ? area_hist_map(tf, &f, shift, f.lo >> shift, res->active_bins, map) : rc;
 }
 
+#ifdef GPSTILES_WASM
+int area_histogram_bins(const struct tilefile *tf, uint32_t req_bins, struct area_histogram *out)
+{
+    struct area_hist_map map;
+    return area_hist_prep(tf, req_bins, out, &map);
+}
+#endif
+
 int area_histogram_checked(const struct tilefile *tf, const struct area_box *box, uint32_t req_bins,
                            struct area_histogram *out, struct area_stats *stats)
 {
@@ -823,6 +832,7 @@ struct time_walk {
     struct wm_time_filter flt;
     const struct area_box *box;
     uint64_t found, limit;
+    uint64_t step; /* how many points to look at next: no more than rows are wanted, at first */
     int (*emit)(uint32_t x, uint32_t y, void *context);
     int (*emit_bkt)(uint32_t x, uint32_t y, uint16_t bkt, void *context);
     void *context;
@@ -890,7 +900,8 @@ static void scan_timed_slice(struct time_walk *w, int inside, uint64_t first, ui
     uint64_t pos = first;
     while (pos < end && !w->stopped && !w->failed) {
         uint64_t rem = end - pos;
-        uint64_t chunk = rem > WM_EXTRACT_MAX ? WM_EXTRACT_MAX : rem;
+        uint64_t chunk = rem > w->step ? w->step : rem;
+        w->step = w->step > WM_EXTRACT_MAX / 2u ? WM_EXTRACT_MAX : w->step * 2u;
         if (w->flt.active && chunk > 256u) {
             uint64_t sub = 0;
             if (wm_range_count(w->wcur, pos, pos + chunk, w->flt.lo, w->flt.hi, &sub) != 0) {
@@ -904,7 +915,8 @@ static void scan_timed_slice(struct time_walk *w, int inside, uint64_t first, ui
                 continue;
             }
         }
-        if (wm_extract(w->wcur, pos, pos + chunk, w->bkts) != 0) {
+        const struct wm_interval iv = {pos, pos + chunk};
+        if (wm_extract_many(w->wcur, &iv, 1u, w->flt.lo, w->flt.hi, w->emit_bkt != NULL, w->bkts) != 0) {
             w->failed = 1;
             w->stopped = 1;
             w->err_status = area_err_from_wm(wm_cursor_error(w->wcur));
@@ -1022,6 +1034,7 @@ enum area_points_status area_points_checked_time(const struct tilefile *tf, cons
     w.flt = flt;
     w.box = box;
     w.limit = limit;
+    w.step = limit < WM_EXTRACT_MAX ? limit : WM_EXTRACT_MAX;
     w.emit = emit;
     w.context = context;
     w.bkts = sys_malloc(WM_EXTRACT_MAX * sizeof *w.bkts);
@@ -1081,6 +1094,7 @@ enum area_points_status area_points_checked_time_bkt(const struct tilefile *tf, 
     w.flt = flt;
     w.box = box;
     w.limit = limit;
+    w.step = limit < WM_EXTRACT_MAX ? limit : WM_EXTRACT_MAX;
     w.emit_bkt = emit;
     w.context = context;
     w.bkts = sys_malloc(WM_EXTRACT_MAX * sizeof *w.bkts);
@@ -1456,6 +1470,9 @@ int area_hotspots_with_ops(uint64_t total_count, int has_time_index, const struc
         }
     }
 
+    if (remote_missing != 0u)
+        goto cleanup; /* which cells are empty isn't known yet, and counting in all of them would ask for too much */
+
     /* Exact boundary-cell clipping: interior cells already equal exact /count; only non-empty cells that
      * straddle box->x0/x1/y0/y1 are recounted against their exact world-unit intersection with `box`. */
     uint32_t min_gx = gw, max_gx = 0u, min_gy = gh, max_gy = 0u;
@@ -1724,6 +1741,9 @@ void area_poly_default_limits(struct area_poly_limits *out)
         .max_export_considered = 262144u,
         .max_export_rows = 65536u,
     };
+#ifdef GPSTILES_WASM
+    out->max_payload_bytes = UINT64_MAX >> 16; /* the browser reader has no cache: this would count the same bytes again and again */
+#endif
 }
 
 void area_poly_grow_limits(struct area_poly_limits *l, uint32_t files, uint32_t effort)
@@ -2580,7 +2600,9 @@ enum area_status area_poly_query_limits(const struct tilefile *tf, const struct 
                 if (chunk > considered_left)
                     chunk = considered_left;
                 considered_left -= chunk;
-                if (wm_extract(wcur, pos, pos + chunk, bkts) != 0) {
+                const struct wm_interval part = {pos, pos + chunk};
+                const uint32_t lo = active_flt ? flt.lo : 0u, hi = active_flt ? flt.hi : UINT16_MAX;
+                if (wm_extract_many(wcur, &part, 1u, lo, hi, req->include_time, bkts) != 0) {
                     st = area_err_from_wm(wm_cursor_error(wcur));
                     if (st == AREA_LIMIT && why_out != NULL)
                         *why_out = POLY_LIMIT_EXPORT;

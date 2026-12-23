@@ -372,7 +372,7 @@ static void manifest_answers_do_not_depend_on_where_segments_count_time_from(voi
                 CHECK(manifest_area_count(man[v], &box, 1, t0, t1, &got) == AREA_OK);
                 CHECK_EQ_U64(want, got);
                 buf[v] = (struct exp_buf){rows + v * n, 0u, n};
-                CHECK(manifest_area_points_export(man[v], &box, 1, t0, t1, n, collect_man_row, &buf[v], NULL) == AREA_POINTS_OK);
+                CHECK(manifest_area_points_export(man[v], &box, 1, t0, t1, 1, n, collect_man_row, &buf[v], NULL) == AREA_POINTS_OK);
                 CHECK_EQ_U64(want, buf[v].n);
                 CHECK(memcmp(rows, buf[v].rows, want * sizeof *rows) == 0);
             }
@@ -626,7 +626,7 @@ static void manifest_three_way_parity(void)
     struct tf_exp_ctx tc = {&b0, anchor, step};
     CHECK(area_points_checked_time_bkt(&tf_mono, &box, 1, t_a, t_b, total_n, collect_tf_row, &tc, NULL) ==
           AREA_POINTS_OK);
-    CHECK(manifest_area_points_export(man3, &box, 1, t_a, t_b, total_n, collect_man_row, &b3, NULL) == AREA_POINTS_OK);
+    CHECK(manifest_area_points_export(man3, &box, 1, t_a, t_b, 1, total_n, collect_man_row, &b3, NULL) == AREA_POINTS_OK);
     CHECK_EQ_U64(b0.n, b3.n);
     CHECK(memcmp(r0, r3, b0.n * sizeof *r0) == 0);
     free(r0);

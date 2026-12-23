@@ -1,0 +1,226 @@
+"""For step-45.sh: a web server that sends files (tests/wasm/range_server.py), the browser reader without a browser (tests/wasm/ask.mjs)
+that reads from it, gpstiles' own server to compare with, and random questions about the places and times that a dataset has."""
+import http.client, json, math, os, pathlib, random, struct, subprocess, threading, zlib
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+WORLD = "-180,-85.05112877980659,180,85.05112877980659"
+
+
+class Program:
+    """A program that answers each line of its input with a line of JSON."""
+
+    def __init__(self, *command, **variables):
+        self.process = subprocess.Popen([str(c) for c in command], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                                        env={**os.environ, **variables})
+
+    def ask(self, line):
+        print(line, file=self.process.stdin, flush=True)
+        late = threading.Timer(60, self.process.kill)  # it waits for something that never comes
+        late.start()
+        said = self.process.stdout.readline()
+        late.cancel()
+        assert said, f"{self.process.args[:2]} ended, or said nothing for a minute, at: {line[:300]}"
+        return json.loads(said)
+
+    def close(self):
+        self.process.stdin.close()
+        self.process.wait(20)
+
+
+class Web(Program):
+    def __init__(self, folder, *options):
+        super().__init__("python3", "-I", "-B", ROOT / "tests/wasm/range_server.py", folder, *options)
+        self.port = int(self.process.stdout.readline())
+
+    def url(self, name):
+        return f"http://127.0.0.1:{self.port}/{name}"
+
+    def tell(self, **command):
+        """-> {"asked": what was asked since the last time, "faults": how many of which}"""
+        return self.ask(json.dumps(command))
+
+
+class Reader(Program):
+    def __init__(self, *names, visits="", **limits):
+        """limits: other ones than usual, in MB. KEEP: for pieces in memory. MOST: for those and the ones on their way. STORE: for those
+        in a store like a browser's, which then loses or spoils some of them. BUDGET: for what one question may fetch. WHOLE: for all
+        files of a dataset on a server that sends no parts. SILENCE: milliseconds until a request is given up; the server of the tests
+        goes silent now and then, and nobody wants to wait for long. LOOK: the same for the store.
+        visits: a file that keeps the store for the next reader; see ask.mjs"""
+        super().__init__("node", ROOT / "tests/wasm/ask.mjs", *names, GPSTILES_STORE=str(visits),
+                         GPSTILES_LIMITS=json.dumps({f"REMOTE_{k}": v for k, v in {"SILENCE": 500, "LOOK": 200, **limits}.items()}))
+
+    def open(self, url):
+        return self.ask("+" + url)
+
+    def close_dataset(self, name):
+        return self.ask("-" + name)
+
+    def get(self, path):
+        return self.ask(path)
+
+    def view(self, paths):
+        """Asks for all of them at once, as a map does."""
+        return self.ask(" ".join(paths)) if len(paths) > 1 else [self.ask(paths[0])]
+
+
+class Native:
+    def __init__(self, binary, *files):
+        self.process = subprocess.Popen([str(binary), "serve", "--port", "0", *map(str, files)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        self.port = int(self.process.stdout.readline().split("127.0.0.1:")[1].split("/")[0])
+        self.c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=120)
+
+    def get(self, path):
+        for again in (False, True):
+            try:
+                self.c.request("GET", path)
+                r = self.c.getresponse()
+                return r.status, r.headers, r.read()
+            except (http.client.RemoteDisconnected, ConnectionError):  # it closes connections that wait for two seconds
+                self.c.close()
+                if again:
+                    raise
+
+    def json(self, path):
+        status, _, body = self.get(path)
+        assert status == 200, (path, status, body[:200])
+        return json.loads(body)
+
+    def close(self):
+        self.c.close()
+        self.process.terminate()
+        self.process.wait(20)
+
+
+def plain(body):
+    """What an answer says, without the way it was compressed: two versions of zlib may write the same in other bytes."""
+    if body[:8] == b"\x89PNG\r\n\x1a\n":
+        at, parts, pixels = 8, [], b""
+        while at < len(body):
+            n, kind = struct.unpack_from(">I4s", body, at)
+            if kind == b"IDAT":
+                pixels += body[at + 8:at + 8 + n]
+            else:
+                parts.append((kind, body[at + 8:at + 8 + n]))
+            at += 12 + n
+        return parts, zlib.decompress(pixels)
+    if body[:8] == b"GPSCNT1\0":
+        assert struct.unpack_from("<IQI", body, 64) == (len(body) - 80, 0, zlib.crc32(body[:76])), body[:80]
+        return body[8:64], zlib.decompress(body[80:]) if body[11] == 1 else body[80:]
+    return body
+
+
+def same_rows(a, b):
+    """Two CSVs with the same rows in the same order. A coordinate's ninth decimal, a tenth of a millimeter, is as the platform's math
+    library rounds: the browser reader's, macOS's and Linux's differ in one row of some 20,000."""
+    a, b = a.split(b"\n"), b.split(b"\n")
+    return len(a) == len(b) and all(x == y or close(x.split(b","), y.split(b",")) for x, y in zip(a, b))
+
+
+def close(x, y):
+    return len(x) == len(y) and x[2:] == y[2:] and all(abs(float(p) - float(q)) < 1.5e-9 for p, q in zip(x[:2], y[:2]))
+
+
+def same(native, reader):
+    """Whether both gave the same answer, the HTTP headers that count points among it."""
+    status, headers, body = native
+    if status != reader["status"]:
+        return False
+    if any(headers.get(k) != reader["headers"].get(k) for k in ("X-Total-Points", "X-Rows", "X-Points", "X-Points-A", "X-Points-B")):
+        return False
+    got = reader["body"].encode("latin-1")
+    return same_rows(body, got) if body.startswith(b"lon,lat") else plain(body) == plain(got)
+
+
+def points(native):
+    """How many points an answer is about; for hotspots, how many places."""
+    _, headers, body = native
+    for k in ("X-Points", "X-Total-Points"):
+        if headers.get(k):
+            return int(headers[k])
+    said = json.loads(body) if body[:1] == b"{" else {}
+    return said.get("count") or sum(said.get("counts", ())) or len(said.get("hotspots", ()))
+
+
+class Questions:
+    """Random questions about one dataset, most of them about places and times that have points."""
+
+    def __init__(self, native, name, seed, area=WORLD):
+        self.rng, self.name, self.places = random.Random(seed), name, []
+        info = next(d for d in native.json("/api/datasets")["datasets"] if d["id"] == name)
+        self.first, self.last = (info["time"]["min"], info["time"]["max"]) if info.get("time") else (None, None)
+        boxes = [area]
+        for depth in range(3):  # the busiest places of the world, then those of each of them, ...
+            found = []
+            for b in boxes:
+                for h in native.json(f"/api/datasets/{name}/hotspots?bbox={b}&k=8")["hotspots"]:
+                    found.append(h["bbox"])
+            boxes = [",".join(f"{v:.9f}" for v in b) for b in self.rng.sample(found, min(len(found), 24))]
+            self.places += [((b[0] + b[2]) / 2, (b[1] + b[3]) / 2) for b in found]
+
+    def place(self):
+        lon, lat = self.rng.choice(self.places)
+        off = 10 ** self.rng.uniform(-5, 0)
+        return lon + self.rng.uniform(-off, off), max(-85, min(85, lat + self.rng.uniform(-off, off)))
+
+    def window(self, longest=None):
+        """t0 and t1: from a minute to all of the time, at any second."""
+        whole = longest or self.last - self.first
+        length = int(10 ** self.rng.uniform(math.log10(60), math.log10(max(61, whole))))
+        t = self.rng.randrange(self.first - length // 2, self.last)
+        return t, t + length
+
+    def box(self, smallest=-4, largest=0.7):
+        lon, lat = self.place()
+        w, h = (10 ** self.rng.uniform(smallest, largest) for _ in "wh")
+        return f"{max(-180, lon - w):.7f},{max(-85, lat - h):.7f},{min(180, lon + w):.7f},{min(85, lat + h):.7f}"
+
+    def view(self):
+        """As the page asks about its view, or about the pixel under the mouse: whole pixels, from the first unit's middle to the last's."""
+        rng, z = self.rng, self.rng.randrange(20)
+        size, across = 2.0 ** (24 - z), 256 * 2 ** z
+        lon, lat = self.place()
+        x, y = int((lon + 180) / 360 % 1 * across), int((1 - math.asinh(math.tan(math.radians(lat))) / math.pi) / 2 * across)
+        w, h = (1, 1) if rng.random() < 0.2 else (rng.randint(300, 1600), rng.randint(300, 1000))
+        x0, y0 = max(0, x - rng.randrange(w)), max(0, y - rng.randrange(h))
+        x1, y1 = min(across, x0 + w), min(across, y0 + h)
+        lat_of = lambda v: math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * v / 2.0 ** 32))))
+        west, east = ((v / 2.0 ** 32) * 360 - 180 for v in (x0 * size + 0.5, x1 * size - 0.5))
+        return f"{west:.9f},{lat_of(y1 * size - 0.5):.9f},{east:.9f},{lat_of(y0 * size + 0.5):.9f}"
+
+    def polygon(self):
+        lon, lat = self.place()
+        size, corners = 10 ** self.rng.uniform(-3.5, -0.3), self.rng.choice([3, 4, 5, 8, 24, 64])
+        ring = [(lon + size * r * math.cos(a), max(-85, min(85, lat + 0.77 * size * r * math.sin(a)))) for j in range(corners)
+                for a, r in [((j + self.rng.uniform(0.26, 0.74)) / corners * 2 * math.pi, self.rng.uniform(0.3, 1))]]
+        return ",".join(f"{v:.7f}" for c in ring for v in c)
+
+    def tile(self, z=None):
+        z = self.rng.randrange(19) if z is None else z
+        lon, lat = self.place()
+        x = int(((lon + 180) / 360 % 1) * 2**z)
+        y = int((1 - math.asinh(math.tan(math.radians(lat))) / math.pi) / 2 * 2**z)
+        return z, x, min(2**z - 1, max(0, y))
+
+    def one(self):
+        rng, api = self.rng, f"/api/datasets/{self.name}"
+        timed = self.first is not None and rng.random() < 0.75
+        times = "&t0={}&t1={}".format(*self.window()) if timed else ""
+        kind = rng.choice(["tile"] * 4 + ["count"] * 3 + ["histogram", "hotspots", "export", "poly", "poly"])
+        if kind == "tile":
+            z, x, y = self.tile()
+            if timed and rng.random() < 0.2:
+                return f"/tiles/{self.name}/{z}/{x}/{y}.png?{times[1:]}&t0b={{}}&t1b={{}}".format(*self.window())
+            return f"/tiles/{self.name}/{z}/{x}/{y}.{rng.choice(['png', 'counts'])}?{times[1:]}".rstrip("?")
+        if kind == "count":
+            return f"{api}/count?bbox={self.box() if rng.random() < 0.6 else self.view()}{times}"
+        if kind == "histogram" and self.first is not None:
+            box = self.box(largest=0) if rng.random() < 0.8 else "-179.999999958,-85.051128776,179.999999958,85.051128776"
+            return f"{api}/histogram?bbox={box}&bins={rng.choice([64, 128, 256])}"
+        if kind == "hotspots":
+            return f"{api}/hotspots?bbox={self.box() if rng.random() < 0.5 else self.view()}&k={rng.choice([1, 5, 8])}{times}"
+        if kind == "export":
+            return f"{api}/export.csv?bbox={self.box(largest=-1)}&limit={rng.choice([1, 20, 500])}{times}{'&include_time=1' if timed else ''}"
+        what = rng.choice(["count", "count", "export.csv"] + (["histogram"] if self.first is not None else []))
+        tail = {"count": times, "export.csv": f"&limit=200{times}", "histogram": "&bins=64"}[what]
+        return f"{api}/{what}?poly={self.polygon()}{tail}"
