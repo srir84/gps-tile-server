@@ -859,20 +859,26 @@ def test_chrome_sparkline_brush_play_contrast_abort_and_url_hash():
             assert wrap_res["qsSize"] == 1, wrap_res
 
             # Stale-v refresh: serve one tile response with Cache-Control: private, no-cache and advertise a new v
-            # on /api/datasets -> UI auto-updates and next tile query carries the rotated v!
+            # on /api/datasets -> UI auto-updates and next tile query carries the rotated v! This pretended server has the
+            # new version from then on, so it also answers counts and histograms that ask for it (snapshot=).
             new_v = "a" * 32
             stale_res = chrome.js(f"""(async () => {{
                 const realFetch = window.fetch.bind(window);
                 let spoofed = false;
+                window.__askedForNew = 0;
                 window.fetch = async (url, opts) => {{
-                    const u = String(url);
+                    let u = String(url);
+                    if (u.includes('&snapshot={new_v}')) {{
+                        window.__askedForNew++;
+                        u = u.replace('&snapshot={new_v}', '');
+                    }}
                     if (u === '/api/datasets') {{
                         const r = await realFetch(url, opts);
                         const doc = await r.json();
                         for (const d of doc.datasets) if (d.id === 'u-timed') d.v = '{new_v}';
                         return new Response(JSON.stringify(doc), {{status: 200, headers: {{'Content-Type': 'application/json'}}}});
                     }}
-                    const r = await realFetch(url, opts);
+                    const r = await realFetch(u, opts);
                     if (!spoofed && u.includes('/tiles/u-timed/')) {{
                         spoofed = true;
                         const blob = await r.blob();
@@ -889,13 +895,13 @@ def test_chrome_sparkline_brush_play_contrast_abort_and_url_hash():
                 const deadline = performance.now() + 3000;
                 while (performance.now() < deadline) {{
                     const q = document.querySelector('#map .heat-tile')?.dataset.q || '';
-                    if (q.includes('v={new_v}')) {{ window.fetch = realFetch; return q; }}
+                    if (q.includes('v={new_v}')) return q;
                     await new Promise((r) => setTimeout(r, 30));
                 }}
-                window.fetch = realFetch;
                 return document.querySelector('#map .heat-tile')?.dataset.q || '';
             }})()""")
             assert f"v={new_v}" in stale_res, stale_res
+            chrome.wait("window.__askedForNew >= 2")  # the count and the histogram ask for the new version too
 
             assert chrome.problems() == {}, chrome.problems()
 

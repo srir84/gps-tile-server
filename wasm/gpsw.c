@@ -31,6 +31,7 @@
 #define GPSW_E_CORRUPT -3
 #define GPSW_E_IO -4
 #define GPSW_E_BAD_TILE -5
+#define GPSW_E_LIMIT -6
 
 #define GPSW_V1_MAX_BYTES (512u * 1024u * 1024u)
 #define GPSW_READ_CHUNK (16u * 1024u * 1024u)
@@ -1136,6 +1137,14 @@ int gpsw_tile_etag(const struct gpsw_ds *ds, unsigned fmt, unsigned z, uint32_t 
     return commit_text(&t);
 }
 
+static int count_json(const struct gpsw_ds *ds, uint64_t found)
+{
+    struct text t = {0};
+    text_add(&t, "{\"id\":\"%s\",\"count\":%" PRIu64 "}\n", ds->id, found);
+    g_out_u64[0] = found;
+    return commit_text(&t);
+}
+
 int gpsw_count(struct gpsw_ds *ds, const char *bbox_str, int has_time, int64_t t0, int64_t t1)
 {
     clear_out();
@@ -1160,9 +1169,22 @@ int gpsw_count(struct gpsw_ds *ds, const char *bbox_str, int has_time, int64_t t
                               : area_count_checked(&ds->tf, &box, &found, NULL);
     if (arc != AREA_OK)
         return latch_area_rc(ds, arc);
+    return count_json(ds, found);
+}
+
+static int histogram_json(const struct gpsw_ds *ds, const struct area_histogram *hist)
+{
     struct text t = {0};
-    text_add(&t, "{\"id\":\"%s\",\"count\":%" PRIu64 "}\n", ds->id, found);
-    g_out_u64[0] = found;
+    text_add(&t,
+             "{\"id\":\"%s\",\"requested_bins\":%" PRIu32 ",\"bins\":%" PRIu32 ",\"active_bins\":%" PRIu32
+             ",\"t_epoch\":%" PRId64 ",\"t_step\":%" PRIu32 ",\"t_max\":%" PRId64 ",\"max_bucket\":%" PRIu64
+             ",\"bin_buckets\":%" PRIu64 ",\"bin_seconds\":%" PRIu64 ",\"total\":%" PRIu64 ",\"counts\":[",
+             ds->id, hist->requested_bins, hist->bins, hist->active_bins, hist->t_epoch, hist->t_step, hist->t_max,
+             hist->max_bucket, hist->bin_buckets, hist->bin_seconds, hist->total);
+    for (uint32_t j = 0u; j < hist->bins; j++)
+        text_add(&t, "%s%" PRIu64, j > 0u ? "," : "", hist->counts[j]);
+    text_add(&t, "]}\n");
+    g_out_u64[0] = hist->total;
     return commit_text(&t);
 }
 
@@ -1193,18 +1215,7 @@ int gpsw_histogram(struct gpsw_ds *ds, const char *bbox_str, uint32_t bins)
                               : area_histogram_checked(&ds->tf, &box, bins, &hist, NULL);
     if (arc != AREA_OK)
         return latch_area_rc(ds, arc);
-    struct text t = {0};
-    text_add(&t,
-             "{\"id\":\"%s\",\"requested_bins\":%" PRIu32 ",\"bins\":%" PRIu32 ",\"active_bins\":%" PRIu32
-             ",\"t_epoch\":%" PRId64 ",\"t_step\":%" PRIu32 ",\"t_max\":%" PRId64 ",\"max_bucket\":%" PRIu64
-             ",\"bin_buckets\":%" PRIu64 ",\"bin_seconds\":%" PRIu64 ",\"total\":%" PRIu64 ",\"counts\":[",
-             ds->id, hist.requested_bins, hist.bins, hist.active_bins, hist.t_epoch, hist.t_step, hist.t_max,
-             hist.max_bucket, hist.bin_buckets, hist.bin_seconds, hist.total);
-    for (uint32_t j = 0u; j < hist.bins; j++)
-        text_add(&t, "%s%" PRIu64, j > 0u ? "," : "", hist.counts[j]);
-    text_add(&t, "]}\n");
-    g_out_u64[0] = hist.total;
-    return commit_text(&t);
+    return histogram_json(ds, &hist);
 }
 
 int gpsw_hotspots(struct gpsw_ds *ds, const char *bbox_str, int has_time, int64_t t0, int64_t t1, int has_diff,
@@ -1296,6 +1307,91 @@ int gpsw_hotspots(struct gpsw_ds *ds, const char *bbox_str, int has_time, int64_
     }
     text_add(&t, "]}\n");
     return commit_text(&t);
+}
+
+static int bad_poly(enum area_status st, const char *why)
+{
+    set_err("%s", why != NULL ? why : "invalid polygon");
+    return st == AREA_LIMIT ? GPSW_E_LIMIT : GPSW_E_BAD_ARG;
+}
+
+/* Checks a box without reading any points: a bad one comes before a stale snapshot. */
+int gpsw_validate_bbox(const char *s)
+{
+    clear_out();
+    const char *why = NULL;
+    struct area_box box;
+    if (s == NULL || area_parse_bbox(s, &box, &why) != 0) {
+        set_err("%s", why != NULL ? why : "bad bbox");
+        return GPSW_E_BAD_ARG;
+    }
+    return GPSW_OK;
+}
+
+static int poly_csv(struct gpsw_ds *ds, const struct area_poly_result *res, const struct manifest_poly_result *man,
+                    int include_time, int headers_only)
+{
+    g_out_u64[0] = ds->man != NULL ? man->total : res->total;
+    uint32_t rows = ds->man != NULL ? man->nrows : res->nrows;
+    g_out_u64[1] = rows;
+    if (headers_only)
+        return GPSW_OK;
+
+    /* Polygon points are not clamped to the input vertices when rounded to degrees. */
+    const struct area_box world = {.west = -180, .east = 180, .south = -GEO_MAX_LAT, .north = GEO_MAX_LAT};
+    struct text t = {0};
+    struct csv_ctx ctx = {.out = &t, .box = &world};
+    if (include_time && ds->man == NULL &&
+        tilefile_time_info(&ds->tf, &ctx.t_epoch, NULL, &ctx.t_step, NULL) != 0)
+        return latch_area_rc(ds, AREA_DATA_ERROR);
+    text_add(&t, "%s", include_time ? "lon,lat,time_utc\n" : "lon,lat\n");
+    for (uint32_t i = 0; i < rows && !t.failed; i++) {
+        int rc;
+        if (ds->man != NULL) {
+            const struct manifest_poly_row *p = &man->rows[i];
+            rc = include_time ? csv_emit_ts(p->x, p->y, p->ts_sec, &ctx) : csv_emit_plain(p->x, p->y, &ctx);
+        } else {
+            const struct area_poly_row *p = &res->rows[i];
+            rc = include_time ? csv_emit_timed(p->x, p->y, p->bucket, &ctx) : csv_emit_plain(p->x, p->y, &ctx);
+        }
+        if (rc != 0)
+            t.failed = 1;
+    }
+    return commit_text(&t);
+}
+
+/* Like area_poly_request, nonzero bins select a histogram and nonzero limit selects export. */
+int gpsw_poly(struct gpsw_ds *ds, const char *s, int has_time, int64_t t0, int64_t t1, uint32_t bins,
+              uint32_t limit, int include_time, int headers_only)
+{
+    clear_out();
+    tilefile_clear_error();
+    tilefile_explain_reset();
+    int rc = check_healthy(ds);
+    if (rc != GPSW_OK)
+        return rc;
+    struct area_polygon poly;
+    const char *why = NULL;
+    enum area_status st = area_parse_poly_msg(s, &poly, &why);
+    if (st != AREA_OK)
+        return bad_poly(st, why);
+    struct area_poly_request req = {.has_time = has_time, .t0 = t0, .t1 = t1, .bins = bins,
+                                    .export_rows = limit != 0u, .limit = limit, .include_time = include_time};
+    struct area_poly_result res = {0};
+    struct manifest_poly_result man = {0};
+    st = ds->man != NULL ? manifest_poly_query_limits(ds->man, &poly, &req, NULL, &man, &why)
+                         : area_poly_query_limits(&ds->tf, &poly, &req, NULL, &res, &why);
+    if (st != AREA_OK)
+        rc = st == AREA_BAD_POLY || st == AREA_LIMIT ? bad_poly(st, why) : latch_area_rc(ds, st);
+    else if (limit != 0u)
+        rc = poly_csv(ds, &res, &man, include_time, headers_only);
+    else if (bins != 0u)
+        rc = histogram_json(ds, ds->man != NULL ? &man.hist : &res.hist);
+    else
+        rc = count_json(ds, ds->man != NULL ? man.total : res.total);
+    free(man.rows);
+    free(res.rows);
+    return rc;
 }
 
 int gpsw_export_csv(struct gpsw_ds *ds, const char *bbox_str, int has_time, int64_t t0, int64_t t1, uint32_t limit,

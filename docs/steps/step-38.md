@@ -14,7 +14,7 @@
 
 ### 1. Opt-In Epoch-Slot `.gpt2` (`GPT2_FLAG_EPOCH_SLOT = 1u << 1`)
 - Single-file `.gpt2` remains the default format (`flags & GPT2_FLAG_EPOCH_SLOT == 0`).
-- Passing `gpstiles build --grid ANCHOR:STEP [--slot K]` pins all points to a single 65,536-bucket slot on grid `(ANCHOR, STEP)` (with exact negative floor division for pre-1970 slots), writes `(grid_anchor, slot_index, t_data_min)` into reserved header offsets `[384..408)`, and rejects empty or cross-slot inputs (`BUILD_BAD_GRID_SLOT`).
+- Passing `gpstiles build --grid ANCHOR:STEP [--slot K]` pins all points to a single 65,536-bucket slot on grid `(ANCHOR, STEP)` (with exact negative floor division for pre-1970 slots), writes `(grid_anchor, slot_index, t_data_min)` into reserved header offsets `[380..404)`, and rejects empty or cross-slot inputs (`BUILD_BAD_GRID_SLOT`).
 - `gpt2_open_fd()` verifies `min_bucket` extrema via 2 `O(log U)` WM rank queries (`below == 0 && at_min > 0`) at open time so forged `t_data_min` cannot silently prune real points; `wm_open()` verifies `at_max > 0 && above == 0` whenever `max_bucket < 2^wm_bits - 1` while preserving lazy full-domain verification; `gpt2_writer_push_timed()` and `src/verify.c` (`vr_verify_equal_code_buckets`) both enforce nondecreasing timestamp buckets across equal Morton code runs.
 
 ### 2. `.gpsm` Binary Manifest & Atomic Durability (`src/manifest.{h,c}`)

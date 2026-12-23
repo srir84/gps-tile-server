@@ -149,7 +149,8 @@
 
   /* Box selection & Area A vs B comparison */
   #box-section .row:first-of-type { flex-wrap: wrap; }
-  #box-tool { white-space: nowrap; flex-shrink: 0; }
+  #box-tool, #poly-tool { white-space: nowrap; flex-shrink: 0; }
+  #poly-tool { margin-right: auto; }
   #side .note { color: var(--muted); font-size: 11px; margin: 4px 0 0; }
   #side .note.mono { font-family: var(--mono); font-size: 10.5px; white-space: pre-line; line-height: 1.45; }
   .diff-note { color: var(--text) !important; font: 600 11px var(--mono); }

@@ -251,22 +251,28 @@
     return n;
   }
 
+  // Keeps the decoded tiles used last, up to maxBytes: a decoded tile takes 512 KiB, so 64 MiB hold 128 tiles.
   class CountsTileCache {
-    constructor(maxEntries = 256) {
-      this.maxEntries = maxEntries;
+    constructor(maxBytes = 64 * 1024 * 1024) {
+      this.maxBytes = maxBytes;
+      this.bytes = 0;
       this.map = new Map();
       this.pending = new Map();
       this.networkFetches = 0;
       this.cacheHits = 0;
     }
     key(url) { return url; }
-    _touch(k, val) {
+    _drop(k) {
+      const old = this.map.get(k);
+      if (!old) return;
+      this.bytes -= old.grid.byteLength;
       this.map.delete(k);
+    }
+    _touch(k, val) {
+      this._drop(k);
       this.map.set(k, val);
-      while (this.map.size > this.maxEntries) {
-        const oldest = this.map.keys().next().value;
-        this.map.delete(oldest);
-      }
+      this.bytes += val.grid.byteLength;
+      while (this.bytes > this.maxBytes) this._drop(this.map.keys().next().value);
     }
     async fetch(url, signal) {
       if (signal && signal.aborted) {

@@ -175,7 +175,7 @@ int fuzz_http_one(const uint8_t *data, size_t size)
     if (one == NULL)
         return 0;
     memcpy(one, data, wire_len);
-    char poly1[SERVER_MAX_POLY_TEXT + 1];
+    char poly1[SERVER_POLY_BUF];
     struct server_head_state st1 = {.used = wire_len, .poly_text = poly1};
     struct server_head_decision dec1;
     server_head_decide(one, &st1, g_fuzz_ds, 2u, &dec1);
@@ -209,7 +209,7 @@ int fuzz_http_one(const uint8_t *data, size_t size)
     /* 2. Incremental chunk-split feed (1 B + 1 B + split + rest) must match one-shot decision identically! */
     char *inc = malloc(wire_len);
     if (inc != NULL) {
-        char poly2[SERVER_MAX_POLY_TEXT + 1];
+        char poly2[SERVER_POLY_BUF];
         struct server_head_state st2 = {.used = 0u, .poly_text = poly2};
         struct server_head_decision dec2;
         memset(&dec2, 0, sizeof dec2);
@@ -237,7 +237,7 @@ int fuzz_http_one(const uint8_t *data, size_t size)
             if (dec1.status == SERVER_HEAD_OK && dec1.head_len < st1.used) {
                 size_t rem1 = st1.used - dec1.head_len;
                 memmove(one, one + dec1.head_len, rem1);
-                char p1b[SERVER_MAX_POLY_TEXT + 1];
+                char p1b[SERVER_POLY_BUF];
                 struct server_head_state p1 = {.used = rem1, .poly_text = p1b};
                 struct server_head_decision d1b;
                 server_head_decide(one, &p1, g_fuzz_ds, 2u, &d1b);
@@ -251,7 +251,7 @@ int fuzz_http_one(const uint8_t *data, size_t size)
                 if (rem2 != rem1)
                     fuzz_abort();
                 memmove(inc, inc + dec2.head_len, rem2);
-                char p2b[SERVER_MAX_POLY_TEXT + 1];
+                char p2b[SERVER_POLY_BUF];
                 struct server_head_state p2 = {.used = rem2, .poly_text = p2b};
                 struct server_head_decision d2b;
                 server_head_decide(inc, &p2, g_fuzz_ds, 2u, &d2b);
@@ -274,12 +274,12 @@ int fuzz_http_one(const uint8_t *data, size_t size)
         char *opt2 = malloc(wire_len);
         if (opt1 != NULL && opt2 != NULL) {
             memcpy(opt1, data, wire_len);
-            char op1[SERVER_MAX_POLY_TEXT + 1];
+            char op1[SERVER_POLY_BUF];
             struct server_head_state ost1 = {.used = wire_len, .poly_text = op1};
             struct server_head_decision odec1;
             server_head_decide_opts(opt1, &ost1, g_fuzz_ds, 2u, fuzz_hosts, 2u, 1, &odec1);
 
-            char op2[SERVER_MAX_POLY_TEXT + 1];
+            char op2[SERVER_POLY_BUF];
             struct server_head_state ost2 = {.used = 0u, .poly_text = op2};
             struct server_head_decision odec2;
             memset(&odec2, 0, sizeof odec2);

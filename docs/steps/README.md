@@ -48,6 +48,7 @@ gpstiles is being built in small, reviewed steps across ten stages (v1 in stages
 | | [38](step-38.md) | Opt-in immutable disjoint time-epoch segments (`build --grid/--slot`), `.gpsm` binary manifest (`K <= 64`, `fcntl(F_SETLKW)` dir lock, stage-then-verify, cross-manifest `gc`), live `dsview` hot-reload (`K=64` inline-304 `0.085 ms`), streaming M-way `merge`, and WASM multi-file `.gpsm` drop (`249.8 KiB` `.wasm`), `477,888 B` x86_64 (`+46,400 B` under `512 KiB` hard cap) |
 | 10 · room, embedding, analytics | [40](step-40.md) | Room to grow: one context per thread, shrunk page files, size settings per file and an arm64 layout without padding. macOS 517,976 → 471,320 B; room for 45 KB more code on every platform, checked by a gate that grows real programs |
 | | [41](step-41.md) | Segments repaired: each counts time from inside its slot (NYC in months: 11 or 12 bits per point instead of 11 to 16), adding data rarely rereads history (a day of ships added to 1.2 billion points: 0.65%), and an optional rollup makes maps of all time as fast as one file. 129 golden files, 28 planted bugs |
+| | [42](step-42.md) | Same features everywhere: `poly` in the browser reader, Python, `count` and a drawing tool on the page; `?snapshot=` answers about the version you name or `409`; `--basemap URL\|none` |
 
 ## Where the evidence is
 

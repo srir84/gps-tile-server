@@ -101,8 +101,9 @@
 
   <section id="box-section">
     <h2>SELECT &amp; COMPARE</h2>
-    <div class="row"><button id="box-tool" class="tool" type="button">Draw a box</button> <span class="val"><b id="box-count"></b><span id="box-ms" class="ms dev-only"></span></span></div>
+    <div class="row"><button id="box-tool" class="tool" type="button">Draw a box</button> <button id="poly-tool" class="tool" type="button" aria-pressed="false">Draw a polygon</button> <span class="val"><b id="box-count"></b><span id="box-ms" class="ms dev-only"></span></span></div>
     <div class="row"><span id="box-text" class="note">Drag on the map to measure or export an area.</span></div>
+    <div id="poly-hint" class="note" aria-live="polite" hidden></div>
     <div id="box-diff" class="note diff-note" hidden></div>
     <div id="box-stats" class="note" hidden></div>
     <label id="export-time-wrap" class="time-opt" hidden><input type="checkbox" id="export-time"> Include timestamps (UTC)</label>
@@ -189,7 +190,7 @@
     <ul class="guide-tips">
       <li><b>Where to look:</b> click any numbered hotspot ring (auto-discovered from your current view).</li>
       <li><b>What changed:</b> click <b>Compare</b> on the timeline to render exact Blue (drop) / Red (surge) change maps.</li>
-      <li><b>Compare two places:</b> draw a box, click <b>Pin Area A</b>, then draw Area B for side-by-side density.</li>
+      <li><b>Compare two places:</b> draw a box or a polygon, click <b>Pin Area A</b>, then draw Area B for side-by-side density.</li>
       <li><b>Shortcuts:</b> <code>Space</code> play/pause · <code>,</code> <code>.</code> step window · <code>Esc</code> cancel · click the RAM pill for Engine benchmarks.</li>
     </ul>
     <h3>Load your own CSV, TSV, or GPX locally</h3>
@@ -198,7 +199,7 @@ gpstiles build -o data.gpt2 data.pts
 gpstiles serve data.gpt2</pre>
     <div class="guide-actions">
       <button id="guide-copy" class="tool tool-sm" type="button">Copy commands</button>
-      <span class="note">Your GPS files stay local; only optional OSM base tiles fetch externally.</span>
+      <span class="note">Your GPS files stay local; only the base map's tiles come from elsewhere.</span>
     </div>
   </div>
 </div>

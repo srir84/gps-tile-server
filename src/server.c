@@ -718,12 +718,31 @@ static int valid_v_token(const char *s)
     return 1;
 }
 
+/* ?snapshot=V of /count, /histogram and /export.csv. Only its form is checked here. The worker compares it
+ * with the view that answers: the one that was current when the request came, even if it had to wait. */
+static int parse_snapshot(const char *query, struct route *r, const char **why_out)
+{
+    int f = query_value(query, "snapshot", r->v_tag, sizeof r->v_tag);
+    if (f == 0)
+        return 0;
+    *why_out = f == QUERY_TWICE        ? "snapshot is given more than once"
+               : f == QUERY_BAD_ESCAPE ? "snapshot has a bad %-escape"
+                                       : "snapshot must be a version (v) from /api/datasets";
+    if (f < 0 || !valid_v_token(r->v_tag))
+        return -1;
+    *why_out = "dataset has no version (v)";
+    r->has_snapshot = 1;
+    return r->dataset->manifest_path == NULL && r->dataset->manifest == NULL &&
+                   r->dataset->file.format != TILEFILE_FORMAT_V2
+               ? -1
+               : 0;
+}
+
 /* Shared shape-parameter selector for /count, /histogram, and /export.csv (step 37):
  * requires exactly one of bbox or poly. Bbox is parsed inline (unchanged); poly is decoded once
- * into the caller's poly_text (SERVER_MAX_POLY_TEXT + 1 bytes) and validated on workers, never on the reactor. */
-static int parse_shape_param(const char *query, struct route *r, char *poly_text, const char **why_out, int *is_422_out)
+ * into the caller's poly_text (SERVER_POLY_BUF bytes) and validated on workers, never on the reactor. */
+static int parse_shape_param(const char *query, struct route *r, char *poly_text, const char **why_out)
 {
-    *is_422_out = 0;
     int bare_b = 0, bare_p = 0;
     int mb = query_mentions_name(query, "bbox", &bare_b);
     int mp = query_mentions_name(query, "poly", &bare_p);
@@ -746,7 +765,7 @@ static int parse_shape_param(const char *query, struct route *r, char *poly_text
         }
         if (found == 0 || area_parse_bbox(text, &r->box, why_out) != 0)
             return -1;
-        return 0;
+        return parse_snapshot(query, r, why_out);
     }
     if (mp > 1) {
         *why_out = "poly is given more than once";
@@ -760,30 +779,27 @@ static int parse_shape_param(const char *query, struct route *r, char *poly_text
         *why_out = "poly isn't accepted here";
         return -1;
     }
-    int found = query_value(query, "poly", poly_text, SERVER_MAX_POLY_TEXT + 1u);
-    if (found < 0) {
-        if (found == QUERY_TOO_LONG) {
-            *why_out = "poly exceeds 3199 decoded bytes";
-            *is_422_out = 1;
-            return -1;
-        }
+    int found = query_value(query, "poly", poly_text, SERVER_POLY_BUF);
+    if (found == QUERY_TOO_LONG) { /* the worker refuses it (422), after the checks that come first */
+        poly_text[SERVER_POLY_BUF - 1u] = '\0';
+    } else if (found < 0) {
         *why_out = found == QUERY_TWICE ? "poly is given more than once" : "poly has a bad %-escape";
         return -1;
-    }
-    if (found == 0 || poly_text[0] == '\0') {
+    } else if (found == 0 || poly_text[0] == '\0') {
         *why_out = "poly must list 3 to 64 lon,lat vertices";
         return -1;
     }
     r->has_poly = 1;
     r->poly_text = poly_text;
-    return 0;
+    return parse_snapshot(query, r, why_out);
 }
 
 static struct route histogram_route(const struct dataset *d, const char *query, char *poly_text)
 {
-    static const char *const hist_names[] = {"bbox", "poly", "bins", NULL};
+    static const char *const hist_names[] = {"bbox", "poly", "bins", "snapshot", NULL};
     if (!known_parameters(query, hist_names))
-        return error_route(ROUTE_BAD_REQUEST, "unknown parameter: histogram takes bbox or poly and bins");
+        return error_route(ROUTE_BAD_REQUEST,
+                           "unknown parameter: histogram takes bbox or poly, bins and optional snapshot");
     struct route r = {.kind = ROUTE_HISTOGRAM, .dataset = d};
 
     char btext[32];
@@ -806,9 +822,8 @@ static struct route histogram_route(const struct dataset *d, const char *query, 
         return error_route(ROUTE_BAD_REQUEST, "dataset has no time index");
 
     const char *why = "bbox=west,south,east,north is required";
-    int is_422 = 0;
-    if (parse_shape_param(query, &r, poly_text, &why, &is_422) != 0)
-        return (struct route){.kind = is_422 ? ROUTE_UNPROCESSABLE : ROUTE_BAD_REQUEST, .dataset = d, .message = why};
+    if (parse_shape_param(query, &r, poly_text, &why) != 0)
+        return (struct route){.kind = ROUTE_BAD_REQUEST, .dataset = d, .message = why};
     return r;
 }
 
@@ -871,13 +886,14 @@ static struct route hotspots_route(const struct dataset *d, const char *query)
 
 static struct route box_route(enum route_kind kind, const struct dataset *d, const char *query, char *poly_text)
 {
-    static const char *const count_names[] = {"bbox", "poly", "t0", "t1", NULL};
-    static const char *const export_names[] = {"bbox", "poly", "limit", "t0", "t1", "include_time", NULL};
+    static const char *const count_names[] = {"bbox", "poly", "t0", "t1", "snapshot", NULL};
+    static const char *const export_names[] = {"bbox", "poly", "limit", "t0", "t1", "include_time", "snapshot", NULL};
     if (!known_parameters(query, kind == ROUTE_COUNT ? count_names : export_names))
         return error_route(ROUTE_BAD_REQUEST,
                            kind == ROUTE_COUNT
-                               ? "unknown parameter: count takes bbox or poly and optional t0, t1"
-                               : "unknown parameter: export takes bbox or poly, optional limit, t0, t1, include_time");
+                               ? "unknown parameter: count takes bbox or poly and optional t0, t1, snapshot"
+                               : "unknown parameter: export takes bbox or poly, optional limit, t0, t1, include_time, "
+                                 "snapshot");
     char text[128];
     const char *why = "bbox=west,south,east,north is required";
     struct route r = {.kind = kind, .dataset = d, .limit = SERVER_MAX_EXPORT};
@@ -910,9 +926,8 @@ static struct route box_route(enum route_kind kind, const struct dataset *d, con
             }
         }
     }
-    int is_422 = 0;
-    if (parse_shape_param(query, &r, poly_text, &why, &is_422) != 0)
-        return (struct route){.kind = is_422 ? ROUTE_UNPROCESSABLE : ROUTE_BAD_REQUEST, .dataset = d, .message = why};
+    if (parse_shape_param(query, &r, poly_text, &why) != 0)
+        return (struct route){.kind = ROUTE_BAD_REQUEST, .dataset = d, .message = why};
     return r;
 }
 
@@ -1226,6 +1241,7 @@ static const char *status_reason(int status)
                    {404, "Not Found"},
                    {405, "Method Not Allowed"},
                    {408, "Request Timeout"},
+                   {409, "Conflict"},
                    {414, "URI Too Long"},
                    {422, "Unprocessable Content"},
                    {431, "Request Header Fields Too Large"},
@@ -1670,8 +1686,6 @@ static const char *route_kind_name(enum route_kind k)
         return "bad_request";
     case ROUTE_BAD_METHOD:
         return "bad_method";
-    case ROUTE_UNPROCESSABLE:
-        return "unprocessable";
     }
     return "other";
 }
@@ -2197,7 +2211,7 @@ static int export_csv(struct log_queue *log_q, struct client *client, const stru
                       const char *headers, size_t headers_len, int timeout, const char *cors_hdr, int allow_options,
                       const _Atomic int *ds_corrupt, const _Atomic int *ds_mutated, _Atomic uint64_t *ds_purge_id,
                       _Atomic uint64_t *ds_hdr_need, _Atomic uint64_t *ds_hdr_ok, int *status_out, int *corrupt_out,
-                      enum export_abort_kind *abort_out)
+                      enum export_abort_kind *abort_out, const char *moved)
 {
     const struct manifest *man = view != NULL ? view->man : NULL;
     *status_out = 500;
@@ -2217,6 +2231,15 @@ static int export_csv(struct log_queue *log_q, struct client *client, const stru
         *corrupt_out = 1;
         log_http_event(log_q, 500, r, "corrupt dataset", tilefile_last_error());
         (void)export_send_error(client, 500, "corrupt dataset", cors_hdr, allow_options);
+        return -1;
+    }
+    if (moved != NULL) { /* 409, but a damaged file is 500 first, as for a count */
+        const char *bad = ds_latch_reason(ds_corrupt, ds_mutated);
+        if (bad != NULL)
+            log_http_event(log_q, 500, r, bad, NULL);
+        else
+            *status_out = 409;
+        (void)export_send_error(client, *status_out, bad != NULL ? bad : moved, cors_hdr, allow_options);
         return -1;
     }
     struct csv *c = malloc(sizeof *c);
@@ -2742,6 +2765,7 @@ enum metric_code {
     MCODE_404,
     MCODE_405,
     MCODE_408,
+    MCODE_409,
     MCODE_414,
     MCODE_422,
     MCODE_431,
@@ -2767,7 +2791,7 @@ static const char *const MROUTE_NAMES[MROUTE_N] = {
 };
 
 static const char *const MCODE_NAMES[MCODE_N] = {
-    "200", "204", "304", "400", "403", "404", "405", "408", "414", "422", "431", "500", "503"
+    "200", "204", "304", "400", "403", "404", "405", "408", "409", "414", "422", "431", "500", "503"
 };
 
 static const char *const MBYPASS_NAMES[BYPASS_N] = {
@@ -2782,10 +2806,9 @@ static const char *const MBUCKET_LE[MBUCKET_N] = {
     "0.0001", "0.00025", "0.0005", "0.001", "0.002", "0.005", "0.01", "0.05", "0.25", "1"
 };
 
-static const char WWW_CSP_BASE[] =
-    "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; "
-    "img-src 'self' data: blob: https://tile.openstreetmap.org; connect-src 'self'; base-uri 'none'; "
-    "form-action 'none'; frame-ancestors ";
+static const char WWW_CSP_A[] =
+    "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:";
+static const char WWW_CSP_B[] = "; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors ";
 
 struct server_metrics {
     uint64_t requests_total[MROUTE_N][MCODE_N];
@@ -2859,15 +2882,13 @@ struct conn {
 
     /* Request context captured by reactor before dispatch to worker. */
     struct route route;
-    char poly_buf[SERVER_MAX_POLY_TEXT + 1]; /* per-conn decoded ?poly= storage (untouched on non-poly requests) */
+    char poly_buf[SERVER_POLY_BUF]; /* per-conn decoded ?poly= storage (untouched on non-poly requests) */
     struct dsview *view; /* reactor-retained manifest view for this request (NULL for single-file datasets) */
     size_t headers_off;
     size_t headers_len;
     size_t host_off;
     size_t host_len;
     int reload_all;      /* 1 when CONN_RELOAD_WAIT is waiting on ROUTE_DATASETS across all manifests */
-    int reload_is_422;   /* 1 when CONN_RELOAD_WAIT is waiting before a 422 error health check */
-    const char *reload_422_msg;
     int http11;
     int is_head;
     enum server_http_method req_meth;
@@ -2978,7 +2999,8 @@ struct server_ctx {
     int idle_timeout;
     int cors_enabled;
     char cors_hdr[384];
-    char www_csp[384];
+    char www_csp[640];
+    char basemap_json[1024]; /* "" or the "basemap" member of /api/datasets (URL <= 512 bytes, credit <= 200) */
     char default_host[64];
     int public_cache;
     const char *const *allow_hosts;
@@ -3458,6 +3480,18 @@ static int run_poly_api(struct conn *c, struct server_ctx *s, const struct route
     return 0;
 }
 
+/* The message for a ?snapshot= that isn't the version of the view this request holds, or NULL. */
+static const char *snapshot_moved(const struct server_ctx *s, const struct conn *c, char msg[80])
+{
+    if (!c->route.has_snapshot)
+        return NULL;
+    const char *now = c->view != NULL ? c->view->v_tag : s->ds[c->ds_idx].v_tag;
+    if (strcmp(now, c->route.v_tag) == 0)
+        return NULL;
+    snprintf(msg, 80, "the dataset's version is now %s", now);
+    return msg;
+}
+
 /* Executes one non-export request purely in memory on an API worker thread. Never touches c->fd. */
 static void run_api_request(struct server_ctx *s, struct conn *c)
 {
@@ -3483,7 +3517,7 @@ static void run_api_request(struct server_ctx *s, struct conn *c)
     const struct manifest *man = view != NULL ? view->man : NULL;
 
     if (r->dataset != NULL && c->ds_idx < s->count) {
-        int is_data_route = (r->kind == ROUTE_TILE || route_is_box_query(r->kind) || r->kind == ROUTE_UNPROCESSABLE);
+        int is_data_route = r->kind == ROUTE_TILE || route_is_box_query(r->kind);
         if (view != NULL) {
             dsview_drain_purge(view);
             if (is_data_route && verify_pending_hdr(NULL, man, &view->hdr_need_gen, &view->hdr_ok_gen) != 0) {
@@ -3492,7 +3526,7 @@ static void run_api_request(struct server_ctx *s, struct conn *c)
                 tilefile_explain_get(&c->worker_ex);
                 return;
             }
-            if (is_data_route && (r->has_poly || r->kind == ROUTE_UNPROCESSABLE)) {
+            if (is_data_route && r->has_poly) {
                 const char *bad_reason = ds_latch_reason(&view->corrupt_latch, &view->mutated_latch);
                 if (bad_reason != NULL) {
                     set_resp_error(c, s, 500, bad_reason);
@@ -3510,9 +3544,9 @@ static void run_api_request(struct server_ctx *s, struct conn *c)
                 tilefile_explain_get(&c->worker_ex);
                 return;
             }
-            /* Fail closed before traversing a mutated/corrupt v1 mmap or polygon/422 route while preserving
+            /* Fail closed before traversing a mutated/corrupt v1 mmap or polygon route while preserving
              * per-request forensic CRC/truncation details on repeated v2 tile/bbox checks (test_step24). */
-            if (is_data_route && (!s->ds[c->ds_idx].is_v2 || r->has_poly || r->kind == ROUTE_UNPROCESSABLE)) {
+            if (is_data_route && (!s->ds[c->ds_idx].is_v2 || r->has_poly)) {
                 const char *bad_reason =
                     ds_latch_reason(&s->ds[c->ds_idx].corrupt_latch, &s->ds[c->ds_idx].mutated_latch);
                 if (bad_reason != NULL) {
@@ -3523,6 +3557,11 @@ static void run_api_request(struct server_ctx *s, struct conn *c)
         }
     }
 
+    char snap[80];
+    if (snapshot_moved(s, c, snap) != NULL) {
+        set_resp_error(c, s, 409, snap);
+        return;
+    }
     switch (r->kind) {
     case ROUTE_FILE: {
         size_t idx = (size_t)(r->file - www_files);
@@ -3530,7 +3569,7 @@ static void run_api_request(struct server_ctx *s, struct conn *c)
         if (headers_match_etag(hdrs, hlen, etag)) {
             set_resp_304(c, s, etag, "private, no-cache", s->www_csp);
         } else {
-            char extra[640];
+            char extra[sizeof s->www_csp + 128u];
             snprintf(extra, sizeof extra, "ETag: %s\r\nCache-Control: private, no-cache\r\n%s", etag, s->www_csp);
             set_resp_200(c, s, r->file->type, extra, s->www_bodies[idx], NULL, r->file->size);
         }
@@ -3857,9 +3896,6 @@ static void run_api_request(struct server_ctx *s, struct conn *c)
     case ROUTE_NOT_FOUND:
         set_resp_error(c, s, 404, r->message);
         break;
-    case ROUTE_UNPROCESSABLE:
-        set_resp_error(c, s, 422, r->message);
-        break;
     case ROUTE_EXPORT:
     case ROUTE_METRICS:
     case ROUTE_HEALTHZ:
@@ -3914,9 +3950,10 @@ static void *export_worker_main(void *arg)
         _Atomic uint64_t *ds_ho = c->view != NULL      ? &c->view->hdr_ok_gen
                                   : c->ds_idx < s->count ? &s->ds[c->ds_idx].hdr_ok_gen
                                                          : NULL;
+        char snap[80];
         int rc = export_csv(&s->log_q, &cl, &c->route, c->view, c->buf + c->headers_off, c->headers_len, s->timeout,
                             s->cors_hdr, s->cors_enabled, ds_cor, ds_mut, ds_prg, ds_hn, ds_ho, &status, &corrupt,
-                            &abort_k);
+                            &abort_k, snapshot_moved(s, c, snap));
         c->resp_status = status;
         c->resp_bytes = cl.bytes_written;
         c->worker_corrupt = corrupt;
@@ -4162,7 +4199,6 @@ static enum metric_route metric_route_of_route(const struct route *r)
     case ROUTE_NOT_FOUND:
     case ROUTE_BAD_REQUEST:
     case ROUTE_BAD_METHOD:
-    case ROUTE_UNPROCESSABLE:
         return MROUTE_ERROR;
     }
     return MROUTE_ERROR;
@@ -4187,6 +4223,8 @@ static enum metric_code metric_code_of(int status)
         return MCODE_405;
     case 408:
         return MCODE_408;
+    case 409:
+        return MCODE_409;
     case 414:
         return MCODE_414;
     case 422:
@@ -5003,16 +5041,6 @@ SERVER_NOINLINE void server_head_decide_opts(char *buf, struct server_head_state
         out->error_msg = r.message;
         return;
     }
-    if (r.kind == ROUTE_UNPROCESSABLE) {
-        out->status = SERVER_HEAD_ERROR;
-        out->error_code = 422;
-        out->error_msg = r.message;
-        out->head_len = hlen;
-        out->headers_off = (size_t)(req.headers - buf);
-        out->headers_len = req.headers_len;
-        out->http11 = req.http11;
-        return;
-    }
 
     out->status = SERVER_HEAD_OK;
     out->head_len = hlen;
@@ -5099,46 +5127,6 @@ static void reactor_dispatch_parsed(struct server_ctx *s, struct conn *c, size_t
     const struct route r = c->route;
     const char *hdrs = c->buf + c->headers_off;
     size_t hdrs_len = c->headers_len;
-
-    if (c->reload_is_422) {
-        int err_code = 422;
-        const char *err_msg = c->reload_422_msg != NULL ? c->reload_422_msg : "unprocessable content";
-        if (r.dataset != NULL) {
-            size_t di = (size_t)(r.dataset - s->datasets);
-            if (di < s->count) {
-                c->ds_idx = di;
-                reactor_check_dataset_stat(s, di);
-                if (s->ds[di].is_manifest && s->ds[di].reload_inflight) {
-                    c->reload_all = 0;
-                    (void)reactor_park_reload(s, c, reload_wait, active_conns);
-                    return;
-                }
-                const _Atomic uint64_t *hn =
-                    s->ds[di].is_manifest ? &s->ds[di].view->hdr_need_gen : &s->ds[di].hdr_need_gen;
-                const _Atomic uint64_t *ho =
-                    s->ds[di].is_manifest ? &s->ds[di].view->hdr_ok_gen : &s->ds[di].hdr_ok_gen;
-                if (s->ds[di].corrupt || s->ds[di].mutated) {
-                    err_code = 500;
-                    err_msg = s->ds[di].corrupt ? "corrupt dataset" : "mutated dataset";
-                } else if (atomic_load_explicit(hn, memory_order_acquire) >
-                           atomic_load_explicit(ho, memory_order_acquire)) {
-                    c->reload_is_422 = 0;
-                    c->keep_alive = 0;
-                    c->was_export = 0;
-                    c->was_count = 0;
-                    c->has_pre_etag = 0;
-                    c->v_match = 0;
-                    if (s->ds[di].is_manifest)
-                        dsview_set_ctx(s, &c->view, s->ds[di].view);
-                    reactor_enqueue_api(s, c, active_conns, running_api, running_counts, api_wait);
-                    return;
-                }
-            }
-        }
-        c->reload_is_422 = 0;
-        reactor_start_error(s, c, err_code, err_msg, !c->is_head, 1, s->timeout, active_conns);
-        return;
-    }
 
     /* Check manifest hot-reload before serving /api/datasets or any dataset-scoped route. */
     if (r.kind == ROUTE_DATASETS && s->has_manifests) {
@@ -5337,20 +5325,7 @@ static void reactor_try_dispatch(struct server_ctx *s, struct conn *c, size_t *a
     c->is_head = dec.is_head;
     c->route = dec.route;
     c->reload_all = 0;
-    c->reload_is_422 = 0;
-    c->reload_422_msg = NULL;
     if (dec.status == SERVER_HEAD_ERROR) {
-        if (dec.error_code == 422 && dec.route.dataset != NULL) {
-            c->head_len = dec.head_len;
-            c->headers_off = dec.headers_off;
-            c->headers_len = dec.headers_len;
-            c->http11 = dec.http11;
-            c->reload_is_422 = 1;
-            c->reload_422_msg = dec.error_msg;
-            reactor_dispatch_parsed(s, c, active_conns, running_api, running_counts, api_wait, running_exports,
-                                    export_wait, reload_wait, inline_ready);
-            return;
-        }
         reactor_start_error(s, c, dec.error_code, dec.error_msg, !c->is_head, 1, s->timeout, active_conns);
         return;
     }
@@ -5468,7 +5443,7 @@ static void reactor_promote_api_waiters(struct server_ctx *s, size_t *active_con
             continue;
         }
         if (w->route.dataset != NULL && w->ds_idx < s->count &&
-            (w->route.kind == ROUTE_TILE || route_is_box_query(w->route.kind) || w->route.kind == ROUTE_UNPROCESSABLE))
+            (w->route.kind == ROUTE_TILE || route_is_box_query(w->route.kind)))
             reactor_check_retained_view(s, w->view, w->ds_idx);
         int is_count = route_is_box_query(w->route.kind);
         w->was_export = 0;
@@ -5546,7 +5521,7 @@ static int build_datasets_json_with(const struct server_ctx *s, size_t ov_idx, c
         const char *vtag = s->ds[i].is_manifest && v != NULL ? v->v_tag : (s->ds[i].is_v2 ? s->ds[i].v_tag : NULL);
         add_dataset_view(&td, s->datasets[i].id, &s->datasets[i].file, man, vtag);
     }
-    add(&td, "]}\n");
+    add(&td, "]%s}\n", s->basemap_json);
     if (td.failed || td.data == NULL) {
         free(td.data);
         return -1;
@@ -5723,6 +5698,26 @@ static void install_pid1_signal_handlers(void)
     }
 }
 
+/* Writes the "basemap" member of /api/datasets for --basemap URL|none (checked by the caller) into
+ * out[1024] and returns the length of the URL's origin, which the page's CSP names (0 for none). */
+static int basemap_member(const char *bm, const char *cr, char *out)
+{
+    strcpy(out, ",\"basemap\":null");
+    if (bm[0] == 'n') /* none; a URL starts with http */
+        return 0;
+    const char *host = strstr(bm, "://") + 3;
+    int n = snprintf(out, 1024, ",\"basemap\":{\"url\":\"%s\",\"credit\":\"", bm);
+    /* The credit, or by default the URL's host, which ends at its port or path. */
+    for (const char *p = cr != NULL ? cr : host; *p != '\0' && (cr != NULL || (*p != ':' && *p != '/')) && n < 1020;
+         p++) {
+        if (*p == '"' || *p == '\\')
+            out[n++] = '\\';
+        out[n++] = *p;
+    }
+    memcpy(out + n, "\"}", 3u);
+    return (int)(strchr(host, '/') - bm);
+}
+
 int server_run_opts(const char *host, unsigned port, unsigned timeout, const struct dataset *datasets, size_t count,
                     const struct server_opts *opts)
 {
@@ -5781,21 +5776,20 @@ int server_run_opts(const char *host, unsigned port, unsigned timeout, const str
             return 2;
         }
     }
-    if (opts != NULL && opts->frame_origin != NULL && opts->frame_origin[0] != '\0') {
-        if (!server_valid_frame_origin(opts->frame_origin)) {
-            fprintf(stderr, "gpstiles serve: invalid --allow-frame-origin\n");
-            close(listener);
-            return 2;
-        }
-        int fn = snprintf(s.www_csp, sizeof s.www_csp, "%s'self' %s\r\n", WWW_CSP_BASE, opts->frame_origin);
-        if (fn <= 0 || (size_t)fn >= sizeof s.www_csp) {
-            fprintf(stderr, "gpstiles serve: --allow-frame-origin too long\n");
-            close(listener);
-            return 2;
-        }
-    } else {
-        snprintf(s.www_csp, sizeof s.www_csp, "%s'none'\r\n", WWW_CSP_BASE);
+    const char *fo = opts != NULL && opts->frame_origin != NULL && opts->frame_origin[0] != '\0' ? opts->frame_origin
+                                                                                                  : NULL;
+    if (fo != NULL && !server_valid_frame_origin(fo)) {
+        fprintf(stderr, "gpstiles serve: invalid --allow-frame-origin\n");
+        close(listener);
+        return 2;
     }
+    /* The page's base map comes from this origin only; the page learns its URL from /api/datasets. */
+    const char *bm = opts != NULL ? opts->basemap : NULL, *origin = "https://tile.openstreetmap.org";
+    int origin_len = bm == NULL ? 30 : basemap_member(bm, opts->basemap_credit, s.basemap_json);
+    if (bm != NULL)
+        origin = bm;
+    snprintf(s.www_csp, sizeof s.www_csp, "%s%s%.*s%s%s%s\r\n", WWW_CSP_A, origin_len > 0 ? " " : "", origin_len,
+             origin, WWW_CSP_B, fo != NULL ? "'self' " : "'none'", fo != NULL ? fo : "");
 
     struct conn *conns = calloc(SERVER_MAX_CONNECTIONS, sizeof *conns);
     size_t www_n = www_file_count > 0 ? www_file_count : 1u;
@@ -6142,12 +6136,11 @@ int server_run_opts(const char *host, unsigned port, unsigned timeout, const str
                     }
                 }
             }
-            /* Fail closed across ALL tile/count/histogram/422 routes once a dataset latches corrupt or mutated,
-             * re-stating right before committing polygon/422 responses so in-flight mutations never return 200/422. */
-            if ((ret->route.kind == ROUTE_TILE || route_is_box_query(ret->route.kind) ||
-                 ret->route.kind == ROUTE_UNPROCESSABLE) &&
-                ret->route.dataset != NULL && ret->ds_idx < s.count) {
-                if ((ret->route.has_poly || ret->route.kind == ROUTE_UNPROCESSABLE) && ret->resp_status < 500)
+            /* Fail closed across ALL tile/count/histogram routes once a dataset latches corrupt or mutated,
+             * re-stating right before committing polygon responses so in-flight mutations never return 200/422. */
+            if ((ret->route.kind == ROUTE_TILE || route_is_box_query(ret->route.kind)) && ret->route.dataset != NULL &&
+                ret->ds_idx < s.count) {
+                if (ret->route.has_poly && ret->resp_status < 500)
                     reactor_check_retained_view(&s, ret->view, ret->ds_idx);
                 struct ds_state *ds = &s.ds[ret->ds_idx];
                 int view_bad = 0;

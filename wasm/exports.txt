@@ -21,6 +21,8 @@ _gpsw_tile_counts
 _gpsw_tile_etag
 _gpsw_count
 _gpsw_histogram
+_gpsw_validate_bbox
+_gpsw_poly
 _gpsw_hotspots
 _gpsw_export_csv
 _gpsw_explain_json

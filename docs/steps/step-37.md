@@ -18,15 +18,15 @@
 - **Unified Morton quadtree traversal:** `INSIDE` cells emit full Morton rank intervals directly to the existing `wm_range_count_total` / `wm_histogram_many` / `wm_extract` / v1-v2 count/export engines; `PARTIAL` cells recurse or decode exact leaf points through `poly_covers_budget()`.
 
 ### 2. Nine Hard Work Budgets & HTTP `422` (`src/wm.{h,c}`, `src/gpt2.{h,c}`, `src/area.{h,c}`)
-- All 9 bounded counters are enforced deterministically with zero bypasses and never poison dataset health latches (`WM_E_LIMIT` / `GPT2_E_LIMIT` skip `tilefile_record_error()`):
-  1. `max_cells` (`20,000` quadtree cells visited)
-  2. `max_lower_bounds` (`20,000` rank lower-bound lookups)
-  3. `max_geom_ops` (`2,000,000` exact integer orientation/crossing operations, including `n*(n-3)/2` validation pairs)
-  4. `max_partial_pts` (`250,000` partial-leaf candidate points tested)
-  5. `max_intervals` (`4,096` merged Morton rank intervals)
-  6. `max_wm_positions` (`2,000,000` WM rank endpoints / extraction positions, charged before `restart_policy:` so warm cache hits are charged identically to cold misses)
-  7. `max_payload_bytes` (`32 MiB` cold-miss `pread` demand bytes across `wm_fetch_chunk_cached`, `level_rank1_sorted` `ReadBatch`, `wm_extract`, and `gpt2` `sb_fetch_verified`)
-  8. `max_export_considered` (`250,000` scanned/extracted timed/untimed export candidates, with `chunk` clamped to `considered_left`)
+- All 9 bounded counters are enforced deterministically with zero bypasses (the values are in `area_poly_default_limits()`, `src/area.c`; this list was corrected in step 42) and never poison dataset health latches (`WM_E_LIMIT` / `GPT2_E_LIMIT` skip `tilefile_record_error()`):
+  1. `max_cells` (`131,072` quadtree cells visited)
+  2. `max_lower_bounds` (`131,072` rank lower-bound lookups)
+  3. `max_geom_ops` (`8,388,608` exact integer orientation/crossing operations, including `n*(n-3)/2` validation pairs)
+  4. `max_partial_pts` (`524,288` partial-leaf candidate points tested)
+  5. `max_intervals` (`16,384` merged Morton rank intervals)
+  6. `max_wm_positions` (`4,194,304` WM rank endpoints / extraction positions, charged before `restart_policy:` so warm cache hits are charged identically to cold misses)
+  7. `max_payload_bytes` (`128 MiB` cold-miss `pread` demand bytes across `wm_fetch_chunk_cached`, `level_rank1_sorted` `ReadBatch`, `wm_extract`, and `gpt2` `sb_fetch_verified`)
+  8. `max_export_considered` (`262,144` scanned/extracted timed/untimed export candidates, with `chunk` clamped to `considered_left`)
   9. `max_export_rows` (`65,536` pre-header staged CSV rows, ensuring HTTP `422` is never emitted after `200 OK` headers)
 - `wm_cursor_set_budget()` / `gpt2_cursor_set_budget()` are strictly cleared to `NULL` on both cursor acquire and release, preventing dangling stack pointers across pooled TLS worker threads. `poly_alloc_array()` guards `n > SIZE_MAX / elem_size` for 32-bit portability.
 

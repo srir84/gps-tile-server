@@ -14,7 +14,7 @@
 #include "server.h"
 #include "wm.h"
 
-static char g_poly_text[SERVER_MAX_POLY_TEXT + 1]; /* where server_route() puts a decoded ?poly= */
+static char g_poly_text[SERVER_POLY_BUF]; /* where server_route() puts a decoded ?poly= */
 
 static void etag_compute_is_deterministic_and_sensitive_to_bytes_and_points(void)
 {
@@ -661,7 +661,7 @@ static void server_route_poly_selection_and_422_size_cap(void)
     r = server_route("GET", "/api/datasets/timed/export.csv?poly=-1,0,1,0,0,1&limit=50&include_time=1", ds, 2, g_poly_text);
     CHECK(r.kind == ROUTE_EXPORT && r.has_poly == 1 && r.limit == 50u && r.include_time == 1);
 
-    /* Exact 3199 decoded bytes accepted into route; 3200 decoded bytes -> ROUTE_UNPROCESSABLE (422);
+    /* 3199 decoded bytes come through whole. Of a longer text exactly 3200 are kept, so that the worker refuses it (422);
      * malformed trailing %00 or %ZZ past byte 3199 still returns 400 (ROUTE_BAD_REQUEST) over 422! */
     char url[4096];
     size_t p = (size_t)snprintf(url, sizeof url, "/api/datasets/timed/count?poly=");
@@ -672,7 +672,11 @@ static void server_route_poly_selection_and_422_size_cap(void)
     url[p + 3199u] = '1';
     url[p + 3200u] = '\0';
     r = server_route("GET", url, ds, 2, g_poly_text);
-    CHECK(r.kind == ROUTE_UNPROCESSABLE && r.dataset == &ds[1]);
+    CHECK(r.kind == ROUTE_COUNT && r.has_poly == 1 && strlen(r.poly_text) == 3200u);
+    memset(url + p + 3200u, '1', 500u);
+    url[p + 3700u] = '\0';
+    r = server_route("GET", url, ds, 2, g_poly_text);
+    CHECK(r.kind == ROUTE_COUNT && r.has_poly == 1 && strlen(r.poly_text) == 3200u && r.dataset == &ds[1]);
     memcpy(url + p + 3200u, "%00", 4u);
     CHECK(server_route("GET", url, ds, 2, g_poly_text).kind == ROUTE_BAD_REQUEST);
     memcpy(url + p + 3200u, "%ZZ", 4u);
@@ -695,14 +699,16 @@ static void server_route_poly_selection_and_422_size_cap(void)
     CHECK(server_route("GET", "/tiles/timed/0/0/0.counts?poly=0,0,1,0,0,1", ds, 2, g_poly_text).kind == ROUTE_BAD_REQUEST);
     CHECK(server_route("POST", "/api/datasets/timed/count?poly=0,0,1,0,0,1", ds, 2, g_poly_text).kind == ROUTE_BAD_METHOD);
 
-    /* server_head_decide reports 422 for >3199 decoded bytes while keeping 414 for >=8192 request lines. */
+    /* server_head_decide lets >3199 decoded bytes through to a worker (which answers 422) while keeping 414 for >=8192
+     * request lines. */
     char head_buf[4096];
     int hn = snprintf(head_buf, sizeof head_buf, "GET %s HTTP/1.1\r\nHost: localhost\r\n\r\n", url);
     CHECK(hn > 0 && (size_t)hn < sizeof head_buf);
     struct server_head_state st = {.used = (size_t)hn, .poly_text = g_poly_text};
     struct server_head_decision dec;
     server_head_decide(head_buf, &st, ds, 2, &dec);
-    CHECK(dec.status == SERVER_HEAD_ERROR && dec.error_code == 422 && dec.route.dataset == &ds[1]);
+    CHECK(dec.status == SERVER_HEAD_OK && dec.route.kind == ROUTE_COUNT && dec.route.dataset == &ds[1]);
+    CHECK(strlen(dec.route.poly_text) == 3200u);
 
     char big_head[SERVER_MAX_REQUEST + 1];
     size_t bp = (size_t)snprintf(big_head, sizeof big_head, "GET /api/datasets/timed/count?poly=");

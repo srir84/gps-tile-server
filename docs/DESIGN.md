@@ -365,10 +365,10 @@ flowchart TD
 |---|---|---|
 | `gpstiles import (--lon-col C --lat-col C \| --polyline C \| --gpx) [--time-col C] [--delim D] [--skip N] -o out.pts FILE...` | Text → `.pts`, prints counts. `--time-col C` parses UTC ISO-8601 or signed Unix seconds into a timed `.pts` (incompatible with `--gpx`) | 2, 12, 16, 21 |
 | `gpstiles build [--mem 1G] [--tmp DIR] [--format v1\|v2] [--time-step S] -o out.gpt\|out.gpt2 in.pts...` | External merge sort → `.gpt` (v1) or `.gpt2` (v2). Timed `.pts` require `.gpt2` (`--format v2`) and append an optional Wavelet-Matrix time index (`--time-step` defaults to the smallest clean step keeping `≤ 65,536` buckets) | 3a, 20, 21 |
-| `gpstiles serve [--host 127.0.0.1] [--port 8080] [--timeout 10] [--cache-mib 64] [--access-log] FILE.gpt\|.gpt2...` | Web server for up to 32 datasets (v1 `.gpt` and v2 `.gpt2` side by side); `--port 0` picks a free port; `--timeout`: seconds a client has to send its request; `--cache-mib 0..4096` sets the shared checked-data CLOCK cache budget (`0` disables); `--access-log` emits non-blocking HTTP access lines on a lower-priority SPSC ring (never drops 5xx logs) | 5a, 20, 21, 25, 27 |
+| `gpstiles serve [--host 127.0.0.1] [--port 8080] [--timeout 10] [--cache-mib 64] [--access-log] [--basemap URL\|none] [--basemap-credit TEXT] FILE.gpt\|.gpt2\|.gpsm...` | Web server for up to 32 datasets (v1 `.gpt` and v2 `.gpt2` side by side); `--port 0` picks a free port; `--timeout`: seconds a client has to send its request; `--cache-mib 0..4096` sets the shared checked-data CLOCK cache budget (`0` disables); `--access-log` emits non-blocking HTTP access lines on a lower-priority SPSC ring (never drops 5xx logs); `--basemap`: where the map's background comes from (§9.2) | 5a, 20, 21, 25, 27, 42 |
 | `gpstiles where LON LAT --zoom Z` | Print the tile for a location | 1 |
 | `gpstiles info file.gpt\|.gpt2` | Print header: count, bounds, size (plus `format`, `superblocks`, `pyramid_tiles` for `.gpt2`, and `time_min`, `time_max`, `time_step`, `time_bits` when timed) | 3b, 20, 21 |
-| `gpstiles count file.gpt\|.gpt2 (Z X Y \| --bbox W,S,E,N) [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain]` | Points in one tile or bounding box (optionally within inclusive `[t0, t1]`, with checked-data cache defaulting to 64 MiB, repeat loop, and `--explain` counters) | 3b, 20, 21, 25 |
+| `gpstiles count file.gpt\|.gpt2\|.gpsm (Z X Y \| --bbox W,S,E,N \| --poly LON,LAT,...) [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain]` | Points in one tile, bounding box or polygon (optionally within inclusive `[t0, t1]`, with checked-data cache defaulting to 64 MiB, repeat loop, and `--explain` counters). A polygon that isn't valid exits 2, one that needs more work than the limits allow exits 1 | 3b, 20, 21, 25, 42 |
 | `gpstiles render file.gpt\|.gpt2 Z X Y [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain] -o tile.png` | Draw one tile to a file (optionally within `[t0, t1]`, colored on the unfiltered zoom scale, with checked-data cache defaulting to 64 MiB, repeat loop, and `--explain`) | 4, 20, 21, 25 |
 | `gpstiles bench file.gpt\|.gpt2 [--t0 SEC --t1 SEC] [--cache-mib 64]` | Tile speed per zoom (p50/p99), unfiltered or time-filtered | 9, 20, 21, 25 |
 | `gpstiles manifest add\|drop\|gc M.gpsm ...` | A dataset in segments: `add` copies segments built with `build --grid A:S` in, `drop --before SEC \| --slot K \| --file NAME` takes some out, `gc [--dry-run]` deletes files no manifest names | 38, 41 |
@@ -389,14 +389,14 @@ flowchart TD
 
 | Endpoint | Returns | Step |
 |---|---|---|
-| `GET /` | Map page | 6 |
-| `GET /api/datasets` | JSON: every served dataset with id, `"format":1\|2`, count, bounds, start view, optional `"v"` (32-char lowercase hex dataset+render fingerprint, `.gpt2` only), and optional `"time":{"min","max","step","bits"}` (omitted when untimed) | 5a, 21, 24, 28 |
+| `GET /` | Map page (address and areas: below) | 6, 28, 42 |
+| `GET /api/datasets` | JSON: every served dataset with id, `"format":1\|2`, count, bounds, start view, optional `"v"` (32-char lowercase hex dataset+render fingerprint, `.gpt2` only), and optional `"time":{"min","max","step","bits"}` (omitted when untimed). `"basemap"` only with `serve --basemap` (below) | 5a, 21, 24, 28, 42 |
 | `GET /api/datasets/{id}` | JSON: one dataset: `"format":1\|2`, count, bounds, start view, max zoom, optional `"v"` (`.gpt2` only), and optional `"time"` | 5a, 21, 24, 28 |
 | `GET /metrics` | Prometheus text exposition (`text/plain; version=0.0.4; charset=utf-8`, `Cache-Control: no-store`, `If-None-Match: *` → `304 + no-store`), rendered inline on the reactor without waiting on worker pools or blocking mutexes | 27 |
 | `GET /tiles/{id}/{z}/{x}/{y}.png[?t0=S&t1=S][&max=N][&v=FP]` | 256×256 heat-map tile of dataset `{id}`; strict query allowlist (`t0`, `t1`, `max` in `1..UINT64_MAX`, `v` 1–64 token; unknown keys and empty `&` segments → `400`); headers `X-Points`, `ETag` (`.gpt2` strong `ETag` folds `max` via `server_tile_etag_ex()` and evaluates inline on the reactor once CRC-verified in the current `fstat()` generation, with `If-None-Match: *` staying on the worker path), `Cache-Control: private, max-age=31536000, immutable` on matching healthy `.gpt2` `?v=<fp>` (`200`, `HEAD`, `304`, reactor-inline `304`), `private, no-cache` on mismatch/absent/v1/mid-render `ctime` downgrade, `500 + no-store` on corrupt/mutated files | 5a, 21, 22, 27, 28 |
-| `GET /api/datasets/{id}/count?bbox=w,s,e,n[&t0=S&t1=S]` | JSON: exact count in box (optionally time-filtered); `ETag`, `Cache-Control: private, no-cache`; capped at 4 of 8 API workers (+ 16 queued waiters; excess returns `503`) so heavy counts never starve tiles | 7, 21, 22, 27 |
-| `GET /api/datasets/{id}/histogram?bbox=w,s,e,n&bins=64\|128\|256` | JSON: time-binned counts in box from top Wavelet Matrix levels (`bins`, `active_bins`, `t_epoch`, `t_step`, `t_max`, `max_bucket`, `bin_buckets`, `bin_seconds`, `total`, zero-padded power-of-two `counts` with `Σ counts == total == /count`); bins begin at multiples of their length on the file's time grid, so `t_epoch`, where the first one begins, can be before the first point, and `max_bucket` counts from there; rejects untimed datasets, missing/unsupported `bins`, and `t0`/`t1`/unknown keys (`400`); shares the 4-of-8 `/count` worker cap (`pool="count"`, `route="histogram"`) | 28 |
-| `GET /api/datasets/{id}/export.csv?bbox=w,s,e,n[&limit=N][&t0=S&t1=S]` | CSV `lon,lat` rows in the box, at most `limit` (1 to 1,000,000, default 1,000,000); headers `X-Total-Points`, `X-Rows`, `Cache-Control: no-store`; runs on an isolated 4-worker export pool (+ 4 queued slots; excess returns `503 Service Unavailable` with `Retry-After: 1`; `4096 B/s` byte-rate floor aborts tricklers so exports never pin workers) | 8, 21, 22, 27 |
+| `GET /api/datasets/{id}/count?(bbox=w,s,e,n\|poly=lon,lat,...)[&t0=S&t1=S][&snapshot=V]` | JSON: exact count in a box or polygon (optionally time-filtered); `ETag`, `Cache-Control: private, no-cache`; capped at 4 of 8 API workers (+ 16 queued waiters; excess returns `503`) so heavy counts never starve tiles | 7, 21, 22, 27, 37, 42 |
+| `GET /api/datasets/{id}/histogram?(bbox=w,s,e,n\|poly=lon,lat,...)&bins=64\|128\|256[&snapshot=V]` | JSON: time-binned counts in a box or polygon from top Wavelet Matrix levels (`bins`, `active_bins`, `t_epoch`, `t_step`, `t_max`, `max_bucket`, `bin_buckets`, `bin_seconds`, `total`, zero-padded power-of-two `counts` with `Σ counts == total == /count`); bins begin at multiples of their length on the file's time grid, so `t_epoch`, where the first one begins, can be before the first point, and `max_bucket` counts from there; rejects untimed datasets, missing/unsupported `bins`, and `t0`/`t1`/unknown keys (`400`); shares the 4-of-8 `/count` worker cap (`pool="count"`, `route="histogram"`) | 28, 37, 42 |
+| `GET /api/datasets/{id}/export.csv?(bbox=w,s,e,n\|poly=lon,lat,...)[&limit=N][&t0=S&t1=S][&include_time=1][&snapshot=V]` | CSV `lon,lat` rows (and `time_utc`) in the box or polygon, at most `limit` (1 to 1,000,000, default 1,000,000); headers `X-Total-Points`, `X-Rows`, `Cache-Control: no-store`; runs on an isolated 4-worker export pool (+ 4 queued slots; excess returns `503 Service Unavailable` with `Retry-After: 1`; `4096 B/s` byte-rate floor aborts tricklers so exports never pin workers) | 8, 21, 22, 27, 37, 42 |
 | Unknown `{id}` | 404 with a short message | 5a |
 | Anything else | 404 / 405 / 400 / 503 with a short message (`Cache-Control: no-store`) | 5a, 22 |
 
@@ -412,6 +412,35 @@ flowchart TD
 | Inside | A stored point (x, y) is inside if `x0 ≤ x ≤ x1` and `y0 ≤ y ≤ y1`. Edges included |
 | Shared edges | A point exactly on the edge two boxes share counts in both |
 | Rejected (400) | `w > e` (no boxes across the ±180 line), `s > n`, values outside the valid input range, NaN |
+
+**Polygon rule** (`poly=`, step 37; the same code answers `count --poly`, HTTP and the browser reader)
+
+| Rule | Value |
+|---|---|
+| Corners | `poly=lon,lat,lon,lat,...`: 3 to 64, joined by straight lines on the map, the last with the first. Each is turned into world units like a box edge |
+| Inside | Exactly as PostGIS's `ST_Covers` decides on those whole numbers: inside, or on a side or corner |
+| Rejected (400) | Sides that cross or touch, fewer than 3 corners, two corners in the same world unit, three neighbouring corners on one line, wider than 180°, values outside the valid input range |
+| Too much work (422) | More than 64 corners or 3,199 bytes of text, or more work than the limits of step 37 allow. Never a part of the answer. The limit on bytes read counts only what isn't in the cache; with an empty cache it was never the one that decided in 300 polygons of all sizes on 1.2 billion ships and 668 million taxi rides |
+| Python | also takes a closed ring, whose last corner repeats the first, as in GeoJSON. Everywhere else that is two corners in one world unit (400) |
+
+**Snapshot rule** (`snapshot=V`, step 42)
+
+| Rule | Value |
+|---|---|
+| V | The dataset's `v` in `/api/datasets` of the same server or browser reader: 32 lowercase hex digits, others for other data and for a program that draws other pictures. A `.gpt` has none (400). Up to 32 letters, digits, `-` and `_` are taken for a version, though perhaps an old one (409); any other text is refused (400) |
+| Meaning | The answer comes from exactly that version, or it is `409` with `the dataset's version is now V2` and `Cache-Control: no-store`. A request is answered from the version that was current when it came, even if data is added while it waits for its turn or while an export is sent |
+| Order of checks | The other parameters and a box, then the form of `snapshot` (400), a damaged file (500), the version (409), and a polygon's shape at last (400 or 422) |
+| The page | asks for all its counts and histograms with the version it shows. After a `409` it reads `/api/datasets` again, until it gets an answer, and counts everything anew: areas, view, histogram and the pixel under the pointer. So numbers side by side are always from the same data. Its export link has no version, and the server's limit instead of the count: it gives the rows there are when it is clicked |
+
+**Base map** (`serve --basemap`, step 42)
+
+| Option | The page | `/api/datasets` |
+|---|---|---|
+| none given | OpenStreetMap | no `"basemap"` |
+| `URL` | tiles of `http(s)://HOST[:PORT]/PATH` with `{z}`, `{x}` and `{y}` once each and no `#`. The page's Content-Security-Policy allows this host only. The credit on the map is `--basemap-credit` (plain text, up to 200 bytes) or the host | `"basemap":{"url":…,"credit":…}` |
+| `none` | a plain dark background, no switches for it, and no request to any other host | `"basemap":null` |
+
+**The page's address and areas** (steps 28 and 42): `#id/z/lat/lon[?t0=S&t1=S[&t0b=S&t1b=S]][&contrast=1][&box=w,s,e,n | &poly=lon,lat,...]` brings back what was on screen; with `box=` in it, `poly=` is ignored. A shape is drawn in the copy of the world whose middle is nearest to that of the map. A polygon drawn by hand gets six decimals, its corners moved into −180..180 all together and its latitudes kept within ±85.0511. The page doesn't send one that crosses the 180° line: it asks for one on each side. It exports at most 65,536 rows of a polygon and 1,000,000 of a box, as the server allows. Its area is the one on the sphere inside straight map lines, R² ∮ sin(lat) dlon.
 
 **Time rule** (step 21: CLI `--t0`/`--t1`, HTTP `?t0=&t1=`, and browser Time Slider)
 
@@ -761,7 +790,7 @@ Steps 31–38 (stages 8 and 9) are described in their [step reports](steps/READM
 | **Wave 1 · foundation** | | |
 | 40 Room to grow | Per-thread state in one place (`threadctx`), shrunk page files, hidden symbols, cold code built for size, an arm64 Linux layout without 64 KiB steps; `tools/size-gate.sh` understands Mach-O pages | Same answers and speed as step 38 on the real datasets · page compared by acorn and Chrome · room for `≥ 40 KiB` more on every platform, proven by growing real programs · CI green |
 | 41 `.gpsm` repair | A local time base per segment (`GPT2_FLAG_LOCAL_WM_BASE`), global statistics without rereading history, optional untimed rollup | Same answers as one file · monthly NYC no larger than the single file · appending a day to 1.2 billion points reads `< 1 %` of it · full merge kept as the independent check |
-| 42 Same features everywhere | `poly` in WASM, Python, the `count` command and the page; `?snapshot=`; `--basemap`; `verify` reads each block once; corrected docs; 24 CPU-hours of manifest fuzzing | One set of questions asked through every surface gives one set of answers |
+| 42 Same features everywhere | `poly` in WASM, Python, the `count` command and the page; `?snapshot=`; `--basemap`; corrected docs; 24 CPU-hours of fuzzing | One set of questions asked through every surface gives one set of answers |
 | **Wave 2 · embedding** | | |
 | 43 `libgpstiles` | The reader as a C library with explicit contexts; exact time quantiles | Loaded and unloaded 1,000 times without a leak · quantiles = sorted times |
 | 44 Arrow and DuckDB | Arrow C stream, in-process Python, a DuckDB extension | Same rows as `export.csv` · joins checked against DuckDB on the raw data |
@@ -782,6 +811,7 @@ Each step adds its row here when it is built:
 |---|---|---|---|
 | 40 | `src/threadctx.{h,c}`, `tools/minify.py`, a `tools/size-gate.sh` that reports the room left wherever bytes go, a packed arm64 layout in `tools/release.sh`, `-Oz` / `-Os` for rarely used files, `tests/validate/step-40.sh` | `tests/validate/step-40.sh` · `make check`, `sanitize`, `tsan` · both pinned manylinux images | No static thread state in `src/` · the page's script, styles and markup parse to the same trees · room `≥ 40 KiB` (`≥ 64 KiB` on Linux arm64) · 12 queries on AIS, NYC and T-Drive: same answers as step 38, no slower |
 | 41 | `GPT2_FLAG_LOCAL_WM_BASE` (a segment's time index counts from inside its slot, in as few bits as its data needs), `src/mapstats.{h,c}` and notes in the manifest (exact statistics from the files that change), `gpstiles merge --rollup`, a faster `verify`, `tests/validate/step-41.sh` | `tests/validate/step-41.sh`, with `STEP41_LARGE=1` for NYC and AIS · `make check`, `sanitize`, `tsan` · `make wasm` and its test | One file, segments, and segments with a rollup answer hundreds of random questions alike on T-Drive and NYC · NYC in months takes no more disk than one file · a map of all time with a rollup is as fast as one file · adding a day to five months of AIS reads `< 1 %` of them · 129 golden files read alike by C and Python |
+| 42 | `count --poly`, `poly=` and `snapshot=` in Python and in the browser reader, a polygon tool on the page, `?snapshot=` and `409` in the server, `serve --basemap`, a byte limit for `examples/gpstiles-counts.js`, `tests/validate/step-42.sh` | `tests/validate/step-42.sh` · `make check`, `sanitize`, `tsan` · `make wasm` and its test · `bash tools/fuzz.sh soak 24.0` | The same random polygons give the same counts from the command, HTTP, Python, the browser reader and a count of the points in Python · a stale snapshot is `409` everywhere, also while a manifest changes · with `--basemap none` Chrome asks no other host · 24 CPU-hours of fuzzing without a finding |
 
 ---
 

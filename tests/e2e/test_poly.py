@@ -79,7 +79,7 @@ def raw_http(port, raw_bytes, split_chunk=None):
         return b"".join(chunks)
 
 
-def build_raw_dataset(work, name, raw_pts, fmt="v2", timed=True, time_step=60):
+def build_raw_dataset(work, name, raw_pts, fmt="v2", timed=True, time_step=60, grid=None):
     raw_p = work / f"{name}.bin"
     pts_p = work / f"{name}.pts"
     ext = "gpt" if fmt == "v1" else "gpt2"
@@ -91,7 +91,8 @@ def build_raw_dataset(work, name, raw_pts, fmt="v2", timed=True, time_step=60):
         raw_p.write_bytes(buf)
         subprocess.run([BIN, "import", "--raw", "24", "--strict", "-o", str(pts_p), str(raw_p)],
                        check=True, stdout=subprocess.DEVNULL)
-        subprocess.run([BIN, "build", "--format", fmt, "--time-step", str(time_step), "-o", str(out_p), str(pts_p)],
+        time_args = ["--time-step", str(time_step)] if grid is None else ["--grid", grid]
+        subprocess.run([BIN, "build", "--format", fmt, *time_args, "-o", str(out_p), str(pts_p)],
                        check=True, stdout=subprocess.DEVNULL)
     else:
         for lon, lat in raw_pts:
@@ -596,3 +597,115 @@ def test_poly_corrupt_mutated_precedence_ctime_disconnect_and_saturation():
             assert sum(ok_counts) >= 64, ok_counts
         finally:
             stop_server(proc)
+
+
+def run_cli(args, check=True):
+    return subprocess.run([BIN, *map(str, args)], capture_output=True, text=True, check=check)
+
+
+def test_cli_poly_count():
+    """catches: counting a polygon's box, dropping its edges or ignoring time or a manifest segment."""
+    rng = random.Random(42)
+    ring = "1,1,4,1,1,4"
+    points = [(1, 1, 10), (2, 1, 11), (1, 2, 12), (2, 2, 13), (4, 4, 14)]
+    points += [(rng.uniform(0, 5), rng.uniform(0, 5), 15 + i) for i in range(200)]
+    projected = [(poly_rules.world_x_point(x), poly_rules.world_y(y), t) for x, y, t in points]
+    kind, vertices = poly_rules.parse_poly(ring)
+    assert kind == "ok"
+    with tempfile.TemporaryDirectory() as td:
+        work = pathlib.Path(td)
+        lonlat = [(x, y) for x, y, _ in points]
+        v1 = build_raw_dataset(work, "v1", lonlat, "v1", False)
+        untimed = build_raw_dataset(work, "untimed", lonlat, timed=False)
+        timed = build_raw_dataset(work, "timed", points, time_step=1)
+        segments = [build_raw_dataset(work, f"seg{i}", rows, grid="0:1")
+                    for i, rows in enumerate((points[:100], points[100:]))]
+        manifest = work / "all.gpsm"
+        run_cli(["manifest", "add", manifest, *segments])
+        for dataset in (v1, untimed, timed, manifest):
+            for window in (None, (11, 164), (300, 400)):
+                args = ["count", dataset, "--poly", ring, "--cache-mib", "1", "--repeat", "2", "--explain"]
+                if window:
+                    args += ["--t0", window[0], "--t1", window[1]]
+                result = run_cli(args, check=False)
+                if dataset in (v1, untimed) and window:
+                    assert result.returncode == 2 and "has no time index" in result.stderr
+                    continue
+                expected = sum(poly_rules.covers(vertices, (x, y)) and
+                               (window is None or window[0] <= t <= window[1]) for x, y, t in projected)
+                assert result.returncode == 0, result.stderr
+                count, explain = result.stdout.splitlines()
+                assert count == f"points={expected}" and explain.startswith("explain: chunk_reads=")
+
+
+def test_cli_poly_refusals():
+    """catches: mixed shapes, malformed rings, invalid times, size limits or corrupt data returning a count."""
+    ring = "1,1,4,1,1,4"
+    with tempfile.TemporaryDirectory() as td:
+        dataset = build_raw_dataset(pathlib.Path(td), "points", [(1 + i / 200, 2, i) for i in range(200)])
+        for args, reason in [
+            ([], "missing arguments"),
+            (["--poly"], "--poly"),
+            (["--poly", ring, "0", "0", "0"], "Z X Y"),
+            (["0", "0", "0", "--bbox", "0,0,5,5"], "Z X Y"),
+            (["--bbox", "0,0,5,5", "--poly", ring], "--poly"),
+            (["--poly", ring, "--bbox", "0,0,5,5"], "--bbox"),
+            (["--poly", ring, "--poly", ring], "--poly"),
+            (["--poly", ring, "--t0", "1"], "must both be given"),
+            (["--poly", ring, "--t0", "2", "--t1", "1"], "must be <="),
+            # A polygon's shape is judged last, as by the server.
+            (["--poly", "1,1,2,2", "--t0", "1"], "must both be given"),
+            (["--poly", ",".join(["1,1"] * 65), "--t0", "2", "--t1", "1"], "must be <="),
+            (["--poly", ""], "poly must list 3 to 64 lon,lat vertices"),
+        ]:
+            result = run_cli(["count", dataset, *args], check=False)
+            assert result.returncode == 2 and reason in result.stderr and not result.stdout
+        for bad in ("1,1,2", "1,1,2,2", "1,1,1,1,2,2", "1,1,2,1,3,1",
+                    "1,1,4,4,1,4,4,1", "1e-07,1,2,1,2,2", "181,1,2,1,2,2"):
+            result = run_cli(["count", dataset, "--poly", bad], check=False)
+            assert result.returncode == 2 and "(invalid polygon)" in result.stderr and not result.stdout
+        for poly, reason in (("1" * 3200, "poly exceeds 3199 decoded bytes"),
+                             (",".join(["1,1"] * 65), "polygon exceeds 64 vertices")):
+            result = run_cli(["count", dataset, "--poly", poly], check=False)
+            assert result.returncode == 1 and result.stderr == f"gpstiles count: {dataset}: {reason}\n"
+            assert not result.stdout
+        data = bytearray(dataset.read_bytes())
+        data[540] ^= 0xff
+        dataset.write_bytes(data)
+        result = run_cli(["count", dataset, "--poly", ring], check=False)
+        assert result.returncode == 1 and "checksum mismatch or read error" in result.stderr and not result.stdout
+
+
+def test_cli_poly_work_limit():
+    """catches: reporting the polygon work limit as corruption or printing a partial count."""
+    # Points along the last edge spend the geometry budget before the query can finish.
+    arc = [(math.cos(math.pi * i / 63), 1 + math.sin(math.pi * i / 63)) for i in range(64)]
+    ring = ",".join(f"{x:.8f},{y:.8f}" for x, y in arc)
+    points = [(i / 70000 - 1, 1, 0) for i in range(140000)]
+    with tempfile.TemporaryDirectory() as td:
+        work = pathlib.Path(td)
+        segment = build_raw_dataset(work, "seg", points, grid="0:1")
+        manifest = work / "all.gpsm"
+        run_cli(["manifest", "add", manifest, segment])
+        for dataset in (segment, manifest):
+            result = run_cli(["count", dataset, "--poly", ring], check=False)
+            assert result.returncode == 1 and not result.stdout, result
+            assert result.stderr == f"gpstiles count: {dataset}: polygon query exceeded work budget\n"
+
+
+def test_cli_poly_out_of_memory():
+    """catches: treating a failed polygon interval allocation as corrupt data or returning a partial count."""
+    fault_bin = os.environ.get("GPSTILES_FI_BIN")
+    if not fault_bin:
+        return "SKIPPED: needs the fault-injection binary"
+    with tempfile.TemporaryDirectory() as td:
+        dataset = build_raw_dataset(pathlib.Path(td), "v1", [(1, 1)], "v1", False)
+        cmd = [fault_bin, "count", str(dataset), "--cache-mib", "0", "--poly", "1,1,4,1,1,4"]
+        # On v1 the last allocation is the first interval for the matching point.
+        probe = subprocess.run(cmd, env=dict(os.environ, GPSTILES_FAULT="count"),
+                               capture_output=True, text=True, check=True)
+        last = int(re.search(r"FI_COUNTS alloc=(\d+)", probe.stderr).group(1))
+        result = subprocess.run(cmd, env=dict(os.environ, GPSTILES_FAULT=f"alloc:{last}:enomem"),
+                                capture_output=True, text=True)
+        assert result.returncode == 1 and not result.stdout
+        assert f"gpstiles count: {dataset}: out of memory\n" in result.stderr

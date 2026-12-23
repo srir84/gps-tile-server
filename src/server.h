@@ -28,7 +28,7 @@
 #define SERVER_VTAG_LEN 32         /* 32-char lowercase hex dataset+render version token (Step 28) */
 #define SERVER_MAX_ALLOW_HOSTS 16  /* max --allow-host entries */
 #define SERVER_MAX_CORS_ORIGIN 128 /* max --cors ORIGIN length */
-#define SERVER_MAX_POLY_TEXT AREA_POLY_MAX_TEXT /* max decoded bytes of ?poly= (3199) */
+#define SERVER_POLY_BUF (AREA_POLY_MAX_TEXT + 2u) /* a decoded ?poly=, one character too many, and the end */
 
 struct blkcache;
 struct manifest;
@@ -124,8 +124,7 @@ enum route_kind {
     ROUTE_HEALTHZ,   /* GET /healthz (JSON readiness/health probe, reactor-inline) */
     ROUTE_NOT_FOUND,
     ROUTE_BAD_REQUEST,
-    ROUTE_BAD_METHOD,
-    ROUTE_UNPROCESSABLE
+    ROUTE_BAD_METHOD
 };
 
 struct route {
@@ -147,21 +146,23 @@ struct route {
     int has_max;                 /* 1 when opt-in ?max=N is set on TILE */
     uint64_t max_scale;          /* positive explicit log-scale maximum (>= 1) */
     int has_v;                   /* 1 when ?v=<token> is set on TILE or HOTSPOTS */
-    char v_tag[SERVER_VTAG_LEN + 1];
+    int has_snapshot;            /* 1 when ?snapshot=<token> is set on COUNT, HISTOGRAM or EXPORT */
+    char v_tag[SERVER_VTAG_LEN + 1]; /* the token of ?v= or ?snapshot= */
     int include_time;            /* 1 when opt-in &include_time=1 is set on ROUTE_EXPORT */
     int has_poly;                /* 1 when ?poly= replaces ?bbox= on COUNT, HISTOGRAM, or EXPORT */
     const char *poly_text;       /* decoded ?poly=, in the caller's buffer; checked on workers */
 };
 
-/* The decoded ?poly= text goes to poly_text (SERVER_MAX_POLY_TEXT + 1 bytes), which must live as long as the route.
- * With NULL, a request with ?poly= gets 400. */
+/* The decoded ?poly= text goes to poly_text (SERVER_POLY_BUF bytes), which must live as long as the route. Of a text that is
+ * too long, one character more than allowed is kept: area_parse_poly_msg() then says so. With NULL, a request with ?poly= gets
+ * 400. */
 struct route server_route(const char *method, const char *target, const struct dataset *datasets, size_t count,
                           char *poly_text);
 
 enum server_head_status {
     SERVER_HEAD_INCOMPLETE = 0, /* need more bytes */
     SERVER_HEAD_OK = 1,         /* parsed & routed cleanly */
-    SERVER_HEAD_ERROR = 2       /* immediate HTTP error (400/403/405/414/422/431) */
+    SERVER_HEAD_ERROR = 2       /* immediate HTTP error (400/403/405/414/431) */
 };
 
 struct server_head_state {
@@ -179,7 +180,7 @@ enum server_http_method {
 
 struct server_head_decision {
     enum server_head_status status;
-    int error_code;        /* 400, 403, 405, 414, 422, 431 on SERVER_HEAD_ERROR */
+    int error_code;        /* 400, 403, 405, 414, 431 on SERVER_HEAD_ERROR */
     const char *error_msg; /* error detail on SERVER_HEAD_ERROR */
     enum server_http_method method_kind;
     int is_head;
@@ -211,6 +212,8 @@ struct server_opts {
     size_t allow_host_count;
     int public_cache;               /* 1 when --public-cache switches versioned (?v=) tiles to public */
     const char *frame_origin;       /* optional --allow-frame-origin ORIGIN for CSP frame-ancestors */
+    const char *basemap;            /* optional --basemap URL or "none", checked by the caller */
+    const char *basemap_credit;     /* optional --basemap-credit TEXT (default: the URL's host) */
 };
 
 /* 1 if `s` is a safe http(s)://host[:port] origin for CSP frame-ancestors (no path/query/whitespace/semicolons). */

@@ -291,7 +291,8 @@ def test_chrome_the_export_link_of_a_drawn_box_downloads_its_rows():
             href = chrome.js("document.getElementById('export').getAttribute('href')")
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(href).query)
             box = box_rules.parse_bbox(query["bbox"][0])
-            assert href.startswith("/api/datasets/pts/export.csv?") and query["limit"] == [str(shown)], href
+            # It asks for all rows the server may give, not for the number on screen: data can arrive before the click.
+            assert href.startswith("/api/datasets/pts/export.csv?") and query["limit"] == ["1000000"], href
             want = sorted((p for p in points if box_rules.inside(*p, box)), key=lambda p: gpt.code_of(*p))
             assert shown == len(want) > 0, (shown, len(want))
             assert text_of(chrome, "export") == f"Export CSV ({shown:,} rows)"
@@ -328,7 +329,7 @@ def test_chrome_the_export_link_says_what_it_will_send():
                 chrome.wait("!document.getElementById('export').hidden")
                 assert text_of(chrome, "export") == want, (name, text_of(chrome, "export"))
                 href = chrome.js("document.getElementById('export').getAttribute('href')")
-                assert href.endswith("&limit=1" if name == "one" else "&limit=1000000"), href
+                assert href.endswith("&limit=1000000"), href  # all there are, and never more than the server allows
             # Across the 180° line: counted (both sides), but no link, and the panel says why.
             chrome.open(f"{url}#edge/3/{box_rules.lat_of_y(y180)}/180")
             chrome.wait("document.getElementById('file').textContent === 'edge.gpt'")

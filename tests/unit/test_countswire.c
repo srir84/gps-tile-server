@@ -10,7 +10,7 @@
 #include "countswire.h"
 #include "server.h"
 
-static char g_poly_text[SERVER_MAX_POLY_TEXT + 1]; /* where server_route() puts a decoded ?poly= */
+static char g_poly_text[SERVER_POLY_BUF]; /* where server_route() puts a decoded ?poly= */
 
 static void put_le32_t(unsigned char *p, uint32_t v)
 {

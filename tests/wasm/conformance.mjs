@@ -2,7 +2,7 @@
 // conformance.mjs: Node conformance suite for Step 36 browser-local WASM reader.
 // Runs the exact wasm/dist/gpstiles.{js,wasm} artifact against:
 //  1) All reader golden vectors in tests/golden/format/ (gpt, gpt2, GPSCNT1 counts, .gpsm)
-//  2) 2,000 seeded live queries vs native `gpstiles serve` (tiles PNG/diff, .counts tokens,
+//  2) 2,000 seeded live queries plus polygons vs native `gpstiles serve` (tiles PNG/diff, .counts tokens,
 //     /count, /histogram, /hotspots, /export.csv, /tilejson.json, /api/datasets)
 //  3) 100-flip fail-closed corruption parity vs native `gpstiles verify` + sticky latches
 //  4) Simulated NotReadableError (-EIO) fail-closed mutation latch.
@@ -971,6 +971,185 @@ async function main() {
 
       // Helper to call real worker handleHttp directly
       const httpCall = (req) => vm.runInContext(`handleHttp(${JSON.stringify(req)})`, sandbox);
+
+      // catches: dropping boundary points, filling concave notches, or mixing time slots in polygon CSV.
+      const polySrv = await startServer([...dsFiles.map((d) => d.path), flipPath]);
+      let comparisons = 0;
+      async function compareArea(id, route, query, status = 200) {
+        const pathname = `/api/datasets/${id}/${route}`;
+        const search = `?${query}`;
+        const nat = await httpGet(polySrv.port, pathname + search);
+        const got = httpCall({ pathname, search });
+        assert.equal(nat.status, status, `native ${pathname}${search}: ${nat.body.toString("utf8", 0, 100)}`);
+        assert.equal(got.status, nat.status, pathname + search);
+        assert.deepEqual(Buffer.from(got.body), nat.body, pathname + search);
+        if (status !== 200) assert.equal(got.headers["Cache-Control"], "no-store");
+        else if (route === "export.csv") {
+          assert.equal(got.headers["X-Total-Points"], nat.headers["x-total-points"]);
+          assert.equal(got.headers["X-Rows"], nat.headers["x-rows"]);
+        }
+        comparisons++;
+      }
+      const ring = (x, y, r, n) => Array.from({ length: n }, (_, i) => {
+        const a = 2 * Math.PI * i / n;
+        return `${(x + r * Math.cos(a)).toFixed(8)},${(y + r * Math.sin(a)).toFixed(8)}`;
+      }).join(",");
+      const triangle = "poly=0,0,1,0,0,1";
+      const square = "poly=-74.1,40.6,-73.8,40.6,-73.8,40.9,-74.1,40.9";
+      const routes = [
+        ["count", "", "count takes bbox or poly and optional t0, t1, snapshot"],
+        ["histogram", "&bins=64", "histogram takes bbox or poly, bins and optional snapshot"],
+        ["export.csv", "&limit=5", "export takes bbox or poly, optional limit, t0, t1, include_time, snapshot"],
+      ];
+      try {
+        const mock = (p) => new MockFile(path.basename(p), fs.readFileSync(p));
+        for (const d of dsFiles) {
+          const openedFile = d.isManifest
+            ? await callWorker({ type: "open-manifest", manifestFile: mock(d.path),
+                segmentFiles: fs.readdirSync(d.manDir).filter((n) => n.endsWith(".gpt2")).map((n) => mock(path.join(d.manDir, n))) })
+            : await callWorker({ type: "open-file", file: mock(d.path) });
+          assert.equal(openedFile.ok, true, openedFile.error);
+          const [w, s, e, n] = d.bounds;
+          const x = rng.float(w + 0.02, e - 0.02), y = rng.float(s + 0.02, n - 0.02);
+          const r = d.realData ? 0.001 : 0.015;
+          const polys = [ring(x, y, r, 3), ring(x, y, r, 64),
+            [x - r, y - r, x + r, y - r, x, y, x + r, y + r, x - r, y + r].join(",")];
+          if (!d.realData) {
+            const raw = d.isManifest ? fs.readFileSync(path.join(tmp, "man_s0.bin")) : d.timed ? bufTimed : bufPlain;
+            polys.push([0, 1, 2].map((i) => {
+              const off = i * (d.timed ? 24 : 16);
+              return `${raw.readDoubleLE(off)},${raw.readDoubleLE(off + 8)}`;
+            }).join(","));
+          }
+          for (const poly of polys) {
+            const shape = `poly=${encodeURIComponent(poly)}`;
+            await compareArea(d.id, "count", shape);
+            await compareArea(d.id, "export.csv", shape + "&limit=37");
+            if (d.timed) {
+              const start = d.tMin + d.tStep * rng.int(1, 4);
+              const end = d.isManifest ? d.tMin + 25 * d.tStep : d.tMin + Math.floor(d.tBuckets / 2) * d.tStep;
+              const window = `&t0=${start}&t1=${end}`;
+              await compareArea(d.id, "histogram", shape + `&bins=${64 << rng.int(0, 2)}`);
+              await compareArea(d.id, "count", shape + window);
+              await compareArea(d.id, "export.csv", shape + "&limit=37&include_time=1");
+              await compareArea(d.id, "export.csv", shape + window + "&limit=37");
+              await compareArea(d.id, "export.csv", shape + window + "&limit=37&include_time=1");
+            } else {
+              await compareArea(d.id, "histogram", shape + "&bins=64", 400);
+            }
+          }
+        }
+
+        // catches: treating a malformed ring as a box, or returning 400 for a work limit.
+        for (const [route, extra] of routes) {
+          for (const q of ["", "poly=", "poly=%00", "poly=%XX", "poly=0,0,1,1", "poly=0,0,1,1,0,1,1,0",
+                           "poly=0,0,1,0,2,0", "poly=-100,0,100,0,0,1", triangle + "&poly=x", triangle + "&bbox=0,0,1,1"]) {
+            await compareArea("dense-timed", route, q + (q ? extra : extra.slice(1)), 400);
+          }
+          await compareArea("dense-timed", route, "poly=" + ring(0, 0, 1, 65) + extra, 422);
+          await compareArea("dense-timed", route, "poly=" + "%31".repeat(100) + "1".repeat(3099) + extra, 400);
+          await compareArea("dense-timed", route, "poly=" + "1".repeat(3200) + extra, 422);
+        }
+        await compareArea("dense-timed", "count", "poly=" + "1".repeat(8200), 414);
+        await compareArea("missing", "count", "poly=" + "1".repeat(8200), 414);
+        await compareArea("dense-timed", "count", triangle + "&t0=1", 400);
+        await compareArea("dense-timed", "histogram", triangle + "&bins=064", 400);
+        await compareArea("dense-timed", "export.csv", triangle + "&limit=1000001", 400);
+        await compareArea("plain-v1", "export.csv", triangle + "&include_time=1", 400);
+        await compareArea("dense-timed", "export.csv", square, 422);
+        for (const opts of [{ method: "HEAD" }, { ifNoneMatch: "*" }]) {
+          assert.equal(httpCall({ pathname: "/api/datasets/dense-timed/export.csv", search: "?" + square, ...opts }).status, 422);
+        }
+
+        // catches: a snapshot refused with other words than the server's, or checked in another order than there. Each side
+        // has its own version of a dataset (the zlib inside can differ), so V stands for it.
+        const versionsOf = (body) => new Map(JSON.parse(body).datasets.map((d) => [d.id, d.v]));
+        const nativeV = versionsOf((await httpGet(polySrv.port, "/api/datasets")).body.toString());
+        let wasmV = versionsOf(dec.decode(httpCall({ pathname: "/api/datasets" }).body)), snapshots = 0;
+        const compareSnapshot = async (id, route, query, status) => {
+          const pathname = `/api/datasets/${id}/${route}`, search = "?" + query;
+          const own = (v, text) => (v ? text.replaceAll(v, "V") : text);
+          const nat = await httpGet(polySrv.port, pathname + search.replaceAll("V", nativeV.get(id) || "none"));
+          const got = httpCall({ pathname, search: search.replaceAll("V", wasmV.get(id) || "none") });
+          assert.equal(got.status, nat.status, pathname + search);
+          assert.equal(own(wasmV.get(id), dec.decode(got.body)), own(nativeV.get(id), nat.body.toString()), pathname + search);
+          if (status) assert.equal(got.status, status, pathname + search);
+          snapshots++;
+        };
+        for (const { id } of dsFiles) {
+          for (const [route, extra] of routes) {
+            for (const shape of [triangle, "bbox=0,0,1,1", "poly=0,1", "poly=0,0,1,1,0,1,1,0", "bbox=1,1,0,0", "poly=" + "1".repeat(3200)]) {
+              for (const snap of ["V", "", "a.b", "%", "%00", "x".repeat(33), "Old_9-", "V&snapshot=V", "V&t0=1", "V&snapshot=%00",
+                                  "%00&snapshot=V", "x".repeat(33) + "&snapshot=V", "&snapshot=V"]) {
+                await compareSnapshot(id, route, `${shape}${extra}&snapshot=${snap}`);
+              }
+            }
+          }
+        }
+
+        // catches: hiding a corrupt block behind a geometry error or an export limit. And the other way round: a request that
+        // nobody could answer, or that is meant for another version, said to be the file's fault on one side only.
+        assert.equal((await callWorker({ type: "open-file", file: mock(flipPath) })).ok, true);
+        wasmV = versionsOf(dec.decode(httpCall({ pathname: "/api/datasets" }).body));
+        await compareArea("flipped", "export.csv", "poly=-180,0,-1,0,-1,85,-180,85&limit=1", 500);
+        await compareArea("flipped", "count", "poly=0,1", 500);
+        await compareArea("flipped", "histogram", "poly=" + "1".repeat(3200) + "&bins=64", 500);
+        for (const [route, extra] of routes) {
+          for (const [query, status] of [["bbox=1,1,0,0", 400], [triangle + "&snapshot=%00", 400], [triangle + "&snapshot=Old", 500], ["bbox=0,0,1,1&snapshot=Old", 500],
+                                         [triangle + "&snapshot=V", 500], ["poly=" + "1".repeat(3200) + "&snapshot=Old", 500]]) {
+            await compareSnapshot("flipped", route, query + extra, status);
+          }
+        }
+        console.log(`  ok  ${snapshots} requests with a snapshot answered like the native server`);
+        await callWorker({ type: "remove", datasetId: "flipped" });
+      } finally {
+        await polySrv.stop();
+      }
+      console.log(`  ok  ${comparisons} polygon responses matched native status and bytes`);
+
+      // catches: returning stale data, reading points before checking the version, or hiding bad parameters.
+      const versions = JSON.parse(dec.decode(httpCall({ pathname: "/api/datasets" }).body)).datasets;
+      for (const { id, timed } of dsFiles) {
+        const { v } = versions.find((d) => d.id === id);
+        for (const [route, extra, usage] of routes) {
+          const pathname = `/api/datasets/${id}/${route}`;
+          const ask = (q) => httpCall({ pathname, search: "?" + q + extra });
+          const reject = (q, status, msg) => {
+            const resp = ask(q);
+            assert.equal(resp.status, status, pathname + q);
+            assert.equal(dec.decode(resp.body), `${status} ${msg}\n`);
+            assert.equal(resp.headers["Cache-Control"], "no-store");
+          };
+          reject(triangle + "&other=1", 400, "unknown parameter: " + usage);
+          if (route === "histogram" && !timed) {
+            reject(triangle + "&snapshot=%", 400, "dataset has no time index");
+            continue;
+          }
+          for (const bad of ["", "a.b", "x".repeat(33)]) {
+            reject(triangle + "&snapshot=" + bad, 400, "snapshot must be a version (v) from /api/datasets");
+          }
+          reject("snapshot=%&poly=0,1", 400, "snapshot has a bad %-escape");
+          reject("snapshot=old&bbox=1,1,0,0", 400, "bbox must have west <= east and south <= north (no boxes across the 180 line)");
+          reject(triangle + "&snapshot=%00", 400, "snapshot has a bad %-escape");
+          reject(triangle + "&snapshot=%ZZ", 400, "snapshot has a bad %-escape");
+          reject(triangle + "&snapshot=a&snapshot=b", 400, "snapshot is given more than once");
+          if (id === "plain-v1") {
+            assert.equal(v, undefined);
+            reject(triangle + "&snapshot=x", 400, "dataset has no version (v)");
+            continue;
+          }
+          assert.match(v, /^[a-f0-9]{32}$/);
+          for (const shape of [square, "bbox=-74.1,40.6,-73.8,40.9"]) {
+            const before = vm.runInContext("stats.bytesRead", sandbox);
+            for (const stale of ["Old_9-", (v[0] === "a" ? "b" : "a") + v.slice(1)])
+              reject(shape + "&snapshot=" + stale, 409, `the dataset's version is now ${v}`);
+            assert.equal(vm.runInContext("stats.bytesRead", sandbox), before);
+            assert.equal(ask(shape + "&snapshot=" + v).status, 200);
+          }
+        }
+        await callWorker({ type: "remove", datasetId: id });
+      }
+      console.log("  ok  worker.js snapshots and parameter precedence");
 
       // Bad query / input validation matrix
       assert.equal(httpCall({ method: "GET", pathname: "/tiles/my-drop/-0/0/0.png", search: "" }).status, 404);

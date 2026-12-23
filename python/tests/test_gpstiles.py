@@ -651,3 +651,120 @@ def test_r2_audit_regressions_atomic_overwrite_mixed_crs_coarse_time_and_show_re
             ds_ref.close()
     assert not any(srv_ref.url + "/" == src_url for _, srv_ref in _SHOW_RETENTION)
 
+
+
+def test_server_poly_count_histogram_and_export(tmp_path: pathlib.Path) -> None:
+    """catches: rounding a small west edge to zero, failing to open a closed ring or counting the notch."""
+    west = 1e-7
+    ring = np.array([(west, 1), (4, 1), (4, 2), (2, 2), (2, 4), (west, 4), (west, 1)])
+    points = [(0, 2), (west, 2), (1, 1), (2, 3), (3, 2), (3, 3), (4, 1), (5, 5)]
+    times = list(range(len(points)))
+    inside = [i for i, (x, y) in enumerate(points) if west <= x <= 4 and 1 <= y <= 4 and (x <= 2 or y <= 2)]
+    lon, lat = zip(*points)
+    with gt.from_numpy(lon, lat, times, time_step=1, out=tmp_path / "shape.gpt2") as ds, ds.serve() as srv:
+        bbox = (west, 1, 4, 4)
+        assert srv.count(bbox) == sum(west <= x <= 4 and 1 <= y <= 4 for x, y in points)
+        assert srv.count((1e-300, 1, 4, 4)) == sum(0 <= x <= 4 and 1 <= y <= 4 for x, y in points)
+        for tiny in (1e-300, 6.123233995736766e-17, -6.123233995736766e-17):  # cos(90 degrees), as in any circle
+            assert srv.count(poly=[(tiny, 1), (4, 1), (4, 4), (tiny, 4)]) == sum(0 <= x <= 4 and 1 <= y <= 4 for x, y in points)
+        for poly in (ring, ring.ravel(), ring[:-1].tolist()):
+            assert srv.count(poly=poly) == len(inside)
+            assert srv.count(poly=poly, t0=2, t1=5) == sum(2 <= t <= 5 for t in inside)
+            assert srv.histogram(poly=poly, bins=64)["counts"] == [int(t in inside) for t in range(64)]
+            rows = srv.export_csv(poly=poly, t0=2, t1=5, include_time=True).splitlines()
+            assert rows[0] == "lon,lat,time_utc"
+            assert sorted(row.split(",")[-1] for row in rows[1:]) == [
+                f"1970-01-01T00:00:{t:02d}Z" for t in inside if 2 <= t <= 5
+            ]
+        for query in (srv.count, srv.histogram, srv.export_csv):
+            with pytest.raises(ValueError, match="exactly one"):
+                query()
+            with pytest.raises(ValueError, match="exactly one"):
+                query(bbox, poly=ring)
+
+
+def test_server_snapshot_changed() -> None:
+    """catches: losing coordinate precision, omitting or misquoting snapshot, or treating 409 as a generic error."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from urllib.parse import parse_qs, urlsplit
+
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append(urlsplit(self.path))
+            self.send_response(409)
+            self.end_headers()
+            self.wfile.write(b"dataset version changed")
+
+        def log_message(self, *args):
+            pass
+
+    tiny = -1.23456789012345e-7
+    snapshot = "old+v&1"
+    circle = tuple(v for k in range(64) for v in (-179.1 + 0.9 * math.cos(k / 32 * math.pi + 0.1), -84.2 + 0.8 * math.sin(k / 32 * math.pi + 0.1)))
+    assert sum(len(repr(v)) >= 18 for v in circle) > 100  # as many digits as a number can have
+    with HTTPServer(("127.0.0.1", 0), Handler) as httpd:
+        thread = threading.Thread(target=httpd.serve_forever)
+        thread.start()
+        try:
+            client = gt.Server.__new__(gt.Server)
+            client._connect_host, client.port = httpd.server_address
+            client._dataset_ids = ["demo"]
+            for method, endpoint in ((client.count, "count"), (client.histogram, "histogram"),
+                                     (client.export_csv, "export.csv")):
+                for key, coords in (("bbox", (tiny, -1, 1, 2)), ("poly", (tiny, -1, 1, 0, 0, 2)), ("poly", circle)):
+                    with pytest.raises(gt.SnapshotChanged, match="HTTP 409") as error:
+                        method(**{key: coords}, snapshot=snapshot)
+                    assert isinstance(error.value, gt.GpstilesError)
+                    request = requests[-1]
+                    assert request.path == f"/api/datasets/demo/{endpoint}"
+                    params = parse_qs(request.query)
+                    assert params["snapshot"] == [snapshot]
+                    tokens = params[key][0].split(",")
+                    assert all("e" not in token.lower() for token in tokens)
+                    assert tuple(map(float, tokens)) == coords and len(params[key][0]) <= 3199  # bit for bit, and accepted
+            # Only a number next to 0 has more digits than the server reads. What it loses is far below one world unit.
+            for value in (-5.551115123125783e-17, 1.2345678901234567e-06):
+                with pytest.raises(gt.SnapshotChanged):
+                    client.count(poly=(value, 1, 4, 1, 4, 4))
+                token = parse_qs(requests[-1].query)["poly"][0].split(",")[0]
+                assert len(token) <= 24 and abs(float(token) - value) < 1e-20, token
+            # Three corners at least, not counting the one that closes the ring.
+            with pytest.raises(ValueError, match="at least three"):
+                client.count(poly=[(0, 0), (1, 0), (0, 0)])
+        finally:
+            httpd.shutdown()
+            thread.join()
+
+
+def test_basemap_reaches_the_page(tmp_path: pathlib.Path) -> None:
+    """catches: a basemap that is accepted and ignored, one of the three ways to start a server forgetting it, a notebook
+    map that keeps the old one (step 42)"""
+    path = tmp_path / "pts.gpt2"
+    gt.from_numpy([10.0], [50.0], out=path)
+    url = "https://tiles.example.org/{z}/{x}/{y}.png"
+
+    def told(srv: gt.Server) -> tuple[object, str]:
+        with urllib.request.urlopen(f"{srv.url}/", timeout=5) as resp:
+            csp = resp.headers["Content-Security-Policy"]
+        return srv._get_json("/api/datasets").get("basemap", "absent"), csp
+
+    with gt.serve(path) as srv:
+        answer, csp = told(srv)
+        assert answer == "absent" and "tile.openstreetmap.org" in csp, (answer, csp)
+    with gt.serve(path, basemap="none") as srv:
+        answer, csp = told(srv)
+        assert answer is None and "http" not in csp, (answer, csp)
+    with gt.open(path) as ds:
+        with ds.serve(basemap=url, basemap_credit="© Example & Söhne") as srv:
+            answer, csp = told(srv)
+            assert answer == {"url": url, "credit": "© Example & Söhne"} and "https://tiles.example.org" in csp, (answer, csp)
+        ds.show()
+        first = ds._show_server
+        ds.show()
+        assert ds._show_server is first is not None
+        ds.show(basemap="none")
+        assert ds._show_server is not first and not first.is_running() and told(ds._show_server)[0] is None
+    with pytest.raises(gt.GpstilesError, match="--basemap"):
+        gt.serve(path, basemap="https://{s}.example.org/{z}/{x}/{y}.png")

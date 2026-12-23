@@ -647,11 +647,162 @@ function probeHandleAlive(ds) {
   return true;
 }
 
+// Keep bad escapes and duplicates until their parameter's turn. A bad snapshot comes last.
+function areaParams(search, allowed) {
+  const q = new Map(), twice = new Set();
+  const raw = search.startsWith("?") ? search.slice(1) : search;
+  for (const part of raw ? raw.split("&") : []) {
+    const eq = part.indexOf("=");
+    const name = part.slice(0, eq);
+    if (eq < 1 || !allowed.includes(name)) return null;
+    if (q.has(name)) {
+      twice.add(name);
+      continue;
+    }
+    // Native query_value decodes bytes, leaves '+' alone and rejects NUL.
+    // Non-ASCII bytes each count as one invalid character in these ASCII grammars.
+    const value = part.slice(eq + 1).replace(/%([0-9a-f]{2})?/gi, (_, hex) =>
+      hex ? String.fromCharCode(parseInt(hex, 16)) : "\0");
+    q.set(name, value.includes("\0") ? null : value.replace(/[\x80-\xff]/g, "!"));
+  }
+  return { q, twice };
+}
+
+function areaError(rc) {
+  // The native server keeps file-specific details out of HTTP errors.
+  if (rc === -3) return textResp(500, "corrupt dataset");
+  if (rc === -4) return textResp(500, "read error");
+  return textResp(rc === -1 ? 400 : rc === -6 ? 422 : 500, lastError());
+}
+
+function areaResponse(ds, sub, search, method, ifNoneMatch, start) {
+  const hist = sub === "/histogram", csv = sub === "/export.csv";
+  const allowed = ["bbox", "poly", "snapshot", ...(hist ? ["bins"] : ["t0", "t1"])];
+  if (csv) allowed.push("limit", "include_time");
+  const params = areaParams(search, allowed);
+  if (!params) {
+    return textResp(400, hist ? "unknown parameter: histogram takes bbox or poly, bins and optional snapshot"
+      : csv ? "unknown parameter: export takes bbox or poly, optional limit, t0, t1, include_time, snapshot"
+            : "unknown parameter: count takes bbox or poly and optional t0, t1, snapshot");
+  }
+  const { q, twice } = params;
+  let bins = 0, limit = 0, includeTime = 0;
+  const hasTime = q.has("t0") || q.has("t1");
+  let t0 = 0n, t1 = 0n;
+  if (hist) {
+    const b = q.get("bins");
+    if (b === null) return textResp(400, "bins has a bad %-escape");
+    if (b === undefined || b.length > 31) return textResp(400, "bins is required (64, 128, or 256)");
+    if (twice.has("bins")) return textResp(400, "bins is given more than once");
+    if (!["64", "128", "256"].includes(b)) return textResp(400, "bins must be 64, 128, or 256");
+    bins = Number(b);
+  }
+  if (csv) {
+    const value = q.has("limit") ? q.get("limit") : "1000000";
+    if (value !== null && value.length <= 127 && twice.has("limit")) return textResp(400, "limit is given more than once");
+    limit = Number(value);
+    if (!/^\d{1,9}$/.test(value) || limit < 1 || limit > 1000000)
+      return textResp(400, "limit must be a whole number from 1 to 1000000");
+  }
+  if (hasTime) {
+    if (twice.has("t0") || twice.has("t1")) return textResp(400, "t0 or t1 is given more than once");
+    const a = q.get("t0"), b = q.get("t1");
+    if (a === undefined || b === undefined) return textResp(400, "t0 and t1 must both be set");
+    if (a === null || b === null) return textResp(400, "t0 or t1 has a bad %-escape");
+    const signed = (s) => s.length <= 31 && /^-?\d+$/.test(s) ? BigInt(s) : null;
+    t0 = signed(a);
+    t1 = signed(b);
+    if (t0 === null || t1 === null || BigInt.asIntN(64, t0) !== t0 || BigInt.asIntN(64, t1) !== t1)
+      return textResp(400, "t0 and t1 must be whole signed integers");
+    if (t0 > t1) return textResp(400, "t0 must be <= t1");
+  }
+  if ((hist || hasTime) && !ds.infoObj.time) return textResp(400, "dataset has no time index");
+  if (q.has("include_time")) {
+    const v = q.get("include_time");
+    if (v === null) return textResp(400, "include_time has a bad %-escape");
+    if (v.length <= 127 && twice.has("include_time")) return textResp(400, "include_time is given more than once");
+    if (v !== "0" && v !== "1") return textResp(400, "include_time must be 0 or 1");
+    includeTime = Number(v);
+    if (includeTime && !ds.infoObj.time) return textResp(400, "dataset has no time index");
+  }
+
+  const poly = q.has("poly");
+  if (poly && q.has("bbox")) return textResp(400, "specify only one of bbox or poly");
+  if (!poly && !q.has("bbox")) return textResp(400, "bbox=west,south,east,north is required");
+  const key = poly ? "poly" : "bbox", shape = q.get(key);
+  if (twice.has("poly")) return textResp(400, "poly is given more than once");
+  if (shape === null) return textResp(400, `${key} has a bad %-escape`);
+  if (poly && !shape) return textResp(400, "poly must list 3 to 64 lon,lat vertices");
+  if (!poly && shape.length > 127) return textResp(400, "bbox is too long (127 characters at most)");
+  if (twice.has("bbox")) return textResp(400, "bbox is given more than once");
+  // As in the native server: first what is wrong with the request (but a polygon's shape comes last), then a damaged file,
+  // then a snapshot of another version.
+  const rc = poly ? 0 : withCString(shape, (p) => mod._gpsw_validate_bbox(p));
+  if (rc) return areaError(rc);
+  const wrongSnapshot = snapshotError(ds, q, twice);
+  if (wrongSnapshot && wrongSnapshot.status === 400) return wrongSnapshot;
+  if (!probeHandleAlive(ds))
+    return textResp(500, mod._gpsw_is_bad(ds.dsPtr) === 1 ? "corrupt dataset" : "mutated dataset");
+  if (wrongSnapshot) return wrongSnapshot;
+  if (poly && shape.length > 3199) return textResp(422, "poly exceeds 3199 decoded bytes");
+
+  return runArea(ds, shape, { poly, bins, limit, includeTime, hasTime, t0, t1 }, method, ifNoneMatch, start);
+}
+
+// The answer to a snapshot= that is no version, or not the one of the open file; null if there is nothing to say.
+function snapshotError(ds, q, twice) {
+  if (!q.has("snapshot")) return null;
+  const v = q.get("snapshot");
+  if (v === null) return textResp(400, "snapshot has a bad %-escape");
+  if (v.length <= 32 && twice.has("snapshot")) return textResp(400, "snapshot is given more than once");
+  if (!VALID_VTAG_RE.test(v)) return textResp(400, "snapshot must be a version (v) from /api/datasets");
+  if (!ds.vTag) return textResp(400, "dataset has no version (v)");
+  return v === ds.vTag ? null : textResp(409, `the dataset's version is now ${ds.vTag}`);
+}
+
+function runArea(ds, shape, params, method, ifNoneMatch, start) {
+  const { poly, bins, limit, includeTime, hasTime, t0, t1 } = params;
+  const csv = limit > 0;
+  const wildcard = etagMatches(ifNoneMatch, null);
+  const headersOnly = method === "HEAD" || wildcard;
+  return withCString(shape, (p) => {
+    // Polygon exports must stage rows even for HEAD and 304, so the same budgets apply.
+    let rc;
+    if (poly) rc = mod._gpsw_poly(ds.dsPtr, p, Number(hasTime), t0, t1, bins, limit, includeTime, Number(headersOnly));
+    else if (bins) rc = mod._gpsw_histogram(ds.dsPtr, p, bins);
+    else if (csv && !headersOnly) rc = mod._gpsw_export_csv(ds.dsPtr, p, Number(hasTime), t0, t1, limit, includeTime);
+    else rc = mod._gpsw_count(ds.dsPtr, p, Number(hasTime), t0, t1);
+    if (rc) return areaError(rc);
+    const cc = csv ? "no-store" : "no-cache";
+    if (wildcard) {
+      mod._gpsw_out_clear();
+      return { status: 304, headers: { "Cache-Control": cc }, body: new ArrayBuffer(0) };
+    }
+    const headers = { "Cache-Control": cc };
+    if (csv) {
+      const total = mod._gpsw_out_u64(0);
+      const rows = !poly && headersOnly ? (total < BigInt(limit) ? total : BigInt(limit)) : mod._gpsw_out_u64(1);
+      headers["Content-Type"] = "text/csv; charset=utf-8";
+      headers["Content-Disposition"] = `attachment; filename="${ds.id}-export.csv"`;
+      headers["X-Total-Points"] = total.toString();
+      headers["X-Rows"] = rows.toString();
+    }
+    const bytes = readOutBytes();
+    if (!csv) {
+      headers["Content-Type"] = "application/json";
+      headers["Server-Timing"] = formatServerTiming(performance.now() - start);
+    }
+    return { status: 200, headers, body: headersOnly ? new ArrayBuffer(0) : bytes.buffer };
+  });
+}
+
 function handleHttp(req) {
   stats.requests++;
   const t0 = performance.now();
   const method = (req.method || "GET").toUpperCase();
   const { pathname, search, scheme, host, ifNoneMatch } = req;
+  if (method.length + pathname.length + (search || "").length + "  HTTP/1.1\r\n".length > 8192)
+    return textResp(414, "request line too long");
 
   if (pathname === "/healthz") {
     let anyBad = false;
@@ -713,6 +864,13 @@ function handleHttp(req) {
     };
   }
 
+  const area = /^\/api\/datasets\/([^/]+)(\/(?:count|histogram|export\.csv))$/.exec(pathname);
+  if (area) {
+    const ds = datasets.get(area[1]);
+    if (!ds) return textResp(404, "unknown dataset");
+    return areaResponse(ds, area[2], search || "", method, ifNoneMatch, t0);
+  }
+
   const parsedQ = parseQuery(search || "");
   if (parsedQ.err) return textResp(400, parsedQ.err);
   const q = parsedQ.params;
@@ -741,35 +899,6 @@ function handleHttp(req) {
       return { status: 200, headers: { "Content-Type": "application/json", "Cache-Control": "private, no-cache" }, body: readOutBytes().buffer };
     }
 
-    if (sub === "/count") {
-      const unk = checkAllowed(q, new Set(["bbox", "t0", "t1"]));
-      if (unk) return textResp(400, unk);
-      if (!q.has("bbox")) return textResp(400, "bbox is required");
-      const tp = parseTimePair(q, "t0", "t1");
-      if (tp.err) return textResp(400, tp.err);
-      if (!probeHandleAlive(ds)) return textResp(500, "mutated or corrupt dataset");
-      const rc = withCString(q.get("bbox"), (bp) => mod._gpsw_count(ds.dsPtr, bp, tp.has ? 1 : 0, tp.t0, tp.t1));
-      if (rc !== 0) return textResp(rc === -1 ? 400 : 500, lastError());
-      const bytes = readOutBytes();
-      const st = formatServerTiming(performance.now() - t0);
-      return { status: 200, headers: { "Content-Type": "application/json", "Cache-Control": "no-cache", "Server-Timing": st }, body: bytes.buffer };
-    }
-
-    if (sub === "/histogram") {
-      const unk = checkAllowed(q, new Set(["bbox", "bins"]));
-      if (unk) return textResp(400, unk);
-      if (!q.has("bbox")) return textResp(400, "bbox is required");
-      if (!q.has("bins")) return textResp(400, "bins is required");
-      const binsBi = parseIntStrict(q.get("bins"), 1, 1024, 4);
-      if (binsBi === null) return textResp(400, "invalid bins");
-      if (!probeHandleAlive(ds)) return textResp(500, "mutated or corrupt dataset");
-      const rc = withCString(q.get("bbox"), (bp) => mod._gpsw_histogram(ds.dsPtr, bp, Number(binsBi)));
-      if (rc !== 0) return textResp(rc === -1 ? 400 : 500, lastError());
-      const bytes = readOutBytes();
-      const st = formatServerTiming(performance.now() - t0);
-      return { status: 200, headers: { "Content-Type": "application/json", "Cache-Control": "no-cache", "Server-Timing": st }, body: bytes.buffer };
-    }
-
     if (sub === "/hotspots") {
       const unk = checkAllowed(q, new Set(["bbox", "t0", "t1", "t0b", "t1b", "k", "v"]));
       if (unk) return textResp(400, unk);
@@ -790,62 +919,6 @@ function handleHttp(req) {
       const st = formatServerTiming(performance.now() - t0);
       const cc = ds.vTag && q.get("v") === ds.vTag ? "private, max-age=31536000, immutable" : "no-cache";
       return { status: 200, headers: { "Content-Type": "application/json", "Cache-Control": cc, "Server-Timing": st }, body: bytes.buffer };
-    }
-
-    if (sub === "/export.csv") {
-      const unk = checkAllowed(q, new Set(["bbox", "limit", "t0", "t1", "include_time"]));
-      if (unk) return textResp(400, unk);
-      if (!q.has("bbox")) return textResp(400, "bbox is required");
-      const tp = parseTimePair(q, "t0", "t1");
-      if (tp.err) return textResp(400, tp.err);
-      const limBi = q.has("limit") ? parseIntStrict(q.get("limit"), 1, 1000000, 7) : 1000000n;
-      if (limBi === null) return textResp(400, "limit must be between 1 and 1000000");
-      let incTime = 0;
-      if (q.has("include_time")) {
-        const iv = q.get("include_time");
-        if (iv === "1") incTime = 1;
-        else if (iv !== "0") return textResp(400, "include_time must be 0 or 1");
-      }
-      if (!probeHandleAlive(ds)) return textResp(500, "mutated or corrupt dataset");
-      const isWildcard = etagMatches(ifNoneMatch, null);
-      if (method === "HEAD" || isWildcard) {
-        if ((tp.has || incTime) && !ds.infoObj.time) return textResp(400, "dataset has no time index");
-        const crc = withCString(q.get("bbox"), (bp) => mod._gpsw_count(ds.dsPtr, bp, tp.has ? 1 : 0, tp.t0, tp.t1));
-        if (crc !== 0) return textResp(crc === -1 ? 400 : 500, lastError());
-        const totalBi = mod._gpsw_out_u64(0);
-        mod._gpsw_out_clear();
-        if (isWildcard) {
-          return { status: 304, headers: { "Cache-Control": "no-store" }, body: new ArrayBuffer(0) };
-        }
-        const rowsBi = totalBi < limBi ? totalBi : limBi;
-        return {
-          status: 200,
-          headers: {
-            "Content-Type": "text/csv; charset=utf-8",
-            "Content-Disposition": `attachment; filename="${ds.id}-export.csv"`,
-            "Cache-Control": "no-store",
-            "X-Total-Points": totalBi.toString(),
-            "X-Rows": rowsBi.toString(),
-          },
-          body: new ArrayBuffer(0),
-        };
-      }
-      const rc = withCString(q.get("bbox"), (bp) => mod._gpsw_export_csv(ds.dsPtr, bp, tp.has ? 1 : 0, tp.t0, tp.t1, Number(limBi), incTime));
-      if (rc !== 0) return textResp(rc === -1 ? 400 : 500, lastError());
-      const total = mod._gpsw_out_u64(0).toString();
-      const rows = mod._gpsw_out_u64(1).toString();
-      const bytes = readOutBytes();
-      return {
-        status: 200,
-        headers: {
-          "Content-Type": "text/csv; charset=utf-8",
-          "Content-Disposition": `attachment; filename="${ds.id}-export.csv"`,
-          "Cache-Control": "no-store",
-          "X-Total-Points": total,
-          "X-Rows": rows,
-        },
-        body: bytes.buffer,
-      };
     }
 
     return textResp(404, "not found");

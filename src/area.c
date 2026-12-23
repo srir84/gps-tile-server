@@ -1795,8 +1795,11 @@ enum area_status area_parse_poly_msg(const char *s, struct area_polygon *out, co
             *why_out = "poly exceeds 3199 decoded bytes";
         return AREA_LIMIT;
     }
-    if (slen == 0u)
+    if (slen == 0u) {
+        if (why_out != NULL)
+            *why_out = "poly must list 3 to 64 lon,lat vertices";
         return AREA_BAD_POLY;
+    }
 
     struct area_polygon poly;
     memset(&poly, 0, sizeof poly);

@@ -55,7 +55,7 @@ class LiveServer:
         self.parsed = None
 
     def __enter__(self):
-        self.err_file = tempfile.TemporaryFile(mode="w+b")
+        self.err_file = tempfile.NamedTemporaryFile()
         self.proc = subprocess.Popen(
             [BIN, "serve", "--port", "0", *self.extra_args, *self.files],
             stdout=subprocess.PIPE,
@@ -68,9 +68,9 @@ class LiveServer:
         return self
 
     def stderr(self):
-        self.err_file.flush()
-        self.err_file.seek(0)
-        return self.err_file.read().decode("utf-8", errors="replace")
+        # Opened anew: with the server's own descriptor, seek(0) would send its next lines to the start of the file.
+        with open(self.err_file.name, "rb") as f:
+            return f.read().decode("utf-8", errors="replace")
 
     def __exit__(self, *exc):
         if self.proc is not None:

@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import atexit
 from collections import deque
+from collections.abc import Iterable
+from decimal import Decimal
 import html
 import http.client
 import json
+import math
 import os
 import pathlib
 import select
@@ -102,6 +105,51 @@ class _HtmlFrame:
         return f"GpstilesFrame(src={self.src!r}, width={self.width!r}, height={self.height!r})"
 
 
+class SnapshotChanged(GpstilesError):
+    """The dataset version changed before the server answered the query."""
+
+
+_Polygon = Sequence[float] | Sequence[Sequence[float]]
+
+
+def _coordinate(value: float, *, polygon: bool = False) -> str:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("coordinates must be finite")
+    # Expand the shortest round-trip decimal. Fixed precision can move a boundary.
+    shortest = str(number)
+    text = format(Decimal(shortest), "f").removesuffix(".0")
+    if polygon:
+        return text[:24]  # the server's longest number; only one near 0 is longer, and loses less than 1e-20 degrees
+    # Bbox accepts exponents and has 127 characters for four coordinates and three commas.
+    if len(text) > 31:
+        return shortest
+    return text
+
+
+def _area_params(bbox: Sequence[float] | None, poly: _Polygon | None, snapshot: str | None) -> dict[str, str]:
+    if (bbox is None) == (poly is None):
+        raise ValueError("supply exactly one of bbox and poly")
+    if bbox is not None:
+        if len(bbox) != 4:
+            raise ValueError("bbox must be a 4-tuple (west, south, east, north)")
+        params = {"bbox": ",".join(_coordinate(x) for x in bbox)}
+    else:
+        assert poly is not None
+        if len(poly) and isinstance(poly[0], Iterable):
+            coords = [x for lon, lat in poly for x in (lon, lat)]
+        else:
+            coords = list(poly)
+        if len(coords) > 2 and coords[:2] == coords[-2:]:  # a closed ring, as in GeoJSON
+            del coords[-2:]
+        if len(coords) < 6 or len(coords) % 2:
+            raise ValueError("poly must contain at least three longitude, latitude pairs")
+        params = {"poly": ",".join(_coordinate(x, polygon=True) for x in coords)}
+    if snapshot is not None:
+        params["snapshot"] = snapshot
+    return params
+
+
 class Server:
     """Managed `gpstiles serve` subprocess (context manager with typed HTTP helpers)."""
 
@@ -118,6 +166,8 @@ class Server:
         allow_host: Sequence[str] | str | None = None,
         allow_frame_origin: str | None = None,
         public_cache: bool = False,
+        basemap: str | None = None,
+        basemap_credit: str | None = None,
     ) -> None:
         if not paths:
             raise ValueError("serve() requires at least one dataset")
@@ -153,6 +203,10 @@ class Server:
             cmd.extend(["--allow-frame-origin", allow_frame_origin])
         if public_cache:
             cmd.append("--public-cache")
+        if basemap is not None:
+            cmd.extend(["--basemap", basemap])
+        if basemap_credit is not None:
+            cmd.extend(["--basemap-credit", basemap_credit])
         cmd.extend(resolved)
 
         # Never use preexec_fn (unsafe after fork in multithreaded Jupyter/NumPy/PyArrow processes);
@@ -229,6 +283,7 @@ class Server:
             self.port = int(line.rsplit(":", 1)[1].rstrip("/"))
             self.url = f"http://{self._connect_host}:{self.port}"
             self.allow_frame_origin = allow_frame_origin
+            self.basemap = (basemap, basemap_credit)
             self._requested_port = int(port)
             self._dataset_ids = [pathlib.Path(p).stem for p in resolved]
             self._finalizer = weakref.finalize(self, _terminate_proc, proc)
@@ -271,6 +326,8 @@ class Server:
             resp = conn.getresponse()
             body = resp.read()
             hdrs = {k.lower(): v for k, v in resp.getheaders()}
+            if resp.status == 409:
+                raise SnapshotChanged(f"HTTP 409 for {path}: {body.decode('utf-8', errors='replace').strip()}")
             return resp.status, hdrs, body
         finally:
             conn.close()
@@ -294,16 +351,19 @@ class Server:
 
     def count(
         self,
-        bbox: tuple[float, float, float, float] | Sequence[float],
+        bbox: Sequence[float] | None = None,
         *,
+        poly: _Polygon | None = None,
+        snapshot: str | None = None,
         t0: int | None = None,
         t1: int | None = None,
         dataset_id: str | None = None,
     ) -> int:
-        if len(bbox) != 4:
-            raise ValueError("bbox must be a 4-tuple (west, south, east, north)")
+        """Count points in bbox or poly. Supply poly as lon, lat pairs or flat coordinates.
+        Pass dataset()["v"] as snapshot to raise SnapshotChanged if the version changes.
+        """
+        params = _area_params(bbox, poly, snapshot)
         ds_id = self._resolve_id(dataset_id)
-        params: dict[str, str] = {"bbox": f"{bbox[0]},{bbox[1]},{bbox[2]},{bbox[3]}"}
         if (t0 is None) != (t1 is None):
             raise ValueError("t0 and t1 must both be provided or both omitted")
         if t0 is not None and t1 is not None:
@@ -314,15 +374,20 @@ class Server:
 
     def histogram(
         self,
-        bbox: tuple[float, float, float, float] | Sequence[float],
+        bbox: Sequence[float] | None = None,
         *,
+        poly: _Polygon | None = None,
+        snapshot: str | None = None,
         bins: int = 64,
         dataset_id: str | None = None,
     ) -> dict[str, Any]:
-        if len(bbox) != 4:
-            raise ValueError("bbox must be a 4-tuple (west, south, east, north)")
+        """Bin points by time in bbox or poly. Supply poly as lon, lat pairs or flat coordinates.
+        Pass dataset()["v"] as snapshot to raise SnapshotChanged if the version changes.
+        """
+        params = _area_params(bbox, poly, snapshot)
         ds_id = self._resolve_id(dataset_id)
-        q = urllib.parse.urlencode({"bbox": f"{bbox[0]},{bbox[1]},{bbox[2]},{bbox[3]}", "bins": str(int(bins))})
+        params["bins"] = str(int(bins))
+        q = urllib.parse.urlencode(params)
         return dict(self._get_json(f"/api/datasets/{urllib.parse.quote(ds_id, safe='')}/histogram?{q}"))
 
     def counts_tile(
@@ -354,23 +419,24 @@ class Server:
 
     def export_csv(
         self,
-        bbox: tuple[float, float, float, float] | Sequence[float],
+        bbox: Sequence[float] | None = None,
         *,
+        poly: _Polygon | None = None,
+        snapshot: str | None = None,
         limit: int = 100000,
         t0: int | None = None,
         t1: int | None = None,
         include_time: bool = False,
         dataset_id: str | None = None,
     ) -> str:
-        if len(bbox) != 4:
-            raise ValueError("bbox must be a 4-tuple (west, south, east, north)")
+        """Export points as CSV in bbox or poly. Supply poly as lon, lat pairs or flat coordinates.
+        Pass dataset()["v"] as snapshot to raise SnapshotChanged if the version changes.
+        """
+        params = _area_params(bbox, poly, snapshot)
         if (t0 is None) != (t1 is None):
             raise ValueError("t0 and t1 must both be provided or both omitted")
         ds_id = self._resolve_id(dataset_id)
-        params: dict[str, str] = {
-            "bbox": f"{bbox[0]},{bbox[1]},{bbox[2]},{bbox[3]}",
-            "limit": str(int(limit)),
-        }
+        params["limit"] = str(int(limit))
         if t0 is not None and t1 is not None:
             params["t0"] = str(int(t0))
             params["t1"] = str(int(t1))
@@ -421,8 +487,10 @@ class Dataset:
         allow_host: Sequence[str] | str | None = None,
         allow_frame_origin: str | None = None,
         public_cache: bool = False,
+        basemap: str | None = None,
+        basemap_credit: str | None = None,
     ) -> Server:
-        """Start a managed `gpstiles serve` process serving this dataset."""
+        """Start a managed `gpstiles serve` process serving this dataset. See serve() for `basemap`."""
         return Server(
             [self],
             port=port,
@@ -433,6 +501,8 @@ class Dataset:
             allow_host=allow_host,
             allow_frame_origin=allow_frame_origin,
             public_cache=public_cache,
+            basemap=basemap,
+            basemap_credit=basemap_credit,
         )
 
     def show(
@@ -442,18 +512,23 @@ class Dataset:
         width: int | str = "100%",
         allow_frame_origin: str | None = "http://localhost:8888",
         port: int = 0,
+        basemap: str | None = None,
+        basemap_credit: str | None = None,
     ) -> Any:
-        """Display the interactive map in a Jupyter / VS Code notebook via an opt-in loopback iframe."""
+        """Display the interactive map in a Jupyter / VS Code notebook via an opt-in loopback iframe. See serve() for `basemap`."""
         need_restart = (
             self._show_server is None
             or not self._show_server.is_running()
             or self._show_server.allow_frame_origin != allow_frame_origin
+            or self._show_server.basemap != (basemap, basemap_credit)
             or (port != 0 and self._show_server.port != port)
         )
         if need_restart:
             if self._show_server is not None:
                 self._show_server.stop()
-            self._show_server = self.serve(port=port, allow_frame_origin=allow_frame_origin)
+            self._show_server = self.serve(
+                port=port, allow_frame_origin=allow_frame_origin, basemap=basemap, basemap_credit=basemap_credit
+            )
 
         assert self._show_server is not None
         # Retain (self, server) so one-liner `gt.from_numpy(...).show()` in Jupyter keeps the preview
@@ -504,8 +579,15 @@ def serve(
     allow_host: Sequence[str] | str | None = None,
     allow_frame_origin: str | None = None,
     public_cache: bool = False,
+    basemap: str | None = None,
+    basemap_credit: str | None = None,
 ) -> Server:
-    """Serve up to 32 datasets together on one managed local `gpstiles serve` port."""
+    """Serve up to 32 datasets together on one managed local `gpstiles serve` port.
+
+    `basemap`: the map's background from another tile server ("https://tiles.example.org/{z}/{x}/{y}.png"), or "none": the
+    page then asks no other host for anything. By default it is OpenStreetMap. `basemap_credit`: what the map names as its
+    source (the host if not given).
+    """
     return Server(
         datasets,
         port=port,
@@ -516,4 +598,6 @@ def serve(
         allow_host=allow_host,
         allow_frame_origin=allow_frame_origin,
         public_cache=public_cache,
+        basemap=basemap,
+        basemap_credit=basemap_credit,
     )

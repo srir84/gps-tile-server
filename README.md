@@ -135,22 +135,24 @@ Number map squares in a "Z" pattern: two bits per zoom pick a quarter, so **ever
 | `gpstiles manifest (add\|drop\|gc) MANIFEST.gpsm ...` | A dataset in up to 64 segments, one per piece of time: add new data and drop old data without building again. Each change is atomic and mostly reads only the files that come or go; a single `.gpt2` remains the default |
 | `gpstiles merge [--mem 1G] [--compact \| --rollup] [--grid A:S] [-o OUT.gpt2\|.gpsm] INPUT...` | Streaming merge of `.gpt2`/`.gpsm` inputs into one `.gpt2`; `--compact` joins a manifest's segments that share a slot; `--rollup` adds one file without times that makes maps and counts of all time as fast as with a single file |
 | `gpstiles verify FILE.gpt\|.gpt2\|.gpsm` | Streaming check of sort order, header stats, every CRC-32 block, pyramid tile, WM chunk, and manifest segments |
-| `gpstiles serve [--host 127.0.0.1] [--port 8080] [--cache-mib 64] [--access-log] [--cors ORIGIN] [--allow-host HOST] [--allow-frame-origin ORIGIN] [--public-cache] FILE...` | Serve up to 32 `.gpt`/`.gpt2`/`.gpsm` datasets over HTTP/1.1 with atomic `.gpsm` hot-reload (`--port 0` picks a free port) |
-| `gpstiles info / count / render / bench / where / --version` | Inspect metadata, query tiles or `--bbox`, render PNGs, benchmark pure rendering, map `(lon, lat)` → `Z/X/Y` |
+| `gpstiles serve [--host 127.0.0.1] [--port 8080] [--cache-mib 64] [--access-log] [--cors ORIGIN] [--allow-host HOST] [--allow-frame-origin ORIGIN] [--public-cache] [--basemap URL\|none] [--basemap-credit TEXT] FILE...` | Serve up to 32 `.gpt`/`.gpt2`/`.gpsm` datasets over HTTP/1.1 with atomic `.gpsm` hot-reload (`--port 0` picks a free port). `--basemap` takes the map's background from your own tile server, or none: then the page asks no other host for anything |
+| `gpstiles info / count / render / bench / where / --version` | Inspect metadata, count points in a tile, `--bbox W,S,E,N` or `--poly LON,LAT,...`, render PNGs, benchmark pure rendering, map `(lon, lat)` → `Z/X/Y` |
 
 ### HTTP endpoints
 
 | Request | Returns |
 |---|---|
-| `GET /` | Embedded map-first Leaflet 1.9.4 analytics UI: auto-discovered hotspot rings, wide bottom timeline dock with Peak Finder, Blue/Red Time Diff compare mode, Area A vs B comparison, opacity & cursor tooltip, CSV export, and toggleable Engine Inspector |
+| `GET /` | Embedded map-first Leaflet 1.9.4 analytics UI: auto-discovered hotspot rings, wide bottom timeline dock with Peak Finder, Blue/Red Time Diff compare mode, boxes and polygons drawn on the map (exact count, density, histogram, export and a link that brings them back), Area A vs B comparison, opacity & cursor tooltip, CSV export, and toggleable Engine Inspector |
 | `GET /healthz` | `200 {"status":"ok","datasets":N}`, or `503` immediately if any dataset is corrupt or mutated on disk |
 | `GET /metrics` | Prometheus text exposition (request counts, latency histograms, inline 304s, cache & queue gauges, process RSS, build info) |
-| `GET /api/datasets` &amp; `/api/datasets/{id}` | Dataset metadata: bounds, start view, `max_pixel`, `format`, `?v=` fingerprint, `.gpt2` `storage` stats, optional `time` span |
+| `GET /api/datasets` &amp; `/api/datasets/{id}` | Dataset metadata: bounds, start view, `max_pixel`, `format`, its version `v`, `.gpt2` `storage` stats, optional `time` span |
 | `GET /tiles/{id}/{z}/{x}/{y}.png[?t0=&t1=[&t0b=&t1b=]&max=&v=]` | 256×256 heat-map PNG (`X-Points`, reactor-inline `304`, `?v=` immutable), or exact diverging Blue/Red `B − A` diff PNG with `&t0b=&t1b=` (`t0/t1` = A, `t0b/t1b` = B; `X-Points`, `X-Points-A/B`, worker-side `304`, `?v=` immutable) |
-| `GET /api/datasets/{id}/count?(bbox=w,s,e,n\|poly=lon0,lat0,...)[&t0=&t1=]` | Exact JSON point count inside `bbox` or a simple non-self-intersecting polygon (`3..64` vertices, implicit closure, `ST_Covers` boundary inclusion, `<= 3,199` decoded bytes, HTTP `422` work budgets) and optional closed time interval (`Server-Timing`) |
-| `GET /api/datasets/{id}/histogram?(bbox=w,s,e,n\|poly=lon0,lat0,...)&bins=64\|128\|256` | Wavelet-Matrix time distribution (`Σ counts == /count`, `Server-Timing`) |
+| `GET /api/datasets/{id}/count?(bbox=w,s,e,n\|poly=lon0,lat0,...)[&t0=&t1=][&snapshot=V]` | Exact JSON point count inside `bbox` or a simple non-self-intersecting polygon (`3..64` vertices, implicit closure, `ST_Covers` boundary inclusion, `<= 3,199` decoded bytes, HTTP `422` work budgets) and optional closed time interval (`Server-Timing`) |
+| `GET /api/datasets/{id}/histogram?(bbox=w,s,e,n\|poly=lon0,lat0,...)&bins=64\|128\|256[&snapshot=V]` | Wavelet-Matrix time distribution (`Σ counts == /count`, `Server-Timing`) |
 | `GET /api/datasets/{id}/hotspots[?bbox=w,s,e,n][&t0=&t1=][&t0b=&t1b=][&k=1..8][&v=]` | Spatially separated top-K clusters (or surges & drops in diff mode) with exact boundary clipping inside `bbox` (`Server-Timing`, `ETag`, `?v=` immutable) |
-| `GET /api/datasets/{id}/export.csv?(bbox=w,s,e,n\|poly=lon0,lat0,...)[&limit=N][&t0=&t1=][&include_time=1]` | Streamed CSV (`lon,lat`, or `lon,lat,time_utc` with `&include_time=1`; headers `X-Total-Points`, `X-Rows`; polygon exports stage up to `65,536` rows pre-header) |
+| `GET /api/datasets/{id}/export.csv?(bbox=w,s,e,n\|poly=lon0,lat0,...)[&limit=N][&t0=&t1=][&include_time=1][&snapshot=V]` | Streamed CSV (`lon,lat`, or `lon,lat,time_utc` with `&include_time=1`; headers `X-Total-Points`, `X-Rows`; polygon exports stage up to `65,536` rows pre-header) |
+
+**Several questions about the same data:** a `.gpsm` can get new data between two requests. Pass the version you saw (`v` in `/api/datasets`) as `&snapshot=V`: every answer is then about exactly that version, or `409` with the new one.
 
 </details>
 
@@ -191,7 +193,7 @@ gpstiles serve data/build/uber.gpt2
 - **Docker:** [`Dockerfile`](Dockerfile) builds a multi-stage minimal image (`debian:bookworm-slim` + `tini` + `zlib1g`, non-root user, `/healthz` ready).
 - **Linux systemd:** hardened unit in [`packaging/gpstiles.service`](packaging/gpstiles.service).
 - **macOS launchd:** `make deploy` / `make status` / `make rollback` / `make undeploy` (reads `.gpt`/`.gpt2` paths from `~/.local/gpstiles/datasets.conf`).
-- **Verification suite:** `make check` (unit + 341-file fuzz corpus + 1,368-sweep Nth-fault injection + e2e + headless Chrome), `make sanitize` (ASan + UBSan), `make tsan` (ThreadSanitizer), `make release-test` (reproducible archive `<= 512 KiB` stripped), `make check-data` (real datasets vs `awk`/Python/DuckDB).
+- **Verification suite:** `make check` (unit tests, the fuzz corpus of 7 targets, every read, write and allocation failing in turn, end-to-end tests, headless Chrome), `make sanitize` (ASan + UBSan), `make tsan` (ThreadSanitizer), `make release-test` (reproducible archive `<= 512 KiB` stripped), `make check-data` (real datasets vs `awk`/Python/DuckDB).
 - **Docs & history:** architecture in [`docs/DESIGN.md`](docs/DESIGN.md), test strategy in [`docs/TESTING.md`](docs/TESTING.md), benchmarks in [`bench/README.md`](bench/README.md), build log in [`docs/steps/`](docs/steps/README.md).
 
 </details>
@@ -204,7 +206,7 @@ gpstiles serve data/build/uber.gpt2
 - **Read-only, IPv4, no TLS:** listens on `127.0.0.1` by default; terminate TLS at a reverse proxy (`--allow-host`, `--cors`, `--public-cache`).
 - **VM-cold caveat:** Docker benchmarks on macOS evict Linux-VM page cache (`0.0%` resident via `mincore()`), but macOS may still cache `Docker.raw` on the host; bare-metal Linux NVMe cold benchmarks are separate.
 - **v1 `.gpt` legacy format:** memory-mapped with no block checksums (don't overwrite in place while serving). Use `.gpt2` for all new datasets.
-- **Only `(0, 0)` is skipped:** exact 0° latitude or 0° longitude points are kept; offline without internet, tiles render on a dark background.
+- **Only `(0, 0)` is skipped:** exact 0° latitude or 0° longitude points are kept; without internet, or with `serve --basemap none`, the map has a dark background.
 
 </details>
 

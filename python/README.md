@@ -11,11 +11,15 @@ ds.verify()
 
 with ds.serve() as srv:
     print("Total in Manhattan:", srv.count((-74.02, 40.70, -73.93, 40.80)))
+    triangle = [(-74.02, 40.70), (-73.97, 40.71), (-73.93, 40.80)]  # or a NumPy array: 3 to 64 corners, closed or not
+    print("In a triangle:", srv.count(poly=triangle))
+    now = srv.dataset()["v"]  # pins the version: gpstiles.SnapshotChanged if a .gpsm gets other data in between
+    print(srv.count(poly=triangle, snapshot=now), srv.histogram(poly=triangle, bins=64, snapshot=now)["total"])
     tile = srv.counts_tile(z=12, x=1205, y=1539)  # exact (256, 256) uint64 NumPy grid
     print("Peak cell:", tile.max_cell, "Total:", tile.points)
 
 # Or embed interactively in a Jupyter notebook:
-ds.show(height=600)
+ds.show(height=600)  # basemap="none" for a notebook without internet
 ```
 
 Supported wheels in `v2.4.0`:

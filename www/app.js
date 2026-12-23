@@ -125,10 +125,7 @@ function recordServerTiming(st) {
 const map = L.map("map", { zoomControl: false, minZoom: 0, maxZoom: 24 });
 L.control.zoom({ position: "bottomleft" }).addTo(map);
 L.control.scale({ imperial: false, position: "bottomleft" }).addTo(map);
-const base = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
-  maxNativeZoom: 19, maxZoom: 24, className: "base-dark", zIndex: 1,
-  attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
-}).addTo(map);
+let base = null; // the base map: none until /api/datasets names it
 const ringLayer = L.layerGroup().addTo(map);
 
 // Tile URL builder: deterministic default order (?t0=&t1=&max=&v=); diff adds &t0b=&t1b= right after t1.
@@ -201,22 +198,29 @@ function updateLegend(z, maxOv = undefined, ds = state.current, cmp = state.comm
   }
 }
 
-// Stale-v detector: if a .gpt2 request carrying its advertised `v` gets `no-cache`, refresh /api/datasets with cooldown.
-let metaRefreshInflight = false, lastMetaRefreshAt = 0, lastMetaRefreshV = "";
+// Counts and histograms ask for the version the page shows, so two numbers side by side are never from different data.
+const pinned = (ds) => (ds.v ? `&snapshot=${ds.v}` : "");
+// The data changed if such a request is refused (409), or a tile asked with its `v` comes back without "immutable".
+// Then /api/datasets is read again, now and then at most, and everything is counted and drawn anew.
+let metaRefreshInflight = false, lastMetaRefreshAt = -5000, lastMetaRefreshV = "", metaTimer = null;
 function maybeRefreshVersion(ds, resp) {
-  if (!ds || !ds.v || metaRefreshInflight) return;
-  const cc = resp.headers.get("Cache-Control") || "";
-  if (cc.includes("immutable")) return;
-  const now = performance.now();
-  if (lastMetaRefreshV === ds.v && now - lastMetaRefreshAt < 5000) return;
+  const moved = resp.status === 409;
+  if (!ds || !ds.v || (moved && ds !== state.current)) return;
+  if (!moved && (resp.headers.get("Cache-Control") || "").includes("immutable")) return;
+  const now = performance.now(), wait = lastMetaRefreshAt + (moved ? 500 : lastMetaRefreshV === ds.v ? 5000 : 0) - now;
+  const again = (ms) => { // after a 409 nothing else would count again
+    if (!moved) return;
+    clearTimeout(metaTimer);
+    metaTimer = setTimeout(maybeRefreshVersion, ms, ds, resp);
+  };
+  if (metaRefreshInflight || wait > 0) { again(Math.max(wait, 200)); return; }
   metaRefreshInflight = true;
   lastMetaRefreshAt = now;
   lastMetaRefreshV = ds.v;
-  fetch("/api/datasets").then((r) => (r.ok ? r.json() : null)).then((doc) => {
-    if (!doc || !Array.isArray(doc.datasets)) return;
+  fetch("/api/datasets").then((r) => r.json()).then((doc) => {
     state.datasets = doc.datasets;
     const fresh = state.current && doc.datasets.find((d) => d.id === state.current.id);
-    if (fresh && fresh.v !== state.current.v) {
+    if (fresh && (moved || fresh.v !== state.current.v)) {
       const curWin = timeFilter();
       let curHash = null;
       if (state.compare && state.time) {
@@ -227,15 +231,17 @@ function maybeRefreshVersion(ds, resp) {
       }
       invalidateScrub();
       state.current = fresh;
+      state.viewCount = null;
       $("points").textContent = format(fresh.points);
       updateStorageMeta(fresh);
       initTime(fresh, curHash);
       updateView(true);
       if (box && boxBounds) countBox(boxBounds, true);
       if (state.areaA) refreshAreaA();
+      askHover();
       scheduleScrubFrame();
     }
-  }).catch(() => {}).finally(() => { metaRefreshInflight = false; });
+  }).catch(() => again(2000)).finally(() => { metaRefreshInflight = false; });
 }
 
 function decodeBlobToImage(blob) {
@@ -377,7 +383,7 @@ function tilesOnScreen() {
   return keys;
 }
 
-// URL hash persistence (#id/z/lat/lon[?t0=S&t1=S][&contrast=1][&box=w,s,e,n]).
+// URL hash persistence (#id/z/lat/lon[?t0=S&t1=S][&contrast=1][&box=w,s,e,n | &poly=lon,lat,...]).
 let hashTimer = null, lastHashAt = 0;
 function buildAddress() {
   if (!state.current) return "";
@@ -396,7 +402,7 @@ function buildAddress() {
   if (state.time && contrastOn) q.push("contrast=1");
   if (boxBounds) {
     const bb = boxesOf(boxBounds);
-    if (bb.length === 1) q.push(`box=${bb[0]}`);
+    if (bb.length === 1) q.push(bb[0].replace("bbox", "box"));
   }
   if (q.length) addr += `?${q.join("&")}`;
   return addr;
@@ -436,14 +442,26 @@ function showError(message) {
 const WORLD = 2 ** 32;
 const lonOfX = (x) => (x / WORLD) * 360 - 180;
 const latOfY = (y) => (Math.atan(Math.sinh(Math.PI * (1 - (2 * y) / WORLD))) * 180) / Math.PI;
-const bboxText = (w, s, e, n) => [w, s, e, n].map((v) => v.toFixed(9)).join(",");
+// An area as the server reads it: "bbox=w,s,e,n", or "poly=lon,lat,..." for a drawn polygon.
+const bboxText = (w, s, e, n) => `bbox=${[w, s, e, n].map((v) => v.toFixed(9)).join(",")}`;
 const unitBox = (x0, y0, x1, y1) => bboxText(lonOfX(x0 + 0.5), latOfY(y1 + 0.5), lonOfX(x1 + 0.5), latOfY(y0 + 0.5));
+// The selected area is its Leaflet bounds; a polygon's also carry .poly, its corners as "lon,lat,...".
 function boxAreaKm2(bounds) {
+  const R = 6371.0088;
+  if (bounds.poly) {
+    // The map's straight edges on the sphere: R² ∮ sin(lat) dlon, with the exact mean of sin(lat) along each edge.
+    const v = bounds.poly.split(",").map((t) => (t * Math.PI) / 180);
+    let sum = 0;
+    for (let i = 0; i < v.length; i += 2) {
+      const j = (i + 2) % v.length, a = v[i + 1], b = v[j + 1], m = (a + b) / 2, h = Math.sin((b - a) / 2);
+      sum += (v[j] - v[i]) * (h ? Math.log1p((2 * Math.sin(m) * h) / Math.cos(b)) / (2 * Math.atanh(h / Math.cos(m))) : Math.sin(a));
+    }
+    return R * R * Math.abs(sum);
+  }
   const clampLat = (v) => Math.min(Math.max(v, -MAX_LAT), MAX_LAT);
   const s = (clampLat(bounds.getSouth()) * Math.PI) / 180;
   const n = (clampLat(bounds.getNorth()) * Math.PI) / 180;
   const dLon = Math.min(360, Math.abs(bounds.getEast() - bounds.getWest())) * (Math.PI / 180);
-  const R = 6371.0088;
   return Math.max(0, R * R * dLon * Math.abs(Math.sin(n) - Math.sin(s)));
 }
 function fmtArea(km2) {
@@ -463,6 +481,7 @@ function viewBoxes() {
   return [unitBox(left * size, y0, WORLD - 1, y1), unitBox(0, y0, (right - across + 1) * size - 1, y1)];
 }
 function boxesOf(bounds) {
+  if (bounds.poly) return [`poly=${bounds.poly}`];
   if (bounds.getSouth() > MAX_LAT || bounds.getNorth() < -MAX_LAT) return [];
   const clampLat = (v) => Math.min(Math.max(v, -85.051128779), 85.051128779);
   const s = clampLat(bounds.getSouth()), n = clampLat(bounds.getNorth());
@@ -916,10 +935,11 @@ function drawSparkline() {
 }
 
 function fetchMergedHistogram(boxes, signal) {
-  const id = state.current.id;
+  const ds = state.current;
   const bins = window.innerWidth > 700 ? 256 : 128;
   return Promise.all(boxes.map((bbox) =>
-    fetch(`/api/datasets/${id}/histogram?bbox=${bbox}&bins=${bins}`, { signal }).then(async (r) => {
+    fetch(`/api/datasets/${ds.id}/histogram?${bbox}&bins=${bins}${pinned(ds)}`, { signal }).then(async (r) => {
+      if (r.status === 409) maybeRefreshVersion(ds, r);
       if (!r.ok) throw r.status;
       const st = parseServerTiming(r.headers.get("Server-Timing"));
       return { part: await r.json(), st };
@@ -1643,7 +1663,7 @@ function loadHotspots() {
   if (ds.v) extra.push(`v=${ds.v}`);
   const suffix = extra.join("&");
   Promise.all(boxes.map((bbox) =>
-    fetch(`/api/datasets/${ds.id}/hotspots?bbox=${bbox}&${suffix}`, { signal: ctrl.signal }).then((r) => {
+    fetch(`/api/datasets/${ds.id}/hotspots?${bbox}&${suffix}`, { signal: ctrl.signal }).then((r) => {
       if (!r.ok) throw r.status;
       return r.json();
     })
@@ -1686,10 +1706,11 @@ $("jump-form").addEventListener("submit", (e) => {
 
 // ---- Count helpers, View count, Hover & Floating Cursor Tooltip ----
 function countBoxes(boxes, tq = timeQuery("&"), signal = undefined) {
-  const id = state.current.id;
-  return Promise.all(boxes.map((bbox) => fetch(`/api/datasets/${id}/count?bbox=${bbox}${tq}`, { signal })
+  const ds = state.current;
+  return Promise.all(boxes.map((bbox) => fetch(`/api/datasets/${ds.id}/count?${bbox}${tq}${pinned(ds)}`, { signal })
     .then(async (r) => {
-      if (!r.ok) throw r.status;
+      if (r.status === 409) maybeRefreshVersion(ds, r);
+      if (!r.ok) throw { status: r.status, why: (await r.text()).trim() };
       const st = parseServerTiming(r.headers.get("Server-Timing"));
       const answer = await r.json();
       return { count: answer.count, st };
@@ -1818,6 +1839,7 @@ map.on("moveend", () => { moving = false; if (switching) return; updateView(); s
 let drawing = false, corner = null, box = null, boxBounds = null, pressedAt = null, justDrewBox = false, drawPointerId = null;
 let boxAsked = 0, boxCtrl = null, dragCtrl = null, lastDragCountAt = 0, lastExport = null, lastBoxCount = null, lastBoxWinKey = "";
 let areaACtrl = null, areaAAsked = 0;
+let ring = null, ringClickedAt = 0; // the corners set so far while the polygon tool is on, and when the last click was
 
 function areaWindowKey() {
   if (!state.current) return "";
@@ -1849,13 +1871,26 @@ function updateBoxStats() {
 function syncBoxActions() {
   $("box-actions").hidden = $("export").hidden && $("box-copy").hidden && $("box-clear").hidden && $("box-pin-a").hidden;
 }
-function setDrawing(on) {
+function setDrawing(on, poly = false) {
   drawing = on;
+  ring = on && poly ? [] : null;
   corner = null;
   drawPointerId = null;
-  $("box-tool").classList.toggle("on", on);
+  $("box-tool").classList.toggle("on", on && !poly);
+  $("poly-tool").classList.toggle("on", !!ring);
+  $("poly-tool").setAttribute("aria-pressed", !!ring);
+  $("poly-hint").hidden = !ring;
+  $("box-text").hidden = !!ring;
   $("map").classList.toggle("drawing", on);
-  if (on) { hideMapTip(); map.dragging.disable(); } else map.dragging.enable();
+  if (on) hideMapTip();
+  // A polygon is clicked, not dragged: the map still moves, and a double click must not zoom.
+  if (on && !poly) map.dragging.disable(); else map.dragging.enable();
+  if (ring) { map.doubleClickZoom.disable(); ringChanged(); } else map.doubleClickZoom.enable();
+}
+function toolClicked(poly) {
+  const on = !drawing || !ring === poly;
+  stopDrawing();
+  if (on) setDrawing(true, poly);
 }
 function clearAreaA() {
   if (areaACtrl) { areaACtrl.abort(); areaACtrl = null; }
@@ -1884,7 +1919,7 @@ function renderAreaComparison() {
     return;
   }
   if (lastBoxCount === null || lastBoxWinKey !== curKey) {
-    $("ab-body").textContent = `A: ${format(a.count)} pts · ${fmtArea(a.km2)} · ${fmtDensity(aDens)}/km²\nB: updating…`;
+    $("ab-body").textContent = `A: ${format(a.count)} pts · ${fmtArea(a.km2)} · ${fmtDensity(aDens)}/km²\nB: ${lastBoxWinKey === null ? "no count" : "updating…"}`;
     return;
   }
   const bKm2 = boxAreaKm2(boxBounds), bCount = lastBoxCount, bDens = bKm2 > 0 ? bCount / bKm2 : 0;
@@ -1919,7 +1954,7 @@ function refreshAreaA() {
     state.areaA.winKey = key;
     renderAreaComparison();
   }).catch((e) => {
-    if (e && e.name === "AbortError") return;
+    if (e && (e.name === "AbortError" || e.status === 409)) return;
     if (ask === areaAAsked && state.areaA) {
       state.areaA.count = null;
       state.areaA.status = "error";
@@ -1967,21 +2002,70 @@ function clearBox(updateHash = false) {
   renderAreaComparison();
   if (updateHash) writeAddress(true);
 }
-$("box-tool").addEventListener("click", () => setDrawing(!drawing));
+$("box-tool").addEventListener("click", () => toolClicked(false));
+$("poly-tool").addEventListener("click", () => toolClicked(true));
 $("box-clear").addEventListener("click", () => clearBox(true));
 $("ab-clear").addEventListener("click", clearAreaA);
 $("box-pin-a").addEventListener("click", () => {
   if (!boxBounds || lastBoxCount === null || lastBoxWinKey !== areaWindowKey()) return;
   clearAreaA();
-  const pinnedBounds = L.latLngBounds(boxBounds.getSouthWest(), boxBounds.getNorthEast());
-  const rect = L.rectangle(pinnedBounds, { color: "#fbbf24", weight: 2, dashArray: "5 4", fillOpacity: 0.08, interactive: false }).addTo(map);
+  // The drawn shape itself becomes Area A, whatever its shape.
   state.areaA = {
-    bounds: pinnedBounds, boxes: boxesOf(pinnedBounds), rect,
-    count: lastBoxCount, km2: boxAreaKm2(pinnedBounds), status: "ok", winKey: lastBoxWinKey,
+    bounds: boxBounds, boxes: boxesOf(boxBounds), rect: box.setStyle({ color: "#fbbf24", weight: 2, dashArray: "5 4", fillOpacity: 0.08 }),
+    count: lastBoxCount, km2: boxAreaKm2(boxBounds), status: "ok", winKey: lastBoxWinKey,
   };
+  box = null;
   clearBox(true);
 });
-function stopDrawing() { if (corner) clearBox(true); setDrawing(false); }
+function stopDrawing() { if (box && !boxBounds) clearBox(true); setDrawing(false); } // a half-drawn shape goes
+// ---- Polygon tool: each click sets a corner; the first corner, a double click or Enter finishes ----
+const polyLayer = (corners) => L.polygon(corners, { color: "#4fd1b5", weight: 1.5, fillOpacity: 0.09, interactive: false }).addTo(map);
+// The world repeats sideways: the turn that brings something at this longitude next to the middle of the map.
+const turnTo = (lng) => Math.round((map.getCenter().lng - lng) / 360) * 360;
+function selectPoly(text, turn) {
+  const v = text.split(","), corners = [];
+  for (let i = 0; i < v.length; i += 2) corners.push([+v[i + 1], +v[i]]);
+  if (turn === undefined) turn = turnTo(L.latLngBounds(corners).getCenter().lng);
+  box = polyLayer(corners.map(([lat, lng]) => [lat, lng + turn]));
+  boxBounds = box.getBounds();
+  boxBounds.poly = text;
+}
+function ringChanged() {
+  if (box && !boxBounds) box.setLatLngs(ring);
+  $("poly-hint").textContent = ring.length < 3 ? `Click the map to set corner ${ring.length + 1}. Backspace removes one, Escape cancels.`
+    : "Click the first corner, double-click or press Enter to finish.";
+}
+function finishPoly() {
+  if (ring.length < 3) return;
+  // Every corner moves by the same number of turns, so the shape stays whole.
+  const lons = ring.map((p) => p.lng), shift = Math.floor((Math.min(...lons) + 180) / 360) * 360;
+  if (Math.max(...lons) - shift > 180) { $("poly-hint").textContent = "Draw one polygon on each side of the 180° line."; return; }
+  const text = ring.map((p) => `${(p.lng - shift).toFixed(6)},${p.lat.toFixed(6)}`).join(",");
+  map.removeLayer(box);
+  setDrawing(false);
+  // The clicks of a double click that are still to come must not reach the map.
+  map.doubleClickZoom.disable();
+  justDrewBox = true;
+  setTimeout(() => { justDrewBox = false; if (!ring) map.doubleClickZoom.enable(); }, 400);
+  selectPoly(text, shift);
+  countBox(boxBounds, true);
+  writeAddress(true);
+}
+function ringClick(e) {
+  const near = (p, px) => p && map.latLngToContainerPoint(p).distanceTo(e.containerPoint) < px;
+  if (ring.length > 63 || (ring.length > 2 && near(ring[0], 10))) { finishPoly(); return; }
+  // The second click of a double click sets no corner, nor does one on the very same spot.
+  const now = performance.now(), quick = now - ringClickedAt < 500;
+  ringClickedAt = now;
+  if (near(ring[ring.length - 1], quick || e.originalEvent.detail > 1 ? 10 : 1)) return;
+  if (!ring.length) { clearBox(false); box = polyLayer([]); }
+  // 85.0511: the map's edge, and still inside it when written with six decimals.
+  ring.push(L.latLng(Math.min(Math.max(e.latlng.lat, -85.0511), 85.0511), e.latlng.lng));
+  ringChanged();
+  if (ring.length > 63) finishPoly(); // the server takes 64 corners at most
+}
+map.on("mousemove", (e) => { if (ring && ring.length) box.setLatLngs([...ring, e.latlng]); });
+map.on("dblclick", () => { if (ring) finishPoly(); });
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     if (!$("guide-modal").hidden) { closeGuide(); return; }
@@ -2011,6 +2095,8 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   if (tag === "BUTTON" || tag === "A" || tag === "SUMMARY") return;
+  if (ring && e.key === "Enter") finishPoly();
+  else if (ring && e.key === "Backspace" && ring.pop()) ringChanged();
   if (e.code === "Space" || e.key === " ") {
     if (e.repeat) return;
     if (state.time && state.time.maxBucket > 0 && !state.compare) {
@@ -2019,10 +2105,10 @@ document.addEventListener("keydown", (e) => {
     }
   }
 });
-window.addEventListener("blur", () => { if (drawing) stopDrawing(); });
+window.addEventListener("blur", () => { if (drawing && !ring) stopDrawing(); });
 const mapEl = map.getContainer();
 mapEl.addEventListener("pointerdown", (e) => {
-  if (!drawing) return;
+  if (!drawing || ring) return;
   if (e.pointerType === "mouse" && e.button !== 0) return;
   e.preventDefault();
   drawPointerId = e.pointerId;
@@ -2090,10 +2176,12 @@ function countBox(bounds, refreshHist = true) {
   $("export-time-wrap").hidden = true;
   syncBoxActions();
   $("box-text").textContent = boxes.length === 0 ? "The box is outside the map."
-    : boxes.map((b) => `Box ${b.split(",").map((v) => Number(v).toFixed(4)).join(", ")}`).join(" + ");
+    : bounds.poly ? `Polygon of ${bounds.poly.split(",").length / 2} corners`
+    : boxes.map((b) => `Box ${b.slice(5).split(",").map((v) => Number(v).toFixed(4)).join(", ")}`).join(" + ");
   $("box-count").textContent = "…";
   $("box-ms").textContent = "";
   $("box-diff").hidden = true;
+  $("box-stats").hidden = true;
   if (refreshHist && state.time) loadBoxHistogram(boxes);
 
   const reqB = countBoxes(boxes, tq, ctrl.signal);
@@ -2124,10 +2212,10 @@ function countBox(bounds, refreshHist = true) {
       renderAreaComparison();
     })
     .catch((status) => {
-      if (status && status.name === "AbortError") return;
+      if (status && (status.name === "AbortError" || status.status === 409)) return; // 409: counted again in a moment
       if (ask === boxAsked) {
         lastBoxCount = null;
-        lastBoxWinKey = "";
+        lastBoxWinKey = null; // no count will come
         $("export").hidden = true;
         $("box-pin-a").hidden = true;
         $("box-copy").hidden = true;
@@ -2135,19 +2223,21 @@ function countBox(bounds, refreshHist = true) {
         $("box-stats").textContent = "";
         $("box-diff").hidden = true;
         syncBoxActions();
-        $("box-count").textContent = typeof status === "number" ? `error ${status}` : "unavailable";
+        $("box-count").textContent = status.status ? `error ${status.status}` : "unavailable";
+        if (bounds.poly && status.why) $("box-text").textContent = status.why; // the server says what is wrong with the polygon
         renderAreaComparison();
       }
     });
 }
 
-const MAX_EXPORT = 1000000;
-function exportHref(id, bbox, rows, tq) {
+const maxRows = (boxes) => (boxes[0] && boxes[0].startsWith("poly") ? 65536 : 1000000); // the server's limits
+// Without a version, and with the server's limit instead of the count: it gives the rows there are when it is clicked.
+function exportHref(id, boxes, tq) {
   const it = state.time && $("export-time").checked ? "&include_time=1" : "";
-  return `/api/datasets/${id}/export.csv?bbox=${bbox}&limit=${rows}${tq}${it}`;
+  return `/api/datasets/${id}/export.csv?${boxes[0]}&limit=${maxRows(boxes)}${tq}${it}`;
 }
 function exportLink(id, boxes, n, tq) {
-  const link = $("export"), copyBtn = $("box-copy"), rows = Math.min(n, MAX_EXPORT);
+  const link = $("export"), copyBtn = $("box-copy"), rows = Math.min(n, maxRows(boxes));
   lastExport = { id, boxes, n, tq };
   link.hidden = n === 0 || boxes.length !== 1;
   copyBtn.hidden = boxes.length !== 1;
@@ -2155,21 +2245,20 @@ function exportLink(id, boxes, n, tq) {
   syncBoxActions();
   if (boxes.length === 2) $("box-text").textContent += " · across the 180° line: draw one box on each side to export";
   if (boxes.length === 1) {
-    const apiPath = n > 0 ? exportHref(id, boxes[0], rows, tq) : `/api/datasets/${id}/count?bbox=${boxes[0]}${tq}`;
+    const apiPath = n > 0 ? exportHref(id, boxes, tq) : `/api/datasets/${id}/count?${boxes[0]}${tq}`;
     copyBtn.dataset.url = apiPath;
   }
   if (link.hidden) return;
-  link.href = exportHref(id, boxes[0], rows, tq);
+  link.href = exportHref(id, boxes, tq);
   const wTag = state.compare ? "B, " : "";
   link.textContent = n > rows ? `Export CSV (${wTag}the first ${format(rows)} of ${format(n)} points, in file order)`
     : `Export CSV (${wTag}${format(n)} row${n === 1 ? "" : "s"})`;
-  link.title = n > rows ? "At most 1,000,000 rows, in Morton Z-order: the box's north-west part comes first. Draw smaller boxes for the rest."
+  link.title = n > rows ? `At most ${format(rows)} rows, in Morton Z-order: the north-west part comes first. Draw smaller areas for the rest.`
     : "Streams chunked CSV in Morton Z-order (NW-first).";
 }
 $("export-time").addEventListener("change", () => {
   if (!lastExport || lastExport.boxes.length !== 1 || lastExport.n === 0) return;
-  const rows = Math.min(lastExport.n, MAX_EXPORT);
-  const href = exportHref(lastExport.id, lastExport.boxes[0], rows, lastExport.tq);
+  const href = exportHref(lastExport.id, lastExport.boxes, lastExport.tq);
   $("export").href = href;
   $("box-copy").dataset.url = href;
 });
@@ -2488,6 +2577,7 @@ function refreshMortonIfVisible(onlyKey = null) {
   if ([z, tx, ty].every(Number.isFinite)) inspectTileAt(z, tx, ty);
 }
 map.on("click", (e) => {
+  if (ring) { ringClick(e); return; }
   if (drawing || justDrewBox) return;
   if ($("show-rings").checked && ringMarkers.length > 0 && !$("show-borders").checked) {
     for (const item of ringMarkers) {
@@ -2517,7 +2607,7 @@ function updateStorageMeta(d) {
 }
 
 // Show a dataset: restore optional hash time/diff/contrast/box BEFORE emitting URL/counts so first fetches match.
-function show(dataset, view, hashTime = null, hashBox = null) {
+function show(dataset, view, hashTime = null, hashBox = null) { // hashBox: [w, s, e, n], or a polygon's "lon,lat,..."
   invalidateScrub();
   cancelBench();
   clearTimeout(hashTimer);
@@ -2560,8 +2650,9 @@ function show(dataset, view, hashTime = null, hashBox = null) {
   state.committedContrast = state.contrast;
   state.committedCompare = state.compare ? { ...state.compare } : null;
   state.committedQ = tileQueryString(map.getZoom(), state.committedWin, state.committedContrast, dataset, undefined, state.committedCompare);
-  if (hashBox) {
-    const b = L.latLngBounds([[hashBox[1], hashBox[0]], [hashBox[3], hashBox[2]]]);
+  if (typeof hashBox === "string") selectPoly(hashBox);
+  else if (hashBox) {
+    const turn = turnTo((hashBox[0] + hashBox[2]) / 2), b = L.latLngBounds([[hashBox[1], hashBox[0] + turn], [hashBox[3], hashBox[2] + turn]]);
     box = L.rectangle(b, { color: "#4fd1b5", weight: 1.5, fillOpacity: 0.09, interactive: false }).addTo(map);
     boxBounds = b;
   }
@@ -2571,7 +2662,7 @@ function show(dataset, view, hashTime = null, hashBox = null) {
   if (engineReady) refreshEngine();
 }
 
-// Parse `#id/z/lat/lon[?t0=S&t1=S[&t0b=S&t1b=S]][&contrast=1][&box=w,s,e,n]` safely.
+// Parse `#id/z/lat/lon[?t0=S&t1=S[&t0b=S&t1b=S]][&contrast=1][&box=w,s,e,n | &poly=lon,lat,...]` safely.
 function parseHash() {
   const raw = location.hash.slice(1);
   const qIdx = raw.indexOf("?");
@@ -2610,13 +2701,19 @@ function parseHash() {
         hashBox = parts;
       }
     }
+    // A polygon: plain numbers on the map. The server judges the rest, and its message is shown.
+    const ps = p.getAll("poly");
+    if (ps.length === 1 && !bs.length && /^(-?\d+(\.\d+)?,){5,}-?\d+(\.\d+)?$/.test(ps[0]) &&
+        ps[0].split(",").every((t, i, all) => all.length % 2 === 0 && Math.abs(t) <= (i % 2 ? MAX_LAT : 180))) {
+      hashBox = ps[0];
+    }
   }
   return { id, view, hashTime, hashBox };
 }
 
 function syncBaseLight() {
   const light = $("light-base").checked;
-  const el = base.getContainer();
+  const el = base && base.getContainer();
   if (el) el.classList.toggle("base-light", light);
   $("map").classList.toggle("heat-light", light);
 }
@@ -2625,6 +2722,7 @@ $("show-heat").addEventListener("change", (e) => {
   else { invalidateScrub(); map.removeLayer(heat); if (playing) onPlayFrameCommitted(false); }
 });
 $("show-base").addEventListener("change", (e) => {
+  if (!base) return;
   if (e.target.checked) { base.addTo(map); syncBaseLight(); }
   else map.removeLayer(base);
 });
@@ -2681,4 +2779,15 @@ function start(datasets) {
   refreshEngine();
 }
 fetch("/api/datasets").then((r) => (r.ok ? r.json() : Promise.reject(new Error(`the server answered ${r.status}`))))
-  .then(({ datasets }) => start(datasets), (error) => showError(`Can't load the dataset list: ${error.message}`));
+  .then(({ datasets, basemap: bm }) => {
+    // serve --basemap: absent means OpenStreetMap, null none at all. The credit is text, so Leaflet gets it escaped.
+    if (bm === null) $("show-base").parentElement.style.display = $("light-base").parentElement.style.display = "none";
+    else {
+      base = L.tileLayer(bm ? bm.url : "https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+        maxNativeZoom: 19, maxZoom: 24, className: "base-dark", zIndex: 1,
+        attribution: bm ? bm.credit.replace(/&/g, "&amp;").replace(/</g, "&lt;")
+          : '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+      }).addTo(map);
+    }
+    start(datasets);
+  }, (error) => showError(`Can't load the dataset list: ${error.message}`));

@@ -70,14 +70,15 @@ static void print_usage(void)
           "                           print point count, file size, bounds, start view and densest pixel per zoom\n"
           "  verify FILE.gpt|.gpt2|.gpsm\n"
           "                           verify every checksum, block, pyramid tile, time index, and manifest\n"
-          "  count FILE.gpt|.gpt2|.gpsm (Z X Y | --bbox W,S,E,N) [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain]\n"
-          "                           print the number of points in map tile Z/X/Y or bounding box\n"
+          "  count FILE.gpt|.gpt2|.gpsm (Z X Y | --bbox W,S,E,N | --poly LON,LAT,...) [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain]\n"
+          "                           print the number of points in a tile, bounding box or polygon\n"
           "  render FILE.gpt|.gpt2|.gpsm Z X Y [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain] -o OUT.png\n"
           "                           draw map tile Z/X/Y as a 256 x 256 heat-map PNG\n"
           "  bench FILE.gpt|.gpt2 [--t0 SEC --t1 SEC] [--cache-mib 64]\n"
           "                           time drawing tiles at each zoom: render only, no HTTP (p50/p99 in ms)\n"
           "  serve [--host 127.0.0.1] [--port 8080] [--timeout 10] [--cache-mib 64] [--access-log]\n"
-          "        [--cors ORIGIN] [--allow-host HOST] [--allow-frame-origin ORIGIN] [--public-cache] FILE.gpt|.gpt2|.gpsm...\n"
+          "        [--cors ORIGIN] [--allow-host HOST] [--allow-frame-origin ORIGIN] [--public-cache]\n"
+          "        [--basemap URL|none] [--basemap-credit TEXT] FILE.gpt|.gpt2|.gpsm...\n"
           "                           serve the datasets' tiles and info over HTTP (--port 0: any free port)\n"
           "\n"
           "Run 'gpstiles <command> --help' for command options.\n",
@@ -1557,16 +1558,17 @@ static int parse_repeat(const char *command, const char *value, unsigned *out)
 }
 
 #define COUNT_USAGE \
-    "usage: gpstiles count FILE.gpt|.gpt2|.gpsm (Z X Y | --bbox W,S,E,N) [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain]"
+    "usage: gpstiles count FILE.gpt|.gpt2|.gpsm (Z X Y | --bbox W,S,E,N | --poly LON,LAT,...) [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain]"
 
-/* gpstiles count FILE.gpt|.gpt2 (Z X Y | --bbox W,S,E,N) ...: prints the number of points in one tile or box. */
+/* gpstiles count: prints the number of points in one tile, box or polygon. */
 static int cmd_count(int argc, char **argv)
 {
     char *args[4];
     int n = 0, has_t0 = 0, has_t1 = 0, has_bbox = 0, has_cache = 0, has_repeat = 0, explain = 0;
     int64_t t0 = 0, t1 = 0;
     unsigned cache_mib = BLKCACHE_DEFAULT_MIB, repeat = 1u;
-    const char *bbox_str = NULL;
+    const char *poly_text = NULL, *why = NULL;
+    struct area_polygon poly;
     struct area_box box;
     memset(&box, 0, sizeof box);
 
@@ -1583,14 +1585,17 @@ static int cmd_count(int argc, char **argv)
                                     "want a whole signed integer (Unix seconds)");
             has_t1 = 1;
             i++;
-        } else if (strcmp(argv[i], "--bbox") == 0 && !has_bbox) {
+        } else if (strcmp(argv[i], "--bbox") == 0 && !has_bbox && poly_text == NULL) {
             if (i + 1 >= argc)
                 return bad_argument("count", "--bbox", argv[i], COUNT_USAGE);
-            bbox_str = argv[++i];
-            const char *why = NULL;
+            const char *bbox_str = argv[++i];
             if (area_parse_bbox(bbox_str, &box, &why) != 0)
                 return bad_argument("count", "--bbox", bbox_str, why);
             has_bbox = 1;
+        } else if (strcmp(argv[i], "--poly") == 0 && !has_bbox && poly_text == NULL) {
+            if (i + 1 >= argc)
+                return bad_argument("count", "--poly", argv[i], COUNT_USAGE);
+            poly_text = argv[++i];
         } else if (strcmp(argv[i], "--cache-mib") == 0 && !has_cache) {
             if (i + 1 >= argc)
                 return bad_argument("count", "--cache-mib", argv[i], COUNT_USAGE);
@@ -1613,17 +1618,14 @@ static int cmd_count(int argc, char **argv)
             return bad_argument("count", "argument", argv[i], COUNT_USAGE);
         }
     }
-    if (has_bbox) {
-        if (n < 1) {
-            fputs("gpstiles count: missing arguments (" COUNT_USAGE ")\n", stderr);
-            return 2;
-        }
-        if (n > 1)
-            return bad_argument("count", "argument", args[1], "cannot combine --bbox with Z X Y");
-    } else if (n < 4) {
+    int has_area = has_bbox || poly_text != NULL;
+    if (n < (has_area ? 1 : 4)) {
         fputs("gpstiles count: missing arguments (" COUNT_USAGE ")\n", stderr);
         return 2;
     }
+    if (has_area && n > 1)
+        return bad_argument("count", "argument", args[1],
+                            has_bbox ? "cannot combine --bbox with Z X Y" : "cannot combine --poly with Z X Y");
     if (has_t0 != has_t1) {
         fputs("gpstiles count: --t0 and --t1 must both be given\n", stderr);
         return 2;
@@ -1632,10 +1634,18 @@ static int cmd_count(int argc, char **argv)
         fputs("gpstiles count: --t0 must be <= --t1\n", stderr);
         return 2;
     }
+    if (poly_text != NULL) {
+        enum area_status st = area_parse_poly_msg(poly_text, &poly, &why);
+        if (st == AREA_LIMIT)
+            return file_error("count", args[0], why);
+        if (st != AREA_OK)
+            return bad_argument("count", "--poly", poly_text, why);
+    }
     unsigned zoom = 0;
     uint32_t x = 0, y = 0;
-    if (!has_bbox && parse_tile("count", args + 1, &zoom, &x, &y) != 0)
+    if (!has_area && parse_tile("count", args + 1, &zoom, &x, &y) != 0)
         return 2;
+    struct area_poly_request req = {.has_time = has_t0, .t0 = t0, .t1 = t1};
     struct blkcache *cache = NULL;
     if (cache_mib > 0u) {
         cache = blkcache_new(cache_mib);
@@ -1655,8 +1665,15 @@ static int cmd_count(int argc, char **argv)
         }
         for (unsigned rep = 0; rep < repeat; rep++) {
             tilefile_explain_reset();
-            if (has_bbox) {
-                int arc = manifest_area_count(m, &box, has_t0, t0, t1, &pts);
+            if (has_area) {
+                int arc;
+                if (poly_text != NULL) {
+                    struct manifest_poly_result result;
+                    arc = manifest_poly_query_limits(m, &poly, &req, NULL, &result, &why);
+                    pts = result.total;
+                } else {
+                    arc = manifest_area_count(m, &box, has_t0, t0, t1, &pts);
+                }
                 rc = arc == AREA_OK ? 0 : arc == AREA_NO_MEMORY ? -2 : -1;
             } else {
                 rc = manifest_count_tile_time(m, zoom, x, y, has_t0, t0, t1, &pts);
@@ -1683,9 +1700,16 @@ static int cmd_count(int argc, char **argv)
             tilefile_set_cache(&tf, cache);
         for (unsigned rep = 0; rep < repeat; rep++) {
             tilefile_explain_reset();
-            if (has_bbox) {
-                int arc = has_t0 ? area_count_checked_time(&tf, &box, t0, t1, &pts, NULL)
+            if (has_area) {
+                int arc;
+                if (poly_text != NULL) {
+                    struct area_poly_result result;
+                    arc = area_poly_query_limits(&tf, &poly, &req, NULL, &result, &why);
+                    pts = result.total;
+                } else {
+                    arc = has_t0 ? area_count_checked_time(&tf, &box, t0, t1, &pts, NULL)
                                  : area_count_checked(&tf, &box, &pts, NULL);
+                }
                 rc = arc == AREA_OK ? 0 : arc == AREA_NO_MEMORY ? -2 : -1;
             } else if (has_t0) {
                 rc = tilefile_count_tile_time(&tf, zoom, x, y, t0, t1, &pts);
@@ -1701,6 +1725,8 @@ static int cmd_count(int argc, char **argv)
         tilefile_close(&tf);
         blkcache_free(cache);
     }
+    if (rc != 0 && why != NULL)
+        return file_error("count", args[0], why);
     if (rc != 0)
         return rc == -2 ? file_error("count", args[0], "out of memory")
                         : file_error("count", args[0], "broken .gpt: checksum mismatch or read error");
@@ -2218,11 +2244,52 @@ static int cmd_merge(int argc, char **argv)
 }
 
 #define SERVE_USAGE \
-    "usage: gpstiles serve [--host 127.0.0.1] [--port 8080] [--timeout 10] [--cache-mib 64] [--access-log] [--cors ORIGIN] [--allow-host HOST] [--allow-frame-origin ORIGIN] [--public-cache] FILE.gpt|.gpt2|.gpsm..."
+    "usage: gpstiles serve [--host 127.0.0.1] [--port 8080] [--timeout 10] [--cache-mib 64] [--access-log] [--cors ORIGIN] [--allow-host HOST] [--allow-frame-origin ORIGIN] [--public-cache] [--basemap URL|none] [--basemap-credit TEXT] FILE.gpt|.gpt2|.gpsm..."
 
 static int serve_error(const char *what, const char *arg, const char *want)
 {
     return bad_argument("serve", what, arg, want);
+}
+
+/* Why `url` can't be the value of --basemap, or NULL. Its origin goes into the page's Content-Security-Policy
+ * header and the URL into JSON and Leaflet, so nothing in it may end a header, a directive or a string. */
+static const char *basemap_problem(char *url)
+{
+    const char *want = "want none or http(s)://HOST[:PORT]/PATH, {z} {x} {y} once each, one host (no {s}), no #";
+    if (strcmp(url, "none") == 0)
+        return NULL;
+    size_t braces = 0u;
+    for (const char *p = url; *p != '\0'; p++) {
+        if ((unsigned char)*p - 0x21u > 0x5du)
+            return want;
+        braces += *p == '{';
+    }
+    char *scheme_end = strstr(url, "://"), *path = scheme_end != NULL ? strchr(scheme_end + 3, '/') : NULL;
+    if (strlen(url) > 512u || braces != 3u || strpbrk(url, "\"'<>;,\\#") != NULL || strstr(url, "{z}") == NULL ||
+        strstr(url, "{x}") == NULL || strstr(url, "{y}") == NULL || path == NULL)
+        return want;
+    *path = '\0'; /* the origin alone, for a moment */
+    int ok = server_valid_frame_origin(url);
+    *path = '/';
+    return ok ? NULL : want;
+}
+
+/* 1 if `s` is 1 to 200 bytes of UTF-8 without control characters. */
+static int valid_credit(const char *s)
+{
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p != '\0') {
+        unsigned c = *p++, next = *p, need = c >= 0xf0u ? 3u : c >= 0xe0u ? 2u : c >= 0xc2u ? 1u : 0u;
+        /* C0 controls and DEL, stray or overlong bytes, C1 controls, surrogates, beyond U+10FFFF */
+        if (c < 0x20u || c == 0x7fu || (c >= 0x80u && need == 0u) || c > 0xf4u ||
+            ((c == 0xc2u || c == 0xe0u) && next < 0xa0u) || (c == 0xedu && next >= 0xa0u) ||
+            (c == 0xf0u && next < 0x90u) || (c == 0xf4u && next >= 0x90u))
+            return 0;
+        for (; need > 0u; need--, p++)
+            if ((*p & 0xc0u) != 0x80u)
+                return 0;
+    }
+    return p != (const unsigned char *)s && p - (const unsigned char *)s <= 200;
 }
 
 static int valid_cors_origin(const char *s)
@@ -2261,7 +2328,8 @@ static int cmd_serve(int argc, char **argv)
     unsigned cache_mib = BLKCACHE_DEFAULT_MIB;
     int access_log = 0, public_cache = 0;
     const char *cors_origin = NULL;
-    const char *frame_origin = NULL;
+    const char *frame_origin = NULL, *credit = NULL;
+    char *basemap = NULL;
     const char *allow_hosts[SERVER_MAX_ALLOW_HOSTS];
     size_t allow_host_count = 0u;
     int i = 1;
@@ -2309,10 +2377,20 @@ static int cmd_serve(int argc, char **argv)
                 return serve_error("--allow-frame-origin", value,
                                    "want an http(s)://host[:port] origin (DNS or IPv4, no path/query/whitespace)");
             frame_origin = value;
+        } else if (strcmp(option, "--basemap") == 0) {
+            basemap = argv[i];
+        } else if (strcmp(option, "--basemap-credit") == 0) {
+            credit = value;
         } else {
             return serve_error("argument", option, SERVE_USAGE);
         }
     }
+    const char *why = basemap != NULL ? basemap_problem(basemap) : NULL;
+    if (why != NULL)
+        return serve_error("--basemap", basemap, why);
+    /* A URL starts with h; the only other value is none. */
+    if (credit != NULL && (basemap == NULL || *basemap == 'n' || !valid_credit(credit)))
+        return serve_error("--basemap-credit", credit, "want 1-200 bytes of UTF-8, no controls, and --basemap URL");
     int count = argc - i;
     if (count == 0) {
         fputs("gpstiles serve: missing arguments (" SERVE_USAGE ")\n", stderr);
@@ -2409,6 +2487,8 @@ static int cmd_serve(int argc, char **argv)
         .allow_host_count = allow_host_count,
         .public_cache = public_cache,
         .frame_origin = frame_origin,
+        .basemap = basemap,
+        .basemap_credit = credit,
     };
     int rc = server_run_opts(host, (unsigned)port, (unsigned)timeout, datasets, (size_t)count, &sopts);
     for (int d = 0; d < count; d++) {
@@ -2815,7 +2895,7 @@ static int run(int argc, char **argv)
          "\nStream-verify sort order, header stats, CRC-32 checksums, pyramid tiles, wavelet time index, and manifests.\n"},
         {"count", cmd_count,
          COUNT_USAGE "\n"
-         "\nCount points inside tile Z X Y or bounding box --bbox W,S,E,N, optionally filtered by --t0/--t1.\n"},
+         "\nCount points in a tile, bounding box or polygon (edges included), optionally filtered by --t0/--t1.\n"},
         {"render", cmd_render,
          RENDER_USAGE "\n"
          "\nRender tile Z X Y as a 256x256 heat-map PNG to -o OUT.png.\n"},
@@ -2834,7 +2914,10 @@ static int run(int argc, char **argv)
          "  --cors ORIGIN              send Access-Control-Allow-Origin: ORIGIN and answer OPTIONS preflight\n"
          "  --allow-host HOST          allow extra HTTP Host header hostname (repeatable, up to 16)\n"
          "  --allow-frame-origin ORIG  allow embedding map UI inside an iframe from ORIG\n"
-         "  --public-cache             send Cache-Control: public instead of private on versioned (?v=) tiles\n"},
+         "  --public-cache             send Cache-Control: public instead of private on versioned (?v=) tiles\n"
+         "  --basemap URL|none         the map's background from your tile server, https://HOST/{z}/{x}/{y}.png,\n"
+         "                             or none: the page then asks no other host for anything\n"
+         "  --basemap-credit TEXT      what the map names as the source of --basemap URL (default: its host)\n"},
     };
     if (strcmp(argv[1], "help") == 0 || is_help_flag(argv[1])) {
         if (strcmp(argv[1], "help") == 0 && argc == 3) {

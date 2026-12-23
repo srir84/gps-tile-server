@@ -11,6 +11,7 @@ import re
 import struct
 import subprocess
 import tempfile
+import time
 import urllib.parse
 import urllib.request
 
@@ -84,7 +85,7 @@ class LiveServer:
         self.url = None
 
     def __enter__(self):
-        self.err_file = tempfile.TemporaryFile(mode="w+b")
+        self.err_file = tempfile.NamedTemporaryFile()
         self.proc = subprocess.Popen(
             [BIN, "serve", "--port", "0", *self.extra_args, *self.files],
             stdout=subprocess.PIPE,
@@ -97,9 +98,9 @@ class LiveServer:
         return self
 
     def stderr(self):
-        self.err_file.flush()
-        self.err_file.seek(0)
-        return self.err_file.read().decode("utf-8", errors="replace")
+        # Opened anew: with the server's own descriptor, seek(0) would send its next lines to the start of the file.
+        with open(self.err_file.name, "rb") as f:
+            return f.read().decode("utf-8", errors="replace")
 
     def __exit__(self, *exc):
         if self.proc is not None:
@@ -314,7 +315,9 @@ def test_step25_serve_cold_cache_bitflip_returns_500():
                 data = json.loads(r.read())
                 assert data["count"] > 0
 
-            err_log = srv.stderr()
+            deadline = time.monotonic() + 10
+            while not ('detail="wm:' in (err_log := srv.stderr()) and 'detail="gpt2:' in err_log) and time.monotonic() < deadline:
+                time.sleep(0.02)  # another thread writes the log, after the answer
             assert "status=500" in err_log, err_log
             assert 'detail="wm:' in err_log, f"missing WM error detail in log: {err_log}"
             assert 'detail="gpt2:' in err_log, f"missing GPT2 error detail in log: {err_log}"
