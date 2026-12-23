@@ -126,6 +126,8 @@ Left for the developer to decide: none.
 
 The code was restored exactly afterwards: yes (scratch copies only).
 
+**Found after the commit:** CI's browser job stopped, because the README's link to `server_run()` led to a line 25 lines too far down. The link is right again, and `tests/e2e/test_docs.py` now checks all 203 links in the documents with every `make check`.
+
 ## Validate it yourself
 
 | Do this | Expected | Actual (agent's run) |
