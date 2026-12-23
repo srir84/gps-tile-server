@@ -24,18 +24,16 @@ enum { WORKERS = 4, ROUNDS = 1000, ROWS = 100, SECONDS = 100 };
 #if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || defined(__SANITIZE_ADDRESS__) ||                      \
     defined(__SANITIZE_THREAD__)
 #define SANITIZED 1
+size_t __sanitizer_get_current_allocated_bytes(void); // GCC doesn't come with the header that declares it
 #else
 #define SANITIZED 0
 #endif
 #if __has_feature(address_sanitizer) || defined(__SANITIZE_ADDRESS__)
-#define ADDRESS_SANITIZED 1
 // Keep freed blocks poisoned, but let the quarantine fill before round 100.
 const char *__asan_default_options(void)
 {
     return "quarantine_size_mb=4:thread_local_quarantine_size_kb=64";
 }
-#else
-#define ADDRESS_SANITIZED 0
 #endif
 #define REQUIRE(expr)                                                                                                            \
     do {                                                                                                                         \
@@ -227,6 +225,16 @@ static uint64_t resident(void)
 #endif
 }
 
+// The bytes that the program itself holds, without the sanitizer's records.
+static uint64_t allocated(void)
+{
+#if SANITIZED
+    return __sanitizer_get_current_allocated_bytes();
+#else
+    return 0; // there resident() is exact enough
+#endif
+}
+
 static void fixture(char *path, size_t size, const char *folder)
 {
     int len = snprintf(path, size, "%s/tiny.txt", folder);
@@ -259,19 +267,20 @@ int main(int argc, char **argv)
     }
     size_t keys = available_keys();
     unsigned fds = descriptors();
-    uint64_t baseline = 0, end = 0;
+    uint64_t baseline = 0, end = 0, held = 0, held_at_end = 0;
     for (round_no = 1; round_no <= ROUNDS; round_no++) {
         cycle(argv[1], path, keys, fds);
         if (round_no == 100 || round_no == ROUNDS) {
             size_t free_keys = available_keys();
             unsigned open_fds = descriptors();
-            uint64_t rss = resident();
-            printf("%u rounds  %u fds  %zu available keys  %" PRIu64 " resident bytes\n", round_no, open_fds, free_keys, rss);
+            uint64_t rss = resident(), heap = allocated();
+            printf("%u rounds  %u fds  %zu available keys  %" PRIu64 " resident bytes  %" PRIu64 " allocated\n", round_no, open_fds,
+                   free_keys, rss, heap);
             REQUIRE(fds == open_fds && free_keys == keys);
             if (round_no == 100)
-                baseline = rss;
+                baseline = rss, held = heap;
             else
-                end = rss;
+                end = rss, held_at_end = heap;
         }
     }
     pthread_mutex_lock(&lock);
@@ -280,10 +289,13 @@ int main(int argc, char **argv)
     pthread_mutex_unlock(&lock);
     for (unsigned i = 0; i < WORKERS; i++)
         REQUIRE(!pthread_join(threads[i], NULL));
-    // Allow some allocator and loader high-water variation. TSan has metadata
-    // of its own. ASan keeps a record of every load, and freed memory: up to
-    // 200 KB a round with GCC. There its leak check at the end does the work.
-    const uint64_t allowance = (ADDRESS_SANITIZED ? 512 : SANITIZED ? 32 : 2) * UINT64_C(1048576);
+    // Allow some allocator and loader high-water variation. The sanitizers keep
+    // records of every load and every address: up to 200 KB a round (ASan with
+    // GCC), 70 KB (TSan on macOS 15, which loads the library at a new address
+    // each time). There the bytes that the program holds do the work: 72 more
+    // a round are too many.
+    const uint64_t allowance = (SANITIZED ? 512 : 2) * UINT64_C(1048576);
     REQUIRE(end <= baseline + allowance);
+    REQUIRE(held_at_end <= held + 65536);
     return 0;
 }
