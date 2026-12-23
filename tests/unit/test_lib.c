@@ -1342,7 +1342,8 @@ static void lib_streams_rows_to_arrow(void)
         for (; s.get_next(&s, &batch) == 0 && batch.release != NULL; n += (uint32_t)batch.length) {
             const uint32_t left = N - n;
             CHECK(batch_is_right(&batch, columns, &w, n, left < full ? left : full));
-            CHECK(memory_of(batch.private_data) < (size_t)batch.length * row_bytes + 20000u); /* a page of 16 KiB, and the structs */
+            const size_t needed = (size_t)batch.length * row_bytes;
+            CHECK(memory_of(batch.private_data) < needed + needed / 4u + 40000u); /* macOS 15 rounds up to 32 KiB; and the structs */
             batch.release(&batch);
             CHECK(batch.release == NULL);
         }
