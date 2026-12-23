@@ -80,8 +80,8 @@ print(f"  ok  limit=1000 → 1,000 rows, the first 1,000 of the full export")
 
 # The page: a box drawn with the mouse near the airport at zoom 14, its Export link clicked.
 near = sorted(c for c in codes if c >> 46 == prefix)
-LOADED = """(() => { const t = [...document.querySelectorAll("#map .heat-tile img")];
-  return t.length > 0 && t.every((i) => i.complete && i.naturalWidth === 256); })()"""
+LOADED = """(() => { const t = [...document.querySelectorAll("#map .heat-tile")];
+  return t.length > 0 && t.every((i) => i.look); })()"""
 with tempfile.TemporaryDirectory() as downloads, browser.Browser(1400, 860) as chrome:
     chrome.save_downloads_in(downloads)
     chrome.open(f"{url}/#tdrive/14/40.0650/116.6000")

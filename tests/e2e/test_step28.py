@@ -635,8 +635,8 @@ def test_chrome_sparkline_brush_play_contrast_abort_and_url_hash():
                 neg_rows.append((116.32 + (k % 20) * 0.003, 39.89 + (b * 0.005), neg_epoch + b * step))
         neg_f = build_from_rows(tmp, "u-neg", neg_rows, timed=True, step=step)
 
-        loaded = """(() => { const t = [...document.querySelectorAll("#map .heat-tile img")];
-          return t.length > 0 && t.every((i) => i.complete && i.naturalWidth === 256); })()"""
+        loaded = """(() => { const t = [...document.querySelectorAll("#map .heat-tile")];
+          return t.length > 0 && t.every((i) => i.look); })()"""
 
         with Server(plain_f, timed_f, neg_f) as srv, browser.Browser(1200, 800) as chrome:
             # 1. Untimed v1 .gpt: #time-section hidden, bare 4-part hash (no ?t0 or contrast).
@@ -694,8 +694,8 @@ def test_chrome_sparkline_brush_play_contrast_abort_and_url_hash():
                     setTimeout(() => window.__origFetchPause(url, opts).then(res, rej), 35);
                 });
             })()""")
-            chrome.wait("document.getElementById('time-from').value === '0' && document.getElementById('time-to').value === '2'")
-            chrome.click("#time-play")
+            chrome.wait("document.getElementById('time-from').value === '0' && document.getElementById('time-to').value === '2' && upToDate()")
+            chrome.click("#time-play")  # from now on the controls show the time of the picture
             chrome.wait("Number(document.getElementById('time-to').value) >= 4")
             chrome.click("#time-play")
             chrome.wait("document.getElementById('time-play').textContent === 'Play'")
@@ -705,7 +705,7 @@ def test_chrome_sparkline_brush_play_contrast_abort_and_url_hash():
             assert int(chrome.js("document.getElementById('time-to').value")) == paused_to
             chrome.js("window.fetch = window.__origFetchPause; delete window.__origFetchPause;")
 
-            # 6. Opt-in "Scale to window" (#time-contrast): updates tile ?max=N, #legend-max, and &contrast=1.
+            # 6. Opt-in "Scale to window" (#time-contrast): other colors, #legend-max and &contrast=1, and no request at all.
             #    Ensure window is narrow (buckets 2..4 -> width 3 of 16) so scaled max < raw max!
             chrome.js("""(() => {
                 const a = document.getElementById('time-from'), b = document.getElementById('time-to');
@@ -713,16 +713,17 @@ def test_chrome_sparkline_brush_play_contrast_abort_and_url_hash():
                 b.value = '4'; b.dispatchEvent(new Event('change', {bubbles: true}));
             })()""")
             chrome.wait(f"document.getElementById('in-view').textContent === '{sum(bucket_counts[2:5]):,}'")
-            raw_leg = chrome.js("document.getElementById('legend-max').textContent")
+            most = next(d for d in json.loads(srv.get("/api/datasets")[2])["datasets"] if d["id"] == "u-timed")["max_pixel"][chrome.js("map.getZoom()")]
+            scaled_val = round(most * 3 / 16)
+            assert chrome.js("document.getElementById('legend-max').textContent") == f"{most:,}" and scaled_val < most, (most, scaled_val)
+            before = chrome.js("performance.getEntriesByType('resource').filter((e) => e.name.includes('/tiles/u-timed/')).length")
+            looks = "[...new Set([...document.querySelectorAll('#map .heat-tile')].map((t) => t.look))]"
+            chrome.wait(f"{looks}.length === 1 && {looks}[0].startsWith('{most} ')")
             chrome.click("#time-contrast")
             chrome.wait("document.getElementById('time-contrast').checked && location.hash.includes('contrast=1')")
-            chrome.wait("[...document.querySelectorAll('#map .heat-tile')].every((t) => (t.dataset.q || '').includes('max='))")
-            scaled_q = chrome.js("document.querySelector('#map .heat-tile').dataset.q")
-            m_max = re.search(r"max=(\d+)", scaled_q)
-            assert m_max, scaled_q
-            scaled_val = int(m_max.group(1))
+            chrome.wait(f"{looks}.length === 1 && {looks}[0].startsWith('{scaled_val} ')")
             assert chrome.js("document.getElementById('legend-max').textContent") == f"{scaled_val:,}"
-            assert chrome.js("document.getElementById('legend-max').textContent") != raw_leg
+            assert chrome.js("performance.getEntriesByType('resource').filter((e) => e.name.includes('/tiles/u-timed/')).length") == before
 
             # 7. Exact reload / shared URL hash restore (dataset, zoom, center, from/to, contrast, legend, tile query).
             saved_url = chrome.js("location.href")
@@ -741,7 +742,7 @@ def test_chrome_sparkline_brush_play_contrast_abort_and_url_hash():
                 .filter((u) => u.pathname.startsWith('/tiles/u-timed/'))
                 .map((u) => u.search)""")
             assert first_tile_qs and all(
-                f"t0={epoch + 2 * step}" in q and f"t1={epoch + 4 * step}" in q and f"max={scaled_val}" in q
+                f"t0={epoch + 2 * step}" in q and f"t1={epoch + 4 * step}" in q
                 for q in first_tile_qs
             ), first_tile_qs
 
@@ -793,7 +794,8 @@ def test_chrome_sparkline_brush_play_contrast_abort_and_url_hash():
             chrome.wait(loaded)
 
             # 9. AbortController proof: hold first /count, change time window -> first signal MUST abort,
-            #    and stale count MUST NEVER overwrite the newer count!
+            #    and stale count MUST NEVER overwrite the newer count! Without heat tiles, for they know the count themselves.
+            chrome.click("#show-heat")
             chrome.js("""(() => {
                 const realFetch = window.fetch.bind(window);
                 window.__heldSignal = null;
@@ -832,6 +834,8 @@ def test_chrome_sparkline_brush_play_contrast_abort_and_url_hash():
             chrome.js("window.__releaseHeld && window.__releaseHeld()")
             time.sleep(0.1)
             assert chrome.js("document.getElementById('in-view').textContent") == "45"
+            chrome.click("#show-heat")
+            chrome.wait(loaded)
 
             # 10. Wrapped world copy deduplication at z=1 (multiple DOM tiles for same z/x/y swapped cleanly)
             #     AND stale-v recovery (no-cache response triggers /api/datasets refresh to rotated v).
@@ -858,13 +862,12 @@ def test_chrome_sparkline_brush_play_contrast_abort_and_url_hash():
             assert wrap_res["domTiles"] > wrap_res["uniqueUrls"] and wrap_res["fetched"] == wrap_res["uniqueUrls"], wrap_res
             assert wrap_res["qsSize"] == 1, wrap_res
 
-            # Stale-v refresh: serve one tile response with Cache-Control: private, no-cache and advertise a new v
-            # on /api/datasets -> UI auto-updates and next tile query carries the rotated v! This pretended server has the
-            # new version from then on, so it also answers counts and histograms that ask for it (snapshot=).
+            # Stale-v refresh: the tiles' X-Snapshot says a new v, and so does /api/datasets -> UI auto-updates and the next tile
+            # query carries the rotated v! This pretended server has the new version from then on, so it also answers counts
+            # and histograms that ask for it (snapshot=).
             new_v = "a" * 32
             stale_res = chrome.js(f"""(async () => {{
                 const realFetch = window.fetch.bind(window);
-                let spoofed = false;
                 window.__askedForNew = 0;
                 window.fetch = async (url, opts) => {{
                     let u = String(url);
@@ -879,15 +882,10 @@ def test_chrome_sparkline_brush_play_contrast_abort_and_url_hash():
                         return new Response(JSON.stringify(doc), {{status: 200, headers: {{'Content-Type': 'application/json'}}}});
                     }}
                     const r = await realFetch(u, opts);
-                    if (!spoofed && u.includes('/tiles/u-timed/')) {{
-                        spoofed = true;
-                        const blob = await r.blob();
-                        return new Response(blob, {{status: 200, headers: {{
-                            'Content-Type': 'image/png', 'Cache-Control': 'private, no-cache',
-                            'X-Points': r.headers.get('X-Points') || '0'
-                        }}}});
-                    }}
-                    return r;
+                    if (!r.headers.get('X-Snapshot')) return r;
+                    const headers = new Headers(r.headers);
+                    headers.set('X-Snapshot', '{new_v}');
+                    return new Response(await r.blob(), {{status: r.status, headers}});
                 }};
                 const fromEl = document.getElementById('time-from');
                 fromEl.value = '4';
@@ -901,7 +899,7 @@ def test_chrome_sparkline_brush_play_contrast_abort_and_url_hash():
                 return document.querySelector('#map .heat-tile')?.dataset.q || '';
             }})()""")
             assert f"v={new_v}" in stale_res, stale_res
-            chrome.wait("window.__askedForNew >= 2")  # the count and the histogram ask for the new version too
+            chrome.wait("window.__askedForNew >= 1")  # the histogram asks for the new version too; the tiles know the count themselves
 
             assert chrome.problems() == {}, chrome.problems()
 
@@ -945,9 +943,8 @@ def test_chrome_60fps_double_buffered_scrub_zero_blank_and_no_leaks():
 
         loaded = """(() => { const tiles = [...document.querySelectorAll("#map .heat-tile")];
           return tiles.length === 12 && tiles.every((t) => {
-            const i = t.querySelector("img"), cs = getComputedStyle(t);
-            return t.classList.contains("leaflet-tile-loaded") && cs.visibility !== "hidden" && Number(cs.opacity) >= 0.99 &&
-              i && i.complete && i.naturalWidth === 256;
+            const cs = getComputedStyle(t);
+            return t.classList.contains("leaflet-tile-loaded") && cs.visibility !== "hidden" && Number(cs.opacity) >= 0.99 && t.look;
           }); })()"""
 
         with Server(ds_f) as srv, browser.Browser(1024, 768) as chrome:
@@ -995,10 +992,9 @@ def test_chrome_60fps_double_buffered_scrub_zero_blank_and_no_leaks():
                     if (tiles.length !== 12) blankFrames++;
                     const qs = new Set();
                     for (const t of tiles) {
-                        const img = t.querySelector('img');
                         const cs = getComputedStyle(t);
                         if (!t.classList.contains('leaflet-tile-loaded') || cs.visibility === 'hidden' || Number(cs.opacity) < 0.9 ||
-                            !img || !img.complete || img.naturalWidth !== 256) blankFrames++;
+                            !t.look) blankFrames++;
                         qs.add(t.dataset.q || '');
                     }
                     if (qs.size > 1) mixedFrames++;
@@ -1037,7 +1033,8 @@ def test_chrome_60fps_double_buffered_scrub_zero_blank_and_no_leaks():
                 fromEl.dispatchEvent(new Event('input', {bubbles: true}));
                 toEl.value = '10';
                 toEl.dispatchEvent(new Event('change', {bubbles: true}));
-                const primed = await waitFrame();
+                let primed = await waitFrame(); // maybe one for the first of the two changes comes before it
+                while (primed.t1 - primed.t0 !== 10 * 60) primed = await waitFrame();
                 const primedSpan = primed.t1 - primed.t0;
                 const playCommits = [];
                 let lastPlayAt = performance.now();
@@ -1111,7 +1108,7 @@ def test_chrome_60fps_double_buffered_scrub_zero_blank_and_no_leaks():
             assert stats["mixedFrames"] == 0, stats
             assert stats["tileRemovals"] == 0, stats
             assert stats["rafSamples"] >= 10, stats
-            assert stats["blobCreated"] >= 60 * 12 and stats["blobCreated"] == stats["blobRevoked"], stats
+            assert stats["blobCreated"] == stats["blobRevoked"] == 0, stats  # tiles are painted from numbers: no image, no address of one
             # history.replaceState is throttled at >= 200 ms (5 Hz): bound by actual elapsed wall time, never unthrottled 60/120.
             scrub_replace_cap = max(10, int(math.ceil(stats["scrubWallMs"] / 200.0)) + 2)
             total_replace_cap = max(14, int(math.ceil(stats["totalWallMs"] / 200.0)) + 4)
@@ -1129,13 +1126,13 @@ def test_chrome_60fps_double_buffered_scrub_zero_blank_and_no_leaks():
                 # Shared CI VMs run --disable-gpu software Chrome on 4 vCPUs; keep a strict stall ceiling.
                 assert stats["readyP95"] <= 60.0 and stats["commitP95"] <= 75.0 and stats["playP95"] <= 75.0, stats
 
-            # Failed single tile resilience (including initial hidden-tile recovery checking leaflet-tile-loaded & visibility!):
+            # Failed single tile resilience, also of one that Leaflet hides because it never came (test_paint.py has more of that):
             assert chrome.problems() == {}, chrome.problems()
             resilience = chrome.js("""(async () => {
                 const realFetch = window.fetch.bind(window);
                 let tripped = false;
                 window.fetch = (url, opts) => {
-                    if (!tripped && String(url).includes('/tiles/scrub12/12/3370/1552.png')) {
+                    if (!tripped && String(url).includes('/tiles/scrub12/12/3370/1552.counts')) {
                         tripped = true;
                         return Promise.resolve(new Response('boom', {status: 500}));
                     }
@@ -1150,10 +1147,9 @@ def test_chrome_60fps_double_buffered_scrub_zero_blank_and_no_leaks():
                 fromEl.value = '65'; toEl.value = '75';
                 fromEl.dispatchEvent(new Event('input', {bubbles: true}));
                 await new Promise((r) => setTimeout(r, 150));
-                const imgsOkDuringErr = [...document.querySelectorAll('#map .heat-tile img')]
-                    .every((i) => i.complete && i.naturalWidth === 256);
+                const paintedDuringErr = [...document.querySelectorAll('#map .heat-tile')].every((t) => t.look);
                 const errShown = document.getElementById('error').style.display === 'block';
-                // Restore fetch and scrub again -> recovers cleanly AND restores leaflet-tile-loaded + visible!
+                // Restore fetch and scrub again -> recovers cleanly and is visible!
                 window.fetch = realFetch;
                 const p = new Promise((res) => window.addEventListener('gpstiles:frame', (e) => res(e.detail), {once: true}));
                 fromEl.value = '66'; toEl.value = '76';
@@ -1161,11 +1157,10 @@ def test_chrome_60fps_double_buffered_scrub_zero_blank_and_no_leaks():
                 const detail = await p;
                 const errCleared = document.getElementById('error').style.display === 'none';
                 const cs = getComputedStyle(targetTile);
-                const visibleAgain = targetTile.classList.contains('leaflet-tile-loaded') &&
-                    cs.visibility !== 'hidden' && Number(cs.opacity) > 0.9;
-                return {tripped, imgsOkDuringErr, errShown, errCleared, visibleAgain, recoveredQ: detail.q};
+                const visibleAgain = cs.visibility !== 'hidden' && Number(cs.opacity) > 0.9;
+                return {tripped, paintedDuringErr, errShown, errCleared, visibleAgain, recoveredQ: detail.q};
             })()""")
             assert (
-                resilience["tripped"] and resilience["imgsOkDuringErr"] and resilience["errShown"]
+                resilience["tripped"] and resilience["paintedDuringErr"] and resilience["errShown"]
                 and resilience["errCleared"] and resilience["visibleAgain"]
             ), resilience

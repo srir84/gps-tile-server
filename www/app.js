@@ -1,7 +1,9 @@
 // app.js: gpstiles v2.3 map-first interactive analytics UI:
 // human dataset cards, auto-discovered Hotspots & map rings, wide bottom Timeline Dock with Peak Finder,
 // exact C diverging Time Diff (Compare A vs B), Area A vs Area B comparison, opacity & cursor tooltip,
-// 60 fps double-buffered tile scrubbing, and collapsible Engine Inspector (/metrics + /healthz + Prove it).
+// 60 fps tile scrubbing, and collapsible Engine Inspector (/metrics + /healthz + Prove it).
+// The map is painted here, from the exact number of points of each pixel: hovering, the points on the screen, other colors and the
+// difference of two times need no request.
 "use strict";
 if (performance && typeof performance.setResourceTimingBufferSize === "function") {
   try { performance.setResourceTimingBufferSize(2000); } catch {}
@@ -16,7 +18,8 @@ const state = {
   peaks: [],         // top local maxima bins on current sparkline
   viewCount: null,   // last exact points-in-view integer
   heatOpacity: 0.9,
-  committedQ: "", committedWin: null, committedContrast: false, committedCompare: null, tileError: false,
+  committedQ: "", committedWin: null, committedContrast: false, committedCompare: null, // what the map shows
+  behind: "", // or why the map doesn't show the time that is set
 };
 const MAX_LAT = 85.05112877980659; // Web Mercator's edge (DESIGN §9.4)
 const $ = (id) => document.getElementById(id);
@@ -128,7 +131,6 @@ L.control.scale({ imperial: false, position: "bottomleft" }).addTo(map);
 let base = null; // the base map: none until /api/datasets names it
 const ringLayer = L.layerGroup().addTo(map);
 
-// Tile URL builder: deterministic default order (?t0=&t1=&max=&v=); diff adds &t0b=&t1b= right after t1.
 function compareWindowA(cmp = state.compare) {
   const t = state.time;
   if (!t || !cmp) return null;
@@ -138,136 +140,366 @@ function compareWindowB(cmp = state.compare, t = state.time) {
   if (!t || !cmp) return null;
   return { t0: t.min + t.fromIdx * t.step, t1: t.min + t.toIdx * t.step, fromIdx: t.fromIdx, toIdx: t.toIdx };
 }
-function effectiveMaxForZoom(z, win = timeFilter(), contrastOn = state.contrast, ds = state.current, cmp = state.compare) {
-  if (!ds) return null;
-  const rawMax = ds.max_pixel[Math.min(z, 24)] || 1;
-  if (cmp) {
-    const t = state.time;
-    if (!t || !t.maxBucket || !Number.isSafeInteger(rawMax)) return null;
-    const span = t.maxBucket + 1;
-    const bFrom = win ? win.fromIdx : t.fromIdx, bTo = win ? win.toIdx : t.toIdx;
-    const width = Math.max(bTo - bFrom + 1, cmp.aTo - cmp.aFrom + 1);
-    const scaled = Math.max(1, Math.round((rawMax * width) / span));
-    return scaled !== rawMax ? scaled : null;
+// The queries of a tile's numbers: "?t0=&t1=&v=", or to compare two of them: first that of window B, then that of A.
+function tileQueries(win = timeFilter(), cmp = state.compare, ds = state.current) {
+  const one = (w) => {
+    const parts = w ? [`t0=${w.t0}`, `t1=${w.t1}`] : [];
+    if (ds.v) parts.push(`v=${ds.v}`);
+    return parts.length ? `?${parts.join("&")}` : "";
+  };
+  return cmp && state.time ? [one(win), one(compareWindowA(cmp))] : [one(win)];
+}
+const tilePath = (ds, key, query) => `/tiles/${ds.id}/${key}.counts${query}`;
+
+// ---- Painting: numbers of points become colors. What the page's address says of it: &palette=NAME&top=PERCENT&least=POINTS ----
+const PALETTES = { // from few points to many, evenly spaced on a log scale; the first one is the server's own (src/render.c)
+  heat: [0x8c2981, 0xb73779, 0xde4968, 0xfe9f6d, 0xfcfdbf], viridis: [0x414487, 0x2a788e, 0x22a884, 0x7ad151, 0xfde725],
+  ice: [0x1e5a9c, 0x2f8fd0, 0x62c3e8, 0xb3e6f5, 0xffffff], ink: [0xf2a65a, 0xe4572e, 0xb3202a, 0x6f1030, 0x2b0a1e],
+};
+const FEWER = [0x1d4ed8, 0x38bdf8, 0xe0f2fe], MORE = [0xb91c1c, 0xf97316, 0xfef08a];
+const paint = { palette: "heat", top: 1, least: 1 };
+// From how many points per pixel on the color is the brightest: the most there are at this zoom. With "Scale", and to compare,
+// the share of that for the length of the window. The slider under the legend lowers it.
+function topFor(z, win, contrastOn, cmp) {
+  const t = state.time, w = win || { fromIdx: 0, toIdx: t && t.maxBucket };
+  let top = state.current.max_pixel[Math.min(z, 24)] || 1;
+  if (t && t.maxBucket && (cmp || (contrastOn && win))) {
+    const width = Math.max(w.toIdx - w.fromIdx, cmp ? cmp.aTo - cmp.aFrom : 0) + 1;
+    if (width <= t.maxBucket) top = Math.max(1, Math.round((top * width) / (t.maxBucket + 1)));
   }
-  if (!contrastOn || !win || !win.maxBucket || !Number.isSafeInteger(rawMax)) return null;
-  const span = win.maxBucket + 1;
-  const width = win.toIdx - win.fromIdx + 1;
-  if (width >= span) return null;
-  const scaled = Math.max(1, Math.round((rawMax * width) / span));
-  return scaled !== rawMax ? scaled : null;
+  return Math.round(top ** paint.top);
 }
-function tileQueryString(z, win = timeFilter(), contrastOn = state.contrast, ds = state.current, maxOv = undefined, cmp = state.compare) {
-  const parts = [];
-  if (cmp && state.time) {
-    const wa = compareWindowA(cmp);
-    const b0 = win ? win.t0 : state.time.min + state.time.fromIdx * state.time.step;
-    const b1 = win ? win.t1 : state.time.min + state.time.toIdx * state.time.step;
-    parts.push(`t0=${wa.t0}`, `t1=${wa.t1}`, `t0b=${b0}`, `t1b=${b1}`);
-  } else if (win) {
-    parts.push(`t0=${win.t0}`, `t1=${win.t1}`);
-  }
-  const effMax = maxOv !== undefined ? maxOv : effectiveMaxForZoom(z, win, contrastOn, ds, cmp);
-  if (effMax !== null) parts.push(`max=${effMax}`);
-  if (ds && ds.v) parts.push(`v=${ds.v}`);
-  return parts.length ? `?${parts.join("&")}` : "";
-}
-function tilePathFor(ds, z, x, y, qstr) {
-  return `/tiles/${ds.id}/${z}/${x}/${y}.png${qstr}`;
-}
-function updateLegend(z, maxOv = undefined, ds = state.current, cmp = state.committedCompare) {
-  if (!ds) return;
-  const rawMax = ds.max_pixel[Math.min(z, 24)] || 1;
-  const effMax = maxOv !== undefined ? maxOv : effectiveMaxForZoom(z, timeFilter(), state.contrast, ds, cmp);
-  const max = effMax || rawMax;
-  const diffOn = !!cmp;
+const committedTop = () => topFor(map.getZoom(), state.committedWin, state.committedContrast, state.committedCompare);
+function updateLegend() {
+  if (!state.current) return;
+  const top = committedTop(), diffOn = !!state.committedCompare, least = Math.min(paint.least, top);
+  const from = least < top ? Math.min(Math.log(least) / Math.log(top), 0.9999) : 0.9999; // where on the palette the bar begins
   document.body.classList.toggle("compare-map", diffOn);
   $("legend-bar").classList.toggle("diff-bar", diffOn);
+  $("palette").disabled = diffOn;
+  $("legend-bar").style.background = diffOn ? ""
+    : `linear-gradient(90deg, ${PALETTES[paint.palette].map((c, i) => `#${c.toString(16).padStart(6, "0")} ${(100 * (i / 4 - from)) / (1 - from)}%`).join(", ")})`;
   $("legend-title").textContent = diffOn ? "CHANGE (B − A PER PIXEL)" : "POINTS PER PIXEL";
-  $("legend-note").textContent = diffOn
-    ? "Blue = fewer · transparent = unchanged · Red/Yellow = surge."
-    : "Log scale · identical across all tiles at this zoom.";
-  if (diffOn) {
-    $("legend-min").textContent = `-${fmtCompact(max)}`;
-    $("legend-mid").textContent = "0";
-    $("legend-max").textContent = `+${fmtCompact(max)}`;
-  } else {
-    $("legend-min").textContent = "1";
-    $("legend-mid").textContent = max >= 100 ? format(Math.round(Math.sqrt(max))) : "";
-    $("legend-max").textContent = format(max);
+  $("legend-note").textContent = (paint.least > 1 ? `Hidden: ${diffOn ? "changes under" : "fewer than"} ${format(paint.least)}. ` : "") + (diffOn
+    ? `Blue = fewer · transparent = unchanged${paint.least > 1 ? " or hidden" : ""} · Red/Yellow = surge.`
+    : "Log scale · identical across all tiles at this zoom.");
+  $("legend-min").textContent = diffOn ? `-${fmtCompact(top)}` : format(least);
+  $("legend-mid").textContent = diffOn ? "0" : top >= 100 * least ? format(Math.round(Math.sqrt(top * least))) : "";
+  $("legend-max").textContent = diffOn ? `+${fmtCompact(top)}` : format(top);
+  for (const [id, n] of [["paint-least", paint.least], ["paint-top", top]]) {
+    $(`${id}-val`).textContent = fmtCompact(n);
+    $(id).setAttribute("aria-valuetext", `${format(n)} points`);
   }
 }
 
-// Counts and histograms ask for the version the page shows, so two numbers side by side are never from different data.
-const pinned = (ds) => (ds.v ? `&snapshot=${ds.v}` : "");
-// The data changed if such a request is refused (409), or a tile asked with its `v` comes back without "immutable".
-// Then /api/datasets is read again, now and then at most, and everything is counted and drawn anew.
-let metaRefreshInflight = false, lastMetaRefreshAt = -5000, lastMetaRefreshV = "", metaTimer = null;
-function maybeRefreshVersion(ds, resp) {
-  const moved = resp.status === 409;
-  if (!ds || !ds.v || (moved && ds !== state.current)) return;
-  if (!moved && (resp.headers.get("Cache-Control") || "").includes("immutable")) return;
-  const now = performance.now(), wait = lastMetaRefreshAt + (moved ? 500 : lastMetaRefreshV === ds.v ? 5000 : 0) - now;
-  const again = (ms) => { // after a 409 nothing else would count again
-    if (!moved) return;
-    clearTimeout(metaTimer);
-    metaTimer = setTimeout(maybeRefreshVersion, ms, ds, resp);
-  };
-  if (metaRefreshInflight || wait > 0) { again(Math.max(wait, 200)); return; }
-  metaRefreshInflight = true;
-  lastMetaRefreshAt = now;
-  lastMetaRefreshV = ds.v;
-  fetch("/api/datasets").then((r) => r.json()).then((doc) => {
-    state.datasets = doc.datasets;
-    const fresh = state.current && doc.datasets.find((d) => d.id === state.current.id);
-    if (fresh && (moved || fresh.v !== state.current.v)) {
-      const curWin = timeFilter();
-      let curHash = null;
-      if (state.compare && state.time) {
-        const wa = compareWindowA(), wb = compareWindowB();
-        curHash = { hasDiff: true, hasWindow: true, t0: wa.t0, t1: wa.t1, t0b: wb.t0, t1b: wb.t1, contrast: state.contrast };
-      } else if (curWin || state.contrast) {
-        curHash = { hasWindow: !!curWin, t0: curWin ? curWin.t0 : 0, t1: curWin ? curWin.t1 : 0, contrast: state.contrast };
-      }
-      invalidateScrub();
-      state.current = fresh;
-      state.viewCount = null;
-      $("points").textContent = format(fresh.points);
-      updateStorageMeta(fresh);
-      initTime(fresh, curHash);
-      updateView(true);
-      if (box && boxBounds) countBox(boxBounds, true);
-      if (state.areaA) refreshAreaA();
-      askHover();
-      scheduleScrubFrame();
-    }
-  }).catch(() => again(2000)).finally(() => { metaRefreshInflight = false; });
+// Numbers up to 4,095 have their place in a table of colors. For the graphics card it goes on: with one of 256 places for each doubling
+// up to 2^32 (the upper bits of the number as a 32-bit float), or for changes with their 32 shades; `edges` says from which change on
+// the next one begins. The table's second half is for a decrease.
+const FINE = 4096, SLOTS = 9216, SKIP = 31488, colors = new Uint32Array(2 * SLOTS), edges = new Uint32Array(31);
+const asFloat = new Float32Array(1), asBits = new Uint32Array(asFloat.buffer);
+let colorsFor = "", colorFor; // (a number, whether it is a decrease) -> its color
+const HALF_UP = 1e-9, nearest = (v) => Math.round(v + HALF_UP); // as in src/render.h
+function colorOf(stops, t) { // as in src/render.c; a pixel's bytes are red, green, blue, 255
+  const at = t * (stops.length - 1), i = Math.min(Math.floor(at), stops.length - 2);
+  let color = 255;
+  for (let shift = 0; shift < 24; shift += 8) {
+    const a = (stops[i] >> shift) & 255, b = (stops[i + 1] >> shift) & 255;
+    color = color * 256 + nearest(a + (b - a) * (at - i));
+  }
+  return color;
 }
-// Whether `answers`, which shall make one picture or one list, are of two versions. Then they are asked for `again`, by when the new
-// version is known. Only once for each version, though: a proxy may have changed the header that tells them apart.
-const mixedIn = {};
-function areMixed(what, ds, answers, again) {
-  const others = ds.v ? answers.filter((r) => !(r.headers.get("Cache-Control") || "").includes("immutable")) : [];
-  if (others.length > 0) maybeRefreshVersion(ds, others[0]);
-  if (others.length === 0 || others.length === answers.length || mixedIn[what] === ds) return false;
-  mixedIn[what] = ds;
-  setTimeout(again, 300);
-  return true;
+function mixColors(top, diff) {
+  const share = (n) => (top > 1 ? Math.min(Math.log(n) / Math.log(top), 1) : 1), shade = (n) => nearest(share(n) * 31);
+  colorFor = (n, less) => (diff ? colorOf(less ? FEWER : MORE, shade(n) / 31) : colorOf(PALETTES[paint.palette], share(n)));
+  for (let i = 1; i < (gl ? SLOTS : FINE); i++) {
+    asBits[0] = ((i + SKIP) << 15) + 16384; // the middle of the numbers with this place
+    const n = i < FINE ? i : diff ? top ** ((i - FINE) / 31) : asFloat[0];
+    colors[i] = colorFor(n);
+    if (diff) colors[SLOTS + i] = colorFor(n, true);
+  }
+  edges.fill(0);
+  for (let k = 0; diff && gl && k < 31; k++) {
+    let n = Math.max(Math.floor(top ** ((k + 0.5 - HALF_UP) / 31)) - 2, 1);
+    while (n < 2 ** 32 - 1 && shade(n) <= k) n++;
+    edges[k] = Math.min(n, 2 ** 32 - 1);
+  }
+}
+const VERTEX = `#version 300 es
+void main() { gl_Position = vec4(gl_VertexID == 1 ? 3 : -1, gl_VertexID == 2 ? 3 : -1, 0, 1); }`; // one triangle over it all
+const FRAGMENT = `#version 300 es
+precision highp float; precision highp int; precision highp usampler2D;
+uniform usampler2D now, before; uniform highp sampler2D colors; uniform uint least, edges[31]; out vec4 color;
+void main() {
+  ivec2 at = ivec2(gl_FragCoord.x, 256. - gl_FragCoord.y);
+  uint b = texelFetch(now, at, 0).r, a = texelFetch(before, at, 0).r, n = b > a ? b - a : a - b;
+  uint i = n;
+  if (n >= ${FINE}u) {
+    i = edges[0] > 0u ? ${FINE}u : min((floatBitsToUint(float(n)) >> 15) - ${SKIP}u, ${SLOTS - 1}u);
+    for (int k = 0; k < 31 && edges[0] > 0u; k++) if (n >= edges[k]) i++;
+  }
+  if (b < a) i += ${SLOTS}u;
+  color = n < least ? vec4(0) : texelFetch(colors, ivec2(i & 1023u, i >> 10), 0);
+}`;
+let gl; // the graphics card's painter: undefined before the first tile, null if there is none
+function startPainter() {
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = 256;
+  gl = canvas.getContext("webgl2", { antialias: false, depth: false, failIfMajorPerformanceCaveat: true });
+  if (!gl) return;
+  // Some browsers offer one all the same that the processor computes. The loop is faster.
+  const info = gl.getParameter(gl.RENDERER) === "WebKit WebGL" && gl.getExtension("WEBGL_debug_renderer_info");
+  if (/swiftshader|llvmpipe|softpipe|software|basic render/i.test(gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER))) { gl = null; return; }
+  const program = gl.createProgram();
+  for (const [type, source] of [[gl.VERTEX_SHADER, VERTEX], [gl.FRAGMENT_SHADER, FRAGMENT]]) {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    gl.attachShader(program, shader);
+  }
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) { gl = null; return; }
+  gl.useProgram(program);
+  gl.least = gl.getUniformLocation(program, "least");
+  gl.edges = gl.getUniformLocation(program, "edges");
+  ["now", "before", "colors"].forEach((name, i) => {
+    gl.uniform1i(gl.getUniformLocation(program, name), i);
+    gl.activeTexture(gl.TEXTURE0 + i);
+    gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  });
+  canvas.addEventListener("webglcontextlost", () => { // the computer slept, or its driver was restarted: once more from the start
+    gl = undefined;
+    colorsFor = "";
+    for (const { el } of Object.values(heat._tiles)) el.look = "";
+    repaint();
+  });
+}
+const NOTHING = new Uint8Array(1);
+function toCard(unit, numbers) {
+  const [inside, type] = { 1: ["R8UI", "UNSIGNED_BYTE"], 2: ["R16UI", "UNSIGNED_SHORT"], 4: ["R32UI", "UNSIGNED_INT"] }[numbers.BYTES_PER_ELEMENT];
+  const side = numbers.length > 1 ? 256 : 1;
+  gl.activeTexture(gl.TEXTURE0 + unit);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl[inside], side, side, 0, gl.RED_INTEGER, gl[type], numbers);
+}
+let picture = null;
+function paintTile(el) {
+  const [now, before] = el.parts.map((part) => part.counts), to = el.firstChild.getContext("2d");
+  if (gl && el.parts.every((part) => part.max < 2 ** 32 - 1)) {
+    toCard(0, now);
+    toCard(1, before || NOTHING);
+    gl.uniform1ui(gl.least, paint.least);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    to.globalCompositeOperation = "copy";
+    to.drawImage(gl.canvas, 0, 0);
+    return;
+  }
+  picture = picture || new ImageData(256, 256);
+  const pixels = new Uint32Array(picture.data.buffer);
+  for (let i = 0; i < pixels.length; i++) {
+    const change = before ? now[i] - before[i] : now[i], n = Math.abs(change);
+    pixels[i] = n < paint.least ? 0 : n < FINE ? colors[change < 0 ? SLOTS + n : n] : colorFor(n, change < 0);
+  }
+  to.putImageData(picture, 0, 0);
+}
+// Paints those of the tiles whose numbers or colors are new.
+function draw(tiles, top, diff) {
+  const wanted = `${top} ${diff} ${paint.palette}`, look = `${wanted} ${paint.least}`;
+  for (const el of tiles) {
+    if (!el.parts || el.look === look) continue;
+    if (gl === undefined) startPainter();
+    if (colorsFor !== wanted) {
+      colorsFor = wanted;
+      mixColors(top, diff);
+      if (gl) {
+        gl.activeTexture(gl.TEXTURE2);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1024, 2 * SLOTS / 1024, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(colors.buffer));
+        gl.uniform1uiv(gl.edges, edges);
+      }
+    }
+    paintTile(el);
+    el.look = look;
+    el.classList.remove("failed");
+  }
+}
+const heatOn = () => !!heat && map.hasLayer(heat);
+// The tiles with the numbers that the map shows, also those a little outside of the screen.
+const shownTiles = () => Object.values(heatOn() ? heat._tiles : {}).filter((t) => t.current && t.el.parts && t.el.dataset.q === state.committedQ)
+  .map((t) => t.el);
+let repainting = 0;
+function repaint() { // in other colors
+  repainting = repainting || requestAnimationFrame(() => {
+    repainting = 0;
+    if (!state.current) return;
+    draw(shownTiles(), committedTop(), !!state.committedCompare);
+    updateLegend();
+  });
+}
+const leastAt = (i) => [1, 2, 3, 5][i % 4] * 10 ** (i >> 2); // 1, 2, 3, 5, 10, 20 ...
+function readPaint() {
+  paint.palette = $("palette").value;
+  paint.top = $("paint-top").value / 100;
+  paint.least = leastAt(Number($("paint-least").value));
+}
+function setPaint(asked) { // what the address says; whatever makes no sense there is as if it weren't there
+  const number = (name, other) => (/^\d{1,9}$/.test(asked.get(name)) ? Number(asked.get(name)) : other);
+  $("palette").value = asked.get("palette");
+  if ($("palette").selectedIndex < 0) $("palette").selectedIndex = 0;
+  $("paint-top").value = number("top", 100);
+  let i = 0;
+  while (i < $("paint-least").max && leastAt(i + 1) <= number("least", 1)) i++;
+  $("paint-least").value = i;
+  readPaint();
+}
+for (const id of ["palette", "paint-top", "paint-least"]) {
+  $(id).addEventListener("input", () => { readPaint(); repaint(); writeAddress(false); });
 }
 
-function decodeBlobToImage(blob) {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.alt = "";
-    const url = URL.createObjectURL(blob);
-    const finish = (ok, err) => { URL.revokeObjectURL(url); if (ok) resolve(img); else reject(err); };
-    img.onload = () => {
-      if (typeof img.decode === "function") img.decode().then(() => finish(true), (e) => finish(false, e || new Error("image decode failed")));
-      else finish(true);
-    };
-    img.onerror = () => finish(false, new Error("image decode failed"));
-    img.src = url;
+// ---- Versions: a dataset may get new data while the page is open ----
+// Counts and histograms ask for the version that the page shows, and are refused (409) if the server has another one by now.
+const pinned = (ds) => (ds.v ? `&snapshot=${ds.v}` : "");
+// Tiles and hotspots say of which version they are. What is of another one isn't shown: /api/datasets is read again, twice a second at
+// most. If there is a new version, everything is counted and drawn anew, and whoever waits here gets an AbortError.
+let checking = null, checkedAt = -500, refusals = 0; // refusals in a row, although the list names the version that was asked for
+async function sameVersion(ds, refused) {
+  checking = checking || (async () => {
+    await new Promise((resolve) => setTimeout(resolve, checkedAt + 500 - performance.now()));
+    checkedAt = performance.now();
+    return (await (await fetch("/api/datasets")).json()).datasets;
+  })().finally(() => { checking = null; });
+  const list = await checking, fresh = list.find((d) => d.id === ds.id);
+  if (state.current === ds) {
+    state.datasets = list;
+    if (fresh && fresh.v !== ds.v) refusals = 0;
+    if (fresh && (fresh.v !== ds.v || (refused && refusals++ < 5))) showVersion(fresh);
+  }
+  if (state.current !== ds) throw new DOMException("another version", "AbortError");
+}
+const TWO_VERSIONS = "the server gives out two versions of this data";
+function recount(ds) { // after a 409: nothing else would ask again
+  if (state.current !== ds) return;
+  sameVersion(ds, true).then(() => showError(TWO_VERSIONS), (e) => { if (e.name !== "AbortError") setTimeout(recount, 2000, ds); });
+}
+async function fetchOf(ds, path, signal) { // an answer of the version that the page shows
+  let v;
+  for (let tries = 6; tries; tries--) {
+    const response = await fetch(path, { signal }), { headers } = response;
+    // Only an answer of the version in its address may be kept for ever: so one from an older program's time, which doesn't name it, is right.
+    v = headers.get("X-Snapshot") || (/immutable/.test(headers.get("Cache-Control")) ? ds.v : undefined);
+    if (!response.ok || v === ds.v) return response;
+    await sameVersion(ds);
+  }
+  throw new Error(v ? TWO_VERSIONS : "the answers don't say of which version of the data they are");
+}
+function showVersion(fresh) {
+  const curWin = timeFilter();
+  let curHash = null;
+  if (state.compare && state.time) {
+    const wa = compareWindowA(), wb = compareWindowB();
+    curHash = { hasDiff: true, hasWindow: true, t0: wa.t0, t1: wa.t1, t0b: wb.t0, t1b: wb.t1, contrast: state.contrast };
+  } else if (curWin || state.contrast) {
+    curHash = { hasWindow: !!curWin, t0: curWin ? curWin.t0 : 0, t1: curWin ? curWin.t1 : 0, contrast: state.contrast };
+  }
+  invalidateScrub();
+  state.current = fresh;
+  $("points").textContent = format(fresh.points);
+  titleButtons();
+  updateStorageMeta(fresh);
+  initTime(fresh, curHash);
+  updateView(true);
+  if (box && boxBounds) countBox(boxBounds, true);
+  if (state.areaA) refreshAreaA();
+  askHover();
+  scheduleScrubFrame();
+}
+
+// ---- Tiles: www/unpack.js unpacks them, and the last 32 MiB of them stay here ----
+const KEEP_BYTES = 32 << 20, kept = new Map(); // address -> tile, the one used last at the end
+let keptBytes = 0;
+const unpackAt = new URL("unpack.js", document.currentScript.src), unpackers = []; // two of {worker, jobs}
+let lastUnpacked = 0, patience = 60000; // ms for a tile, from the request to its numbers
+function unpacker(i) {
+  if (unpackers[i]) return unpackers[i];
+  const worker = new Worker(unpackAt), jobs = new Map();
+  worker.onmessage = ({ data: { id, tile, error } }) => {
+    const [done, failed] = jobs.get(id);
+    jobs.delete(id);
+    if (tile) done(tile); else failed(new Error(error));
+  };
+  worker.onerror = () => { // it can't be started, has ended or doesn't answer: the next tile tries it with another one
+    delete unpackers[i];
+    worker.terminate();
+    for (const [, failed] of jobs.values()) failed(new Error("unpack.js doesn't run"));
+  };
+  return (unpackers[i] = { worker, jobs });
+}
+try { unpacker(0); unpacker(1); } catch {} // now, so that they are ready for the first tiles
+const unpack = (file, path, signal) => new Promise((done, failed) => {
+  const id = ++lastUnpacked, { worker, jobs } = unpacker(id % 2);
+  jobs.set(id, [done, failed]);
+  signal.addEventListener("abort", () => { if (jobs.has(id) && signal.reason.name === "TimeoutError") worker.onerror(); });
+  worker.postMessage({ id, file, path }, [file]);
+});
+async function fetchNumbers(ds, path, signal, told) {
+  const url = new URL(path, location.origin).href, seen = told ? prepResourceTiming(url) : 0, asked = performance.now();
+  const response = await fetchOf(ds, path, signal);
+  if (!response.ok) {
+    if (told) logRequest(response.status, path, "");
+    throw new Error(`HTTP ${response.status}`);
+  }
+  const tile = await unpack(await response.arrayBuffer(), path, signal), { headers } = response;
+  Object.assign(tile, { path, headers });
+  if (told) told(tile, path, performance.now() - asked, wasServedFromBrowserCache(url, asked, seen));
+  if (ds.v && !kept.has(path)) {
+    kept.set(path, tile);
+    keptBytes += tile.counts.byteLength;
+    for (const [old, { counts }] of kept) {
+      if (keptBytes <= KEEP_BYTES) break;
+      kept.delete(old);
+      keptBytes -= counts.byteLength;
+    }
+  }
+  return tile;
+}
+// The numbers of a tile: {counts, points, max, path, headers}. Who asks for the same tile at the same time shares one request; it ends when
+// nobody waits for it any more. `told` hears of the request, if it is a new one.
+const coming = new Map(); // address -> {tile, users, over, stop}
+function numbersOf(ds, path, signal, told) {
+  const tile = kept.get(path);
+  if (tile) { // now it's the one used last
+    kept.delete(path);
+    kept.set(path, tile);
+    return tile;
+  }
+  let job = coming.get(path);
+  if (!job) {
+    const stop = new AbortController();
+    const late = setTimeout(() => stop.abort(new DOMException("no answer for too long", "TimeoutError")), patience);
+    const over = () => { clearTimeout(late); if (coming.get(path) === job) coming.delete(path); };
+    // Safari's fetch() fails with an AbortError whatever the reason is, and Firefox's in the middle of an answer.
+    const tile = fetchNumbers(ds, path, stop.signal, told).catch((e) => {
+      throw stop.signal.aborted && e.name === "AbortError" ? stop.signal.reason : e;
+    });
+    job = { users: 0, over, stop, tile };
+    coming.set(path, job);
+    job.tile.then(over, over);
+  }
+  job.users++;
+  return new Promise((done, failed) => {
+    job.tile.then(done, failed);
+    signal.addEventListener("abort", () => {
+      failed(signal.reason);
+      if (--job.users === 0) { job.over(); job.stop.abort(); }
+    }, { once: true });
   });
+}
+function fillTile(el, q, parts) {
+  el.abort.abort(); // if its own request is still under way, a frame was faster
+  el.parts = parts;
+  el.look = "";
+  el.dataset.q = q;
+  delete el.dataset.pendingQ;
+  el.dataset.points = String(parts[0].points);
 }
 
 // Detect whether a completed fetch was served from the browser HTTP cache (O(1) resource timing check).
@@ -288,72 +520,63 @@ function wasServedFromBrowserCache(absUrl, t0, prevN) {
   return last.transferSize === 0 && last.encodedBodySize > 0;
 }
 
-// Heat tiles are fetched so the page reads X-Points and can swap decoded images in-place without blanking.
 const Heat = L.GridLayer.extend({
+  _getTiledPixelBounds(center) { // Leaflet rounds down here but not for the map, whose last pixels then have no tile now and then
+    return map._animatingZoom || map.getZoom() !== this._tileZoom ? L.GridLayer.prototype._getTiledPixelBounds.call(this, center) : map.getPixelBounds();
+  },
   createTile(coords, done) {
-    const tile = document.createElement("div"), image = document.createElement("img");
+    const tile = document.createElement("div"), canvas = document.createElement("canvas");
     tile.className = "heat-tile";
-    image.alt = "";
-    tile.append(image);
+    canvas.width = canvas.height = 256;
+    canvas.addEventListener("contextrestored", () => { tile.look = ""; repaint(); }); // the browser has lost its picture
+    tile.append(canvas);
+    // A new tile is of the time that the map shows, even if another one is set by now: that comes with a frame, for all tiles at once.
     const ds = state.current, key = `${coords.z}/${coords.x}/${coords.y}`;
-    const qstr = tileQueryString(coords.z);
-    const path = tilePathFor(ds, coords.z, coords.x, coords.y, qstr);
+    const queries = tileQueries(state.committedWin, state.committedCompare), q = queries.join(" ");
     tile.dataset.tile = key;
     tile.dataset.q = "";
-    tile.dataset.pendingQ = qstr;
+    tile.dataset.pendingQ = q;
     if ($("show-borders").checked) tile.classList.add("tile-border");
     tile.abort = new AbortController();
-    const absUrl = new URL(path, location.origin).href;
-    const prevResN = prepResourceTiming(absUrl);
-    const t0 = performance.now();
-    fetch(path, { signal: tile.abort.signal }).then(async (response) => {
-      const points = Number(response.headers.get("X-Points") || 0);
-      const st = parseServerTiming(response.headers.get("Server-Timing"));
-      const elapsed = performance.now() - t0;
-      logRequest(response.status, path, `${format(points)} pts`);
-      $("error").style.display = "none";
-      if (!response.ok) throw new Error(`${response.status}`);
+    // Leaflet hears of a tile once, and only if it still has it. It fades a tile in, but not one that comes with a frame.
+    tile.ready = (error, atOnce) => {
+      const mine = Object.values(this._tiles).find((t) => t.el === tile);
+      if (mine && !mine.loaded) done(error, tile);
+      if (mine && atOnce) { mine.loaded = 1; tile.style.opacity = ""; }
+    };
+    const told = (numbers, path, ms, fromCache) => {
+      const st = parseServerTiming(numbers.headers.get("Server-Timing"));
+      logRequest(200, path, `${format(numbers.points)} pts`);
       if ($("health-dot").classList.contains("bad")) refreshEngine();
-      maybeRefreshVersion(ds, response);
-      const blob = await response.blob();
-      const fromCache = wasServedFromBrowserCache(absUrl, t0, prevResN);
-      if (fromCache) updateLatency(elapsed, "Last tile", "cache");
+      if (fromCache) updateLatency(ms, "Last tile", "cache");
       else if (st) { recordServerTiming(st); updateLatency(st.durMs, "Last tile", "srv"); }
-      else updateLatency(elapsed, "Last tile", "");
-      const url = URL.createObjectURL(blob);
-      image.onload = () => {
-        URL.revokeObjectURL(url);
-        if (tile.dataset.pendingQ === qstr) delete tile.dataset.pendingQ;
-        if (tile.firstChild === image && !tile.dataset.q) {
-          tile.dataset.q = qstr;
-          tile.dataset.points = String(points);
-          refreshMortonIfVisible(key);
-        }
-        done(null, tile);
-        if (playing || scrub.pending) scheduleScrubFrame();
-      };
-      image.onerror = () => {
-        URL.revokeObjectURL(url);
-        if (tile.dataset.pendingQ === qstr) delete tile.dataset.pendingQ;
-        done(new Error(`not an image: ${path}`), tile);
-        if (playing || scrub.pending) scheduleScrubFrame();
-      };
-      image.src = url;
-    }).catch((error) => {
-      if (tile.dataset.pendingQ === qstr) delete tile.dataset.pendingQ;
-      if (error.name !== "AbortError" && error instanceof TypeError) {
-        logRequest("ERR", path, "failed");
-        showError("Tile requests fail: is the server running?");
+      else updateLatency(ms, "Last tile", "");
+    };
+    Promise.all(queries.map((query) => numbersOf(ds, tilePath(ds, key, query), tile.abort.signal, told))).then((parts) => {
+      if (tile.dataset.pendingQ !== q) return;
+      fillTile(tile, q, parts);
+      if (q === state.committedQ) draw([tile], topFor(coords.z, state.committedWin, state.committedContrast, state.committedCompare), !!state.committedCompare);
+      hideError();
+      refreshMortonIfVisible(key);
+      tile.ready();
+    }, (error) => {
+      if (tile.dataset.pendingQ !== q || error.name === "AbortError") return;
+      delete tile.dataset.pendingQ;
+      tile.classList.add("failed"); // it must not look like a place without points
+      if (error instanceof TypeError) {
+        logRequest("ERR", tilePath(ds, key, queries[0]), "failed");
         $("health-dot").classList.remove("ok");
         $("health-dot").classList.add("bad");
         $("rss-pill").textContent = "offline";
       }
-      done(error, tile);
-      if (error.name !== "AbortError" && (playing || scrub.pending)) scheduleScrubFrame();
+      showTileError(error);
+      tile.ready(error);
     });
     return tile;
   },
 });
+const showTileError = (error) =>
+  showError(error instanceof TypeError ? "Tile requests fail: is the server running?" : `Tile error: ${error.message}`);
 let heat = null;
 
 function updateLatency(ms, label = "Last tile", src = "") {
@@ -394,7 +617,7 @@ function tilesOnScreen() {
   return keys;
 }
 
-// URL hash persistence (#id/z/lat/lon[?t0=S&t1=S][&contrast=1][&box=w,s,e,n | &poly=lon,lat,...]).
+// URL hash persistence (#id/z/lat/lon[?t0=S&t1=S][&contrast=1][&box=w,s,e,n | &poly=lon,lat,...][&palette=NAME][&top=P][&least=N]).
 let hashTimer = null, lastHashAt = 0;
 function buildAddress() {
   if (!state.current) return "";
@@ -415,6 +638,9 @@ function buildAddress() {
     const bb = boxesOf(boxBounds);
     if (bb.length === 1) q.push(bb[0].replace("bbox", "box"));
   }
+  if (paint.palette !== "heat") q.push(`palette=${paint.palette}`);
+  if (paint.top < 1) q.push(`top=${Math.round(paint.top * 100)}`);
+  if (paint.least > 1) q.push(`least=${paint.least}`);
   if (q.length) addr += `?${q.join("&")}`;
   return addr;
 }
@@ -439,7 +665,7 @@ function updateView(immediateHotspots = false) {
   $("zoom").textContent = String(z);
   $("pixel").textContent = pixelSize();
   $("tiles").textContent = String(tilesOnScreen().length);
-  updateLegend(z, undefined, state.current, state.committedCompare);
+  updateLegend();
   countView();
   loadHistogram();
   scheduleHotspots(immediateHotspots);
@@ -448,6 +674,9 @@ function updateView(immediateHotspots = false) {
 function showError(message) {
   $("error").textContent = message;
   $("error").style.display = "block";
+}
+function hideError() { // not as long as a tile is missing on the map
+  if (!document.querySelector("#map .failed")) $("error").style.display = "none";
 }
 // Count API geometry (DESIGN §9.2): exact integer pixel-bounds & world-unit centers.
 const WORLD = 2 ** 32;
@@ -481,8 +710,12 @@ function fmtArea(km2) {
   if (km2 >= 1) return `${km2.toFixed(1)} km²`;
   return `${(km2 * 1e6).toFixed(0)} m²`;
 }
+function pixelsOnScreen() { // whole ones: after a drag the map may lie between two
+  const min = map.getPixelBounds().min.round();
+  return L.bounds(min, min.add(map.getSize()));
+}
 function viewBoxes() {
-  const z = map.getZoom(), size = 2 ** (24 - z), across = 256 * 2 ** z, b = map.getPixelBounds();
+  const z = map.getZoom(), size = 2 ** (24 - z), across = 256 * 2 ** z, b = pixelsOnScreen();
   const top = Math.max(b.min.y, 0), bottom = Math.min(b.max.y, across) - 1;
   if (top > bottom) return [];
   const y0 = top * size, y1 = (bottom + 1) * size - 1, width = b.max.x - b.min.x;
@@ -517,8 +750,8 @@ function fmtCompactSpan(t0, t1, step = 60) {
 function updateInsightLine() {
   const el = $("insight-line"), d = state.current;
   if (!el || !d) return;
-  if (state.tileError && Boolean(state.compare) !== Boolean(state.committedCompare)) {
-    el.textContent = "Map tiles failed to load — showing previous layer.";
+  if (state.behind) {
+    el.textContent = state.behind;
     el.title = "";
     el.classList.add("diff-on");
     el.hidden = false;
@@ -544,22 +777,48 @@ function updateInsightLine() {
     const pk = state.peaks[0];
     parts.push(`Peak ${formatShortUtc(pk.t0, pk.showSec)}`);
   }
-  if (parts.length === 0) { el.hidden = true; return; }
-  el.textContent = parts.join(" · ");
+  el.textContent = parts.join(" · ") || "…";
   el.hidden = false;
 }
 
-// Double-buffered in-place 60 fps scrub engine (kept 100% free of hotspot/peak/UI allocations).
+// The timeline's frames: all tiles on the screen are fetched and unpacked for the time that is set, then painted at once. 60 of them a
+// second. So the map always shows one time, state.committedQ, and one version of the data.
 let moving = false;
-const scrub = { runId: 0, activeRun: 0, pending: false, epoch: 0, ctrl: null, lastLogAt: 0 };
+const scrub = { run: null, q: "", since: 0, pending: false, timer: null, lastLogAt: 0 };
 function invalidateScrub() {
-  scrub.epoch++;
+  clearTimeout(scrub.timer);
+  if (scrub.run) scrub.run.abort();
+  scrub.run = null;
   scrub.pending = false;
-  scrub.activeRun = 0;
-  if (scrub.ctrl) { scrub.ctrl.abort(); scrub.ctrl = null; }
+}
+const upToDate = () => tileQueries().join(" ") === state.committedQ;
+function setBehind(why) { // then the map is pale, and what is counted comes from the server
+  if (state.behind === why) return;
+  state.behind = why;
+  $("insight-line").setAttribute("aria-live", why ? "polite" : "off");
+  $("map").classList.toggle("behind", !!why);
+  updateInsightLine();
+}
+let behindTimer = 0;
+function watchBehind(committed) { // the map may be behind the controls for a second, then it says so
+  if (committed || upToDate()) {
+    clearTimeout(behindTimer);
+    behindTimer = 0;
+    setBehind("");
+  }
+  if (behindTimer || upToDate()) return;
+  behindTimer = setTimeout(() => {
+    behindTimer = 0;
+    if (upToDate()) return;
+    if (playing) { $("insight-line").textContent = "Loading…"; return; } // then the controls show the map's own time
+    setBehind("Loading… the pale map is still the one before.");
+    if (!viewCtrl) noViewCount("…");
+    askView();
+    askHover();
+  }, 1000);
 }
 function collectCurrentTiles(z) {
-  if (!heat || !map.hasLayer(heat) || !heat._tiles) return [];
+  if (!heatOn()) return [];
   const bounds = map.getPixelBounds(), n = 2 ** z;
   const minX = Math.floor(bounds.min.x / 256), maxX = Math.ceil(bounds.max.x / 256) - 1;
   const minY = Math.max(Math.floor(bounds.min.y / 256), 0), maxY = Math.min(Math.ceil(bounds.max.y / 256) - 1, n - 1);
@@ -575,158 +834,92 @@ function collectCurrentTiles(z) {
 }
 function scheduleScrubFrame() {
   if (!state.current) return;
-  if (!heat || !map.hasLayer(heat)) {
-    state.committedCompare = state.compare ? { ...state.compare } : null;
-    updateLegend(map.getZoom(), undefined, state.current, state.committedCompare);
-    if (playing) onPlayFrameCommitted(false);
+  if (!heatOn()) commitWindow(timeFilter(), state.contrast, state.compare && { ...state.compare });
+  watchBehind();
+  if (!heatOn()) {
+    if (playing) noViewCount("…"); // the server isn't asked for each step
+    updateLegend();
+    onPlayFrameCommitted(false);
     return;
   }
   scrub.pending = true;
-  if (scrub.activeRun === 0 && !moving) void runScrubFrame();
+  if (moving) return;
+  if (!scrub.run) { void runScrubFrame(); return; }
+  // The frame that is under way is shown first, unless it takes more than a second or only waits for the last tiles of the time before.
+  clearTimeout(scrub.timer);
+  scrub.timer = setTimeout(() => {
+    if (scrub.q !== tileQueries().join(" ")) { invalidateScrub(); scheduleScrubFrame(); }
+  }, scrub.q === state.committedQ ? 0 : scrub.since + 1000 - performance.now());
+}
+// What the map shows from now on: the numbers of this window, or of two.
+function commitWindow(win, contrastOn, cmp) {
+  state.committedQ = tileQueries(win, cmp).join(" ");
+  state.committedWin = win;
+  state.committedContrast = contrastOn;
+  state.committedCompare = cmp;
+  if (playing) syncTimeUI();
 }
 async function runScrubFrame() {
-  if (scrub.activeRun !== 0 || moving || !state.current || !heat || !map.hasLayer(heat)) return;
+  clearTimeout(scrub.timer);
   scrub.pending = false;
   const ds = state.current, z = map.getZoom(), win = timeFilter(), contrastOn = state.contrast;
-  const cmp = state.compare ? { ...state.compare } : null;
-  const maxOv = effectiveMaxForZoom(z, win, contrastOn, ds, cmp);
-  const qstr = tileQueryString(z, win, contrastOn, ds, maxOv, cmp);
-  const tiles = collectCurrentTiles(z);
-  const need = tiles.filter((t) => t.el.dataset.q !== qstr && t.el.dataset.pendingQ !== qstr);
-  const pendingSame = tiles.filter((t) => t.el.dataset.q !== qstr && t.el.dataset.pendingQ === qstr);
-  if (need.length === 0) {
-    if (pendingSame.length > 0) return;
-    state.tileError = false;
-    state.committedQ = qstr;
-    state.committedWin = win;
-    state.committedContrast = contrastOn;
-    state.committedCompare = cmp;
-    updateLegend(z, maxOv, ds, cmp);
-    updateInsightLine();
-    if (playing) writeAddress(false);
-    window.dispatchEvent(new CustomEvent("gpstiles:frame", { detail: { q: qstr, tiles: tiles.length, fetched: 0, readyMs: 0, commitMs: 0 } }));
-    onPlayFrameCommitted(false);
-    if (scrub.pending && !moving && scrub.activeRun === 0) void runScrubFrame();
-    return;
-  }
-
-  const myRun = ++scrub.runId;
-  scrub.activeRun = myRun;
-  const epoch = scrub.epoch;
-  const frameStart = performance.now();
-  const ctrl = new AbortController();
-  scrub.ctrl = ctrl;
-
-  const byPath = new Map();
-  for (const t of need) {
-    const [tz, tx, ty] = t.tileKey.split("/");
-    const path = tilePathFor(ds, Number(tz), Number(tx), Number(ty), qstr);
-    if (!byPath.has(path)) byPath.set(path, []);
-    byPath.get(path).push(t.el);
-  }
-
-  let committed = false;
-  const checkCache = !playing && !brushDrag;
+  const cmp = state.compare && { ...state.compare }, queries = tileQueries(win, cmp), q = queries.join(" ");
+  const tiles = collectCurrentTiles(z), missing = ({ el }) => !el.parts || el.dataset.q !== q, need = tiles.filter(missing);
+  const run = new AbortController(), { signal } = run, start = performance.now();
+  Object.assign(scrub, { run, q, since: start });
+  let committed = false, fetched = 0, asked = 0, readyMs = 0, lastSt = null;
+  const told = playing || brushDrag ? undefined : (numbers) => { lastSt = parseServerTiming(numbers.headers.get("Server-Timing")); };
   try {
-    let totalPts = 0, lastSt = null, liveCount = 0;
-    const answers = [];
-    const fetched = await Promise.all([...byPath.entries()].map(async ([path, els]) => {
-      let absUrl = "", prevResN = 0, ft0 = 0;
-      if (checkCache) {
-        absUrl = new URL(path, location.origin).href;
-        prevResN = prepResourceTiming(absUrl);
-        ft0 = performance.now();
-      }
-      const resp = await fetch(path, { signal: ctrl.signal });
-      if (!resp.ok) {
-        const err = new Error(`${resp.status}`);
-        err.httpStatus = resp.status;
-        throw err;
-      }
-      answers.push(resp);
-      const pts = Number(resp.headers.get("X-Points") || 0);
-      totalPts += pts;
-      const st = checkCache ? parseServerTiming(resp.headers.get("Server-Timing")) : null;
-      const blob = await resp.blob();
-      if (checkCache) {
-        if (!wasServedFromBrowserCache(absUrl, ft0, prevResN)) {
-          liveCount++;
-          if (st) lastSt = st;
-        }
-      } else {
-        liveCount++;
-      }
-      const imgs = await Promise.all(els.map(() => decodeBlobToImage(blob)));
-      return { path, els, imgs, pts };
-    }));
-
-    if (scrub.activeRun !== myRun || epoch !== scrub.epoch || state.current !== ds || map.getZoom() !== z || ctrl.signal.aborted) return;
-    if (areMixed("frame", ds, answers, scheduleScrubFrame)) return;
-    const readyMs = performance.now() - frameStart;
-
-    await new Promise((resolve) => {
-      requestAnimationFrame(() => {
-        if (scrub.activeRun !== myRun || epoch !== scrub.epoch || state.current !== ds || map.getZoom() !== z || ctrl.signal.aborted) {
-          resolve();
-          return;
-        }
-        for (const item of fetched) {
-          for (let i = 0; i < item.els.length; i++) {
-            const el = item.els[i];
-            if (!el.isConnected) continue;
-            if (el.firstChild) el.replaceChild(item.imgs[i], el.firstChild);
-            else el.append(item.imgs[i]);
-            el.dataset.q = qstr;
-            delete el.dataset.pendingQ;
-            el.dataset.points = String(item.pts);
-            el.classList.remove("stale");
-            el.classList.add("leaflet-tile-loaded");
-            el.style.opacity = "";
-          }
-        }
-        $("error").style.display = "none";
-        state.tileError = false;
-        state.committedQ = qstr;
-        state.committedWin = win;
-        state.committedContrast = contrastOn;
-        state.committedCompare = cmp;
-        updateLegend(z, maxOv, ds, cmp);
-        updateInsightLine();
-        committed = true;
-        refreshMortonIfVisible();
-        if (playing) writeAddress(false);
-        const now = performance.now();
-        updateLatency(readyMs, "Scrub frame", liveCount === 0 ? "cache" : `${fetched.length}t`);
-        if (lastSt && !playing) recordServerTiming(lastSt);
-        if ((!playing && !brushDrag) || now - scrub.lastLogAt >= 200) {
-          scrub.lastLogAt = now;
-          logRequest(200, `/tiles/${ds.id}/${z}/* (${fetched.length})${qstr}`, `${format(totalPts)} pts`);
-        }
-        window.dispatchEvent(new CustomEvent("gpstiles:frame", {
-          detail: { q: qstr, tiles: tiles.length, fetched: fetched.length, readyMs, commitMs: now - frameStart, t0: win ? win.t0 : null, t1: win ? win.t1 : null },
-        }));
-        resolve();
-      });
-    });
-  } catch (error) {
-    if (error.name !== "AbortError") {
-      if (scrub.activeRun !== myRun || epoch !== scrub.epoch || ctrl.signal.aborted) return;
-      ctrl.abort();
-      stopPlay();
-      state.tileError = true;
-      updateLegend(z, undefined, ds, state.committedCompare);
-      updateInsightLine();
-      showError(error.httpStatus ? `Tile error: HTTP ${error.httpStatus}`
-        : error instanceof TypeError ? "Tile requests fail: is the server running?"
-        : `Tile error: ${error.message || "decode failed"}`);
-      for (const t of need) if (t.el.isConnected) t.el.classList.add("stale");
+    if (need.length) {
+      const all = await Promise.all(need.map(({ el, tileKey }) => Promise.all(queries.map((query) => {
+        const path = tilePath(ds, tileKey, query), here = (el.parts || []).find((part) => part.path === path);
+        if (!here && !kept.has(path)) asked++;
+        return here || numbersOf(ds, path, signal, told);
+      }))));
+      readyMs = performance.now() - start;
+      if (signal.aborted) return;
+      await new Promise((resolve, reject) => { requestAnimationFrame(resolve); signal.onabort = reject; }); // a hidden page has no frames
+      need.forEach((tile, i) => { if (missing(tile)) { fetched++; fillTile(tile.el, q, all[i]); } });
     }
+    committed = true;
+    commitWindow(win, contrastOn, cmp);
+    // Tiles beside the screen that are of another time go: moving the map would show them.
+    for (const [key, { el }] of Object.entries(heat._tiles)) if (el.dataset.q !== q && el.dataset.pendingQ !== q) heat._removeTile(key);
+    draw(shownTiles(), committedTop(), !!cmp);
+    for (const { el } of need) el.ready(undefined, true);
+    updateLegend();
+    hideError();
+    watchBehind(true);
+    addUpView();
+    askHover();
+    if (playing) writeAddress(false);
+    window.dispatchEvent(new CustomEvent("gpstiles:frame", { detail: { q, tiles: tiles.length, fetched, readyMs,
+      commitMs: performance.now() - start, t0: win ? win.t0 : null, t1: win ? win.t1 : null } }));
+    if (!fetched) return;
+    refreshMortonIfVisible();
+    updateLatency(readyMs, "Scrub frame", asked === 0 ? "cache" : `${asked}t`);
+    if (lastSt) recordServerTiming(lastSt);
+    const now = performance.now();
+    if ((!playing && !brushDrag) || now - scrub.lastLogAt >= 200) {
+      scrub.lastLogAt = now;
+      const points = new Map(need.map(({ el, tileKey }) => [tileKey, el.parts[0].points])); // the world may be on the screen more than once
+      logRequest(200, `/tiles/${ds.id}/${z}/* (${fetched})${q}`, `${format([...points.values()].reduce((a, b) => a + b))} pts`);
+    }
+  } catch (error) {
+    if (signal.aborted) return;
+    run.abort();
+    stopPlay();
+    setBehind(upToDate() ? "" : "Tiles failed to load. Move the pale map, which is still the one before, to try again.");
+    // A tile that waits for the frame isn't painted, and must not look like a place without points.
+    for (const { el } of collectCurrentTiles(z)) if (el.dataset.q !== state.committedQ) el.classList.add("failed");
+    showTileError(error);
+    countView();
+    askHover();
   } finally {
-    if (scrub.activeRun === myRun) {
-      scrub.activeRun = 0;
-      if (scrub.ctrl === ctrl) scrub.ctrl = null;
-      if (committed && epoch === scrub.epoch) onPlayFrameCommitted(true);
-      if (scrub.pending && !moving && epoch === scrub.epoch && scrub.activeRun === 0) void runScrubFrame();
+    if (scrub.run === run) {
+      scrub.run = null;
+      if (committed) onPlayFrameCommitted(fetched > 0);
+      if (scrub.pending && !moving && !scrub.run) void runScrubFrame();
     }
   }
 }
@@ -770,12 +963,12 @@ function timeQuery(prefix) {
   const f = timeFilter();
   return f ? `${prefix}t0=${f.t0}&t1=${f.t1}` : "";
 }
-function syncBrush() {
+function syncBrush(fromIdx, toIdx) {
   const t = state.time, el = $("time-brush"), elA = $("time-brush-a");
   if (!t || !el) return;
   const span = t.maxBucket + 1;
-  el.style.left = `${(t.fromIdx / span) * 100}%`;
-  el.style.width = `${((t.toIdx - t.fromIdx + 1) / span) * 100}%`;
+  el.style.left = `${(fromIdx / span) * 100}%`;
+  el.style.width = `${((toIdx - fromIdx + 1) / span) * 100}%`;
   if (elA) {
     if (state.compare) {
       elA.hidden = false;
@@ -952,7 +1145,7 @@ function fetchMergedHistogram(boxes, signal) {
   const bins = window.innerWidth > 700 ? 256 : 128;
   return Promise.all(boxes.map((bbox) =>
     fetch(`/api/datasets/${ds.id}/histogram?${bbox}&bins=${bins}${pinned(ds)}`, { signal }).then(async (r) => {
-      if (r.status === 409) maybeRefreshVersion(ds, r);
+      if (r.status === 409) recount(ds);
       if (!r.ok) throw r.status;
       const st = parseServerTiming(r.headers.get("Server-Timing"));
       return { part: await r.json(), st };
@@ -1108,22 +1301,24 @@ function exitCompareMode(refresh = true) {
 function syncTimeUI() {
   const t = state.time;
   if (!t) return;
-  const fromUtc = formatUtc(t.min + t.fromIdx * t.step);
-  const toUtc = formatUtc(t.min + t.toIdx * t.step);
-  $("time-from").value = String(t.fromIdx);
-  $("time-to").value = String(t.toIdx);
+  // While it plays, the next window is set before the map shows it.
+  const { fromIdx, toIdx } = playing ? state.committedWin || { fromIdx: 0, toIdx: t.maxBucket } : t;
+  const fromUtc = formatUtc(t.min + fromIdx * t.step);
+  const toUtc = formatUtc(t.min + toIdx * t.step);
+  $("time-from").value = String(fromIdx);
+  $("time-to").value = String(toIdx);
   $("time-from").setAttribute("aria-valuetext", fromUtc);
   $("time-to").setAttribute("aria-valuetext", toUtc);
   $("time-from-label").textContent = fromUtc;
   $("time-to-label").textContent = toUtc;
-  const filtered = t.fromIdx > 0 || t.toIdx < t.maxBucket;
+  const filtered = fromIdx > 0 || toIdx < t.maxBucket;
   $("time-reset").disabled = (!filtered && !state.compare) || t.maxBucket === 0;
   $("time-compare").disabled = t.maxBucket < 1;
   $("time-play").textContent = playing ? "Pause" : "Play";
   $("time-play").classList.toggle("on", playing);
   $("time-play").disabled = t.maxBucket === 0 || !!state.compare;
-  $("time-prev").disabled = t.maxBucket === 0 || t.fromIdx === 0;
-  $("time-next").disabled = t.maxBucket === 0 || t.toIdx >= t.maxBucket;
+  $("time-prev").disabled = t.maxBucket === 0 || fromIdx === 0;
+  $("time-next").disabled = t.maxBucket === 0 || toIdx >= t.maxBucket;
   $("time-speed").disabled = t.maxBucket === 0 || !!state.compare;
   $("time-speed").textContent = PLAY_SPEEDS[playSpeedIdx].label;
   $("time-loop").disabled = t.maxBucket === 0 || !!state.compare;
@@ -1131,15 +1326,15 @@ function syncTimeUI() {
   $("time-loop").setAttribute("aria-pressed", String(playLoop));
   $("time-contrast").checked = state.contrast;
   $("time-contrast").disabled = t.maxBucket === 0 || !!state.compare;
-  syncBrush();
+  syncBrush(fromIdx, toIdx);
   if (!playing && state.compare) syncCompareUI();
   const f25 = Math.floor(t.maxBucket / 4), l25 = Math.ceil((t.maxBucket * 3) / 4);
   for (const btn of $("time-presets").children) {
     const p = btn.dataset.preset;
     btn.classList.toggle("on", !state.compare && t.maxBucket > 0 && (
       (p === "all" && !filtered) ||
-      (p === "first25" && t.fromIdx === 0 && t.toIdx === f25 && filtered) ||
-      (p === "last25" && t.fromIdx === l25 && t.toIdx === t.maxBucket && filtered)));
+      (p === "first25" && fromIdx === 0 && toIdx === f25 && filtered) ||
+      (p === "last25" && fromIdx === l25 && toIdx === t.maxBucket && filtered)));
   }
 }
 function applyTimeFilter(immediateHash = true, forceRefresh = false) {
@@ -1157,6 +1352,7 @@ function applyTimeFilter(immediateHash = true, forceRefresh = false) {
   state.time.appliedFrom = state.time.fromIdx;
   state.time.appliedTo = state.time.toIdx;
   state.time.appliedContrast = state.contrast;
+  if (forceRefresh) invalidateScrub(); // no frame of one time any more if two are compared, or the other way round
   if (changed) scheduleScrubFrame();
   countView();
   askHover();
@@ -1168,9 +1364,8 @@ function applyTimeFilter(immediateHash = true, forceRefresh = false) {
 function invalidateCounts() {
   countsDirty = true;
   hotspotsDirty = true;
-  if (viewCtrl) { viewCtrl.abort(); viewCtrl = null; }
-  viewAsked++;
-  forgetHover();
+  forgetView();
+  if (!mouseAt || !numbersUnder(mouseAt)) forgetHover();
   if (state.areaA) {
     if (areaACtrl) { areaACtrl.abort(); areaACtrl = null; }
     areaAAsked++;
@@ -1201,7 +1396,7 @@ function invalidateCounts() {
 }
 function scheduleTimeFilter() {
   syncTimeUI();
-  if (!state.compare) scheduleScrubFrame();
+  if (state.compare) watchBehind(); else scheduleScrubFrame();
   invalidateCounts();
   invalidateHotspots(false);
   clearTimeout(timeTimer);
@@ -1252,8 +1447,7 @@ function advancePlayWindow() {
   t.appliedFrom = t.fromIdx;
   t.appliedTo = t.toIdx;
   invalidateCounts();
-  syncTimeUI();
-  scheduleScrubFrame();
+  scheduleScrubFrame(); // the time that is written there changes with the picture
 }
 function startPlay() {
   const t = state.time;
@@ -1262,8 +1456,6 @@ function startPlay() {
   timeTimer = null;
   invalidateCounts();
   invalidateHotspots(false);
-  $("in-view").textContent = "…";
-  $("in-view-ms").textContent = "";
   playing = true;
   if (t.fromIdx === 0 && t.toIdx === t.maxBucket) {
     playWidth = t.maxBucket >= 12 ? Math.max(1, Math.round(t.maxBucket / 12)) : 0;
@@ -1280,7 +1472,7 @@ function startPlay() {
   scheduleScrubFrame();
 }
 function onPlayFrameCommitted(alreadyOnVsync = true) {
-  if (!playing || !state.time) return;
+  if (!playing || !state.time || !upToDate()) return; // a frame of before Play was pressed
   if (state.time.toIdx >= state.time.maxBucket && !playLoop) { stopPlay(true); return; }
   cancelAnimationFrame(playRaf);
   playRaf = 0;
@@ -1570,6 +1762,7 @@ function invalidateHotspots(clearList = false) {
   if (hsCtrl) { hsCtrl.abort(); hsCtrl = null; }
   hsAsked++;
   hotspotsDirty = true;
+  $("hotspots-list").classList.add("old");
   clearHotspotRings();
   if (clearList) {
     state.hotspots = [];
@@ -1578,6 +1771,7 @@ function invalidateHotspots(clearList = false) {
 }
 function scheduleHotspots(immediate = false) {
   hotspotsDirty = true;
+  $("hotspots-list").classList.add("old");
   clearTimeout(hsTimer);
   hsTimer = null;
   if (playing || brushDrag) {
@@ -1591,6 +1785,7 @@ function scheduleHotspots(immediate = false) {
 function renderHotspotsMessage(msg) {
   const list = $("hotspots-list");
   list.replaceChildren();
+  list.classList.remove("old");
   clearHotspotRings();
   state.hotspots = [];
   const el = document.createElement("div");
@@ -1601,6 +1796,7 @@ function renderHotspotsMessage(msg) {
 function renderHotspots(doc) {
   const list = $("hotspots-list");
   list.replaceChildren();
+  list.classList.remove("old");
   clearHotspotRings();
   const isDiff = doc && doc.mode === "diff";
   const items = [];
@@ -1639,7 +1835,7 @@ function renderHotspots(doc) {
       ? `Fly to ${coordLabel} (${format(h.count)} pts in cluster)`
       : `Fly to ${coordLabel}: ${format(h.count_a)} → ${format(h.count_b)} (${h.delta >= 0 ? "+" : ""}${format(h.delta)})`;
     btn.append(badge, name, val);
-    const fly = () => map.setView([h.lat, dispLon], Math.max(map.getZoom() + 1, h.zoom_suggest || 7), { animate: false });
+    const fly = () => goTo(h.lat, dispLon, Math.max(map.getZoom() + 1, h.zoom_suggest || 7));
     btn.addEventListener("click", fly);
     list.append(btn);
 
@@ -1675,16 +1871,14 @@ function loadHotspots() {
     if (f) extra.push(`t0=${f.t0}`, `t1=${f.t1}`);
   }
   if (ds.v) extra.push(`v=${ds.v}`);
-  const suffix = extra.join("&"), answers = [];
+  const suffix = extra.join("&");
   Promise.all(boxes.map((bbox) =>
-    fetch(`/api/datasets/${ds.id}/hotspots?${bbox}&${suffix}`, { signal: ctrl.signal }).then((r) => {
+    fetchOf(ds, `/api/datasets/${ds.id}/hotspots?${bbox}&${suffix}`, ctrl.signal).then((r) => {
       if (!r.ok) throw r.status;
-      answers.push(r);
       return r.json();
     })
   )).then((docs) => {
     if (ask !== hsAsked || state.current !== ds || playing || brushDrag) return;
-    if (areMixed("hotspots", ds, answers, () => { if (ask === hsAsked) loadHotspots(); })) return;
     if (docs.length === 1) { renderHotspots(docs[0]); return; }
     const merged = {
       id: ds.id, mode: docs[0].mode, eval_zoom: docs[0].eval_zoom,
@@ -1703,6 +1897,11 @@ $("show-rings").addEventListener("change", () => {
   else clearHotspotRings();
 });
 
+function goTo(lat, lon, zoom) { // at once, also in the middle of a zoom, when Leaflet ignores it
+  map._onZoomTransitionEnd();
+  map.setView([lat, lon], zoom, { animate: false });
+}
+
 // Coordinate jump form (pure local, zero external geocoder).
 $("jump-input").addEventListener("input", () => $("jump-input").classList.remove("invalid"));
 $("jump-form").addEventListener("submit", (e) => {
@@ -1717,7 +1916,7 @@ $("jump-form").addEventListener("submit", (e) => {
     return;
   }
   inp.classList.remove("invalid");
-  map.setView([lat, lon], z, { animate: false });
+  goTo(lat, lon, z);
 });
 
 // ---- Count helpers, View count, Hover & Floating Cursor Tooltip ----
@@ -1725,10 +1924,11 @@ function countBoxes(boxes, tq = timeQuery("&"), signal = undefined) {
   const ds = state.current;
   return Promise.all(boxes.map((bbox) => fetch(`/api/datasets/${ds.id}/count?${bbox}${tq}${pinned(ds)}`, { signal })
     .then(async (r) => {
-      if (r.status === 409) maybeRefreshVersion(ds, r);
+      if (r.status === 409) recount(ds);
       if (!r.ok) throw { status: r.status, why: (await r.text()).trim() };
       const st = parseServerTiming(r.headers.get("Server-Timing"));
       const answer = await r.json();
+      refusals = 0;
       return { count: answer.count, st };
     }))).then((items) => {
       let count = 0;
@@ -1737,25 +1937,78 @@ function countBoxes(boxes, tq = timeQuery("&"), signal = undefined) {
     });
 }
 
-let viewAsked = 0, viewCtrl = null;
+// The points on the screen, from the pixels of the tiles that the map shows: the same number that the server counts. undefined: some
+// tiles are still coming; null: there is one that can't be had.
+function sumOnScreen() {
+  const z = map.getZoom(), b = pixelsOnScreen(), across = 256 * 2 ** z;
+  const top = Math.max(b.min.y, 0), bottom = Math.min(b.max.y, across), left = b.min.x, right = Math.min(b.max.x, left + across);
+  let sum = 0, coming = false;
+  if (!heatOn() || state.behind) return null;
+  for (let y = Math.floor(top / 256); y * 256 < bottom; y++) {
+    for (let x = Math.floor(left / 256); x * 256 < right; x++) {
+      const tile = heat._tiles[`${x}:${y}:${z}`], el = tile && tile.el;
+      if (el && !el.parts && el.dataset.pendingQ === undefined) return null;
+      if (!el || !el.parts || el.dataset.q !== state.committedQ) { coming = true; continue; }
+      const { points, counts } = el.parts[0], x0 = Math.max(left - x * 256, 0), x1 = Math.min(right - x * 256, 256);
+      const y0 = Math.max(top - y * 256, 0), y1 = Math.min(bottom - y * 256, 256);
+      if (points === 0 || (x1 - x0) * (y1 - y0) === 65536) sum += points;
+      else for (let row = y0 * 256; row < y1 * 256; row += 256) for (let i = row + x0; i < row + x1; i++) sum += counts[i];
+    }
+  }
+  return coming ? undefined : sum;
+}
+let viewAsked = 0, viewCtrl = null, viewTimer = null;
+function forgetView() {
+  clearTimeout(viewTimer);
+  if (viewCtrl) { viewCtrl.abort(); viewCtrl = null; }
+  viewAsked++;
+  state.viewCount = null;
+  if (state.behind) noViewCount("…"); // beside a pale map, the number before would be that of neither time
+}
+function showViewCount(count, ms) {
+  state.viewCount = count;
+  $("in-view").textContent = format(count);
+  $("in-view-ms").textContent = ms;
+  updateInsightLine();
+  updateBoxStats();
+}
+function addUpView() {
+  const t0 = performance.now(), sum = sumOnScreen();
+  if (!Number.isFinite(sum)) return false;
+  if (upToDate()) forgetView();
+  showViewCount(sum, fmtMs(performance.now() - t0));
+  return true;
+}
+function noViewCount(text) {
+  $("in-view").textContent = text;
+  $("in-view-ms").textContent = "";
+  updateInsightLine();
+}
+// The server is asked only if the tiles can't tell, or if they take more than a second. Then the map shows that it is behind, too.
 function countView() {
   countsDirty = false;
-  if (viewCtrl) { viewCtrl.abort(); viewCtrl = null; }
-  const ask = ++viewAsked, ctrl = new AbortController();
+  forgetView();
+  if (upToDate() && addUpView()) return;
+  if (sumOnScreen() === null) { askView(); return; }
+  viewTimer = setTimeout(() => {
+    noViewCount("…");
+    viewTimer = setTimeout(() => { askView(); askHover(); }, 850);
+  }, 150);
+}
+function askView() {
+  if (viewCtrl) return; // the answer is on its way, or here
+  clearTimeout(viewTimer);
+  const ask = viewAsked, ctrl = new AbortController();
   viewCtrl = ctrl;
   countBoxes(viewBoxes(), timeQuery("&"), ctrl.signal)
     .then(({ count, st }) => {
       if (ask !== viewAsked) return;
-      state.viewCount = count;
-      $("in-view").textContent = format(count);
-      $("in-view-ms").textContent = st ? fmtMs(st.durMs) : "";
       if (st) recordServerTiming(st);
-      updateInsightLine();
-      updateBoxStats();
+      showViewCount(count, st ? fmtMs(st.durMs) : "");
     })
     .catch((e) => {
       if (e && e.name === "AbortError") return;
-      if (ask === viewAsked) { state.viewCount = null; $("in-view").textContent = "–"; $("in-view-ms").textContent = ""; }
+      if (ask === viewAsked) noViewCount(e.status === 409 && refusals < 5 ? "…" : "–"); // 409: counted again in a moment
     });
 }
 
@@ -1775,67 +2028,50 @@ function positionMapTip(clientX, clientY) {
   tip.style.top = `${Math.max(8, clientY - 28)}px`;
 }
 function forgetHover() {
-  clearTimeout(hoverTimer);
-  if (hoverCtrl) { hoverCtrl.abort(); hoverCtrl = null; }
-  hoverAsked++;
+  stopHover();
   $("hover").textContent = "–";
   $("hover-ms").textContent = "";
   hideMapTip();
 }
+function stopHover() {
+  clearTimeout(hoverTimer);
+  if (hoverCtrl) { hoverCtrl.abort(); hoverCtrl = null; }
+  hoverAsked++;
+}
+// The numbers of the pixel under the mouse in the tile that is shown there, [now] or [now, before]; null if there is none.
+function numbersUnder(point) {
+  if (!heatOn() || state.behind) return null;
+  const p = map.getPixelOrigin().add(map.containerPointToLayerPoint(point)).floor(), x = Math.floor(p.x / 256), y = Math.floor(p.y / 256);
+  const tile = heat._tiles[`${x}:${y}:${map.getZoom()}`];
+  return tile && tile.el.parts && tile.el.dataset.q === state.committedQ ? tile.el.parts.map((part) => part.counts[(p.y - y * 256) * 256 + p.x - x * 256]) : null;
+}
+function showHover([now, before], ms) {
+  const txt = before === undefined ? `${format(now)} point${now === 1 ? "" : "s"}`
+    : `${format(before)} → ${format(now)} (${now >= before ? "+" : ""}${format(now - before)})`;
+  $("hover").textContent = txt;
+  $("hover-ms").textContent = ms;
+  if ((!now && !before) || !mouseClient || drawing) { hideMapTip(); return; }
+  $("map-tip").textContent = txt;
+  $("map-tip").hidden = false;
+  positionMapTip(mouseClient.x, mouseClient.y);
+}
 function askHover() {
+  const known = mouseAt && !drawing && !moving && state.current && numbersUnder(mouseAt);
+  if (known) { stopHover(); showHover(known, ""); return; }
   forgetHover();
-  if (!mouseAt || drawing || !state.current) return;
+  if (!mouseAt || drawing || moving || !state.current) return;
   hoverTimer = setTimeout(() => {
     const ask = ++hoverAsked, bbox = pixelBox(map.containerPointToLayerPoint(mouseAt));
     if (!bbox) return;
-    const ctrl = new AbortController();
+    const ctrl = new AbortController(), wa = compareWindowA();
     hoverCtrl = ctrl;
-    if (state.compare && state.time) {
-      const wa = compareWindowA(), wb = compareWindowB();
-      Promise.all([
-        countBoxes([bbox], `&t0=${wa.t0}&t1=${wa.t1}`, ctrl.signal),
-        countBoxes([bbox], `&t0=${wb.t0}&t1=${wb.t1}`, ctrl.signal),
-      ]).then(([ra, rb]) => {
-        if (ask !== hoverAsked) return;
-        const d = rb.count - ra.count;
-        const sign = d >= 0 ? "+" : "";
-        const txt = `${format(ra.count)} → ${format(rb.count)} (${sign}${format(d)})`;
-        const st = mergeServerTimings([ra.st, rb.st]);
-        $("hover").textContent = txt;
-        $("hover-ms").textContent = st ? fmtMs(st.durMs) : "";
-        if (st) recordServerTiming(st);
-        if ((ra.count > 0 || rb.count > 0) && mouseClient && !drawing) {
-          $("map-tip").textContent = txt;
-          $("map-tip").hidden = false;
-          positionMapTip(mouseClient.x, mouseClient.y);
-        } else {
-          hideMapTip();
-        }
-      }).catch((e) => {
-        if (e && e.name === "AbortError") return;
-        if (ask === hoverAsked) { $("hover").textContent = "–"; $("hover-ms").textContent = ""; hideMapTip(); }
-      });
-      return;
-    }
-    countBoxes([bbox], timeQuery("&"), ctrl.signal)
-      .then(({ count, st }) => {
-        if (ask !== hoverAsked) return;
-        const txt = `${format(count)} point${count === 1 ? "" : "s"}`;
-        $("hover").textContent = txt;
-        $("hover-ms").textContent = st ? fmtMs(st.durMs) : "";
-        if (st) recordServerTiming(st);
-        if (count > 0 && mouseClient && !drawing) {
-          $("map-tip").textContent = txt;
-          $("map-tip").hidden = false;
-          positionMapTip(mouseClient.x, mouseClient.y);
-        } else {
-          hideMapTip();
-        }
-      })
-      .catch((e) => {
-        if (e && e.name === "AbortError") return;
-        if (ask === hoverAsked) { $("hover").textContent = "–"; $("hover-ms").textContent = ""; hideMapTip(); }
-      });
+    const windows = wa ? [timeQuery("&"), `&t0=${wa.t0}&t1=${wa.t1}`] : [timeQuery("&")];
+    Promise.all(windows.map((w) => countBoxes([bbox], w, ctrl.signal))).then((answers) => {
+      if (ask !== hoverAsked) return;
+      const st = mergeServerTimings(answers.map((a) => a.st));
+      if (st) recordServerTiming(st);
+      showHover(answers.map((a) => a.count), st ? fmtMs(st.durMs) : "");
+    }).catch((e) => { if ((!e || e.name !== "AbortError") && ask === hoverAsked) forgetHover(); });
   }, 100);
 }
 let switching = false;
@@ -1848,8 +2084,21 @@ map.on("mousemove", (event) => {
   askHover();
 });
 map.on("mouseout", () => { mouseAt = null; mouseClient = null; forgetHover(); });
-map.on("movestart", () => { moving = true; invalidateScrub(); forgetHover(); });
-map.on("moveend", () => { moving = false; if (switching) return; updateView(); scheduleScrubFrame(); askHover(); });
+map.on("movestart move", () => { // only "move" if the window gets another size
+  if (moving) return;
+  moving = true;
+  invalidateScrub();
+  forgetHover();
+});
+let sizeSeen = map.getSize(), resized = 0;
+map.on("moveend", () => {
+  moving = false;
+  sizeSeen = map.getSize();
+  if (switching) return;
+  updateView();
+  queueMicrotask(scheduleScrubFrame); // when Leaflet, too, has heard of it: then all new tiles are there
+  askHover();
+});
 
 // ---- Box tool, live drag count, Area A vs Area B comparison, and CSV export ----
 let drawing = false, corner = null, box = null, boxBounds = null, pressedAt = null, justDrewBox = false, drawPointerId = null;
@@ -1876,7 +2125,7 @@ function updateBoxStats() {
   const densStr = fmtDensity(lastBoxCount / km2);
   let pctStr = "";
   const inViewport = map.getBounds().contains(boxBounds);
-  if (inViewport && state.viewCount && state.viewCount > 0 && lastBoxCount <= state.viewCount) {
+  if (inViewport && upToDate() && state.viewCount > 0 && lastBoxCount <= state.viewCount) {
     pctStr = ` · ${((lastBoxCount / state.viewCount) * 100).toFixed(1)}% of view`;
   } else if (state.current && state.current.points > 0) {
     pctStr = ` · ${((lastBoxCount / state.current.points) * 100).toFixed(lastBoxCount * 1000 < state.current.points ? 2 : 1)}% of all`;
@@ -2228,7 +2477,7 @@ function countBox(bounds, refreshHist = true) {
       renderAreaComparison();
     })
     .catch((status) => {
-      if (status && (status.name === "AbortError" || status.status === 409)) return; // 409: counted again in a moment
+      if (status && (status.name === "AbortError" || (status.status === 409 && refusals < 5))) return; // 409: counted again in a moment
       if (ask === boxAsked) {
         lastBoxCount = null;
         lastBoxWinKey = null; // no count will come
@@ -2358,7 +2607,7 @@ $("guide-copy").addEventListener("click", () => copyWithFeedback($("guide-copy")
 function parsePromMetrics(text) {
   const out = {
     rss: null, version: "", cacheUsed: 0, cacheCap: 0, cacheEntries: 0, cacheHits: 0, cacheMisses: 0,
-    chunkReads: 0, pngEncodes: 0, inline304: 0, conns: 0,
+    chunkReads: 0, inline304: 0, conns: 0,
     wApi: 0, wCnt: 0, wExp: 0, qApi: 0, qCnt: 0, qExp: 0, corrupt: 0, mutated: 0,
   };
   for (const raw of text.split("\n")) {
@@ -2378,7 +2627,6 @@ function parsePromMetrics(text) {
     else if (k === "gpstiles_cache_hits_total") out.cacheHits = v;
     else if (k === "gpstiles_cache_misses_total") out.cacheMisses = v;
     else if (k === "gpstiles_chunk_reads_total") out.chunkReads = v;
-    else if (k === "gpstiles_png_encodes_total") out.pngEncodes = v;
     else if (k === "gpstiles_tile_304_inline_total") out.inline304 = v;
     else if (k === "gpstiles_connections_active") out.conns = v;
     else if (k === 'gpstiles_workers_busy{pool="api"}') out.wApi = v;
@@ -2420,7 +2668,7 @@ function applyEngineStats(hz, m) {
     ? `${fmtBytes(m.cacheUsed)} / ${fmtBytes(m.cacheCap)} (${format(m.cacheEntries)})`
     : "disabled";
   $("eng-hit").textContent = totCache > 0 ? `${hitPct} (${format(m.cacheHits)} / ${format(totCache)})` : "–";
-  $("eng-io").textContent = `${format(m.chunkReads)} rd · ${format(m.pngEncodes)} png`;
+  $("eng-io").textContent = format(m.chunkReads);
   $("eng-304").textContent = format(m.inline304);
   const qSum = m.qApi + m.qCnt + m.qExp;
   $("eng-workers").textContent = `${m.wApi}/${m.wCnt}/${m.wExp}${qSum > 0 ? ` (q:${qSum})` : ""}`;
@@ -2483,16 +2731,13 @@ $("bench-btn").addEventListener("click", async () => {
   if (benchBusy || !state.current) return;
   const wasPlaying = playing;
   stopPlay(false);
-  const ds = state.current, z = map.getZoom(), qstr = tileQueryString(z);
+  const ds = state.current, [query] = tileQueries();
   const keys = tilesOnScreen();
   if (keys.length === 0) {
     if (wasPlaying) { countView(); askHover(); if (box && boxBounds) countBox(boxBounds, false); writeAddress(true); }
     return;
   }
-  const paths = keys.map((k) => {
-    const [tz, tx, ty] = k.split("/");
-    return tilePathFor(ds, Number(tz), Number(tx), Number(ty), qstr);
-  });
+  const paths = keys.map((key) => tilePath(ds, key, query));
   const gen = ++benchGen;
   const ctrl = new AbortController();
   benchCtrl = ctrl;
@@ -2516,17 +2761,15 @@ $("bench-btn").addEventListener("click", async () => {
     const m2 = await fetchMetricsSnapshot(ctrl.signal);
     if (gen !== benchGen || state.current !== ds) return;
     const d1Reads = Math.max(0, m1.chunkReads - m0.chunkReads);
-    const d1Pngs = Math.max(0, m1.pngEncodes - m0.pngEncodes);
     const d2Inline = Math.max(0, m2.inline304 - m1.inline304);
     const d2Reads = Math.max(0, m2.chunkReads - m1.chunkReads);
-    const d2Pngs = Math.max(0, m2.pngEncodes - m1.pngEncodes);
     const pass2 = ds.format !== 2
       ? `Revalidate  (${paths.length}t): ${fmtMs(revalMs)} · v1 .gpt (worker 304)`
       : d2Inline > 0
-        ? `Inline 304  (${paths.length}t): ${fmtMs(revalMs)} · +${d2Inline} 304 · +${d2Reads} rd · +${d2Pngs} png`
-        : `Revalidate  (${paths.length}t): ${fmtMs(revalMs)} · +0 inline 304 (cache bypassed?) · +${d2Reads} rd · +${d2Pngs} png`;
+        ? `Inline 304  (${paths.length}t): ${fmtMs(revalMs)} · +${d2Inline} 304 · +${d2Reads} rd`
+        : `Revalidate  (${paths.length}t): ${fmtMs(revalMs)} · +0 inline 304 (cache bypassed?) · +${d2Reads} rd`;
     $("bench-out").textContent =
-      `Warm reload (${paths.length}t): ${fmtMs(warmMs)} · +${d1Reads} rd · +${d1Pngs} png\n` +
+      `Warm reload (${paths.length}t): ${fmtMs(warmMs)} · +${d1Reads} rd\n` +
       `${pass2}\n` +
       `Server-wide /metrics deltas across visible tiles.`;
     $("bench-out").scrollIntoView({ block: "nearest" });
@@ -2629,8 +2872,8 @@ function show(dataset, view, hashTime = null, hashBox = null) { // hashBox: [w, 
   clearTimeout(hashTimer);
   hashTimer = null;
   state.current = dataset;
-  state.viewCount = null;
-  state.tileError = false;
+  forgetView();
+  noViewCount("…");
   $("export-time").checked = false;
   clearMortonInspector();
   invalidateHotspots(true);
@@ -2638,6 +2881,8 @@ function show(dataset, view, hashTime = null, hashBox = null) { // hashBox: [w, 
   $("bench-out").hidden = true;
   $("bench-btn").textContent = dataset.format === 2 ? "Prove it (warm + 304)" : "Prove it (v1 reload)";
   initTime(dataset, hashTime);
+  commitWindow(timeFilter(), state.contrast, state.compare && { ...state.compare });
+  setBehind("");
   clearBox(false);
   setDrawing(false);
   forgetHover();
@@ -2653,6 +2898,7 @@ function show(dataset, view, hashTime = null, hashBox = null) { // hashBox: [w, 
   const still = { animate: false };
   switching = true;
   try {
+    map._onZoomTransitionEnd(); // Leaflet ignores what is asked of it in the middle of a zoom
     if (view) map.setView([view.lat, view.lon], view.zoom, still);
     else if (dataset.view) map.fitBounds([[dataset.view[1], dataset.view[0]], [dataset.view[3], dataset.view[2]]], still);
     else map.setView([0, 0], 1, still);
@@ -2661,11 +2907,8 @@ function show(dataset, view, hashTime = null, hashBox = null) { // hashBox: [w, 
   }
   heat = new Heat({ maxZoom: 24, maxNativeZoom: 24, tileSize: 256, zIndex: 2, className: "heat-layer", opacity: state.heatOpacity });
   heat.on("tileunload", (e) => e.tile.abort.abort());
+  heat.on("load", () => { if (!addUpView()) countView(); askHover(); });
   if ($("show-heat").checked) heat.addTo(map);
-  state.committedWin = timeFilter();
-  state.committedContrast = state.contrast;
-  state.committedCompare = state.compare ? { ...state.compare } : null;
-  state.committedQ = tileQueryString(map.getZoom(), state.committedWin, state.committedContrast, dataset, undefined, state.committedCompare);
   if (typeof hashBox === "string") selectPoly(hashBox);
   else if (hashBox) {
     const turn = turnTo((hashBox[0] + hashBox[2]) / 2), b = L.latLngBounds([[hashBox[1], hashBox[0] + turn], [hashBox[3], hashBox[2] + turn]]);
@@ -2692,8 +2935,8 @@ function parseHash() {
     view = { zoom: clamp(Math.round(z), 0, 24), lat: clamp(y, -MAX_LAT, MAX_LAT), lon: ((x + 180) % 360 + 360) % 360 - 180 };
   }
   let hashTime = null, hashBox = null;
+  const p = new URLSearchParams(queryPart);
   if (queryPart) {
-    const p = new URLSearchParams(queryPart);
     const t0s = p.getAll("t0"), t1s = p.getAll("t1"), t0bs = p.getAll("t0b"), t1bs = p.getAll("t1b");
     const cs = p.getAll("contrast"), bs = p.getAll("box");
     const isInt = (s) => /^-?(0|[1-9][0-9]*)$/.test(s);
@@ -2724,31 +2967,29 @@ function parseHash() {
       hashBox = ps[0];
     }
   }
-  return { id, view, hashTime, hashBox };
+  return { id, view, hashTime, hashBox, query: p };
 }
 
-function syncBaseLight() {
-  const light = $("light-base").checked;
-  const el = base && base.getContainer();
-  if (el) el.classList.toggle("base-light", light);
-  $("map").classList.toggle("heat-light", light);
+function syncBase() {
+  if (!base) return;
+  if ($("show-base").checked) base.addTo(map); else map.removeLayer(base);
+  const el = base.getContainer();
+  if (el) el.classList.toggle("base-light", $("light-base").checked);
 }
 $("show-heat").addEventListener("change", (e) => {
+  if (!heat) return;
   if (e.target.checked) { heat.addTo(map); heat.setOpacity(state.heatOpacity); scheduleScrubFrame(); }
-  else { invalidateScrub(); map.removeLayer(heat); if (playing) onPlayFrameCommitted(false); }
+  else { invalidateScrub(); map.removeLayer(heat); scheduleScrubFrame(); }
 });
-$("show-base").addEventListener("change", (e) => {
-  if (!base) return;
-  if (e.target.checked) { base.addTo(map); syncBaseLight(); }
-  else map.removeLayer(base);
-});
-$("light-base").addEventListener("change", syncBaseLight);
-$("heat-opacity").addEventListener("input", (e) => {
-  const pct = Math.min(100, Math.max(25, Number(e.target.value) || 90));
+$("show-base").addEventListener("change", syncBase);
+$("light-base").addEventListener("change", syncBase);
+function syncOpacity() {
+  const pct = Math.min(100, Math.max(25, Number($("heat-opacity").value) || 90));
   state.heatOpacity = pct / 100;
   $("heat-opacity-val").textContent = `${pct}%`;
   if (heat) heat.setOpacity(state.heatOpacity);
-});
+}
+$("heat-opacity").addEventListener("input", syncOpacity);
 $("show-borders").addEventListener("change", (e) => {
   const on = e.target.checked;
   document.querySelectorAll("#map .heat-tile").forEach((t) => t.classList.toggle("tile-border", on));
@@ -2767,12 +3008,30 @@ $("panel-toggle").addEventListener("click", () => {
   if (!open) { $("engine-details").open = false; document.body.classList.remove("dev"); syncEnginePolling(); }
   if (open && state.time) drawSparkline();
 });
-window.addEventListener("resize", () => { if (state.time) drawSparkline(); });
+// On a phone the panel lies over the map: one can look through it while one of its sliders moves.
+for (const kind of ["input", "change", "pointerup", "pointercancel"]) {
+  $("side").addEventListener(kind, (e) => $("side").classList.toggle("through", kind === "input" && e.target.type === "range"));
+}
+window.addEventListener("resize", () => {
+  if (state.time) drawSparkline();
+  clearTimeout(resized); // Leaflet tells of it only if the middle moves by a whole pixel, 200 ms later
+  resized = setTimeout(() => { if (!sizeSeen.equals(map.getSize())) map.fire("moveend"); }, 300);
+});
 window.addEventListener("hashchange", () => {
   const wanted = parseHash(), dataset = state.datasets.find((d) => d.id === wanted.id);
+  setPaint(wanted.query);
+  repaint();
   if (dataset) show(dataset, wanted.view, wanted.hashTime, wanted.hashBox);
 });
 
+function titleButtons() {
+  for (const button of $("switch").children) {
+    const d = state.datasets.find((x) => x.id === button.dataset.id);
+    if (!d) continue;
+    const { title, unit } = datasetDisplay(d), size = d.storage && d.storage.bytes ? ` · ${fmtBytes(d.storage.bytes)}` : "";
+    button.title = `${title} (${format(d.points)} ${unit}${size}${d.time ? " · timed" : ""})`;
+  }
+}
 function start(datasets) {
   state.datasets = datasets;
   for (const d of datasets) {
@@ -2781,20 +3040,20 @@ function start(datasets) {
     button.dataset.id = d.id;
     button.textContent = disp.btn;
     if (d.time) button.classList.add("has-time");
-    const sz = d.storage && d.storage.bytes ? ` · ${fmtBytes(d.storage.bytes)}` : "";
-    const tm = d.time ? " · timed" : "";
-    button.title = `${disp.title} (${format(d.points)} ${disp.unit}${sz}${tm})`;
     button.addEventListener("click", () => show(state.datasets.find((x) => x.id === d.id) || d, null, null, null));
     $("switch").append(button);
   }
+  titleButtons();
   const wanted = parseHash();
   const first = datasets.find((d) => d.id === wanted.id) || datasets[0];
   if (!first) { showError("No datasets loaded."); return; }
   const same = first.id === wanted.id;
+  setPaint(wanted.query);
   show(first, same ? wanted.view : null, same ? wanted.hashTime : null, same ? wanted.hashBox : null);
   refreshEngine();
 }
-fetch("/api/datasets").then((r) => (r.ok ? r.json() : Promise.reject(new Error(`the server answered ${r.status}`))))
+if (!window.DecompressionStream) showError("This browser is too old for this map. Chrome 103, Firefox 113 and Safari 16.4 can show it.");
+else fetch("/api/datasets").then((r) => (r.ok ? r.json() : Promise.reject(new Error(`the server answered ${r.status}`))))
   .then(({ datasets, basemap: bm }) => {
     // serve --basemap: absent means OpenStreetMap, null none at all. The credit is text, so Leaflet gets it escaped.
     if (bm === null) $("show-base").parentElement.style.display = $("light-base").parentElement.style.display = "none";
@@ -2803,7 +3062,9 @@ fetch("/api/datasets").then((r) => (r.ok ? r.json() : Promise.reject(new Error(`
         maxNativeZoom: 19, maxZoom: 24, className: "base-dark", zIndex: 1,
         attribution: bm ? bm.credit.replace(/&/g, "&amp;").replace(/</g, "&lt;")
           : '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
-      }).addTo(map);
+      });
     }
     start(datasets);
+    syncBase(); // Firefox keeps the controls as they were before the page was loaded again
+    syncOpacity();
   }, (error) => showError(`Can't load the dataset list: ${error.message}`));

@@ -171,11 +171,19 @@ def test_a_run_file_that_cannot_be_hidden_is_reported_not_filled():
         good, runs = tmp / "good.pts", tmp / "runs"
         good.write_bytes(gpt.to_le_bytes([5, 4, 3]))
         runs.mkdir()
+        (runs / "probe").touch()
         deny = f"{getpass.getuser()} deny delete_child"
         subprocess.run(["chmod", "+a", deny, str(runs)], check=True)
         try:
+            for _ in range(100):  # does the system heed the rule? Once, on a very busy Mac, it didn't
+                try:
+                    (runs / "probe").unlink()
+                except PermissionError:
+                    break
+                (runs / "probe").touch()
+                time.sleep(0.05)
             result = build(tmp / "out.gpt", good, extra=("--tmp", runs))
-            left = list(runs.iterdir())
+            left = [path for path in runs.iterdir() if path.name != "probe"]
         finally:
             subprocess.run(["chmod", "-a", deny, str(runs)], check=True)
         assert result.returncode == 1 and result.stdout == "", result

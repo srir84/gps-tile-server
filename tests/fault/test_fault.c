@@ -122,9 +122,12 @@ static unsigned char *build_ref(size_t n, int timed, enum build_format fmt, uint
         if (fwrite(thdr, 1, sizeof thdr, in) != sizeof thdr)
             exit(2);
     }
+    const size_t once = n > 75000u ? n / 32u : 0u; /* a large file comes back to its places, but not to these: they lie before the others */
     for (size_t i = 0u; i < n; i++) {
-        uint32_t x = UINT32_C(0x10000000) + (uint32_t)((i * 7919u) & 0x00FFFFFFu);
-        uint32_t y = UINT32_C(0x10000000) + (uint32_t)((i * 6271u) & 0x00FFFFFFu);
+        const size_t place = i < once ? i : i % 75000u;
+        const uint32_t corner = i < once ? UINT32_C(0x08000000) : UINT32_C(0x10000000);
+        uint32_t x = corner + (uint32_t)((place * 7919u) & 0x00FFFFFFu);
+        uint32_t y = corner + (uint32_t)((place * 6271u) & 0x00FFFFFFu);
         unsigned char rec[16];
         put64(rec, geo_code(x, y));
         put64(rec + 8, (uint64_t)(INT64_C(1700000000) + (int64_t)((i % 64u) * 60u)));
@@ -1113,6 +1116,30 @@ static void test_verify_concurrent_mutation(const unsigned char *v2_buf, size_t 
             failf("verify_concurrent", (uint64_t)kind, 0,
                   "concurrent ctime/rename/truncate mutation did not return VERIFY_IO_ERROR");
     }
+}
+
+/* catches: a verify that takes much memory for its batches of points: 16 MB from step 43 on, where 7 had been enough. The
+ * second batch of this file is a little larger than the first one. */
+static void test_verify_memory(void)
+{
+    size_t len = 0u;
+    unsigned char *file = build_ref(540000u, 1, BUILD_FORMAT_V2, 131072u, &len, NULL, NULL);
+    int fd = write_temp_fd(file, len);
+    free(file);
+    if (fd < 0)
+        failf("verify_memory", 0u, 0, "no temporary file");
+    fi_reset_all();
+    fi_watch_memory();
+    struct verify_result r;
+    enum verify_status st = tilefile_verify_fd(fd, (uint64_t)len, &r);
+    const size_t most = fi_most_held();
+    fi_reset_all();
+    close(fd);
+    if (st != VERIFY_OK || r.count != 540000u)
+        failf("verify_memory", r.count, 0, "a right file isn't right");
+    if (fi_can_watch() ? most < 1048576u || most > 5u * 1048576u : most != 0u)
+        failf("verify_memory", most, 0, "verify holds more than 5 MiB, or nothing was measured");
+    g_total_sweeps++;
 }
 
 /* ---- 7. Raw binary import (--raw 16/24) fault sweeps (alloc OOM, short/EIO/EINTR fread, ENOSPC fwrite) ---- */
@@ -2870,6 +2897,7 @@ int main(int argc, char **argv)
 
     /* 6. Deterministic mid-verify concurrent mutation guard (ctime-only, rename-swap, truncate) */
     test_verify_concurrent_mutation(v2_timed, v2_len);
+    test_verify_memory();
 
     /* 7. Raw binary import (--raw 16/24) Nth-fault sweep (OOM, ENOSPC, EIO, SHORT, EINTR) */
     sweep_raw_import();

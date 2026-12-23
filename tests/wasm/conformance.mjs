@@ -370,7 +370,7 @@ async function main() {
   }
   assert.equal(goldenGpt, 50, "expected 50 gpt/gpt2 golden vectors");
   assert.equal(goldenSidecars, 94, "expected 94 sidecar golden vectors");
-  assert.equal(goldenCounts, 16, "expected 16 counts golden vectors");
+  assert.equal(goldenCounts, 17, "expected 17 counts golden vectors");
   assert.equal(goldenManifest, 56, "expected 56 manifest golden vectors");
   console.log(`  ok  WASM verified all ${goldenGpt + goldenCounts + goldenManifest + goldenSidecars} reader golden vectors (${goldenGpt} gpt/gpt2 + ${goldenCounts} GPSCNT1 + ${goldenManifest} .gpsm + ${goldenSidecars} .gpri, ${goldenPtsSkipped} pts skipped)`);
 
@@ -1204,6 +1204,22 @@ async function main() {
       assert.equal(expHead.headers["X-Rows"], "50");
       assert.equal(httpCall({ method: "GET", pathname: "/api/datasets/my-drop-2/export.csv", search: "?bbox=-74.05,40.68,-73.90,40.82", ifNoneMatch: "*" }).status, 304);
 
+      // catches: an answer of the browser reader that doesn't say of which version it is, so that the map page can't tell two of them apart.
+      const listed = () => JSON.parse(dec.decode(httpCall({ pathname: "/api/datasets" }).body)).datasets;
+      const nameOf = (id) => listed().find((d) => d.id === id).v;
+      const area = "?bbox=-74.05,40.68,-73.90,40.82", withTimes = listed().find((d) => d.time && d.v).id, { min, max } = listed().find((d) => d.id === withTimes).time;
+      for (const [id, route, search] of [["my-drop-2", "png", ""], ["my-drop-2", "counts", `?v=${nameOf("my-drop-2")}`], ["my-drop-2", "counts", "?v=0"], ["my-drop-2", "count", area],
+        ["my-drop-2", "hotspots", area], [withTimes, "png", ""], [withTimes, "counts", `?t0=${min}&t1=${max}&v=${nameOf(withTimes)}`], [withTimes, "count", area], [withTimes, "histogram", area + "&bins=64"], [withTimes, "hotspots", area]]) {
+        const pathname = route === "png" || route === "counts" ? `/tiles/${id}/0/0/0.${route}` : `/api/datasets/${id}/${route}`, whole = httpCall({ method: "GET", pathname, search });
+        assert.match(nameOf(id), /^[0-9a-f]{32}$/);
+        assert.deepEqual([whole.status, whole.headers["X-Snapshot"]], [200, nameOf(id)], pathname + search);
+        const any = httpCall({ method: "GET", pathname, search, ifNoneMatch: "*" }), told = ({ headers }) => [headers["X-Snapshot"], headers["Cache-Control"]];
+        assert.deepEqual([any.status, any.body.byteLength, ...told(any)], [304, 0, ...told(whole)], pathname + search);
+        if (!whole.headers.ETag) continue;
+        const short = httpCall({ method: "GET", pathname, search, ifNoneMatch: whole.headers.ETag });
+        assert.deepEqual([short.status, short.headers["X-Snapshot"]], [304, nameOf(id)], pathname + search);
+      }
+
       // 304-after-mutation: trip NotReadableError on fB (my-drop-2) -> If-None-Match MUST return 500 no-store, NEVER 304!
       fB.throwNotReadable = true;
       const mut304 = httpCall({ method: "GET", pathname: "/tiles/my-drop-2/0/0/0.png", search: "", ifNoneMatch: validEtag });
@@ -1291,6 +1307,8 @@ async function main() {
       const mTile = httpCall({ method: "GET", pathname: "/tiles/multi-seg/0/0/0.png", search: "" });
       assert.equal(mTile.status, 200);
       assert.equal(mTile.headers["X-Points"], "8000");
+      const atVersion = (v) => httpCall({ method: "GET", pathname: "/api/datasets/multi-seg/count", search: `?bbox=-74.1,40.6,-73.8,40.9&snapshot=${v}` }).status;
+      assert.deepEqual([atVersion(mTile.headers["X-Snapshot"]), atVersion("0".repeat(32))], [200, 409]);
       assert.equal(httpCall({ method: "GET", pathname: "/tiles/multi-seg/0/0/0.png", search: "", ifNoneMatch: mTile.headers.ETag }).status, 304);
       const mCnt = httpCall({ method: "GET", pathname: "/api/datasets/multi-seg/count", search: "?bbox=-74.1,40.6,-73.8,40.9" });
       assert.equal(mCnt.status, 200);

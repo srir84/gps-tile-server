@@ -1,0 +1,139 @@
+@ help
+usage: gpstiles <command> [arguments]
+
+commands:
+  help                     show this message
+  version, --version       print the gpstiles version
+  demo [--count N] [--port 8080] [--host 127.0.0.1] [-o OUT.gpt2] [--no-serve]
+                           generate 2M synthetic timed global flights (.gpt2) and open the map
+  where LON LAT --zoom Z   print the map tile zoom/x/y for a place
+  import (--lon-col C --lat-col C | --polyline C | --gpx | --raw 16|24) [--time-col C] [--delim D] [--skip N] [--strict] -o OUT.pts FILE...
+                           read CSV/TSV rows (column number or header name), polylines, GPX, or raw LE f64/i64 into .pts
+  build [--mem SIZE] [--tmp DIR] [--format v1|v2] [--time-step S | --grid A:S [--slot K]] -o OUT.gpt|.gpt2 IN.pts...
+                           sort the points into a .gpt (v1) or compressed .gpt2 (v2) file
+  manifest (add|drop|gc) MANIFEST.gpsm ...
+                           manage an opt-in disjoint time-epoch segment manifest (.gpsm)
+  merge [--mem SIZE] [--tmp DIR] [--compact] [--grid A:S] [-o OUT.gpt2|.gpsm] INPUT...
+                           merge .gpt2/.gpsm inputs into one .gpt2 or compact a .gpsm manifest by slot
+  info FILE.gpt|.gpt2|.gpsm
+                           print point count, file size, bounds, start view and densest pixel per zoom
+  verify FILE.gpt|.gpt2|.gpsm
+                           verify every checksum, block, pyramid tile, time index, and manifest
+  count FILE.gpt|.gpt2|.gpsm (Z X Y | --bbox W,S,E,N | --poly LON,LAT,...) [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain]
+                           print the number of points in a tile, bounding box or polygon
+  render FILE.gpt|.gpt2|.gpsm Z X Y [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain] -o OUT.png
+                           draw map tile Z/X/Y as a 256 x 256 heat-map PNG
+  bench FILE.gpt|.gpt2 [--t0 SEC --t1 SEC] [--cache-mib 64]
+                           time drawing tiles at each zoom: render only, no HTTP (p50/p99 in ms)
+  serve [--host 127.0.0.1] [--port 8080] [--timeout 10] [--cache-mib 64] [--access-log]
+        [--cors ORIGIN] [--allow-host HOST] [--allow-frame-origin ORIGIN] [--public-cache]
+        [--basemap URL|none] [--basemap-credit TEXT] FILE.gpt|.gpt2|.gpsm...
+                           serve the datasets' tiles and info over HTTP (--port 0: any free port)
+
+Run 'gpstiles <command> --help' for command options.
+@ version
+usage: gpstiles version | --version
+
+Print the gpstiles build version.
+@ demo
+usage: gpstiles demo [--count N] [--seed S] [--host 127.0.0.1] [--port 8080] [--cache-mib 64] [-o OUT.gpt2] [--no-serve]
+
+Generate synthetic timed global flights (.gpt2) and start the local map server.
+Options:
+  --count N        number of points (1..20000000, default 2000000)
+  --seed S         positive RNG seed (default 20240101)
+  --host IP        IPv4 address to listen on (default 127.0.0.1)
+  --port P         TCP port, or 0 for any free port (default 8080; auto-fallback if busy)
+  --cache-mib M    decompressed block cache MiB (0..4096, default 64)
+  -o OUT.gpt2      save the generated .gpt2 instead of deleting it on exit
+  --no-serve       generate -o OUT.gpt2 and exit without starting HTTP
+@ where
+usage: gpstiles where LON LAT --zoom Z
+
+Print the Slippy Map tile Z/X/Y containing (LON, LAT) at zoom Z (0..24).
+@ import
+usage: gpstiles import (--lon-col C --lat-col C | --polyline C | --gpx | --raw 16|24) [--time-col C] [--delim D] [--skip N] [--strict] -o OUT.pts FILE...
+
+Convert CSV/TSV, JSON coordinate polylines, or GPX files into binary .pts records.
+Options:
+  --lon-col C      1-based column number or CSV header name for longitude
+  --lat-col C      1-based column number or CSV header name for latitude
+  --time-col C     optional 1-based column number or header name (Unix sec or ISO-8601 UTC/offset)
+  --polyline C     1-based column holding JSON [[lon,lat],...] coordinate lists
+  --gpx            read <trkpt lat=... lon=...> elements from GPX files
+  --raw 16|24      read headerless LE binary records: 16 (f64 lon, f64 lat) or 24 (+ i64 ts)
+  --delim D        field separator character, or 'tab' (default ',')
+  --skip N         header lines to skip per file (default 0; 1 when header names are used)
+  --strict         fail (exit 1) without replacing -o if any malformed row is encountered
+  -o OUT.pts       output .pts file (written atomically)
+@ build
+usage: gpstiles build [--mem SIZE] [--tmp DIR] [--format v1|v2] [--time-step S | --grid A:S [--slot K]] -o OUT.gpt|.gpt2 IN.pts...
+
+Sort .pts records into a v1 .gpt or compressed v2 .gpt2 dataset file.
+Options:
+  --mem SIZE       sort memory budget, 1M..64G (default 1024M)
+  --tmp DIR        directory for temporary sorted runs (default: beside -o)
+  --format v1|v2   output format (auto-selected as v2 when -o ends in .gpt2)
+  --time-step S    quantization step in seconds for timed .gpt2 builds (default auto)
+  --grid A:S       align timed .gpt2 to global epoch grid (anchor A Unix sec, step S sec)
+  --slot K         require --grid input to fall strictly inside signed slot index K
+  -o OUT           output .gpt or .gpt2 file (written atomically)
+@ manifest
+usage: gpstiles manifest (add MANIFEST.gpsm SEG.gpt2... | drop MANIFEST.gpsm (--before SEC | --slot K | --file NAME) | gc MANIFEST.gpsm [--dry-run])
+
+Manage opt-in disjoint time-epoch segment manifests (.gpsm).
+Subcommands:
+  add MANIFEST.gpsm SEG.gpt2...              copy/validate segments and commit new manifest atomically
+  drop MANIFEST.gpsm --before SEC|--slot K|--file NAME  drop matching segments (keeping >= 1), or the
+                                             rollup by its file name; a rollup with dropped points goes too
+  gc MANIFEST.gpsm [--dry-run]               remove unreferenced segment and rollup files
+@ merge
+usage: gpstiles merge [--mem SIZE] [--tmp DIR] [--compact | --rollup] [--grid A:S] [-o OUT.gpt2|.gpsm] INPUT...
+
+Merge .gpt2/.gpsm datasets into one .gpt2 or compact a .gpsm manifest's same-slot segments.
+Options:
+  --mem SIZE       memory budget, 1M..64G (default 1024M)
+  --tmp DIR        temporary directory (default: beside -o)
+  --compact        compact a single MANIFEST.gpsm by merging segments sharing a slot
+  --rollup         add one file with all points of MANIFEST.gpsm without their times, so that maps and
+                   counts of all time ask this file and not every segment. It repeats the points, which
+                   takes about half as much disk again. Run it again to include segments added later
+  --grid A:S       emit an epoch-slot aligned .gpt2 when merging into a single file
+  -o OUT           output .gpt2 (or .gpsm with --compact)
+@ info
+usage: gpstiles info FILE.gpt|.gpt2|.gpsm
+
+Print point count, byte size, geographic bounds, default start view, max pixel counts, and v2/time/manifest metadata.
+@ verify
+usage: gpstiles verify FILE.gpt|.gpt2|.gpsm
+
+Stream-verify sort order, header stats, CRC-32 checksums, pyramid tiles, wavelet time index, and manifests.
+@ count
+usage: gpstiles count FILE.gpt|.gpt2|.gpsm (Z X Y | --bbox W,S,E,N | --poly LON,LAT,...) [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain]
+
+Count points in a tile, bounding box or polygon (edges included), optionally filtered by --t0/--t1.
+@ render
+usage: gpstiles render FILE.gpt|.gpt2|.gpsm Z X Y [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain] -o OUT.png
+
+Render tile Z X Y as a 256x256 heat-map PNG to -o OUT.png.
+@ bench
+usage: gpstiles bench FILE.gpt|.gpt2 [--t0 SEC --t1 SEC] [--cache-mib 64]
+
+Benchmark pure tile rendering (p50/p99/max ms) across zooms 0..24.
+@ serve
+usage: gpstiles serve [--host 127.0.0.1] [--port 8080] [--timeout 10] [--cache-mib 64] [--access-log] [--cors ORIGIN] [--allow-host HOST] [--allow-frame-origin ORIGIN] [--public-cache] [--basemap URL|none] [--basemap-credit TEXT] FILE.gpt|.gpt2|.gpsm...
+
+Serve up to 32 .gpt/.gpt2/.gpsm datasets over HTTP/1.1 with embedded map UI and REST API.
+Options:
+  --host IP                  IPv4 address to listen on (default 127.0.0.1)
+  --port P                   TCP port, or 0 for any free port (default 8080)
+  --timeout SEC              request timeout in seconds, 1..3600 (default 10)
+  --cache-mib M              shared decompressed block cache MiB, 0..4096 (default 64)
+  --access-log               emit one-line JSON access logs on stderr
+  --cors ORIGIN              send Access-Control-Allow-Origin: ORIGIN and answer OPTIONS preflight
+  --allow-host HOST          allow extra HTTP Host header hostname (repeatable, up to 16)
+  --allow-frame-origin ORIG  allow embedding map UI inside an iframe from ORIG
+  --public-cache             send Cache-Control: public instead of private on versioned (?v=) tiles
+  --basemap URL|none         the map's background from your tile server, https://HOST/{z}/{x}/{y}.png,
+                             or none: the page then asks no other host for anything
+  --basemap-credit TEXT      what the map names as the source of --basemap URL (default: its host)

@@ -4550,20 +4550,20 @@ static int extract_child(const struct wm_extract *x, uint32_t prefix, unsigned l
     return 1;
 }
 
-/* Room for `points` numbers and `runs` runs, three times each. */
+/* Room for `points` numbers and `runs` runs, three times each, and a little more: the next batch may be a little larger. */
 static int ensure_extract_room(struct wm_cursor *c, size_t points, size_t runs)
 {
     const size_t need = 3u * (points * sizeof(uint32_t) + runs * sizeof(struct wm_run));
     if (need <= c->room_bytes)
         return 0;
-    void *room = sys_malloc(need);
-    if (room == NULL) {
+    free(c->room); /* first: with a large batch, two of them are much memory */
+    c->room_bytes = 0u;
+    c->room = sys_malloc(need + need / 16u);
+    if (c->room == NULL) {
         wm_set_err(c, WM_E_NOMEM, 0);
         return -1;
     }
-    free(c->room);
-    c->room = room;
-    c->room_bytes = need;
+    c->room_bytes = need + need / 16u;
     return 0;
 }
 

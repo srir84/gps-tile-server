@@ -104,7 +104,7 @@ void render_color(uint64_t count, uint64_t max, unsigned char rgba[4])
     int stop = position >= 4.0 ? 3 : (int)position;
     double f = position - stop;
     for (int k = 0; k < 3; k++)
-        rgba[k] = (unsigned char)lround(STOPS[stop][k] + (STOPS[stop + 1][k] - STOPS[stop][k]) * f);
+        rgba[k] = (unsigned char)lround(STOPS[stop][k] + (STOPS[stop + 1][k] - STOPS[stop][k]) * f + RENDER_HALF_UP);
     rgba[3] = 255;
 }
 

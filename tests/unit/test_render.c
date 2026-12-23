@@ -8,6 +8,7 @@
 #include <string.h>
 #include <zlib.h>
 
+#include "area.h"
 #include "build.h"
 #include "geo.h"
 #include "gpt2.h"
@@ -110,6 +111,69 @@ static void colors_follow_the_log_scale(void)
 static uint32_t be32(const unsigned char *p)
 {
     return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+/* c, c^2, c^3 ... below 2^53 in p[1], p[2], p[3] ... Returns how many. */
+static unsigned powers(uint64_t c, uint64_t p[54])
+{
+    unsigned n = 0;
+    for (uint64_t v = 1; v < (UINT64_C(1) << 53) / c;)
+        p[++n] = v *= c;
+    return n;
+}
+
+/* Of c^j points where the densest pixel has c^k, the share on the log scale is the fraction j / k. So here the right color, and the right
+ * shade of a comparison, are found in whole numbers. */
+static void what_lies_between_two_shades_goes_up(void)
+{
+    static const int stops[5][3] = {{0x8c, 0x29, 0x81}, {0xb7, 0x37, 0x79}, {0xde, 0x49, 0x68}, {0xfe, 0x9f, 0x6d}, {0xfc, 0xfd, 0xbf}};
+    uint64_t p[54];
+    unsigned wrong = 0, between = 0;
+    for (uint64_t c = 2; c < 3000; c++) {
+        unsigned top = powers(c, p);
+        for (unsigned k = 1; k <= top; k++) {
+            for (unsigned j = 1; j <= k; j++) {
+                unsigned stop = 4 * j / k < 4 ? 4 * j / k : 3;
+                unsigned char got[4];
+                render_color(p[j], p[k], got);
+                for (int i = 0; i < 3; i++) {
+                    int times_2k = 2 * (stops[stop][i] * (int)k + (stops[stop + 1][i] - stops[stop][i]) * (int)(4 * j - stop * k)) + (int)k;
+                    between += times_2k % (int)(2 * k) == 0;
+                    wrong += got[i] != times_2k / (int)(2 * k);
+                }
+            }
+        }
+    }
+    CHECK_EQ_U64(0, wrong);
+    CHECK(between > 300);
+
+    static uint64_t none[RENDER_PIXELS], some[RENDER_PIXELS];
+    static unsigned char raw[256 * 257];
+    between = 0;
+    for (uint64_t c = 2; c < 120; c++) {
+        unsigned top = powers(c, p);
+        for (unsigned j = 1; j <= top; j++)
+            some[j] = p[j];
+        for (unsigned k = 1; k <= top; k++) {
+            for (int less = 0; less < 2; less++) {
+                unsigned char *png = NULL;
+                size_t size = 0, at = 8;
+                uLongf raw_size = sizeof raw;
+                CHECK(area_render_diff_png(less ? some : none, less ? none : some, p[k], &png, &size) == 0);
+                while (at + 12 < size && memcmp(png + at + 4, "IDAT", 4) != 0)
+                    at += 12 + be32(png + at);
+                CHECK(at + 12 < size && uncompress(raw, &raw_size, png + at + 8, be32(png + at)) == Z_OK && raw_size == sizeof raw);
+                for (unsigned j = 1; j <= k; j++) { /* 31 steps from the first shade of a rise (color 33) or of a drop (color 1) to the last */
+                    between += (62 * j + k) % (2 * k) == 0;
+                    wrong += raw[1 + j] != (less ? 1 : 33) + (62 * j + k) / (2 * k);
+                }
+                free(png);
+            }
+        }
+        memset(some, 0, sizeof some[0] * 54);
+    }
+    CHECK_EQ_U64(0, wrong);
+    CHECK(between > 500);
 }
 
 /* Validates every PNG chunk, CRC, IHDR/PLTE/tRNS/IDAT/IEND ordering, and every decoded RGBA pixel
@@ -873,6 +937,10 @@ const struct check_case render_cases[] = {
     {"pixel_counts_of_a_hand_made_tile",
      "x/y swapped, a pixel off by one, the bottom row drawn at the top, or a point of the next tile drawn in this one",
      pixel_counts_of_a_hand_made_tile},
+    {"what_lies_between_two_shades_goes_up",
+     "a tile that looks different on another computer, or on the map page, because a color that is exactly half way was once rounded up and once "
+     "down (step 46)",
+     what_lies_between_two_shades_goes_up},
     {"colors_follow_the_log_scale",
      "a linear scale, stops out of order, halves rounded to even, an empty pixel drawn opaque, log(0) for a max of 0 or 1, counts cut to 32 bits, or a tile outside the world drawn",
      colors_follow_the_log_scale},

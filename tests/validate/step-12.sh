@@ -74,8 +74,8 @@ with urllib.request.urlopen(f"{url}/api/datasets/porto/export.csv?bbox={bbox}&li
 assert len(rows) - 1 == min(count, 1000000), (len(rows), count)
 print(f"  ok  bbox={bbox} (Avenida dos Aliados): count {count:,} = Python's slow count · export {len(rows) - 1:,} rows")
 
-LOADED = """(() => { const t = [...document.querySelectorAll("#map .heat-tile img")];
-  return t.length > 0 && t.every((i) => i.complete && i.naturalWidth === 256); })()"""
+LOADED = """(() => { const t = [...document.querySelectorAll("#map .heat-tile")];
+  return t.length > 0 && t.every((i) => i.look); })()"""
 BASE_LOADED = """(() => { const t = [...document.querySelectorAll("#map .base-dark img")];
   return t.length > 0 && t.every((i) => i.complete); })()"""
 FADED_IN = """[...document.querySelectorAll("#map .leaflet-tile-loaded")].every((t) => getComputedStyle(t).opacity === "1")"""

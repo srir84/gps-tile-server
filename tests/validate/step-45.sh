@@ -688,8 +688,8 @@ if not browser.available():
 IN = "document.getElementById('map-frame').contentWindow"
 READY = f"""(() => {{ const f = document.getElementById("map-frame");
   if (!f || !f.src || !f.contentDocument || new URL(f.src).search !== f.contentWindow.location.search) return false; // no map, or still the one before
-  const all = [...f.contentDocument.querySelectorAll("#map .heat-tile img")];
-  return all.length > 8 && all.every((i) => i.complete && i.naturalWidth === 256) && all.length; }})()"""
+  const all = [...f.contentDocument.querySelectorAll("#map .heat-tile")];
+  return all.length > 8 && all.every((t) => t.look) && all.length; }})()"""
 web = online.Web(work, "--rtt", RTT, "--mbit", MBIT)
 
 
@@ -726,6 +726,16 @@ with browser.Browser(1440, 900) as b:
     assert not problems(b), problems(b)
     (ms1, mb1, n1, *_), (ms2, mb2, n2, *_) = visits
     assert mb1 > 0.2 and mb2 <= mb1 / 4 and ms2 < ms1, visits
+    # What the service worker hands to the page still says of which version it is: tiles and counts, also of a time.
+    told = b.js(f"""(async () => {{ const w = {IN}, ds = (await (await w.fetch("/api/datasets")).json()).datasets[0], out = [];
+        const tile = `/tiles/${{ds.id}}/${{w.document.querySelector("#map .heat-tile").dataset.tile}}`, time = `t0=${{ds.time.min}}&t1=${{ds.time.max}}`;
+        const box = `/api/datasets/${{ds.id}}`, at = `bbox=${{ds.bounds.join()}}&${{time}}`;
+        for (const path of [`${{tile}}.counts?v=${{ds.v}}`, `${{tile}}.counts?${{time}}&v=${{ds.v}}`, `${{tile}}.png?v=${{ds.v}}`, `${{box}}/count?${{at}}`, `${{box}}/histogram?bbox=${{ds.bounds.join()}}&bins=64`, `${{box}}/hotspots?${{at}}`]) {{
+            const r = await w.fetch(path);
+            out.push([path.replace(/^.*[/.]|[?].*$/g, ""), r.status, r.headers.get("X-Snapshot") === ds.v && ds.v.length === 32]);
+        }}
+        return out; }})()""")
+    assert len(told) == 6 and all(answer[1:] == [200, True] for answer in told), told
     ok(f"Chrome, first visit: all tiles are there after {ms1:.0f} ms, with {mb1:.2f} MB of data in {n1} requests; second visit: {ms2:.0f} ms, {mb2:.2f} MB")
 
     # The pages say which scripts may run, as gpstiles' own server does in a header.
@@ -743,8 +753,10 @@ with browser.Browser(1440, 900) as b:
     web.tell(line=[RTT, 2])  # slow enough to be in the middle of it
     b.js(f"(() => {{ const w = {IN}; w.ctl = new w.AbortController(); w.got = ''; w.fetch('{one}', {{ signal: w.ctl.signal }})"
          ".then((r) => r.text()).then((t) => { w.got = t; }, (e) => { w.got = e.name; }); })()")
-    time.sleep(0.7)
-    begun = data_of(web.tell()["asked"])[1]
+    begun, t0 = 0, time.monotonic()
+    while not begun and time.monotonic() - t0 < 10:
+        time.sleep(0.02)
+        begun = data_of(web.tell()["asked"])[1]
     b.js(IN + ".ctl.abort()")
     time.sleep(0.6)
     web.tell()
@@ -953,6 +965,15 @@ with browser.Browser(1200, 800) as b:
     b.wait("document.body.textContent.includes('gpstiles_')", 10)
     ok(f"a page whose own data are there and whose address names others on a slow server shows its own after {soon:.1f} s and the others after {then:.1f} s; an export that "
        f"fails leaves the map as it is, and the page says: {json.dumps(failed)}; the link to the metrics opens them")
+# The site's own list of data doesn't come: the page says so, also in Safari, which calls that an AbortError.
+with browser.Browser(600, 400) as b:
+    b.call("Page.addScriptToEvaluateOnNewDocument", source="""{ const real = window.fetch;
+        window.fetch = (path, options) => !String(path).endsWith("site.json") ? real(path, options)
+            : new Promise((done, failed) => options.signal.addEventListener("abort", () => failed(new DOMException("Fetch is aborted", "AbortError"))));
+        AbortSignal.timeout = () => { const stop = new AbortController(); setTimeout(() => stop.abort(), 500); return stop.signal; }; }""")
+    b.call("Page.navigate", url=web.url("site/index.html"))
+    b.wait("document.getElementById('bar-status').textContent === \"This page's list of data (site.json) doesn't come: load the page again\"", 20)
+    ok("a page whose list of data doesn't come says so")
 late.close()
 web.close()
 for n in native.values():

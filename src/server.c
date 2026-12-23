@@ -3246,22 +3246,29 @@ static double elapsed_ms_since(const struct timespec *start)
     return (double)timespec_diff_ns(start, &now) / 1e6;
 }
 
-static void format_server_timing(char *out, size_t cap, double dur_ms, const struct tilefile_explain *ex, int is_inline)
+/* The version (v in /api/datasets) of the data that this request is answered from; "" for a .gpt file. */
+static const char *answer_version(const struct server_ctx *s, const struct conn *c)
 {
-    if (out == NULL || cap == 0u)
-        return;
-    int n = 0;
-    if (is_inline) {
-        n = snprintf(out, cap, "Server-Timing: inline;dur=%.3f, reads;desc=\"0\", hits;desc=\"0\"\r\n", dur_ms);
-    } else if (ex != NULL) {
-        n = snprintf(out, cap,
-                     "Server-Timing: q;dur=%.3f, reads;desc=\"%" PRIu64 "\", hits;desc=\"%" PRIu64
-                     "\", ranks;desc=\"%" PRIu64 "\"\r\n",
-                     dur_ms, ex->chunk_reads, ex->cache_hits, ex->ranks);
-    } else {
-        n = snprintf(out, cap, "Server-Timing: q;dur=%.3f\r\n", dur_ms);
-    }
-    if (n <= 0 || (size_t)n >= cap)
+    return c->view != NULL ? c->view->v_tag : s->ds[c->ds_idx].v_tag;
+}
+
+/* What each tile, count, histogram and list of hotspots says of itself: its Server-Timing, and as X-Snapshot its version, so that whoever
+ * puts several answers together knows whether they fit. */
+#define ANSWER_HEADERS 224
+static void answer_headers(const struct server_ctx *s, const struct conn *c, double dur_ms, int is_inline, char out[ANSWER_HEADERS])
+{
+    const char *v = answer_version(s, c);
+    char snapshot[SERVER_VTAG_LEN + 16] = "";
+    if (v[0] != '\0')
+        snprintf(snapshot, sizeof snapshot, "X-Snapshot: %s\r\n", v);
+    const struct tilefile_explain *ex = &c->worker_ex;
+    int n = is_inline ? snprintf(out, ANSWER_HEADERS, "Server-Timing: inline;dur=%.3f, reads;desc=\"0\", hits;desc=\"0\"\r\n%s",
+                                 dur_ms, snapshot)
+                      : snprintf(out, ANSWER_HEADERS,
+                                 "Server-Timing: q;dur=%.3f, reads;desc=\"%" PRIu64 "\", hits;desc=\"%" PRIu64
+                                 "\", ranks;desc=\"%" PRIu64 "\"\r\n%s",
+                                 dur_ms, ex->chunk_reads, ex->cache_hits, ex->ranks, snapshot);
+    if (n <= 0 || n >= ANSWER_HEADERS)
         out[0] = '\0';
 }
 
@@ -3413,8 +3420,8 @@ static void finish_tile_resp(struct conn *c, struct server_ctx *s, const struct 
     c->resp_tile_size = size;
     tilefile_explain_get(&c->worker_ex);
     c->worker_dur_ms = elapsed_ms_since(w_t0);
-    char st_hdr[192];
-    format_server_timing(st_hdr, sizeof st_hdr, c->worker_dur_ms, &c->worker_ex, 0);
+    char st_hdr[ANSWER_HEADERS];
+    answer_headers(s, c, c->worker_dur_ms, 0, st_hdr);
     char etag_buf[SERVER_ETAG_SIZE];
     const char *etag;
     if (c->has_pre_etag) {
@@ -3485,7 +3492,7 @@ static const char *snapshot_moved(const struct server_ctx *s, const struct conn 
 {
     if (!c->route.has_snapshot)
         return NULL;
-    const char *now = c->view != NULL ? c->view->v_tag : s->ds[c->ds_idx].v_tag;
+    const char *now = answer_version(s, c);
     if (strcmp(now, c->route.v_tag) == 0)
         return NULL;
     snprintf(msg, 80, "the dataset's version is now %s", now);
@@ -3623,8 +3630,8 @@ static void run_api_request(struct server_ctx *s, struct conn *c)
             c->etag_verified = 1;
             tilefile_explain_get(&c->worker_ex);
             c->worker_dur_ms = elapsed_ms_since(&w_t0);
-            char st_hdr[192];
-            format_server_timing(st_hdr, sizeof st_hdr, c->worker_dur_ms, &c->worker_ex, 0);
+            char st_hdr[ANSWER_HEADERS];
+            answer_headers(s, c, c->worker_dur_ms, 0, st_hdr);
             set_resp_304(c, s, c->req_etag, tile_cache_control(s, c), st_hdr);
             break;
         }
@@ -3706,8 +3713,8 @@ static void run_api_request(struct server_ctx *s, struct conn *c)
             c->resp_tile_size = size;
             tilefile_explain_get(&c->worker_ex);
             c->worker_dur_ms = elapsed_ms_since(&w_t0);
-            char st_hdr[192];
-            format_server_timing(st_hdr, sizeof st_hdr, c->worker_dur_ms, &c->worker_ex, 0);
+            char st_hdr[ANSWER_HEADERS];
+            answer_headers(s, c, c->worker_dur_ms, 0, st_hdr);
             char etag_buf[SERVER_ETAG_SIZE];
             uint64_t mix_pts = pts_b ^ (pts_a * UINT64_C(0x9e3779b97f4a7c15));
             server_etag_compute_tile(png, size, mix_pts, 1, scale ^ UINT64_C(0xD1FF0000), etag_buf);
@@ -3789,8 +3796,8 @@ static void run_api_request(struct server_ctx *s, struct conn *c)
             }
         }
         tilefile_explain_get(&c->worker_ex);
-        char st_hdr[192];
-        format_server_timing(st_hdr, sizeof st_hdr, elapsed_ms_since(&w_t0), &c->worker_ex, 0);
+        char st_hdr[ANSWER_HEADERS];
+        answer_headers(s, c, elapsed_ms_since(&w_t0), 0, st_hdr);
         struct text t = {NULL, 0, 0, 0};
         add(&t, "{\"id\":\"%s\",\"count\":%" PRIu64 "}\n", r->dataset->id, found);
         set_resp_json_st(c, s, &t, hdrs, hlen, st_hdr);
@@ -3813,8 +3820,8 @@ static void run_api_request(struct server_ctx *s, struct conn *c)
             }
         }
         tilefile_explain_get(&c->worker_ex);
-        char st_hdr[192];
-        format_server_timing(st_hdr, sizeof st_hdr, elapsed_ms_since(&w_t0), &c->worker_ex, 0);
+        char st_hdr[ANSWER_HEADERS];
+        answer_headers(s, c, elapsed_ms_since(&w_t0), 0, st_hdr);
         struct text t = {NULL, 0, 0, 0};
         add(&t,
             "{\"id\":\"%s\",\"requested_bins\":%" PRIu32 ",\"bins\":%" PRIu32 ",\"active_bins\":%" PRIu32
@@ -3840,8 +3847,8 @@ static void run_api_request(struct server_ctx *s, struct conn *c)
         }
         tilefile_explain_get(&c->worker_ex);
         c->worker_dur_ms = elapsed_ms_since(&w_t0);
-        char st_hdr[192];
-        format_server_timing(st_hdr, sizeof st_hdr, c->worker_dur_ms, &c->worker_ex, 0);
+        char st_hdr[ANSWER_HEADERS];
+        answer_headers(s, c, c->worker_dur_ms, 0, st_hdr);
         struct text t = {NULL, 0, 0, 0};
         add(&t, "{\"id\":\"%s\",\"mode\":\"%s\",\"eval_zoom\":%u,\"hotspots\":[", r->dataset->id,
             r->has_diff ? "diff" : "hotspots", res.eval_zoom);
@@ -5225,8 +5232,8 @@ static void reactor_dispatch_parsed(struct server_ctx *s, struct conn *c, size_t
                         s->metrics.tile_304_bypass_total[BYPASS_UNVERIFIED]++;
                 } else {
                     s->metrics.tile_304_inline_total++;
-                    char st_hdr[128];
-                    format_server_timing(st_hdr, sizeof st_hdr, elapsed_ms_since(&c->req_start), NULL, 1);
+                    char st_hdr[ANSWER_HEADERS];
+                    answer_headers(s, c, elapsed_ms_since(&c->req_start), 1, st_hdr);
                     set_resp_304(c, s, c->req_etag, tile_cache_control(s, c), st_hdr);
                     reactor_finish_inline(s, c, metric_route_of_route(&r), active_conns, inline_ready);
                     return;
@@ -5738,10 +5745,10 @@ int server_run_opts(const char *host, unsigned port, unsigned timeout, const str
         int cn = strcmp(opts->cors_origin, "*") == 0
                      ? snprintf(s.cors_hdr, sizeof s.cors_hdr,
                                 "Access-Control-Allow-Origin: *\r\n"
-                                "Access-Control-Expose-Headers: X-Points, X-Points-A, X-Points-B, X-Rows, X-Total-Points, ETag, Server-Timing\r\n")
+                                "Access-Control-Expose-Headers: X-Points, X-Points-A, X-Points-B, X-Rows, X-Total-Points, X-Snapshot, ETag, Server-Timing\r\n")
                      : snprintf(s.cors_hdr, sizeof s.cors_hdr,
                                 "Access-Control-Allow-Origin: %s\r\nVary: Origin\r\n"
-                                "Access-Control-Expose-Headers: X-Points, X-Points-A, X-Points-B, X-Rows, X-Total-Points, ETag, Server-Timing\r\n",
+                                "Access-Control-Expose-Headers: X-Points, X-Points-A, X-Points-B, X-Rows, X-Total-Points, X-Snapshot, ETag, Server-Timing\r\n",
                                 opts->cors_origin);
         if (cn <= 0 || (size_t)cn >= sizeof s.cors_hdr) {
             fprintf(stderr, "gpstiles serve: --cors origin too long\n");
@@ -6083,11 +6090,11 @@ int server_run_opts(const char *host, unsigned port, unsigned timeout, const str
                                                  ds->corrupt, ds->mutated)) {
                     /* A ctime-only event or reload happened mid-render: downgrade immutable -> private, no-cache. */
                     ret->v_match = 0;
-                    char date[32], conn_hdr[96], st_hdr[192];
+                    char date[32], conn_hdr[96], st_hdr[ANSWER_HEADERS];
                     format_http_date(date);
                     unsigned max_left = SERVER_KEEPALIVE_MAX - ret->req_count - 1u;
                     format_conn_header(ret->keep_alive, s.idle_timeout, max_left, conn_hdr);
-                    format_server_timing(st_hdr, sizeof st_hdr, ret->worker_dur_ms, &ret->worker_ex, 0);
+                    answer_headers(&s, ret, ret->worker_dur_ms, 0, st_hdr);
                     const char *tile_ct =
                         ret->route.tile_fmt != 0u ? "application/vnd.gpstiles.counts" : "image/png";
                     size_t hlen = ret->route.kind == ROUTE_TILE

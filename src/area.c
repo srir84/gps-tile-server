@@ -1663,7 +1663,7 @@ int area_render_diff_png(const uint64_t counts_a[RENDER_PIXELS], const uint64_t 
                     t = 0.0;
                 else if (t > 1.0)
                     t = 1.0;
-                unsigned lvl = (unsigned)lround(t * 31.0);
+                unsigned lvl = (unsigned)lround(t * 31.0 + RENDER_HALF_UP);
                 if (lvl > 31u)
                     lvl = 31u;
                 row[1u + x] = (unsigned char)((surge ? 33u : 1u) + lvl);

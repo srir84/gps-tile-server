@@ -408,8 +408,8 @@ try:
     assert get_simple("/healthz")[0] == 200
 
     if browser.available():
-        loaded = """(() => { const t = [...document.querySelectorAll("#map .heat-tile img")];
-          return t.length > 0 && t.every((i) => i.complete && i.naturalWidth === 256); })()"""
+        loaded = """(() => { const t = [...document.querySelectorAll("#map .heat-tile")];
+          return t.length > 0 && t.every((i) => i.look); })()"""
         with browser.Browser(1280, 800) as chrome:
             chrome.open(f"http://127.0.0.1:{port}/#tdrive-timed/11/39.907/116.391")
             chrome.wait(loaded)

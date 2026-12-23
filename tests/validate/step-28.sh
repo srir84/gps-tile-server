@@ -65,7 +65,7 @@ ok "working tree links cleanly against step 12's src/render.c"
 
 # 3. Uncompressed tools/embed.sh fallback (no python3) + empty-asset C11 check.
 touch "$tmp_dir/empty.css"
-PYTHON=/nonexistent-py sh tools/embed.sh www/index.html www/app.css www/app.js "$tmp_dir/empty.css" > "$tmp_dir/www_uncomp.c" || fail "embed.sh od fallback failed"
+PYTHON=/nonexistent-py sh tools/embed.sh src/help.txt www/index.html www/app.css www/app.js "$tmp_dir/empty.css" > "$tmp_dir/www_uncomp.c" || fail "embed.sh od fallback failed"
 cc -std=c11 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror -Isrc -c "$tmp_dir/www_uncomp.c" -o "$tmp_dir/www_uncomp.o" || fail "uncompressed embed.sh output failed C11 compile"
 ok "tools/embed.sh uncompressed od fallback (incl. 0-byte asset) compiles cleanly under C11 -Werror"
 
@@ -599,9 +599,8 @@ try:
         """
         loaded = """(() => { const tiles = [...document.querySelectorAll('#map .heat-tile')];
           return tiles.length === 12 && tiles.every((t) => {
-            const i = t.querySelector('img'), cs = getComputedStyle(t);
-            return t.classList.contains('leaflet-tile-loaded') && cs.visibility !== 'hidden' && Number(cs.opacity) >= 0.99 &&
-              i && i.complete && i.naturalWidth === 256;
+            const cs = getComputedStyle(t);
+            return t.classList.contains('leaflet-tile-loaded') && cs.visibility !== 'hidden' && Number(cs.opacity) >= 0.99 && t.look;
           }); })()"""
         with browser.Browser(1024, 768) as chrome:
             chrome.call("Page.addScriptToEvaluateOnNewDocument", source=setup_js)
@@ -652,10 +651,9 @@ try:
                     if (tiles.length !== 12) blankFrames++;
                     const qs = new Set();
                     for (const t of tiles) {{
-                        const img = t.querySelector('img');
                         const cs = getComputedStyle(t);
                         if (!t.classList.contains('leaflet-tile-loaded') || cs.visibility === 'hidden' || Number(cs.opacity) < 0.9 ||
-                            !img || !img.complete || img.naturalWidth !== 256) blankFrames++;
+                            !t.look) blankFrames++;
                         qs.add(t.dataset.q || '');
                     }}
                     if (qs.size > 1) mixedFrames++;
@@ -690,7 +688,8 @@ try:
                 fromEl.dispatchEvent(new Event('input', {{bubbles: true}}));
                 toEl.value = String({win_b});
                 toEl.dispatchEvent(new Event('change', {{bubbles: true}}));
-                const primed = await waitFrame();
+                let primed = await waitFrame(); // maybe one for the first of the two changes comes before it
+                while (primed.t1 - primed.t0 !== {win_b * t_step}) primed = await waitFrame();
                 const primedSpan = primed.t1 - primed.t0;
                 const playCommits = [];
                 let lastPlay = performance.now();
@@ -742,7 +741,7 @@ try:
             assert stats["blankFrames"] == 0, stats
             assert stats["mixedFrames"] == 0, stats
             assert stats["tileRemovals"] == 0, stats
-            assert stats["blobCreated"] == stats["blobRevoked"] and stats["blobCreated"] >= 60 * 12, stats
+            assert stats["blobCreated"] == stats["blobRevoked"] == 0, stats  # tiles are painted from numbers
             assert stats["freshTileFetches"] >= 60 * 12, stats
             assert stats["primedSpan"] == win_b * t_step and stats["playWindowSpan"] == win_b * t_step, stats
             assert stats["readyP95"] <= 16.7, f"Chrome scrub ready p95 {stats['readyP95']:.2f}ms > 16.7ms ({stats})"
@@ -764,9 +763,12 @@ try:
                 a.value = '{lo_shot}'; a.dispatchEvent(new Event('input', {{bubbles: true}}));
                 b.value = '{hi_shot}'; b.dispatchEvent(new Event('change', {{bubbles: true}}));
             }})()""")
+            looks = "[...new Set([...document.querySelectorAll('#map .heat-tile')].map((t) => t.look))]"
+            chrome.wait(f"{looks}.length === 1 && state.committedQ.includes('t0=')")
+            was = chrome.js(looks)[0]
             chrome.click("#time-contrast")
             chrome.wait("document.getElementById('time-contrast').checked && location.hash.includes('contrast=1')")
-            chrome.wait("[...document.querySelectorAll('#map .heat-tile')].every((t) => (t.dataset.q || '').includes('max='))")
+            chrome.wait(f"{looks}.length === 1 && {looks}[0] !== {json.dumps(was)}")
             chrome.wait(loaded)
             chrome.screenshot(str(ROOT / "build/validate/step-28.png"))
 

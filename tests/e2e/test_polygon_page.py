@@ -641,14 +641,15 @@ def test_everything_on_screen_moves_to_the_new_data_together():
             assert page.text("hover") == f"{old} points" and old >= 40, (page.text("hover"), old)
             shares = {f"{before / 1840 * 100:.1f}% of view"}
             chrome.wait("document.getElementById('box-stats').textContent.endsWith('of view')")
-            # The first time /api/datasets fails, the second time its answer is from before the change. The view is counted last.
+            # The first time /api/datasets fails, the second time its answer is from before the change. The tiles, and with them the
+            # number of points in view, come last.
             chrome.js("""window.asked = []; window.stats = []; window.tries = 0; window.real = window.fetch;
                 window.before = null; real("/api/datasets").then((r) => r.text()).then((t) => { before = t; });
                 window.fetch = async (url, options) => {
                     asked.push(String(url));
                     if (url === "/api/datasets" && tries++ < 2) return tries === 1 ? new Response("busy", {status: 503}) : new Response(before);
                     const answer = await real(url, options);
-                    if (String(url).includes("/count?" + viewBoxes()[0])) await new Promise((r) => setTimeout(r, 600));
+                    if (String(url).startsWith("/tiles/")) await new Promise((r) => setTimeout(r, 600));
                     return answer;
                 };
                 new MutationObserver(() => stats.push(document.getElementById('box-stats').textContent))
@@ -658,7 +659,7 @@ def test_everything_on_screen_moves_to_the_new_data_together():
             assert server.get("/api/datasets/pts")[0] == 200
             new = here()
             assert new >= old + 90
-            chrome.js("askHover(); 0")  # as if the pointer had moved a little: this count is refused
+            chrome.js("countBox(boxBounds, false); 0")  # this count is refused
             chrome.wait(f"document.getElementById('hover').textContent === '{new} points'")
             chrome.wait("document.getElementById('in-view').textContent === '2,530'")
             after = page.wait_count()

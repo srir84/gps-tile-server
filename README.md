@@ -221,7 +221,7 @@ Number map squares in a "Z" pattern: two bits per zoom pick a quarter, so **ever
 - [`count_cell()` in `src/render.c`](src/render.c#L26) — 30-line implicit quadtree subdivision (v1 `.gpt` engine)
 - [`for64_encode_super()` in `src/for64.c`](src/for64.c#L116) — superblocked Frame-of-Reference delta compression
 - [`wm_range_count_many()` in `src/wm.c`](src/wm.c#L3348) — level-synchronous empty-dropping Wavelet-Matrix time engine
-- [`server_run()` in `src/server.c`](src/server.c#L5592) — non-blocking HTTP/1.1 keep-alive `poll()` reactor + isolated worker pools
+- [`server_run()` in `src/server.c`](src/server.c#L5599) — non-blocking HTTP/1.1 keep-alive `poll()` reactor + isolated worker pools
 
 ## Real-world gallery
 
@@ -263,17 +263,18 @@ Number map squares in a "Z" pattern: two bits per zoom pick a quarter, so **ever
 
 | Request | Returns |
 |---|---|
-| `GET /` | Embedded map-first Leaflet 1.9.4 analytics UI: auto-discovered hotspot rings, wide bottom timeline dock with Peak Finder, Blue/Red Time Diff compare mode, boxes and polygons drawn on the map (exact count, density, histogram, export and a link that brings them back), Area A vs B comparison, opacity & cursor tooltip, CSV export, and toggleable Engine Inspector |
+| `GET /` | Embedded map-first Leaflet 1.9.4 analytics UI, painted in the browser from exact numbers (points under the mouse, points in view and other colors need no request): auto-discovered hotspot rings, wide bottom timeline dock with Peak Finder, Blue/Red Time Diff compare mode, boxes and polygons drawn on the map (exact count, density, histogram, export and a link that brings them back), Area A vs B comparison, opacity & cursor tooltip, CSV export, and toggleable Engine Inspector |
 | `GET /healthz` | `200 {"status":"ok","datasets":N}`, or `503` immediately if any dataset is corrupt or mutated on disk |
 | `GET /metrics` | Prometheus text exposition (request counts, latency histograms, inline 304s, cache & queue gauges, process RSS, build info) |
 | `GET /api/datasets` &amp; `/api/datasets/{id}` | Dataset metadata: bounds, start view, `max_pixel`, `format`, its version `v`, `.gpt2` `storage` stats, optional `time` span |
 | `GET /tiles/{id}/{z}/{x}/{y}.png[?t0=&t1=[&t0b=&t1b=]&max=&v=]` | 256×256 heat-map PNG (`X-Points`, reactor-inline `304`, `?v=` immutable), or exact diverging Blue/Red `B − A` diff PNG with `&t0b=&t1b=` (`t0/t1` = A, `t0b/t1b` = B; `X-Points`, `X-Points-A/B`, worker-side `304`, `?v=` immutable) |
+| `GET /tiles/{id}/{z}/{x}/{y}.counts[?t0=&t1=&v=]` | The same tile as 65,536 exact numbers, about as many bytes as the PNG ([format](docs/FORMAT.md)): what the page paints from. `examples/gpstiles-counts.js` reads it for MapLibre and deck.gl |
 | `GET /api/datasets/{id}/count?(bbox=w,s,e,n\|poly=lon0,lat0,...)[&t0=&t1=][&snapshot=V]` | Exact JSON point count inside `bbox` or a simple non-self-intersecting polygon (`3..64` vertices, implicit closure, `ST_Covers` boundary inclusion, `<= 3,199` decoded bytes, HTTP `422` work budgets) and optional closed time interval (`Server-Timing`) |
 | `GET /api/datasets/{id}/histogram?(bbox=w,s,e,n\|poly=lon0,lat0,...)&bins=64\|128\|256[&snapshot=V]` | Wavelet-Matrix time distribution (`Σ counts == /count`, `Server-Timing`) |
 | `GET /api/datasets/{id}/hotspots[?bbox=w,s,e,n][&t0=&t1=][&t0b=&t1b=][&k=1..8][&v=]` | Spatially separated top-K clusters (or surges & drops in diff mode) with exact boundary clipping inside `bbox` (`Server-Timing`, `ETag`, `?v=` immutable) |
 | `GET /api/datasets/{id}/export.csv?(bbox=w,s,e,n\|poly=lon0,lat0,...)[&limit=N][&t0=&t1=][&include_time=1][&snapshot=V]` | Streamed CSV (`lon,lat`, or `lon,lat,time_utc` with `&include_time=1`; headers `X-Total-Points`, `X-Rows`; polygon exports stage up to `65,536` rows pre-header) |
 
-**Several questions about the same data:** a `.gpsm` can get new data between two requests. Pass the version you saw (`v` in `/api/datasets`) as `&snapshot=V`: every answer is then about exactly that version, or `409` with the new one.
+**Several questions about the same data:** a `.gpsm` can get new data between two requests. Pass the version you saw (`v` in `/api/datasets`) as `&snapshot=V`: every answer is then about exactly that version, or `409` with the new one. Tiles, counts, histograms and hotspots also say theirs in the header `X-Snapshot`.
 
 </details>
 

@@ -332,6 +332,7 @@ def test_counts_vs_png_cache_etag_inline304_corrupt_and_ctime_parity():
             # 6. True CRC corruption latch (restore nanosecond mtime after flipping superblock byte -> mutated stays 0,
             #    corrupt becomes 1, and BOTH .counts and tilejson.json fail closed 500 + no-store!).
             st_pre = os.stat(f_v2)
+            time.sleep(0.02)  # Linux counts a file's time of change in steps of up to 10 ms
             with open(f_v2, "r+b") as fh:
                 fh.seek(520)
                 b0 = fh.read(1)

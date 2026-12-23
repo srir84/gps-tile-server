@@ -25,7 +25,7 @@
   </div>
   <div id="points">–</div>
   <div class="sub"><span id="dataset-sub">GPS points</span> <small id="file" class="dev-only"></small> <span id="storage-meta" class="dev-only"></span></div>
-  <div id="insight-line" class="insight" hidden></div>
+  <div id="insight-line" class="insight" aria-live="off" hidden></div>
   <div id="title-actions">
     <button id="copy-link" class="tool tool-sm" type="button" title="Copy shareable map URL">Copy link</button>
     <button id="fit-view" class="tool tool-sm" type="button" title="Fit dataset overview">Overview</button>
@@ -127,18 +127,21 @@
       <label class="chip"><input type="checkbox" id="light-base"> Light</label>
       <label class="chip" title="Show tile grid &amp; click any tile to inspect its 64-bit Morton Z-order key slice"><input type="checkbox" id="show-borders"> Grid</label>
     </div>
-    <div class="row opacity-row">
-      <span>Heat opacity</span>
-      <input id="heat-opacity" type="range" min="25" max="100" step="5" value="90" aria-label="Heat map opacity">
-      <b id="heat-opacity-val">90%</b>
-    </div>
+    <label class="row slider">Heat opacity <input id="heat-opacity" type="range" min="25" max="100" step="5" value="90"><b id="heat-opacity-val">90%</b></label>
     <div id="morton-out" class="note mono" hidden></div>
   </section>
 
   <section id="legend-section">
-    <h2 id="legend-title">POINTS PER PIXEL</h2>
+    <div class="section-head">
+      <h2 id="legend-title">POINTS PER PIXEL</h2>
+      <select id="palette" aria-label="Colors">
+        <option value="heat">Heat</option><option value="viridis">Viridis (also for color-blind eyes)</option><option value="ice">Ice</option><option value="ink">Ink (for the light map)</option>
+      </select>
+    </div>
     <div id="legend-bar"></div>
     <div id="legend-labels"><span id="legend-min">1</span><span id="legend-mid"></span><span id="legend-max"></span></div>
+    <label class="row slider">Hide below <input id="paint-least" type="range" min="0" max="24" value="0"><b id="paint-least-val"></b></label>
+    <label class="row slider">Brightest from <input id="paint-top" type="range" min="5" max="100" value="100"><b id="paint-top-val"></b></label>
     <p id="legend-note" class="note">Log scale · identical across all tiles at this zoom.</p>
   </section>
 
@@ -164,7 +167,7 @@
         <div class="row">Health / RSS <b id="eng-health">–</b></div>
         <div class="row">CLOCK cache <b id="eng-cache">–</b></div>
         <div class="row">Cache hit rate <b id="eng-hit">–</b></div>
-        <div class="row">Block reads / PNGs <b id="eng-io">–</b></div>
+        <div class="row">Block reads <b id="eng-io">–</b></div>
         <div class="row">Inline 304s <b id="eng-304">–</b></div>
         <div class="row">Workers (api/cnt/exp) <b id="eng-workers">–</b></div>
         <div class="row">Query <b id="eng-query">–</b></div>
@@ -190,6 +193,7 @@
     <ul class="guide-tips">
       <li><b>Where to look:</b> click any numbered hotspot ring (auto-discovered from your current view).</li>
       <li><b>What changed:</b> click <b>Compare</b> on the timeline to render exact Blue (drop) / Red (surge) change maps.</li>
+      <li><b>Bring out detail:</b> <b>Hide below</b> leaves out thin traffic, <b>Brightest from</b> lifts faint streets, both without a request.</li>
       <li><b>Compare two places:</b> draw a box or a polygon, click <b>Pin Area A</b>, then draw Area B for side-by-side density.</li>
       <li><b>Shortcuts:</b> <code>Space</code> play/pause · <code>,</code> <code>.</code> step window · <code>Esc</code> cancel · click the RAM pill for Engine benchmarks.</li>
     </ul>

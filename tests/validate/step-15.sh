@@ -68,8 +68,8 @@ import sys
 url, tests, out = sys.argv[1:4]
 sys.path[:0] = [f"{tests}/oracle", f"{tests}/e2e"]
 import browser, osm_tile
-LOADED = """(() => { const t = [...document.querySelectorAll("#map .heat-tile img")];
-  return t.length > 0 && t.every((i) => i.complete && i.naturalWidth === 256); })()"""
+LOADED = """(() => { const t = [...document.querySelectorAll("#map .heat-tile")];
+  return t.length > 0 && t.every((i) => i.look); })()"""
 BASE_LOADED = """(() => { const t = [...document.querySelectorAll("#map .base-dark img")];
   return t.length > 0 && t.every((i) => i.complete); })()"""
 FADED_IN = """[...document.querySelectorAll("#map .leaflet-tile-loaded")].every((t) => getComputedStyle(t).opacity === "1")"""

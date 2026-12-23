@@ -1,5 +1,6 @@
 """The gpstiles command line: exit codes and messages scripts rely on (TESTING.md §10)."""
 import os
+import pathlib
 import subprocess
 
 
@@ -65,6 +66,40 @@ def test_subcommand_help_and_version_work():
     r_ver = run("--version")
     assert r_ver.returncode == 0 and r_ver.stdout.startswith("gpstiles "), r_ver
     assert "1.1.0-dev" not in r_ver.stdout, r_ver.stdout
+
+
+def test_help_and_usage_errors_say_what_the_help_file_says():
+    """catches: a command without a text in src/help.txt, a text that is cut or runs into the next one, a usage error that explains another command"""
+    text = (pathlib.Path(__file__).resolve().parents[2] / "src/help.txt").read_text(encoding="utf-8")
+    texts = dict(part.split("\n", 1) for part in ("\n" + text).split("\n@ ")[1:])
+    texts = {name: body.rstrip("\n") + "\n" for name, body in texts.items()}
+    commands = [name for name in texts if name not in ("help", "version")]
+    assert len(commands) == 12 and all(f"\n  {name} " in texts["help"] for name in commands), commands
+    assert run("help").stdout == run("--help").stdout == run("help", "help").stdout == run("help", "nonsense").stdout == texts["help"]
+    for name in commands + ["version"]:
+        assert run("help", name).stdout == run(name, "--help").stdout == texts[name], name
+        usage = texts[name].split("\n")[0]
+        assert usage.startswith(f"usage: gpstiles {name}"), usage
+        wrong = run(name, "--nonsense")
+        assert wrong.returncode == 2 and wrong.stdout == "" and wrong.stderr.count("\n") == 1, (name, wrong)
+        assert usage in wrong.stderr or name == "manifest" and "want add, drop, or gc" in wrong.stderr, (name, wrong.stderr)
+    assert run("manifest").stderr == f"gpstiles manifest: missing subcommand ({texts['manifest'].splitlines()[0]})\n"
+
+
+def test_help_without_memory():
+    """catches: help that ends well without a word, or a usage error with another exit code, when there's no memory for the text"""
+    faulty = os.environ.get("GPSTILES_FI_BIN")
+    if not faulty:
+        return "SKIPPED: needs the fault-injection binary"
+
+    def ask(*args):
+        result = subprocess.run([faulty, *args], capture_output=True, text=True, timeout=10,
+                                env=dict(os.environ, GPSTILES_FAULT="alloc:1:enomem:sticky"))
+        return result.returncode, result.stdout, result.stderr
+
+    for args, name in ((["help"], "help"), (["-h"], "help"), (["help", "count"], "help"), (["count", "--help"], "count"), (["version", "-h"], "version")):
+        assert ask(*args) == (1, "", f"gpstiles {name}: out of memory\n"), (args, ask(*args))
+    assert ask("count") == (2, "", "gpstiles count: missing arguments (try 'gpstiles help')\n"), ask("count")
 
 
 def test_demo_command_builds_verified_gpt2_and_serves():

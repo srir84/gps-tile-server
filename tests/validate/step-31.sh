@@ -28,7 +28,10 @@ make --no-print-directory -s B="$work/uncomp_b" PYTHON=/nonexistent-py "$work/un
     fail "uncompressed embed.sh unit build failed: $(tail -10 "$work/uncomp.log")"
 "$work/uncomp_b/tests/unit" > "$work/uncomp_run.log" 2>&1 ||
     fail "uncompressed embed.sh unit run failed: $(tail -10 "$work/uncomp_run.log")"
-ok "uncompressed embed.sh fallback passes unit suite cleanly"
+make --no-print-directory -s B="$work/uncomp_b" PYTHON=/nonexistent-py "$work/uncomp_b/gpstiles" > "$work/uncomp.log" 2>&1 ||
+    fail "uncompressed embed.sh build failed: $(tail -10 "$work/uncomp.log")"
+cmp <("$work/uncomp_b/gpstiles" help serve) <("$ROOT/build/gpstiles" help serve) || fail "the uncompressed help differs"
+ok "uncompressed embed.sh fallback passes unit suite cleanly, and the help is the same"
 
 # 2. README factual accuracy (incl. caption numbers vs bench_ais.json) + Step 30 doc/table/anchor integrity.
 python3 -I -B - "$ROOT/README.md" "$ROOT/bench/results/step30/bench_ais.json" <<'PY' || fail "README factual checks failed"

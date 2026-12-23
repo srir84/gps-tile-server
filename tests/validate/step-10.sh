@@ -93,8 +93,8 @@ assert rows[0] == ["lon", "lat"] and len(rows) - 1 == count, (rows[:2], len(rows
 assert all(w <= float(lon) <= e and s <= float(lat) <= n for lon, lat in rows[1:])
 print(f"  ok  bbox={bbox}: count {count:,} = Python's slow count · export.csv: {count:,} rows, each inside the box")
 
-LOADED = """(() => { const t = [...document.querySelectorAll("#map .heat-tile img")];
-  return t.length > 0 && t.every((i) => i.complete && i.naturalWidth === 256); })()"""
+LOADED = """(() => { const t = [...document.querySelectorAll("#map .heat-tile")];
+  return t.length > 0 && t.every((i) => i.look); })()"""
 BASE_LOADED = """(() => { const t = [...document.querySelectorAll("#map .base-dark img")];
   return t.length > 0 && t.every((i) => i.complete); })()"""
 BASE_SHOWN = """[...document.querySelectorAll("#map .base-dark img")].filter((i) => i.naturalWidth === 256).length"""

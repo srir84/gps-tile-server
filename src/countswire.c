@@ -56,25 +56,12 @@ static inline uint64_t load_le64(const unsigned char *p)
     return v;
 }
 
-static int raw_append_token(unsigned char **buf, size_t *len, size_t *cap, uint64_t token)
+static unsigned char *put_token(unsigned char *p, uint64_t token) /* unsigned LEB128 */
 {
-    unsigned char tmp[10];
-    size_t n = gpt2_encode_leb128(token, tmp);
-    if (*len + n > *cap) {
-        size_t ncap = *cap == 0u ? 4096u : *cap * 2u;
-        if (ncap < *len + n)
-            ncap = *len + n;
-        if (ncap > COUNTSWIRE_MAX_RAW)
-            ncap = COUNTSWIRE_MAX_RAW;
-        unsigned char *nb = sys_realloc(*buf, ncap);
-        if (nb == NULL)
-            return -2;
-        *buf = nb;
-        *cap = ncap;
-    }
-    memcpy(*buf + *len, tmp, n);
-    *len += n;
-    return 0;
+    for (; token > 127u; token >>= 7)
+        *p++ = (unsigned char)(token | 128u);
+    *p++ = (unsigned char)token;
+    return p;
 }
 
 int counts_wire_encode(const uint64_t rowmajor[COUNTSWIRE_PIXELS], unsigned z, uint32_t x, uint32_t y, int has_time,
@@ -94,15 +81,15 @@ int counts_wire_encode(const uint64_t rowmajor[COUNTSWIRE_PIXELS], unsigned z, u
         t1 = 0;
     }
 
-    unsigned char *raw = NULL;
-    size_t raw_len = 0u, raw_cap = 0u;
+    unsigned char *raw = sys_malloc(COUNTSWIRE_MAX_RAW); /* ten bytes for each pixel; as a rule only its start is touched */
+    if (raw == NULL)
+        return -2;
+    unsigned char *end = raw;
     uint64_t points = 0u, max_cell = 0u;
     uint32_t zrun = 0u;
 
     for (uint32_t c = 0u; c < COUNTSWIRE_PIXELS; c++) {
-        unsigned px = compact8(c);
-        unsigned py = compact8(c >> 1);
-        uint64_t cnt = rowmajor[(size_t)py * 256u + (size_t)px];
+        uint64_t cnt = rowmajor[(size_t)compact8(c >> 1) * 256u + (size_t)compact8(c)];
         if (cnt == 0u) {
             zrun++;
             continue;
@@ -111,31 +98,17 @@ int counts_wire_encode(const uint64_t rowmajor[COUNTSWIRE_PIXELS], unsigned z, u
             free(raw);
             return -1;
         }
-        if (zrun > 0u) {
-            if (raw_append_token(&raw, &raw_len, &raw_cap, ((uint64_t)zrun << 1) | 1u) != 0) {
-                free(raw);
-                return -2;
-            }
-            zrun = 0u;
-        }
-        if (raw_append_token(&raw, &raw_len, &raw_cap, cnt << 1) != 0) {
-            free(raw);
-            return -2;
-        }
+        if (zrun > 0u)
+            end = put_token(end, ((uint64_t)zrun << 1) | 1u);
+        zrun = 0u;
+        end = put_token(end, cnt << 1);
         points += cnt;
         if (cnt > max_cell)
             max_cell = cnt;
     }
-    if (zrun > 0u) {
-        if (raw_append_token(&raw, &raw_len, &raw_cap, ((uint64_t)zrun << 1) | 1u) != 0) {
-            free(raw);
-            return -2;
-        }
-    }
-    if (raw_len < COUNTSWIRE_MIN_RAW || raw_len > COUNTSWIRE_MAX_RAW) {
-        free(raw);
-        return -1;
-    }
+    if (zrun > 0u)
+        end = put_token(end, ((uint64_t)zrun << 1) | 1u);
+    size_t raw_len = (size_t)(end - raw);
 
     uint32_t raw_crc = (uint32_t)crc32(0u, raw, (uInt)raw_len);
     uint8_t codec = raw_len > COUNTSWIRE_ZLIB_THRESHOLD ? COUNTSWIRE_CODEC_ZLIB : COUNTSWIRE_CODEC_RAW;
@@ -151,20 +124,31 @@ int counts_wire_encode(const uint64_t rowmajor[COUNTSWIRE_PIXELS], unsigned z, u
         memcpy(out + COUNTSWIRE_HEADER_SIZE, raw, raw_len);
         body_len = (uint32_t)raw_len;
     } else {
-        uLongf cbound = compressBound((uLong)raw_len);
-        out = sys_malloc(COUNTSWIRE_HEADER_SIZE + (size_t)cbound);
-        if (out == NULL) {
+        /* Only runs of one byte (Z_RLE), as for the pictures: numbers of points are close to random. Looking for longer repeats takes 3 to
+         * 7 times as long, and as a rule the file gets larger (step 46). */
+        z_stream zs;
+        memset(&zs, 0, sizeof zs);
+        if (deflateInit2(&zs, 1, Z_DEFLATED, 15, 8, Z_RLE) != Z_OK) {
             free(raw);
             return -2;
         }
-        uLongf clen = cbound;
-        int zrc = compress2(out + COUNTSWIRE_HEADER_SIZE, &clen, raw, (uLong)raw_len, 6);
-        if (zrc != Z_OK || clen == 0u || clen > COUNTSWIRE_MAX_BODY) {
+        uLong bound = deflateBound(&zs, (uLong)raw_len);
+        out = sys_malloc(COUNTSWIRE_HEADER_SIZE + (size_t)bound);
+        int zrc = Z_MEM_ERROR;
+        if (out != NULL) {
+            zs.next_in = raw;
+            zs.avail_in = (uInt)raw_len;
+            zs.next_out = out + COUNTSWIRE_HEADER_SIZE;
+            zs.avail_out = (uInt)bound;
+            zrc = deflate(&zs, Z_FINISH);
+        }
+        (void)deflateEnd(&zs);
+        if (zrc != Z_STREAM_END || zs.total_out > COUNTSWIRE_MAX_BODY) {
             free(out);
             free(raw);
             return -2;
         }
-        body_len = (uint32_t)clen;
+        body_len = (uint32_t)zs.total_out;
         unsigned char *shrunk = sys_realloc(out, COUNTSWIRE_HEADER_SIZE + (size_t)body_len);
         if (shrunk != NULL)
             out = shrunk;

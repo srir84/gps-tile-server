@@ -61,8 +61,8 @@ check("API: a box around the airport taxi area", "116.55,40.03,116.65,40.10")
 # The page, zoom 16, centered on the busiest zoom-16 pixel of the tile (a pixel is 2^8 world units there).
 busiest = collections.Counter((x >> 8, y >> 8) for x, y in near).most_common(1)[0][0]
 empty = (box_rules.world_x(116.64) >> 8, box_rules.world_y(40.10) >> 8)
-LOADED = """(() => { const t = [...document.querySelectorAll("#map .heat-tile img")];
-  return t.length > 0 && t.every((i) => i.complete && i.naturalWidth === 256); })()"""
+LOADED = """(() => { const t = [...document.querySelectorAll("#map .heat-tile")];
+  return t.length > 0 && t.every((i) => i.look); })()"""
 with browser.Browser(1400, 860) as chrome:
     def hover(px, py, name):
         lat, lon = box_rules.lat_of_y((py << 8) + 128), box_rules.lon_of_x((px << 8) + 128)

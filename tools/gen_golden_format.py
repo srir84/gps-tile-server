@@ -558,7 +558,7 @@ def main() -> int:
         repair_gpt2_wm_meta_and_hdr(b)
         add("gpt2_bad_wm_prefix", "gpt2_bad_wm_prefix.gpt2", "gpt2", "err", bytes(b), error_match="prefix1 discontinuity")
 
-        # ---- 5. Numerical .counts tiles (GPSCNT1: 6 positive C1-C6 + 10 negative N1-N10) ----
+        # ---- 5. Numerical .counts tiles (GPSCNT1: 6 positive C1-C6 + 11 negative N1-N11) ----
         def pack_counts(z, x, y, flags, t0, t1, points, max_cell, raw_tokens, codec=None, body=None,
                         raw_crc_ov=None, raw_len_ov=None, res14=b"\x00\x00", res68=b"\x00" * 8, bad_hcrc=False):
             rlen = len(raw_tokens) if raw_len_ov is None else raw_len_ov
@@ -630,7 +630,7 @@ def main() -> int:
             z=12, x=1205, y=1539, t0=-2208574800, t1=1704067200, count=c5_pts, max_cell=64, codec=1,
             nz_sample={"0": 1, "2": 2, "126": 64, "127": 0})
 
-        # N1-N10: single-defect negative GPSCNT1 vectors (outer CRCs repaired to reach exact target check!)
+        # N1-N11: single-defect negative GPSCNT1 vectors (outer CRCs repaired to reach exact target check!)
         n1_tok = encode_leb128((1 << 1) | 1) + encode_leb128((65535 << 1) | 1)
         add("counts_n1_adj_zrun", "counts_n1_adj_zrun.counts", "counts", "err",
             pack_counts(0, 0, 0, 0, 0, 0, 0, 0, n1_tok), error_match="adjacent zero-run")
@@ -673,6 +673,11 @@ def main() -> int:
         add("counts_n10_wrong_codec", "counts_n10_wrong_codec.counts", "counts", "err",
             pack_counts(8, 100, 120, 0, 0, 0, c5_pts, 64, bytes(c5_tok), codec=0, body=bytes(c5_tok)),
             error_match="non-deterministic codec")
+
+        # N11: a zero run of length 0 between two non-zero cells (every other number is right)
+        n11_tok = encode_leb128(3 << 1) + encode_leb128((0 << 1) | 1) + encode_leb128(4 << 1) + encode_leb128((65534 << 1) | 1)
+        add("counts_n11_empty_zrun", "counts_n11_empty_zrun.counts", "counts", "err",
+            pack_counts(0, 0, 0, 0, 0, 0, 7, 4, n11_tok), error_match="invalid or adjacent zero-run")
 
         # ---- 6. Epoch-slot .gpt2 vectors (Step 38: 1 positive + 3 negative) ----
         # Build a 10-pt segment aligned to grid 1700000000:60 with timestamps starting at +120s (min_bucket=2 > 0!)

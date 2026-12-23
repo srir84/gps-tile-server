@@ -58,8 +58,8 @@ with urllib.request.urlopen(f"{url}/api/datasets/nyc-taxi/count?bbox={w},{s},{e}
 assert got == want > 100000, (got, want)
 print(f"  ok  bbox={w},{s},{e},{n} (JFK): count {got:,} = DuckDB's count of the places inside it")
 
-LOADED = """(() => { const t = [...document.querySelectorAll("#map .heat-tile img")];
-  return t.length > 0 && t.every((i) => i.complete && i.naturalWidth === 256); })()"""
+LOADED = """(() => { const t = [...document.querySelectorAll("#map .heat-tile")];
+  return t.length > 0 && t.every((i) => i.look); })()"""
 BASE_LOADED = """(() => { const t = [...document.querySelectorAll("#map .base-dark img")];
   return t.length > 0 && t.every((i) => i.complete); })()"""
 FADED_IN = """[...document.querySelectorAll("#map .leaflet-tile-loaded")].every((t) => getComputedStyle(t).opacity === "1")"""

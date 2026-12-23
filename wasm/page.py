@@ -31,7 +31,7 @@ chart = re.sub(r'(href|src)="/', r'\1="', chart)
 before = '<script src="app.js">'
 assert chart.count(before) == 1
 chart = chart.replace(before, f"<script>parent.mapStarts?.(window)</script>{before}")  # wasm/index.html helps it first
-chart = with_policy(chart, "'self'", "'self'", "img-src 'self' data: blob: https://tile.openstreetmap.org")
+chart = with_policy(chart, "'self'", "'self'", "img-src 'self' data: blob: https://tile.openstreetmap.org; worker-src 'self'")
 
 for name, text in (("index.html", page), ("map.html", chart)):
     (ROOT / "wasm/dist" / name).write_text(text, encoding="utf-8")

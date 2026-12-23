@@ -783,6 +783,9 @@ function areaResponse(ds, sub, search, method, ifNoneMatch, start) {
   return runArea(ds, shape, { poly, bins, limit, includeTime, hasTime, t0, t1 }, method, ifNoneMatch, start);
 }
 
+// The header that says of which version an answer is.
+const snapshotOf = (ds) => (ds.vTag ? { "X-Snapshot": ds.vTag } : {});
+
 // The answer to a snapshot= that is no version, or not the one of the open file; null if there is nothing to say.
 function snapshotError(ds, q, twice) {
   if (!q.has("snapshot")) return null;
@@ -807,12 +810,11 @@ function runArea(ds, shape, params, method, ifNoneMatch, start) {
     else if (csv && !headersOnly) rc = mod._gpsw_export_csv(ds.dsPtr, p, Number(hasTime), t0, t1, limit, includeTime);
     else rc = mod._gpsw_count(ds.dsPtr, p, Number(hasTime), t0, t1);
     if (rc) return areaError(rc);
-    const cc = csv ? "no-store" : "no-cache";
+    const headers = { "Cache-Control": csv ? "no-store" : "no-cache", ...(csv ? {} : snapshotOf(ds)) };
     if (wildcard) {
       mod._gpsw_out_clear();
-      return { status: 304, headers: { "Cache-Control": cc }, body: new ArrayBuffer(0) };
+      return { status: 304, headers, body: new ArrayBuffer(0) };
     }
-    const headers = { "Cache-Control": cc };
     if (csv) {
       const total = mod._gpsw_out_u64(0);
       const rows = !poly && headersOnly ? (total < BigInt(limit) ? total : BigInt(limit)) : mod._gpsw_out_u64(1);
@@ -953,9 +955,10 @@ function handleHttp(req) {
       const rc = withCString(bbox, (bp) => mod._gpsw_hotspots(ds.dsPtr, hasBbox ? bp : 0, tp.has ? 1 : 0, tp.t0, tp.t1, tb.has ? 1 : 0, tb.t0, tb.t1, Number(kBi)));
       if (rc !== 0) return textResp(rc === -1 ? 400 : 500, lastError());
       const bytes = readOutBytes();
-      const st = formatServerTiming(performance.now() - t0);
       const cc = ds.vTag && q.get("v") === ds.vTag ? "private, max-age=31536000, immutable" : "no-cache";
-      return { status: 200, headers: { "Content-Type": "application/json", "Cache-Control": cc, "Server-Timing": st }, body: bytes.buffer };
+      const headers = { "Cache-Control": cc, "Server-Timing": formatServerTiming(performance.now() - t0), ...snapshotOf(ds) };
+      if (etagMatches(ifNoneMatch, null)) return { status: 304, headers, body: new ArrayBuffer(0) };
+      return { status: 200, headers: { "Content-Type": "application/json", ...headers }, body: bytes.buffer };
     }
 
     return textResp(404, "not found");
@@ -1010,7 +1013,7 @@ function handleHttp(req) {
         stats.inline304++;
         return {
           status: 304,
-          headers: { ETag: etag, "Cache-Control": cc, "Server-Timing": `inline;dur=${(performance.now() - t0).toFixed(2)}` },
+          headers: { ETag: etag, "Cache-Control": cc, "Server-Timing": `inline;dur=${(performance.now() - t0).toFixed(2)}`, ...snapshotOf(ds) },
           body: new ArrayBuffer(0),
         };
       }
@@ -1028,6 +1031,7 @@ function handleHttp(req) {
         "X-Points": pts,
         "Cache-Control": cc,
         "Server-Timing": st,
+        ...snapshotOf(ds),
       };
       if (etag) headers.ETag = etag;
       return { status: 200, headers, body: bytes.buffer };
@@ -1046,6 +1050,7 @@ function handleHttp(req) {
       "X-Points": pts,
       "Cache-Control": cc,
       "Server-Timing": st,
+      ...snapshotOf(ds),
     };
     if (tb.has) {
       headers["X-Points-A"] = ptsA;

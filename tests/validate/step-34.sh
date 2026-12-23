@@ -88,7 +88,7 @@ if echo "$py_out" | grep -q " skipped"; then
     skipped=1
     ok "python/tests passed on installed wheel (with STEP34_ALLOW_SKIP=1)"
 else
-    ok "python/tests passed on installed wheel with 0 skips (16 golden .counts + 1M NumPy + PyArrow + GeoParquet WKB/CRS + 5M DuckDB oracle + truncation + R1/R2 regressions)"
+    ok "python/tests passed on installed wheel with 0 skips (17 golden .counts + 1M NumPy + PyArrow + GeoParquet WKB/CRS + 5M DuckDB oracle + truncation + R1/R2 regressions)"
 fi
 
 # 4. Headless Chrome verification of examples/maplibre.html and examples/deckgl.html (0 console errors, 0 refetches on recolor!).
@@ -265,12 +265,12 @@ with gt.serve(f_a, f_b, cors="*") as srv:
                 assert st2["mode"] == "share" and st2["hasNonEmptyPixel"] is True and st2["hasDatasetBLoaded"] is True, (page, st2)
                 assert st2["networkFetches"] > fetches_before, (page, "share mode did not fetch dataset B", st0, st2)
 
-                # Also verify browser JS GpstilesCounts.decodeCounts() against ALL 16 golden .counts vectors + zip-bomb + BigInt 2^62!
+                # Also verify browser JS GpstilesCounts.decodeCounts() against ALL 17 golden .counts vectors + zip-bomb + BigInt 2^62!
                 if page == "maplibre.html":
                     gdir = examples_d.parent / "tests" / "golden" / "format"
                     manifest = json.loads((gdir / "manifest.json").read_text())
                     g_cases = [c for c in manifest["cases"] if c["kind"] == "counts"]
-                    assert len(g_cases) == 16
+                    assert len(g_cases) == 17
                     for gc in g_cases:
                         b64 = base64.b64encode((gdir / gc["file"]).read_bytes()).decode()
                         res = cdp.eval(f"""(async () => {{

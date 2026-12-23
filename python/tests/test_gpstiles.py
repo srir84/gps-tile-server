@@ -1,5 +1,5 @@
 """Comprehensive Python wheel & bridge test suite for gpstiles (Step 34).
-Covers: GPSCNT1 decoder vs all 16 golden vectors, NumPy 1M + edge cases, PyArrow units/tz/nulls/
+Covers: GPSCNT1 decoder vs all 17 golden vectors, NumPy 1M + edge cases, PyArrow units/tz/nulls/
 chunked/pre-1970 vs CSV byte-exact oracle, GeoParquet WKB Point + multi-file glob projection,
 DuckDB 5M-row x 50-box + time + histogram exact oracle, mid-stream truncation atomic refusal,
 and multi-dataset Server + Jupyter show() CSP & lifecycle cleanup."""
@@ -47,10 +47,10 @@ def _compact8(c: int) -> int:
 
 
 def test_counts_decoder_matches_all_16_golden_vectors() -> None:
-    """catches: gpstiles.decode_counts() diverging from docs/FORMAT.md §5 on C1-C6 or accepting N1-N10 / zip-bombs (step 34)"""
+    """catches: gpstiles.decode_counts() diverging from docs/FORMAT.md §5 on C1-C6 or accepting N1-N11 / zip-bombs (step 34)"""
     manifest = json.loads((GOLDEN_DIR / "manifest.json").read_text(encoding="utf-8"))
     counts_cases = [c for c in manifest["cases"] if c["kind"] == "counts"]
-    assert len(counts_cases) == 16
+    assert len(counts_cases) == 17
 
     for case in counts_cases:
         raw = (GOLDEN_DIR / case["file"]).read_bytes()

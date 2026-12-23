@@ -102,7 +102,7 @@ def expected_diff_rgba(count_a, count_b, max_scale):
     stops = ((0xB9, 0x1C, 0x1C), (0xF9, 0x73, 0x16), (0xFE, 0xF0, 0x8A)) if surge else (
         (0x1D, 0x4E, 0xD8), (0x38, 0xBD, 0xF8), (0xE0, 0xF2, 0xFE))
     t = 1.0 if max_scale <= 1 else max(0.0, min(1.0, math.log(mag) / math.log(max_scale)))
-    lvl = min(31, int(math.floor(t * 31.0 + 0.5)))
+    lvl = min(31, int(math.floor(t * 31.0 + 0.5 + 1e-9)))  # halves go up
     pos = (lvl / 31.0) * 2.0
     s = 1 if pos >= 2.0 else int(pos)
     f = pos - s
@@ -341,14 +341,14 @@ def test_chrome_v23_map_first_hotspots_compare_diff_area_ab_opacity_and_guide():
             chrome.wait("document.getElementById('time-reset').disabled")
             chrome.wait("document.getElementById('in-view').textContent === '3,700'")
 
-            # 4. Compare (Time Diff) mode: ALL visible tiles carry t0b=, diverging legend, BIGGEST CHANGES,
+            # 4. Compare (Time Diff) mode: ALL visible tiles have the numbers of both windows, diverging legend, BIGGEST CHANGES,
             # #in-view-label shows (B), swap works, Prev disables at start, and hash round-trips on reload.
             chrome.click("#time-compare")
             chrome.wait("document.getElementById('legend-bar').classList.contains('diff-bar')")
             assert chrome.js("document.getElementById('hotspots-title').textContent") == "BIGGEST CHANGES"
             assert "(B)" in chrome.js("document.getElementById('in-view-label').textContent")
             chrome.wait("Boolean(document.querySelector('#hotspots-list .hs-surge') && document.querySelector('#hotspots-list .hs-drop'))")
-            chrome.wait("(() => { const ts = Array.from(document.querySelectorAll('#map .heat-tile')); return ts.length > 0 && ts.every(t => (t.dataset.q || '').includes('t0b=')); })()")
+            chrome.wait("(() => { const ts = Array.from(document.querySelectorAll('#map .heat-tile')); return ts.length > 0 && ts.every(t => t.parts && t.parts.length === 2); })()")
 
             # Swap A and B -> Window B starts at bucket 0 -> Prev MUST disable cleanly!
             chrome.click("#cmp-swap")
@@ -364,7 +364,7 @@ def test_chrome_v23_map_first_hotspots_compare_diff_area_ab_opacity_and_guide():
             chrome.wait("Boolean(document.querySelector('#hotspots-list .hs-surge') && document.querySelector('#hotspots-list .hs-drop'))")
             chrome.click("#time-compare")
             chrome.wait("!document.getElementById('legend-bar').classList.contains('diff-bar')")
-            chrome.wait("(() => { const ts = Array.from(document.querySelectorAll('#map .heat-tile')); return ts.length > 0 && ts.every(t => !(t.dataset.q || '').includes('t0b=')); })()")
+            chrome.wait("(() => { const ts = Array.from(document.querySelectorAll('#map .heat-tile')); return ts.length > 0 && ts.every(t => t.parts && t.parts.length === 1); })()")
             chrome.click("#time-reset")
             chrome.wait("document.getElementById('time-reset').disabled")
 
@@ -412,18 +412,19 @@ def test_chrome_v23_map_first_hotspots_compare_diff_area_ab_opacity_and_guide():
             chrome.wait("document.getElementById('ab-card').hidden")
             chrome.click("#box-clear")
 
-            # Codex H4 regression: simulated 503 on diff tiles MUST keep previous legend & warn instead of mismatching!
+            # Codex H4 regression: simulated 503 on the tiles of the two windows MUST keep previous legend & warn instead of mismatching!
             chrome.js("""(() => {
                 window.__origFetch = window.fetch;
                 window.fetch = function(u, o) {
-                    if (typeof u === 'string' && u.includes('/tiles/') && u.includes('t0b=')) {
+                    if (typeof u === 'string' && u.includes('/tiles/')) {
                         return Promise.resolve(new Response('busy', {status: 503}));
                     }
                     return window.__origFetch.apply(this, arguments);
                 };
             })(); 0""")
             chrome.click("#time-compare")
-            chrome.wait("document.getElementById('insight-line').textContent.includes('previous layer')")
+            chrome.wait("document.getElementById('insight-line').textContent === 'Tiles failed to load. Move the pale map, which is still the one before, to try again.'")
+            assert chrome.js("document.getElementById('map').classList.contains('behind')")
             assert not chrome.js("document.getElementById('legend-bar').classList.contains('diff-bar')")
             chrome.js("window.fetch = window.__origFetch; delete window.__origFetch; 0")
             chrome.click("#time-reset")

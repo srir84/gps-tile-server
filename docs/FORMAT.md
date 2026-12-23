@@ -268,7 +268,7 @@ Served by `GET/HEAD /tiles/{id}/{z}/{x}/{y}.counts[?t0=&t1=&v=]` with `Content-T
   - Odd `t = (zrun << 1) | 1` (`zrun >= 1`): emits a **maximal** zero run (adjacent odd tokens forbidden).
 - When `codec == 1`, the body MUST be a single complete RFC 1950 zlib stream with zero trailing bytes whose decompressed length equals `raw_len`.
 - Dataset color-scale maxima (`max_pixel_count[0..24]`) are intentionally omitted from `GPSCNT1` (published in `/api/datasets/{id}/tilejson.json`) so timed `.counts` tiles remain pure data.
-- Conformant readers MUST reject all violations listed above plus `N1–N10` golden vectors (`counts_n1..counts_n10`).
+- Conformant readers MUST reject all violations listed above plus `N1–N11` golden vectors (`counts_n1..counts_n11`).
 
 ---
 

@@ -31,7 +31,8 @@
   #points { font-size: 24px; font-weight: 700; margin-top: 5px; line-height: 1.12; font-variant-numeric: tabular-nums; }
   #title .sub { color: var(--muted); font-size: 11.5px; margin-top: 1px; }
   #storage-meta { font: 10.5px var(--mono); color: var(--text); opacity: 0.85; }
-  .insight { margin-top: 6px; padding: 5px 8px; border-radius: 6px; font-size: 11.5px; line-height: 1.35;
+  .insight[hidden] { display: none; }
+  .insight { display: flex; align-items: center; min-height: 43px; /* two lines: what is below stays in its place */ margin-top: 6px; padding: 5px 8px; border-radius: 6px; font-size: 11.5px; line-height: 1.35;
     background: rgba(79, 209, 181, 0.09); border: 1px solid rgba(79, 209, 181, 0.25); color: var(--text); }
   .insight.diff-on { background: rgba(251, 113, 133, 0.10); border-color: rgba(251, 113, 133, 0.35); }
   #title-actions { display: flex; gap: 5px; margin-top: 7px; }
@@ -110,6 +111,7 @@
   .hs-drop .hs-badge { background: rgba(56, 189, 248, 0.2); color: var(--drop); border-color: rgba(56, 189, 248, 0.55); }
   .hs-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .hs-val { font: 600 11px var(--mono); color: var(--muted); white-space: nowrap; }
+  .hs-list.old { opacity: 0.4; transition: opacity 0.2s 0.3s; } /* of another time or place than the map's; not for a moment */
   .hs-surge .hs-val { color: var(--surge); }
   .hs-drop .hs-val { color: var(--drop); }
   .jump-row { display: flex; gap: 4px; margin-top: 6px; }
@@ -136,13 +138,13 @@
     color: var(--text); cursor: pointer; background: rgba(255, 255, 255, 0.03); user-select: none; }
   .chip:hover { border-color: var(--muted); }
   .chip input { margin: 0; accent-color: var(--accent); }
-  .opacity-row { margin-top: 6px; font-size: 11.5px; color: var(--muted); }
-  #heat-opacity { flex: 1; height: 14px; accent-color: var(--accent); cursor: pointer; }
-  #heat-opacity-val { font: 11px var(--mono); color: var(--text); min-width: 30px; text-align: right; }
+  .slider { margin-top: 6px; font-size: 11.5px; color: var(--muted); }
+  .slider input { flex: 1; min-width: 0; height: 14px; accent-color: var(--accent); cursor: pointer; }
+  .slider b { font: 11px var(--mono); color: var(--text); min-width: 30px; text-align: right; }
 
-  /* Legend (sequential Magma & diverging Blue-0-Red) */
-  #legend-bar { height: 9px; border-radius: 3px;
-    background: linear-gradient(90deg, #8c2981, #b73779, #de4968, #fe9f6d, #fcfdbf); }
+  /* Legend: www/app.js gives it its colors, but for the diverging Blue-0-Red */
+  #legend-bar { height: 9px; border-radius: 3px; }
+  #palette { max-width: 84px; background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 6px; font-size: 11px; }
   #legend-bar.diff-bar {
     background: linear-gradient(90deg, #e0f2fe 0%, #38bdf8 22%, #1d4ed8 46%, #1e2430 50%, #b91c1c 54%, #f97316 78%, #fef08a 100%); }
   #legend-labels { display: flex; justify-content: space-between; color: var(--muted); margin-top: 3px; font: 10.5px var(--mono); }
@@ -218,13 +220,14 @@
   .time-opt input { accent-color: var(--accent); margin: 0; }
   .base-dark { filter: invert(1) hue-rotate(180deg) brightness(0.84) contrast(0.94) saturate(0.42); }
   .base-dark.base-light { filter: none; }
-  .heat-light:not(.compare-map) .heat-layer { mix-blend-mode: multiply; filter: contrast(1.18) saturate(1.15); }
   #panel-toggle { display: none; bottom: 16px; right: 14px; padding: 6px 12px; background: var(--panel); }
   .sr-copy { position: fixed; left: -9999px; opacity: 0; }
   .drawing, .drawing .leaflet-interactive { cursor: crosshair !important; touch-action: none !important; }
   #error { display: none; top: 50%; left: 50%; transform: translate(-50%, -50%); padding: 16px 20px; }
-  .heat-tile img { display: block; width: 256px; height: 256px; }
-  .heat-tile.stale img { opacity: 0.75; }
+  .heat-tile canvas { display: block; }
+  .behind .heat-layer { filter: grayscale(1) opacity(0.5); }
+  #map .heat-tile { visibility: inherit; }
+  .heat-tile.failed { background: repeating-linear-gradient(45deg, #fb7185 0 2px, transparent 2px 12px); }
   .tile-border { outline: 1px solid rgba(79, 209, 181, 0.6); outline-offset: -1px; }
   .tile-border.morton-sel { outline: 2px solid var(--amber); outline-offset: -2px; }
   .tile-border::after { content: attr(data-tile); position: absolute; left: 4px; top: 2px; color: var(--accent);
@@ -245,8 +248,10 @@
     .dock-foot { flex-wrap: wrap; gap: 4px; }
     .tool-sm { min-height: 28px; padding: 3px 8px; }
     .time-slider { height: 22px; }
-    #side { display: none; top: 14px; bottom: auto; left: 12px; right: 12px; width: auto; max-height: calc(100% - 215px); z-index: 1050; }
+    #side { display: none; top: 14px; bottom: auto; left: 12px; right: 12px; width: auto; max-height: min(55%, calc(100% - 222px)); z-index: 1050; }
     #side.open { display: block; }
+    #side.through { opacity: 0.4; }
+    body:has(#side.open) #title { visibility: hidden; }
     .leaflet-control-scale { display: none; }
     .leaflet-control-zoom { display: flex; flex-direction: row; }
     .leaflet-control-zoom a { border-bottom: 0; border-right: 1px solid var(--line); }

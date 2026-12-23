@@ -22,9 +22,11 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import zlib
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / "tools"), str(ROOT / "tests" / "e2e")]
+sys.path[:0] = [str(ROOT / "tools"), str(ROOT / "tests" / "e2e"), str(ROOT / "tests" / "oracle")]
+import box_rules  # noqa: E402
 import browser  # noqa: E402
 import format_ref  # noqa: E402  (the independent reader of docs/FORMAT.md)
 BIN = os.environ.get("GPSTILES_BIN", str(ROOT / "build" / "gpstiles"))
@@ -1135,71 +1137,152 @@ def test_the_page_draws_a_histogram_where_its_points_are():
 
 
 def test_the_page_shows_nothing_of_two_versions_at_once():
-    """catches: a frame of tiles or a list of hotspots shown although some of its answers are of the data before a commit and the others of those after it; or a page that asks again without end when a proxy has changed the header that tells them apart (step 45)"""
+    """catches: tiles, a sum or a list of hotspots of which one part is of the data before a commit and the other of those after it: in a frame, for a tile that comes into view, or when the page hears of the new version late; or a page that asks without end when a proxy drops the header that tells them apart, or two servers disagree (steps 45 and 46)"""
     if not browser.available():
         return "SKIPPED: no Google Chrome"
     with tempfile.TemporaryDirectory(prefix="gpstiles-e2e-mixed-") as td:
         work, anchor = pathlib.Path(td), 1700000000
         # On both sides of the 180 line: there a view has two boxes, and a list of hotspots needs two answers.
-        points = [(side * (180 - 0.7 * (i % 23)), -20 + 0.9 * (i % 41), anchor + 60 * (i % 100)) for i in range(4000) for side in (-1, 1)]
-        run_cli(["manifest", "add", work / "page.gpsm", build_epoch_seg(work, "a", points, grid=f"{anchor}:60")])
+        def points(day, n):
+            return [(side * (180 - 0.7 * (i % 23)), -20 + 0.9 * (i % 41), anchor + 86400 * day + 60 * (i % 100)) for i in range(n) for side in (-1, 1)]
+        run_cli(["manifest", "add", work / "page.gpsm", build_epoch_seg(work, "a", points(0, 4000), grid=f"{anchor}:60")])
         proc, port = start_server([work / "page.gpsm"])
         try:
             with browser.Browser(1200, 800) as chrome:
-                chrome.open(f"http://127.0.0.1:{port}/#page/4/0.00/180.00")
-                chrome.wait("state.time && document.querySelectorAll('#map .heat-tile img').length > 8 && document.getElementById('hotspots-list').textContent.length > 20")
-                # Until the time `until`, every second answer of a frame and of a list is of another version. It says 777 points.
-                chrome.js("""(() => {
-                    window.asked = { tiles: 0, hotspots: 0 }; window.until = 0; window.shown = new Set(); window.frames = 0;
+                # Until the time `until`, every second answer of a frame and of a list is of another version. It says 777 points:
+                # all in the first pixel, and 65,535 empty ones after it (docs/FORMAT.md §5). `asked` counts the requests.
+                body = bytes([0x92, 0x0C, 0xFF, 0xFF, 0x07])
+                chrome.call("Page.addScriptToEvaluateOnNewDocument", source="""(() => {
+                    window.asked = { tiles: 0, hotspots: 0, datasets: 0 }; window.until = 0; window.shown = new Set(); window.frames = 0; window.late = 0; window.drop = "";
                     const real = window.fetch;
                     window.fetch = async (url, init) => {
-                        const kind = url.startsWith("/tiles/") ? "tiles" : url.includes("/hotspots") ? "hotspots" : "";
-                        const other = kind && ++window.asked[kind] % 2 === 0 && performance.now() < window.until, r = await real(url, init);
-                        if (!other) return r;
-                        const headers = new Headers(r.headers), body = kind === "tiles" ? await r.blob() : await r.json();
-                        headers.set("Cache-Control", "no-cache");
-                        headers.set("X-Points", "777");
-                        if (kind === "hotspots") for (const h of body.hotspots) h.count = 777;
-                        return new Response(kind === "tiles" ? body : JSON.stringify(body), { headers });
+                        url = String(url);
+                        const kind = url.startsWith("/tiles/") ? "tiles" : url.includes("/hotspots") ? "hotspots" : url === "/api/datasets" ? "datasets" : "";
+                        const nth = kind && ++asked[kind], other = kind && kind !== "datasets" && nth % 2 === 0 && performance.now() < until;
+                        if (kind === "datasets" && late) await new Promise((done) => setTimeout(done, late));
+                        const r = await real(url, init);
+                        if (!other && !drop) return r;
+                        const headers = new Headers(r.headers);
+                        if (drop) drop.split(" ").forEach((name) => headers.delete(name)); else headers.set("X-Snapshot", "0123456789abcdef");
+                        if (!other) return new Response(r.body, { status: r.status, headers });
+                        if (kind === "hotspots") {
+                            const body = await r.json();
+                            for (const h of body.hotspots) h.count = 777;
+                            return new Response(JSON.stringify(body), { headers });
+                        }
+                        const tile = new Uint8Array(await r.arrayBuffer()), head = new DataView(tile.buffer), body = new Uint8Array(BODY);
+                        head.setUint8(11, 0);
+                        for (const at of [40, 48]) head.setBigUint64(at, 777n, true);
+                        for (const [at, n] of [[56, 5], [60, CRC], [64, 5]]) head.setUint32(at, n, true);
+                        let c = -1;
+                        for (const b of tile.subarray(0, 76)) { c ^= b; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; }
+                        head.setUint32(76, ~c >>> 0, true);
+                        return new Response(new Blob([tile.subarray(0, 80), body]), { headers });
                     };
                     window.addEventListener("gpstiles:frame", (e) => { if (e.detail.fetched) window.frames++; });
-                    new MutationObserver(() => {
+                    const look = () => {
                         for (const el of document.querySelectorAll("#map .heat-tile")) window.shown.add(el.dataset.points);
-                        if (document.getElementById("hotspots-list").textContent.includes("777")) window.shown.add("a hotspot of 777");
-                    }).observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ["data-points"], characterData: true });
-                    return 0;
-                })()""")
+                        if (document.getElementById("hotspots-list")?.textContent.includes("777")) window.shown.add("a hotspot of 777");
+                        window.shown.add("in view: " + document.getElementById("in-view")?.textContent);
+                    };
+                    new MutationObserver(look).observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ["data-points"], characterData: true });
+                })()""".replace("BODY", str(list(body))).replace("CRC", str(zlib.crc32(body))))
+                address = f"http://127.0.0.1:{port}/#page/4/0.00/180.00"
+                settled = "state.time && collectCurrentTiles(4).length > 8 && collectCurrentTiles(4).every(({el}) => el.look) && !scrub.run && !scrub.pending && upToDate()"
+                chrome.open(address)
+                chrome.wait(settled + " && document.getElementById('hotspots-list').textContent.length > 20")
 
                 def frame(to, until):
                     """Moves the slider's end. -> how many tiles were asked for until a frame was shown, and what was seen since the start"""
-                    before = chrome.js("window.asked.tiles")
-                    shown = chrome.js("window.frames")
+                    before, shown = chrome.js("asked.tiles"), chrome.js("frames")
                     chrome.js(f"""(() => {{ window.until = {until}; const b = document.getElementById("time-to"); b.value = "{to}";
                         b.dispatchEvent(new Event("change", {{ bubbles: true }})); return 0; }})()""")
-                    chrome.wait(f"window.frames > {shown}")
+                    chrome.wait(f"frames > {shown}")
                     time.sleep(0.6)
-                    assert chrome.js("window.frames") == shown + 1
-                    return chrome.js("window.asked.tiles") - before, set(chrome.js("[...window.shown]"))
+                    assert chrome.js("frames") == shown + 1
+                    return chrome.js("asked.tiles") - before, set(chrome.js("[...shown]"))
 
                 def hotspots(until):
                     """-> how many lists were asked for until one was shown, and whether one with an answer of another version was"""
-                    before = chrome.js("window.asked.hotspots")
-                    chrome.js(f"window.shown.clear(); document.getElementById('hotspots-list').textContent = ''; window.until = {until}; loadHotspots(); 0")
+                    before = chrome.js("asked.hotspots")
+                    chrome.js(f"shown.clear(); document.getElementById('hotspots-list').textContent = ''; window.until = {until}; loadHotspots(); 0")
                     chrome.wait("document.getElementById('hotspots-list').textContent.length > 20")
                     time.sleep(0.6)
-                    return chrome.js("window.asked.hotspots") - before, chrome.js("window.shown.has('a hotspot of 777')")
+                    return chrome.js("asked.hotspots") - before, chrome.js("shown.has('a hotspot of 777')")
 
                 assert hotspots(0) == (2, False)
-                assert hotspots("performance.now() + 200") == (4, False)
-                assert hotspots("Infinity") == (2, True)  # a header that is always wrong: it was told once
-                chrome.js("window.shown.clear(); 0")
-
+                chrome.js("asked.hotspots = 0; asked.datasets = 0; 0")
+                assert hotspots("Infinity") == (3, False)  # the second one is of another version, and asked for again
+                assert chrome.js("asked.datasets") == 1
+                chrome.js("shown.clear(); 0")
                 once, seen = frame(80, 0)
                 assert once >= 8 and "777" not in seen, (once, seen)
-                asked, seen = frame(60, "performance.now() + 200")
-                assert asked == 2 * once and "777" not in seen, f"{asked} tiles asked for instead of twice {once}; seen: {seen}"
-                asked, seen = frame(40, "Infinity")
-                assert asked == once and "777" in seen, f"{asked} tiles asked for instead of {once}"
-                assert not chrome.problems(), chrome.problems()
+                again, seen = frame(60, "Infinity")
+                assert once * 3 // 2 <= again <= once * 2 and "777" not in seen, f"{again} tiles asked for, {once} without the wrong half; seen: {seen}"
+                # A proxy drops the header, or the browser has kept a tile from an older program: what may be kept for ever is of the version
+                # in its address.
+                chrome.js("until = 0; drop = 'X-Snapshot'; 0")
+                assert frame(40, 0)[0] == frame(41, 0)[0] == once and frame(40, 0)[0] == 0
+                # If that isn't said either, nobody knows, and nothing is shown.
+                chrome.js("drop = 'X-Snapshot Cache-Control'; { const b = document.getElementById('time-to'); b.value = '42'; "
+                          "b.dispatchEvent(new Event('change', { bubbles: true })); } 0")
+                chrome.wait("document.getElementById('error').textContent === \"Tile error: the answers don't say of which version of the data they are\"")
+                chrome.wait("state.behind.startsWith('Tiles failed')")
+                chrome.js("drop = ''; 0")
+                assert frame(43, 0)[0] == once
+
+                # Now there really is another version, and the page hears of it late. Meanwhile the map is moved.
+                chrome.js("document.getElementById('time-reset').click()")
+                chrome.wait(settled)
+                assert chrome.js("state.current.points") == 8000
+                run_cli(["manifest", "add", work / "page.gpsm", build_epoch_seg(work, "b", points(1, 1000), grid=f"{anchor}:60")])
+                wait_for = time.monotonic() + 20
+                while json.loads(http_req(port, "/api/datasets")[2])["datasets"][0]["v"] == chrome.js("state.current.v"):
+                    assert time.monotonic() < wait_for, "the server doesn't serve the new segment"
+                    time.sleep(0.05)
+                chrome.js("late = 1500; shown.clear(); map.panBy([0, 260], {animate: false}); 0")  # by then the server has refused a count
+                chrome.wait("state.current.points === 10000", timeout=30)
+                chrome.wait(settled, timeout=30)
+                assert "(10,000 " in chrome.js("document.querySelector('#switch button').title"), chrome.js("document.querySelector('#switch button').title")
+                box = chrome.js("(() => { const {min, max} = map.getPixelBounds(); return [min.x, min.y, max.x, max.y]; })()")
+
+                def in_view(rows):
+                    x = [box_rules.world_x(lon) >> 20 for lon, _, _ in rows]
+                    y = [box_rules.world_y(lat) >> 20 for _, lat, _ in rows]
+                    return sum(box[1] <= b < box[3] and (a - box[0]) % 4096 < box[2] - box[0] for a, b in zip(x, y))
+                was, now = in_view(points(0, 4000)), in_view(points(0, 4000) + points(1, 1000))
+                assert 0 < was < now
+                chrome.wait(f"document.getElementById('in-view').textContent === '{now:,}'")
+                said = {text[9:] for text in chrome.js("[...shown]") if str(text).startswith("in view: ")}
+                assert said <= {"8,000", "…", f"{was:,}", f"{now:,}"}, (said, was, now)  # that of the place before; never a sum of both
+                assert chrome.js("heat && Object.values(heat._tiles).every(({el}) => !el.parts || el.parts.every((part) => part.headers.get('X-Snapshot') === state.current.v))")
+
+                # Once more new data, and only the time is moved: the first tile that comes tells of them, and it's enough to look once.
+                run_cli(["manifest", "add", work / "page.gpsm", build_epoch_seg(work, "c", points(2, 700), grid=f"{anchor}:60")])
+                wait_for = time.monotonic() + 20
+                while json.loads(http_req(port, "/api/datasets")[2])["datasets"][0]["v"] == chrome.js("state.current.v"):
+                    assert time.monotonic() < wait_for, "the server doesn't serve the new segment"
+                    time.sleep(0.05)
+                chrome.js("""late = 0; asked.datasets = 0; shown.clear(); { const b = document.getElementById("time-to"); b.value = "70";
+                    b.dispatchEvent(new Event("change", { bubbles: true })); } 0""")
+                chrome.wait("state.current.points === 11400")
+                chrome.wait(settled)
+                assert chrome.js("asked.datasets") == 1, chrome.js("asked.datasets")
+                first_day = in_view([row for row in points(0, 4000) if row[2] <= anchor + 70 * 60])
+                chrome.wait(f"document.getElementById('in-view').textContent === '{first_day:,}'")
+
+                # Two servers behind one address that never agree: the page says so and stops asking.
+                chrome.js("""late = 0; { const mixed = window.fetch; window.fetch = async (url, init) => {
+                    const r = await mixed(url, init);
+                    return url.startsWith("/tiles/") ? new Response(r.body, { headers: { "X-Snapshot": "fedcba9876543210" } }) : r; }; } kept.clear(); keptBytes = 0; 0""")
+                chrome.js("map.setView([20, 180], 5, {animate: false}); 0")
+                chrome.wait("document.getElementById('error').textContent === 'Tile error: the server gives out two versions of this data'")
+                chrome.wait("!scrub.run && collectCurrentTiles(5).every(({el}) => el.classList.contains('failed') && !el.look)")
+                asked = chrome.js("asked.tiles")
+                time.sleep(1.2)
+                assert chrome.js("asked.tiles") == asked
+                # Counts for the version before are refused, and asked for again: the browser notes that, too.
+                others = [entry for entry in chrome.page_log() if not ("status of 409" in entry["text"] and "snapshot=" in entry["url"])]
+                assert not others and not chrome.errors and not chrome.violations(), chrome.problems()
         finally:
             stop_server(proc)

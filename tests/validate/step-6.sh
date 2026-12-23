@@ -45,10 +45,10 @@ url, sample_awk, out = sys.argv[1], int(sys.argv[2]), sys.argv[3]
 sys.path.insert(0, sys.argv[4])
 import browser
 
-LOADED = """(() => { const t = [...document.querySelectorAll("#map .heat-tile img")];
-  return t.length > 0 && t.every((i) => i.complete && i.naturalWidth === 256); })()"""
-REQUESTED = """performance.getEntriesByType("resource").map((e) => new URL(e.name).pathname)
-  .filter((p) => p.startsWith("/tiles/")).map((p) => p.slice(7, -4))"""
+LOADED = """(() => { const t = [...document.querySelectorAll("#map .heat-tile")];
+  return t.length > 0 && t.every((i) => i.look); })()"""
+REQUESTED = r"""performance.getEntriesByType("resource").map((e) => new URL(e.name).pathname)
+  .filter((p) => p.startsWith("/tiles/")).map((p) => p.slice(7).replace(/\.counts$/, ""))"""
 ON_MAP = """[...document.querySelectorAll("#map .heat-tile")].map((t) => t.dataset.tile)"""
 # The base map has finished loading (from the internet, or failed when offline), and every tile has faded
 # in: then the screenshot.

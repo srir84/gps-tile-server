@@ -33,7 +33,8 @@ enum fi_action {
     FI_ACT_FLIP, /* one bit of what is written changes, and nobody is told */
     FI_ACT_KILL_BEFORE,
     FI_ACT_KILL_AFTER,
-    FI_ACT_TERM_AFTER /* SIGTERM, which a program may handle or hold back */
+    FI_ACT_TERM_AFTER, /* SIGTERM, which a program may handle or hold back */
+    FI_ACT_SLOW        /* a read that takes a millisecond, and is right */
 };
 
 void fi_reset_all(void);
@@ -45,6 +46,10 @@ uint64_t fi_calls(enum fi_class cls);
 uint64_t fi_injected(enum fi_class cls);
 /* The most bytes that were asked for at once since fi_reset_all(). */
 size_t fi_most_bytes(void);
+/* From fi_watch_memory() on: the most bytes that the program held at a time, besides those that it held before. */
+void fi_watch_memory(void);
+size_t fi_most_held(void);
+int fi_can_watch(void); /* 0: this system's allocator doesn't tell */
 /* Manifests (*.gpsm) renamed into place while the folder's names, those of their segments among them, weren't synced. */
 uint64_t fi_unsafe_commits(void);
 

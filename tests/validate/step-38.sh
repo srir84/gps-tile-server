@@ -6,8 +6,9 @@
 #   - 3-way CLI/HTTP parity (monolith .gpt2 vs multi-segment .gpsm vs merge --compact) + K=64 inline 304 latency (<= 0.1 ms C/raw socket p50 here,
 #     and at most 5 times one file's, measured in turns, on any computer)
 #   - make wasm (<= 400 KiB) + Node conformance (74 reader golden vectors + 2,000 queries incl. multi-seg .gpsm)
-#   - Stripped binary size gate: native (<= 524,288 B) + manylinux_2_28-x86_64 (<= 481,872 B, +20,480 B cap vs Step 37 461,392 B)
-#     + manylinux_2_28-aarch64 (<= 524,288 B, ceiling_gap >= 8,192 B, GLIBC <= 2.28)
+#   - Stripped binary size gate: native, manylinux_2_28-x86_64 and manylinux_2_28-aarch64 (<= 524,288 B, GLIBC <= 2.28). This step might add
+#     20,480 B to step 37's 461,392 B for x86_64 and added 16,496. The steps since then have budgets of their own (docs/SIZE-LEDGER.md), so
+#     the Linux packages are asked today's question: is there room for the steps still to come (--min-gap plan)?
 set -u
 # shellcheck source=lib.sh
 source "$(dirname "$0")/lib.sh"
@@ -195,8 +196,7 @@ else
     skipped=1
 fi
 
-# 5. Binary-size gate: native (<= 524,288 B) + manylinux_2_28-x86_64 (<= 481,872 B, +20,480 B cap vs Step 37 461,392 B)
-#    + manylinux_2_28-aarch64 (<= 524,288 B, ceiling_gap >= 8,192 B, GLIBC <= 2.28).
+# 5. Binary-size gate: native, manylinux_2_28-x86_64 and manylinux_2_28-aarch64.
 SOURCE_DATE_EPOCH=1700000000 bash "$ROOT/tools/release.sh" --package-only test "$work/rel-native" >/dev/null ||
     fail "native release build failed"
 pkg=$(ls "$work/rel-native"/gpstiles-test-*.tar.gz)
@@ -210,8 +210,8 @@ if [ "${STEP38_SKIP_MANYLINUX:-${STEP38_SKIP_DOCKER:-0}}" = "1" ]; then
     echo "  SKIPPED (manylinux_2_28 size gates): STEP38_SKIP_MANYLINUX=1"
     skipped=1
 elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-    for pair in "arm64:$ML_ARM64:524288" "x86_64:$ML_X86:481872"; do
-        arch="${pair%%:*}"; rest="${pair#*:}"; img="${rest%:*}"; cap="${rest##*:}"
+    for pair in "arm64:$ML_ARM64" "x86_64:$ML_X86"; do
+        arch="${pair%%:*}"; img="${pair#*:}"
         want_digest="${img#*@}"
         use_img=""
         if docker image inspect "$img" >/dev/null 2>&1; then
@@ -236,7 +236,7 @@ elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
                 cd /tmp/repo
                 RELEASE_MAX_GLIBC=2.28 SOURCE_DATE_EPOCH=1700000000 bash tools/release.sh --package-only test /tmp/out >/dev/null
                 pkg=\$(ls /tmp/out/gpstiles-test-*.tar.gz)
-                GITHUB_STEP_SUMMARY='' bash tools/size-gate.sh --candidate \"\$pkg\" --max-bytes $cap --min-arm64-gap 8192 --label \"step38-$arch\"
+                GITHUB_STEP_SUMMARY='' bash tools/size-gate.sh --candidate \"\$pkg\" --max-bytes 524288 --min-gap plan --label \"step38-$arch\"
             " 2>&1) || fail "manylinux_2_28 ($arch) size-gate failed: $d_out"
             ok "manylinux_2_28 ($arch) size-gate passed ($(echo "$d_out" | grep 'size-gate \[PASS\]'))"
         elif [ "$require_all" = "1" ]; then

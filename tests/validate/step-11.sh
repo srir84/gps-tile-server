@@ -84,8 +84,8 @@ assert api(japan) == slow(japan) > 10000, (api(japan), slow(japan))
 print(f"  ok  across the 180° line: {got[0]:,} quakes west of it + {got[1]:,} east of it = Python's slow counts ·"
       f" Japan ({japan}): {api(japan):,} = Python")
 
-LOADED = """(() => { const t = [...document.querySelectorAll("#map .heat-tile img")];
-  return t.length > 0 && t.every((i) => i.complete && i.naturalWidth === 256); })()"""
+LOADED = """(() => { const t = [...document.querySelectorAll("#map .heat-tile")];
+  return t.length > 0 && t.every((i) => i.look); })()"""
 BASE_LOADED = """(() => { const t = [...document.querySelectorAll("#map .base-dark img")];
   return t.length > 0 && t.every((i) => i.complete); })()"""
 FADED_IN = """[...document.querySelectorAll("#map .leaflet-tile-loaded")].every((t) => getComputedStyle(t).opacity === "1")"""

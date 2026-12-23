@@ -3,6 +3,7 @@
  * while forwarding directly to real libc/POSIX/ASan calls with zero recursion. Linked ONLY into
  * build/<mode>/tests/{fault_unit,gpstiles-fi}. */
 #define _POSIX_C_SOURCE 200809L
+#define _DARWIN_C_SOURCE /* malloc_zone_statistics() */
 #define GPSTILES_FAULT_INJECT 1
 
 #include "fault_inject.h"
@@ -18,6 +19,18 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#ifndef __has_feature
+#define __has_feature(x) 0
+#endif
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define SANITIZED 1
+size_t __sanitizer_get_current_allocated_bytes(void); /* GCC doesn't come with the header that declares it */
+#elif defined(__APPLE__)
+#include <malloc/malloc.h>
+#elif defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 #define FI_MAX_POISON 256u
 
@@ -37,6 +50,8 @@ static _Atomic int g_fi_force_1thread;
 static _Atomic int g_dir_synced; /* since the last rename of anything but a manifest */
 static _Atomic uint64_t g_unsafe_commits;
 static _Atomic size_t g_most_bytes;
+static _Atomic size_t g_held_before; /* 0: memory isn't watched */
+static _Atomic size_t g_most_held;
 static int g_fi_dump_counts;
 static void (*g_pread_hook)(uint64_t call_n, void *ctx);
 static void *g_pread_hook_ctx;
@@ -126,6 +141,7 @@ void fi_reset_all(void)
         atomic_store(&g_fi[i].action, FI_ACT_NONE);
     }
     atomic_store(&g_most_bytes, 0u);
+    atomic_store(&g_held_before, 0u);
     atomic_store(&g_fwrite_calls, 0u);
     atomic_store(&g_fflush_calls, 0u);
     atomic_store(&g_fi_force_1thread, 0);
@@ -190,6 +206,39 @@ size_t fi_most_bytes(void)
     return atomic_load(&g_most_bytes);
 }
 
+/* As the allocator counts it, since blocks are freed without telling anyone here. */
+static size_t held_bytes(void)
+{
+#ifdef SANITIZED
+    return __sanitizer_get_current_allocated_bytes();
+#elif defined(__APPLE__)
+    malloc_statistics_t all;
+    malloc_zone_statistics(NULL, &all);
+    return all.size_in_use;
+#elif defined(__GLIBC__) && __GLIBC_PREREQ(2, 33)
+    struct mallinfo2 all = mallinfo2();
+    return all.uordblks + all.hblkhd;
+#else
+    return 0u;
+#endif
+}
+
+void fi_watch_memory(void)
+{
+    atomic_store(&g_most_held, 0u);
+    atomic_store(&g_held_before, held_bytes());
+}
+
+size_t fi_most_held(void)
+{
+    return atomic_load(&g_most_held);
+}
+
+int fi_can_watch(void)
+{
+    return held_bytes() > 0u;
+}
+
 static enum fi_action fi_step(enum fi_class cls)
 {
     uint64_t n = atomic_fetch_add(&g_fi[cls].calls, 1u) + 1u;
@@ -209,6 +258,10 @@ static enum fi_action fi_alloc_step(size_t bytes)
 {
     size_t most = atomic_load(&g_most_bytes);
     while (bytes > most && !atomic_compare_exchange_weak(&g_most_bytes, &most, bytes)) {
+    }
+    const size_t before = atomic_load(&g_held_before), held = before > 0u ? held_bytes() + bytes : 0u;
+    most = atomic_load(&g_most_held);
+    while (held > before + most && !atomic_compare_exchange_weak(&g_most_held, &most, held - before)) {
     }
     return fi_step(FI_ALLOC);
 }
@@ -256,7 +309,7 @@ static int action_valid_for_class(enum fi_class cls, enum fi_action act)
     case FI_ALLOC:
         return act == FI_ACT_ENOMEM;
     case FI_PREAD:
-        return act == FI_ACT_EIO || act == FI_ACT_EINTR || act == FI_ACT_EOF || act == FI_ACT_SHORT;
+        return act == FI_ACT_EIO || act == FI_ACT_EINTR || act == FI_ACT_EOF || act == FI_ACT_SHORT || act == FI_ACT_SLOW;
     case FI_WRITE:
         return act == FI_ACT_ENOSPC || act == FI_ACT_EIO || act == FI_ACT_SHORT || act == FI_ACT_FLIP ||
                act == FI_ACT_KILL_BEFORE || act == FI_ACT_KILL_AFTER;
@@ -371,6 +424,8 @@ __attribute__((constructor)) static void fi_init_from_env(void)
         act = FI_ACT_KILL_AFTER;
     else if (strcmp(c2, "term_after") == 0)
         act = FI_ACT_TERM_AFTER;
+    else if (strcmp(c2, "slow") == 0)
+        act = FI_ACT_SLOW;
     if (act == FI_ACT_NONE || !action_valid_for_class(cls, act))
         fi_bad_env(spec, "unsupported action for class");
     if (act == FI_ACT_EINTR && sticky)
@@ -445,6 +500,8 @@ ssize_t sys_pread(int fd, void *buf, size_t count, off_t offset)
     }
     if (act == FI_ACT_EOF)
         return 0;
+    if (act == FI_ACT_SLOW)
+        nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
     if (act == FI_ACT_SHORT) {
         if (count > 1u)
             return pread(fd, buf, count / 2u, offset);

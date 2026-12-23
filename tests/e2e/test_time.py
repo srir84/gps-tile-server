@@ -598,8 +598,8 @@ def test_chrome_time_slider_filters_tiles_counts_box_and_export():
         assert gpstiles("import", "--time-col", "2", "--lon-col", "3", "--lat-col", "4", "-o", neg_pts, neg_csv).returncode == 0
         assert gpstiles("build", "-o", neg_f, neg_pts).returncode == 0
 
-        loaded = """(() => { const t = [...document.querySelectorAll("#map .heat-tile img")];
-          return t.length > 0 && t.every((i) => i.complete && i.naturalWidth === 256); })()"""
+        loaded = """(() => { const t = [...document.querySelectorAll("#map .heat-tile")];
+          return t.length > 0 && t.every((i) => i.look); })()"""
         with Server(plain_f, timed_f, neg_f) as srv, browser.Browser(1200, 800) as chrome:
             # 1. Open non-time dataset first: #time-section MUST stay hidden, bare tile URLs.
             chrome.open(f"http://127.0.0.1:{srv.port}/#bj-plain/10/39.90/116.36")

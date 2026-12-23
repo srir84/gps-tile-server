@@ -176,9 +176,10 @@ def test_chrome_v22_engine_inspector_prove_it_box_histogram_and_morton():
             exp_hi = 0xFFFFFFFFFFFFFFFF if span_bits >= 64 else (exp_lo | ((1 << span_bits) - 1))
             assert m_tile.group(4) == f"{exp_lo:016x}" and m_tile.group(5) == f"{exp_hi:016x}", (mout, exp_lo, exp_hi)
 
-            # Toggle Light base map -> heat-layer container actually receives mix-blend-mode: multiply.
+            # Light base map -> the base map is light, and the points keep the colors of the legend (since step 46; until then they were multiplied).
             chrome.click("#light-base")
-            assert chrome.js("getComputedStyle(document.querySelector('.heat-layer')).mixBlendMode") == "multiply"
+            assert chrome.js("[getComputedStyle(document.querySelector('.base-dark')).filter, getComputedStyle(document.querySelector('.heat-layer')).mixBlendMode, "
+                             "getComputedStyle(document.querySelector('.heat-layer')).filter]") == ["none", "normal", "none"]
             chrome.click("#light-base")
 
             # Open Engine Inspector via #engine-pill and run the one-click Prove-it warm + inline-304 benchmark!
@@ -191,6 +192,6 @@ def test_chrome_v22_engine_inspector_prove_it_box_histogram_and_morton():
             chrome.click("#bench-btn")
             chrome.wait("document.getElementById('bench-out').textContent.includes('Inline 304')")
             bout = chrome.js("document.getElementById('bench-out').textContent")
-            m304 = re.search(r"Inline 304[^\n]*\+(\d+) 304 · \+0 rd · \+0 png", bout)
+            m304 = re.search(r"Inline 304[^\n]*\+(\d+) 304 · \+0 rd\n", bout)  # the page has no pictures any more
             assert m304 and int(m304.group(1)) == tiles_n, (bout, tiles_n)
             assert chrome.errors == [], chrome.errors

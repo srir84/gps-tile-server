@@ -1,5 +1,6 @@
 # linux.yml: cross-platform CI matrix (Linux x86-64 GCC & Clang with headless Chrome, Linux arm64 Clang, macOS arm64 Clang).
-# Runs `make check`, `make sanitize`, `make tsan`, x86-64 `popcnt` instruction verification, and timed `make demo-build` smoke.
+# Runs `make check`, `make sanitize`, x86-64 `popcnt` instruction verification, timed `make demo-build` smoke and the offline
+# validators. `make tsan` takes nearly as long as all that together, so it runs beside it, in a job of its own.
 # Headless Chrome UI tests run on the Linux x86-64 jobs (arm64/macOS jobs report Chrome tests explicitly as SKIPPED).
 name: CI
 
@@ -14,7 +15,7 @@ jobs:
   check:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60 # a hung job must end; GitHub's Macs need about 35 minutes
+    timeout-minutes: 60 # a hung job must end
     strategy:
       fail-fast: false
       matrix:
@@ -103,13 +104,6 @@ jobs:
             "$CC" -x c - -fsanitize=fuzzer -o /tmp/fz_probe
           rm -f /tmp/fz_probe
           FUZZ_CC="$CC" bash tools/fuzz.sh smoke 5
-      - name: make tsan (ThreadSanitizer)
-        run: |
-          if [ "$(uname -s)" = "Linux" ]; then
-            setarch "$(uname -m)" -R make tsan CC=$CC
-          else
-            make tsan CC=$CC
-          fi
       - name: Timed make demo smoke test
         if: matrix.demo_smoke
         run: |
@@ -218,6 +212,34 @@ jobs:
           STEP37_SKIP_DOCKER=1 STEP37_SKIP_WASM=1 STEP37_SKIP_POSTGIS=1 bash tests/validate/step-37.sh
           STEP38_SKIP_DOCKER=1 STEP38_SKIP_WASM=1 bash tests/validate/step-38.sh
           STEP40_SKIP_DOCKER=1 bash tests/validate/step-40.sh
+
+  threads:
+    name: ${{ matrix.name }}-tsan
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64-gcc, os: ubuntu-24.04, cc: gcc, chrome: /usr/bin/google-chrome }
+          - { name: linux-x86_64-clang, os: ubuntu-24.04, cc: clang, chrome: /usr/bin/google-chrome }
+          - { name: linux-arm64-clang, os: ubuntu-24.04-arm, cc: clang, chrome: "" }
+          - { name: macos-arm64-clang, os: macos-15, cc: clang, chrome: "" }
+    env:
+      CC: ${{ matrix.cc }}
+      GPSTILES_CHROME: ${{ matrix.chrome }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install zlib (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y zlib1g-dev
+      - name: make tsan (ThreadSanitizer)
+        run: |
+          if [ "$(uname -s)" = "Linux" ]; then
+            setarch "$(uname -m)" -R make tsan CC=$CC
+          else
+            make tsan CC=$CC
+          fi
 
   manylinux-size-gate:
     name: ${{ matrix.name }}

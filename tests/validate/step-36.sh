@@ -241,13 +241,13 @@ def wait_map_tiles_painted(cdp):
         painted = cdp.eval("""(() => {
             const f = document.getElementById('map-frame');
             if (!f || !f.contentDocument) return false;
-            const imgs = [...f.contentDocument.querySelectorAll('#map .heat-tile img')];
-            if (imgs.length === 0 || !imgs.every(i => i.complete && i.naturalWidth === 256)) return false;
+            const tiles = [...f.contentDocument.querySelectorAll('#map .heat-tile')];
+            if (tiles.length === 0 || !tiles.every((t) => t.look)) return false;
             const c = document.createElement('canvas'); c.width = 256; c.height = 256;
             const ctx = c.getContext('2d');
-            for (const im of imgs) {
+            for (const t of tiles) {
                 ctx.clearRect(0, 0, 256, 256);
-                ctx.drawImage(im, 0, 0);
+                ctx.drawImage(t.firstChild, 0, 0);
                 const d = ctx.getImageData(0, 0, 256, 256).data;
                 for (let k = 3; k < d.length; k += 4) if (d[k] > 0) return true;
             }

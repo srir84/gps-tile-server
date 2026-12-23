@@ -274,8 +274,8 @@ static void golden_gpt2_vectors_match_format_spec(void)
         {"gpt2_segment_3.gpt2", 1, 5u, 0u, 1, NULL},
         {"gpt2_rollup_of_1_and_3.gpt2", 1, 15u, 0u, 0, NULL},
     };
-    /* Total vectors across all 5 suites (12 + 6 + 44 + 16 + 56 = 134) MUST match manifest.json exactly. */
-    CHECK_EQ_U64(134u, (uint64_t)count_manifest_cases());
+    /* Total vectors across all 5 suites (12 + 6 + 44 + 17 + 56 = 135) MUST match manifest.json exactly. */
+    CHECK_EQ_U64(135u, (uint64_t)count_manifest_cases());
 
     for (size_t i = 0u; i < sizeof cases / sizeof cases[0]; i++) {
         size_t len = 0u;
@@ -403,6 +403,7 @@ static void golden_counts_vectors_match_format_spec(void)
         {"counts_n8_trailing_bytes.counts", 0, 0u, 0u, 0u, 0u, 0u, 0, 0, 0u, 0u},
         {"counts_n9_bad_reserved.counts", 0, 0u, 0u, 0u, 0u, 0u, 0, 0, 0u, 0u},
         {"counts_n10_wrong_codec.counts", 0, 0u, 0u, 0u, 0u, 0u, 0, 0, 0u, 0u},
+        {"counts_n11_empty_zrun.counts", 0, 0u, 0u, 0u, 0u, 0u, 0, 0, 0u, 0u},
     };
     uint64_t *grid = malloc(COUNTSWIRE_PIXELS * sizeof *grid);
     uint64_t *grid2 = malloc(COUNTSWIRE_PIXELS * sizeof *grid2);
@@ -569,7 +570,7 @@ const struct check_case format_golden_cases[] = {
      "C v2 .gpt2 verifier accepting invalid headers, epoch-slot fields, directory/superblock/FOR-64/pyramid/WM defects, or returning wrong decoded codes/WM buckets on all golden fixtures, or a file refused by verify but opened by everything else (steps 32, 38, 41)",
      golden_gpt2_vectors_match_format_spec},
     {"golden_counts_vectors_match_format_spec",
-     "C GPSCNT1 .counts encoder/decoder disagreeing with docs/FORMAT.md golden vectors C1-C6 or accepting N1-N10 corruptions (step 33)",
+     "C GPSCNT1 .counts encoder/decoder disagreeing with docs/FORMAT.md golden vectors C1-C6 or accepting N1-N11 corruptions (step 33)",
      golden_counts_vectors_match_format_spec},
     {"golden_manifest_vectors_match_format_spec",
      "C GPSMAN1 .gpsm wire parser/encoder disagreeing with docs/FORMAT.md golden vectors or accepting any of the 44 negative manifest corruptions (steps 38, 41)",

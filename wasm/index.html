@@ -398,7 +398,7 @@
       const r = await fetch("./site.json", { cache: "no-cache", signal: AbortSignal.timeout(20000) });
       if (r.ok) for (const d of (await r.json()).datasets) siteUrls.add(new URL(d.url, location.href).href);
     } catch (e) { // there is none, or something else came in its place
-      if (e.name === "TimeoutError") siteError = "This page's list of data (site.json) doesn't come: load the page again";
+      if (/^(Timeout|Abort)Error$/.test(e.name)) siteError = "This page's list of data (site.json) doesn't come: load the page again";
     }
     document.body.classList.toggle("site", siteUrls.size > 0);
     return [...siteUrls, ...asked];

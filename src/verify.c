@@ -1,7 +1,7 @@
 /* verify.c: streaming O(1)-RAM integrity verifier for v1 .gpt and v2 .gpt2 files declared in
  * verify.h (DESIGN §12.9, step 29). Never calls mmap; verifies every CRC-32, canonical FOR-64
  * encoding, sorted order, header stats, lockstep 25-zoom pyramid blobs, zero alignment padding,
- * and Wavelet Matrix chunks + extrema in a small heap: ~1.4 MiB, or for a file with times ~5 MiB and 3 MiB more per billion
+ * and Wavelet Matrix chunks + extrema in a small heap: ~1.4 MiB, or for a file with times ~6 MiB and 4 MiB more per billion
  * points. */
 #define _POSIX_C_SOURCE 200809L /* open, fstat, pread with -std=c11 */
 
@@ -1301,7 +1301,8 @@ static int vr_wm_buckets(struct wm_cursor *wc, uint64_t a, uint64_t b, uint16_t 
 }
 
 /* The points of one code must be in time order. Reads the codes of many blocks, then the times of the repeated ones: in
- * the lower levels of the time index they are far apart, and in a larger batch more of them are close together. */
+ * the lower levels of the time index they are far apart, and in a larger batch more of them are close together. Half of
+ * this batch would take 1.9 times as long for New York's taxis. */
 static int vr_verify_equal_code_buckets(const struct vr_src *src, const struct build_header *hdr,
                                         const struct vr_v2_meta *m, unsigned char *stage, struct verify_result *r)
 {
@@ -1319,10 +1320,11 @@ static int vr_verify_equal_code_buckets(const struct vr_src *src, const struct b
     enum { BATCH = WM_EXTRACT_LIMIT / FOR64_SUPER - 1 }; /* blocks; one more point in front is the last of the batch before */
     struct wm_cursor *wc = wm_cursor_new(wm);
     unsigned char *sb_buf = sys_malloc(FOR64_MAX_SUPER_BYTES);
-    uint64_t *keys = sys_malloc((BATCH * FOR64_SUPER + 1u) * sizeof *keys);
+    uint64_t *keys = sys_malloc(FOR64_SUPER * sizeof *keys), key = UINT64_MAX; /* no code is that large */
+    unsigned char *same = sys_malloc(BATCH * FOR64_SUPER + 1u);                /* 1: the code of the point before */
     uint16_t *bkts = sys_malloc((BATCH * FOR64_SUPER + 1u) * sizeof *bkts);
     int rc = -1;
-    if (wc == NULL || sb_buf == NULL || keys == NULL || bkts == NULL) {
+    if (wc == NULL || sb_buf == NULL || keys == NULL || same == NULL || bkts == NULL) {
         vr_set_err(r, VERIFY_NO_MEMORY, "wm_chunk", ENOMEM, "out of memory");
         goto done;
     }
@@ -1333,7 +1335,7 @@ static int vr_verify_equal_code_buckets(const struct vr_src *src, const struct b
     if (vr_stream_read(&bo_st, b8, 8u, r, "directory") != 0)
         goto done;
     uint64_t prev_off = load_le64(b8);
-    size_t n = 0u; /* points in keys: from point `pos` on */
+    size_t n = 0u; /* points in the batch: from point `pos` on */
     uint64_t pos = 0u;
     for (uint64_t b = 0u; b < m->block_count; b++) {
         if (vr_stream_read(&bo_st, b8, 8u, r, "directory") != 0)
@@ -1347,26 +1349,27 @@ static int vr_verify_equal_code_buckets(const struct vr_src *src, const struct b
                 vr_set_err(r, VERIFY_CORRUPT, "superblock", 0, "superblock %" PRIu64 " bounds changed", b);
             goto done;
         }
-        if (for64_decode_super(sb_buf, (size_t)clen, bn, keys + n) != 0) {
+        if (for64_decode_super(sb_buf, (size_t)clen, bn, keys) != 0) {
             vr_set_err(r, VERIFY_CORRUPT, "superblock", 0, "invalid FOR-64 encoding in superblock %" PRIu64, b);
             goto done;
         }
         prev_off = next_off;
-        n += bn;
+        for (size_t k = 0u; k < bn; k++) {
+            same[n++] = keys[k] == key;
+            key = keys[k];
+        }
         if (b + 1u < m->block_count && n + FOR64_SUPER <= BATCH * FOR64_SUPER + 1u)
             continue;
 
-        size_t from = n, to = 0u; /* from the first repeated code to the end of the last one */
-        for (size_t k = 1u; k < n; k++) {
-            if (keys[k] == keys[k - 1u]) {
-                from = from == n ? k - 1u : from;
-                to = k + 1u;
-            }
-        }
-        if (from < to && vr_wm_buckets(wc, pos + from, pos + to, bkts + from, r) != 0)
+        size_t from = 1u, to = n; /* the first and the last repeated code */
+        while (from < to && !same[from])
+            from++;
+        while (from < to && !same[to - 1u])
+            to--;
+        if (from < to && vr_wm_buckets(wc, pos + from - 1u, pos + to, bkts + from - 1u, r) != 0)
             goto done;
-        for (size_t k = from + 1u; k < to; k++) {
-            if (keys[k] == keys[k - 1u] && bkts[k] < bkts[k - 1u]) {
+        for (size_t k = from; k < to; k++) {
+            if (same[k] & (bkts[k] < bkts[k - 1u])) {
                 vr_set_err(r, VERIFY_CORRUPT, "wm_chunk", 0,
                            "decreasing timestamp bucket (%" PRIu16 " < %" PRIu16
                            ") on equal Morton code at index %" PRIu64,
@@ -1374,13 +1377,13 @@ static int vr_verify_equal_code_buckets(const struct vr_src *src, const struct b
                 goto done;
             }
         }
-        pos += n - 1u;
-        keys[0] = keys[n - 1u];
+        pos += n - 1u; /* `key` is the code of this one */
         n = 1u;
     }
     rc = 0;
 done:
     free(bkts);
+    free(same);
     free(keys);
     free(sb_buf);
     wm_cursor_free(wc);

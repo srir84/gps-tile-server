@@ -37,6 +37,10 @@ int render_count_checked(const struct tilefile *tf, unsigned zoom, uint32_t x, u
 /* Unchecked v1-compatible wrapper returning the point count (0 on error). */
 uint64_t render_count(const struct tilefile *tf, unsigned zoom, uint32_t x, uint32_t y, uint64_t counts[RENDER_PIXELS]);
 
+/* Added before a color is rounded: what lies exactly between two goes up, whatever the last bit of a logarithm is on this computer.
+ * The map page (www/app.js) paints with the same rule. */
+#define RENDER_HALF_UP 1e-9
+
 /* The color of a pixel with `count` points when the densest pixel at its zoom has `max` points:
  * t = ln(count) / ln(max) (1 if max ≤ 1, at most 1), mapped from magenta (t = 0) to pale yellow
  * (t = 1) through 5 evenly spaced color stops, each channel rounded half up. Opaque; count 0 → fully

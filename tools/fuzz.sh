@@ -46,7 +46,7 @@ files = sorted(set(
     glob.glob("src/*.c") + glob.glob("src/*.h") +
     glob.glob("tests/fuzz/*.c") + glob.glob("tests/fuzz/*.h") +
     glob.glob("wasm/*.c") + glob.glob("wasm/*.h") + ["tests/wasm/remote_host.h"] +
-    ["tools/fuzz.sh", "www/index.html", "www/app.css", "www/app.js"]
+    ["tools/fuzz.sh", "www/index.html", "www/app.css", "www/app.js", "www/unpack.js"]
 ))
 h = hashlib.sha256()
 for p in files:
@@ -73,7 +73,7 @@ build_targets_into() {
     local rhash
     rhash="$(compute_source_sha256)"
     printf '#define GPSTILES_VERSION "1.1.0-fuzz"\n#define GPSTILES_RENDER_SRC_HASH "%s"\n' "$rhash" > "$dest/gen/version.h"
-    PYTHON="${PYTHON:-python3}" sh tools/embed.sh www/index.html www/app.css www/app.js www/leaflet/leaflet.css www/leaflet/leaflet.js > "$dest/gen/www.c"
+    PYTHON="${PYTHON:-python3}" sh tools/embed.sh www/index.html www/app.css www/app.js www/unpack.js www/leaflet/leaflet.css www/leaflet/leaflet.js > "$dest/gen/www.c"
 
     local flags="-std=c11 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror -O1 -g -fno-omit-frame-pointer -fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=all -D_FILE_OFFSET_BITS=64 -DGPSTILES_LIBFUZZER -pthread -Isrc -Itests -Itests/fuzz -I$dest/gen $extra_flags"
 

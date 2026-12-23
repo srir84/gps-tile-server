@@ -610,6 +610,13 @@
       "error_match": "non-deterministic codec"
     },
     {
+      "name": "counts_n11_empty_zrun",
+      "file": "counts_n11_empty_zrun.counts",
+      "kind": "counts",
+      "expect": "err",
+      "error_match": "invalid or adjacent zero-run"
+    },
+    {
       "name": "gpt2_epoch_slot_ok",
       "file": "gpt2_epoch_slot_ok.gpt2",
       "kind": "gpt2",

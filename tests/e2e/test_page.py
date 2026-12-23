@@ -32,12 +32,12 @@ def load(name):
 server_test, browser = load("test_server"), load("browser")
 gpt, Server, make_gpt = server_test.gpt, server_test.Server, server_test.make_gpt
 
-# The heat tiles on the map have loaded: there are some, and each one's picture is a decoded 256 × 256 image.
-LOADED = """(() => { const t = [...document.querySelectorAll("#map .heat-tile img")];
-  return t.length > 0 && t.every((i) => i.complete && i.naturalWidth === 256); })()"""
+# The heat tiles on the map are there: there are some, and each one is painted.
+LOADED = """(() => { const t = [...document.querySelectorAll("#map .heat-tile")];
+  return t.length > 0 && t.every((i) => i.look); })()"""
 # Every heat tile the page asked the server for, in order: "id/z/x/y" (the browser's own record).
-REQUESTED = """performance.getEntriesByType("resource").map((e) => new URL(e.name).pathname)
-  .filter((p) => p.startsWith("/tiles/")).map((p) => p.slice(7, -4))"""
+REQUESTED = r"""performance.getEntriesByType("resource").map((e) => new URL(e.name).pathname)
+  .filter((p) => p.startsWith("/tiles/")).map((p) => p.slice(7).replace(/\.counts$/, ""))"""
 ON_MAP = """[...document.querySelectorAll("#map .heat-tile")].map((t) => t.dataset.tile)"""
 # The heat tiles of the current zoom that overlap the window by at least a pixel, each once: what "Tiles on
 # screen" must count (Leaflet also keeps a few tiles around the screen, off it).
@@ -150,7 +150,7 @@ def test_chrome_shows_the_datasets_asks_for_exactly_the_tiles_on_the_map_and_swi
             rows = chrome.js("[...document.querySelectorAll('#requests > div')].map((r) => r.textContent)")
             assert len(rows) == 9, rows
             for row in rows:
-                tile, points = re.fullmatch(r"200GET /tiles/first/(\d+/\d+/\d+)\.png([\d,]+) pts", row).groups()
+                tile, points = re.fullmatch(r"200GET /tiles/first/(\d+/\d+/\d+)\.counts([\d,]+) pts", row).groups()
                 assert tile in expected and points == ("200" if tile == "10/843/388" else "0"), row
 
             # The layer boxes, clicked with the mouse.
@@ -264,7 +264,7 @@ def test_chrome_shows_when_the_dataset_list_or_the_tiles_fail():
         with Server(path) as server, browser.Browser(1200, 800) as chrome:
             # The page and Leaflet, served by a plain file server that has no /api/datasets (404).
             site = tmp / "site"
-            for name in ["/", "/app.css", "/app.js", "/leaflet/leaflet.css", "/leaflet/leaflet.js"]:
+            for name in ["/", "/app.css", "/app.js", "/unpack.js", "/leaflet/leaflet.css", "/leaflet/leaflet.js"]:
                 target = site / ("index.html" if name == "/" else name.lstrip("/"))
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(server.get(name)[2])

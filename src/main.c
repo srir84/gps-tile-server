@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include <zlib.h>
 
 #include "area.h"
 #include "build.h"
@@ -30,6 +31,7 @@
 #include "tilefile.h"
 #include "verify.h"
 #include "version.h"
+#include "www.h"
 #include "sys.h"
 
 #ifndef GPSTILES_VERSION
@@ -48,41 +50,49 @@ static void printable_copy(char *out, size_t size, const char *in)
     out[n] = '\0';
 }
 
-static void print_usage(void)
+/* What `gpstiles help COMMAND` prints; NULL: no such command, or no memory. The texts are in src/help.txt, each after a line
+ * "@ COMMAND", and lie compressed in the program (tools/embed.sh). */
+static char *help_for(const char *command)
 {
-    fputs("usage: gpstiles <command> [arguments]\n"
-          "\n"
-          "commands:\n"
-          "  help                     show this message\n"
-          "  version, --version       print the gpstiles version\n"
-          "  demo [--count N] [--port 8080] [--host 127.0.0.1] [-o OUT.gpt2] [--no-serve]\n"
-          "                           generate 2M synthetic timed global flights (.gpt2) and open the map\n"
-          "  where LON LAT --zoom Z   print the map tile zoom/x/y for a place\n"
-          "  import (--lon-col C --lat-col C | --polyline C | --gpx | --raw 16|24) [--time-col C] [--delim D] [--skip N] [--strict] -o OUT.pts FILE...\n"
-          "                           read CSV/TSV rows (column number or header name), polylines, GPX, or raw LE f64/i64 into .pts\n"
-          "  build [--mem SIZE] [--tmp DIR] [--format v1|v2] [--time-step S | --grid A:S [--slot K]] -o OUT.gpt|.gpt2 IN.pts...\n"
-          "                           sort the points into a .gpt (v1) or compressed .gpt2 (v2) file\n"
-          "  manifest (add|drop|gc) MANIFEST.gpsm ...\n"
-          "                           manage an opt-in disjoint time-epoch segment manifest (.gpsm)\n"
-          "  merge [--mem SIZE] [--tmp DIR] [--compact] [--grid A:S] [-o OUT.gpt2|.gpsm] INPUT...\n"
-          "                           merge .gpt2/.gpsm inputs into one .gpt2 or compact a .gpsm manifest by slot\n"
-          "  info FILE.gpt|.gpt2|.gpsm\n"
-          "                           print point count, file size, bounds, start view and densest pixel per zoom\n"
-          "  verify FILE.gpt|.gpt2|.gpsm\n"
-          "                           verify every checksum, block, pyramid tile, time index, and manifest\n"
-          "  count FILE.gpt|.gpt2|.gpsm (Z X Y | --bbox W,S,E,N | --poly LON,LAT,...) [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain]\n"
-          "                           print the number of points in a tile, bounding box or polygon\n"
-          "  render FILE.gpt|.gpt2|.gpsm Z X Y [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain] -o OUT.png\n"
-          "                           draw map tile Z/X/Y as a 256 x 256 heat-map PNG\n"
-          "  bench FILE.gpt|.gpt2 [--t0 SEC --t1 SEC] [--cache-mib 64]\n"
-          "                           time drawing tiles at each zoom: render only, no HTTP (p50/p99 in ms)\n"
-          "  serve [--host 127.0.0.1] [--port 8080] [--timeout 10] [--cache-mib 64] [--access-log]\n"
-          "        [--cors ORIGIN] [--allow-host HOST] [--allow-frame-origin ORIGIN] [--public-cache]\n"
-          "        [--basemap URL|none] [--basemap-credit TEXT] FILE.gpt|.gpt2|.gpsm...\n"
-          "                           serve the datasets' tiles and info over HTTP (--port 0: any free port)\n"
-          "\n"
-          "Run 'gpstiles <command> --help' for command options.\n",
-          stdout);
+    static char *text; /* stays: what this returns lies in it */
+    uLongf size = (uLongf)www_help.size;
+    if (text == NULL) {
+        text = sys_calloc(size + 2u, 1u);
+        if (text == NULL)
+            return NULL;
+        text[0] = '\n';
+        if (www_help.zsize == 0u)
+            memcpy(text + 1, www_help.data, www_help.size);
+        else if (uncompress((unsigned char *)text + 1, &size, www_help.data, (uLong)www_help.zsize) != Z_OK)
+            text[1] = '\0';
+    }
+    const size_t length = strlen(command);
+    for (char *at = text; (at = strstr(at, "\n@ ")) != NULL; at++) {
+        if (strncmp(at + 3, command, length) == 0 && at[3u + length] == '\n') {
+            char *help = at + 4 + length, *end = strstr(help, "\n@ ");
+            if (end != NULL)
+                end[1] = '\0'; /* one command's help is all that a run shows */
+            return help;
+        }
+    }
+    return NULL;
+}
+
+/* "usage: gpstiles COMMAND ...", the first line of its help. */
+static const char *usage_of(const char *command)
+{
+    char *help = help_for(command);
+    if (help == NULL)
+        return "try 'gpstiles help'";
+    help[strcspn(help, "\n")] = '\0';
+    return help;
+}
+
+/* Prints "gpstiles COMMAND: missing WHAT (usage: ...)". Returns 2. */
+static int missing(const char *command, const char *what)
+{
+    fprintf(stderr, "gpstiles %s: missing %s (%s)\n", command, what, usage_of(command));
+    return 2;
 }
 
 /* Parses a whole number from 0 to max (digits only, at most 9 of them). Returns 0 if ok. */
@@ -164,12 +174,12 @@ static int parse_i64_cli(const char *s, int64_t *out)
     return 0;
 }
 
-/* Prints "gpstiles COMMAND: bad WHAT 'ARG' (WANT)" with ARG made safe to show. Returns 2. */
+/* Prints "gpstiles COMMAND: bad WHAT 'ARG' (WANT)" with ARG made safe to show. WANT NULL: how to call the command. Returns 2. */
 static int bad_argument(const char *command, const char *what, const char *arg, const char *want)
 {
     char shown[33];
     printable_copy(shown, sizeof shown, arg);
-    fprintf(stderr, "gpstiles %s: bad %s '%s' (%s)\n", command, what, shown, want);
+    fprintf(stderr, "gpstiles %s: bad %s '%s' (%s)\n", command, what, shown, want != NULL ? want : usage_of(command));
     return 2;
 }
 
@@ -177,8 +187,6 @@ static int where_error(const char *what, const char *arg, const char *want)
 {
     return bad_argument("where", what, arg, want);
 }
-
-#define WHERE_USAGE "usage: gpstiles where LON LAT --zoom Z"
 
 /* gpstiles where LON LAT --zoom Z: prints the tile zoom/x/y containing the place (DESIGN §9.1). */
 static int cmd_where(int argc, char **argv)
@@ -192,12 +200,11 @@ static int cmd_where(int argc, char **argv)
         } else if (places < 2 && strncmp(argv[i], "--", 2) != 0) {
             place[places++] = argv[i];
         } else {
-            return where_error("argument", argv[i], WHERE_USAGE);
+            return where_error("argument", argv[i], NULL);
         }
     }
     if (places < 2 || zoom_text == NULL) {
-        fputs("gpstiles where: missing arguments (" WHERE_USAGE ")\n", stderr);
-        return 2;
+        return missing("where", "arguments");
     }
 
     double lon, lat;
@@ -214,8 +221,6 @@ static int cmd_where(int argc, char **argv)
     return 0;
 }
 
-#define IMPORT_USAGE \
-    "usage: gpstiles import (--lon-col C --lat-col C | --polyline C | --gpx | --raw 16|24) [--time-col C] [--delim D] [--skip N] [--strict] -o OUT.pts FILE..."
 #define MAX_COLUMN 10000
 
 static int import_error(const char *what, const char *arg, const char *want)
@@ -708,7 +713,7 @@ static int cmd_import(int argc, char **argv)
             continue;
         }
         if (i + 1 >= argc)
-            return import_error("argument", option, IMPORT_USAGE);
+            return import_error("argument", option, NULL);
         const char *value = argv[++i];
         if (strcmp(option, "--lon-col") == 0) {
             if (parse_col_or_name(option, value, &options.lon_col, &names.lon_name) != 0)
@@ -745,7 +750,7 @@ static int cmd_import(int argc, char **argv)
                 return import_error("-o", value, "want a file name");
             out_path = value;
         } else {
-            return import_error("argument", option, IMPORT_USAGE);
+            return import_error("argument", option, NULL);
         }
     }
     char **files = argv + i; /* everything after the options */
@@ -778,8 +783,7 @@ static int cmd_import(int argc, char **argv)
                             "with --polyline, want a character that isn't a quote or a bracket");
     if (((!has_lon || !has_lat) && options.polyline_col == 0 && !options.gpx && options.raw_bytes == 0u) ||
         out_path == NULL || file_count == 0) {
-        fputs("gpstiles import: missing arguments (" IMPORT_USAGE ")\n", stderr);
-        return 2;
+        return missing("import", "arguments");
     }
     if (options.polyline_col == 0 && !options.gpx && options.raw_bytes == 0u) {
         if ((options.lon_col != 0 && options.lon_col == options.lat_col) ||
@@ -872,8 +876,6 @@ static int cmd_import(int argc, char **argv)
     return 0;
 }
 
-#define BUILD_USAGE \
-    "usage: gpstiles build [--mem SIZE] [--tmp DIR] [--format v1|v2] [--time-step S | --grid A:S [--slot K]] -o OUT.gpt|.gpt2 IN.pts..."
 #define MIB (1024ull * 1024ull)
 
 static int is_gpsm_path(const char *path)
@@ -1141,7 +1143,7 @@ static int cmd_build(int argc, char **argv)
     for (; i < argc && argv[i][0] == '-'; i++) {
         const char *option = argv[i];
         if (i + 1 >= argc)
-            return build_error("argument", option, BUILD_USAGE);
+            return build_error("argument", option, NULL);
         const char *value = argv[++i];
         if (strcmp(option, "--mem") == 0) {
             if (parse_mem(value, &mem) != 0)
@@ -1178,14 +1180,13 @@ static int cmd_build(int argc, char **argv)
                 return build_error("-o", value, "want a file name");
             out_path = value;
         } else {
-            return build_error("argument", option, BUILD_USAGE);
+            return build_error("argument", option, NULL);
         }
     }
     char **files = argv + i;
     int file_count = argc - i;
     if (out_path == NULL || file_count == 0) {
-        fputs("gpstiles build: missing arguments (" BUILD_USAGE ")\n", stderr);
-        return 2;
+        return missing("build", "arguments");
     }
     if (has_slot && !has_grid) {
         fputs("gpstiles build: --slot requires --grid A:S\n", stderr);
@@ -1366,8 +1367,6 @@ static const char *first_option(int argc, char **argv, int expected)
     return argv[expected < argc ? expected : argc - 1];
 }
 
-#define INFO_USAGE "usage: gpstiles info FILE.gpt|.gpt2|.gpsm"
-
 /* Prints NAME=west,south,east,north in degrees for a box in world units (y grows to the south). */
 static void print_box(const char *name, uint64_t count, uint32_t min_x, uint32_t min_y, uint32_t max_x,
                       uint32_t max_y)
@@ -1382,11 +1381,10 @@ static void print_box(const char *name, uint64_t count, uint32_t min_x, uint32_t
 static int cmd_info(int argc, char **argv)
 {
     if (argc < 2) {
-        fputs("gpstiles info: missing arguments (" INFO_USAGE ")\n", stderr);
-        return 2;
+        return missing("info", "arguments");
     }
     if (argv[1][0] == '-' || argc > 2)
-        return bad_argument("info", "argument", first_option(argc, argv, 2), INFO_USAGE);
+        return bad_argument("info", "argument", first_option(argc, argv, 2), NULL);
     if (is_gpsm_path(argv[1])) {
         struct manifest *m = NULL;
         char err[192];
@@ -1454,17 +1452,14 @@ static void print_rollup(uint32_t segments, int removed)
     puts(removed ? " rollup=removed" : "");
 }
 
-#define VERIFY_USAGE "usage: gpstiles verify FILE.gpt|.gpt2|.gpsm"
-
 /* gpstiles verify FILE: full streaming integrity check (DESIGN §12.9, step 29/38). */
 static int cmd_verify(int argc, char **argv)
 {
     if (argc < 2) {
-        fputs("gpstiles verify: missing arguments (" VERIFY_USAGE ")\n", stderr);
-        return 2;
+        return missing("verify", "arguments");
     }
     if (argv[1][0] == '-' || argc > 2)
-        return bad_argument("verify", "argument", first_option(argc, argv, 2), VERIFY_USAGE);
+        return bad_argument("verify", "argument", first_option(argc, argv, 2), NULL);
     if (is_gpsm_path(argv[1])) {
         struct manifest_verify_result mr;
         enum verify_status mst = manifest_verify_path(argv[1], &mr);
@@ -1557,9 +1552,6 @@ static int parse_repeat(const char *command, const char *value, unsigned *out)
     return 0;
 }
 
-#define COUNT_USAGE \
-    "usage: gpstiles count FILE.gpt|.gpt2|.gpsm (Z X Y | --bbox W,S,E,N | --poly LON,LAT,...) [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain]"
-
 /* gpstiles count: prints the number of points in one tile, box or polygon. */
 static int cmd_count(int argc, char **argv)
 {
@@ -1587,41 +1579,40 @@ static int cmd_count(int argc, char **argv)
             i++;
         } else if (strcmp(argv[i], "--bbox") == 0 && !has_bbox && poly_text == NULL) {
             if (i + 1 >= argc)
-                return bad_argument("count", "--bbox", argv[i], COUNT_USAGE);
+                return bad_argument("count", "--bbox", argv[i], NULL);
             const char *bbox_str = argv[++i];
             if (area_parse_bbox(bbox_str, &box, &why) != 0)
                 return bad_argument("count", "--bbox", bbox_str, why);
             has_bbox = 1;
         } else if (strcmp(argv[i], "--poly") == 0 && !has_bbox && poly_text == NULL) {
             if (i + 1 >= argc)
-                return bad_argument("count", "--poly", argv[i], COUNT_USAGE);
+                return bad_argument("count", "--poly", argv[i], NULL);
             poly_text = argv[++i];
         } else if (strcmp(argv[i], "--cache-mib") == 0 && !has_cache) {
             if (i + 1 >= argc)
-                return bad_argument("count", "--cache-mib", argv[i], COUNT_USAGE);
+                return bad_argument("count", "--cache-mib", argv[i], NULL);
             if (parse_cache_mib("count", argv[++i], &cache_mib) != 0)
                 return 2;
             has_cache = 1;
         } else if (strcmp(argv[i], "--repeat") == 0 && !has_repeat) {
             if (i + 1 >= argc)
-                return bad_argument("count", "--repeat", argv[i], COUNT_USAGE);
+                return bad_argument("count", "--repeat", argv[i], NULL);
             if (parse_repeat("count", argv[++i], &repeat) != 0)
                 return 2;
             has_repeat = 1;
         } else if (strcmp(argv[i], "--explain") == 0 && !explain) {
             explain = 1;
         } else if (argv[i][0] == '-' && (n == 0 || argv[i][1] < '0' || argv[i][1] > '9')) {
-            return bad_argument("count", "argument", argv[i], COUNT_USAGE);
+            return bad_argument("count", "argument", argv[i], NULL);
         } else if (n < 4) {
             args[n++] = argv[i];
         } else {
-            return bad_argument("count", "argument", argv[i], COUNT_USAGE);
+            return bad_argument("count", "argument", argv[i], NULL);
         }
     }
     int has_area = has_bbox || poly_text != NULL;
     if (n < (has_area ? 1 : 4)) {
-        fputs("gpstiles count: missing arguments (" COUNT_USAGE ")\n", stderr);
-        return 2;
+        return missing("count", "arguments");
     }
     if (has_area && n > 1)
         return bad_argument("count", "argument", args[1],
@@ -1736,9 +1727,6 @@ static int cmd_count(int argc, char **argv)
     return 0;
 }
 
-#define RENDER_USAGE \
-    "usage: gpstiles render FILE.gpt|.gpt2|.gpsm Z X Y [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain] -o OUT.png"
-
 /* gpstiles render FILE.gpt Z X Y ... -o OUT.png: draws one tile to a PNG file. */
 static int cmd_render(int argc, char **argv)
 {
@@ -1750,7 +1738,7 @@ static int cmd_render(int argc, char **argv)
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-o") == 0 && out_path == NULL) {
             if (i + 1 >= argc || argv[i + 1][0] == '\0')
-                return bad_argument("render", "-o", i + 1 < argc ? argv[i + 1] : argv[i], RENDER_USAGE);
+                return bad_argument("render", "-o", i + 1 < argc ? argv[i + 1] : argv[i], NULL);
             out_path = argv[++i];
         } else if (strcmp(argv[i], "--t0") == 0 && !has_t0) {
             if (i + 1 >= argc || parse_i64_cli(argv[i + 1], &t0) != 0)
@@ -1766,29 +1754,28 @@ static int cmd_render(int argc, char **argv)
             i++;
         } else if (strcmp(argv[i], "--cache-mib") == 0 && !has_cache) {
             if (i + 1 >= argc)
-                return bad_argument("render", "--cache-mib", argv[i], RENDER_USAGE);
+                return bad_argument("render", "--cache-mib", argv[i], NULL);
             if (parse_cache_mib("render", argv[++i], &cache_mib) != 0)
                 return 2;
             has_cache = 1;
         } else if (strcmp(argv[i], "--repeat") == 0 && !has_repeat) {
             if (i + 1 >= argc)
-                return bad_argument("render", "--repeat", argv[i], RENDER_USAGE);
+                return bad_argument("render", "--repeat", argv[i], NULL);
             if (parse_repeat("render", argv[++i], &repeat) != 0)
                 return 2;
             has_repeat = 1;
         } else if (strcmp(argv[i], "--explain") == 0 && !explain) {
             explain = 1;
         } else if (argv[i][0] == '-' && (n == 0 || argv[i][1] < '0' || argv[i][1] > '9')) {
-            return bad_argument("render", "argument", argv[i], RENDER_USAGE);
+            return bad_argument("render", "argument", argv[i], NULL);
         } else if (n < 4) {
             args[n++] = argv[i];
         } else {
-            return bad_argument("render", "argument", argv[i], RENDER_USAGE);
+            return bad_argument("render", "argument", argv[i], NULL);
         }
     }
     if (n < 4 || out_path == NULL) {
-        fputs("gpstiles render: missing arguments (" RENDER_USAGE ")\n", stderr);
-        return 2;
+        return missing("render", "arguments");
     }
     if (has_t0 != has_t1) {
         fputs("gpstiles render: --t0 and --t1 must both be given\n", stderr);
@@ -1911,7 +1898,6 @@ render_done:
     return status;
 }
 
-#define BENCH_USAGE "usage: gpstiles bench FILE.gpt|.gpt2 [--t0 SEC --t1 SEC] [--cache-mib 64]"
 #define BENCH_TILES 100 /* renders timed per zoom */
 
 static int compare_double(const void *a, const void *b)
@@ -1941,19 +1927,18 @@ static int cmd_bench(int argc, char **argv)
             i++;
         } else if (strcmp(argv[i], "--cache-mib") == 0 && !has_cache) {
             if (i + 1 >= argc)
-                return bad_argument("bench", "--cache-mib", argv[i], BENCH_USAGE);
+                return bad_argument("bench", "--cache-mib", argv[i], NULL);
             if (parse_cache_mib("bench", argv[++i], &cache_mib) != 0)
                 return 2;
             has_cache = 1;
         } else if (path == NULL && argv[i][0] != '-') {
             path = argv[i];
         } else {
-            return bad_argument("bench", "argument", argv[i], BENCH_USAGE);
+            return bad_argument("bench", "argument", argv[i], NULL);
         }
     }
     if (path == NULL) {
-        fputs("gpstiles bench: missing arguments (" BENCH_USAGE ")\n", stderr);
-        return 2;
+        return missing("bench", "arguments");
     }
     if (has_t0 != has_t1) {
         fputs("gpstiles bench: --t0 and --t1 must both be given\n", stderr);
@@ -2036,14 +2021,10 @@ static int cmd_bench(int argc, char **argv)
     return 0;
 }
 
-#define MANIFEST_USAGE \
-    "usage: gpstiles manifest (add MANIFEST.gpsm SEG.gpt2... | drop MANIFEST.gpsm (--before SEC | --slot K | --file NAME) | gc MANIFEST.gpsm [--dry-run])"
-
 static int cmd_manifest(int argc, char **argv)
 {
     if (argc < 2) {
-        fputs("gpstiles manifest: missing subcommand (" MANIFEST_USAGE ")\n", stderr);
-        return 2;
+        return missing("manifest", "subcommand");
     }
     const char *sub = argv[1];
     char err[192];
@@ -2057,7 +2038,7 @@ static int cmd_manifest(int argc, char **argv)
         }
         for (int i = 2; i < argc; i++) {
             if (argv[i][0] == '-')
-                return bad_argument("manifest", "argument", argv[i], MANIFEST_USAGE);
+                return bad_argument("manifest", "argument", argv[i], NULL);
         }
         const char *mpath = argv[2];
         if (!is_gpsm_path(mpath))
@@ -2080,7 +2061,7 @@ static int cmd_manifest(int argc, char **argv)
         if (!is_gpsm_path(mpath))
             return bad_argument("manifest", "manifest", mpath, "want a NAME.gpsm path");
         if (argc != 5)
-            return bad_argument("manifest", "argument", argv[5 < argc ? 5 : argc - 1], MANIFEST_USAGE);
+            return bad_argument("manifest", "argument", argv[5 < argc ? 5 : argc - 1], NULL);
         enum manifest_drop_kind kind = 0;
         int64_t num_arg = 0;
         const char *file_arg = NULL;
@@ -2098,7 +2079,7 @@ static int cmd_manifest(int argc, char **argv)
             file_arg = argv[4];
             kind = MANIFEST_DROP_FILE;
         } else {
-            return bad_argument("manifest", "argument", argv[3], MANIFEST_USAGE);
+            return bad_argument("manifest", "argument", argv[3], NULL);
         }
         struct manifest_commit_info info;
         uint32_t dropped = 0u;
@@ -2118,7 +2099,7 @@ static int cmd_manifest(int argc, char **argv)
             else if (argv[i][0] != '-' && mpath == NULL)
                 mpath = argv[i];
             else
-                return bad_argument("manifest", "argument", argv[i], MANIFEST_USAGE);
+                return bad_argument("manifest", "argument", argv[i], NULL);
         }
         if (mpath == NULL) {
             fputs("gpstiles manifest gc: missing arguments (usage: gpstiles manifest gc MANIFEST.gpsm [--dry-run])\n",
@@ -2135,9 +2116,6 @@ static int cmd_manifest(int argc, char **argv)
     }
     return bad_argument("manifest", "subcommand", sub, "want add, drop, or gc");
 }
-
-#define MERGE_USAGE \
-    "usage: gpstiles merge [--mem SIZE] [--tmp DIR] [--compact | --rollup] [--grid A:S] [-o OUT.gpt2|.gpsm] INPUT..."
 
 static int cmd_merge(int argc, char **argv)
 {
@@ -2159,7 +2137,7 @@ static int cmd_merge(int argc, char **argv)
             continue;
         }
         if (i + 1 >= argc)
-            return bad_argument("merge", "argument", option, MERGE_USAGE);
+            return bad_argument("merge", "argument", option, NULL);
         const char *value = argv[++i];
         if (strcmp(option, "--mem") == 0) {
             if (parse_mem(value, &opts.mem_bytes) != 0)
@@ -2180,14 +2158,13 @@ static int cmd_merge(int argc, char **argv)
                 return bad_argument("merge", "-o", value, "want a file name");
             out_path = value;
         } else {
-            return bad_argument("merge", "argument", option, MERGE_USAGE);
+            return bad_argument("merge", "argument", option, NULL);
         }
     }
     char **inputs = argv + i;
     int input_n = argc - i;
     if (input_n == 0) {
-        fputs("gpstiles merge: missing arguments (" MERGE_USAGE ")\n", stderr);
-        return 2;
+        return missing("merge", "arguments");
     }
     for (int k = 0; k < input_n; k++) {
         if (inputs[k][0] == '-')
@@ -2227,8 +2204,7 @@ static int cmd_merge(int argc, char **argv)
         return 0;
     }
     if (out_path == NULL) {
-        fputs("gpstiles merge: missing -o OUT.gpt2 (" MERGE_USAGE ")\n", stderr);
-        return 2;
+        return missing("merge", "-o OUT.gpt2");
     }
     if (is_gpsm_path(out_path)) {
         fputs("gpstiles merge: use --compact to write a .gpsm manifest, or -o OUT.gpt2 to merge into one .gpt2\n",
@@ -2242,9 +2218,6 @@ static int cmd_merge(int argc, char **argv)
     printf("points=%" PRIu64 " bytes=%" PRIu64 "\n", pts, bytes);
     return 0;
 }
-
-#define SERVE_USAGE \
-    "usage: gpstiles serve [--host 127.0.0.1] [--port 8080] [--timeout 10] [--cache-mib 64] [--access-log] [--cors ORIGIN] [--allow-host HOST] [--allow-frame-origin ORIGIN] [--public-cache] [--basemap URL|none] [--basemap-credit TEXT] FILE.gpt|.gpt2|.gpsm..."
 
 static int serve_error(const char *what, const char *arg, const char *want)
 {
@@ -2344,7 +2317,7 @@ static int cmd_serve(int argc, char **argv)
             continue;
         }
         if (i + 1 >= argc)
-            return serve_error("argument", option, SERVE_USAGE);
+            return serve_error("argument", option, NULL);
         const char *value = argv[++i];
         if (strcmp(option, "--host") == 0) {
             struct in_addr address;
@@ -2382,7 +2355,7 @@ static int cmd_serve(int argc, char **argv)
         } else if (strcmp(option, "--basemap-credit") == 0) {
             credit = value;
         } else {
-            return serve_error("argument", option, SERVE_USAGE);
+            return serve_error("argument", option, NULL);
         }
     }
     const char *why = basemap != NULL ? basemap_problem(basemap) : NULL;
@@ -2393,8 +2366,7 @@ static int cmd_serve(int argc, char **argv)
         return serve_error("--basemap-credit", credit, "want 1-200 bytes of UTF-8, no controls, and --basemap URL");
     int count = argc - i;
     if (count == 0) {
-        fputs("gpstiles serve: missing arguments (" SERVE_USAGE ")\n", stderr);
-        return 2;
+        return missing("serve", "arguments");
     }
     if (count > SERVER_MAX_DATASETS)
         return serve_error("argument", argv[i + SERVER_MAX_DATASETS], "at most 32 dataset files");
@@ -2499,9 +2471,6 @@ static int cmd_serve(int argc, char **argv)
     return rc;
 }
 
-#define DEMO_USAGE \
-    "usage: gpstiles demo [--count N] [--seed S] [--host 127.0.0.1] [--port 8080] [--cache-mib 64] [-o OUT.gpt2] [--no-serve]"
-
 static int demo_error(const char *what, const char *arg, const char *want)
 {
     return bad_argument("demo", what, arg, want);
@@ -2544,7 +2513,7 @@ static int cmd_demo(int argc, char **argv)
             continue;
         }
         if (option[0] != '-' || i + 1 >= argc)
-            return demo_error("argument", option, DEMO_USAGE);
+            return demo_error("argument", option, NULL);
         const char *value = argv[++i];
         if (strcmp(option, "--count") == 0) {
             if (parse_u64_pos(value, DEMO_MAX_COUNT, &count) != 0)
@@ -2569,11 +2538,11 @@ static int cmd_demo(int argc, char **argv)
                 return demo_error("-o", value, "want a file name");
             out_path = value;
         } else {
-            return demo_error("argument", option, DEMO_USAGE);
+            return demo_error("argument", option, NULL);
         }
     }
     if (no_serve && out_path == NULL) {
-        fputs("gpstiles demo: --no-serve requires -o OUT.gpt2 (" DEMO_USAGE ")\n", stderr);
+        fprintf(stderr, "gpstiles demo: --no-serve requires -o OUT.gpt2 (%s)\n", usage_of("demo"));
         return 2;
     }
 
@@ -2812,6 +2781,17 @@ static int finish_output(const char *command, int status)
     return status;
 }
 
+/* Prints a command's help. Returns 0, or 1 if there is none to print (no memory) or it can't be written. */
+static int print_help(const char *command, const char *help)
+{
+    if (help == NULL) {
+        fprintf(stderr, "gpstiles %s: out of memory\n", command);
+        return 1;
+    }
+    fputs(help, stdout);
+    return finish_output(command, 0);
+}
+
 static int is_help_flag(const char *arg)
 {
     return strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0;
@@ -2826,120 +2806,23 @@ static int run(int argc, char **argv)
     static const struct {
         const char *name;
         int (*run)(int argc, char **argv);
-        const char *help;
     } commands[] = {
-        {"demo", cmd_demo,
-         DEMO_USAGE "\n"
-         "\nGenerate synthetic timed global flights (.gpt2) and start the local map server.\n"
-         "Options:\n"
-         "  --count N        number of points (1..20000000, default 2000000)\n"
-         "  --seed S         positive RNG seed (default 20240101)\n"
-         "  --host IP        IPv4 address to listen on (default 127.0.0.1)\n"
-         "  --port P         TCP port, or 0 for any free port (default 8080; auto-fallback if busy)\n"
-         "  --cache-mib M    decompressed block cache MiB (0..4096, default 64)\n"
-         "  -o OUT.gpt2      save the generated .gpt2 instead of deleting it on exit\n"
-         "  --no-serve       generate -o OUT.gpt2 and exit without starting HTTP\n"},
-        {"where", cmd_where,
-         WHERE_USAGE "\n"
-         "\nPrint the Slippy Map tile Z/X/Y containing (LON, LAT) at zoom Z (0..24).\n"},
-        {"import", cmd_import,
-         IMPORT_USAGE "\n"
-         "\nConvert CSV/TSV, JSON coordinate polylines, or GPX files into binary .pts records.\n"
-         "Options:\n"
-         "  --lon-col C      1-based column number or CSV header name for longitude\n"
-         "  --lat-col C      1-based column number or CSV header name for latitude\n"
-         "  --time-col C     optional 1-based column number or header name (Unix sec or ISO-8601 UTC/offset)\n"
-         "  --polyline C     1-based column holding JSON [[lon,lat],...] coordinate lists\n"
-         "  --gpx            read <trkpt lat=... lon=...> elements from GPX files\n"
-         "  --raw 16|24      read headerless LE binary records: 16 (f64 lon, f64 lat) or 24 (+ i64 ts)\n"
-         "  --delim D        field separator character, or 'tab' (default ',')\n"
-         "  --skip N         header lines to skip per file (default 0; 1 when header names are used)\n"
-         "  --strict         fail (exit 1) without replacing -o if any malformed row is encountered\n"
-         "  -o OUT.pts       output .pts file (written atomically)\n"},
-        {"build", cmd_build,
-         BUILD_USAGE "\n"
-         "\nSort .pts records into a v1 .gpt or compressed v2 .gpt2 dataset file.\n"
-         "Options:\n"
-         "  --mem SIZE       sort memory budget, 1M..64G (default 1024M)\n"
-         "  --tmp DIR        directory for temporary sorted runs (default: beside -o)\n"
-         "  --format v1|v2   output format (auto-selected as v2 when -o ends in .gpt2)\n"
-         "  --time-step S    quantization step in seconds for timed .gpt2 builds (default auto)\n"
-         "  --grid A:S       align timed .gpt2 to global epoch grid (anchor A Unix sec, step S sec)\n"
-         "  --slot K         require --grid input to fall strictly inside signed slot index K\n"
-         "  -o OUT           output .gpt or .gpt2 file (written atomically)\n"},
-        {"manifest", cmd_manifest,
-         MANIFEST_USAGE "\n"
-         "\nManage opt-in disjoint time-epoch segment manifests (.gpsm).\n"
-         "Subcommands:\n"
-         "  add MANIFEST.gpsm SEG.gpt2...              copy/validate segments and commit new manifest atomically\n"
-         "  drop MANIFEST.gpsm --before SEC|--slot K|--file NAME  drop matching segments (keeping >= 1), or the\n"
-         "                                             rollup by its file name; a rollup with dropped points goes too\n"
-         "  gc MANIFEST.gpsm [--dry-run]               remove unreferenced segment and rollup files\n"},
-        {"merge", cmd_merge,
-         MERGE_USAGE "\n"
-         "\nMerge .gpt2/.gpsm datasets into one .gpt2 or compact a .gpsm manifest's same-slot segments.\n"
-         "Options:\n"
-         "  --mem SIZE       memory budget, 1M..64G (default 1024M)\n"
-         "  --tmp DIR        temporary directory (default: beside -o)\n"
-         "  --compact        compact a single MANIFEST.gpsm by merging segments sharing a slot\n"
-         "  --rollup         add one file with all points of MANIFEST.gpsm without their times, so that maps and\n"
-         "                   counts of all time ask this file and not every segment. It repeats the points, which\n"
-         "                   takes about half as much disk again. Run it again to include segments added later\n"
-         "  --grid A:S       emit an epoch-slot aligned .gpt2 when merging into a single file\n"
-         "  -o OUT           output .gpt2 (or .gpsm with --compact)\n"},
-        {"info", cmd_info,
-         INFO_USAGE "\n"
-         "\nPrint point count, byte size, geographic bounds, default start view, max pixel counts, and v2/time/manifest metadata.\n"},
-        {"verify", cmd_verify,
-         VERIFY_USAGE "\n"
-         "\nStream-verify sort order, header stats, CRC-32 checksums, pyramid tiles, wavelet time index, and manifests.\n"},
-        {"count", cmd_count,
-         COUNT_USAGE "\n"
-         "\nCount points in a tile, bounding box or polygon (edges included), optionally filtered by --t0/--t1.\n"},
-        {"render", cmd_render,
-         RENDER_USAGE "\n"
-         "\nRender tile Z X Y as a 256x256 heat-map PNG to -o OUT.png.\n"},
-        {"bench", cmd_bench,
-         BENCH_USAGE "\n"
-         "\nBenchmark pure tile rendering (p50/p99/max ms) across zooms 0..24.\n"},
-        {"serve", cmd_serve,
-         SERVE_USAGE "\n"
-         "\nServe up to 32 .gpt/.gpt2/.gpsm datasets over HTTP/1.1 with embedded map UI and REST API.\n"
-         "Options:\n"
-         "  --host IP                  IPv4 address to listen on (default 127.0.0.1)\n"
-         "  --port P                   TCP port, or 0 for any free port (default 8080)\n"
-         "  --timeout SEC              request timeout in seconds, 1..3600 (default 10)\n"
-         "  --cache-mib M              shared decompressed block cache MiB, 0..4096 (default 64)\n"
-         "  --access-log               emit one-line JSON access logs on stderr\n"
-         "  --cors ORIGIN              send Access-Control-Allow-Origin: ORIGIN and answer OPTIONS preflight\n"
-         "  --allow-host HOST          allow extra HTTP Host header hostname (repeatable, up to 16)\n"
-         "  --allow-frame-origin ORIG  allow embedding map UI inside an iframe from ORIG\n"
-         "  --public-cache             send Cache-Control: public instead of private on versioned (?v=) tiles\n"
-         "  --basemap URL|none         the map's background from your tile server, https://HOST/{z}/{x}/{y}.png,\n"
-         "                             or none: the page then asks no other host for anything\n"
-         "  --basemap-credit TEXT      what the map names as the source of --basemap URL (default: its host)\n"},
+        {"demo", cmd_demo}, {"where", cmd_where}, {"import", cmd_import}, {"build", cmd_build},
+        {"manifest", cmd_manifest}, {"merge", cmd_merge}, {"info", cmd_info}, {"verify", cmd_verify},
+        {"count", cmd_count}, {"render", cmd_render}, {"bench", cmd_bench}, {"serve", cmd_serve},
     };
     if (strcmp(argv[1], "help") == 0 || is_help_flag(argv[1])) {
-        if (strcmp(argv[1], "help") == 0 && argc == 3) {
-            for (size_t i = 0; i < sizeof commands / sizeof commands[0]; i++) {
-                if (strcmp(argv[2], commands[i].name) == 0) {
-                    fputs(commands[i].help, stdout);
-                    return finish_output("help", 0);
-                }
-            }
-        }
-        print_usage();
-        return finish_output("help", 0);
+        const char *help = strcmp(argv[1], "help") == 0 && argc == 3 ? help_for(argv[2]) : NULL;
+        return print_help("help", help != NULL ? help : help_for("help"));
     }
     if (strcmp(argv[1], "version") == 0 || strcmp(argv[1], "--version") == 0) {
         if (argc == 3 && is_help_flag(argv[2])) {
-            fputs("usage: gpstiles version | --version\n\nPrint the gpstiles build version.\n", stdout);
-            return finish_output("version", 0);
+            return print_help("version", help_for("version"));
         }
         if (argc > 2) {
             char bad[65];
             printable_copy(bad, sizeof bad, argv[2]);
-            fprintf(stderr, "gpstiles version: unexpected argument '%s' (usage: gpstiles version | --version)\n", bad);
+            fprintf(stderr, "gpstiles version: unexpected argument '%s' (%s)\n", bad, usage_of("version"));
             return 2;
         }
         printf("gpstiles %s\n", GPSTILES_VERSION);
@@ -2948,8 +2831,7 @@ static int run(int argc, char **argv)
     for (size_t i = 0; i < sizeof commands / sizeof commands[0]; i++) {
         if (strcmp(argv[1], commands[i].name) == 0) {
             if (argc == 3 && is_help_flag(argv[2])) {
-                fputs(commands[i].help, stdout);
-                return finish_output(commands[i].name, 0);
+                return print_help(commands[i].name, help_for(commands[i].name));
             }
             return finish_output(commands[i].name, commands[i].run(argc - 1, argv + 1));
         }

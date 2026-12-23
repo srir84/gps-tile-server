@@ -144,7 +144,7 @@ if command -v docker > /dev/null 2>&1 && docker info > /dev/null 2>&1; then
                 apt-get update -qq && apt-get install -y -qq gcc clang make zlib1g-dev binutils > /dev/null
             fi
             mkdir -p /tmp/w
-            cp -a /src/Makefile /src/src /src/tests /src/tools /src/www /tmp/w/
+            tar -C /src --exclude=./data --exclude=./build --exclude=./dist --exclude=./wasm/dist --exclude=./.review --exclude=./.git -cf - . | tar -C /tmp/w -xf -
             cd /tmp/w
             for cc in gcc clang; do
                 make clean > /dev/null

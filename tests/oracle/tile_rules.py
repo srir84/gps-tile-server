@@ -22,7 +22,7 @@ def pixel_counts(codes, zoom, x, y, x_of, y_of):
     return counts
 
 
-def color(count, max_count):
+def color(count, max_count, stops=STOPS):
     """(r, g, b, a) of a pixel with `count` points when the densest pixel at its zoom has max_count."""
     if count == 0:
         return (0, 0, 0, 0)
@@ -30,8 +30,8 @@ def color(count, max_count):
     position = t * 4
     stop = min(int(position), 3)
     f = position - stop
-    low, high = STOPS[stop], STOPS[stop + 1]
-    return tuple(int(a + (b - a) * f + 0.5) for a, b in zip(low, high)) + (255,)  # halves round up
+    low, high = stops[stop], stops[stop + 1]
+    return tuple(int(a + (b - a) * f + 0.5 + 1e-9) for a, b in zip(low, high)) + (255,)  # halves round up, also if a logarithm is off by its last bit
 
 
 def decode_png(data):

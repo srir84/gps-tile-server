@@ -9,6 +9,7 @@ import pathlib
 import select
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -17,6 +18,9 @@ CHROME = os.environ.get("GPSTILES_CHROME", "/Applications/Google Chrome.app/Cont
 
 # Runs in the page before its own scripts: keeps every blocked load or script (CSP) for the tests to read,
 # and lets the browser's list of requests (Resource Timing) grow past its default 250.
+WEBGL = {  # how the page may draw: with its own loop, with WebGL computed by the processor, or by the graphics card
+    "none": ["--disable-gpu"], "software": ["--disable-gpu", "--enable-unsafe-swiftshader"],
+    "card": ["--use-angle=metal" if sys.platform == "darwin" else "--use-angle=default"]}
 PAGE_SETUP = """window.__violations = [];
 document.addEventListener("securitypolicyviolation", (e) => window.__violations.push(`${e.violatedDirective} ${e.blockedURI}`));
 performance.setResourceTimingBufferSize(100000);"""
@@ -29,7 +33,7 @@ def available():
 class Browser:
     """One headless Chrome with one tab of width × height pixels, closed on exit."""
 
-    def __init__(self, width=1200, height=800, internet=False):
+    def __init__(self, width=1200, height=800, internet=False, webgl="none"):
         self.profile = tempfile.mkdtemp()  # removed in close(), errors ignored: Chrome may still be writing (Python 3.9 has no ignore_cleanup_errors)
         self.buffer = bytearray()
         self.next_id = 0
@@ -45,7 +49,7 @@ class Browser:
             os.dup2(b, 4)
 
         args = [CHROME, "--headless=new", "--remote-debugging-pipe", "--no-first-run", "--no-default-browser-check",
-                "--disable-gpu", "--disable-extensions", "--disable-background-networking", "--disable-sync",
+                *WEBGL[webgl], "--disable-extensions", "--disable-background-networking", "--disable-sync",
                 "--hide-scrollbars", "--mute-audio", "--js-flags=--max-old-space-size=512",  # a runaway page stops at 512 MB
                 f"--user-data-dir={self.profile}",
                 f"--window-size={width},{height}", "about:blank"]

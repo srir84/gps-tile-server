@@ -2,6 +2,7 @@
 (step 42): pinned answers against a Python loop over the points, every refusal, a .gpsm changed by another
 process while clients ask with snapshots, the options' refusals, the CSP header, /api/datasets, and the map
 page in headless Chrome with a small tile server of our own."""
+import http.client
 import http.server
 import importlib.util
 import json
@@ -10,6 +11,8 @@ import os
 import pathlib
 import random
 import re
+import select
+import shutil
 import socket
 import struct
 import subprocess
@@ -22,6 +25,7 @@ import urllib.request
 
 E2E = pathlib.Path(__file__).resolve().parent
 BIN = os.environ.get("GPSTILES_BIN", str(E2E.parents[1] / "build" / "gpstiles"))
+FI_BIN = os.environ.get("GPSTILES_FI_BIN") or str(pathlib.Path(BIN).parent / "tests" / "gpstiles-fi")  # it can make reads slow
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 ANCHOR, STEP = 1700000000, 60
 BBOX = (-74.0, 40.6, -73.8, 40.9)  # cuts the points' area (lon -74.04 .. -73.92) on its west side
@@ -60,10 +64,10 @@ def in_box(pts):
 
 
 class Server:
-    def __init__(self, *files, extra=()):
+    def __init__(self, *files, extra=(), fault=""):
         self.log = tempfile.TemporaryFile()
-        self.proc = subprocess.Popen([BIN, "serve", "--port", "0", *map(str, extra), *map(str, files)],
-                                     stdout=subprocess.PIPE, stderr=self.log, text=True)
+        self.proc = subprocess.Popen([FI_BIN if fault else BIN, "serve", "--port", "0", *map(str, extra), *map(str, files)],
+                                     stdout=subprocess.PIPE, stderr=self.log, text=True, env={**os.environ, "GPSTILES_FAULT": fault})
         line = self.proc.stdout.readline()
         m = re.search(r"http://127\.0\.0\.1:(\d+)/", line)
         if not m:
@@ -364,6 +368,118 @@ def serve_fails(*args):
     return r.returncode, r.stdout, r.stderr.decode(errors="replace").split("\n")[:-1]
 
 
+def test_every_answer_names_the_version_it_is_of():
+    """catches: an answer without X-Snapshot, or with the name of the version before or after it, so that a page puts numbers of two versions together: on every route, as a whole answer, for HEAD, as a 304, and in the moment in which data is added (step 46)"""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = pathlib.Path(tmp)
+        old, new = points(30, 60, 0), points(31, 80, 1)
+        segs = [build(tmp, f"n{i}", pts, grid=True) for i, pts in enumerate((old, new))]
+        (tmp / "store").mkdir()
+        man = tmp / "store" / "live.gpsm"
+        run("manifest", "add", man, segs[0])
+        box, time_of = "bbox=" + ",".join(map(str, BBOX)), f"t0={ANCHOR}&t1={ANCHOR + 1000 * STEP}"
+
+        def routes(ds, v):
+            tile, times = f"/tiles/{ds}/8/75/96", [] if v is None else [f"?{time_of}&v={v}", f"?{time_of}&v=0"]
+            for query in ["", "?v=0", *([f"?v={v}"] if v else []), *times]:
+                yield from (f"{tile}.png{query}", f"{tile}.counts{query}")
+            yield from (f"/api/datasets/{ds}/{what}" for what in (f"count?{box}", f"hotspots?{box}&k=3"))
+            if v:
+                yield f"{tile}.png?{time_of}&t0b={ANCHOR}&t1b={ANCHOR + 50 * STEP}"
+                yield from (f"/api/datasets/{ds}/{what}" for what in (f"count?{box}&{time_of}&snapshot={v}", f"histogram?{box}&bins=64"))
+
+        def ask(server, path, method="GET", **headers):
+            req = urllib.request.Request(f"http://127.0.0.1:{server.port}{path}", method=method, headers=headers)
+            try:
+                with OPENER.open(req, timeout=20) as r:
+                    return r.status, r.headers
+            except urllib.error.HTTPError as e:
+                return e.code, e.headers
+
+        def check(server, ds, asked, v):
+            """Every route, asked with the version `asked`, answers with `v`. -> how many of the answers were a 304"""
+            short = 0
+            for path in routes(ds, asked):
+                status, headers = ask(server, path)
+                if status == 409:
+                    assert asked != v and f"snapshot={asked}" in path, path
+                    continue
+                assert (status, headers["X-Snapshot"]) == (200, v), (path, status, headers["X-Snapshot"], v)
+                assert ask(server, path, "HEAD")[1]["X-Snapshot"] == v, path
+                status, any_one = ask(server, path, **{"If-None-Match": "*"})
+                assert (status, any_one["X-Snapshot"]) == (304, v), (path, status, any_one["X-Snapshot"], v)
+                if headers["ETag"]:
+                    status, again = ask(server, path, **{"If-None-Match": headers["ETag"]})
+                    assert (status, again["X-Snapshot"]) == (304, v), (path, status, again["X-Snapshot"], v)
+                    short += 1
+                final = "immutable" in (headers["Cache-Control"] or "")
+                assert final == (v is not None and f"v={v}" in path and "/tiles/" in path), (path, headers["Cache-Control"])
+            return short
+        busy, few = tmp / "store" / "busy.gpsm", [build(tmp, f"few{i}", points(33 + i, 50, 40 + i), grid=True) for i in range(4)]
+        run("manifest", "add", busy, build(tmp, "many", points(32, 40_000, 0), grid=True))
+        with Server(man, build(tmp, "single", old), build(tmp, "plain", old, ext="gpt"), busy) as server:
+            v1 = server.version("live")
+            assert server.version("plain") is None and re.fullmatch("[0-9a-f]{32}", v1)
+            for ds in ("live", "single", "plain"):
+                assert check(server, ds, server.version(ds), server.version(ds)) >= 4, ds
+            adding, seen, end = threading.Thread(target=run, args=("manifest", "add", man, segs[1])), set(), time.monotonic() + 20
+            while len(seen) < 2 and time.monotonic() < end:
+                for kind in ("png", "counts"):
+                    _, headers = ask(server, f"/tiles/live/0/0/0.{kind}?v={v1}")
+                    seen.add((headers["X-Snapshot"], headers["X-Points"]))
+                if adding.ident is None:
+                    adding.start()  # the version before has been asked by now
+            adding.join()
+            v2 = server.version("live")
+            assert v1 != v2 and seen == {(v1, "60"), (v2, "140")}, seen
+            check(server, "live", v1, v2)
+            check(server, "live", v2, v2)
+            # Twelve clients ask all the time, so that some answers are half ready when data are added: they are named after what is in them.
+            want, seen, end = {(server.version("busy"), "40000")}, [set() for _ in range(12)], time.monotonic() + 20
+
+            def ask_on(mine):
+                line = http.client.HTTPConnection("127.0.0.1", server.port, timeout=20)
+                while time.monotonic() < end and not any(points == "40200" for _, points in mine):
+                    line.request("GET", f"/tiles/busy/9/150/192.counts?{time_of}")
+                    reply = line.getresponse()
+                    reply.read()
+                    mine.add((reply.headers["X-Snapshot"], reply.headers["X-Points"]))
+                line.close()
+            time_of = f"t0={ANCHOR}&t1={ANCHOR + 60_000 * STEP}"
+            clients = [threading.Thread(target=ask_on, args=(mine,)) for mine in seen]
+            for client in clients:
+                client.start()
+            for i, file in enumerate(few):  # the next data come when somebody has seen the ones before
+                while not any(points == str(40_000 + 50 * i) for _, points in set().union(*seen)) and time.monotonic() < end:
+                    time.sleep(0.01)
+                before = server.version("busy")
+                run("manifest", "add", busy, file)
+                while server.version("busy") == before and time.monotonic() < end:
+                    time.sleep(0.01)
+                want.add((server.version("busy"), str(40_050 + 50 * i)))
+            for client in clients:
+                client.join()
+            assert len(want) == 5 and set().union(*seen) == want, (set().union(*seen), want)
+        # What is under way when data are added is named after what is in it. Each read takes a millisecond here and nothing is kept, so that
+        # comparing two times takes more than three times as long as opening the new version, which lies ready beside it.
+        ready = pathlib.Path(shutil.copytree(busy.parent, tmp / "ready"))
+        run("manifest", "add", ready / busy.name, build(tmp, "few4", points(37, 50, 44), grid=True))
+        with Server(busy, extra=("--cache-mib", 0), fault="pread:1:slow:sticky") as server:
+            before, line, half = server.version("busy"), http.client.HTTPConnection("127.0.0.1", server.port, timeout=60), ANCHOR + 20_000 * STEP
+            line.request("GET", f"/api/datasets/busy/hotspots?{box}&t0={ANCHOR}&t1={half}&t0b={half + STEP}&t1b={half + 20_000 * STEP}&k=8")
+            end = time.monotonic() + 20
+            while b'gpstiles_workers_busy{pool="count"} 1' not in server.get("/metrics")[2] and time.monotonic() < end:
+                time.sleep(0.005)
+            for file in sorted(ready.iterdir(), key=lambda file: file.name == busy.name):  # the manifest comes last
+                os.replace(file, busy.parent / file.name)
+            while server.version("busy") == before and time.monotonic() < end:
+                time.sleep(0.005)
+            assert server.version("busy") != before and not select.select([line.sock], [], [], 0)[0], "the answer came first"
+            reply = line.getresponse()
+            assert (reply.status, reply.headers["X-Snapshot"]) == (200, before), (reply.status, reply.headers["X-Snapshot"], before)
+            line.close()
+
+
 def test_wrong_basemap_values_exit_2_with_one_line():
     """catches: a base map URL that could break the CSP header, the JSON or Leaflet (other schemes, no
     {z}/{x}/{y}, {s}, quotes, ;, too long), or a credit that isn't short UTF-8 text without controls,
@@ -556,7 +672,7 @@ def test_the_page_uses_the_named_base_map_and_no_other_host():
             n_before = len(tiles.paths)
             with Server(path, extra=["--basemap", "none"]) as server, NetBrowser() as page:
                 page.open(f"http://127.0.0.1:{server.port}/")
-                page.wait("document.querySelectorAll('#map .heat-tile img').length > 0")
+                page.wait("document.querySelectorAll('#map .heat-tile canvas').length > 0")
                 time.sleep(1)
                 hosts = {urllib.parse.urlsplit(u).netloc for u in page.requests() if u.startswith("http")}
                 assert hosts == {f"127.0.0.1:{server.port}"}, hosts
@@ -569,7 +685,7 @@ def test_the_page_uses_the_named_base_map_and_no_other_host():
             with Server(path) as server, NetBrowser() as page:  # as before: OpenStreetMap, once the page knows
                 page.open(f"http://127.0.0.1:{server.port}/")
                 page.wait("document.querySelectorAll('#map .base-dark').length > 0")
-                page.wait("document.querySelectorAll('#map .heat-tile img').length > 0")
+                page.wait("document.querySelectorAll('#map .heat-tile canvas').length > 0")
                 assert page.first_tile_after_datasets("https://tile.openstreetmap.org/") is True
                 hosts = {urllib.parse.urlsplit(u).netloc for u in page.requests() if u.startswith("http")}
                 assert hosts == {f"127.0.0.1:{server.port}", "tile.openstreetmap.org"}, hosts

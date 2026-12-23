@@ -762,8 +762,8 @@ def test_step27_prometheus_metrics_linter_and_access_log():
             err_text = ""
             while time.monotonic() < deadline:
                 err_text = srv_log.stderr()
-                if "status=500" in err_text and "method=OTHER" in err_text and "inline=1" in err_text:
-                    break
+                if "status=500" in err_text and "method=OTHER" in err_text and err_text.count("inline=1") >= 40:
+                    break  # the log is written behind the answers
                 time.sleep(0.05)
             lines = err_text.splitlines()
             access_lines = [ln for ln in lines if ln.startswith("gpstiles access: ")]

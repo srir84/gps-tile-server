@@ -59,8 +59,8 @@ FUZZ_SRC := tests/fuzz/fuzz_for64.c tests/fuzz/fuzz_gpt2.c tests/fuzz/fuzz_wm.c 
 WASM_SRC := src/gpt2.c src/wm.c src/for64.c src/geo.c src/area.c src/render.c src/countswire.c src/tilefile.c src/threadctx.c src/cache.c src/import.c src/verify.c src/manifest.c src/mapstats.c wasm/io_wasm.c wasm/remote.c wasm/pixels.c wasm/gpsw.c
 WASM_OBJ  = $(patsubst %.c,$(B)/obj/wasm/%.o,$(WASM_SRC))
 
-# The map page and Leaflet, compiled into the program (src/www.h, tools/embed.sh).
-WWW      := www/index.html www/app.css www/app.js www/leaflet/leaflet.css www/leaflet/leaflet.js
+# The map page, Leaflet and the command line's help, compiled into the program (src/www.h, tools/embed.sh).
+WWW      := www/index.html www/app.css www/app.js www/unpack.js www/leaflet/leaflet.css www/leaflet/leaflet.js
 WWW_OBJ  := $(B)/obj/www.o
 
 BIN             := $(B)/gpstiles
@@ -208,9 +208,9 @@ $(FAULT_CLI_BIN): $(patsubst %.c,$(B)/obj/fi/%.o,$(SRC)) $(B)/obj/tests/fault/fa
 	@mkdir -p $(dir $@)
 	$(CC) $(ALL_CFLAGS) $(GC_LDFLAGS) -o $@ $^ $(LDLIBS)
 
-$(B)/gen/www.c: $(WWW) tools/embed.sh tools/minify.py
+$(B)/gen/www.c: src/help.txt $(WWW) tools/embed.sh tools/minify.py
 	@mkdir -p $(dir $@)
-	PYTHON="$(PYTHON)" sh tools/embed.sh $(WWW) > $@.tmp && mv $@.tmp $@
+	PYTHON="$(PYTHON)" sh tools/embed.sh src/help.txt $(WWW) > $@.tmp && mv $@.tmp $@
 
 $(WWW_OBJ): $(B)/gen/www.c src/www.h $(CONFIG_STAMP)
 	@mkdir -p $(dir $@)
@@ -364,7 +364,7 @@ wasm: $(WASM_SRC) wasm/exports.txt wasm/io_library.js wasm/index.html wasm/page.
 	@python3 -B wasm/page.py # index.html and map.html
 	@cp wasm/sw.js wasm/dist/
 	@echo '{"datasets":[]}' > wasm/dist/site.json # tools/site.py lists data here
-	@cp www/app.css www/app.js wasm/dist/
+	@cp www/app.css www/app.js www/unpack.js wasm/dist/
 	@cp www/leaflet/leaflet.css www/leaflet/leaflet.js wasm/dist/leaflet/
 	@ls -lh wasm/dist/gpstiles.wasm wasm/dist/gpstiles.js
 

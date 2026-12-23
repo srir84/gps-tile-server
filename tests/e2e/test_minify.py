@@ -175,11 +175,11 @@ def test_chrome_reads_the_same_styles_and_page_from_the_shrunk_files():
 
 def test_the_program_embeds_the_shrunk_page_and_untouched_leaflet():
     """catches: a build that embeds the readable files (6 KB of the program wasted), or that shrinks Leaflet too (its pinned hash would no longer match)"""
-    files = ["www/index.html", "www/app.css", "www/app.js", "www/leaflet/leaflet.css", "www/leaflet/leaflet.js"]
+    files = ["src/help.txt", "www/index.html", "www/app.css", "www/app.js", "www/unpack.js", "www/leaflet/leaflet.css", "www/leaflet/leaflet.js"]
     text = subprocess.run(["sh", "tools/embed.sh", *files], cwd=ROOT, capture_output=True, text=True, check=True).stdout
     arrays = [bytes(int(x, 16) for x in re.findall(r"0x([0-9a-f]{2})", body)) for body in re.findall(r"file\d+\[\d*\] = \{(.*?)\};", text, re.S)]
     assert len(arrays) == len(files)
     for name, packed in zip(files, arrays):
         source = (ROOT / name).read_bytes().decode("utf-8")  # as it is: Leaflet's styles have \\r\\n line ends
-        want = source if "leaflet" in name else minify.minify(name, source)
+        want = source if "leaflet" in name or name.endswith(".txt") else minify.minify(name, source)
         assert zlib.decompress(packed).decode("utf-8") == want, name

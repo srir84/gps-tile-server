@@ -14,5 +14,6 @@ struct www_file {
 
 extern const struct www_file www_files[];
 extern const size_t www_file_count;
+extern const struct www_file www_help; /* src/help.txt, what `gpstiles help` prints: not a page */
 
 #endif
