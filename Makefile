@@ -50,8 +50,8 @@ OZ          := $(shell $(CC) -Oz -E -x c /dev/null > /dev/null 2>&1 && echo -Oz 
 COLD_CFLAGS     = $(if $(findstring -fsanitize,$(MODE_FLAGS)),$(ALL_CFLAGS),$(ALL_CFLAGS) -Os)
 SMALLEST_CFLAGS = $(if $(findstring -fsanitize,$(MODE_FLAGS)),$(ALL_CFLAGS),$(ALL_CFLAGS) $(OZ))
 
-SRC      := $(filter-out src/lib.c,$(wildcard src/*.c))
-LIB_SRC  := $(filter-out src/main.c,$(SRC)) src/lib.c
+SRC      := $(filter-out src/lib.c src/arrow.c,$(wildcard src/*.c))
+LIB_SRC  := $(filter-out src/main.c,$(SRC)) src/lib.c src/arrow.c
 UNIT_SRC := $(wildcard tests/unit/*.c) tests/check.c
 FUZZ_SRC := tests/fuzz/fuzz_for64.c tests/fuzz/fuzz_gpt2.c tests/fuzz/fuzz_wm.c tests/fuzz/fuzz_http.c tests/fuzz/fuzz_import.c tests/fuzz/fuzz_counts.c tests/fuzz/fuzz_manifest.c
 
@@ -75,7 +75,7 @@ objects = $(patsubst %.c,$(B)/obj/%.o,$(1))
 
 # libgpstiles, include/gpstiles.h (make lib): the same sources once more, position-independent and without threads of their
 # own. Everything but gpstiles_*() stays hidden: in the .a too, which is one object that has been linked already.
-SO_SRC    := $(patsubst %,src/%.c,area build cache for64 geo gpt2 import lib manifest mapstats parallel radix rows tempfile threadctx tilefile verify wm)
+SO_SRC    := $(patsubst %,src/%.c,area arrow build cache for64 geo gpt2 import lib manifest mapstats parallel radix rows tempfile threadctx tilefile verify wm)
 SO_OBJ    := $(patsubst %.c,$(B)/obj/so/%.o,$(SO_SRC))
 SO_CFLAGS  = $(ALL_CFLAGS) -fPIC -DGPSTILES_LIB '-DGPSTILES_API=__attribute__((visibility("default")))'
 ifeq ($(UNAME_S),Darwin)
@@ -84,12 +84,16 @@ SO_LINK   := libgpstiles.dylib
 SO_LDFLAGS = -dynamiclib -Wl,-install_name,@rpath/$(SO_NAME) -Wl,-compatibility_version,1 -Wl,-current_version,1 -Wl,-dead_strip \
              -Wl,-headerpad_max_install_names
 HIDE       = true
+ARCHIVE    = ZERO_AR_DATE=1 $(AR) rcs
+DUCK_LINK := -dynamiclib -Wl,-install_name,gpstiles.duckdb_extension -Wl,-exported_symbol,_gpstiles_init_c_api -Wl,-dead_strip -Wl,-x -Wl,-S
 else
 SO_NAME   := libgpstiles.so.1
 SO_LINK   := libgpstiles.so
 # -z defs: a function that is missing stops the build here, not a host program later. Clang leaves a sanitizer's own to the host.
 SO_LDFLAGS = -shared -Wl,-soname,$(SO_NAME) -Wl,--gc-sections -Wl,-z,relro,-z,now $(if $(findstring -fsanitize,$(MODE_FLAGS)),,-Wl,-z,defs)
 HIDE       = objcopy --localize-hidden
+ARCHIVE    = $(AR) rcsD
+DUCK_LINK := -shared -s -Wl,--exclude-libs,ALL -Wl,--gc-sections -Wl,-z,defs -Wl,-z,relro,-z,now
 endif
 
 # Everything is rebuilt when the compiler or its flags change, so `make sanitize` can never
@@ -118,10 +122,24 @@ $(B)/lib/$(SO_NAME): $(SO_OBJ)
 
 $(B)/lib/libgpstiles.a: $(SO_OBJ)
 	@mkdir -p $(dir $@)
-	$(CC) -r -nostdlib -o $(B)/obj/so/gpstiles.o $^
+	$(CC) $(filter -m%,$(MODE_FLAGS)) -r -nostdlib -o $(B)/obj/so/gpstiles.o $^
 	$(HIDE) $(B)/obj/so/gpstiles.o
 	@rm -f $@
-	$(AR) rcs $@ $(B)/obj/so/gpstiles.o
+	$(ARCHIVE) $@ $(B)/obj/so/gpstiles.o
+
+# The DuckDB extension (step 44): libgpstiles.a behind DuckDB's stable C interface, whose headers are in duckdb/vendor/. DuckDB
+# loads a file only if it ends with what footer.py writes, and finds the function to call by the file's name.
+duckdb: $(B)/duckdb/gpstiles.duckdb_extension
+
+$(B)/obj/duckdb/gpstiles_extension.o: duckdb/gpstiles_extension.c include/gpstiles.h duckdb/vendor/duckdb.h duckdb/vendor/duckdb_extension.h $(CONFIG_STAMP)
+	@mkdir -p $(dir $@)
+	$(CC) $(ALL_CFLAGS) -fPIC -fvisibility=hidden -Iinclude -isystem duckdb/vendor -c -o $@ $<
+
+$(B)/duckdb/gpstiles.duckdb_extension: $(B)/obj/duckdb/gpstiles_extension.o $(B)/lib/libgpstiles.a duckdb/footer.py $(VERSION_H)
+	@mkdir -p $(dir $@)
+	$(CC) $(ALL_CFLAGS) $(DUCK_LINK) -o $@.tmp $< $(B)/lib/libgpstiles.a $(LDLIBS)
+	$(PYTHON) duckdb/footer.py $@.tmp "$(_ver_raw)"
+	mv $@.tmp $@
 
 # Two programs that know the library only from its header: one is linked with it, the other one loads and unloads it.
 $(LIB_CONTRACT_BIN): tests/lib/contract.c include/gpstiles.h $(B)/lib/libgpstiles.a
@@ -344,6 +362,6 @@ demo: demo-build
 	@echo "Serving 2,000,000 synthetic timed global flights (diurnal wave) at http://127.0.0.1:$${GPSTILES_PORT:-8080}/ (Ctrl-C to stop)"
 	@$(BIN) serve --port "$${GPSTILES_PORT:-8080}" $(B)/demo/synthetic-flights.gpt2
 
--include $(patsubst %.c,$(B)/obj/%.d,$(SRC) src/lib.c $(UNIT_SRC) $(FUZZ_SRC) tests/fuzz/replay.c tests/fault/fault_inject.c tests/selftest/always_fails.c) $(patsubst %.c,$(B)/obj/fi/%.d,$(SRC) src/lib.c tests/fault/test_fault.c) $(SO_OBJ:.o=.d)
+-include $(patsubst %.c,$(B)/obj/%.d,$(SRC) src/lib.c src/arrow.c $(UNIT_SRC) $(FUZZ_SRC) tests/fuzz/replay.c tests/fault/fault_inject.c tests/selftest/always_fails.c) $(patsubst %.c,$(B)/obj/fi/%.d,$(SRC) src/lib.c src/arrow.c tests/fault/test_fault.c) $(SO_OBJ:.o=.d)
 
-.PHONY: all lib install-lib wasm check sanitize tsan check-data verify hooks install clean demo-build demo deploy-test deploy rollback undeploy status release-test release
+.PHONY: all lib install-lib duckdb wasm check sanitize tsan check-data verify hooks install clean demo-build demo deploy-test deploy rollback undeploy status release-test release

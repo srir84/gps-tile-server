@@ -36,6 +36,7 @@ static _Atomic uint64_t g_fflush_calls;
 static _Atomic int g_fi_force_1thread;
 static _Atomic int g_dir_synced; /* since the last rename of anything but a manifest */
 static _Atomic uint64_t g_unsafe_commits;
+static _Atomic size_t g_most_bytes;
 static int g_fi_dump_counts;
 static void (*g_pread_hook)(uint64_t call_n, void *ctx);
 static void *g_pread_hook_ctx;
@@ -124,6 +125,7 @@ void fi_reset_all(void)
         atomic_store(&g_fi[i].sticky, 0);
         atomic_store(&g_fi[i].action, FI_ACT_NONE);
     }
+    atomic_store(&g_most_bytes, 0u);
     atomic_store(&g_fwrite_calls, 0u);
     atomic_store(&g_fflush_calls, 0u);
     atomic_store(&g_fi_force_1thread, 0);
@@ -183,6 +185,11 @@ uint64_t fi_unsafe_commits(void)
     return atomic_load(&g_unsafe_commits);
 }
 
+size_t fi_most_bytes(void)
+{
+    return atomic_load(&g_most_bytes);
+}
+
 static enum fi_action fi_step(enum fi_class cls)
 {
     uint64_t n = atomic_fetch_add(&g_fi[cls].calls, 1u) + 1u;
@@ -195,6 +202,15 @@ static enum fi_action fi_step(enum fi_class cls)
         return (enum fi_action)atomic_load(&g_fi[cls].action);
     }
     return FI_ACT_NONE;
+}
+
+/* A request for memory: remembers the biggest one. */
+static enum fi_action fi_alloc_step(size_t bytes)
+{
+    size_t most = atomic_load(&g_most_bytes);
+    while (bytes > most && !atomic_compare_exchange_weak(&g_most_bytes, &most, bytes)) {
+    }
+    return fi_step(FI_ALLOC);
 }
 
 static int action_errno(enum fi_action act, int fallback)
@@ -366,7 +382,7 @@ __attribute__((constructor)) static void fi_init_from_env(void)
 
 void *sys_malloc(size_t size)
 {
-    if (fi_step(FI_ALLOC) != FI_ACT_NONE) {
+    if (fi_alloc_step(size) != FI_ACT_NONE) {
         errno = ENOMEM;
         return NULL;
     }
@@ -375,7 +391,7 @@ void *sys_malloc(size_t size)
 
 void *sys_calloc(size_t nmemb, size_t size)
 {
-    if (fi_step(FI_ALLOC) != FI_ACT_NONE) {
+    if (fi_alloc_step(nmemb * size) != FI_ACT_NONE) {
         errno = ENOMEM;
         return NULL;
     }
@@ -384,7 +400,7 @@ void *sys_calloc(size_t nmemb, size_t size)
 
 void *sys_realloc(void *ptr, size_t size)
 {
-    if (fi_step(FI_ALLOC) != FI_ACT_NONE) {
+    if (fi_alloc_step(size) != FI_ACT_NONE) {
         /* C11 §7.22.3.5: original block remains valid and unfreed on failure. */
         errno = ENOMEM;
         return NULL;
@@ -403,7 +419,7 @@ char *sys_strdup(const char *s)
 
 int sys_posix_memalign(void **memptr, size_t alignment, size_t size)
 {
-    if (fi_step(FI_ALLOC) != FI_ACT_NONE)
+    if (fi_alloc_step(size) != FI_ACT_NONE)
         return ENOMEM; /* POSIX: positive error code, *memptr untouched */
     return posix_memalign(memptr, alignment, size);
 }

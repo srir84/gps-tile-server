@@ -1,28 +1,47 @@
-# gpstiles Python bindings
+# gpstiles for Python
 
-`gpstiles` turns millions to billions of GPS points into an interactive web map and fast spatiotemporal analytics, powered by one `< 512 KiB` C11 binary (`zlib`-only) bundled directly inside the wheel.
+Exact answers about millions to billions of GPS points, from one file, inside your own process: no server, no database, nothing to load first. And the same file as an interactive map.
 
 ```python
 import gpstiles as gt
 
-# Bounded-memory Arrow batch streaming (~24 MB per 1M-row numeric batch; WKB decodes per-batch Python bytes) from GeoParquet / Parquet / DuckDB / NumPy
-ds = gt.from_parquet("trips/*.parquet", lon="lon", lat="lat", time="ts", out="trips.gpt2")
-ds.verify()
+ships = gt.open("ships.gpt2")                       # or a .gpsm of many segments
+harbor = (-74.3, 40.4, -73.7, 40.9)                 # west, south, east, north; or poly=[(lon, lat), ...] with 3 to 64 corners
 
-with ds.serve() as srv:
-    print("Total in Manhattan:", srv.count((-74.02, 40.70, -73.93, 40.80)))
-    triangle = [(-74.02, 40.70), (-73.97, 40.71), (-73.93, 40.80)]  # or a NumPy array: 3 to 64 corners, closed or not
-    print("In a triangle:", srv.count(poly=triangle))
-    now = srv.dataset()["v"]  # pins the version: gpstiles.SnapshotChanged if a .gpsm gets other data in between
-    print(srv.count(poly=triangle, snapshot=now), srv.histogram(poly=triangle, bins=64, snapshot=now)["total"])
-    tile = srv.counts_tile(z=12, x=1205, y=1539)  # exact (256, 256) uint64 NumPy grid
-    print("Peak cell:", tile.max_cell, "Total:", tile.points)
+ships.count(harbor, t0=datetime(2023, 3, 1))        # exact, also over a billion points
+ships.quantiles([0.5, 0.95], harbor)                # when half of them, and 95 %, had come
+ships.histogram(harbor, every="day").counts         # or "month", 3600, or edges=[...] of your own
+ships.tile(z=12, x=1205, y=1539)                    # 256 x 256 exact counts of a map tile
 
-# Or embed interactively in a Jupyter notebook:
-ds.show(height=600)  # basemap="none" for a notebook without internet
+rows = ships.rows(harbor)                           # reads no points yet
+rows.to_pandas()                                    # or to_numpy(), to_arrow(): with several threads
+polars.DataFrame(rows)                              # anything that reads Arrow streams: Polars, PyArrow, DuckDB
+duckdb.sql("SELECT date_trunc('hour', time AT TIME ZONE 'UTC') AS hour, count(*) FROM rows GROUP BY hour")
+geopandas.GeoDataFrame.from_arrow(ships.rows(harbor, columns=["time", "geometry"]))
 ```
 
-Supported wheels in `v2.4.0`:
+Rows come in batches, so an area with more points than your memory holds can still be read: `for batch in rows`. Times are in UTC, also those that you give without a zone and the days of `every="day"`, and rounded down to the file's time step (`ships.info().time_step`). An area that needs more work than is reasonable raises `gt.LimitError`, never a wrong or partial answer; for a polygon, `effort=10` allows ten times more.
+
+## Make a file
+
+```python
+ds = gt.from_parquet("trips/*.parquet", lon="lon", lat="lat", time="ts", out="trips.gpt2")   # also GeoParquet, NumPy, Arrow, DuckDB
+ds.verify()
+```
+
+Points are read in batches, about 24 MB for a million rows of numbers.
+
+## Show it, or serve it
+
+```python
+ds.show(height=600)                                 # in a notebook; basemap="none" for one without internet
+
+with ds.serve() as srv:                             # the same map and answers over HTTP
+    now = srv.dataset()["v"]                        # pins the version: gt.SnapshotChanged if a .gpsm gets other data in between
+    print(srv.url, srv.count(harbor, snapshot=now))
+```
+
+One wheel holds the program and the library, each under 512 KiB; it needs only NumPy. Wheels:
 - `py3-none-macosx_13_0_arm64` (Apple Silicon macOS 13+)
 - `py3-none-manylinux_2_28_x86_64` (Linux x86-64, glibc >= 2.28: Ubuntu 22.04+, Debian 12+, RHEL/AlmaLinux 8+, Colab)
 - `py3-none-manylinux_2_28_aarch64` (Linux arm64, glibc >= 2.28)

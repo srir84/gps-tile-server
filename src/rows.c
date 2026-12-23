@@ -386,11 +386,20 @@ static enum area_status read_part(struct gpt2_cursor *cur, const struct rows_fil
     return AREA_OK;
 }
 
-enum area_status rows_read(const struct rows_plan *p, size_t chunk, const uint16_t *when, struct rows_block *out)
+enum area_status rows_read(const struct rows_plan *p, size_t chunk, const uint16_t *when, int keys, struct rows_block *out)
 {
     const struct rows_chunk *c = &p->chunk[chunk];
     const struct rows_file *f = &p->set.file[c->file];
     out->n = 0u;
+    out->keys = keys;
+    if (!keys) {
+        for (uint32_t i = 0u; i < c->n; i++) {
+            out->place[out->n] = (uint16_t)i;
+            out->bucket[out->n] = when != NULL ? when[i] : 0u;
+            out->n += (uint32_t)(when == NULL || in_window(f, when[i]));
+        }
+        return out->n != c->hits ? AREA_DATA_ERROR : AREA_OK;
+    }
     struct gpt2_cursor *cur = gpt2_cursor_acquire(f->tf->v2);
     if (cur == NULL)
         return AREA_NO_MEMORY;

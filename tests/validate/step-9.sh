@@ -14,6 +14,7 @@ cd "$ROOT" || exit 1
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/gpstiles-step9.XXXXXX") || fail "no temp folder"
 trap 'rm -rf "$tmp"' EXIT
+duckdb_for_releases
 tags_before=$(git tag 2> /dev/null | sort)
 dist_before=$(cd dist 2> /dev/null && shasum -a 256 * 2> /dev/null)
 # With a sanitizer in the environment's link flags and in a variable on make's command line (which make passes

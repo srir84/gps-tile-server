@@ -217,6 +217,7 @@ flowchart TB
 | `tempfile` | Temporary files that don't outlive the program | name → open file, removed if a signal ends the program | 41 |
 | `rows` | The rows of a dataset that answer a question of the library | place and time window → counts between any times, quantiles, the pieces of a scan | 43 |
 | `lib` | The functions of `include/gpstiles.h` (§9.5); not in the program | a C program's call → checked arguments → the modules above | 43 |
+| `arrow` | A scan as an Arrow stream; not in the program | the wanted columns → batches that belong to the reader | 44 |
 
 ---
 
@@ -485,20 +486,33 @@ Summary of formats:
 
 ### 9.5 The C library (step 43)
 
-`make lib` compiles the same sources into `build/lib/libgpstiles.a` and a shared library. Its interface is one header of 17 functions, [`include/gpstiles.h`](../include/gpstiles.h), which is also its manual: open, count, histogram, quantiles, tile counts, and scans that several threads read together.
+`make lib` compiles the same sources into `build/lib/libgpstiles.a` and a shared library. Its interface is one header of 18 functions (one of them from step 44), [`include/gpstiles.h`](../include/gpstiles.h), which is also its manual: open, count, histogram, quantiles, tile counts, and scans that several threads read together.
 
 | Promise | How it is kept |
 |---|---|
 | **A guest** in somebody else's program: no threads of its own, no signal or exit handlers, no output | `GPSTILES_LIB` makes `parallel_run()` work on the calling thread. A test reads which system functions the library imports |
-| **Leaves nothing behind**, so `dlclose()` is safe | A call borrows its context (`threadctx`) from the dataset and gives it back; a scan handle has its own. The one pthread key goes with the last dataset |
+| **Leaves nothing behind**, so `dlclose()` is safe | A call borrows its context (`threadctx`) from the dataset and gives it back; a scan handle has its own. The one pthread key goes with the last dataset. Batches and schemas of an Arrow stream are released by the library's code, so they come first |
 | **The same answers** as the server | It calls the same functions with the same limits. `effort` multiplies the limits for a polygon, and no limit of the server's exports applies to scans |
 | **Any edges, any quantiles, exactly** | `wm_order_many()` goes down the time index once for many questions: how many rows are earlier than bucket b (a histogram), or which bucket has the r-th earliest row (a quantile). It keeps at most 65,536 runs of rows in memory. A histogram of a place with more takes them a part at a time and adds up. Quantiles can't be added up, so then it asks a few of them at a time, or, if the runs are short, looks at the time of every row, which is faster |
 | **Rows for many threads**, each exactly once, with the point's number in the dataset | A plan lists chunks of up to 4,096 rows of one superblock, already without those that have no row in the time window. Handles take pieces from one counter: neighboring chunks of one file, up to 4,096 of them, for which at most 262,144 rows are read. The times of a piece are read together, level by level down the index: chunk by chunk takes about ten times as long |
 | **Damage is never answered from** | An error in one handle ends the scan for all of them with the same message |
+| **New data are easy to notice** | `gpstiles_open()` with `known`, a dataset that is open: if the path still leads to its file, it gives that one back in microseconds and reads nothing. Otherwise it opens the new file. A dataset itself never changes |
 | **A file that changes while it is checked** isn't called sound | Sizes and dates are compared before and after. Linux dates changes by a clock that ticks every 1 to 10 ms, so `gpstiles_verify()` and `gpstiles verify` wait for the next tick before they read (`tilefile_stat_settle()`) |
 | **Memory has a limit** | A polygon has the server's limits, times `effort`. The edges of a box can cut the points into at most 4,194,304 runs. Only a scan's plan grows with the answer: 16 bytes for each chunk of up to 4,096 rows, so 4 MB for a billion |
 
 Symbols other than `gpstiles_*` are hidden, in the static library too: it holds one object that has been linked already.
+
+### 9.6 Arrow, Python and DuckDB (step 44)
+
+Three ways into the library for people who don't write C. None of them starts a server, and none has its own idea of what a place or a time means: they hand the question to the library.
+
+| Way in | How | What to know |
+|---|---|---|
+| **Arrow stream** (`src/arrow.c`) | `gpstiles_scan_to_arrow()` turns a scan into an `ArrowArrayStream`, the C interface that Polars, PyArrow, DuckDB and many others read. Columns: `lon`, `lat`, `time`, `x`, `y`, `row`, `geometry` (GeoArrow points) | The file is compressed, so rows are decoded into new arrays, which then belong to the reader: no copy after that. They stay valid when the scan, the dataset and the file are gone, as long as the library stays loaded. `time` carries the file's time step as metadata, because times are rounded down to it |
+| **Python** (`python/src/gpstiles/_lib.py`) | `ctypes`, so one wheel serves every Python version. `gt.open(path)` answers `count`, `histogram`, `quantiles`, `tile` and `rows` in this process; `rows` is an Arrow stream, or arrays filled by several threads | The program is in the wheel too: `serve()` and `show()` still start it. After `fork()` a child opens the file anew |
+| **DuckDB** (`duckdb/gpstiles_extension.c`) | DuckDB's stable C interface: one file for DuckDB 1.2 to 2.x. `gpstiles_scan`, `gpstiles_count`, `gpstiles_quantile`, `gpstiles_histogram`, `gpstiles_tile`, `gpstiles_info`, and `FROM 'ships.gpt2'` | Place and time are parameters (`bbox :=`, `t0 :=`), because the interface gives an extension no `WHERE` conditions. A question about the same file finds it open again: up to 32 idle files stay open (a `.gpsm` counts with its segments), with one cache of 256 MiB. Each call looks whether the path still leads to that file (`known`), and answers from one version of it, also in a statement that was prepared long ago. Not signed by DuckDB, so it needs `-unsigned` |
+
+A scan decodes only what is asked for: without `lon`, `lat`, `x`, `y` and `geometry` it reads no positions, and without `time` it reads times only to find the points of a time window. So `count(*)` over a whole file reads neither.
 
 ---
 
@@ -812,7 +826,7 @@ Steps 31–38 (stages 8 and 9) are described in their [step reports](steps/READM
 | 42 Same features everywhere | `poly` in WASM, Python, the `count` command and the page; `?snapshot=`; `--basemap`; corrected docs; 24 CPU-hours of fuzzing | One set of questions asked through every surface gives one set of answers |
 | **Wave 2 · embedding** | | |
 | 43 `libgpstiles` | The reader as a C library with explicit contexts; exact time quantiles | Loaded and unloaded 1,000 times without a leak · quantiles = sorted times |
-| 44 Arrow and DuckDB | Arrow C stream, in-process Python, a DuckDB extension | Same rows as `export.csv` · joins checked against DuckDB on the raw data |
+| 44 Arrow, Python and DuckDB | Arrow C stream, in-process Python, a DuckDB extension | Same rows as `export.csv` · joins checked against DuckDB on the raw data |
 | 45 Files on object storage | A paged metadata sidecar and a resumable reader, so a browser can query a remote file by range requests | Same answers as the local reader · changed file refused |
 | 46 WebGL map page | The page draws `.counts` tiles on the GPU | Pixel-identical colors to the PNG tiles |
 | **Wave 3 · analytics** | | |
@@ -832,6 +846,7 @@ Each step adds its row here when it is built:
 | 41 | `GPT2_FLAG_LOCAL_WM_BASE` (a segment's time index counts from inside its slot, in as few bits as its data needs), `src/mapstats.{h,c}` and notes in the manifest (exact statistics from the files that change), `gpstiles merge --rollup`, a faster `verify`, `tests/validate/step-41.sh` | `tests/validate/step-41.sh`, with `STEP41_LARGE=1` for NYC and AIS · `make check`, `sanitize`, `tsan` · `make wasm` and its test | One file, segments, and segments with a rollup answer hundreds of random questions alike on T-Drive and NYC · NYC in months takes no more disk than one file · a map of all time with a rollup is as fast as one file · adding a day to five months of AIS reads `< 1 %` of them · 129 golden files read alike by C and Python |
 | 42 | `count --poly`, `poly=` and `snapshot=` in Python and in the browser reader, a polygon tool on the page, `?snapshot=` and `409` in the server, `serve --basemap`, a byte limit for `examples/gpstiles-counts.js`, `tests/validate/step-42.sh` | `tests/validate/step-42.sh` · `make check`, `sanitize`, `tsan` · `make wasm` and its test · `bash tools/fuzz.sh soak 24.0` | The same random polygons give the same counts from the command, HTTP, Python, the browser reader and a count of the points in Python · a stale snapshot is `409` everywhere, also while a manifest changes · with `--basemap none` Chrome asks no other host · 24 CPU-hours of fuzzing without a finding |
 | 43 | `include/gpstiles.h`, `src/lib.c`, `src/rows.{h,c}`, `wm_order_many()`, contexts that a call borrows, `make lib`, `examples/library/`, `tests/lib/`, `tests/validate/step-43.sh` | `tests/validate/step-43.sh` · `make check`, `sanitize`, `tsan` | The library answers random questions like HTTP and like DuckDB on the raw points, quantiles included · 1,000 times loaded, used and unloaded without a leak · every row exactly once with 1 to 16 threads · it imports no function that starts threads, installs handlers, prints or exits |
+| 44 | `gpstiles_scan_to_arrow()` (`src/arrow.c`), `python/src/gpstiles/_lib.py`, `duckdb/`, a release package with the library and the extension (`tools/release-lib.sh`), `tests/duckdb/`, `tests/validate/step-44.sh` | `tests/validate/step-44.sh` · `make check`, `sanitize`, `tsan` · the wheels workflow | The same 2,000 questions give the same answers from HTTP, the browser reader, Python and DuckDB · DuckDB's joins with our file = DuckDB alone on the raw points · rows in Python `≥ 20` times faster than as CSV from the server · one extension file works in DuckDB 1.2 to 2.0 |
 
 ---
 

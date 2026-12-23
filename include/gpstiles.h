@@ -17,16 +17,16 @@
  *             gets GPSTILES_ERR_LIMIT, never an estimate or a part of the answer.
  *   Checked   Every block an answer is made from has had its CRC-32 checked. A damaged one gives GPSTILES_ERR_CORRUPT.
  *   Snapshot  A dataset shows the files as they were when it was opened, also while a .gpsm gets new segments or another file
- *             is renamed over it. Open it again to see the new data.
+ *             is renamed over it. Open it again to see the new data: gpstiles_options.known.
  *   Threads   Any number of threads can use a dataset or a cache at once. A scan handle is used by one thread at a time; each
  *             further thread gets its own with gpstiles_scan_fork(). Close or release a handle, of any kind, when no other
  *             call with it is running or still to come. A thread that may cancel a scan at any time therefore has its own
  *             handle, too.
  *   Guest     The library starts no threads, installs no signal or exit handlers, prints nothing, and never calls exit() or
- *             abort(). When everything is closed it has left nothing behind in your threads, and dlclose() is safe. 128 KiB of
- *             stack are enough. Don't pthread_cancel() a thread while it is in here. A child process after fork() doesn't use
- *             what its parent opened, but opens it again; if the parent had several threads, POSIX allows that only after
- *             exec().
+ *             abort(). When everything is closed, and every batch and schema of an Arrow stream released, it has left nothing
+ *             behind in your threads, and dlclose() is safe. 128 KiB of stack are enough. Don't pthread_cancel() a thread while
+ *             it is in here. A child process after fork() doesn't use what its parent opened, but opens it again; if the parent
+ *             had several threads, POSIX allows that only after exec().
  *   Errors    Functions return GPSTILES_OK (0) or a positive code if they succeed. If not, they return a negative one, and fill
  *             *err if err isn't NULL. Later versions may have more codes: every negative number is a failure. Results are
  *             written only on success (but a batch's columns may hold anything after a failure), and a handle that would have
@@ -113,6 +113,9 @@ typedef struct gpstiles_options {
      * time step from time_min to time_max; 256 MiB are always enough. */
     uint64_t cache_bytes;
     gpstiles_cache *cache; /* or this shared one; then cache_bytes must be 0 */
+    /* To look for new data: a dataset that is open. If `path` still leads to its file, nothing is read, and *out is the same
+     * dataset, which then has to be closed once more. Costs a few microseconds. */
+    gpstiles_dataset *known;
 } gpstiles_options;
 
 /* Opens a .gpt2 or .gpsm file. Checks its directory, not its points: see gpstiles_verify(). `options` may be NULL. The files
@@ -134,7 +137,9 @@ typedef struct gpstiles_info {
     uint32_t time_step;    /* seconds; 0 without times */
     uint32_t segments;     /* of a .gpsm; 1 for a .gpt2 */
     uint64_t generation;   /* of a .gpsm: it grows with every change; 0 for a .gpt2 */
-    char fingerprint[40];  /* 32 hexadecimal digits: other data has other ones */
+    /* 32 hexadecimal digits: other data has other ones. The only thing here that takes time, 5 ms for a billion points. You can
+     * do without: set struct_size to offsetof(gpstiles_info, fingerprint). */
+    char fingerprint[40];
 } gpstiles_info;
 
 GPSTILES_API int gpstiles_get_info(gpstiles_dataset *ds, gpstiles_info *info, gpstiles_error *err);
@@ -218,6 +223,38 @@ GPSTILES_API void gpstiles_scan_cancel(gpstiles_scan *scan);
 /* Closes one handle. Before its first rows or after GPSTILES_DONE, that is all. In between, it may have taken rows that no
  * other handle can give: then the scan is cancelled. NULL does nothing. */
 GPSTILES_API void gpstiles_scan_close(gpstiles_scan *scan);
+
+/* ---- Rows for Apache Arrow ---- */
+
+/* The columns of a stream, in this order. None has nulls. */
+enum {
+    GPSTILES_COLUMN_LON = 1,      /* lon: float64 */
+    GPSTILES_COLUMN_LAT = 2,      /* lat: float64 */
+    GPSTILES_COLUMN_TIME = 4,     /* time: timestamp[s, UTC]. The field's metadata "gpstiles:time_step" is the step of the file's
+                                   * times in seconds */
+    GPSTILES_COLUMN_X = 8,        /* x: uint32 */
+    GPSTILES_COLUMN_Y = 16,       /* y: uint32 */
+    GPSTILES_COLUMN_ROW = 32,     /* row: uint64 */
+    GPSTILES_COLUMN_GEOMETRY = 64 /* geometry: geoarrow.point in OGC:CRS84, a struct of x (lon) and y (lat), both float64 */
+};
+
+struct ArrowArrayStream; /* as in https://arrow.apache.org/docs/format/CStreamInterface.html */
+
+/* Makes a scan handle a stream of record batches, for everything that reads Arrow's C interface: pyarrow, Polars, DuckDB, R and
+ * others. From then on the handle is the stream's: don't use or close it, out->release() does that, and like
+ * gpstiles_scan_close() it cancels the scan for the other handles if it comes in the middle. To cancel the scan yourself, fork
+ * another handle first. If this call fails, the handle is still yours, and out->release is NULL.
+ * rows_per_batch is up to 16,777,216, or 0 for 65,536. All batches but a stream's last one have so many rows, and a batch has
+ * memory for as many while it is filled, or for all that are left. Handles of one scan can be streams at the same time, in
+ * several threads: together they give every row once, and each one's numbers (row) grow. The answer is complete when all of them
+ * have come to their end without an error: one alone doesn't know what happens to the others.
+ * get_next() gives an errno, such as ENOMEM, EIO or ECANCELED, and get_last_error() the text. As with gpstiles_scan_next(), that
+ * is the end of the scan for all its handles, and the rows that came before are a part of the answer: throw them away.
+ * A batch has its own memory, one piece for all its columns, which stays as long as somebody keeps one of them. It and the
+ * schema live on when the stream and the dataset are closed. But they are released by the library's code, so it must stay
+ * loaded until then. Any thread may do that. */
+GPSTILES_API int gpstiles_scan_to_arrow(gpstiles_scan *scan, uint32_t columns, uint32_t rows_per_batch,
+                                        struct ArrowArrayStream *out, gpstiles_error *err);
 
 #ifdef __cplusplus
 }

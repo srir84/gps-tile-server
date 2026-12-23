@@ -23,6 +23,7 @@
 
 #include "../../include/gpstiles.h"
 #include "area.h"
+#include "arrow_abi.h"
 #include "build.h"
 #include "cache.h"
 #include "countswire.h"
@@ -2262,9 +2263,81 @@ static void test_thread_without_context(void)
 /* ---- 12. The library (step 43): every kind of question, while each allocation and each read fails in turn ---- */
 
 struct lib_answers {
-    uint64_t tile[65536], hist[8], points, boxed, starred, total, asked, rows, most, sum;
+    uint64_t tile[65536], hist[8], points, boxed, starred, total, asked, rows, most, sum, arrow, streamed;
     int64_t time[3];
 };
+
+/* The sum of all columns of a scan that is read by two Arrow streams in turn, and its rows. Their errors are errnos: the
+ * library's code is guessed. */
+static int lib_ask_arrow(gpstiles_dataset *ds, const gpstiles_where *where, uint64_t *sum, uint64_t *rows, gpstiles_error *e)
+{
+    gpstiles_scan *s[2] = {NULL};
+    struct ArrowArrayStream in[2] = {{.release = NULL}, {.release = NULL}};
+    struct ArrowSchema schema = {.release = NULL};
+    struct ArrowArray batch = {.release = NULL};
+    int rc = gpstiles_scan_open(ds, where, &s[0], NULL, e);
+    if (rc == 0)
+        rc = gpstiles_scan_fork(s[0], &s[1], e);
+    for (int i = 0; rc == 0 && i < 2; i++) {
+        if ((rc = gpstiles_scan_to_arrow(s[i], 63u, 1000u, &in[i], e)) == 0)
+            s[i] = NULL; /* else it is still ours */
+    }
+    if (rc != 0) {
+        for (int i = 0; i < 2; i++) {
+            gpstiles_scan_close(s[i]);
+            if (in[i].release != NULL)
+                in[i].release(&in[i]);
+        }
+        return rc;
+    }
+    int at = 0, done[2] = {0};
+    rc = in[0].get_schema(&in[0], &schema);
+    if ((rc == 0) != (schema.release != NULL))
+        failf("lib_arrow", 0, rc, "a schema that wasn't made isn't released, or one that was");
+    for (; rc == 0 && done[0] + done[1] < 2; at ^= 1) {
+        rc = in[at].get_next(&in[at], &batch);
+        if (rc != 0)
+            break;
+        done[at] = batch.release == NULL;
+        if (done[at])
+            continue;
+        for (int64_t c = 0; c < batch.n_children; c++) {
+            const int wide = c != 3 && c != 4;
+            for (int64_t i = 0; i < batch.length; i++) {
+                uint64_t v = 0u;
+                memcpy(&v, (const char *)batch.children[c]->buffers[1] + (wide ? 8 : 4) * i, wide ? 8u : 4u);
+                *sum += v * (uint64_t)(2 * c + 1);
+            }
+        }
+        *rows += (uint64_t)batch.length;
+        batch.release(&batch);
+    }
+    if (rc != 0) {
+        const char *why = in[at].get_last_error(&in[at]);
+        char first[sizeof e->message];
+        if (why == NULL || why[0] == '\0' || batch.release != NULL)
+            failf("lib_arrow", 0, rc, "a stream fails without a word, or with a batch");
+        if (strstr(why, "damaged") != NULL && rc != EIO)
+            failf("lib_arrow", 0, rc, "damage should be EIO");
+        snprintf(first, sizeof first, "%s", why);
+        for (int k = 0; schema.release != NULL && k < 4; k++) { /* a batch failed: both streams end so, though the fault may be gone */
+            struct ArrowArrayStream *again = &in[k % 2];
+            batch.release = (void (*)(struct ArrowArray *))abort;
+            if (again->get_next(again, &batch) != rc || batch.release != NULL || strcmp(again->get_last_error(again), first) != 0)
+                failf("lib_arrow", (uint64_t)k, rc, "a stream goes on after an error, or gives another one");
+        }
+        memset(e, 0, sizeof *e);
+        e->code = rc == ENOMEM ? GPSTILES_ERR_MEMORY : strstr(first, "damaged") != NULL ? GPSTILES_ERR_CORRUPT : GPSTILES_ERR_IO;
+        e->system_error = e->code == GPSTILES_ERR_CORRUPT ? 0 : rc;
+        snprintf(e->message, sizeof e->message, "%s", first);
+        rc = e->code;
+    }
+    if (schema.release != NULL)
+        schema.release(&schema);
+    for (int i = 0; i < 2; i++)
+        in[i].release(&in[i]);
+    return rc;
+}
 
 /* Asks everything once. Returns the first error's code, or 0; what the header promises about errors holds, or failf(). */
 static int lib_ask(gpstiles_dataset *ds, int verify, struct lib_answers *a, gpstiles_error *e)
@@ -2339,6 +2412,8 @@ static int lib_ask(gpstiles_dataset *ds, int verify, struct lib_answers *a, gpst
         gpstiles_scan_close(s[0]);
         gpstiles_scan_close(s[1]);
     }
+    if (rc == 0)
+        rc = lib_ask_arrow(ds, &box, &a->arrow, &a->streamed, e);
     if (rc != 0 && (e->code != rc || e->message[0] == '\0'))
         failf("lib", 0, rc, "an error without its code or its text");
     if (threadctx_peek() != NULL)
@@ -2484,6 +2559,107 @@ static void lib_scan_fails_in_the_first_batch(const char *path, uint64_t points)
     gpstiles_close(ds);
 }
 
+/* The next batch of a stream of all columns, up to 16,777,216 rows. If there is one, its values are those of `want`, by row. */
+struct lib_rows {
+    double lon[5400], lat[5400];
+    int64_t time[5400];
+    uint32_t x[5400], y[5400];
+};
+
+static uint32_t lib_next_batch(struct ArrowArrayStream *in, const struct lib_rows *want)
+{
+    struct ArrowArray a;
+    const int rc = in->get_next(in, &a);
+    if (rc != 0)
+        failf("lib_memory", 0, rc, in->get_last_error(in));
+    if (a.release == NULL)
+        return 0u;
+    const uint64_t *row = a.children[5]->buffers[1];
+    const uint32_t n = (uint32_t)a.length;
+    for (uint32_t i = 0u; i < n; i++) {
+        const uint64_t r = row[i];
+        if (r >= 5400u || ((const double *)a.children[0]->buffers[1])[i] != want->lon[r] ||
+            ((const double *)a.children[1]->buffers[1])[i] != want->lat[r] ||
+            ((const int64_t *)a.children[2]->buffers[1])[i] != want->time[r] ||
+            ((const uint32_t *)a.children[3]->buffers[1])[i] != want->x[r] ||
+            ((const uint32_t *)a.children[4]->buffers[1])[i] != want->y[r])
+            failf("lib_memory", i, (int)r, "a batch has the values of another row");
+    }
+    a.release(&a);
+    return n;
+}
+
+/* A stream asks for memory for the rows that can be left, and for none when there are none: a program with 16 million rows a batch
+ * and 8 streams isn't to need gigabytes for a small answer, nor to lose the answer when a stream that is over can't have them. */
+static void lib_streams_ask_for_little(const char *dir)
+{
+    char seg[2][96], man[96], err[256] = "";
+    snprintf(seg[0], sizeof seg[0], "%s/few.gpt2", dir);
+    snprintf(seg[1], sizeof seg[1], "%s/many.gpt2", dir);
+    snprintf(man, sizeof man, "%s/few_many.gpsm", dir);
+    const char *const add[] = {seg[0], seg[1]};
+    struct manifest_commit_info ci;
+    const int64_t anchor = 1700000000;
+    if (fi_build_slot_seg(seg[0], anchor, 60u, anchor, 900u) != 0 || fi_build_seg(seg[1], anchor, 60u, 1, anchor + 60 * 65536, 4500u) != 0 ||
+        manifest_cmd_add(man, add, 2u, &ci, err, sizeof err) != 0)
+        failf("lib_memory", 0, 0, "can't build the segments");
+    threadctx_end();
+    gpstiles_dataset *ds;
+    gpstiles_error e;
+    if (lib_open(man, &ds, &e) != 0)
+        failf("lib_memory", 0, 0, e.message);
+    struct lib_rows *want = malloc(sizeof *want);
+    gpstiles_scan *s[2] = {NULL};
+    if (want == NULL || gpstiles_scan_open(ds, NULL, &s[0], NULL, &e) != 0)
+        failf("lib_memory", 0, 0, "no scan");
+    uint32_t n = 0u;
+    for (gpstiles_batch b = {.struct_size = sizeof b}; b.capacity = 5400u - n, n < 5400u; n += b.rows) {
+        b.lon = want->lon + n, b.lat = want->lat + n, b.time = want->time + n, b.x = want->x + n, b.y = want->y + n;
+        if (gpstiles_scan_next(s[0], &b, &e) != GPSTILES_OK || b.first_row != n)
+            failf("lib_memory", n, 0, "one handle doesn't give the rows in order");
+    }
+    gpstiles_scan_close(s[0]);
+    gpstiles_close(ds);
+
+    /* 0: one stream after the other. 1: while the first one waits for its first rows, the other handle takes most of them. 2: and then
+     * there is no memory for a batch of the right size, so the rows stay in the big one. */
+    uint64_t asked = 0u;
+    for (int race = 0; race < 3; race++) {
+        struct ArrowArrayStream in[2];
+        fi_reset_all();
+        if (lib_open(man, &ds, &e) != 0 || gpstiles_scan_open(ds, NULL, &s[0], NULL, &e) != 0 || gpstiles_scan_fork(s[0], &s[1], &e) != 0 ||
+            gpstiles_scan_to_arrow(s[0], 63u, 1u << 24, &in[0], &e) != 0)
+            failf("lib_memory", 0, race, "no stream");
+        struct late_reader late = {.other = s[1]};
+        fi_reset_all();
+        if (race == 2)
+            fi_arm(FI_ALLOC, asked, 0, FI_ACT_ENOMEM);
+        if (race)
+            fi_set_pread_hook(read_all_others, &late);
+        n = lib_next_batch(&in[0], want);
+        asked = fi_calls(FI_ALLOC);
+        if (fi_injected(FI_ALLOC) != (race == 2 ? 1u : 0u))
+            failf("lib_memory", asked, race, "the last request for memory didn't fail");
+        /* 40 bytes a row, or what else a scan needs: the times of a piece, 2 bytes for each of its 262,144 rows */
+        if (n != (race ? 900u : 5400u) || late.rows != (race ? 4500u : 0u) || fi_most_bytes() > 524288u)
+            failf("lib_memory", n, race, "wrong rows, or too much memory for them");
+        if (gpstiles_scan_to_arrow(s[1], 63u, 1u << 24, &in[1], &e) != 0)
+            failf("lib_memory", 1u, race, "no second stream");
+        fi_reset_all();
+        fi_arm(FI_ALLOC, 1u, 1, FI_ACT_ENOMEM);
+        for (int i = 0; i < 4; i++) {
+            if (lib_next_batch(&in[i % 2], want) != 0u || fi_calls(FI_ALLOC) != 0u)
+                failf("lib_memory", (uint64_t)i, race, "a stream needs memory to say that it is over");
+        }
+        fi_disarm();
+        in[0].release(&in[0]);
+        in[1].release(&in[1]);
+        gpstiles_close(ds); /* the next time nothing is in the cache */
+    }
+    fi_reset_all();
+    free(want);
+}
+
 static void sweep_library(void)
 {
     char dir[] = "/tmp/gpstiles_fi_lib_XXXXXX";
@@ -2523,7 +2699,8 @@ static void sweep_library(void)
             failf("lib_setup", 0, p, e.message);
         gpstiles_close(ds);
         if (want->points != (p == 0 ? 4500u : 5400u) || want->boxed == 0u || want->starred == 0u ||
-            want->rows != want->starred || want->asked != want->boxed || want->most != want->rows)
+            want->rows != want->starred || want->asked != want->boxed || want->most != want->rows || want->streamed != want->boxed ||
+            want->arrow == 0u)
             failf("lib_setup", 0, p, "the questions find nothing, or contradict each other");
         const int fds = fi_open_fds();
         for (size_t m = 0u; m < sizeof mode / sizeof mode[0]; m++) {
@@ -2560,6 +2737,7 @@ static void sweep_library(void)
         }
     }
     lib_scan_fails_in_the_first_batch(man, want->points); /* its two segments are two pieces of the scan */
+    lib_streams_ask_for_little(dir);
     /* The manifest has copies of its segments. */
     struct manifest *m = NULL;
     char copy[96] = "";

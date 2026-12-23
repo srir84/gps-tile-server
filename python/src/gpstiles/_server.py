@@ -4,6 +4,7 @@ from __future__ import annotations
 import atexit
 from collections import deque
 from collections.abc import Iterable
+import datetime
 from decimal import Decimal
 import html
 import http.client
@@ -19,9 +20,13 @@ import threading
 import time
 import urllib.parse
 import weakref
-from typing import Any, Sequence
+from typing import Any, NamedTuple, Sequence
 
+import numpy as np
+
+from . import _lib
 from ._binary import GpstilesError, ImportStats, find_binary, run_cli
+from ._lib import SnapshotChanged
 from ._counts import CountsTile, decode_counts
 
 # Race-free, multithread-safe Linux parent-death wrapper: spawned via posix_spawn (NO preexec_fn!),
@@ -103,10 +108,6 @@ class _HtmlFrame:
 
     def __repr__(self) -> str:
         return f"GpstilesFrame(src={self.src!r}, width={self.width!r}, height={self.height!r})"
-
-
-class SnapshotChanged(GpstilesError):
-    """The dataset version changed before the server answered the query."""
 
 
 _Polygon = Sequence[float] | Sequence[Sequence[float]]
@@ -450,14 +451,30 @@ class Server:
         return body.decode("utf-8")
 
 
+class Histogram(NamedTuple):
+    """counts[i] points have edges[i] <= time < edges[i + 1]."""
+
+    edges: np.ndarray  # datetime64[s], UTC
+    counts: np.ndarray  # uint64, one fewer
+
+
 class Dataset:
-    """Handle to a local `.gpt` or `.gpt2` dataset file (with optional owned temp directory)."""
+    """A `.gpt2` or `.gpsm` file (`.gpt`, version 1: only serve(), show() and verify()).
+
+    count(), histogram(), quantiles(), tile() and rows() are answered in this process, exactly, by any number of threads at
+    once. They see the file as it was at the first question; after a fork(), a child process gets SnapshotChanged if those data
+    aren't there any more. A place is `bbox` (west, south, east, north) or `poly` (3 to 64 corners as lon, lat pairs, closed or
+    not), and without one it is everywhere. `t0` and `t1`, both included, are Unix seconds, datetime or datetime64 objects;
+    without a zone they are in UTC, and a datetime64 that is only a day is that day's first second, also as `t1`. A polygon that
+    needs too much work raises LimitError: `effort`, up to 1000, allows so many times more.
+    """
 
     def __init__(
         self,
         path: str | os.PathLike[str],
         *,
         stats: ImportStats | None = None,
+        cache_mib: int | None = None,
         _owned_tmpdir: tempfile.TemporaryDirectory[str] | None = None,
     ) -> None:
         self.path = pathlib.Path(path).resolve()
@@ -467,14 +484,90 @@ class Dataset:
         self.stats = stats
         self._owned_tmpdir = _owned_tmpdir
         self._show_server: Server | None = None
+        self._reader = _lib.Reader(self.path, cache_mib)
         if _owned_tmpdir is not None:
             self._tmp_finalizer: weakref.finalize | None = weakref.finalize(self, _owned_tmpdir.cleanup)
         else:
             self._tmp_finalizer = None
 
+    def info(self) -> _lib.Info:
+        """How many points, where and when, and the fingerprint of the data."""
+        return self._reader.info
+
+    def count(
+        self,
+        bbox: Sequence[float] | None = None,
+        *,
+        poly: _Polygon | None = None,
+        t0: _lib.Time | None = None,
+        t1: _lib.Time | None = None,
+        effort: int = 1,
+    ) -> int:
+        """How many points are there."""
+        return _lib.count(self._reader, _lib.make_where(bbox, poly, t0, t1, effort))
+
+    def histogram(
+        self,
+        bbox: Sequence[float] | None = None,
+        *,
+        poly: _Polygon | None = None,
+        every: str | int | datetime.timedelta | None = None,
+        edges: Sequence[_lib.Time] | np.ndarray | None = None,
+        t0: _lib.Time | None = None,
+        t1: _lib.Time | None = None,
+        effort: int = 1,
+    ) -> Histogram:
+        """The points along time, in up to 4,096 bins: `every` "hour", "day", "week" (from Monday), "month", "year", so many
+        seconds or a timedelta, all in UTC; or between `edges` of your own."""
+        if (every is None) == (edges is None):
+            raise ValueError("supply either every or edges")
+        w = _lib.make_where(bbox, poly, t0, t1, effort)
+        at, counts = _lib.histogram(self._reader, w,
+                                    edges if edges is not None else _lib.edges_every(every, *_lib.times_within(self._reader, w)))
+        return Histogram(at.view("datetime64[s]"), counts)
+
+    def quantiles(
+        self,
+        q: float | Sequence[float] = 0.5,
+        bbox: Sequence[float] | None = None,
+        *,
+        poly: _Polygon | None = None,
+        t0: _lib.Time | None = None,
+        t1: _lib.Time | None = None,
+        effort: int = 1,
+    ) -> Any:
+        """The first time that a share q of the points has reached: 0.5 is the median. One datetime64, or an array for up to
+        256 shares; NaT if there are no points. As SQL's percentile_disc."""
+        times, n = _lib.quantiles(self._reader, _lib.make_where(bbox, poly, t0, t1, effort), q)
+        out = times.view("datetime64[s]") if n else np.full(times.size, "NaT", dtype="datetime64[s]")
+        return out[0] if np.ndim(q) == 0 else out
+
+    def tile(self, z: int, x: int, y: int, *, t0: _lib.Time | None = None, t1: _lib.Time | None = None) -> np.ndarray:
+        """The points in each of the 256 x 256 cells of a map tile: a uint64 array [row from the north, column]."""
+        return _lib.tile(self._reader, _lib.make_where(None, None, t0, t1, 1), z, x, y)[0]
+
+    def rows(
+        self,
+        bbox: Sequence[float] | None = None,
+        *,
+        poly: _Polygon | None = None,
+        t0: _lib.Time | None = None,
+        t1: _lib.Time | None = None,
+        columns: Sequence[str] | None = None,
+        effort: int = 1,
+    ) -> _lib.Rows:
+        """The points themselves, for Arrow, NumPy, pandas, Polars, DuckDB: see Rows. `columns`: some of "lon", "lat", "time",
+        "x", "y" (32-bit positions on the map), "row" (the point's number) and "geometry" (GeoArrow points); by default lon,
+        lat and time."""
+        return _lib.Rows(self._reader, _lib.make_where(bbox, poly, t0, t1, effort), columns)
+
     def verify(self) -> str:
-        """Run `gpstiles verify` on the dataset and return its summary line, or raise GpstilesError."""
-        return run_cli(["verify", str(self.path)]).stdout.strip()
+        """Run `gpstiles verify` on the file and return its summary line, or raise GpstilesError. If other data have taken its
+        place since the first question, it raises SnapshotChanged: questions are still answered from the old ones."""
+        self._reader.check()
+        summary = run_cli(["verify", str(self.path)]).stdout.strip()
+        self._reader.check()
+        return summary
 
     def serve(
         self,
@@ -551,6 +644,7 @@ class Dataset:
         if self._show_server is not None:
             self._show_server.stop()
             self._show_server = None
+        self._reader.close()
         if self._tmp_finalizer is not None and self._tmp_finalizer.alive:
             self._tmp_finalizer()
 
@@ -564,9 +658,10 @@ class Dataset:
         return f"Dataset(path={str(self.path)!r}, id={self.id!r})"
 
 
-def open(path: str | os.PathLike[str]) -> Dataset:  # noqa: A001
-    """Open an existing `.gpt` or `.gpt2` dataset file."""
-    return Dataset(path)
+def open(path: str | os.PathLike[str], *, cache_mib: int | None = None) -> Dataset:  # noqa: A001
+    """Open an existing `.gpt2` or `.gpsm` file (or a `.gpt`). `cache_mib`: the most memory for blocks that were read. By
+    default 256, which is always enough."""
+    return Dataset(path, cache_mib=cache_mib)
 
 
 def serve(

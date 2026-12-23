@@ -45,9 +45,42 @@ gpstiles serve trips.gpt2    # → http://127.0.0.1:8080  (add --cors, --allow-h
 
 Use `--delim tab` for TSV, `--gpx` for GPX tracks, or pipe straight from archives (`unzip -p big.zip | gpstiles import … /dev/stdin`). Run `gpstiles <command> --help` for full options.
 
+### Ask in SQL or Python
+
+DuckDB reads the file where it is, and joins it with everything else you have:
+
+```sql
+-- duckdb -unsigned   (or allow_unsigned_extensions, because DuckDB hasn't signed it)
+LOAD '/full/path/to/gpstiles.duckdb_extension';
+
+SELECT date_trunc('hour', time) AS hour, count(*)                     -- every point in a box, by the hour
+FROM gpstiles_scan('ships.gpt2', bbox := [-74.3, 40.4, -73.7, 40.9]) GROUP BY hour ORDER BY hour;
+
+SELECT name, gpstiles_count('ships.gpt2', bbox) AS positions,         -- one exact number for each of your places
+       gpstiles_quantile('ships.gpt2', bbox, 0.5) AS half_until
+FROM 'harbors.parquet' ORDER BY positions DESC;
+```
+
+In Python, `gt.open("ships.gpt2").count(box)` answers in your own process, and `rows(box)` is an Arrow stream for Polars, pandas, DuckDB or GeoPandas: see [python/README.md](python/README.md).
+
+<details><summary>All SQL functions</summary>
+
+| Function | Gives |
+|---|---|
+| `gpstiles_scan(path, bbox :=, poly :=, wkb :=, t0 :=, t1 :=, effort :=)` | the points: `row, lon, lat, time, x, y`; no `time` if the file has none. `FROM 'ships.gpt2'` is the whole file |
+| `gpstiles_count(path[, place][, t0, t1])` | how many |
+| `gpstiles_quantile(path[, place], q[, t0, t1])` | when a share `q` of them had come, like `quantile_disc`. For a list of shares, a list |
+| `gpstiles_histogram(path[, place], edges)` | how many between each two of your moments: from the first one on, before the second |
+| `gpstiles_tile(path, z, x, y, t0 :=, t1 :=)` | the cells of a map tile that have points: `col, row, n` |
+| `gpstiles_info(path)` | points, bytes, area, first and last time, time step, segments, and a `fingerprint` that changes with the data |
+
+A place is a box `[west, south, east, north]`, a polygon `[[lon, lat], …]` of 3 to 64 corners, or its WKB (`ST_AsWKB(geom)`: one ring, without holes). Leave it out for everywhere. A polygon that is too much work is refused, never counted in part: `gpstiles_scan` then takes `effort := 2`, or up to 1000, for so many times more. `t0` and `t1` are timestamps with or without a time zone, or dates, both included; without a zone they are UTC, and a date is its first second. The file's times are rounded down to its time step. A place, a time or a share that is `NULL` gives `NULL`, or no rows; a table function's path, `effort` and tile numbers can't be `NULL`. Each call answers from one version of the file, but if the file is replaced while a statement runs, two calls in it can see two versions. Give place and time as parameters: a `WHERE` on `lon` or `time` works too, but reads every point first, and for a point exactly on the edge of a box it sees a position that is rounded to a centimeter. DuckDB's own rules for files (`enable_external_access`, `allowed_directories`, `file_search_path`) don't reach into an extension: these functions read every `.gpt2` and `.gpsm` that the process can.
+
+</details>
+
 ### Ask from your own program
 
-`make lib` builds the same reader as a C library, without a server in between: 17 functions, and [one header](include/gpstiles.h) that is also the manual.
+`make lib` builds the same reader as a C library, without a server in between: 18 functions, and [one header](include/gpstiles.h) that is also the manual.
 
 ```c
 gpstiles_dataset *ships;

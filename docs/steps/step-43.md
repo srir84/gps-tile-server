@@ -235,5 +235,5 @@ Not deployed: `make deploy` waits for the developer's word. The program itself g
 - What was corrected after the second review, the wait in `verify` and the rank of a share among it, was not read by a third person or model.
 - No other language than C and Python has called the library.
 - Linux on x86-64 ran in CI and in an emulator, not on a machine of our own; macOS older than 15 wasn't tried (the library is built for 13).
-- The 24 CPU-hours of fuzzing (step 29) weren't run on this step's sources. On step 42's they ended after 20.8 hours without a crash (see its report). The new functions `wm_order_many()` and `wm_extract_many()` were fuzzed for minutes only.
+- The 24 CPU-hours of fuzzing (step 29) weren't run on this step's sources. On step 42's they ended after 20.8 hours without a crash (see its report). The new functions `wm_order_many()` and `wm_extract_many()` were fuzzed for minutes only. Since then 24.4 CPU-hours on step 44's sources, which contain them, found nothing ([its report](step-44.md)).
 - Files on a network drive that disappears while a scan runs: only simulated, with reads that fail.

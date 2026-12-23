@@ -1,5 +1,6 @@
 # wheels.yml: builds, verifies, and publishes py3-none-{macosx_13_0_arm64,manylinux_2_28_x86_64,manylinux_2_28_aarch64}
-# Python wheels bundling the exact stripped gpstiles binary (< 512 KiB, glibc <= 2.28 on Linux).
+# Python wheels with the released program and library inside (each < 512 KiB, glibc <= 2.28 on Linux), and tests the DuckDB
+# extension of the same release.
 name: Wheels
 
 on:
@@ -10,7 +11,22 @@ on:
     paths:
       - 'python/**'
       - 'src/**'
-      - 'tools/release.sh'
+      - 'www/**'
+      - 'include/**'
+      - 'duckdb/**'
+      - 'tests/duckdb/**'
+      - 'Makefile'
+      - 'LICENSE'
+      - 'tools/release*.sh'
+      - 'tools/embed.sh'
+      - 'tools/install-lib.sh'
+      - 'tools/gpstiles.pc.in'
+      - 'tools/README-*.md'
+      - 'tools/check-wheel.py'
+      - 'tools/glibc_floor.py'
+      - 'tools/pack.py'
+      - 'tools/size-gate.sh'
+      - 'examples/library/**'
       - '.github/workflows/wheels.yml'
   workflow_dispatch:
 
@@ -57,28 +73,18 @@ jobs:
           bash tools/size-gate.sh --candidate "$pkg" --max-bytes 524288 --min-gap plan --label "wheel-${{ matrix.plat }}"
           mkdir -p build/rel-unpacked dist-wheels
           tar -xzf "$pkg" -C build/rel-unpacked
+          tar -xzf build/rel-whl/libgpstiles-${REL_VER}-*.tar.gz -C build/rel-unpacked
           BIN=$(realpath "$(find build/rel-unpacked -maxdepth 2 -name gpstiles -type f)")
+          LIB=$(realpath "$(find build/rel-unpacked -name libgpstiles.so.1)")
           printf '__version__ = "%s"\n' "$VER" > python/src/gpstiles/_version.py
           /opt/python/cp312-cp312/bin/python -m pip install --quiet hatchling==1.27.0 build==1.2.2.post1
-          GPSTILES_BIN="$BIN" GPSTILES_PLAT="${{ matrix.plat }}" \
+          GPSTILES_BIN="$BIN" GPSTILES_LIB="$LIB" GPSTILES_PLAT="${{ matrix.plat }}" \
             /opt/python/cp312-cp312/bin/python -m build --wheel --no-isolation --outdir dist-wheels python
           WHL=$(ls dist-wheels/gpstiles-*-py3-none-${{ matrix.plat }}.whl)
-          /opt/python/cp312-cp312/bin/python - "$BIN" "$WHL" "$REL_VER" <<'PY'
-          import hashlib, pathlib, stat, subprocess, sys, zipfile
-          bin_p, whl_p, rel_ver = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
-          bin_h = hashlib.sha256(bin_p.read_bytes()).hexdigest()
-          with zipfile.ZipFile(whl_p) as zf:
-              info = zf.getinfo("gpstiles/_bin/gpstiles")
-              mode = (info.external_attr >> 16) & 0o777
-              assert mode & stat.S_IXUSR, f"missing +x mode: {oct(mode)}"
-              whl_h = hashlib.sha256(zf.read(info)).hexdigest()
-              assert any(n.endswith("/licenses/LICENSE") for n in zf.namelist()), "MIT LICENSE missing from wheel"
-              assert any(n.endswith("/licenses/LEAFLET-LICENSE") for n in zf.namelist()), "LEAFLET-LICENSE missing from wheel"
-          assert bin_h == whl_h, (bin_h, whl_h)
-          ver_out = subprocess.check_output([str(bin_p), "--version"], text=True).strip()
-          assert ver_out == f"gpstiles {rel_ver}", (ver_out, rel_ver)
-          print(f"wheel verified: {whl_p.name} mode={oct(mode)} sha256={whl_h} ver='{ver_out}'")
-          PY
+          /opt/python/cp312-cp312/bin/python -I tools/check-wheel.py "$WHL" "$BIN" "$LIB" "$REL_VER"
+          /opt/python/cp312-cp312/bin/python -m pip install --quiet duckdb numpy
+          GPSTILES_BIN="$BIN" GPSTILES_EXTENSION="$(realpath "$(find build/rel-unpacked -name gpstiles.duckdb_extension)")" \
+            /opt/python/cp312-cp312/bin/python -B tests/duckdb/test_duckdb.py
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: wheel-${{ matrix.plat }}
@@ -112,35 +118,32 @@ jobs:
           bash tools/size-gate.sh --candidate "$pkg" --max-bytes 524288 --min-gap plan --label "wheel-macos-arm64"
           mkdir -p build/rel-unpacked dist-wheels
           tar -xzf "$pkg" -C build/rel-unpacked
+          tar -xzf build/rel-whl/libgpstiles-${REL_VER}-*.tar.gz -C build/rel-unpacked
           BIN=$(python -c 'import os, glob; print(os.path.realpath(glob.glob("build/rel-unpacked/*/gpstiles")[0]))')
+          LIB=$(python -c 'import os, glob; print(os.path.realpath(glob.glob("build/rel-unpacked/*/lib/libgpstiles.1.dylib")[0]))')
           printf '__version__ = "%s"\n' "$VER" > python/src/gpstiles/_version.py
           python -m pip install --quiet hatchling==1.27.0 build==1.2.2.post1
-          GPSTILES_BIN="$BIN" GPSTILES_PLAT="macosx_13_0_arm64" \
+          GPSTILES_BIN="$BIN" GPSTILES_LIB="$LIB" GPSTILES_PLAT="macosx_13_0_arm64" \
             python -m build --wheel --no-isolation --outdir dist-wheels python
           WHL=$(ls dist-wheels/gpstiles-*-py3-none-macosx_13_0_arm64.whl)
-          python - "$BIN" "$WHL" "$REL_VER" <<'PY'
-          import hashlib, pathlib, stat, subprocess, sys, zipfile
-          bin_p, whl_p, rel_ver = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
-          bin_h = hashlib.sha256(bin_p.read_bytes()).hexdigest()
-          with zipfile.ZipFile(whl_p) as zf:
-              info = zf.getinfo("gpstiles/_bin/gpstiles")
-              mode = (info.external_attr >> 16) & 0o777
-              assert mode & stat.S_IXUSR, f"missing +x mode: {oct(mode)}"
-              whl_h = hashlib.sha256(zf.read(info)).hexdigest()
-              assert any(n.endswith("/licenses/LICENSE") for n in zf.namelist()), "MIT LICENSE missing from wheel"
-              assert any(n.endswith("/licenses/LEAFLET-LICENSE") for n in zf.namelist()), "LEAFLET-LICENSE missing from wheel"
-          assert bin_h == whl_h, (bin_h, whl_h)
-          ver_out = subprocess.check_output([str(bin_p), "--version"], text=True).strip()
-          assert ver_out == f"gpstiles {rel_ver}", (ver_out, rel_ver)
-          print(f"wheel verified: {whl_p.name} mode={oct(mode)} sha256={whl_h} ver='{ver_out}'")
-          PY
+          python -I tools/check-wheel.py "$WHL" "$BIN" "$LIB" "$REL_VER"
+          python -m pip install --quiet duckdb numpy
+          GPSTILES_BIN="$BIN" GPSTILES_EXTENSION="$(python -c 'import os, glob; print(os.path.realpath(glob.glob("build/rel-unpacked/*/duckdb/*.duckdb_extension")[0]))')" \
+            python -B tests/duckdb/test_duckdb.py
       - name: Run full Python test suite on installed wheel (macOS)
         run: |
-          python -m pip install --quiet dist-wheels/*.whl numpy pyarrow duckdb pytest
+          python -m pip install --quiet dist-wheels/*.whl numpy pyarrow duckdb pandas polars geopandas pytest
           gpstiles --version
-          out=$(pytest -v -rs python/tests 2>&1)
+          out=$(pytest -v -rs python/tests 2>&1) || { echo "$out"; exit 1; }
           echo "$out"
-          ! echo "$out" | grep -q " skipped"
+          ! grep -q " skipped" <<< "$out"
+      - name: Install it from the repo, as a developer does (macOS)
+        run: |
+          set -euo pipefail
+          make -s all lib
+          python -m venv build/editable
+          build/editable/bin/python -m pip install --quiet -e python
+          cd / && "$GITHUB_WORKSPACE/build/editable/bin/python" -c 'import gpstiles as gt; assert gt.from_numpy([1.0, 2.0], [3.0, 4.0], out="/tmp/two.gpt2").count() == 2; print(gt.find_binary(), gt.find_library())'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: wheel-macosx_13_0_arm64
@@ -173,6 +176,18 @@ jobs:
             image: debian:12
             py_cmd: apt-get update -qq && apt-get install -y -qq python3 python3-pip && ln -sf /usr/bin/python3 /usr/local/bin/pytest-py
             pip_flags: "--break-system-packages"
+          - distro: debian-13-python-3.13
+            os: ubuntu-24.04
+            plat: manylinux_2_28_x86_64
+            image: debian:13
+            py_cmd: apt-get update -qq && apt-get install -y -qq python3 python3-pip && ln -sf /usr/bin/python3 /usr/local/bin/pytest-py
+            pip_flags: "--break-system-packages"
+          - distro: debian-13-python-3.14
+            os: ubuntu-24.04
+            plat: manylinux_2_28_x86_64
+            image: python:3.14-slim-trixie
+            py_cmd: ln -sf /usr/local/bin/python3 /usr/local/bin/pytest-py
+            pip_flags: ""
           - distro: ubuntu-22.04-arm64
             os: ubuntu-24.04-arm
             plat: manylinux_2_28_aarch64
@@ -192,11 +207,11 @@ jobs:
         run: |
           set -euo pipefail
           ${{ matrix.py_cmd }}
-          /usr/local/bin/pytest-py -m pip install ${{ matrix.pip_flags }} --quiet dist-wheels/*.whl numpy pyarrow duckdb pytest
+          /usr/local/bin/pytest-py -m pip install ${{ matrix.pip_flags }} --quiet dist-wheels/*.whl numpy pyarrow duckdb pandas polars geopandas pytest
           gpstiles --version
-          out=$(/usr/local/bin/pytest-py -m pytest -v -rs python/tests 2>&1)
+          out=$(/usr/local/bin/pytest-py -m pytest -v -rs python/tests 2>&1) || { echo "$out"; exit 1; }
           echo "$out"
-          ! echo "$out" | grep -q " skipped"
+          ! grep -q " skipped" <<< "$out"
 
   publish-testpypi:
     name: publish-testpypi

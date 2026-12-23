@@ -89,13 +89,14 @@ void rows_plan_free(struct rows_plan *p);
 enum area_status rows_times(const struct rows_plan *p, size_t first, size_t end, int exact, uint16_t *out);
 
 /* The rows of one chunk that are in the time window. `when`: their buckets from rows_times(), or NULL if the file has no window
- * and the times aren't needed. */
+ * and the times aren't needed. With keys == 0 the points themselves aren't read, and key[] stays empty. */
 struct rows_block {
     uint32_t n;
+    int keys;
     uint64_t key[FOR64_SUPER];    /* geo_split() */
     uint16_t place[FOR64_SUPER];  /* in the chunk: 0 is its first row */
     uint16_t bucket[FOR64_SUPER]; /* from `when` */
 };
-enum area_status rows_read(const struct rows_plan *p, size_t chunk, const uint16_t *when, struct rows_block *out);
+enum area_status rows_read(const struct rows_plan *p, size_t chunk, const uint16_t *when, int keys, struct rows_block *out);
 
 #endif

@@ -43,6 +43,8 @@ void fi_set_pread_hook(void (*fn)(uint64_t call_n, void *ctx), void *ctx);
 void fi_disarm(void);
 uint64_t fi_calls(enum fi_class cls);
 uint64_t fi_injected(enum fi_class cls);
+/* The most bytes that were asked for at once since fi_reset_all(). */
+size_t fi_most_bytes(void);
 /* Manifests (*.gpsm) renamed into place while the folder's names, those of their segments among them, weren't synced. */
 uint64_t fi_unsafe_commits(void);
 

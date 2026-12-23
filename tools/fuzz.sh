@@ -158,7 +158,7 @@ run_soak_impl() {
     # Launch 12 independent libFuzzer workers (1 per core on 12-core Apple Silicon -> ~98% CPU efficiency)
     # and run rounds until measured process CPU-time (ru_utime + ru_stime via os.wait4) meets target!
     python3 -I -B - "$OUT_DIR" "${OUT_DIR}_small" "$work" "$logs" "$mode" "$val" "$rhash" "$ehash" "$git_head" <<'PY'
-import json, math, os, re, subprocess, sys, time, zlib
+import glob, json, math, os, re, signal, subprocess, sys, time, zlib
 
 out_dir, small_dir, work_dir, log_dir, mode, val_s, rhash, ehash, git_head = sys.argv[1:10]
 val = float(val_s)
@@ -183,6 +183,30 @@ env["UBSAN_OPTIONS"] = "halt_on_error=1:print_stacktrace=1"
 target_cpu_sec = val * 3600.0 if mode == "cpu_hours" else 0.0
 stats = {}
 failures = []
+starved = 0
+SLOW_CPU_SEC = 5.0
+
+
+def finding(prefix, fbin, rc):
+    """Whether a worker that has ended has found something: by its exit code and by what it has saved. libFuzzer measures with the
+    clock, so on a busy machine any input can take 10 seconds. What it calls late or slow is run again, alone, and only the
+    processor's time counts."""
+    global starved
+    saved = glob.glob(prefix + "*")
+    late = [p for p in saved if p[len(prefix):].startswith(("timeout-", "slow-unit-"))]
+    for p in late:
+        again = subprocess.Popen([fbin, "-runs=1", "-timeout=600", p], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+        _, status, used = os.wait4(again.pid, 0)
+        again.returncode = os.waitstatus_to_exitcode(status)
+        cpu = used.ru_utime + used.ru_stime
+        if again.returncode != 0 or cpu > SLOW_CPU_SEC:
+            return True
+        os.rename(p, os.path.join(log_dir, "starved_" + os.path.basename(p)))
+        starved += 1
+        print(f"  not slow: {os.path.basename(p)} takes {cpu:.2f} s of the processor's time, with the start", flush=True)
+    return len(late) < len(saved) or rc not in (0, 70) or (rc == 70 and not late)  # 70: a timeout
+
+
 t_start = time.monotonic()
 round_idx = 0
 
@@ -225,7 +249,7 @@ while True:
                 "-print_final_stats=1",
             ]
             p = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, env=env)
-            procs[p.pid] = (p, lf, label, wi, log_path)
+            procs[p.pid] = (p, lf, label, wi, log_path, art_pfx, fbin)
 
     print(
         f"fuzz soak round {round_idx}: {len(procs)} workers for {wall_secs}s wall "
@@ -234,14 +258,15 @@ while True:
     )
 
     remaining = set(procs.keys())
+    stopped = False
     while remaining:
         pid, status, rusage = os.wait4(-1, 0)
         if pid not in procs:
             continue
         remaining.discard(pid)
-        p, lf, label, wi, log_path = procs[pid]
+        p, lf, label, wi, log_path, art_pfx, fbin = procs[pid]
         lf.close()
-        rc = os.waitstatus_to_exitcode(status)
+        rc = p.returncode = os.waitstatus_to_exitcode(status)
         cpu_s = rusage.ru_utime + rusage.ru_stime
         txt = open(log_path, "r", errors="replace").read()
         m_exec = re.search(r"stat::number_of_executed_units:\s*(\d+)", txt)
@@ -255,14 +280,14 @@ while True:
         st["execs"] += execs
         st["max_cov"] = max(st["max_cov"], cov)
         st["max_ft"] = max(st["max_ft"], ft)
-        if rc != 0:
+        if stopped and rc in (72, -signal.SIGTERM) and not glob.glob(art_pfx + "*"):
+            print(f"STOPPED worker {label}_w{wi}_r{round_idx} cpu={cpu_s:.1f}s execs={execs:,}", flush=True)
+        elif finding(art_pfx, fbin, rc):
             failures.append((label, wi, round_idx, rc, log_path))
             print(f"FAIL worker {label}_w{wi}_r{round_idx} rc={rc} cpu={cpu_s:.1f}s log={log_path}", flush=True)
-            for opid in list(remaining):
-                try:
-                    procs[opid][0].terminate()
-                except ProcessLookupError:
-                    pass
+            for opid in remaining if not stopped else ():
+                os.kill(opid, signal.SIGTERM)  # Popen.terminate() could collect one that has ended, and wait4() would miss it
+            stopped = True
         else:
             print(f"DONE worker {label}_w{wi}_r{round_idx} cpu={cpu_s:.1f}s execs={execs:,} cov={cov} ft={ft}", flush=True)
 
@@ -283,6 +308,7 @@ summary = {
     "total_cpu_hours": round(total_cpu_sec / 3600.0, 3),
     "total_execs": total_execs,
     "failures": len(failures),
+    "starved": starved,
     "targets": stats,
 }
 with open(os.path.join(log_dir, "soak_summary.json"), "w") as sf:

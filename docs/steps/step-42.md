@@ -159,7 +159,7 @@ Not deployed: `make deploy` waits for the developer's word. The running service 
 
 ## Not verified
 
-- **The fuzzing ended after about 20.8 of 24 CPU-hours**, see above. A whole run is due with the sources of step 44, whose script no longer takes a fuzzer that has to wait for a processor for a finding.
+- **The fuzzing ended after about 20.8 of 24 CPU-hours**, see above. Step 44, whose script no longer takes a fuzzer that has to wait for a processor for a finding, ran it whole: 24.4 CPU-hours without one ([its report](step-44.md)).
 - Chrome is the only browser that was tried, with a mouse, keys and a simulated tap. Safari, Firefox and a real phone weren't.
 - `--basemap` was tried with the test's own small tile server, not with a real map service.
 - What the second review round led to is tested, but had no third reader.

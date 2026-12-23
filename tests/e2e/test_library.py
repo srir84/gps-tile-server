@@ -7,6 +7,8 @@ import os
 import pathlib
 import random
 import re
+import shlex
+import shutil
 import struct
 import subprocess
 import sys
@@ -176,7 +178,7 @@ def test_a_program_finds_the_installed_library():
         return "SKIPPED: a sanitizer's library needs programs that are built with the sanitizer"
     build = pathlib.Path(gpslib.BIN).resolve().parent
     with tempfile.TemporaryDirectory() as td:
-        work, usr = pathlib.Path(td), pathlib.Path(td) / "a&b"
+        work, usr = pathlib.Path(td), pathlib.Path(td) / "a&b c"
         env = {k: v for k, v in os.environ.items() if k not in ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "LD_RUN_PATH")}
 
         def run(*args):
@@ -186,8 +188,11 @@ def test_a_program_finds_the_installed_library():
 
         run("bash", "tools/install-lib.sh", build, usr)
         pc = dict(re.findall(r"^(\w+)[=:] *(.*)$", (usr / "lib/pkgconfig/gpstiles.pc").read_text(encoding="utf-8"), re.M))
-        assert pc["prefix"] == str(usr) and re.fullmatch(r"\d+\.\d+\.\d+", pc["Version"]), pc
-        flags = [f.replace("${prefix}", pc["prefix"]) for f in (pc["Cflags"] + " " + pc["Libs"]).split()]
+        assert shlex.split(pc["prefix"].replace("&", "\\&")) == [str(usr)] and re.fullmatch(r"\d+\.\d+\.\d+", pc["Version"]), pc
+        flags = shlex.split((pc["Cflags"] + " " + pc["Libs"]).replace("${prefix}", pc["prefix"]))
+        if shutil.which("pkg-config"):
+            env["PKG_CONFIG_PATH"] = str(usr / "lib/pkgconfig")
+            assert shlex.split(run("pkg-config", "--cflags", "--libs", "gpstiles")) == flags
         shared, static = work / "shared", work / "static"
         run("cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-o", shared, "examples/library/count.c", *flags)
         comment = (ROOT / "examples/library/count.c").read_text(encoding="utf-8")
@@ -206,6 +211,14 @@ def test_a_program_finds_the_installed_library():
         run("bash", "tools/install-lib.sh", build, "/usr", work / "package")
         packed = (work / "package/usr/lib/pkgconfig/gpstiles.pc").read_text(encoding="utf-8")
         assert "prefix=/usr\n" in packed and "rpath" not in packed, packed
+        # The version of a release, of a candidate for one, and of a build in between.
+        (work / "built/gen").mkdir(parents=True)
+        (work / "built/lib").symlink_to(build / "lib")
+        for text, version in (("v3.1.0", "3.1.0"), ("3.1.0rc2", "3.1.0rc2"), ("v3.1.0-4-gabcdef0", "0.0.0"), ("test", "0.0.0")):
+            (work / "built/gen/version.h").write_text(f'#define GPSTILES_VERSION "{text}"\n')
+            run("bash", "tools/install-lib.sh", work / "built", "/usr", work / "package")
+            packed = (work / "package/usr/lib/pkgconfig/gpstiles.pc").read_text(encoding="utf-8")
+            assert f"\nVersion: {version}\n" in packed, (text, packed)
         r = subprocess.run(["bash", "tools/install-lib.sh", str(build), "relative"], capture_output=True, text=True, cwd=ROOT)
         assert r.returncode == 2 and "must begin with /" in r.stderr, r
     return None
@@ -216,7 +229,7 @@ def test_the_library_is_a_guest():
     starting threads, installing handlers, printing or ending the program"""
     header = re.sub(r"/\*.*?\*/", "", (ROOT / "include" / "gpstiles.h").read_text(encoding="utf-8"), flags=re.S)
     want = set(re.findall(r"GPSTILES_API[^;(]*?\b(gpstiles_\w+)\(", header))
-    assert len(want) == 17, want
+    assert len(want) == 18, want
     folder = gpslib.PATH.parent
     mac = sys.platform == "darwin"
     listing = {"shared": ["nm", "-gU", gpslib.PATH] if mac else ["nm", "-D", "--defined-only", gpslib.PATH],

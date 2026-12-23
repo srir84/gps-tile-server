@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "gpstiles"
 dynamic = ["version"]
-description = "Interactive billion-point spatiotemporal tile engine — single <512 KiB C11 binary with Python, NumPy, PyArrow, GeoParquet, and DuckDB bindings"
+description = "Exact counts, histograms, quantiles, rows and maps of billions of GPS points, from one file, inside your Python process"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE", "LEAFLET-LICENSE"]
@@ -27,6 +27,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: GIS",
 ]
 dependencies = [

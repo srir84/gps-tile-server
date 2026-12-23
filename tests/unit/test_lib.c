@@ -10,6 +10,11 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#ifdef __APPLE__
+#include <malloc/malloc.h>
+#else
+#include <malloc.h>
+#endif
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -21,6 +26,7 @@
 #include <zlib.h>
 
 #include "../../include/gpstiles.h"
+#include "arrow_abi.h"
 #include "geo.h"
 #include "manifest.h"
 #include "rows.h"
@@ -75,6 +81,12 @@ static void sort_rows(struct world *w, int segments)
     for (uint32_t i = 0u; i < N; i++)
         w->row[i].segment = segments ? (uint32_t)((w->row[i].t - BEGIN) / PART) : 0u;
     qsort(w->row, N, sizeof *w->row, by_place);
+}
+
+/* Nobody calls this: a function pointer that the library must overwrite. */
+static void abort_stream(void)
+{
+    abort();
 }
 
 static uint64_t below(uint64_t n)
@@ -251,6 +263,21 @@ static int by_first(const void *a, const void *b)
     return (p->first > q->first) - (p->first < q->first);
 }
 
+/* What a scan has said about a row: nothing in the columns that weren't asked. */
+struct seen {
+    uint32_t columns, x, y;
+    double lon, lat;
+    int64_t t;
+    uint64_t number;
+};
+
+static int is_row(const struct seen *g, const struct row *r, uint32_t number)
+{
+    return ((g->columns & 1u) == 0u || g->lon == middle_lon(r->x)) && ((g->columns & 2u) == 0u || g->lat == middle_lat(r->y)) &&
+           ((g->columns & 4u) == 0u || g->t == r->t) && ((g->columns & 8u) == 0u || g->number == number) &&
+           ((g->columns & 16u) == 0u || g->x == r->x) && ((g->columns & 32u) == 0u || g->y == r->y);
+}
+
 /* Reads a scan with 1 to 4 handles in turn, batches of random length and random columns, and puts the batches in order. 0 if
  * they are exactly the wanted rows, as many as it said, with the numbers that they have in w->row. */
 static int compare_scan(gpstiles_dataset *ds, const struct world *w, const struct question *q, int timed)
@@ -260,7 +287,7 @@ static int compare_scan(gpstiles_dataset *ds, const struct world *w, const struc
     static uint32_t x[MOST], y[MOST];
     static int64_t t[MOST];
     static uint64_t row[MOST];
-    struct row *got = malloc((N + 1u) * sizeof *got);
+    struct seen *got = malloc((N + 1u) * sizeof *got);
     struct piece *piece = malloc((N + 1u) * sizeof *piece);
     gpstiles_scan *h[4] = {NULL};
     const uint32_t handles = 1u + (uint32_t)below(4u);
@@ -271,15 +298,16 @@ static int compare_scan(gpstiles_dataset *ds, const struct world *w, const struc
         ok = gpstiles_scan_fork(h[0], &h[i], NULL) == GPSTILES_OK;
     int done[4] = {0};
     while (ok && live > 0u) {
-        const uint32_t i = (uint32_t)below(handles), columns = (uint32_t)below(16u) | (n == 0u ? 15u : 0u);
+        /* Often none that says where the points are, and other ones than before in the middle of a block. */
+        const uint32_t i = (uint32_t)below(handles), columns = (uint32_t)below(64u) & (below(3u) == 0u ? 12u : 63u) & (timed ? 63u : 59u);
         gpstiles_batch b = {
             .struct_size = sizeof b, .capacity = 1u + (uint32_t)below(below(4u) == 0u ? 9u : MOST), .rows = 77u, .first_row = N};
-        b.x = x; /* always asked, to know the row */
-        b.y = y;
         b.lon = (columns & 1u) != 0u ? lon : NULL;
         b.lat = (columns & 2u) != 0u ? lat : NULL;
-        b.time = timed && (columns & 4u) != 0u ? t : NULL;
+        b.time = (columns & 4u) != 0u ? t : NULL;
         b.row = (columns & 8u) != 0u ? row : NULL;
+        b.x = (columns & 16u) != 0u ? x : NULL;
+        b.y = (columns & 32u) != 0u ? y : NULL;
         const int rc = gpstiles_scan_next(h[i], &b, NULL);
         ok = rc == GPSTILES_DONE ? b.rows == 0u && b.first_row == N
                                  : rc == GPSTILES_OK && !done[i] && b.rows > 0u && b.rows <= b.capacity && b.rows <= N - n;
@@ -291,10 +319,8 @@ static int compare_scan(gpstiles_dataset *ds, const struct world *w, const struc
             continue;
         }
         piece[pieces++] = (struct piece){b.first_row, n, b.rows};
-        for (uint32_t k = 0u; ok && k < b.rows; k++) {
-            got[n++] = (struct row){.x = x[k], .y = y[k], .t = b.time != NULL ? t[k] : INT64_MIN, .code = b.row != NULL ? row[k] : N};
-            ok = (b.lon == NULL || lon[k] == middle_lon(x[k])) && (b.lat == NULL || lat[k] == middle_lat(y[k]));
-        }
+        for (uint32_t k = 0u; k < b.rows; k++)
+            got[n++] = (struct seen){columns, x[k], y[k], lon[k], lat[k], t[k], row[k]};
     }
     for (uint32_t i = 0u; i < handles; i++)
         gpstiles_scan_close(h[i]);
@@ -305,9 +331,7 @@ static int compare_scan(gpstiles_dataset *ds, const struct world *w, const struc
         for (uint32_t k = 0u; ok && k < piece[i].n; k++, next++) {
             while (next < N && !wanted(q, &w->row[next]))
                 next++;
-            const struct row *g = &got[piece[i].at + k];
-            ok = next < N && g->x == w->row[next].x && g->y == w->row[next].y && (g->t == INT64_MIN || g->t == w->row[next].t) &&
-                 (k > 0u || piece[i].first == next) && (g->code == N || g->code == next);
+            ok = next < N && is_row(&got[piece[i].at + k], &w->row[next], next) && (k > 0u || piece[i].first == next);
         }
     }
     while (next < N && !wanted(q, &w->row[next]))
@@ -476,6 +500,97 @@ static void lib_opens_a_segment_alone(void)
         CHECK(info.points == n && info.time_min == first && info.time_max == last && first > ANCHOR);
         CHECK(gpstiles_time_quantiles(ds, NULL, (const double[]){0.0, 1.0}, 2u, t, &got, NULL) == GPSTILES_OK);
         CHECK(got == n && t[0] == first && t[1] == last);
+        gpstiles_close(ds);
+    }
+    end_world(&w);
+}
+
+static uint64_t points_of(gpstiles_dataset *ds)
+{
+    uint64_t n = 0u;
+    return gpstiles_count(ds, NULL, &n, NULL) == GPSTILES_OK ? n : UINT64_MAX;
+}
+
+/* gpstiles_options.known, for programs that keep files open: the same dataset again if the path leads to the same file, and another
+ * one if not, whatever has become of the file. */
+static void lib_opens_only_what_is_new(void)
+{
+    struct world w;
+    CHECK(make_world(&w) == 0);
+    char other[96], day[3][96];
+    snprintf(other, sizeof other, "%s/other", w.dir);
+    for (int i = 0; i < 3; i++)
+        snprintf(day[i], sizeof day[i], "%s/day%d.gpt2", w.dir, i);
+    struct manifest_commit_info ci;
+    char err[256];
+    CHECK(unlink(w.many) == 0 && manifest_cmd_add(w.many, (const char *const[]){day[0]}, 1u, &ci, err, sizeof err) == 0);
+    for (int manifest = 0; manifest < 2; manifest++) {
+        const char *path = manifest ? w.many : w.one;
+        gpstiles_dataset *a, *b;
+        gpstiles_error e;
+        gpstiles_scan *scan;
+        CHECK(gpstiles_open(path, NULL, &a, NULL) == GPSTILES_OK);
+        const gpstiles_options o = {.struct_size = sizeof o, .cache_bytes = 1u << 20, .known = a};
+        const uint64_t n = points_of(a);
+
+        /* Nothing has changed. Each of the two is closed on its own, and a scan holds the dataset, too. */
+        CHECK(gpstiles_open(path, &o, &b, &e) == GPSTILES_OK && b == a);
+        gpstiles_close(b);
+        CHECK(points_of(a) == n && gpstiles_open(path, &o, &b, NULL) == GPSTILES_OK && b == a);
+        CHECK(gpstiles_scan_open(b, NULL, &scan, NULL, NULL) == GPSTILES_OK);
+        gpstiles_close(b);
+        CHECK(points_of(a) == n);
+        gpstiles_scan_close(scan);
+
+        /* Wrong options are refused all the same. */
+        gpstiles_options bad = o;
+        bad.reserved = 1u;
+        CHECK(gpstiles_open(path, &bad, &b, &e) == GPSTILES_ERR_UNSUPPORTED && b == NULL);
+
+        /* Another file, and none: a stays what it is. */
+        CHECK(gpstiles_open(day[1], &o, &b, NULL) == GPSTILES_OK && b != a && points_of(b) != n);
+        gpstiles_close(b);
+        CHECK(rename(path, other) == 0 && gpstiles_open(path, &o, &b, &e) == GPSTILES_ERR_IO && e.system_error == ENOENT && b == NULL);
+        CHECK(rename(other, path) == 0 && points_of(a) == n);
+
+        /* New data: a .gpsm gets segments; of a .gpt2 there is another one. The dataset before still answers. */
+        if (manifest)
+            CHECK(manifest_cmd_add(path, (const char *const[]){day[1]}, 1u, &ci, err, sizeof err) == 0);
+        else
+            CHECK(rename(day[2], path) == 0);
+        CHECK(gpstiles_open(path, &o, &b, NULL) == GPSTILES_OK && b != a && points_of(b) != n && points_of(a) == n);
+        const gpstiles_options p = {.struct_size = sizeof p, .known = b};
+        gpstiles_close(a);
+        CHECK(gpstiles_open(path, &p, &a, NULL) == GPSTILES_OK && a == b);
+        gpstiles_close(a);
+
+        /* The same file, but somebody has written to it, or only says so. */
+        const struct timespec then[2] = {{.tv_sec = 1000000000}, {.tv_sec = 1000000000}};
+        CHECK(utimensat(AT_FDCWD, path, then, 0) == 0 && gpstiles_open(path, &p, &a, NULL) == GPSTILES_OK && a != b);
+        CHECK(points_of(a) == points_of(b));
+        gpstiles_close(a);
+        gpstiles_close(b);
+    }
+    end_world(&w);
+}
+
+/* Without its last field, which takes time, the struct of gpstiles_get_info() is the same. */
+static void lib_describes_a_file_quickly(void)
+{
+    struct world w;
+    CHECK(make_world(&w) == 0);
+    const char *const path[] = {w.one, w.plain, w.rolled};
+    for (int i = 0; i < 3; i++) {
+        gpstiles_dataset *ds;
+        gpstiles_info all = {.struct_size = sizeof all}, some = {.struct_size = offsetof(gpstiles_info, fingerprint)};
+        memset(some.fingerprint, '?', sizeof some.fingerprint);
+        CHECK(gpstiles_open(path[i], NULL, &ds, NULL) == GPSTILES_OK);
+        CHECK(gpstiles_get_info(ds, &all, NULL) == GPSTILES_OK && gpstiles_get_info(ds, &some, NULL) == GPSTILES_OK);
+        CHECK(some.struct_size == offsetof(gpstiles_info, fingerprint) && all.struct_size == sizeof all && strlen(all.fingerprint) == 32u);
+        for (size_t k = 0u; k < sizeof some.fingerprint; k++)
+            CHECK(some.fingerprint[k] == '?');
+        some.struct_size = all.struct_size;
+        CHECK(memcmp(&all, &some, offsetof(gpstiles_info, fingerprint)) == 0 && all.points == N);
         gpstiles_close(ds);
     }
     end_world(&w);
@@ -656,6 +771,22 @@ static int patch_file(const char *path, off_t at, unsigned char with)
     return ok ? 0 : -1;
 }
 
+/* A place in a file's time index that isn't checked when the file is opened, as the index's own directory at its end is; or -1. */
+static off_t time_spot(const char *path)
+{
+    struct stat st;
+    for (off_t at = stat(path, &st) == 0 ? st.st_size - 5000 : 0; at > 4096; at -= 4096) {
+        gpstiles_dataset *ds;
+        if (patch_file(path, at, 0x10u) != 0)
+            break;
+        const int rc = gpstiles_open(path, NULL, &ds, NULL);
+        gpstiles_close(ds);
+        if (patch_file(path, at, 0x10u) != 0 || rc == GPSTILES_OK)
+            return rc == GPSTILES_OK ? at : -1;
+    }
+    return -1;
+}
+
 /* Sets a bit in a header field of a .gpt2 or .gpsm and makes its checksum right again. */
 static int patch_header(const char *path, size_t at, unsigned char with)
 {
@@ -721,18 +852,10 @@ static void lib_says_what_is_wrong_with_a_file(void)
     gpstiles_close(ds);
 
     /* A wrong bit among the points or the times: the questions that need the block say so, others still have answers. */
-    struct stat st;
-    CHECK(stat(w.one, &st) == 0);
-    off_t spots[] = {700, st.st_size - 5000};
+    const off_t spots[] = {700, time_spot(w.one)};
     for (int i = 0; i < 2; i++) {
         uint64_t n = 42u;
-        ds = NULL;
-        for (; ds == NULL; spots[i] -= 4096) { /* the index's own directory, at the end, is checked on opening */
-            CHECK(patch_file(w.one, spots[i], 0x10u) == 0);
-            if (gpstiles_open(w.one, NULL, &ds, NULL) == GPSTILES_OK)
-                break;
-            CHECK(i == 1 && ds == NULL && patch_file(w.one, spots[i], 0x10u) == 0);
-        }
+        CHECK(patch_file(w.one, spots[i], 0x10u) == 0 && gpstiles_open(w.one, NULL, &ds, NULL) == GPSTILES_OK);
         const gpstiles_where early = {.struct_size = sizeof early, .use = GPSTILES_WHERE_TIME, .t0 = 0, .t1 = BEGIN + PART};
         REFUSED(GPSTILES_ERR_CORRUPT, "damaged", &n, gpstiles_verify(ds, err));
         CHECK(gpstiles_count(ds, NULL, &n, NULL) == GPSTILES_OK && n == N);
@@ -1094,7 +1217,471 @@ static void lib_ends_scans_as_promised(void)
     end_world(&w);
 }
 
+/* ---- Arrow ---- */
+
+/* How big a piece of memory from malloc() is. */
+static size_t memory_of(void *p)
+{
+#ifdef __APPLE__
+    return malloc_size(p);
+#else
+    return malloc_usable_size(p);
+#endif
+}
+
+static const struct {
+    const char *name, *format;
+} arrow_column[7] = {{"lon", "g"}, {"lat", "g"}, {"time", "tss:UTC"}, {"x", "I"}, {"y", "I"}, {"row", "L"}, {"geometry", "+s"}};
+
+/* Whether Arrow's metadata are the pairs of texts given, up to a NULL. */
+static int metadata_are(const char *m, const char *const *texts)
+{
+    int32_t n, len;
+    if (m == NULL)
+        return texts[0] == NULL;
+    memcpy(&n, m, sizeof n);
+    m += sizeof n;
+    for (int32_t i = 0; i < 2 * n; i++) {
+        memcpy(&len, m, sizeof len);
+        if (texts[i] == NULL || (size_t)len != strlen(texts[i]) || memcmp(m + sizeof len, texts[i], (size_t)len) != 0)
+            return 0;
+        m += (int32_t)sizeof len + len;
+    }
+    return texts[2 * n] == NULL;
+}
+
+static int schema_is_right(const struct ArrowSchema *a, uint32_t columns, const char *step)
+{
+    const char *const none[] = {NULL}, *const time[] = {"gpstiles:time_step", step, NULL};
+    static const char *const point[] = {"ARROW:extension:name", "geoarrow.point", "ARROW:extension:metadata",
+                                      "{\"crs\":\"OGC:CRS84\",\"crs_type\":\"authority_code\"}", NULL};
+    int64_t n = 0;
+    int ok = strcmp(a->format, "+s") == 0 && a->name[0] == '\0' && a->metadata == NULL && a->flags == 0 && a->dictionary == NULL;
+    for (uint32_t c = 0u; ok && c < 7u; c++) {
+        if ((columns >> c & 1u) == 0u)
+            continue;
+        ok = n < a->n_children;
+        const struct ArrowSchema *f = ok ? a->children[n++] : a;
+        ok = ok && strcmp(f->name, arrow_column[c].name) == 0 && strcmp(f->format, arrow_column[c].format) == 0 && f->flags == 0 &&
+             f->dictionary == NULL && f->release != NULL && metadata_are(f->metadata, c == 2u ? time : c == 6u ? point : none) &&
+             f->n_children == (c == 6u ? 2 : 0);
+        for (int k = 0; ok && k < f->n_children; k++)
+            ok = strcmp(f->children[k]->name, k == 0 ? "x" : "y") == 0 && strcmp(f->children[k]->format, "g") == 0 &&
+                 f->children[k]->flags == 0 && f->children[k]->n_children == 0 && f->children[k]->metadata == NULL;
+    }
+    return ok && n == a->n_children;
+}
+
+/* The values of a column without children, or NULL if its description is wrong. */
+static const void *arrow_values(const struct ArrowArray *a, int64_t rows)
+{
+    const int ok = a->length == rows && a->null_count == 0 && a->offset == 0 && a->n_buffers == 2 && a->n_children == 0 &&
+                   a->dictionary == NULL && a->buffers[0] == NULL && (uintptr_t)a->buffers[1] % 64u == 0u;
+    return ok ? a->buffers[1] : NULL;
+}
+
+/* Whether a batch has `rows` rows, which are those of the world from `first` on. */
+static int batch_is_right(const struct ArrowArray *a, uint32_t columns, const struct world *w, uint32_t first, int64_t rows)
+{
+    const void *v[8] = {NULL};
+    int64_t n = 0;
+    int ok = a->length == rows && a->null_count == 0 && a->offset == 0 && a->n_buffers == 1 && a->buffers[0] == NULL;
+    for (uint32_t c = 0u; ok && c < 7u; c++) {
+        if ((columns >> c & 1u) == 0u)
+            continue;
+        const struct ArrowArray *f = a->children[n++];
+        if (c < 6u) {
+            ok = (v[c] = arrow_values(f, rows)) != NULL;
+        } else {
+            ok = f->length == rows && f->null_count == 0 && f->offset == 0 && f->n_buffers == 1 && f->buffers[0] == NULL &&
+                 f->n_children == 2 && (v[6] = arrow_values(f->children[0], rows)) != NULL &&
+                 (v[7] = arrow_values(f->children[1], rows)) != NULL;
+        }
+    }
+    for (int64_t i = 0; ok && i < rows; i++) {
+        const struct row *r = &w->row[first + i];
+        for (int c = 0; ok && c < 8; c++) {
+            ok = v[c] == NULL || (c == 0 || c == 6   ? ((const double *)v[c])[i] == middle_lon(r->x)
+                                  : c == 1 || c == 7 ? ((const double *)v[c])[i] == middle_lat(r->y)
+                                  : c == 2           ? ((const int64_t *)v[c])[i] == r->t
+                                  : c == 3           ? ((const uint32_t *)v[c])[i] == r->x
+                                  : c == 4           ? ((const uint32_t *)v[c])[i] == r->y
+                                                     : ((const uint64_t *)v[c])[i] == (uint64_t)(first + i));
+        }
+    }
+    return ok && n == a->n_children;
+}
+
+static void lib_streams_rows_to_arrow(void)
+{
+    struct world w;
+    CHECK(make_world(&w) == 0);
+    sort_rows(&w, 1);
+    gpstiles_dataset *ds, *plain;
+    gpstiles_error e;
+    gpstiles_scan *a = NULL, *b = NULL;
+    struct ArrowArrayStream s, t;
+    struct ArrowSchema schema;
+    struct ArrowArray batch, kept[40];
+    CHECK(gpstiles_open(w.many, NULL, &ds, NULL) == GPSTILES_OK && gpstiles_open(w.plain, NULL, &plain, NULL) == GPSTILES_OK);
+
+    /* Every choice of columns, with batches of several lengths. */
+    for (uint32_t columns = 1u; columns < 128u; columns++) {
+        const uint32_t read = (columns >> 6u & 1u) != 0u ? columns | 3u : columns; /* a point's coordinates are lon and lat */
+        size_t row_bytes = 0u;
+        for (uint32_t c = 0u; c < 6u; c++)
+            row_bytes += (read >> c & 1u) == 0u ? 0u : c == 3u || c == 4u ? 4u : 8u;
+        static const uint32_t sizes[] = {0u, 1u << 24, 30000u, 29999u, 15000u, 9973u, 1000u, 40000u};
+        const uint32_t size = sizes[columns % 8u], full = size == 0u ? 65536u : size;
+        CHECK(gpstiles_scan_open(ds, NULL, &a, NULL, NULL) == GPSTILES_OK);
+        CHECK(gpstiles_scan_to_arrow(a, columns, size, &s, NULL) == GPSTILES_OK && s.get_last_error(&s) == NULL);
+        CHECK(s.get_schema(&s, &schema) == 0 && schema_is_right(&schema, columns, "60"));
+        schema.release(&schema);
+        CHECK(schema.release == NULL);
+        uint32_t n = 0u;
+        for (; s.get_next(&s, &batch) == 0 && batch.release != NULL; n += (uint32_t)batch.length) {
+            const uint32_t left = N - n;
+            CHECK(batch_is_right(&batch, columns, &w, n, left < full ? left : full));
+            CHECK(memory_of(batch.private_data) < (size_t)batch.length * row_bytes + 20000u); /* a page of 16 KiB, and the structs */
+            batch.release(&batch);
+            CHECK(batch.release == NULL);
+        }
+        CHECK(n == N && s.get_next(&s, &batch) == 0 && batch.release == NULL && s.get_last_error(&s) == NULL);
+        s.release(&s);
+        CHECK(s.release == NULL);
+    }
+
+    /* Two streams of one scan. Batches, a schema and single columns outlive the streams, the dataset and each other. */
+    CHECK(gpstiles_scan_open(ds, NULL, &a, NULL, NULL) == GPSTILES_OK && gpstiles_scan_fork(a, &b, NULL) == GPSTILES_OK);
+    CHECK(gpstiles_scan_to_arrow(a, 127u, 1000u, &s, NULL) == GPSTILES_OK);
+    CHECK(gpstiles_scan_to_arrow(b, GPSTILES_COLUMN_ROW, 777u, &t, NULL) == GPSTILES_OK);
+    unsigned char *seen = calloc(N, 1u);
+    CHECK(seen != NULL && s.get_schema(&s, &schema) == 0);
+    uint32_t n = 0u, more = 2u;
+    for (uint32_t i = 0u; more > 0u; i++) {
+        struct ArrowArrayStream *from = i % 3u == 0u ? &t : &s;
+        CHECK(n < 40u && from->get_next(from, &kept[n]) == 0);
+        if (kept[n].release == NULL) {
+            more--;
+            from = from == &s ? &t : &s; /* the other one to its end */
+            for (; n < 40u && from->get_next(from, &kept[n]) == 0 && kept[n].release != NULL; n++) {
+            }
+            more--;
+        } else {
+            n++;
+        }
+    }
+    s.release(&s);
+    t.release(&t);
+    gpstiles_close(ds);
+    CHECK(schema_is_right(&schema, 127u, "60"));
+    struct ArrowSchema field = *schema.children[2]; /* taken out, as the specification says */
+    schema.children[2]->release = NULL;
+    schema.release(&schema);
+    CHECK(strcmp(field.name, "time") == 0);
+    field.release(&field);
+    uint64_t next[2] = {0u}; /* no stream gives a row before this one */
+    for (uint32_t i = 0u; i < n; i++) {
+        const int64_t rows = kept[i].length;
+        const int which = kept[i].n_children == 1;
+        struct ArrowArray *numbers = kept[i].children[which ? 0 : 5], mine = *numbers;
+        numbers->release = NULL;
+        kept[i].release(&kept[i]);
+        const uint64_t *row = arrow_values(&mine, rows);
+        for (int64_t k = 0; row != NULL && k < rows; k++) {
+            CHECK(row[k] < N && !seen[row[k]] && row[k] >= next[which]);
+            seen[row[k]] = 1u;
+            next[which] = row[k] + 1u;
+        }
+        CHECK(row != NULL);
+        mine.release(&mine);
+    }
+    CHECK(memchr(seen, 0, N) == NULL);
+    free(seen);
+
+    /* Given up in the middle: nobody else can give the rows that are missing, so the other stream mustn't end as if all was well.
+     * At a stream's end nothing is missing. */
+    for (int all = 0; all < 2; all++) {
+        CHECK(gpstiles_scan_open(plain, NULL, &a, NULL, NULL) == GPSTILES_OK && gpstiles_scan_fork(a, &b, NULL) == GPSTILES_OK);
+        CHECK(gpstiles_scan_to_arrow(a, 1u, all ? 1u << 24 : 1000u, &s, NULL) == GPSTILES_OK);
+        CHECK(gpstiles_scan_to_arrow(b, 1u, 1000u, &t, NULL) == GPSTILES_OK);
+        CHECK(s.get_next(&s, &batch) == 0 && batch.length == (all ? N : 1000));
+        batch.release(&batch);
+        s.release(&s);
+        const int rc = t.get_next(&t, &batch);
+        CHECK(batch.release == NULL && (all ? rc == 0 : rc == ECANCELED && strstr(t.get_last_error(&t), "cancelled") != NULL));
+        t.release(&t);
+    }
+
+    /* Cancelled by another handle. Then wrong calls: the handle stays the caller's. */
+    CHECK(gpstiles_scan_open(plain, NULL, &a, NULL, NULL) == GPSTILES_OK && gpstiles_scan_fork(a, &b, NULL) == GPSTILES_OK);
+    static const struct {
+        uint32_t columns, rows;
+        int code;
+        const char *says;
+    } wrong[] = {{0u, 0u, GPSTILES_ERR_ARGUMENT, "no columns"},
+                 {128u, 0u, GPSTILES_ERR_UNSUPPORTED, "columns"},
+                 {1u, (1u << 24) + 1u, GPSTILES_ERR_ARGUMENT, "rows_per_batch"},
+                 {5u, 0u, GPSTILES_ERR_NO_TIME, "times"}};
+    for (size_t i = 0u; i < sizeof wrong / sizeof wrong[0]; i++) {
+        s.release = (void (*)(struct ArrowArrayStream *))abort_stream;
+        CHECK(gpstiles_scan_to_arrow(a, wrong[i].columns, wrong[i].rows, &s, &e) == wrong[i].code && e.code == wrong[i].code &&
+              strstr(e.message, wrong[i].says) != NULL && s.release == NULL);
+    }
+    CHECK(gpstiles_scan_to_arrow(NULL, 1u, 0u, &s, &e) == GPSTILES_ERR_ARGUMENT && strcmp(e.message, "no scan") == 0);
+    CHECK(gpstiles_scan_to_arrow(a, 1u, 0u, NULL, &e) == GPSTILES_ERR_ARGUMENT && strcmp(e.message, "out is NULL") == 0);
+    CHECK(gpstiles_scan_to_arrow(a, 3u, 100u, &s, NULL) == GPSTILES_OK && s.get_next(&s, &batch) == 0 && batch.length == 100);
+    batch.release(&batch);
+    gpstiles_scan_cancel(b);
+    for (int i = 0; i < 2; i++) {
+        batch.release = (void (*)(struct ArrowArray *))abort_stream;
+        CHECK(s.get_next(&s, &batch) == ECANCELED && batch.release == NULL && strstr(s.get_last_error(&s), "cancelled") != NULL);
+    }
+    s.release(&s);
+    gpstiles_scan_close(b);
+    gpstiles_close(plain);
+    end_world(&w);
+}
+
+/* A part of a batch that somebody else releases, in a thread of its own. */
+struct handed {
+    struct ArrowArray part;
+    const double *lon; /* what it must be equal to */
+    pthread_t thread;
+    int right;
+};
+
+static void *read_and_release(void *arg)
+{
+    struct handed *h = arg;
+    const double *x = h->part.buffers[1];
+    h->right = 1;
+    for (int64_t i = 0; i < h->part.length; i++)
+        h->right &= x[i] == h->lon[i];
+    h->part.release(&h->part);
+    return NULL;
+}
+
+/* What the specification allows a program to do with the structs: move them, take columns out of batches and coordinates out of
+ * points, and release each part whenever and in whatever thread it likes. */
+static void lib_leaves_arrow_batches_to_others(void)
+{
+    struct world w;
+    CHECK(make_world(&w) == 0);
+    sort_rows(&w, 1);
+    gpstiles_dataset *ds;
+    gpstiles_scan *scan;
+    CHECK(gpstiles_open(w.many, NULL, &ds, NULL) == GPSTILES_OK);
+
+    /* The points of a box in a time window, in order from batch to batch. */
+    for (int round = 0; round < 12; round++) {
+        struct question q;
+        uint64_t most;
+        ask(&q, &w, round % 3 == 0 ? GPSTILES_WHERE_TIME : round % 3 == 1 ? GPSTILES_WHERE_BBOX | GPSTILES_WHERE_TIME
+                                                                          : GPSTILES_WHERE_POLYGON);
+        struct ArrowArrayStream s;
+        CHECK(gpstiles_scan_open(ds, &q.where, &scan, &most, NULL) == GPSTILES_OK);
+        CHECK(gpstiles_scan_to_arrow(scan, GPSTILES_COLUMN_LON | GPSTILES_COLUMN_X | GPSTILES_COLUMN_ROW, 700u, &s, NULL) == 0);
+        struct ArrowArray a;
+        uint32_t at = 0u; /* the next row of the world that hasn't been looked at */
+        int more = 1;
+        while (s.get_next(&s, &a) == 0 && a.release != NULL) {
+            const double *lon = arrow_values(a.children[0], a.length);
+            const uint32_t *x = arrow_values(a.children[1], a.length);
+            const uint64_t *row = arrow_values(a.children[2], a.length);
+            CHECK(more && lon != NULL && x != NULL && row != NULL && a.length <= 700);
+            more = a.length == 700; /* only the last batch is shorter */
+            for (int64_t i = 0; i < a.length; i++, at++) {
+                for (; at < N && !wanted(&q, &w.row[at]); at++) {
+                }
+                CHECK(at < N && row[i] == at && x[i] == w.row[at].x && lon[i] == middle_lon(x[i]));
+            }
+            a.release(&a);
+        }
+        for (; at < N && !wanted(&q, &w.row[at]); at++) {
+        }
+        CHECK(at == N && s.get_last_error(&s) == NULL);
+        s.release(&s);
+    }
+
+    /* Everything is moved, and where it was is written over. Two schemas of one stream know nothing of each other. */
+    struct ArrowArrayStream old, s;
+    struct ArrowSchema first, schema[2];
+    CHECK(gpstiles_scan_open(ds, NULL, &scan, NULL, NULL) == GPSTILES_OK && gpstiles_scan_to_arrow(scan, 127u, N, &old, NULL) == 0);
+    s = old;
+    memset(&old, 0xA5, sizeof old);
+    CHECK(s.get_schema(&s, &first) == 0 && s.get_schema(&s, &schema[1]) == 0);
+    schema[0] = first;
+    memset(&first, 0xA5, sizeof first);
+    CHECK(schema_is_right(&schema[0], 127u, "60"));
+    schema[0].release(&schema[0]);
+    CHECK(schema_is_right(&schema[1], 127u, "60"));
+    struct ArrowArray moved, a;
+    CHECK(s.get_next(&s, &moved) == 0);
+    a = moved;
+    memset(&moved, 0xA5, sizeof moved);
+    s.release(&s);
+    gpstiles_close(ds);
+    CHECK(batch_is_right(&a, 127u, &w, 0u, N));
+
+    /* lon, and x of the points, are taken out. Then three threads release at once: those two, and the batch with the rest. */
+    double *lon = malloc(N * sizeof *lon);
+    CHECK(lon != NULL);
+    for (uint32_t i = 0u; i < N; i++)
+        lon[i] = middle_lon(w.row[i].x);
+    struct handed h[2] = {{.part = *a.children[0], .lon = lon}, {.part = *a.children[6]->children[0], .lon = lon}};
+    a.children[0]->release = NULL;
+    a.children[6]->children[0]->release = NULL;
+    struct ArrowSchema x = *schema[1].children[6]->children[0]; /* the same with the schema */
+    schema[1].children[6]->children[0]->release = NULL;
+    int started[2], joined = 0;
+    for (int i = 0; i < 2; i++)
+        started[i] = pthread_create(&h[i].thread, NULL, read_and_release, &h[i]) == 0;
+    a.release(&a);
+    schema[1].release(&schema[1]);
+    for (int i = 0; i < 2; i++) /* first of all: they use what is this function's */
+        joined += started[i] && pthread_join(h[i].thread, NULL) == 0;
+    CHECK(joined == 2 && h[0].right && h[1].right && h[0].part.release == NULL && h[1].part.release == NULL);
+    CHECK(a.release == NULL && schema[1].release == NULL && strcmp(x.name, "x") == 0 && strcmp(x.format, "g") == 0);
+    x.release(&x);
+    free(lon);
+
+    /* Another file, another time step. */
+    char path[128];
+    snprintf(path, sizeof path, "%s/hours.gpt2", w.dir);
+    const struct pt_rec two[] = {{5u, BEGIN}, {7u, BEGIN + 86400}};
+    CHECK(build_epoch_gpt2_file(path, two, 2u, 0, 0, 3600u, 0, 0, 4096u) == 0 && gpstiles_open(path, NULL, &ds, NULL) == GPSTILES_OK);
+    CHECK(gpstiles_scan_open(ds, NULL, &scan, NULL, NULL) == GPSTILES_OK && gpstiles_scan_to_arrow(scan, 127u, 0u, &s, NULL) == 0);
+    CHECK(s.get_schema(&s, &first) == 0 && schema_is_right(&first, 127u, "3600") && s.get_next(&s, &a) == 0 && a.length == 2);
+    const int64_t *t = a.children[2]->buffers[1];
+    CHECK(t[1] - t[0] == 86400 && t[0] <= BEGIN && t[0] > BEGIN - 3600);
+    first.release(&first);
+    a.release(&a);
+    s.release(&s);
+    gpstiles_close(ds);
+    end_world(&w);
+}
+
+/* Only the columns that somebody wants are read: a file with a damaged block of places still gives all numbers and times. */
+static void lib_reads_only_the_columns_asked_for(void)
+{
+    struct world w;
+    CHECK(make_world(&w) == 0);
+    sort_rows(&w, 0);
+    gpstiles_dataset *ds;
+    CHECK(patch_file(w.one, 700, 0x10u) == 0 && gpstiles_open(w.one, NULL, &ds, NULL) == GPSTILES_OK);
+    for (uint32_t c = 0u; c < 7u; c++) {
+        const int places = c != 2u && c != 5u; /* all but time and row */
+        gpstiles_scan *scan;
+        struct ArrowArrayStream s;
+        struct ArrowArray a;
+        CHECK(gpstiles_scan_open(ds, NULL, &scan, NULL, NULL) == GPSTILES_OK && gpstiles_scan_to_arrow(scan, 1u << c, N, &s, NULL) == 0);
+        const int rc = s.get_next(&s, &a);
+        CHECK(places ? rc == EIO && a.release == NULL && strstr(s.get_last_error(&s), "damaged") != NULL
+                     : rc == 0 && batch_is_right(&a, 1u << c, &w, 0u, N));
+        CHECK(!places || (s.get_next(&s, &a) == EIO && a.release == NULL));
+        if (a.release != NULL)
+            a.release(&a);
+        s.release(&s);
+    }
+    gpstiles_close(ds);
+
+    /* The same with a damaged block of the time index: only who wants times gets an error. */
+    CHECK(patch_file(w.one, 700, 0x10u) == 0 && patch_file(w.one, time_spot(w.one), 0x10u) == 0);
+    CHECK(gpstiles_open(w.one, NULL, &ds, NULL) == GPSTILES_OK);
+    for (uint32_t columns = 1u; columns < 128u; columns++) {
+        const int times = (columns >> 2u & 1u) != 0u;
+        gpstiles_scan *scan;
+        struct ArrowArrayStream s;
+        struct ArrowArray a;
+        CHECK(gpstiles_scan_open(ds, NULL, &scan, NULL, NULL) == GPSTILES_OK && gpstiles_scan_to_arrow(scan, columns, N, &s, NULL) == 0);
+        const int rc = s.get_next(&s, &a);
+        CHECK(times ? rc == EIO && a.release == NULL : rc == 0 && batch_is_right(&a, columns, &w, 0u, N));
+        if (a.release != NULL)
+            a.release(&a);
+        s.release(&s);
+    }
+    gpstiles_close(ds);
+    end_world(&w);
+}
+
 /* ---- Threads ---- */
+
+/* Threads that read one scan, each through an Arrow stream of its own. */
+struct streamer {
+    struct ArrowArrayStream in;
+    uint32_t columns;
+    const struct world *w;
+    _Atomic uint32_t *seen; /* how often each row came */
+    pthread_t thread;
+    int right;
+};
+
+static void *stream_main(void *arg)
+{
+    struct streamer *m = arg;
+    struct ArrowArray a;
+    uint64_t next = 0u;
+    int rc;
+    m->right = 1;
+    while ((rc = m->in.get_next(&m->in, &a)) == 0 && a.release != NULL) {
+        const void *v[6] = {NULL};
+        int64_t n = 0;
+        for (uint32_t c = 0u; c < 6u; c++)
+            v[c] = (m->columns >> c & 1u) != 0u ? arrow_values(a.children[n++], a.length) : NULL;
+        const uint64_t *row = v[5];
+        for (int64_t i = 0; i < a.length && m->right; i++) {
+            const struct row *want = &m->w->row[row[i] < N ? row[i] : 0u];
+            m->right = row[i] >= next && row[i] < N && (v[0] == NULL || ((const double *)v[0])[i] == middle_lon(want->x)) &&
+                       (v[1] == NULL || ((const double *)v[1])[i] == middle_lat(want->y)) &&
+                       (v[2] == NULL || ((const int64_t *)v[2])[i] == want->t) &&
+                       (v[3] == NULL || ((const uint32_t *)v[3])[i] == want->x) &&
+                       (v[4] == NULL || ((const uint32_t *)v[4])[i] == want->y);
+            next = row[i] + 1u;
+            if (m->right)
+                atomic_fetch_add(&m->seen[row[i]], 1u);
+        }
+        a.release(&a);
+    }
+    m->right &= rc == 0;
+    return NULL;
+}
+
+static void lib_streams_to_many_threads(void)
+{
+    enum { STREAMS = 4 };
+    struct world w;
+    CHECK(make_world(&w) == 0);
+    sort_rows(&w, 1);
+    gpstiles_dataset *ds;
+    CHECK(gpstiles_open(w.many, NULL, &ds, NULL) == GPSTILES_OK);
+    _Atomic uint32_t *seen = calloc(N, sizeof *seen);
+    CHECK(seen != NULL);
+    for (int round = 0; round < 40; round++) {
+        struct streamer m[STREAMS];
+        gpstiles_scan *scan[STREAMS] = {NULL};
+        int ok = gpstiles_scan_open(ds, NULL, &scan[0], NULL, NULL) == GPSTILES_OK, started = 0;
+        for (int i = 1; ok && i < STREAMS; i++)
+            ok = gpstiles_scan_fork(scan[0], &scan[i], NULL) == GPSTILES_OK;
+        for (int i = 0; ok && i < STREAMS; i++) {
+            m[i] = (struct streamer){.columns = i == 0 ? 63u : 32u | (uint32_t)below(32u), .w = &w, .seen = seen};
+            /* Often much more than a stream gets: then its rows are moved to a smaller batch. */
+            ok = gpstiles_scan_to_arrow(scan[i], m[i].columns, round % 2 == 0 ? 1u << 24 : 1u + (uint32_t)below(9000u), &m[i].in, NULL) == 0;
+        }
+        for (int i = 0; ok && i < STREAMS; i++, started++)
+            ok = pthread_create(&m[i].thread, NULL, stream_main, &m[i]) == 0;
+        for (int i = 0; i < started; i++)
+            ok &= pthread_join(m[i].thread, NULL) == 0 && m[i].right;
+        CHECK(ok);
+        for (int i = 0; i < STREAMS; i++)
+            m[i].in.release(&m[i].in);
+        for (uint32_t i = 0u; i < N; i++)
+            CHECK_EQ_U64((uint64_t)round + 1u, atomic_load(&seen[i]));
+    }
+    free(seen);
+    gpstiles_close(ds);
+    end_world(&w);
+}
 
 #define THREADS 6
 
@@ -1292,12 +1879,30 @@ const struct check_case lib_cases[] = {
     {"lib_cuts_names_between_characters",
      "an error text that isn't UTF-8, over which Python stumbles, because a long file name was cut in the middle of a letter (step 43)",
      lib_cuts_names_between_characters},
+    {"lib_opens_only_what_is_new",
+     "a program that keeps files open still answering from the old file, or from another one, or losing the one it has (step 44)",
+     lib_opens_only_what_is_new},
+    {"lib_describes_a_file_quickly",
+     "a program that does without the fingerprint getting other numbers, or its own memory written over (step 44)",
+     lib_describes_a_file_quickly},
     {"lib_ranks_like_duckdb",
      "the 0.55 quantile of 100 points being the 56th, because a double holds a little more than 0.55, or the 90 % quantile of ten points the tenth (step 43)",
      lib_ranks_like_duckdb},
     {"lib_ends_scans_as_promised",
      "rows missing without a word after a handle was closed or cancelled, or the files closed under a scan (step 43)",
      lib_ends_scans_as_promised},
+    {"lib_streams_rows_to_arrow",
+     "Arrow programs getting wrong values or types, columns under wrong names, a crash when a column outlives its batch or the stream, or a part of the rows for all (step 44)",
+     lib_streams_rows_to_arrow},
+    {"lib_leaves_arrow_batches_to_others",
+     "a crash, a leak or wrong values when a program moves Arrow's structs, takes columns out or releases parts in several threads, a time step that is always 60, or rows of a window out of order (step 44)",
+     lib_leaves_arrow_batches_to_others},
+    {"lib_reads_only_the_columns_asked_for",
+     "places read, and errors given, for programs that only want row numbers or times, or times for those that only want places (step 44)",
+     lib_reads_only_the_columns_asked_for},
+    {"lib_streams_to_many_threads",
+     "threads with Arrow streams of one scan getting rows twice, out of order, or in the wrong columns after they were moved to a smaller batch (step 44)",
+     lib_streams_to_many_threads},
     {"lib_serves_many_threads",
      "threads that share a dataset, a cache or a scan getting each other's answers, or rows twice (step 43)",
      lib_serves_many_threads},

@@ -31,29 +31,32 @@ if [ -d "$parent_site" ] && [ "$parent_site" != "$venv_site" ]; then
     printf '%s\n' "$parent_site" > "$venv_site/zz_parent_site.pth"
 fi
 
-# Ensure hatchling, build, and pytest are available inside the isolated temp venv (never modifies repo!).
-if ! "$VPY" -c "import hatchling, build, pytest" >/dev/null 2>&1; then
-    "$VPY" -m pip install --quiet hatchling build pytest || fail "failed to install hatchling/build/pytest in temp venv"
+# Ensure what builds and tests the wheel is available inside the isolated temp venv (never modifies repo!).
+if ! "$VPY" -c "import hatchling, build, pytest, pandas, polars, geopandas" >/dev/null 2>&1; then
+    "$VPY" -m pip install --quiet hatchling build pytest pandas polars geopandas || fail "failed to install hatchling/build/pytest/pandas/polars/geopandas in temp venv"
 fi
 
 # 2. Build native release tarball & package native wheel; verify exact binary SHA-256 identity & wheel tag!
 SOURCE_DATE_EPOCH=1700000000 bash "$ROOT/tools/release.sh" --package-only test "$work/rel-native" >/dev/null ||
     fail "native release build failed"
 pkg=$(ls "$work/rel-native"/gpstiles-test-*.tar.gz)
+libpkg=$(ls "$work/rel-native"/libgpstiles-test-*.tar.gz)
 bash "$ROOT/tools/size-gate.sh" --candidate "$pkg" --max-bytes 524288 --min-arm64-gap 8192 --label "step34-native" >/dev/null ||
     fail "native size-gate failed"
 mkdir -p "$work/unpacked" "$work/wheels"
-tar -xzf "$pkg" -C "$work/unpacked"
+tar -xzf "$pkg" -C "$work/unpacked" && tar -xzf "$libpkg" -C "$work/unpacked"
 native_bin=$(find "$work/unpacked" -maxdepth 2 -name gpstiles -type f)
 [ -x "$native_bin" ] || fail "unpacked release binary missing"
+native_lib=$(find "$work/unpacked" -name 'libgpstiles.*1*' -type f)
+[ -f "$native_lib" ] || fail "unpacked release library missing"
 
-GPSTILES_BIN="$native_bin" "$VPY" -m build --wheel --no-isolation --outdir "$work/wheels" "$ROOT/python" >/dev/null ||
+GPSTILES_BIN="$native_bin" GPSTILES_LIB="$native_lib" "$VPY" -m build --wheel --no-isolation --outdir "$work/wheels" "$ROOT/python" >/dev/null ||
     fail "wheel build failed"
 whl=$(ls "$work/wheels"/gpstiles-*.whl)
 
-"$VPY" - "$native_bin" "$whl" <<'PY' || fail "wheel layout / SHA-256 verification failed"
+"$VPY" - "$native_bin" "$whl" "$native_lib" <<'PY' || fail "wheel layout / SHA-256 verification failed"
 import hashlib, pathlib, stat, sys, zipfile
-bin_p, whl_p = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+bin_p, whl_p, lib_p = map(pathlib.Path, sys.argv[1:4])
 assert "py3-none-" in whl_p.name and ("macosx_13_0_arm64" in whl_p.name or "manylinux_2_28_" in whl_p.name), whl_p.name
 bin_h = hashlib.sha256(bin_p.read_bytes()).hexdigest()
 with zipfile.ZipFile(whl_p) as zf:
@@ -61,6 +64,7 @@ with zipfile.ZipFile(whl_p) as zf:
     mode = (info.external_attr >> 16) & 0o777
     assert mode & stat.S_IXUSR, f"bundled binary missing +x mode: {oct(mode)}"
     whl_h = hashlib.sha256(zf.read(info)).hexdigest()
+    assert zf.read(f"gpstiles/_bin/{lib_p.name}") == lib_p.read_bytes(), "the wheel's library isn't the release's"
     lic_names = [n for n in zf.namelist() if n.endswith("/licenses/LICENSE")]
     leaf_names = [n for n in zf.namelist() if n.endswith("/licenses/LEAFLET-LICENSE")]
     assert lic_names and b"MIT License" in zf.read(lic_names[0]), f"MIT LICENSE missing from wheel: {zf.namelist()}"
@@ -381,19 +385,22 @@ elif command -v docker > /dev/null 2>&1 && docker info > /dev/null 2>&1; then
                 cd /tmp/repo
                 RELEASE_MAX_GLIBC=2.28 SOURCE_DATE_EPOCH=1700000000 bash tools/release.sh --package-only test /tmp/rel >/dev/null
                 pkg=\$(ls /tmp/rel/gpstiles-test-*.tar.gz)
+                tar -xzf /tmp/rel/libgpstiles-test-*.tar.gz -C /tmp/unp
+                lib=\$(realpath \"\$(find /tmp/unp -name libgpstiles.so.1)\")
                 GITHUB_STEP_SUMMARY='' bash tools/size-gate.sh --candidate \"\$pkg\" --max-bytes 524288 --min-arm64-gap 8192 --label \"step34-$arch\" >/dev/null
                 tar -xzf \"\$pkg\" -C /tmp/unp
                 bin=\$(realpath \"\$(find /tmp/unp -maxdepth 2 -name gpstiles -type f)\")
                 /opt/python/cp312-cp312/bin/python -m pip install --quiet hatchling==1.27.0 build==1.2.2.post1
-                GPSTILES_BIN=\"\$bin\" GPSTILES_PLAT=\"$plat\" /opt/python/cp312-cp312/bin/python -m build --wheel --no-isolation --outdir /out python >/dev/null
+                GPSTILES_BIN=\"\$bin\" GPSTILES_LIB=\"\$lib\" GPSTILES_PLAT=\"$plat\" /opt/python/cp312-cp312/bin/python -m build --wheel --no-isolation --outdir /out python >/dev/null
                 whl=\$(ls /out/gpstiles-*-py3-none-$plat.whl)
-                /opt/python/cp312-cp312/bin/python - \"\$bin\" \"\$whl\" <<'PY'
+                /opt/python/cp312-cp312/bin/python - \"\$bin\" \"\$whl\" \"\$lib\" <<'PY'
 import hashlib, pathlib, stat, sys, zipfile
 bh = hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest()
 with zipfile.ZipFile(sys.argv[2]) as zf:
     info = zf.getinfo('gpstiles/_bin/gpstiles')
     assert ((info.external_attr >> 16) & stat.S_IXUSR) != 0
     assert hashlib.sha256(zf.read(info)).hexdigest() == bh
+    assert zf.read('gpstiles/_bin/libgpstiles.so.1') == pathlib.Path(sys.argv[3]).read_bytes()
     assert any(n.endswith('/licenses/LICENSE') for n in zf.namelist())
     assert any(n.endswith('/licenses/LEAFLET-LICENSE') for n in zf.namelist())
 PY
@@ -405,6 +412,7 @@ ds = gt.from_numpy([-74.0, 2.35], [40.7, 48.85])
 assert \"checksums=verified\" in ds.verify()
 srv = ds.serve()
 assert srv.count((-180,-85,180,85)) == 2
+assert ds.count((-180,-85,180,85)) == 2  # by the library, in this process
 assert srv.counts_tile(0,0,0).points == 2
 srv.stop()
 # Also prove Linux PR_SET_PDEATHSIG kills gpstiles serve immediately on abrupt parent SIGKILL!

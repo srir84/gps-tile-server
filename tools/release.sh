@@ -4,10 +4,12 @@
 #   tools/release.sh test                      package + smoke test in build/release-test/, no tag
 #   tools/release.sh --package-only VER [DIR]  build + verify + pack + smoke test for VER into DIR, no tag/dist write
 #   tools/release.sh VERSION                   dist/gpstiles-VERSION-<os>-<arch>.tar.gz + .sha256 + local tag vVERSION
+# Each time also libgpstiles-VERSION-<os>-<arch>.tar.gz + .sha256: the C library and the DuckDB extension (tools/release-lib.sh).
 # Supports macOS (arm64) and Linux (x86_64, arm64). Enforces stripped binary <= 512 KiB, exact zlib-only
 # runtime dependencies, zero sanitizer/fault/fuzz symbols, deterministic USTAR tar.gz archives, and a
 # full unpacked smoke test (v1 + timed v2 .gpt2, verify, /histogram, ?v= immutable + 304, /metrics, export).
 set -u
+umask 022 # the packages' bytes don't depend on the builder's
 ORIG_PWD=$(pwd -P)
 cd "$(dirname "$0")/.." || exit 1
 ROOT=$(pwd -P)
@@ -65,6 +67,14 @@ case "$arch_raw" in
     *)             die "unsupported architecture: $arch_raw" ;;
 esac
 
+# Yes or no. When git can't say, that is not a no.
+tag_exists() {
+    git rev-parse -q --verify "refs/tags/v$version" > /dev/null
+    local rc=$?
+    [ "$rc" -le 1 ] || die "git can't say whether there is a tag v$version"
+    return "$rc"
+}
+
 commit=""
 source_epoch="${SOURCE_DATE_EPOCH:-}"
 if [ "$version" != test ]; then
@@ -76,19 +86,20 @@ if [ "$version" != test ]; then
     commit=$(git rev-parse --verify HEAD) || die "no commit to release"
     if [ "$package_only" = 0 ]; then
         git check-ref-format "refs/tags/v$version" || die "v$version can't be a tag name"
-        git rev-parse -q --verify "refs/tags/v$version" > /dev/null && die "tag v$version already exists"
-    elif git rev-parse -q --verify "refs/tags/v$version" > /dev/null; then
+        ! tag_exists || die "tag v$version already exists"
+    elif tag_exists; then
         tag_commit=$(git rev-parse --verify "refs/tags/v$version^{commit}") || die "can't resolve tag v$version"
         [ "$tag_commit" = "$commit" ] || die "HEAD ($commit) does not match existing tag v$version ($tag_commit)"
     fi
     if [ -z "$source_epoch" ]; then
-        source_epoch=$(git show -s --format=%ct "$commit" 2> /dev/null || echo 1700000000)
+        source_epoch=$(git show -s --format=%ct "$commit") || die "can't read the date of $commit"
     fi
 else
     if [ -z "$source_epoch" ]; then
         source_epoch=$(git show -s --format=%ct HEAD 2> /dev/null || echo 1700000000)
     fi
 fi
+[[ $source_epoch =~ ^[0-9]+$ ]] || die "SOURCE_DATE_EPOCH is '$source_epoch', not a number of seconds"
 
 # An optimized build of its own: compiler, flags and libraries are set here, not taken from the
 # environment or from the make command that ran this (MAKEFLAGS), so the package never holds a sanitizer
@@ -184,7 +195,7 @@ fi
 env -u MAKEFLAGS -u MFLAGS -u GNUMAKEFLAGS -u MAKEFILES -u CFLAGS -u CPPFLAGS -u LDFLAGS -u LDLIBS \
     -u CC -u ALL_CFLAGS -u PYTHON -u CPATH -u C_INCLUDE_PATH -u LIBRARY_PATH -u LD_LIBRARY_PATH -u LD_RUN_PATH -u LD_PRELOAD \
     make -C "$src" --no-print-directory -s B="$work/obj" CC="$build_cc" LDLIBS="-lm -lz" \
-    GPSTILES_VERSION="$version" MODE_FLAGS="$mode_flags" GC_LDFLAGS="$gc_ldflags" all \
+    GPSTILES_VERSION="$version" MODE_FLAGS="$mode_flags" GC_LDFLAGS="$gc_ldflags" all lib duckdb \
     > "$work/make.log" 2>&1 || die "build failed: $work/make.log"
 
 # Check unstripped binary FIRST (before stripping staged copy) so static/local symbols cannot hide!
@@ -201,9 +212,11 @@ if printf '%s\n' "$nm_syms" | grep -Eq '(^|[^[:alnum:]_])_?(fi_arm|fi_step|fi_in
 fi
 
 if [ "$os_tag" = macos ]; then
-    libraries=$(otool -L "$unstripped" | tail -n +2 | awk '{print $1}' | LC_ALL=C sort | tr '\n' ' ')
+    libraries=$(otool -L "$unstripped") || die "otool -L failed on $unstripped"
+    libraries=$(printf '%s\n' "$libraries" | awk 'NR > 1 { print $1 }' | LC_ALL=C sort | tr '\n' ' ')
     [ "$libraries" = "/usr/lib/libSystem.B.dylib /usr/lib/libz.1.dylib " ] || die "the program links $libraries"
-    otool -l "$unstripped" | grep -Eq "minos ${MIN_MACOS}(\$|[[:space:]])" || die "the program isn't built for macOS $MIN_MACOS"
+    commands=$(otool -l "$unstripped") || die "otool -l failed on $unstripped"
+    grep -Eq "minos ${MIN_MACOS}(\$|[[:space:]])" <<< "$commands" || die "the program isn't built for macOS $MIN_MACOS"
     file_desc=$(file "$unstripped") || die "file failed on $unstripped"
     if [ "$arch_tag" = arm64 ]; then
         echo "$file_desc" | grep -q "arm64" || die "expected arm64 Mach-O binary, got: $file_desc"
@@ -213,7 +226,9 @@ if [ "$os_tag" = macos ]; then
 else
     command -v readelf > /dev/null 2>&1 || die "readelf is required on Linux"
     command -v objdump > /dev/null 2>&1 || die "objdump is required on Linux"
-    needed=$(readelf -d "$unstripped" | awk '/\(NEEDED\)/ { gsub(/^.*\[|\].*$/, "", $0); print }' | LC_ALL=C sort) || die "readelf -d failed"
+    dynamic=$(LC_ALL=C readelf -d "$unstripped") || die "readelf -d failed"
+    segments=$(LC_ALL=C readelf -lW "$unstripped") || die "readelf -l failed"
+    needed=$(printf '%s\n' "$dynamic" | awk '/\(NEEDED\)/ { gsub(/^.*\[|\].*$/, "", $0); print }' | LC_ALL=C sort)
     saw_z=0
     while IFS= read -r lib; do
         [ -z "$lib" ] && continue
@@ -244,7 +259,7 @@ else
     elif [ "$arch_tag" = arm64 ]; then
         echo "$elf_hdr" | grep -q "AArch64" || die "expected AArch64 ELF binary"
         # Verify 64 KiB LOAD segment alignment (never -z max-page-size=4096, which breaks 64 KiB-page ARM64 kernels).
-        if ! readelf -lW "$unstripped" | python3 -I -B -c '
+        if ! printf '%s\n' "$segments" | python3 -I -B -c '
 import sys
 aligns = [int(ln.split()[-1], 16) for ln in sys.stdin if ln.lstrip().startswith("LOAD ")]
 sys.exit(0 if aligns and all(a >= 65536 for a in aligns) else 1)
@@ -254,8 +269,8 @@ sys.exit(0 if aligns and all(a >= 65536 for a in aligns) else 1)
     fi
     # Verify PIE (ET_DYN) and full RELRO (GNU_RELRO + BIND_NOW) hardening on Linux release binaries.
     echo "$elf_hdr" | grep -q "DYN" || die "Linux release binary is not PIE (ET_DYN)"
-    readelf -lW "$unstripped" | grep -q "GNU_RELRO" || die "Linux release binary missing GNU_RELRO"
-    readelf -d "$unstripped" | grep -Eq "BIND_NOW|FLAGS_1.*NOW" || die "Linux release binary missing full RELRO (BIND_NOW)"
+    grep -q "GNU_RELRO" <<< "$segments" || die "Linux release binary missing GNU_RELRO"
+    grep -Eq "BIND_NOW|FLAGS_1.*NOW" <<< "$dynamic" || die "Linux release binary missing full RELRO (BIND_NOW)"
     # Fail-closed check of max required GLIBC version & ABI needs: versioned releases strictly enforce
     # <= 2.28 (manylinux_2_28 compatibility for Debian 10+, Ubuntu 20.04+, RHEL 8+, Google Colab);
     # `test` builds default to <= 2.39 on modern CI hosts unless RELEASE_MAX_GLIBC=2.28 is specified.
@@ -265,37 +280,8 @@ sys.exit(0 if aligns and all(a >= 65536 for a in aligns) else 1)
         max_glibc="${RELEASE_MAX_GLIBC:-2.39}"
     fi
     [[ $max_glibc =~ ^[0-9]+\.[0-9]+$ ]] || die "bad RELEASE_MAX_GLIBC '$max_glibc' (want X.Y)"
-    dyn_syms=$(LC_ALL=C objdump -T "$unstripped") || die "objdump -T failed on $unstripped"
-    ver_info=$(LC_ALL=C readelf -V "$unstripped") || die "readelf -V failed on $unstripped"
-    dyn_hdr=$(LC_ALL=C readelf -d "$unstripped") || die "readelf -d failed on $unstripped"
-    glibc_max_found=$(printf '%s\n---VER---\n%s\n---DYN---\n%s\n' "$dyn_syms" "$ver_info" "$dyn_hdr" | python3 -I -B -c '
-import re, sys
-lim = tuple(int(x) for x in sys.argv[1].split("."))
-ver = sys.argv[2]
-hard_cap = (2, 28) if ver != "test" else (2, 39)
-if lim > hard_cap:
-    sys.stderr.write(f"RELEASE_MAX_GLIBC={sys.argv[1]} exceeds allowed ceiling {hard_cap[0]}.{hard_cap[1]} for {ver}\n")
-    sys.exit(1)
-raw = sys.stdin.read()
-syms_part, rest = raw.split("\n---VER---\n", 1)
-ver_part, dyn_part = rest.split("\n---DYN---\n", 1)
-vers = [tuple(int(x) for x in m.split(".")) for m in re.findall(r"GLIBC_([0-9]+(?:\.[0-9]+)+)", syms_part + "\n" + ver_part)]
-if not vers:
-    sys.stderr.write("no GLIBC_ symbol versions found in dynamic Linux binary\n")
-    sys.exit(1)
-mx = max(vers)
-mx_s = ".".join(map(str, mx))
-if mx > lim:
-    sys.stderr.write(f"Linux binary requires GLIBC_{mx_s} (> {sys.argv[1]} floor)\n")
-    sys.exit(1)
-if lim < (2, 36):
-    abi_tags = re.findall(r"GLIBC_ABI_[A-Za-z0-9_]+", ver_part)
-    if abi_tags or re.search(r"\((?:RELR|RELRSZ|RELRENT)\)", dyn_part):
-        why = ", ".join(abi_tags) if abi_tags else "DT_RELR"
-        sys.stderr.write(f"Linux binary requires post-2.35 glibc ABI/RELR ({why}) incompatible with <= {sys.argv[1]}\n")
-        sys.exit(1)
-print(f"GLIBC_{mx_s}")
-' "$max_glibc" "$version") || die "GLIBC version floor check failed"
+    glibc_max_found=$(python3 -I -B "$ROOT/tools/glibc_floor.py" "$max_glibc" "$version" "$unstripped") ||
+        die "GLIBC version floor check failed"
 fi
 
 name=gpstiles-$([ "$version" = test ] && echo test || echo "$version")-$os_tag-$arch_tag
@@ -548,6 +534,21 @@ else
     echo "release: smoke test green on the unpacked package ($url, $os_tag-$arch_tag, stripped=${stripped_bytes} B)"
 fi
 
+# The extension is tried in DuckDB with RELEASE_DUCKDB_PYTHON, a Python that has it. A release needs that; `none` does without, and
+# the message says so. (Packages from --package-only are tried by whoever asked for them: wheels.yml.)
+duckdb_python=${RELEASE_DUCKDB_PYTHON:-}
+if [ -z "$duckdb_python" ]; then
+    duckdb_python=python3
+    [ ! -x "$ROOT/data/tools/venv/bin/python" ] || duckdb_python=$ROOT/data/tools/venv/bin/python
+fi
+if [ "$duckdb_python" = none ] || ! "$duckdb_python" -I -c 'import duckdb' > /dev/null 2>&1; then
+    [ "$version" = test ] || [ "$package_only" = 1 ] || [ "$duckdb_python" = none ] ||
+        die "the DuckDB extension can't be tried: set RELEASE_DUCKDB_PYTHON to a Python that has duckdb, or to 'none' to release it untried"
+    duckdb_python=
+fi
+CC=$build_cc bash "$src/tools/release-lib.sh" "$work" "$src" "$version" "$name" "$source_epoch" "${max_glibc:-}" "$smoke/ten_timed.gpt2" "$duckdb_python" || exit 1
+packages=("$name.tar.gz" "lib$name.tar.gz")
+
 write_sha256() {
     local dir=$1 file=$2
     if command -v sha256sum > /dev/null 2>&1; then
@@ -557,61 +558,93 @@ write_sha256() {
     fi
 }
 
+for pkg in "${packages[@]}"; do
+    write_sha256 "$work" "$pkg" || exit 1
+done
+
+# Puts the packages and their checksums into a folder. All of them are written into a folder of our own in it first. Then comes the
+# tag, on the commit checked above, if there is to be one. Then they get their names, the checksums last: a package without one
+# isn't finished. An error or Ctrl-C undoes what this run has done, and only that, or says what it couldn't undo. The files of a
+# version never replace anything; those of a test do. A lock keeps out releases from other checkouts meanwhile.
+place=      # the folder
+own=        # ours in it
+lock_name=  # what our lock says
+named=()    # files that may have got their names
+tagged=0
+stopped=
+unlock_place() {
+    [ -z "$own" ] || rm -rf "$own"
+    [ -z "$lock_name" ] || [ "$(readlink "$place/.release.lock")" != "$lock_name" ] || rm -f "$place/.release.lock"
+}
+give_up() { # WHY
+    local file left=
+    for file in ${named[@]+"${named[@]}"}; do
+        [ "$place/$file" -ef "$own/$file" ] || continue
+        rm -f "$place/$file"
+        [ ! "$place/$file" -ef "$own/$file" ] || left="$left '$place/$file'"
+    done
+    if [ "$tagged" = 1 ]; then
+        git tag -d "v$version" > /dev/null 2>&1
+        git rev-parse -q --verify "refs/tags/v$version" > /dev/null 2>&1
+        [ $? = 1 ] || left="$left the tag v$version"
+    fi
+    unlock_place
+    [ -z "$left" ] || die "$1, and it couldn't all be undone. Remove yourself:$left"
+    [ "$version" != test ] || [ ${#named[@]} = 0 ] || die "$1: $place may hold files of this build and of an older one"
+    die "$1: nothing released"
+}
+go_on() { [ -z "$stopped" ] || give_up "interrupted"; }
+publish() { # FOLDER TAG
+    local pkg file files=()
+    place=$1
+    for pkg in "${packages[@]}"; do files+=("$pkg"); done
+    for pkg in "${packages[@]}"; do files+=("$pkg.sha256"); done
+    mkdir -p "$place" || die "can't write $place: nothing released"
+    trap 'stopped=1' INT TERM HUP # looked at between two steps, so that each one is either done or not
+    lock_name=$my_host:$$:$RANDOM
+    ln -sn "$lock_name" "$place/.release.lock" 2> /dev/null
+    if [ "$(readlink "$place/.release.lock")" != "$lock_name" ]; then
+        file=$(readlink "$place/.release.lock") || die "can't write $place: nothing released"
+        die "another release ($file) is writing $place: nothing released. If that one was killed: rm '$place/.release.lock'"
+    fi
+    go_on
+    own=$(mktemp -d "$place/.release.XXXXXX") || give_up "can't write $place"
+    for file in "${files[@]}"; do
+        [ ! -d "$place/$file" ] || give_up "$place/$file is a folder"
+        [ "$version" = test ] || { [ ! -e "$place/$file" ] && [ ! -L "$place/$file" ]; } || give_up "$place/$file already exists"
+        cp "$work/$file" "$own/$file" && cmp -s "$work/$file" "$own/$file" || give_up "can't write $place"
+        go_on
+    done
+    if [ -n "$2" ]; then
+        git tag -a "$2" -m "gpstiles $version" "$commit" || give_up "can't tag $2"
+        tagged=1
+        go_on
+    fi
+    for file in "${files[@]}"; do
+        named+=("$file")
+        if [ "$version" = test ]; then
+            mv -f "$own/$file" "$place/$file" || give_up "can't write $place/$file"
+        else # link() never replaces anything, whatever has come there meanwhile
+            link "$own/$file" "$place/$file" || give_up "can't write $place/$file"
+        fi
+        [ "$file" = "${files[${#files[@]} - 1]}" ] || go_on
+    done
+    unlock_place
+    trap - INT TERM HUP
+}
+
 if [ "$package_only" = 1 ]; then
     dest="${out_dir:-$work}"
     mkdir -p "$dest" || exit 1
-    dest_real=$(cd "$dest" && pwd -P)
-    work_real=$(cd "$work" && pwd -P)
-    if [ "$version" != test ] && [ "$dest_real" != "$work_real" ]; then
-        [ ! -e "$dest/$name.tar.gz" ] && [ ! -e "$dest/$name.tar.gz.sha256" ] ||
-            die "$dest/$name.tar.gz already exists: refusing to overwrite published artifact"
-    fi
-    if [ "$dest_real" != "$work_real" ]; then
-        tmp_pkg="$dest/.$name.tar.gz.part.$$"
-        cp "$work/$name.tar.gz" "$tmp_pkg" && mv "$tmp_pkg" "$dest/$name.tar.gz" || { rm -f "$tmp_pkg"; exit 1; }
-    fi
-    tmp_sha="$dest/.$name.tar.gz.sha256.part.$$"
-    if command -v sha256sum > /dev/null 2>&1; then
-        (cd "$dest" && sha256sum "$name.tar.gz" > "$tmp_sha") && mv "$tmp_sha" "$dest/$name.tar.gz.sha256" || { rm -f "$tmp_sha"; exit 1; }
-    else
-        (cd "$dest" && shasum -a 256 "$name.tar.gz" > "$tmp_sha") && mv "$tmp_sha" "$dest/$name.tar.gz.sha256" || { rm -f "$tmp_sha"; exit 1; }
-    fi
-    echo "release: package-only $dest/$name.tar.gz + .sha256 (no tag, dist/ untouched)"
+    [ "$dest" -ef "$work" ] || publish "$dest" ""
+    echo "release: package-only $dest/$name.tar.gz + lib$name.tar.gz + .sha256 (no tag, dist/ untouched)"
     exit 0
 fi
 
 if [ "$version" = test ]; then
-    echo "release: test package $work/$name.tar.gz (no tag, nothing in dist/)"
+    echo "release: test packages $work/{,lib}$name.tar.gz (no tag, nothing in dist/)"
     exit 0
 fi
 
-# The package and its checksum go into dist/ under temporary names first, then the tag on the commit
-# checked above, then the files take their names. Any failure undoes the steps before it: no half release,
-# and no tag left to block a retry.
-[ ! -e "dist/$name.tar.gz" ] && [ ! -e "dist/$name.tar.gz.sha256" ] ||
-    die "dist/$name.tar.gz already exists: nothing released"
-write_sha256 "$work" "$name.tar.gz" || exit 1
-staged=(dist/".$name.tar.gz.part.$$" dist/".$name.tar.gz.sha256.part.$$")
-mkdir -p dist && cp "$work/$name.tar.gz" "${staged[0]}" && cp "$work/$name.tar.gz.sha256" "${staged[1]}" ||
-    { rm -f "${staged[@]}"; die "can't write dist/: nothing released"; }
-tag_created=0
-moved_to_dist=0
-undo_release() { # only undo resources created by THIS invocation
-    if [ "$moved_to_dist" = 1 ]; then
-        rm -f "dist/$name.tar.gz" "dist/$name.tar.gz.sha256"
-    fi
-    if [ "$tag_created" = 1 ]; then
-        git tag -d "v$version" > /dev/null 2>&1
-    fi
-    rm -f "${staged[@]}"
-}
-trap 'undo_release; echo "release: interrupted: nothing released" >&2; exit 1' INT TERM HUP
-git tag -a "v$version" -m "gpstiles $version" "$commit" || { rm -f "${staged[@]}"; die "can't tag v$version: nothing released"; }
-tag_created=1
-moved_to_dist=1
-if ! { mv "${staged[0]}" "dist/$name.tar.gz" && mv "${staged[1]}" "dist/$name.tar.gz.sha256"; }; then
-    undo_release
-    die "can't finish dist/: tag v$version removed, nothing released"
-fi
-trap - INT TERM HUP
-echo "release: dist/$name.tar.gz · dist/$name.tar.gz.sha256 · local tag v$version on $commit (not pushed)"
+publish dist "v$version"
+echo "release: dist/$name.tar.gz · dist/$name.tar.gz.sha256 · the same for lib$name · local tag v$version on $commit (not pushed)"

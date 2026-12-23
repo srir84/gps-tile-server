@@ -7,6 +7,7 @@
 #include <sched.h>
 #include <stdarg.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -16,6 +17,7 @@
 #include "cache.h"
 #include "geo.h"
 #include "gpt2.h"
+#include "lib.h"
 #include "manifest.h"
 #include "rows.h"
 #include "sys.h"
@@ -27,7 +29,7 @@
 #define CONTEXTS 8u /* that a dataset keeps for the next calls */
 
 /* Part of the ABI: programs were built with these. */
-_Static_assert(sizeof(gpstiles_error) == 256 && sizeof(gpstiles_options) == 24 && sizeof(gpstiles_info) == 128 &&
+_Static_assert(sizeof(gpstiles_error) == 256 && sizeof(gpstiles_options) == 32 && sizeof(gpstiles_info) == 128 &&
                    sizeof(gpstiles_where) == 72 && sizeof(gpstiles_batch) == 72,
                "a struct of the header has another size than in ABI 1");
 
@@ -37,7 +39,7 @@ struct gpstiles_cache {
 };
 
 struct gpstiles_dataset {
-    _Atomic uint64_t users; /* the program, and every scan */
+    _Atomic uint64_t users; /* the program, for each time it has got it, and every scan */
     _Atomic(struct threadctx *) spare[CONTEXTS];
     struct gpstiles_cache *cache;
     struct tilefile tf;     /* a .gpt2, or */
@@ -49,6 +51,7 @@ struct scan {
     struct gpstiles_dataset *ds;
     struct rows_plan plan;
     _Atomic size_t next;    /* the piece that the next handle in need of one gets */
+    _Atomic uint64_t left;  /* the rows of the pieces that no handle has got */
     _Atomic int ending;     /* one handle has begun to write `why` */
     _Atomic int ended;      /* 0, or the code in `why`, which every handle gives from now on */
     gpstiles_error why;
@@ -65,6 +68,7 @@ struct gpstiles_scan {
     struct scan *all;
     struct threadctx *ctx;
     size_t chunk, end;        /* of the piece it is reading: the chunks that it hasn't read */
+    uint64_t left;            /* rows of that piece that it hasn't given */
     uint32_t at;              /* rows of the block that it has given */
     enum when known;
     uint32_t row;             /* of when[]: where the block's chunk begins */
@@ -131,7 +135,7 @@ static int area_fail(gpstiles_error *err, enum area_status st, const char *why)
                     detail != NULL ? detail : "I/O error");
     case AREA_LIMIT:
         return fail(err, GPSTILES_ERR_LIMIT, 0, "%s",
-                    why != NULL ? why : "the polygon needs more work than allowed: see gpstiles_where.effort");
+                    why != NULL ? why : "the polygon needs more work than allowed: a higher effort allows more");
     case AREA_BAD_POLY:
         return fail(err, GPSTILES_ERR_ARGUMENT, 0, "%s", why != NULL ? why : "invalid polygon");
     default:
@@ -393,6 +397,17 @@ static int open_files(gpstiles_dataset *ds, const char *path, gpstiles_error *er
     return rc;
 }
 
+/* Whether a path leads to the very file that a dataset has open. */
+static int leads_to(const char *path, const gpstiles_dataset *ds)
+{
+    struct stat st;
+    struct tilefile_stat_snap now;
+    if (stat(path, &st) != 0)
+        return 0; /* opening it will say why */
+    tilefile_stat_take(&st, &now);
+    return tilefile_stat_compare(ds->m != NULL ? &ds->m->manifest_stat : &ds->tf.open_stat, &now) == TILEFILE_STAT_UNCHANGED;
+}
+
 static void dataset_drop(gpstiles_dataset *ds)
 {
     if (atomic_fetch_sub(&ds->users, 1u) != 1u)
@@ -421,6 +436,11 @@ int gpstiles_open(const char *path, const gpstiles_options *options, gpstiles_da
         return fail(err, GPSTILES_ERR_UNSUPPORTED, 0, "gpstiles_options.reserved isn't 0");
     if (o.cache != NULL && o.cache_bytes != 0u)
         return fail(err, GPSTILES_ERR_ARGUMENT, 0, "either a cache or cache_bytes, not both");
+    if (o.known != NULL && leads_to(path, o.known)) {
+        atomic_fetch_add(&o.known->users, 1u);
+        *out = o.known;
+        return GPSTILES_OK;
+    }
     if (o.cache != NULL)
         atomic_fetch_add(&o.cache->users, 1u);
     else if ((rc = gpstiles_cache_create(o.cache_bytes != 0u ? o.cache_bytes : (uint64_t)BLKCACHE_DEFAULT_MIB << 20, &o.cache,
@@ -529,11 +549,13 @@ int gpstiles_get_info(gpstiles_dataset *ds, gpstiles_info *info, gpstiles_error 
     if (ds == NULL || info == NULL)
         return fail(err, GPSTILES_ERR_ARGUMENT, 0, ds == NULL ? "no dataset" : "info is NULL");
     gpstiles_info out;
-    int rc = take(&out, sizeof out, info, "gpstiles_info", err);
+    memcpy(&out.struct_size, info, sizeof out.struct_size);
+    const size_t size = out.struct_size == offsetof(gpstiles_info, fingerprint) ? out.struct_size : sizeof out;
+    int rc = take(&out, size, info, "gpstiles_info", err);
     if (rc != GPSTILES_OK)
         return rc;
     const struct build_header *h = ds->m != NULL ? &ds->m->header : &ds->tf.header;
-    out = (gpstiles_info){.struct_size = sizeof out}; /* so a program with a later header sees what isn't filled in */
+    out = (gpstiles_info){.struct_size = (uint32_t)size}; /* so a program with a later header sees what isn't filled in */
     out.points = h->count;
     out.bytes = ds->tf.size;
     for (uint32_t i = 0u; ds->m != NULL && i < ds->m->file_count; i++)
@@ -556,15 +578,17 @@ int gpstiles_get_info(gpstiles_dataset *ds, gpstiles_info *info, gpstiles_error 
         if (ds->m == NULL && tilefile_epoch_slot_info(&ds->tf, &slot)) /* its time index begins before its first point */
             out.time_min = slot.t_data_min_q;
     }
-    uint64_t fp1, fp2;
-    if (ds->m != NULL) {
-        fp1 = ds->m->fp1;
-        fp2 = ds->m->fp2;
-    } else {
-        gpt2_header_fingerprint(ds->tf.v2, &fp1, &fp2);
+    if (size == sizeof out) {
+        uint64_t fp1, fp2;
+        if (ds->m != NULL) {
+            fp1 = ds->m->fp1;
+            fp2 = ds->m->fp2;
+        } else {
+            gpt2_header_fingerprint(ds->tf.v2, &fp1, &fp2);
+        }
+        snprintf(out.fingerprint, sizeof out.fingerprint, "%016" PRIx64 "%016" PRIx64, fp1, fp2);
     }
-    snprintf(out.fingerprint, sizeof out.fingerprint, "%016" PRIx64 "%016" PRIx64, fp1, fp2);
-    memcpy(info, &out, sizeof out);
+    memcpy(info, &out, size);
     return GPSTILES_OK;
 }
 
@@ -588,7 +612,7 @@ static int count_points(const gpstiles_dataset *ds, struct rows_where *w, uint64
             st = area_poly_query_limits(&ds->tf, &w->poly, &q, NULL, &r, &why);
             *count = r.total;
         }
-        return st == AREA_OK ? GPSTILES_OK : area_fail(err, st, why);
+        return st == AREA_OK ? GPSTILES_OK : area_fail(err, st, st != AREA_LIMIT ? why : NULL); /* not in the server's words */
     }
     if (w->place == ROWS_ALL && !w->has_time) {
         *count = ds->m != NULL ? ds->m->header.count : ds->tf.header.count;
@@ -800,6 +824,7 @@ int gpstiles_scan_open(gpstiles_dataset *ds, const gpstiles_where *where, gpstil
     gpstiles_scan *h = rc == GPSTILES_OK ? new_handle(s) : NULL;
     if (rc == GPSTILES_OK && h == NULL)
         rc = no_memory(err);
+    atomic_store(&s->left, s->plan.rows);
     if (rc == GPSTILES_OK && rows_at_most != NULL)
         *rows_at_most = s->plan.rows;
     scan_drop(s);
@@ -818,6 +843,12 @@ int gpstiles_scan_fork(gpstiles_scan *scan, gpstiles_scan **out, gpstiles_error 
     return *out != NULL ? GPSTILES_OK : no_memory(err);
 }
 
+/* Whether a batch wants to know where the points are. If not, they aren't read: count(*) and "how many each hour" are fast. */
+static int wants_places(const gpstiles_batch *b)
+{
+    return b->x != NULL || b->y != NULL || b->lon != NULL || b->lat != NULL;
+}
+
 /* The next n rows of the block to the program's columns. */
 static void give(gpstiles_scan *h, gpstiles_batch *b, uint32_t n)
 {
@@ -830,7 +861,7 @@ static void give(gpstiles_scan *h, gpstiles_batch *b, uint32_t n)
     for (uint32_t i = 0u; b->row != NULL && i < n; i++)
         b->row[at + i] = row + h->block.place[h->at + i];
     uint32_t x[FOR64_SUPER], y[FOR64_SUPER];
-    for (uint32_t i = 0u; i < n; i++)
+    for (uint32_t i = 0u; wants_places(b) && i < n; i++)
         geo_split(h->block.key[h->at + i], &x[i], &y[i]);
     if (b->x != NULL)
         memcpy(b->x + at, x, n * sizeof *x);
@@ -846,11 +877,12 @@ static void give(gpstiles_scan *h, gpstiles_batch *b, uint32_t n)
             b->time[at + i] = (int64_t)((uint64_t)p->t_epoch + (uint64_t)h->block.bucket[h->at + i] * p->t_step);
     }
     h->at += n;
+    h->left -= n;
     b->rows += n;
 }
 
 /* Reads the chunk before h->chunk, and first the times of the rest of its piece if they are needed. */
-static enum area_status read_chunk(gpstiles_scan *h, int want_time)
+static enum area_status read_chunk(gpstiles_scan *h, int want_time, int want_places)
 {
     const struct rows_plan *p = &h->all->plan;
     const size_t i = h->chunk - 1u;
@@ -864,7 +896,7 @@ static enum area_status read_chunk(gpstiles_scan *h, int want_time)
         h->known = need;
         h->row = 0u;
     }
-    return rows_read(p, i, h->known != WHEN_UNKNOWN ? h->when + h->row : NULL, &h->block);
+    return rows_read(p, i, h->known != WHEN_UNKNOWN ? h->when + h->row : NULL, want_places, &h->block);
 }
 
 static int scan_fill(gpstiles_scan *h, gpstiles_batch *b, gpstiles_error *err)
@@ -884,6 +916,9 @@ static int scan_fill(gpstiles_scan *h, gpstiles_batch *b, gpstiles_error *err)
                 }
                 h->chunk = s->plan.piece[i];
                 h->end = s->plan.piece[i + 1u];
+                for (size_t c = h->chunk; c < h->end; c++)
+                    h->left += s->plan.chunk[c].hits;
+                atomic_fetch_sub(&s->left, h->left);
                 h->row = 0u;
                 h->known = WHEN_UNKNOWN;
             } else {
@@ -891,12 +926,12 @@ static int scan_fill(gpstiles_scan *h, gpstiles_batch *b, gpstiles_error *err)
             }
             h->at = h->block.n = 0u;
             h->chunk++;
-        } else if (b->time == NULL || h->known == WHEN_EXACT) {
+        } else if ((b->time == NULL || h->known == WHEN_EXACT) && (h->block.keys || !wants_places(b))) {
             const uint32_t left = h->block.n - h->at, room = b->capacity - b->rows, n = left < room ? left : room;
             give(h, b, n);
             continue;
-        } /* else the block is there, but not its times: once more */
-        const enum area_status st = read_chunk(h, b->time != NULL);
+        } /* else the block is there, but not its times or places: once more */
+        const enum area_status st = read_chunk(h, b->time != NULL, wants_places(b));
         if (st != AREA_OK) {
             gpstiles_error why;
             (void)area_fail(&why, st, NULL);
@@ -921,11 +956,8 @@ int gpstiles_scan_next(gpstiles_scan *scan, gpstiles_batch *batch, gpstiles_erro
     if (b.time != NULL && (rc = need_time(scan->all->ds, err)) != GPSTILES_OK)
         return rc;
     struct visit v = {.own = scan->ctx};
-    if (threadctx_swap(scan->ctx, &v.before) != 0) {
-        gpstiles_error why;
-        (void)no_memory(&why);
-        return scan_end(scan->all, &why, err);
-    }
+    if (threadctx_swap(scan->ctx, &v.before) != 0)
+        return lib_scan_no_memory(scan, err);
     scan->ctx->last_error[0] = '\0';
     b.rows = 0u;
     rc = scan_fill(scan, &b, err);
@@ -948,6 +980,28 @@ void gpstiles_scan_cancel(gpstiles_scan *scan)
 {
     if (scan != NULL)
         cancel(scan->all);
+}
+
+uint32_t lib_time_step(const gpstiles_scan *scan)
+{
+    const gpstiles_dataset *ds = scan->all->ds;
+    return !has_time(ds) ? 0u : ds->m != NULL ? ds->m->grid_step : wm_get_params(tilefile_wm(&ds->tf))->t_step;
+}
+
+int lib_rows_left(const gpstiles_scan *scan, uint64_t *most, gpstiles_error *err)
+{
+    struct scan *s = scan->all;
+    if (atomic_load(&s->ended) != 0)
+        return scan_end(s, NULL, err);
+    *most = scan->left + atomic_load(&s->left); /* rows_read() gives as many as were planned, or an error */
+    return GPSTILES_OK;
+}
+
+int lib_scan_no_memory(gpstiles_scan *scan, gpstiles_error *err)
+{
+    gpstiles_error why;
+    (void)no_memory(&why);
+    return scan_end(scan->all, &why, err);
 }
 
 void gpstiles_scan_close(gpstiles_scan *scan)

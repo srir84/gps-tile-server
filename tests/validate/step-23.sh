@@ -10,6 +10,7 @@ cd "$ROOT" || exit 1
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/gpstiles-step23.XXXXXX") || exit 1
 trap 'rm -rf "$work"' EXIT
+duckdb_for_releases
 
 # 1. Pre-approval release-test (runs independently of Docker; never touches tags or dist/).
 tags_before=$(git tag 2> /dev/null | sort)

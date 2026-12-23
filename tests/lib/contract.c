@@ -752,6 +752,31 @@ static void cache_limits(void)
     }
 }
 
+/* gpstiles_options.known: the same dataset again as long as the path leads to its file. */
+static void known_dataset(Data d)
+{
+    context = "known";
+    Dataset *first = open_file("tiny.gpt2", NULL);
+    for (unsigned i = 0; i < 100; i++) {
+        trial = i;
+        Options opts = INIT(Options);
+        opts.known = first;
+        Dataset *again = open_file("tiny.gpt2", &opts);
+        CHECK(again == first);
+        gpstiles_close(first); /* one of the two */
+        count_rows(again, NULL, d.n);
+    }
+    Options opts = INIT(Options);
+    opts.known = first;
+    Dataset *other = open_file("empty.gpt2", &opts);
+    CHECK(other != first);
+    count_rows(other, NULL, 0);
+    gpstiles_close(other);
+    bad_open("missing.gpt2", &opts, GPSTILES_ERR_IO);
+    count_rows(first, NULL, d.n);
+    gpstiles_close(first);
+}
+
 static bool unchanged(const uint64_t *buffer, size_t n)
 {
     for (size_t i = 0; i < n; i++)
@@ -1004,6 +1029,16 @@ static void struct_sizes(Dataset *ds, Data d)
             o.extra[tail] = w.extra[tail] = info.extra[tail] = b.extra[tail] = 1;
         }
         int code = extended ? UNSUP : ARG;
+        if (i == offsetof(Info, fingerprint)) { /* the one shorter struct that is allowed */
+            Info whole = INIT(Info);
+            OK(gpstiles_get_info(ds, &whole, &error));
+            memset(info.base.fingerprint, 7, sizeof info.base.fingerprint);
+            OK(gpstiles_get_info(ds, &info.base, &error));
+            CHECK(info.base.struct_size == i && info.base.fingerprint[0] == 7 && info.base.fingerprint[39] == 7);
+            info.base.struct_size = sizeof(Info);
+            CHECK(!memcmp(&info.base, &whole, i));
+            info.base.struct_size = i - 1;
+        }
         if (extended || i < sizeof(Options))
             bad_open("tiny.gpt2", &o.base, code);
         if (extended || i < sizeof(Where)) {
@@ -1701,6 +1736,7 @@ int main(int argc, char **argv)
     null_arguments(ds);
     invalid_questions(ds);
     struct_sizes(ds, tiny);
+    known_dataset(tiny);
     gpstiles_close(ds);
     no_time("plain.gpt2", plain);
     no_time("empty.gpt2", empty);

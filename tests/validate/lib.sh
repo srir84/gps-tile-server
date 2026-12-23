@@ -18,6 +18,14 @@ ok() {
     echo "  ok  $*"
 }
 
+# For steps whose releases, made in copies without data/, are about dist/ and the tag: the DuckDB extension (step 44) is tried only
+# if there is a DuckDB.
+duckdb_for_releases() {
+    [ -n "${RELEASE_DUCKDB_PYTHON:-}" ] || RELEASE_DUCKDB_PYTHON=$ROOT/data/tools/venv/bin/python
+    "$RELEASE_DUCKDB_PYTHON" -I -c 'import duckdb' > /dev/null 2>&1 || RELEASE_DUCKDB_PYTHON=none
+    export RELEASE_DUCKDB_PYTHON
+}
+
 # Copies the repo, without build/, data/, dist/, .git and .review, to a temp folder that is
 # deleted on exit, and moves there. Logs go to $SCRATCH/log.
 scratch_copy() {

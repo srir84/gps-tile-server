@@ -45,8 +45,17 @@ _STATS_RE = re.compile(
 )
 
 
+def built_here(name: str) -> pathlib.Path | None:
+    """What `make all lib` has built, if this package lies in the repo's own folder (`pip install -e python`)."""
+    above = pathlib.Path(__file__).resolve().parents
+    if len(above) < 4:
+        return None
+    path = above[3] / "build" / name
+    return path if (above[3] / "include" / "gpstiles.h").is_file() and path.is_file() else None
+
+
 def find_binary() -> pathlib.Path:
-    """Return the path to the gpstiles executable (env override `GPSTILES_BIN` or bundled `_bin/gpstiles`)."""
+    """The path of the gpstiles program: `GPSTILES_BIN`, the one inside this package, or the one built in the repo around it."""
     override = os.environ.get("GPSTILES_BIN")
     if override:
         p = pathlib.Path(override).resolve()
@@ -61,6 +70,9 @@ def find_binary() -> pathlib.Path:
         if not os.access(bundled, os.X_OK):
             raise GpstilesError(f"bundled gpstiles binary is not executable: {bundled}")
         return bundled
+    built = built_here("gpstiles")
+    if built is not None:
+        return built
 
     raise GpstilesError(
         "gpstiles binary not found inside package (_bin/gpstiles). "
