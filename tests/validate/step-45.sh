@@ -170,8 +170,8 @@ shutil.copyfile(work / "newer.gpt2", other / "flights.gpt2")
 shutil.copyfile(work / "flights.gpt2", work / "bare/flights.gpt2")
 os.link(work / "bare/flights.gpt2", work / "bare/100%.gpt2")
 OLD, NEW = SITE / DATA["flights"], other / "flights.gpt2"
-(work / "many").mkdir()  # twelve datasets with the same points
-for i, end in ((i, end) for i in range(12) for end in ("", ".gpri")):
+(work / "many").mkdir()  # datasets with the same points
+for i, end in ((i, end) for i in range(42) for end in ("", ".gpri")):
     os.link(f"{OLD}{end}", work / f"many/n{i}.gpt2{end}")
 
 
@@ -324,24 +324,34 @@ def again(seed):
 
 
 def same_name(seed):
-    """While its answers are on their way, a dataset is closed, and another one gets its name."""
-    web, rights, both = online.Web(work, "--rtt", 40, "--mbit", 50), [online.Native(BIN, f) for f in (OLD, work / "other/flights.gpt2")], ["site/" + DATA["flights"], "other/flights.gpt2"]
-    q, reader, c = online.Questions(rights[0], "flights", seed), online.Reader(web.url(both[0]), KEEP=0), collections.Counter()
-    for i in range(16):
-        a, b = i % 2, 1 - i % 2
+    """While its answers are on their way, a dataset is closed, and another one gets its name. With an odd seed the first one is damaged, and slow: a
+    question waits for it to be opened again, and mustn't find the other one then."""
+    rights, both, damaged = [online.Native(BIN, f) for f in (OLD, NEW)], ["site/" + DATA["flights"], "other/flights.gpt2"], seed % 2 == 1
+    web, files = online.Web(work, "--rtt", 40, "--mbit", 50), [(OLD, work / "wrong0"), (NEW, work / "wrong1")]
+    for f, wrong in files if damaged else ():  # a wrong byte in each kilobyte of its points and tiles
+        data = bytearray(f.read_bytes())
+        for at in range(600, struct.unpack_from("<Q", data, 312)[0], 1000):
+            data[at] ^= 1
+        wrong.write_bytes(data)
+    q, reader, c, i, pause = online.Questions(rights[0], "flights", seed), online.Reader(web.url(both[0]), KEEP=0), collections.Counter(), 0, 150.0
+    while i < 12 or min(c["closed"], c["answered"]) < 20 and i < 200:
+        a, b, ms = i % 2, 1 - i % 2, round(pause * (i % 5))
         paths = [q.one() for _ in range(6)]
-        *got, _, opened = reader.view([*paths, f"^{150 * (i % 5)}-flights", f"^{150 * (i % 5) + 10}+{web.url(both[b])}"])
+        if damaged:
+            web.tell(files={"/" + both[k]: str(files[k][k == a]) for k in (a, b)}, late={"/" + both[a]: 300})
+        *got, _, opened = reader.view([*paths, f"^{ms}-flights", f"^{ms + 10}+{web.url(both[b])}"])
         assert [d["id"] for d in opened["datasets"]] == ["flights"], opened
         for path, g in zip(paths, got):
-            if g["status"] == 404 and "this dataset was closed" in g["body"]:
-                c["closed"] += 1
-            else:
-                assert online.same(rights[a].get(path), g), (path, g["status"], g["body"][:200])
-                c["right"] += 1
+            closed = g["status"] == 404 and "this dataset was closed" in g["body"]
+            assert closed or online.same(rights[a].get(path), g) or damaged and g["status"] == 500 and "changed or damaged" in g["body"], (path, g["status"], g["body"][:200])
+            c["closed" if closed else "answered"] += 1
+            c["damaged"] += g["status"] == 500
+        i, pause = i + 1, pause * (1.3 if c["answered"] < c["closed"] else 1 / 1.3)  # both happen often, however fast the computer is
     for p in (reader, web, *rights):
         p.close()
-    assert min(c["closed"], c["right"]) >= 20, c
-    return f"a dataset closed while it is asked, and another one opened under its name: {c['closed']} questions are told so, {c['right']} get the right answer"
+    assert min(c["closed"], c["answered"]) >= 20 and damaged == (c["damaged"] >= 10), c
+    return (f"a {'damaged ' * damaged}dataset closed while it is asked, and another one opened under its name: {c['closed']} questions are told so, {c['answered']} "
+            f"get {'an answer, none of them that of the other' if damaged else 'the right answer'}")
 
 
 def nobody_waits(seed):
@@ -361,42 +371,49 @@ def nobody_waits(seed):
 
 
 def silence(seed):
-    """Requests that get no answer at all, while there is a lot of traffic; and requests that have to wait for a free connection."""
+    """Requests that get no answer at all, while there is a lot of traffic; and requests that have to wait for a free connection.
+    Each is given up after two seconds without a sign: a slow computer may stand still for half a second."""
     here, web = online.Native(BIN, OLD), online.Web(SITE, "--rtt", 40, "--mbit", 4)
-    q, reader = online.Questions(here, "flights", seed), online.Reader(web.url(DATA["flights"]), SILENCE=500)
+    q, reader = online.Questions(here, "flights", seed), online.Reader(web.url(DATA["flights"]), SILENCE=2000)
     paths = [f"/tiles/flights/{z}/{x}/{y}.png?t0={{}}&t1={{}}".format(*q.window()) for z in (3, 5, 7, 9) for _ in range(6) for _, x, y in [q.tile(z)]]
     paths.insert(0, "/api/datasets/flights/count?bbox=-180,-85,180,85&t0={}&t1={}".format(*q.window()))
     assert reader.get("/api/datasets")["status"] == 200
     web.tell()
     web.tell(faults=1.0, kinds=["mute"])
     with concurrent.futures.ThreadPoolExecutor(1) as pool:
-        view, log = pool.submit(reader.view, [paths[0], *(f"^300{p}" for p in paths[1:])]), []
+        view, log, start, resent = pool.submit(reader.view, [paths[0], *(f"^300{p}" for p in paths[1:])]), [], time.monotonic(), None
         while not log and not view.done():
             time.sleep(0.05)
             log = web.tell()["asked"]
         time.sleep(0.05)
         log += web.tell(faults=0.0)["asked"]
+        lost = [a[:3] for a in log if a[3] == 0]
+        while not view.done():
+            time.sleep(0.02)
+            new = web.tell()["asked"]
+            resent = resent or (time.monotonic() - start if any(a[:3] in lost for a in new) else None)
+            log += new
         got = view.result()
     log += web.tell()["asked"]
     assert all(online.same(here.get(p), g) for p, g in zip(paths, got)), [(g["status"], g["body"][:100]) for g in got]
     mute, sent = ([tuple(a[:3]) for a in log if (a[3] == 0) == silent] for silent in (True, False))
     assert len(mute) >= 1 and set(mute) <= set(sent) and len(set(sent)) == len(sent), (mute, sent)
     first, last = got[0]["ms"] / 1e3, max(g["ms"] for g in got) / 1e3
-    assert first < 0.7 * last and last > 2, (first, last)
+    assert resent < last / 2, (resent, first, last)
     reader.close()
     web.close()
     web = online.Web(SITE, "--rtt", 40, "--mbit", 4, "--connections", 1)
-    reader = online.Reader(web.url(DATA["flights"]), SILENCE=500, KEEP=0)
+    reader = online.Reader(web.url(DATA["flights"]), SILENCE=2000, KEEP=0)
     web.tell()
     got = reader.view(paths)
     assert all(online.same(here.get(p), g) for p, g in zip(paths, got)), [(g["status"], g["body"][:100]) for g in got]
     places = [tuple(a[:3]) for a in web.tell()["asked"]]
     waited = max(g["ms"] for g in got) / 1e3
-    assert len(set(places)) == len(places) >= 4 and waited > 2, (len(places), waited)
+    assert len(set(places)) == len(places) >= 4 and waited > 4, (len(places), waited)
     for p in (reader, here, web):
         p.close()
-    return (f"{len(mute)} requests without an answer are sent again while others get theirs, and no others: the question that needs them takes {first:.1f} s, all together "
-            f"{last:.1f} s; {len(places)} requests one after the other, for {waited:.1f} s, are all waited for")
+    return (f"{len(mute)} requests without an answer are sent again after {resent:.1f} s, while others get theirs, and no others: the question that needs them takes {first:.1f} s, "
+            f"all together {last:.1f} s; {len(places)} requests one after the other, for {waited:.1f} s, are all waited for")
 
 
 def at_once(seed):
@@ -404,20 +421,20 @@ def at_once(seed):
     here, web, reader = online.Native(BIN, OLD), online.Web(work / "many"), online.Reader(SILENCE=600)
     q = online.Questions(here, "flights", seed)
     timed = lambda path: path + ("&" if "?" in path else "?") + "t0={}&t1={}".format(*q.window())
-    # A dataset gets no answer while others are opened, one after the other, for three seconds: it is asked for again all the same.
+    # A dataset gets no answer while others are opened, one after the other, for twelve seconds: it is asked for again all the same.
     web.tell(faults=1.0, kinds=["mute"])
     with concurrent.futures.ThreadPoolExecutor(1) as pool:
-        view = pool.submit(reader.view, [f"^{300 * i}+{web.url(f'n{i}.gpt2')}" for i in range(11)])
+        view = pool.submit(reader.view, [f"^{300 * i}+{web.url(f'n{i}.gpt2')}" for i in range(41)])
         while not web.tell()["asked"]:
             time.sleep(0.01)
         time.sleep(0.05)
         web.tell(faults=0.0)
         got = view.result()
-    assert not any(g["errors"] for g in got) and got[0]["ms"] < 3000, [(g["errors"], g["ms"]) for g in got]
+    assert not any(g["errors"] for g in got) and got[0]["ms"] < 12000, [(g["errors"], g["ms"]) for g in got]
     first = got[0]["ms"] / 1e3
     # Two open the same address: both hear what comes of it.
-    got = reader.view([f"+{web.url(name)}" for name in ("none.gpt2", "none.gpt2", "n11.gpt2", "n11.gpt2")])
-    assert [len(g["errors"]) for g in got] == [1, 1, 0, 0] and all([d["id"] for d in g["datasets"]].count("n11") == 1 for g in got[2:]), got
+    got = reader.view([f"+{web.url(name)}" for name in ("none.gpt2", "none.gpt2", "n41.gpt2", "n41.gpt2")])
+    assert [len(g["errors"]) for g in got] == [1, 1, 0, 0] and all([d["id"] for d in g["datasets"]].count("n41") == 1 for g in got[2:]), got
     # Somebody gives up a question that is older than a thousand others.
     web.tell(line=[400, 0])
     got = reader.view([f"~300{timed('/api/datasets/n1/count?bbox=-180,-85,180,85')}", *["/api/datasets/n2/tilejson.json"] * 1100])
@@ -443,14 +460,16 @@ def at_once(seed):
     web.tell(parts=False)
     with concurrent.futures.ThreadPoolExecutor(1) as pool:
         view = pool.submit(reader.view, [f"~1200{paths[0]}", f"^100{paths[1]}"])
-        time.sleep(0.7)
+        while not web.tell()["asked"]:
+            time.sleep(0.01)
+        time.sleep(0.5)  # until both questions know that the file comes as a whole
         web.tell()
         got = view.result()
     asked = web.tell()["asked"]
     assert got[0]["status"] == 499 and online.same(here.get(paths[1]), got[1]) and got[1]["ms"] > 1500 and not asked, (got[0]["status"], got[1]["status"], got[1]["ms"], asked)
     for p in (reader, here, web):
         p.close()
-    return (f"an opening without an answer, while ten others come one after the other, is tried again: it takes {first:.1f} s; 240 questions about twelve datasets at once: "
+    return (f"an opening without an answer, while forty others come one after the other, is tried again: it takes {first:.1f} s; 240 questions about twelve datasets at once: "
             f"{many} requests, {most} of them at the same time; a file that comes as a whole stays of use for the others when the question that it was fetched for is given up")
 
 
@@ -590,7 +609,7 @@ jobs = [(name, 450 + k, 250, k % 2 == 1) for k in range(4) for name in DATA]
 total, faults = collections.Counter(), collections.Counter()
 with concurrent.futures.ThreadPoolExecutor(16) as pool:
     changes = [pool.submit(f, seed) for f, seed in ((replaced, 7), (replaced_in_part, 8), (replaced_files, 14), (damaged, 9), (damaged, 10), (little, 12), (crowd, 13), (visits, 15), (at_once, 19),
-                                                    (same_name, 16), (nobody_waits, 17), (silence, 18), (again, 19), (always, 0), (bare, 11))]
+                                                    (same_name, 16), (same_name, 17), (nobody_waits, 17), (silence, 18), (again, 19), (always, 0), (bare, 11))]
     for c, f in pool.map(ask, jobs):
         total += c
         faults.update(f)
@@ -709,7 +728,8 @@ def changed(folder, *changes):
 
 
 def problems(b):
-    return [e for e in b.log if "openstreetmap" not in e.get("url", "")] + b.errors
+    # 499: a page that goes tells its worker that nobody waits any more, and is sometimes still there for the answer
+    return [e for e in b.log if "openstreetmap" not in e.get("url", "") and "a status of 499" not in e.get("text", "")] + b.errors
 
 
 with browser.Browser(1440, 900) as b:

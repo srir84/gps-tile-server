@@ -1,6 +1,6 @@
 """For step-45.sh: a web server that sends files (tests/wasm/range_server.py), the browser reader without a browser (tests/wasm/ask.mjs)
 that reads from it, gpstiles' own server to compare with, and random questions about the places and times that a dataset has."""
-import http.client, json, math, os, pathlib, random, struct, subprocess, threading, zlib
+import atexit, http.client, json, math, os, pathlib, random, struct, subprocess, threading, zlib
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 WORLD = "-180,-85.05112877980659,180,85.05112877980659"
@@ -12,6 +12,7 @@ class Program:
     def __init__(self, *command, **variables):
         self.process = subprocess.Popen([str(c) for c in command], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
                                         env={**os.environ, **variables})
+        atexit.register(self.process.kill)  # if a check fails, nobody closes it
 
     def ask(self, line):
         print(line, file=self.process.stdin, flush=True)
@@ -67,6 +68,7 @@ class Reader(Program):
 class Native:
     def __init__(self, binary, *files):
         self.process = subprocess.Popen([str(binary), "serve", "--port", "0", *map(str, files)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        atexit.register(self.process.kill)
         self.port = int(self.process.stdout.readline().split("127.0.0.1:")[1].split("/")[0])
         self.c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=120)
 

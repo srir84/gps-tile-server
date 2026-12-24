@@ -9,6 +9,7 @@ a line, and answers each with one line of JSON: "asked" since the last command: 
   {"faults": 0.1, "seed": 1}   every tenth answer is a wrong one (see FAULTS), {"kinds": ["cut"]}: in these ways only
   {"files": {"/a.gpt2": "/some/where/b.gpt2"}}   sends another file at that address from now on
   {"line": [40, 50]}           40 ms from question to answer, 50 Mbit/s for all together
+  {"late": {"/a.gpt2": 300}}   the answers about this file come so many milliseconds later than others
   {"crowd": 100}               until so many questions are there at the same time, it answers only when no new one has come for a second: then all
                                that it has. So their number doesn't depend on how fast the computer is
   {"parts": false}             sends whole files, whatever is asked for, like the simplest web servers
@@ -48,7 +49,7 @@ class Server(ThreadingHTTPServer):
 
     def __init__(self, folder):
         super().__init__(("127.0.0.1", 0), Handler)
-        self.folder, self.line, self.other = pathlib.Path(folder), Line(), {}
+        self.folder, self.line, self.other, self.late = pathlib.Path(folder), Line(), {}, {}
         self.faults, self.kinds, self.rng, self.lock = 0.0, FAULTS, random.Random(1), threading.Lock()
         self.log, self.times, self.start, self.made = [], [], time.monotonic(), collections.Counter()
         self.here = self.most = self.crowd = self.wave = 0
@@ -103,7 +104,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def answer(self, s, path):
         self.began = time.monotonic()
-        time.sleep(s.line.rtt)
+        time.sleep(s.line.rtt + s.late.get(path, 0) / 1000)
         name = pathlib.Path(s.other[path]) if path in s.other else s.folder / path.lstrip("/")
         wanted = re.fullmatch(r"bytes=(\d+)-(\d+)", self.headers.get("Range", "") if s.parts else "")
         with s.lock:
@@ -216,7 +217,7 @@ def main():
             if "seed" in command:
                 server.rng = random.Random(command["seed"])
             server.other.update(command.get("files", {}))
-            for name in ("parts", "shy", "others", "login", "kinds", "missing", "crowd"):
+            for name in ("late", "parts", "shy", "others", "login", "kinds", "missing", "crowd"):
                 setattr(server, name, command.get(name, getattr(server, name)))
             if "line" in command:
                 server.line.rtt, server.line.speed = command["line"][0] / 1000, command["line"][1] * 1e6 / 8
