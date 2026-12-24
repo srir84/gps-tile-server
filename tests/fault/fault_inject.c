@@ -3,7 +3,7 @@
  * while forwarding directly to real libc/POSIX/ASan calls with zero recursion. Linked ONLY into
  * build/<mode>/tests/{fault_unit,gpstiles-fi}. */
 #define _POSIX_C_SOURCE 200809L
-#define _DARWIN_C_SOURCE /* malloc_zone_statistics() */
+#define _DARWIN_C_SOURCE /* malloc_size() */
 #define GPSTILES_FAULT_INJECT 1
 
 #include "fault_inject.h"
@@ -20,15 +20,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#ifndef __has_feature
-#define __has_feature(x) 0
-#endif
-#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
-#define SANITIZED 1
-size_t __sanitizer_get_current_allocated_bytes(void); /* GCC doesn't come with the header that declares it */
-#elif defined(__APPLE__)
+#ifdef __APPLE__
 #include <malloc/malloc.h>
-#elif defined(__GLIBC__)
+#define malloc_usable_size malloc_size
+#else
 #include <malloc.h>
 #endif
 
@@ -50,8 +45,9 @@ static _Atomic int g_fi_force_1thread;
 static _Atomic int g_dir_synced; /* since the last rename of anything but a manifest */
 static _Atomic uint64_t g_unsafe_commits;
 static _Atomic size_t g_most_bytes;
-static _Atomic size_t g_held_before; /* 0: memory isn't watched */
-static _Atomic size_t g_most_held;
+static _Atomic int g_watch;
+static _Atomic int64_t g_held; /* what was taken since the watch began, less what was given back */
+static _Atomic int64_t g_most_held;
 static int g_fi_dump_counts;
 static void (*g_pread_hook)(uint64_t call_n, void *ctx);
 static void *g_pread_hook_ctx;
@@ -141,7 +137,7 @@ void fi_reset_all(void)
         atomic_store(&g_fi[i].action, FI_ACT_NONE);
     }
     atomic_store(&g_most_bytes, 0u);
-    atomic_store(&g_held_before, 0u);
+    atomic_store(&g_watch, 0);
     atomic_store(&g_fwrite_calls, 0u);
     atomic_store(&g_fflush_calls, 0u);
     atomic_store(&g_fi_force_1thread, 0);
@@ -206,37 +202,35 @@ size_t fi_most_bytes(void)
     return atomic_load(&g_most_bytes);
 }
 
-/* As the allocator counts it, since blocks are freed without telling anyone here. */
-static size_t held_bytes(void)
+/* The size of a block, as the allocator rounds it. What an allocator itself says of all blocks isn't what the program holds: macOS 15 now and
+ * then counts some that were given back. */
+static int64_t size_of(void *ptr)
 {
-#ifdef SANITIZED
-    return __sanitizer_get_current_allocated_bytes();
-#elif defined(__APPLE__)
-    malloc_statistics_t all;
-    malloc_zone_statistics(NULL, &all);
-    return all.size_in_use;
-#elif defined(__GLIBC__) && __GLIBC_PREREQ(2, 33)
-    struct mallinfo2 all = mallinfo2();
-    return all.uordblks + all.hblkhd;
-#else
-    return 0u;
-#endif
+    return atomic_load(&g_watch) != 0 && ptr != NULL ? (int64_t)malloc_usable_size(ptr) : 0;
+}
+
+static void *took(void *ptr)
+{
+    atomic_fetch_add(&g_held, size_of(ptr));
+    return ptr;
+}
+
+void fi_free(void *ptr)
+{
+    atomic_fetch_sub(&g_held, size_of(ptr));
+    free(ptr);
 }
 
 void fi_watch_memory(void)
 {
-    atomic_store(&g_most_held, 0u);
-    atomic_store(&g_held_before, held_bytes());
+    atomic_store(&g_most_held, 0);
+    atomic_store(&g_held, 0);
+    atomic_store(&g_watch, 1);
 }
 
 size_t fi_most_held(void)
 {
-    return atomic_load(&g_most_held);
-}
-
-int fi_can_watch(void)
-{
-    return held_bytes() > 0u;
+    return (size_t)atomic_load(&g_most_held);
 }
 
 static enum fi_action fi_step(enum fi_class cls)
@@ -259,9 +253,9 @@ static enum fi_action fi_alloc_step(size_t bytes)
     size_t most = atomic_load(&g_most_bytes);
     while (bytes > most && !atomic_compare_exchange_weak(&g_most_bytes, &most, bytes)) {
     }
-    const size_t before = atomic_load(&g_held_before), held = before > 0u ? held_bytes() + bytes : 0u;
-    most = atomic_load(&g_most_held);
-    while (held > before + most && !atomic_compare_exchange_weak(&g_most_held, &most, held - before)) {
+    const int64_t held = atomic_load(&g_watch) != 0 ? atomic_load(&g_held) + (int64_t)bytes : 0;
+    int64_t most_held = atomic_load(&g_most_held);
+    while (held > most_held && !atomic_compare_exchange_weak(&g_most_held, &most_held, held)) {
     }
     return fi_step(FI_ALLOC);
 }
@@ -441,7 +435,7 @@ void *sys_malloc(size_t size)
         errno = ENOMEM;
         return NULL;
     }
-    return malloc(size);
+    return took(malloc(size));
 }
 
 void *sys_calloc(size_t nmemb, size_t size)
@@ -450,7 +444,7 @@ void *sys_calloc(size_t nmemb, size_t size)
         errno = ENOMEM;
         return NULL;
     }
-    return calloc(nmemb, size);
+    return took(calloc(nmemb, size));
 }
 
 void *sys_realloc(void *ptr, size_t size)
@@ -460,7 +454,11 @@ void *sys_realloc(void *ptr, size_t size)
         errno = ENOMEM;
         return NULL;
     }
-    return realloc(ptr, size);
+    const int64_t before = size_of(ptr);
+    void *now = realloc(ptr, size);
+    if (now != NULL)
+        atomic_fetch_add(&g_held, size_of(now) - before);
+    return now;
 }
 
 char *sys_strdup(const char *s)
@@ -469,14 +467,17 @@ char *sys_strdup(const char *s)
         errno = ENOMEM;
         return NULL;
     }
-    return strdup(s);
+    return took(strdup(s));
 }
 
 int sys_posix_memalign(void **memptr, size_t alignment, size_t size)
 {
     if (fi_alloc_step(size) != FI_ACT_NONE)
         return ENOMEM; /* POSIX: positive error code, *memptr untouched */
-    return posix_memalign(memptr, alignment, size);
+    const int rc = posix_memalign(memptr, alignment, size);
+    if (rc == 0)
+        (void)took(*memptr);
+    return rc;
 }
 
 int sys_fstat(int fd, struct stat *st)

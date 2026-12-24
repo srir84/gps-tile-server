@@ -76,7 +76,7 @@ cat > "$work/bin/bad-tiles" <<'PY'
 # Answers like gpstiles serve, wrong in one way, named by how it is called: bad-tiles (tiles are text),
 # corrupt-png (a PNG whose image data doesn't inflate), missing-id (lists no dataset), no-404 (a bad URL gets
 # 200), no-page (nothing at /), wrong-page (an answer at /, but not the map page). The smoke test must refuse each.
-import http.server, json, os, sys
+import http.server, json, os, socketserver, sys
 mode, args = os.path.basename(sys.argv[0]), sys.argv[1:]
 port = int(args[args.index("--port") + 1])
 ids = [os.path.basename(a)[:-5] if a.endswith(".gpt2") else os.path.basename(a)[:-4]
@@ -110,8 +110,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body or b"")
     def log_message(self, *args):
         pass
-server = http.server.HTTPServer(("127.0.0.1", port), Handler)
-print(f"gpstiles serve: http://127.0.0.1:{server.server_port}/", flush=True)
+socketserver.TCPServer.allow_reuse_address = True  # not HTTPServer: that looks up the computer's name first, which can take long
+server = socketserver.TCPServer(("127.0.0.1", port), Handler)
+print(f"gpstiles serve: http://127.0.0.1:{server.server_address[1]}/", flush=True)
 server.serve_forever()
 PY
 for mode in bad-tiles corrupt-png missing-id no-404 no-page wrong-page; do
@@ -123,7 +124,7 @@ done
 # page in the program. Its tile is read from a fixed path, as a deploy copies only the program.
 cat > "$work/bin/old-release" <<'PY'
 #!/usr/bin/env python3
-import http.server, json, os, sys
+import http.server, json, os, socketserver, sys
 args = sys.argv[1:]
 port = int(args[args.index("--port") + 1])
 if any(a.endswith(".gpt2") for a in args):
@@ -140,8 +141,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body or b"")
     def log_message(self, *args):
         pass
-server = http.server.HTTPServer(("127.0.0.1", port), Handler)
-print(f"gpstiles serve: http://127.0.0.1:{server.server_port}/", flush=True)
+socketserver.TCPServer.allow_reuse_address = True  # not HTTPServer: that looks up the computer's name first, which can take long
+server = socketserver.TCPServer(("127.0.0.1", port), Handler)
+print(f"gpstiles serve: http://127.0.0.1:{server.server_address[1]}/", flush=True)
 server.serve_forever()
 PY
 build/gpstiles render "$work/tiny.gpt" 0 0 0 -o "$work/bin/old-release.png" > /dev/null || fail "can't draw a tile"

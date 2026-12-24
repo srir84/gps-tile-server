@@ -75,7 +75,7 @@ LIB_UNLOAD_BIN  := $(B)/tests/unload
 REMOTE_TEST_BIN := $(B)/tests/remote
 SIDECAR_REPLAY_BIN := $(B)/tests/sidecar_replay
 # Test-only fault-injection flags (linked only into build/*/tests/{fault_unit,gpstiles-fi}).
-FAULT_CFLAGS     = $(ALL_CFLAGS) -DGPSTILES_FAULT_INJECT -Itests/fault
+FAULT_CFLAGS     = $(ALL_CFLAGS) -DGPSTILES_FAULT_INJECT -Itests/fault -Dfree=fi_free
 
 objects = $(patsubst %.c,$(B)/obj/%.o,$(1))
 
@@ -104,7 +104,7 @@ endif
 
 # Everything is rebuilt when the compiler or its flags change, so `make sanitize` can never
 # reuse objects built without sanitizers. Stamps are skipped during `make -n` dry runs.
-BUILD_CONFIG := $(CC) $(ALL_CFLAGS) $(COLD_CFLAGS) $(COLD_OBJ) $(OZ) $(SMALLEST_OBJ) $(GC_LDFLAGS) $(SO_LDFLAGS) $(LDLIBS)
+BUILD_CONFIG := $(CC) $(ALL_CFLAGS) $(FAULT_CFLAGS) $(COLD_CFLAGS) $(COLD_OBJ) $(OZ) $(SMALLEST_OBJ) $(GC_LDFLAGS) $(SO_LDFLAGS) $(LDLIBS)
 CONFIG_STAMP := $(B)/.build-config
 VERSION_H    := $(B)/gen/version.h
 _DRY_RUN     := $(filter n -n,$(MAKEFLAGS))$(findstring n,$(firstword $(filter-out --% %=%,$(MAKEFLAGS))))

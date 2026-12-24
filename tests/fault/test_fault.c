@@ -1137,7 +1137,7 @@ static void test_verify_memory(void)
     close(fd);
     if (st != VERIFY_OK || r.count != 540000u)
         failf("verify_memory", r.count, 0, "a right file isn't right");
-    if (fi_can_watch() ? most < 1048576u || most > 5u * 1048576u : most != 0u)
+    if (most < 1048576u || most > 5u * 1048576u)
         failf("verify_memory", most, 0, "verify holds more than 5 MiB, or nothing was measured");
     g_total_sweeps++;
 }

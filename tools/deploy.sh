@@ -160,25 +160,27 @@ stop_process() {
 
 # Runs a program on the datasets on a free port and smoke-tests it, before the service is touched.
 preflight() {
-    local binary=$1 conf=${2:-$HOME_DIR/datasets.conf} log=$HOME_DIR/logs/preflight.log files=() line port= pid status=1
+    local binary=$1 conf=${2:-$HOME_DIR/datasets.conf} log=$HOME_DIR/logs/preflight.log files=() line port= pid status=1 why=
     while IFS= read -r line; do
         files+=("$line")
     done < <(datasets "$conf")
     "$binary" serve --host 127.0.0.1 --port 0 "${files[@]}" > "$log" 2>&1 &
     pid=$!
     preflight_pid=$pid # stopped by the exit trap if the deploy is interrupted
-    for _ in $(seq 50); do
+    # A minute: the first start of a new program can take many seconds while macOS looks at it, or on a busy machine.
+    for _ in $(seq 300); do
         port=$(sed -n 's|^gpstiles serve: http://127.0.0.1:\([0-9]*\)/$|\1|p' "$log")
         [ -n "$port" ] && break
         kill -0 "$pid" 2> /dev/null || break
         sleep 0.2
     done
+    [ -n "$port" ] || ! kill -0 "$pid" 2> /dev/null || why=" (after a minute it doesn't say yet where it listens)"
     if [ -n "$port" ] && smoke_url "http://127.0.0.1:$port" "$binary" "$conf"; then
         status=0
     fi
     stop_process "$pid"
     preflight_pid=
-    [ $status = 0 ] || say "pre-flight: the new program fails on these datasets. Its output: $(tail -3 "$log" | tr '\n' ' ')"
+    [ $status = 0 ] || say "pre-flight: the new program fails on these datasets$why. Its output: $(tail -3 "$log" | tr '\n' ' ')"
     return $status
 }
 

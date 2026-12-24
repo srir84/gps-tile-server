@@ -49,7 +49,7 @@ size_t fi_most_bytes(void);
 /* From fi_watch_memory() on: the most bytes that the program held at a time, besides those that it held before. */
 void fi_watch_memory(void);
 size_t fi_most_held(void);
-int fi_can_watch(void); /* 0: this system's allocator doesn't tell */
+void fi_free(void *ptr); /* what free() is in the files that are built for faults (Makefile), so that what is given back is counted, too */
 /* Manifests (*.gpsm) renamed into place while the folder's names, those of their segments among them, weren't synced. */
 uint64_t fi_unsafe_commits(void);
 
