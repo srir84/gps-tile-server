@@ -9,6 +9,8 @@ a line, and answers each with one line of JSON: "asked" since the last command: 
   {"faults": 0.1, "seed": 1}   every tenth answer is a wrong one (see FAULTS), {"kinds": ["cut"]}: in these ways only
   {"files": {"/a.gpt2": "/some/where/b.gpt2"}}   sends another file at that address from now on
   {"line": [40, 50]}           40 ms from question to answer, 50 Mbit/s for all together
+  {"crowd": 100}               until so many questions are there at the same time, it answers only when no new one has come for a second: then all
+                               that it has. So their number doesn't depend on how fast the computer is
   {"parts": false}             sends whole files, whatever is asked for, like the simplest web servers
   {"shy": true}                doesn't say which part of a file it sends: a page can't see that of another server, unless that allows it
   {"others": false}            doesn't let pages of other servers read its files
@@ -49,7 +51,8 @@ class Server(ThreadingHTTPServer):
         self.folder, self.line, self.other = pathlib.Path(folder), Line(), {}
         self.faults, self.kinds, self.rng, self.lock = 0.0, FAULTS, random.Random(1), threading.Lock()
         self.log, self.times, self.start, self.made = [], [], time.monotonic(), collections.Counter()
-        self.here = self.most = 0
+        self.here = self.most = self.crowd = self.wave = 0
+        self.newest = 0.0
         self.turn, self.parts, self.shy, self.others, self.login, self.missing = None, True, False, True, False, 404
 
     def handle_error(self, request, client_address):
@@ -76,12 +79,27 @@ class Handler(BaseHTTPRequestHandler):
         with s.lock:
             s.here += 1
             s.most = max(s.most, s.here)
+            s.newest, wave = time.monotonic(), s.wave
+        self.waits = True
         try:
+            while s.crowd and s.wave == wave:
+                with s.lock:
+                    if s.here >= s.crowd:
+                        s.crowd = 0
+                    elif s.wave == wave and time.monotonic() - s.newest > 1:
+                        s.newest, s.wave = time.monotonic(), wave + 1
+                time.sleep(0.002)
             with s.turn or contextlib.nullcontext():
                 self.answer(s, path)
         finally:
-            with s.lock:
-                s.here -= 1
+            self.answered()
+
+    def answered(self):
+        """Counted before the last bytes are on their way: whoever has them can ask the next question at once."""
+        if self.waits:
+            self.waits = False
+            with self.server.lock:
+                self.server.here -= 1
 
     def answer(self, s, path):
         self.began = time.monotonic()
@@ -147,6 +165,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == "HEAD" or fault == "empty":
             return
         if isinstance(body, bytes):
+            self.answered()
             return self.wfile.write(body)
         name, at, end = body
         if fault == "drip":  # as if it came soon, but it never will
@@ -169,8 +188,10 @@ class Handler(BaseHTTPRequestHandler):
                     i = wrong - at
                     data[i:i + (64 if fault == "wrong bytes" else 1)] = bytes(b ^ 0x5A for b in data[i:i + (64 if fault == "wrong bytes" else 1)])
                 s.line.wait(len(data))
-                self.wfile.write(data)
                 at += len(data)
+                if at >= end:
+                    self.answered()
+                self.wfile.write(data)
         if fault == "silent":
             self.until_the_reader_hangs_up()
         if fault == "cut":
@@ -195,7 +216,7 @@ def main():
             if "seed" in command:
                 server.rng = random.Random(command["seed"])
             server.other.update(command.get("files", {}))
-            for name in ("parts", "shy", "others", "login", "kinds", "missing"):
+            for name in ("parts", "shy", "others", "login", "kinds", "missing", "crowd"):
                 setattr(server, name, command.get(name, getattr(server, name)))
             if "line" in command:
                 server.line.rtt, server.line.speed = command["line"][0] / 1000, command["line"][1] * 1e6 / 8

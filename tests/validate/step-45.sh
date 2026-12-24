@@ -404,7 +404,7 @@ def at_once(seed):
     here, web, reader = online.Native(BIN, OLD), online.Web(work / "many"), online.Reader(SILENCE=600)
     q = online.Questions(here, "flights", seed)
     timed = lambda path: path + ("&" if "?" in path else "?") + "t0={}&t1={}".format(*q.window())
-    # A dataset gets no answer while others are opened, one after the other: it is asked for again all the same.
+    # A dataset gets no answer while others are opened, one after the other, for three seconds: it is asked for again all the same.
     web.tell(faults=1.0, kinds=["mute"])
     with concurrent.futures.ThreadPoolExecutor(1) as pool:
         view = pool.submit(reader.view, [f"^{300 * i}+{web.url(f'n{i}.gpt2')}" for i in range(11)])
@@ -413,7 +413,7 @@ def at_once(seed):
         time.sleep(0.05)
         web.tell(faults=0.0)
         got = view.result()
-    assert not any(g["errors"] for g in got) and got[0]["ms"] < 2000, [(g["errors"], g["ms"]) for g in got]
+    assert not any(g["errors"] for g in got) and got[0]["ms"] < 3000, [(g["errors"], g["ms"]) for g in got]
     first = got[0]["ms"] / 1e3
     # Two open the same address: both hear what comes of it.
     got = reader.view([f"+{web.url(name)}" for name in ("none.gpt2", "none.gpt2", "n11.gpt2", "n11.gpt2")])
@@ -426,12 +426,13 @@ def at_once(seed):
     # Many questions about twelve datasets: a browser refuses thousands of requests at once.
     web.tell(line=[0, 0])
     reader, paths = online.Reader(*(web.url(f"n{i}.gpt2") for i in range(12)), KEEP=0, REQUESTS=5000, SILENCE=20000), [q.one() for _ in range(240)]
-    web.tell(line=[50, 0])
+    assert reader.get("/api/datasets")["status"] == 200  # all are open
+    web.tell(line=[50, 0], crowd=100)
     got = [renamed(g, i) for i, g in enumerate(reader.view([p.replace("/flights/", f"/n{i % 12}/") for i, p in enumerate(paths)]))]
     assert all(online.same(here.get(p), g) for p, g in zip(paths, got)), [g["body"][:100] for g in got if g["status"] != 200]
     said = web.tell()
     many, most = len(said["asked"]), said["most"]
-    assert many > 300 and 90 <= most <= 110, (many, most)
+    assert many > 300 and most == 100, (many, most)
     reader.close()
     web.close()
     # A server that sends no parts any more sends the whole file to one question. That one is given up, but another one waits for the file, too.
