@@ -437,18 +437,23 @@ def test_stopped_commands_leave_no_files():
             done = folder()
             assert (done == before) == (name == "add"), (name, sorted(done))
             put_back()
-            stopped = 0
-            for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT) * 3:
+            stopped, wait = 0, 0.02
+            for i, sig in enumerate((signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT) * 25):
+                if i >= 12 and stopped >= 3:
+                    break
                 proc = subprocess.Popen([BIN] + [str(c) for c in command], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 while proc.poll() is None and not any(".mtmp-" in n for n in os.listdir(store)):
                     pass
-                time.sleep(rng.random() * 0.02)
+                time.sleep(rng.random() * wait)
                 proc.send_signal(sig)
                 rc = proc.wait(timeout=30)
                 left = folder()
                 # Either nothing happened or everything did (the last steps are held together, then the signal arrives).
                 assert left in (before, done), (name, sig, rc, sorted(set(left) ^ set(before)))
-                stopped += rc == -sig and left == before
+                if rc == -sig and left == before:
+                    stopped += 1
+                else:
+                    wait *= 0.8  # too late: on this machine the command takes less time
                 put_back()
             assert stopped >= 3, (name, stopped)
 
