@@ -1019,10 +1019,10 @@ static void manifest_commits_read_only_what_changes(void)
     CHECK(mkdtemp(dir) != NULL);
     struct pt_rec *pts = malloc(PER_FILE * sizeof *pts);
     CHECK(pts != NULL);
-    uint32_t place[64][2];
+    uint32_t place[64][2]; /* none of them near the world's edges */
     for (unsigned i = 0u; i < 64u; i++) {
-        place[i][0] = (uint32_t)check_rand();
-        place[i][1] = (uint32_t)check_rand();
+        place[i][0] = (1u << 29) + (uint32_t)(check_rand() % (UINT32_MAX - (1u << 30)));
+        place[i][1] = (1u << 29) + (uint32_t)(check_rand() % (UINT32_MAX - (1u << 30)));
     }
     for (int even = 0; even < 2; even++) {
         char man[256], seg[NFILES][256], err[256] = "";
@@ -1030,7 +1030,10 @@ static void manifest_commits_read_only_what_changes(void)
         for (unsigned f = 0u; f < NFILES; f++) {
             for (unsigned i = 0u; i < PER_FILE; i++) {
                 uint32_t x = (uint32_t)check_rand(), y = (uint32_t)check_rand();
-                if (!even) { /* as devices report: the same places again and again, some exactly, some nearly */
+                if (!even && i % 5u == 4u) { /* a tenth near each of two corners: the view box ends in the middle of these, now here, now a little beside */
+                    x = (i % 10u == 4u ? 1u << 28 : 0xE8000000u) + x % (100u << 16);
+                    y = (i % 10u == 4u ? 1u << 28 : 0xE8000000u) + y % (100u << 16);
+                } else if (!even) { /* as devices report: the same places again and again, some exactly, some nearly */
                     const unsigned at = (unsigned)((check_rand() % 64u) * (check_rand() % 64u) / 64u);
                     const unsigned near = (unsigned)(check_rand() % 24u);
                     x = place[at][0] + (i % 3u == 0u ? x >> (31u - near) : 0u);

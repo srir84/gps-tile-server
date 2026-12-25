@@ -8,12 +8,12 @@
 #include <sys/types.h>
 
 #include "gpt2.h"
+#include "mapstats.h"
 #include "import.h"
 #include "radix.h"
 #include "wm.h"
 #include "sys.h"
 
-#define HISTOGRAM_BUCKETS 65536 /* top 16 bits of x or y: ~600 m at the equator */
 #define OUT_CODES 8192
 
 struct build {
@@ -318,68 +318,9 @@ static void sift_down(size_t *heap, size_t n, const struct run *runs, size_t i)
     }
 }
 
-/* Header stats, counted one sorted code at a time. */
-struct stats {
-    struct build_header *h;
-    uint64_t pixel[GEO_MAX_ZOOM + 1], same[GEO_MAX_ZOOM + 1]; /* current pixel per zoom, and its count so far */
-    uint64_t *hist_x, *hist_y;
-};
-
-static void count_point(struct stats *s, uint64_t code)
-{
-    struct build_header *h = s->h;
-    uint32_t x, y;
-    geo_split(code, &x, &y);
-    if (h->count == 0) {
-        h->min_x = h->max_x = x;
-        h->min_y = h->max_y = y;
-    }
-    h->min_x = x < h->min_x ? x : h->min_x;
-    h->max_x = x > h->max_x ? x : h->max_x;
-    h->min_y = y < h->min_y ? y : h->min_y;
-    h->max_y = y > h->max_y ? y : h->max_y;
-    s->hist_x[x >> 16]++;
-    s->hist_y[y >> 16]++;
-    /* Codes arrive sorted, so the points of one pixel arrive together. */
-    for (unsigned z = 0; z <= GEO_MAX_ZOOM; z++) {
-        uint64_t pixel = code >> (48 - 2 * z); /* top 2(z + 8) bits */
-        if (h->count > 0 && pixel == s->pixel[z]) {
-            s->same[z]++;
-        } else {
-            s->pixel[z] = pixel;
-            s->same[z] = 1;
-        }
-        if (s->same[z] > h->max_pixel_count[z])
-            h->max_pixel_count[z] = s->same[z];
-    }
-    h->count++;
-}
-
-/* The histogram bucket holding the point of 0-based rank `rank` (rank < number of points). */
-static uint32_t bucket_of_rank(const uint64_t *hist, uint64_t rank)
-{
-    uint64_t seen = 0;
-    uint32_t bucket = 0;
-    for (; bucket < HISTOGRAM_BUCKETS - 1; bucket++) {
-        seen += hist[bucket];
-        if (seen > rank)
-            break;
-    }
-    return bucket;
-}
-
-static void set_view_box(struct build_header *h, const uint64_t *hist_x, const uint64_t *hist_y)
-{
-    uint64_t cut = h->count / 20; /* 5% from each end (DESIGN §9.3: 1% let GeoLife's travels set the view) */
-    h->view_min_x = bucket_of_rank(hist_x, cut) << 16;
-    h->view_min_y = bucket_of_rank(hist_y, cut) << 16;
-    h->view_max_x = bucket_of_rank(hist_x, h->count - 1 - cut) << 16 | 0xFFFF;
-    h->view_max_y = bucket_of_rank(hist_y, h->count - 1 - cut) << 16 | 0xFFFF;
-}
-
 /* Merges every run into `out` (v1 flat codes) or `v2` (streaming .gpt2 superblocks), counting stats. */
 static enum build_status merge(struct build *b, FILE *out, struct gpt2_writer *v2, uint64_t pyr_thresh,
-                               struct stats *s)
+                               struct mapstats_count *s, struct build_header *h)
 {
     enum build_status status = BUILD_NO_MEMORY;
     size_t n = b->run_count;
@@ -416,7 +357,7 @@ static enum build_status merge(struct build *b, FILE *out, struct gpt2_writer *v
     while (n > 0) {
         struct run *r = &runs[heap[0]];
         uint64_t code = r->buf[r->next];
-        count_point(s, code);
+        mapstats_count_point(s, h, code);
         if (v2 != NULL) {
             status = gpt2_writer_push(v2, code);
             if (status != BUILD_OK)
@@ -503,7 +444,7 @@ static void pair_sift_down(size_t *heap, size_t n, const struct pair_run *runs, 
 }
 
 static enum build_status merge_timed(struct build *b, struct gpt2_writer *v2, uint64_t pyr_thresh,
-                                     const struct wm_params *wm_p, struct stats *s)
+                                     const struct wm_params *wm_p, struct mapstats_count *s, struct build_header *h)
 {
     enum build_status status = BUILD_NO_MEMORY;
     size_t n = b->run_count;
@@ -539,7 +480,7 @@ static enum build_status merge_timed(struct build *b, struct gpt2_writer *v2, ui
         struct pair_run *r = &runs[heap[0]];
         struct radix_pair rec = r->buf[r->next];
         int64_t ts = (int64_t)(rec.tkey ^ (UINT64_C(1) << 63));
-        count_point(s, rec.code);
+        mapstats_count_point(s, h, rec.code);
         status = gpt2_writer_push_timed(v2, rec.code, wm_bucket_of(wm_p, ts));
         if (status != BUILD_OK)
             goto done;
@@ -628,19 +569,17 @@ enum build_status build_finish_opts(struct build *b, FILE *out, const struct bui
             return status;
         if (set_slot)
             gpt2_writer_set_epoch_slot(v2, opts->grid_anchor, slot_k, b->t_min);
-        if (b->run_count > 0) {
-            struct stats s = {header, {0}, {0}, sys_calloc(HISTOGRAM_BUCKETS, sizeof(uint64_t)),
-                              sys_calloc(HISTOGRAM_BUCKETS, sizeof(uint64_t))};
-            if (s.hist_x == NULL || s.hist_y == NULL)
+        if (opts != NULL && opts->by_time)
+            status = gpt2_writer_set_time_order(v2);
+        if (status == BUILD_OK && b->run_count > 0) {
+            struct mapstats_count s;
+            if (mapstats_count_start(&s) != 0)
                 status = BUILD_NO_MEMORY;
             else if (wm_ptr != NULL)
-                status = merge_timed(b, v2, pyr_thresh, wm_ptr, &s);
+                status = merge_timed(b, v2, pyr_thresh, wm_ptr, &s, header);
             else
-                status = merge(b, out, v2, pyr_thresh, &s);
-            if (status == BUILD_OK)
-                set_view_box(header, s.hist_x, s.hist_y);
-            free(s.hist_x);
-            free(s.hist_y);
+                status = merge(b, out, v2, pyr_thresh, &s, header);
+            mapstats_count_end(&s, header);
         }
         if (status == BUILD_OK)
             status = gpt2_writer_finish(v2, header);
@@ -656,13 +595,9 @@ enum build_status build_finish_opts(struct build *b, FILE *out, const struct bui
     if (sys_fwrite(bytes, 1, sizeof bytes, out) != sizeof bytes)
         return BUILD_WRITE_ERROR;
     if (b->run_count > 0) {
-        struct stats s = {header, {0}, {0}, sys_calloc(HISTOGRAM_BUCKETS, sizeof(uint64_t)),
-                          sys_calloc(HISTOGRAM_BUCKETS, sizeof(uint64_t))};
-        status = s.hist_x != NULL && s.hist_y != NULL ? merge(b, out, NULL, 0, &s) : BUILD_NO_MEMORY;
-        if (status == BUILD_OK)
-            set_view_box(header, s.hist_x, s.hist_y);
-        free(s.hist_x);
-        free(s.hist_y);
+        struct mapstats_count s;
+        status = mapstats_count_start(&s) == 0 ? merge(b, out, NULL, 0, &s, header) : BUILD_NO_MEMORY;
+        mapstats_count_end(&s, header);
         if (status != BUILD_OK)
             return status;
     }

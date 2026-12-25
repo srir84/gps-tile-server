@@ -119,6 +119,10 @@ void manifest_encode_wire(const struct manifest_wire *w, const struct mapstats_n
 
 /* ---- Open / Close / Health / Cache Management ---- */
 
+/* In place of a cache, to change, merge or check a manifest, not to ask for its points: what its files keep in memory for questions about
+ * short times (docs/FORMAT.md 4.8), up to 150 MB for 64 of them, is freed as soon as it is checked. */
+#define MANIFEST_UNASKED ((struct blkcache *)-1)
+
 /* Opens a manifest and all its files from pre-read manifest bytes + open .gpt2 fds, the rollup's last (used by WASM and
  * tests). Takes unconditional ownership of fds[0..file_count-1]: keeps them open on success, closes all on error. */
 int manifest_open_handles(const unsigned char *man_buf, size_t man_len, const int *fds, const uint64_t *sizes,
@@ -246,6 +250,7 @@ struct manifest_merge_opts {
     int has_grid;
     int64_t grid_anchor;
     uint32_t grid_step;
+    int by_time; /* the result has its points in the order of their times, too; 0: only if all inputs do */
 };
 
 int manifest_cmd_merge_compact(const char *in_manifest, const char *out_manifest,

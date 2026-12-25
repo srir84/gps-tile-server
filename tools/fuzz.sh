@@ -154,7 +154,7 @@ run_soak_impl() {
     local mode="$1"      # "cpu_hours" or "wall_sec"
     local val="$2"
     build_targets_into "$OUT_DIR" "${ALL_TARGETS[*]}"
-    build_targets_into "${OUT_DIR}_small" "gpt2" "-DGPT2_SINGLE_PASS_MAX_BYTES=256 -DWM_SINGLE_PASS_MAX_META=256 -DGPT2_STAGE_SIZE=256 -DWM_OPEN_STAGE_SIZE=256"
+    build_targets_into "${OUT_DIR}_small" "gpt2" "-DGPT2_SINGLE_PASS_MAX_BYTES=256 -DWM_SINGLE_PASS_MAX_META=256 -DGPT2_STAGE_SIZE=256 -DWM_OPEN_STAGE_SIZE=256 -DWM_TELL_MOST=2"
 
     local rhash ehash git_head
     rhash="$(compute_source_sha256)"
@@ -357,7 +357,7 @@ run_merge() {
         [ -d "$d" ] && has_small=1 && break
     done
     if [ "$has_small" -eq 1 ] && [ ! -x "${OUT_DIR}_small/fuzz_gpt2" ]; then
-        build_targets_into "${OUT_DIR}_small" "gpt2" "-DGPT2_SINGLE_PASS_MAX_BYTES=256 -DWM_SINGLE_PASS_MAX_META=256 -DGPT2_STAGE_SIZE=256 -DWM_OPEN_STAGE_SIZE=256"
+        build_targets_into "${OUT_DIR}_small" "gpt2" "-DGPT2_SINGLE_PASS_MAX_BYTES=256 -DWM_SINGLE_PASS_MAX_META=256 -DGPT2_STAGE_SIZE=256 -DWM_OPEN_STAGE_SIZE=256 -DWM_TELL_MOST=2"
     fi
 
     for t in "${ALL_TARGETS[@]}"; do

@@ -2,7 +2,9 @@
  * libFuzzer targets (DESIGN §12.9, TESTING §9). Compiles with plain cc (no libFuzzer runtime)
  * and runs in `make check`, `make sanitize`, and `make tsan`. With GPSTILES_WASM it is a program of its own, for the target that
  * is built from the browser reader's sources.
- * catches: regressions against fuzz-discovered edge cases or vacuous replay corpora (0 valid opens). */
+ *   fuzz_replay [CORPUS [GOLDEN]]    also gives a target the golden files (docs/FORMAT.md, tests/golden/format) that it can take
+ * catches: regressions against fuzz-discovered edge cases or vacuous replay corpora (0 valid opens); a target that calls a right answer about a
+ * golden file wrong, which would end hours of fuzzing. */
 #define _POSIX_C_SOURCE 200809L
 
 #include <dirent.h>
@@ -27,19 +29,20 @@
 struct target_entry {
     const char *name;
     int (*fn)(const uint8_t *, size_t);
+    const char *golden; /* how the names of the golden files end that it takes as they are; NULL: none */
 };
 
 static const struct target_entry TARGETS[] = {
 #ifdef GPSTILES_WASM
-    {"sidecar", fuzz_sidecar_one},
+    {"sidecar", fuzz_sidecar_one, NULL},
 #else
-    {"for64", fuzz_for64_one},
-    {"gpt2", fuzz_gpt2_one},
-    {"wm", fuzz_wm_one},
-    {"http", fuzz_http_one},
-    {"import", fuzz_import_one},
-    {"counts", fuzz_counts_one},
-    {"manifest", fuzz_manifest_one},
+    {"for64", fuzz_for64_one, NULL},
+    {"gpt2", fuzz_gpt2_one, ".gpt2"},
+    {"wm", fuzz_wm_one, NULL},
+    {"http", fuzz_http_one, NULL},
+    {"import", fuzz_import_one, NULL},
+    {"counts", fuzz_counts_one, ".counts"},
+    {"manifest", fuzz_manifest_one, ".gpsm"},
 #endif
 };
 
@@ -102,6 +105,7 @@ static FILE *seed_open_tmp(void *ctx)
 }
 
 /* slot_bucket > 0: a slot file whose first point is in that bucket of its slot. */
+/* `timed`: 2 for the points also in the order of their times. */
 static int write_gpt2_seed_slot(const char *path, size_t n, int timed, uint64_t pyr_thresh, uint32_t step, uint32_t slot_bucket)
 {
     FILE *in = tmpfile();
@@ -148,6 +152,7 @@ static int write_gpt2_seed_slot(const char *path, size_t n, int timed, uint64_t 
     struct build_finish_opts opts = {.format = BUILD_FORMAT_V2,
                                      .pyr_thresh = pyr_thresh,
                                      .time_step = step,
+                                     .by_time = timed == 2,
                                      .min_time_step_out = NULL,
                                      .has_grid = slot_bucket > 0u,
                                      .grid_anchor = INT64_C(1700000000) - (int64_t)slot_bucket * step,
@@ -289,7 +294,7 @@ static int gen_seeds(const char *root)
     }
 
     /* 2. gpt2 seeds: empty, small untimed, small timed, multi-block pyramid+pad timed, two slot files: the time index of
-     * the first counts from the slot's start, that of the second from inside it */
+     * the first counts from the slot's start, that of the second from inside it. Three of them also with the points by time */
     snprintf(p, sizeof p, "%s/gpt2/seed_empty.bin", root);
     if (write_gpt2_seed(p, 0u, 0, 4096u, 60u) != 0)
         return 1;
@@ -307,6 +312,16 @@ static int gen_seeds(const char *root)
         return 1;
     snprintf(p, sizeof p, "%s/gpt2/seed_slot_from_inside.bin", root);
     if (write_gpt2_seed_slot(p, 40u, 1, 4096u, 60u, 1001u) != 0)
+        return 1;
+
+    snprintf(p, sizeof p, "%s/gpt2/seed_by_time_small.bin", root);
+    if (write_gpt2_seed(p, 200u, 2, 4096u, 60u) != 0)
+        return 1;
+    snprintf(p, sizeof p, "%s/gpt2/seed_by_time_pyramid.bin", root);
+    if (write_gpt2_seed(p, 4500u, 2, 4096u, 60u) != 0)
+        return 1;
+    snprintf(p, sizeof p, "%s/gpt2/seed_by_time_slot.bin", root);
+    if (write_gpt2_seed_slot(p, 40u, 2, 4096u, 60u, 1001u) != 0)
         return 1;
 
     /* 3. wm seeds: 1-bit constant, 8-bit multi-line, 448-multiple sentinel, 16-bit */
@@ -371,7 +386,8 @@ static int gen_seeds(const char *root)
 
 #endif
 
-static int replay_dir(const struct target_entry *t, const char *dir_path, size_t *ran_out)
+/* Gives the target every file of the folder whose name ends like this. */
+static int replay_dir(const struct target_entry *t, const char *dir_path, const char *ending, size_t *ran_out)
 {
     DIR *d = opendir(dir_path);
     if (d == NULL) {
@@ -382,7 +398,8 @@ static int replay_dir(const struct target_entry *t, const char *dir_path, size_t
     size_t cnt = 0u, cap = 0u;
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
-        if (de->d_name[0] == '.')
+        const size_t len = strlen(de->d_name), end = strlen(ending);
+        if (de->d_name[0] == '.' || len < end || strcmp(de->d_name + len - end, ending) != 0)
             continue;
         if (cnt == cap) {
             size_t ncap = cap == 0u ? 32u : cap * 2u;
@@ -449,7 +466,7 @@ int main(int argc, char **argv)
         char dir[512];
         snprintf(dir, sizeof dir, "%s/%s", root, TARGETS[i].name);
         size_t ran = 0u;
-        if (replay_dir(&TARGETS[i], dir, &ran) != 0)
+        if (replay_dir(&TARGETS[i], dir, "", &ran) != 0)
             return 1;
         total += ran;
     }
@@ -458,9 +475,9 @@ int main(int argc, char **argv)
         fprintf(stderr, "fuzz-replay: vacuous corpus (%" PRIu64 " answers compared)\n", fuzz_sidecar_answers());
         return 1;
     }
-    printf("fuzz-replay %zu sidecars passed (%" PRIu64 " answers the same as the files' own)\n", total, fuzz_sidecar_answers());
+    printf("fuzz-replay %zu sidecars passed (%" PRIu64 " answers the same as the files' own)", total, fuzz_sidecar_answers());
 #else
-    if (fuzz_gpt2_verified_hits() < 3u || fuzz_wm_open_hits() < 3u || fuzz_http_ok_hits() < 3u ||
+    if (fuzz_gpt2_verified_hits() < 3u || fuzz_gpt2_by_time_hits() < 3u || fuzz_gpt2_said() < 100u || fuzz_wm_open_hits() < 3u || fuzz_http_ok_hits() < 3u ||
         fuzz_counts_ok_hits() < 3u || fuzz_manifest_ok_hits() < 3u) {
         fprintf(stderr,
                 "fuzz-replay: vacuous corpus (gpt2_verified=%" PRIu64 " wm_open=%" PRIu64 " http_ok=%" PRIu64
@@ -470,9 +487,18 @@ int main(int argc, char **argv)
         return 1;
     }
     printf("fuzz-replay %zu inputs across 7 targets passed (gpt2_verified=%" PRIu64 " wm_open=%" PRIu64
-           " http_ok=%" PRIu64 " counts_ok=%" PRIu64 " manifest_ok=%" PRIu64 ")\n",
+           " http_ok=%" PRIu64 " counts_ok=%" PRIu64 " manifest_ok=%" PRIu64 ")",
            total, fuzz_gpt2_verified_hits(), fuzz_wm_open_hits(), fuzz_http_ok_hits(), fuzz_counts_ok_hits(),
            fuzz_manifest_ok_hits());
 #endif
+    fflush(stdout); /* a target that finds something ends the program */
+    size_t golden = 0u;
+    for (size_t i = 0u; argc >= 3 && i < sizeof TARGETS / sizeof TARGETS[0]; i++) {
+        if (TARGETS[i].golden != NULL && replay_dir(&TARGETS[i], argv[2], TARGETS[i].golden, &golden) != 0)
+            return 1;
+    }
+    if (golden != 0u)
+        printf(", and %zu golden files", golden);
+    putchar('\n');
     return 0;
 }

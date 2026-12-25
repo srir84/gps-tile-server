@@ -114,7 +114,8 @@ static int make_world(struct world *w)
             r->x = r[-1].x;
             r->y = r[-1].y;
         }
-        r->t = BEGIN + (int64_t)below(3u) * PART + STEP * (int64_t)(100u + below(140u) * below(140u));
+        /* the second day gets more points than its neighbors: two files with the same number of points couldn't be told apart by it */
+        r->t = BEGIN + (int64_t)((below(7u) + 1u) / 3u) * PART + STEP * (int64_t)(100u + below(140u) * below(140u));
         r->code = geo_code(r->x, r->y);
     }
     int ok = 1;
@@ -849,6 +850,13 @@ static void lib_says_what_is_wrong_with_a_file(void)
     CHECK(patch_header(w.many, 23u, 1u) == 0 && patch_file(w.many, 600, 1u) == 0);
     REFUSED(GPSTILES_ERR_CORRUPT, "CRC", &nothing, gpstiles_open(w.many, NULL, &ds, err));
     CHECK(patch_file(w.many, 600, 1u) == 0 && gpstiles_open(w.many, NULL, &ds, &e) == GPSTILES_OK);
+    gpstiles_close(ds);
+
+    /* A section that only a later version knows: questions have answers, but the file can't be checked. */
+    uint64_t some = 0u;
+    CHECK(gpstiles_open("tests/golden/format/gpt2_section_unknown_ok.gpt2", NULL, &ds, NULL) == GPSTILES_OK);
+    CHECK(gpstiles_count(ds, NULL, &some, NULL) == GPSTILES_OK && some == 4206u);
+    REFUSED(GPSTILES_ERR_UNSUPPORTED, "can't be checked: it has a section NOTE, which this program doesn't know. The rest is right", &some, gpstiles_verify(ds, err));
     gpstiles_close(ds);
 
     /* A wrong bit among the points or the times: the questions that need the block say so, others still have answers. */

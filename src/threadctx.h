@@ -20,6 +20,7 @@ struct threadctx {
     struct tilefile_explain explain;
     char last_error[192];
     int last_errno; /* that came with it, or 0 */
+    int waited;     /* a read had to wait for the disk (ahead.h) */
     void *scratch[THREADCTX_SLOTS];
     void (*destroy[THREADCTX_SLOTS])(void *); /* frees the matching scratch */
 };

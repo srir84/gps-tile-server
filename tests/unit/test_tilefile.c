@@ -383,7 +383,7 @@ static void a_file_that_changes_after_settling_gets_another_date(void)
     const double future = now_s();
     s[1].ctime_sec = (int64_t)future + 3600; /* the clock was set back */
     tilefile_stat_settle(s, 3u);
-    CHECK(now_s() - future < 60.0);
+    CHECK(now_s() - future < 60.0); /* 4 s, however long a sleep of a millisecond takes */
 }
 
 const struct check_case tilefile_cases[] = {

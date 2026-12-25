@@ -665,8 +665,8 @@
       "pidx_count": 0
     },
     {
-      "name": "gpt2_local_base_unknown_flag_bit3",
-      "file": "gpt2_local_base_unknown_flag_bit3.gpt2",
+      "name": "gpt2_local_base_unknown_flag_bit4",
+      "file": "gpt2_local_base_unknown_flag_bit4.gpt2",
       "kind": "gpt2",
       "expect": "err",
       "error_match": "unknown .gpt2 flag bits"
@@ -733,6 +733,267 @@
       "kind": "gpt2",
       "expect": "err",
       "error_match": "outside the epoch slot"
+    },
+    {
+      "name": "gpt2_by_time_ok",
+      "file": "gpt2_by_time_ok.gpt2",
+      "kind": "gpt2",
+      "expect": "ok",
+      "format": "gpt2",
+      "count": 4206,
+      "pidx_count": 0,
+      "sections": [
+        "TORD"
+      ],
+      "without_times": true
+    },
+    {
+      "name": "gpt2_by_time_segment_ok",
+      "file": "gpt2_by_time_segment_ok.gpt2",
+      "kind": "gpt2",
+      "expect": "ok",
+      "format": "gpt2",
+      "count": 4206,
+      "pidx_count": 0,
+      "sections": [
+        "TORD"
+      ]
+    },
+    {
+      "name": "gpt2_section_unknown_ok",
+      "file": "gpt2_section_unknown_ok.gpt2",
+      "kind": "gpt2",
+      "expect": "ok",
+      "format": "gpt2",
+      "count": 4206,
+      "sections": [
+        "NOTE",
+        "TORD"
+      ]
+    },
+    {
+      "name": "gpt2_section_untimed_ok",
+      "file": "gpt2_section_untimed_ok.gpt2",
+      "kind": "gpt2",
+      "expect": "ok",
+      "format": "gpt2",
+      "count": 65,
+      "sections": [
+        "NOTE"
+      ]
+    },
+    {
+      "name": "gpt2_section_none",
+      "file": "gpt2_section_none.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "without a section"
+    },
+    {
+      "name": "gpt2_section_not_marked",
+      "file": "gpt2_section_not_marked.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "reserved"
+    },
+    {
+      "name": "gpt2_section_bad_name",
+      "file": "gpt2_section_bad_name.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "section name"
+    },
+    {
+      "name": "gpt2_section_after_an_unused_one",
+      "file": "gpt2_section_after_an_unused_one.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "section name"
+    },
+    {
+      "name": "gpt2_section_gap_in_the_list",
+      "file": "gpt2_section_gap_in_the_list.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "section name"
+    },
+    {
+      "name": "gpt2_section_twice",
+      "file": "gpt2_section_twice.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "repeated section name"
+    },
+    {
+      "name": "gpt2_section_unknown_twice",
+      "file": "gpt2_section_unknown_twice.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "repeated section name"
+    },
+    {
+      "name": "gpt2_section_reserved",
+      "file": "gpt2_section_reserved.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "reserved"
+    },
+    {
+      "name": "gpt2_section_not_right_behind",
+      "file": "gpt2_section_not_right_behind.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "right behind"
+    },
+    {
+      "name": "gpt2_section_empty",
+      "file": "gpt2_section_empty.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "right behind"
+    },
+    {
+      "name": "gpt2_section_past_the_end",
+      "file": "gpt2_section_past_the_end.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "right behind"
+    },
+    {
+      "name": "gpt2_section_wraps_around",
+      "file": "gpt2_section_wraps_around.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "right behind"
+    },
+    {
+      "name": "gpt2_section_untimed",
+      "file": "gpt2_section_untimed.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "without times"
+    },
+    {
+      "name": "gpt2_section_bad_pad",
+      "file": "gpt2_section_bad_pad.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "padding"
+    },
+    {
+      "name": "gpt2_section_bad_pad_behind",
+      "file": "gpt2_section_bad_pad_behind.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "padding"
+    },
+    {
+      "name": "gpt2_section_bad_pad_untimed",
+      "file": "gpt2_section_bad_pad_untimed.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "padding"
+    },
+    {
+      "name": "gpt2_by_time_no_room_for_buckets",
+      "file": "gpt2_by_time_no_room_for_buckets.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "no room for the buckets"
+    },
+    {
+      "name": "gpt2_by_time_no_room_for_directory",
+      "file": "gpt2_by_time_no_room_for_directory.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "no room for the directory"
+    },
+    {
+      "name": "gpt2_by_time_ends_descend",
+      "file": "gpt2_by_time_ends_descend.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "numbers of points",
+      "without_times": true
+    },
+    {
+      "name": "gpt2_by_time_a_point_less",
+      "file": "gpt2_by_time_a_point_less.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "numbers of points",
+      "without_times": true
+    },
+    {
+      "name": "gpt2_section_bad_tables",
+      "file": "gpt2_section_bad_tables.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "directory CRC-32"
+    },
+    {
+      "name": "gpt2_by_time_gap_before_the_blocks",
+      "file": "gpt2_by_time_gap_before_the_blocks.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "places of the superblocks"
+    },
+    {
+      "name": "gpt2_by_time_gap_behind_the_blocks",
+      "file": "gpt2_by_time_gap_behind_the_blocks.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "places of the superblocks"
+    },
+    {
+      "name": "gpt2_by_time_block_too_short",
+      "file": "gpt2_by_time_block_too_short.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "superblock 3"
+    },
+    {
+      "name": "gpt2_by_time_block_too_long",
+      "file": "gpt2_by_time_block_too_long.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "superblock 3"
+    },
+    {
+      "name": "gpt2_by_time_bad_block_crc",
+      "file": "gpt2_by_time_bad_block_crc.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "superblock 5 CRC-32"
+    },
+    {
+      "name": "gpt2_by_time_bad_first_key",
+      "file": "gpt2_by_time_bad_first_key.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "superblock 5 first_key"
+    },
+    {
+      "name": "gpt2_by_time_other_points",
+      "file": "gpt2_by_time_other_points.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "not the points of each bucket"
+    },
+    {
+      "name": "gpt2_by_time_other_hour",
+      "file": "gpt2_by_time_other_hour.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "numbers of points"
+    },
+    {
+      "name": "gpt2_by_time_blocks_descend",
+      "file": "gpt2_by_time_blocks_descend.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "not the points of each bucket",
+      "without_times": true
     },
     {
       "name": "manifest_1seg_notes",

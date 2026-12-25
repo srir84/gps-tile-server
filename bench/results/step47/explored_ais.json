@@ -1,0 +1,1271 @@
+{
+ "mode": "explore",
+ "dataset": "ais",
+ "runs": [
+  {
+   "stage": "1: New York's best ones, and the steps of an hour or a day together",
+   "suite": "explore",
+   "dataset": "NOAA AIS 1.2B",
+   "manifest_sha256": "f1a8d21442e9058dfb8e791c341906faa17c6ee9c7546ab013383d5c1ffb025b",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "bucket-tlz4-2048-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(T64, LZ4), y UInt32 CODEC(T64, LZ4), bucket UInt16 CODEC(T64, LZ4)) ENGINE = MergeTree ORDER BY (bucket, mortonEncode(x, y)) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 1216355854,
+   "disk_bytes": 6904448110,
+   "column_bytes": {
+    "y": 3419881194,
+    "x": 3458271959,
+    "bucket": 20671981
+   },
+   "rss_anon_bytes": 699953152,
+   "ingest_sec": 157.6234,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 1.2012,
+    "p95": 1.8257
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 81.5922,
+      "p95": 182.0979
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 9.6622,
+      "p95": 18.7906
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 67.9063,
+      "p95": 172.4799
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 9.1264,
+      "p95": 16.7038
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 66.3232,
+      "p95": 170.8146
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 8.1266,
+      "p95": 20.9254
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "wide_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    }
+   },
+   "note": "the machine was busy with something else: see the final"
+  },
+  {
+   "stage": "1: New York's best ones, and the steps of an hour or a day together",
+   "suite": "explore",
+   "dataset": "NOAA AIS 1.2B",
+   "manifest_sha256": "f1a8d21442e9058dfb8e791c341906faa17c6ee9c7546ab013383d5c1ffb025b",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "buckethour-tlz4-2048-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(T64, LZ4), y UInt32 CODEC(T64, LZ4), bucket UInt16 CODEC(T64, LZ4)) ENGINE = MergeTree ORDER BY (intDiv(bucket, 12), mortonEncode(x, y), bucket) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 1216355854,
+   "disk_bytes": 5633068245,
+   "column_bytes": {
+    "y": 2385807798,
+    "x": 2501334076,
+    "bucket": 740413418
+   },
+   "rss_anon_bytes": 766685184,
+   "ingest_sec": 184.4431,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.6413,
+    "p95": 0.9868
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 26.266,
+      "p95": 52.8279
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 5.2881,
+      "p95": 9.0342
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 17.9606,
+      "p95": 33.9668
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 4.4295,
+      "p95": 7.1983
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 15.4713,
+      "p95": 31.6189
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 4.0185,
+      "p95": 7.1152
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by intDiv(bucket, 12), mortonEncode(x, y), bucket": 100
+    },
+    "wide_1h": {
+     "t by intDiv(bucket, 12), mortonEncode(x, y), bucket": 100
+    },
+    "city_1d": {
+     "t by intDiv(bucket, 12), mortonEncode(x, y), bucket": 100
+    },
+    "city_1h": {
+     "t by intDiv(bucket, 12), mortonEncode(x, y), bucket": 100
+    },
+    "local_1d": {
+     "t by intDiv(bucket, 12), mortonEncode(x, y), bucket": 100
+    },
+    "local_1h": {
+     "t by intDiv(bucket, 12), mortonEncode(x, y), bucket": 100
+    }
+   }
+  },
+  {
+   "stage": "1: New York's best ones, and the steps of an hour or a day together",
+   "suite": "explore",
+   "dataset": "NOAA AIS 1.2B",
+   "manifest_sha256": "f1a8d21442e9058dfb8e791c341906faa17c6ee9c7546ab013383d5c1ffb025b",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "bucketday-tlz4-2048-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(T64, LZ4), y UInt32 CODEC(T64, LZ4), bucket UInt16 CODEC(T64, LZ4)) ENGINE = MergeTree ORDER BY (intDiv(bucket, 288), mortonEncode(x, y), bucket) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 1216355854,
+   "disk_bytes": 4614317791,
+   "column_bytes": {
+    "y": 1506965302,
+    "x": 1656456145,
+    "bucket": 1445133501
+   },
+   "rss_anon_bytes": 981184512,
+   "ingest_sec": 164.2312,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.5678,
+    "p95": 0.8581
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 15.032,
+      "p95": 32.2401
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 8.8525,
+      "p95": 18.9419
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 6.2684,
+      "p95": 10.5455
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 4.636,
+      "p95": 8.0437
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 4.2439,
+      "p95": 7.0156
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 3.2708,
+      "p95": 4.6631
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+    },
+    "wide_1h": {
+     "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+    },
+    "city_1d": {
+     "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+    },
+    "city_1h": {
+     "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+    },
+    "local_1d": {
+     "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+    },
+    "local_1h": {
+     "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+    }
+   }
+  },
+  {
+   "stage": "1: New York's best ones, and the steps of an hour or a day together",
+   "suite": "explore",
+   "dataset": "NOAA AIS 1.2B",
+   "manifest_sha256": "f1a8d21442e9058dfb8e791c341906faa17c6ee9c7546ab013383d5c1ffb025b",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "bucket-tlz4-1024-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(T64, LZ4), y UInt32 CODEC(T64, LZ4), bucket UInt16 CODEC(T64, LZ4)) ENGINE = MergeTree ORDER BY (bucket, mortonEncode(x, y)) SETTINGS index_granularity = 1024, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 4096",
+   "status": "ok",
+   "rows": 1216355854,
+   "disk_bytes": 7000814807,
+   "column_bytes": {
+    "y": 3452855278,
+    "x": 3496583596,
+    "bucket": 40217949
+   },
+   "rss_anon_bytes": 763473920,
+   "ingest_sec": 166.0092,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.5104,
+    "p95": 0.7223
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 62.7736,
+      "p95": 117.1631
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 6.2746,
+      "p95": 15.1931
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 57.8366,
+      "p95": 172.151
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 5.3942,
+      "p95": 12.3362
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 51.1029,
+      "p95": 87.1994
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 5.2504,
+      "p95": 10.733
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "wide_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    }
+   }
+  },
+  {
+   "stage": "1: New York's best ones, and the steps of an hour or a day together",
+   "suite": "explore",
+   "dataset": "NOAA AIS 1.2B",
+   "manifest_sha256": "f1a8d21442e9058dfb8e791c341906faa17c6ee9c7546ab013383d5c1ffb025b",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "bucket-dd-2048-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(Delta, ZSTD(1)), y UInt32 CODEC(Delta, ZSTD(1)), bucket UInt16 CODEC(DoubleDelta, ZSTD(1))) ENGINE = MergeTree ORDER BY (bucket, mortonEncode(x, y)) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 1216355854,
+   "disk_bytes": 5694643153,
+   "column_bytes": {
+    "y": 2860616890,
+    "x": 2805813035,
+    "bucket": 22590252
+   },
+   "rss_anon_bytes": 822800384,
+   "ingest_sec": 220.0877,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 1.0476,
+    "p95": 1.8862
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 66.4885,
+      "p95": 151.9565
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 6.471,
+      "p95": 12.8576
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 55.3273,
+      "p95": 134.6187
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 6.115,
+      "p95": 14.7472
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 52.0917,
+      "p95": 110.8318
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 5.3753,
+      "p95": 11.0717
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "wide_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    }
+   },
+   "note": "the machine was busy with something else: see the last stage"
+  },
+  {
+   "stage": "1: New York's best ones, and the steps of an hour or a day together",
+   "suite": "explore",
+   "dataset": "NOAA AIS 1.2B",
+   "manifest_sha256": "f1a8d21442e9058dfb8e791c341906faa17c6ee9c7546ab013383d5c1ffb025b",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "codehour-dlz4-2048-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (m UInt64 CODEC(Delta, LZ4), bucket UInt16 CODEC(Delta, LZ4)) ENGINE = MergeTree ORDER BY (intDiv(bucket, 12), m, bucket) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 1216355854,
+   "disk_bytes": 6602027435,
+   "column_bytes": {
+    "m": 4952187313,
+    "bucket": 1644329789
+   },
+   "rss_anon_bytes": 843755520,
+   "ingest_sec": 165.2305,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.5201,
+    "p95": 0.6934
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 26.5804,
+      "p95": 56.0937
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 7.3324,
+      "p95": 11.8954
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 18.9998,
+      "p95": 28.8583
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 6.6041,
+      "p95": 9.6492
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 15.6376,
+      "p95": 30.3961
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 6.1403,
+      "p95": 9.6359
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by intDiv(bucket, 12), m, bucket": 100
+    },
+    "wide_1h": {
+     "t by intDiv(bucket, 12), m, bucket": 100
+    },
+    "city_1d": {
+     "t by intDiv(bucket, 12), m, bucket": 100
+    },
+    "city_1h": {
+     "t by intDiv(bucket, 12), m, bucket": 100
+    },
+    "local_1d": {
+     "t by intDiv(bucket, 12), m, bucket": 100
+    },
+    "local_1h": {
+     "t by intDiv(bucket, 12), m, bucket": 100
+    }
+   }
+  },
+  {
+   "stage": "2: the steps of a day together, with other marks and codecs",
+   "suite": "explore",
+   "dataset": "NOAA AIS 1.2B",
+   "manifest_sha256": "f1a8d21442e9058dfb8e791c341906faa17c6ee9c7546ab013383d5c1ffb025b",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "bucketday-tlz4-1024-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(T64, LZ4), y UInt32 CODEC(T64, LZ4), bucket UInt16 CODEC(T64, LZ4)) ENGINE = MergeTree ORDER BY (intDiv(bucket, 288), mortonEncode(x, y), bucket) SETTINGS index_granularity = 1024, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 4096",
+   "status": "ok",
+   "rows": 1216355854,
+   "disk_bytes": 4714402405,
+   "column_bytes": {
+    "y": 1543260641,
+    "x": 1690212174,
+    "bucket": 1469812964
+   },
+   "rss_anon_bytes": 826568704,
+   "ingest_sec": 172.6448,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.8154,
+    "p95": 1.631
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 19.82,
+      "p95": 44.3204
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 12.1209,
+      "p95": 26.6175
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 8.8485,
+      "p95": 12.514
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 6.046,
+      "p95": 10.5542
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 5.3067,
+      "p95": 8.153
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 3.9785,
+      "p95": 5.8785
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+    },
+    "wide_1h": {
+     "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+    },
+    "city_1d": {
+     "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+    },
+    "city_1h": {
+     "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+    },
+    "local_1d": {
+     "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+    },
+    "local_1h": {
+     "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+    }
+   }
+  },
+  {
+   "stage": "2: the steps of a day together, with other marks and codecs",
+   "suite": "explore",
+   "dataset": "NOAA AIS 1.2B",
+   "manifest_sha256": "f1a8d21442e9058dfb8e791c341906faa17c6ee9c7546ab013383d5c1ffb025b",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "bucketday-dlz4-2048-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(Delta, LZ4), y UInt32 CODEC(Delta, LZ4), bucket UInt16 CODEC(Delta, LZ4)) ENGINE = MergeTree ORDER BY (intDiv(bucket, 288), mortonEncode(x, y), bucket) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 1216355854,
+   "disk_bytes": 5760081735,
+   "column_bytes": {
+    "y": 1793011754,
+    "x": 1964514452,
+    "bucket": 1996792686
+   },
+   "rss_anon_bytes": 1003409408,
+   "ingest_sec": 191.7011,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.5281,
+    "p95": 0.8452
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 17.7256,
+      "p95": 39.9535
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 11.51,
+      "p95": 23.9569
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 7.244,
+      "p95": 13.3995
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 5.4951,
+      "p95": 8.9038
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 4.8192,
+      "p95": 8.7909
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 3.7675,
+      "p95": 9.4028
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+    },
+    "wide_1h": {
+     "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+    },
+    "city_1d": {
+     "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+    },
+    "city_1h": {
+     "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+    },
+    "local_1d": {
+     "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+    },
+    "local_1h": {
+     "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+    }
+   }
+  },
+  {
+   "stage": "2: the steps of a day together, with other marks and codecs",
+   "suite": "explore",
+   "dataset": "NOAA AIS 1.2B",
+   "manifest_sha256": "f1a8d21442e9058dfb8e791c341906faa17c6ee9c7546ab013383d5c1ffb025b",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "bucketday-dd-2048-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(Delta, ZSTD(1)), y UInt32 CODEC(Delta, ZSTD(1)), bucket UInt16 CODEC(DoubleDelta, ZSTD(1))) ENGINE = MergeTree ORDER BY (intDiv(bucket, 288), mortonEncode(x, y), bucket) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 1216355854,
+   "disk_bytes": 3970707910,
+   "column_bytes": {
+    "y": 1200201695,
+    "x": 1313652039,
+    "bucket": 1451091333
+   },
+   "rss_anon_bytes": 757809152,
+   "ingest_sec": 271.3925,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 1.9666,
+    "p95": 4.1121
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 32.5907,
+      "p95": 83.767
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 20.5206,
+      "p95": 50.6078
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 13.8374,
+      "p95": 24.9066
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 10.0213,
+      "p95": 17.5912
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 8.5544,
+      "p95": 15.1631
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 6.3049,
+      "p95": 12.6252
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+    },
+    "wide_1h": {
+     "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+    },
+    "city_1d": {
+     "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+    },
+    "city_1h": {
+     "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+    },
+    "local_1d": {
+     "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+    },
+    "local_1h": {
+     "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+    }
+   },
+   "note": "the machine was busy with something else: see the last stage"
+  },
+  {
+   "stage": "2: the steps of a day together, with other marks and codecs",
+   "suite": "explore",
+   "dataset": "NOAA AIS 1.2B",
+   "manifest_sha256": "f1a8d21442e9058dfb8e791c341906faa17c6ee9c7546ab013383d5c1ffb025b",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "codeday-dlz4-2048-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (m UInt64 CODEC(Delta, LZ4), bucket UInt16 CODEC(Delta, LZ4)) ENGINE = MergeTree ORDER BY (intDiv(bucket, 288), m, bucket) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 1216355854,
+   "disk_bytes": 5302923888,
+   "column_bytes": {
+    "m": 3300370979,
+    "bucket": 1996792686
+   },
+   "rss_anon_bytes": 842375168,
+   "ingest_sec": 159.4987,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 1.2488,
+    "p95": 2.4247
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 35.4873,
+      "p95": 76.3146
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 21.8748,
+      "p95": 51.2854
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 18.0218,
+      "p95": 42.9934
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 13.7576,
+      "p95": 28.8895
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 11.9408,
+      "p95": 22.3347
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 9.667,
+      "p95": 22.4704
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by intDiv(bucket, 288), m, bucket": 100
+    },
+    "wide_1h": {
+     "t by intDiv(bucket, 288), m, bucket": 100
+    },
+    "city_1d": {
+     "t by intDiv(bucket, 288), m, bucket": 100
+    },
+    "city_1h": {
+     "t by intDiv(bucket, 288), m, bucket": 100
+    },
+    "local_1d": {
+     "t by intDiv(bucket, 288), m, bucket": 100
+    },
+    "local_1h": {
+     "t by intDiv(bucket, 288), m, bucket": 100
+    }
+   },
+   "note": "the machine was busy with something else: see the last stage"
+  },
+  {
+   "stage": "3: once more, those that something else on the machine disturbed",
+   "suite": "explore",
+   "dataset": "NOAA AIS 1.2B",
+   "manifest_sha256": "f1a8d21442e9058dfb8e791c341906faa17c6ee9c7546ab013383d5c1ffb025b",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "bucketday-dd-2048-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(Delta, ZSTD(1)), y UInt32 CODEC(Delta, ZSTD(1)), bucket UInt16 CODEC(DoubleDelta, ZSTD(1))) ENGINE = MergeTree ORDER BY (intDiv(bucket, 288), mortonEncode(x, y), bucket) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 1216355854,
+   "disk_bytes": 3970707910,
+   "column_bytes": {
+    "y": 1200201695,
+    "x": 1313652039,
+    "bucket": 1451091333
+   },
+   "rss_anon_bytes": 780849152,
+   "ingest_sec": 286.9322,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 1.1859,
+    "p95": 2.3833
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 31.9816,
+      "p95": 69.0615
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 19.717,
+      "p95": 40.3006
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 13.1092,
+      "p95": 22.7987
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 9.9863,
+      "p95": 16.624
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 8.267,
+      "p95": 16.943
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 5.8953,
+      "p95": 11.7198
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+    },
+    "wide_1h": {
+     "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+    },
+    "city_1d": {
+     "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+    },
+    "city_1h": {
+     "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+    },
+    "local_1d": {
+     "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+    },
+    "local_1h": {
+     "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+    }
+   },
+   "note": "the machine was busy with something else this time, too"
+  },
+  {
+   "stage": "3: once more, those that something else on the machine disturbed",
+   "suite": "explore",
+   "dataset": "NOAA AIS 1.2B",
+   "manifest_sha256": "f1a8d21442e9058dfb8e791c341906faa17c6ee9c7546ab013383d5c1ffb025b",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "codeday-dlz4-2048-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (m UInt64 CODEC(Delta, LZ4), bucket UInt16 CODEC(Delta, LZ4)) ENGINE = MergeTree ORDER BY (intDiv(bucket, 288), m, bucket) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 1216355854,
+   "disk_bytes": 5302923888,
+   "column_bytes": {
+    "m": 3300370979,
+    "bucket": 1996792686
+   },
+   "rss_anon_bytes": 895049728,
+   "ingest_sec": 181.9327,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 3.0858,
+    "p95": 8.388
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 45.3343,
+      "p95": 92.0468
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 27.1343,
+      "p95": 50.3662
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 22.7188,
+      "p95": 39.5356
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 16.2025,
+      "p95": 31.4288
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 15.1212,
+      "p95": 30.1353
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 13.5175,
+      "p95": 20.6348
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by intDiv(bucket, 288), m, bucket": 100
+    },
+    "wide_1h": {
+     "t by intDiv(bucket, 288), m, bucket": 100
+    },
+    "city_1d": {
+     "t by intDiv(bucket, 288), m, bucket": 100
+    },
+    "city_1h": {
+     "t by intDiv(bucket, 288), m, bucket": 100
+    },
+    "local_1d": {
+     "t by intDiv(bucket, 288), m, bucket": 100
+    },
+    "local_1h": {
+     "t by intDiv(bucket, 288), m, bucket": 100
+    }
+   },
+   "note": "the machine was busy with something else this time, too"
+  },
+  {
+   "stage": "3: once more, those that something else on the machine disturbed",
+   "suite": "explore",
+   "dataset": "NOAA AIS 1.2B",
+   "manifest_sha256": "f1a8d21442e9058dfb8e791c341906faa17c6ee9c7546ab013383d5c1ffb025b",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "bucket-dd-2048-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(Delta, ZSTD(1)), y UInt32 CODEC(Delta, ZSTD(1)), bucket UInt16 CODEC(DoubleDelta, ZSTD(1))) ENGINE = MergeTree ORDER BY (bucket, mortonEncode(x, y)) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 1216355854,
+   "disk_bytes": 5694643153,
+   "column_bytes": {
+    "y": 2860616890,
+    "x": 2805813035,
+    "bucket": 22590252
+   },
+   "rss_anon_bytes": 720695296,
+   "ingest_sec": 254.3325,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 2.2632,
+    "p95": 4.3355
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 119.3239,
+      "p95": 320.4604
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 12.3922,
+      "p95": 30.2604
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 121.4815,
+      "p95": 351.3845
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 11.8932,
+      "p95": 37.34
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 113.159,
+      "p95": 330.7624
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 9.7782,
+      "p95": 27.9935
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "wide_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    }
+   },
+   "note": "the machine was busy with something else this time, too"
+  }
+ ]
+}

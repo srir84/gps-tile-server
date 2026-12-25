@@ -37,6 +37,9 @@ int for64_validate_super(const unsigned char *src, size_t len, size_t n, uint64_
 int for64_decode_subblock(const unsigned char *src, size_t len, size_t n, size_t sub_idx,
                           uint64_t out[FOR64_BLOCK], size_t *m_out);
 
+/* The first key of sub-block `sub_idx` of an already-validated superblock: nothing is unpacked and nothing checked. */
+uint64_t for64_subblock_base(const unsigned char *src, size_t sub_idx);
+
 /* Partial-decode lower_bound inside an already-validated canonical superblock src[0..len) of `n`
  * keys over [lo, hi) (0 <= lo <= hi <= n): binary-searches the <= 64 sub-block bases in-place and
  * decodes at most ONE 64-key sub-block. Writes first index in [lo, hi) with key >= value (or `hi`)

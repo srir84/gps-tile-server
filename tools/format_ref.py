@@ -387,6 +387,9 @@ def decode_wm_header(section: bytes, n: int, hdr_t_epoch: int, hdr_t_step: int, 
     return t_min, t_max, max_bucket, zeros
 
 
+TIMES_MOST = 100_000  # points: the times of more would take minutes here
+
+
 def decode_wm(
     section: bytes,
     n: int,
@@ -500,7 +503,7 @@ def decode_wm(
         raise FormatError(f"WM has 0 points in max_bucket={max_bucket} (contradicts t_max)")
 
     buckets = None
-    if n <= 100000:
+    if n <= TIMES_MOST:
         buckets = []
         for orig_pos in range(n):
             pos = orig_pos
@@ -676,7 +679,7 @@ def decode_gpt2_header(data: bytes, size: int) -> types.SimpleNamespace:
     hdr_zero[16:20] = b"\x00\x00\x00\x00"
     if hdr_crc != u32_crc(bytes(hdr_zero)):
         raise FormatError(".gpt2 header CRC-32 mismatch")
-    if (flags & ~7) != 0:
+    if (flags & ~15) != 0:
         raise FormatError(f"unknown .gpt2 flag bits {flags:#x}")
     has_wm = (flags & 1) != 0
     has_slot = (flags & 2) != 0
@@ -685,12 +688,9 @@ def decode_gpt2_header(data: bytes, size: int) -> types.SimpleNamespace:
         raise FormatError("unknown .gpt2 flag combination: EPOCH_SLOT requires WM_TIME")
     if has_local_base and not has_slot:
         raise FormatError("unknown .gpt2 flag combination: LOCAL_WM_BASE requires EPOCH_SLOT")
-    if not has_slot:
-        if data[380:512] != b"\x00" * 132:
-            raise FormatError("non-zero reserved bytes in .gpt2 header")
-    else:
-        if data[404:512] != b"\x00" * 108:
-            raise FormatError("non-zero reserved bytes in .gpt2 header")
+    has_sections = (flags & 8) != 0
+    if any(data[404 if has_slot else 380 : 408]) or any(data[504 if has_sections else 408 : 512]):
+        raise FormatError("non-zero reserved bytes in .gpt2 header")
 
     bounds = struct.unpack_from("<4I", data, 32)
     view_box = struct.unpack_from("<4I", data, 48)
@@ -740,15 +740,35 @@ def decode_gpt2_header(data: bytes, size: int) -> types.SimpleNamespace:
     if pidx_end > file_size:
         raise FormatError("pyramid index past EOF")
 
+    sections, before_wm, gaps = {}, pidx_end, []
+    if has_sections:
+        records = [data[408 + 24 * i : 432 + 24 * i] for i in range(4)]
+        while records and not any(records[-1]):
+            records.pop()
+        if not records:
+            raise FormatError("a list of sections without a section")
+        for record in records:
+            name, crc, off, length = struct.unpack("<4sIQQ", record)
+            if not all(65 <= c <= 90 for c in name) or name in sections:
+                raise FormatError(f"bad or repeated section name {name!r}")
+            if off != (before_wm + 63) // 64 * 64 or length == 0 or off + length > file_size:
+                raise FormatError(f"section {name.decode()} isn't right behind the part before it")
+            gaps.append((before_wm, off, name.decode()))
+            before_wm = off + length
+            sections[name] = types.SimpleNamespace(crc=crc, off=off, end=before_wm)
+        if b"TORD" in sections and not has_wm:
+            raise FormatError("points by time in a file without times")
+
     if not has_wm:
         if any(v != 0 for v in (wm_off, wm_bytes, t_epoch, t_step, wm_crc, wm_bits)):
             raise FormatError("non-zero WM header fields without WM flag")
-        if pidx_end != file_size:
+        if before_wm != file_size:
             raise FormatError("trailing bytes after pyramid index")
     else:
         if count == 0 or not (1 <= wm_bits <= 16) or t_step == 0:
             raise FormatError("invalid WM header parameters")
-        exp_wm_off = (pidx_end + 63) & ~63
+        exp_wm_off = (before_wm + 63) & ~63
+        gaps.append((before_wm, exp_wm_off, "WM"))
         if wm_off != exp_wm_off or wm_off + wm_bytes != file_size:
             raise FormatError("WM offset/size mismatch")
         lines = count // 448 + 1
@@ -784,7 +804,7 @@ def decode_gpt2_header(data: bytes, size: int) -> types.SimpleNamespace:
         flags=flags, count=count, bounds=bounds, view_box=view_box, max_px=max_px, pyr_thresh=pyr_thresh, block_count=block_count,
         pidx_count=pidx_count, pyr_off=pyr_off, dir_off=dir_off, pidx_off=pidx_off, pidx_end=pidx_end, file_size=file_size, dir_crc=dir_crc,
         pidx_crc=pidx_crc, wm_off=wm_off, t_epoch=t_epoch, t_step=t_step, wm_crc=wm_crc, wm_bits=wm_bits, has_wm=has_wm,
-        has_local_base=has_local_base, min_bucket=min_bucket, epoch_slot=epoch_slot)
+        has_local_base=has_local_base, min_bucket=min_bucket, epoch_slot=epoch_slot, sections=sections, gaps=gaps)
 
 
 def check_slot_times(h, t_max: int) -> None:
@@ -806,8 +826,9 @@ def decode_gpt2(data: bytes) -> dict:
     h = decode_gpt2_header(data, len(data))
     flags, count, bounds, view_box, max_px, block_count, pidx_count = h.flags, h.count, h.bounds, h.view_box, h.max_px, h.block_count, h.pidx_count
     pyr_thresh, pyr_off, dir_off = h.pyr_thresh, h.pyr_off, h.dir_off
-    if h.has_wm and any(data[h.pidx_end : h.wm_off]):
-        raise FormatError("non-zero alignment padding before WM")
+    for start, end, name in h.gaps:
+        if any(data[start:end]):
+            raise FormatError(f"non-zero alignment padding before {name}")
 
     # Directory validation
     dir_bytes = data[dir_off : h.pidx_off]
@@ -876,6 +897,8 @@ def decode_gpt2(data: bytes) -> dict:
             if codes[i] == codes[i - 1] and times[i] < times[i - 1]:
                 raise FormatError(f"points {i - 1} and {i} at one place are out of time order")
         check_slot_times(h, wm_info["t_max"])
+        if b"TORD" in h.sections:
+            decode_by_time(data, h.sections[b"TORD"], codes, times, wm_info["max_bucket"])
 
     return {
         "format": "gpt2",
@@ -889,7 +912,46 @@ def decode_gpt2(data: bytes) -> dict:
         "codes": codes if count <= 100000 else None,
         "wm": wm_info,
         "epoch_slot": h.epoch_slot,
+        "sections": sorted(name.decode() for name in h.sections),
+        "times_read": wm_info is None or wm_info["buckets"] is not None,
     }
+
+
+def decode_by_time(data: bytes, section, codes, times, max_bucket: int) -> None:
+    """The points once more, bucket by bucket: each has whole superblocks of its own, with the same points as by place. For more than
+    TIMES_MOST points `times` is None: then only their order is checked here, and `gpstiles verify` compares them with those by place."""
+    want = [[] for _ in range(max_bucket + 1)]
+    for code, bucket in zip(codes, times or ()):
+        want[bucket].append(code)
+    table = section.end - 8 * len(want)
+    if table < section.off:
+        raise FormatError("points by time: no room for the buckets")
+    ends = struct.unpack_from(f"<{len(want)}Q", data, table)
+    sizes = [b - a for a, b in zip((0, *ends), ends)]
+    if (sizes != [len(bucket) for bucket in want]) if times is not None else (min(sizes) < 0 or ends[-1] != len(codes)):
+        raise FormatError("points by time: the buckets' numbers of points are wrong")
+    in_block = [min(4096, size - at) for size in sizes for at in range(0, size, 4096)]
+    n = len(in_block)
+    directory = table - 20 * n - 8
+    if directory < section.off:
+        raise FormatError("points by time: no room for the directory")
+    if u32_crc(data[directory : section.end]) != section.crc:
+        raise FormatError("points by time: directory CRC-32 mismatch")
+    first_keys = struct.unpack_from(f"<{n}Q", data, directory)
+    offs = struct.unpack_from(f"<{n + 1}Q", data, directory + 8 * n)
+    crcs = struct.unpack_from(f"<{n}I", data, directory + 16 * n + 8)
+    if offs[0] != section.off or offs[-1] != directory or any(b <= a for a, b in zip(offs, offs[1:])):
+        raise FormatError("points by time: wrong places of the superblocks")
+    keys = []
+    for b in range(n):
+        if u32_crc(data[offs[b] : offs[b + 1]]) != crcs[b]:
+            raise FormatError(f"points by time: superblock {b} CRC-32 mismatch")
+        keys += decode_for64_super(data[offs[b] : offs[b + 1]], in_block[b])
+        if keys[-in_block[b]] != first_keys[b]:
+            raise FormatError(f"points by time: superblock {b} first_key mismatch")
+    for end, size, bucket in zip(ends, sizes, want):
+        if keys[end - size : end] != (bucket if times is not None else sorted(keys[end - size : end])):
+            raise FormatError("points by time: not the points of each bucket in their order by place")
 
 
 def decode_counts(data: bytes) -> dict:
@@ -1454,12 +1516,16 @@ def decode_auto(data: bytes, kind: str = "auto", filename: str = "") -> dict:
 
 
 def run_golden_suite(golden_dir: pathlib.Path) -> int:
+    global TIMES_MOST
     manifest = json.loads((golden_dir / "manifest.json").read_text(encoding="utf-8"))
     cases = manifest["cases"]
     if not cases:
         raise AssertionError("empty golden manifest")
-    passed = 0
-    for case in cases:
+    passed, usual = 0, TIMES_MOST
+    runs = [(case, usual) for case in cases]
+    # Some a second time, as if they had too many points for their times to be read here.
+    runs += [(case, 0) for case in cases if case.get("without_times")]
+    for case, TIMES_MOST in runs:
         fp = golden_dir / case["file"]
         raw = fp.read_bytes()
         kind = case["kind"]
@@ -1479,7 +1545,7 @@ def run_golden_suite(golden_dir: pathlib.Path) -> int:
                 assert res["max_cell"] == case["max_cell"], (case["name"], res["max_cell"], case["max_cell"])
             if "codec" in case:
                 assert res["codec"] == case["codec"], (case["name"], res["codec"], case["codec"])
-            for fk in ("z", "x", "y", "t0", "t1", "generation", "seg_count", "grid_anchor", "grid_step", "rollup_covers", "has_notes", "files", "pages"):
+            for fk in ("z", "x", "y", "t0", "t1", "generation", "seg_count", "grid_anchor", "grid_step", "rollup_covers", "has_notes", "files", "pages", "sections"):
                 if fk in case:
                     assert res[fk] == case[fk], (case["name"], fk, res[fk], case[fk])
             if "nz_sample" in case:
@@ -1499,7 +1565,9 @@ def run_golden_suite(golden_dir: pathlib.Path) -> int:
                 passed += 1
             else:
                 raise AssertionError(f"golden negative case {case['name']} was unexpectedly accepted!")
-    print(f"format_ref: {passed}/{len(cases)} golden vectors passed")
+    TIMES_MOST = usual
+    assert passed == len(runs)
+    print(f"format_ref: {len(cases)}/{len(cases)} golden vectors passed, {passed - len(cases)} of them once more without their times")
     return 0
 
 
@@ -1518,6 +1586,8 @@ def main(argv) -> int:
             sys.stderr.write(f"format_ref: error: {err}\n")
             return 1
         note = " (this file alone: its segments weren't read)" if res["format"] == "manifest" else ""
+        if not res.get("times_read", True):
+            note = f" (the times of more than {TIMES_MOST:,} points aren't read here, nor compared with a second order: ask `gpstiles verify`)"
         print(f"ok format={res['format']} count={res['count']}{note}")
         return 0
     if len(argv) == 3 and argv[1] == "test":

@@ -223,7 +223,7 @@ static void golden_gpt2_vectors_match_format_spec(void)
 
     static const struct {
         const char *file;
-        int ok;
+        int ok; /* 2: it can be read, but verify doesn't know one of its sections */
         uint64_t count;
         uint64_t pidx_count;
         int has_time;
@@ -258,7 +258,7 @@ static void golden_gpt2_vectors_match_format_spec(void)
         {"gpt2_epoch_bad_min_bkt.gpt2", 0, 0u, 0u, 0, "wm_header"},
         {"gpt2_local_base_ok.gpt2", 1, 10u, 0u, 1, NULL},
         {"gpt2_epoch_slot_from_start_ok.gpt2", 1, 10u, 0u, 1, NULL},
-        {"gpt2_local_base_unknown_flag_bit3.gpt2", 0, 0u, 0u, 0, "header"},
+        {"gpt2_local_base_unknown_flag_bit4.gpt2", 0, 0u, 0u, 0, "header"},
         {"gpt2_local_base_without_slot.gpt2", 0, 0u, 0u, 0, "header"},
         {"gpt2_local_base_not_marked.gpt2", 0, 0u, 0u, 0, "header"},
         {"gpt2_local_base_is_slot_start.gpt2", 0, 0u, 0u, 0, "header"},
@@ -268,14 +268,48 @@ static void golden_gpt2_vectors_match_format_spec(void)
         {"gpt2_local_base_past_the_slot.gpt2", 0, 0u, 0u, 0, "header"},
         {"gpt2_local_base_one_bit_too_early.gpt2", 0, 0u, 0u, 0, "header"},
         {"gpt2_times_out_of_order.gpt2", 0, 0u, 0u, 0, "wm_chunk"},
+        {"gpt2_by_time_ok.gpt2", 1, 4206u, 0u, 1, NULL},
+        {"gpt2_by_time_segment_ok.gpt2", 1, 4206u, 0u, 1, NULL},
+        {"gpt2_section_unknown_ok.gpt2", 2, 4206u, 0u, 1, "header"},
+        {"gpt2_section_untimed_ok.gpt2", 2, 65u, 0u, 0, "header"},
+        {"gpt2_section_none.gpt2", 0, 0u, 0u, 0, "header"},
+        {"gpt2_section_not_marked.gpt2", 0, 0u, 0u, 0, "header"},
+        {"gpt2_section_bad_name.gpt2", 0, 0u, 0u, 0, "header"},
+        {"gpt2_section_after_an_unused_one.gpt2", 0, 0u, 0u, 0, "header"},
+        {"gpt2_section_gap_in_the_list.gpt2", 0, 0u, 0u, 0, "header"},
+        {"gpt2_section_twice.gpt2", 0, 0u, 0u, 0, "header"},
+        {"gpt2_section_unknown_twice.gpt2", 0, 0u, 0u, 0, "header"},
+        {"gpt2_section_reserved.gpt2", 0, 0u, 0u, 0, "header"},
+        {"gpt2_section_not_right_behind.gpt2", 0, 0u, 0u, 0, "header"},
+        {"gpt2_section_empty.gpt2", 0, 0u, 0u, 0, "header"},
+        {"gpt2_section_past_the_end.gpt2", 0, 0u, 0u, 0, "header"},
+        {"gpt2_section_wraps_around.gpt2", 0, 0u, 0u, 0, "header"},
+        {"gpt2_section_untimed.gpt2", 0, 0u, 0u, 0, "header"},
+        {"gpt2_section_bad_pad.gpt2", 0, 0u, 0u, 0, "padding"},
+        {"gpt2_section_bad_pad_behind.gpt2", 0, 0u, 0u, 0, "padding"},
+        {"gpt2_section_bad_pad_untimed.gpt2", 0, 0u, 0u, 0, "padding"},
+        {"gpt2_section_bad_tables.gpt2", 0, 0u, 0u, 0, "time_order"},
+        {"gpt2_by_time_no_room_for_buckets.gpt2", 0, 0u, 0u, 0, "time_order"},
+        {"gpt2_by_time_no_room_for_directory.gpt2", 0, 0u, 0u, 0, "time_order"},
+        {"gpt2_by_time_ends_descend.gpt2", 0, 0u, 0u, 0, "time_order"},
+        {"gpt2_by_time_a_point_less.gpt2", 0, 0u, 0u, 0, "time_order"},
+        {"gpt2_by_time_gap_before_the_blocks.gpt2", 0, 0u, 0u, 0, "time_order"},
+        {"gpt2_by_time_gap_behind_the_blocks.gpt2", 0, 0u, 0u, 0, "time_order"},
+        {"gpt2_by_time_block_too_short.gpt2", 0, 0u, 0u, 0, "time_order"},
+        {"gpt2_by_time_block_too_long.gpt2", 0, 0u, 0u, 0, "time_order"},
+        {"gpt2_by_time_blocks_descend.gpt2", 0, 0u, 0u, 0, "time_order"},
+        {"gpt2_by_time_bad_block_crc.gpt2", 0, 0u, 0u, 0, "time_order"},
+        {"gpt2_by_time_bad_first_key.gpt2", 0, 0u, 0u, 0, "time_order"},
+        {"gpt2_by_time_other_points.gpt2", 0, 0u, 0u, 0, "time_order"},
+        {"gpt2_by_time_other_hour.gpt2", 0, 0u, 0u, 0, "time_order"},
         {"gpt2_two_chunks.gpt2", 1, 30000u, 0u, 1, NULL},
         {"gpt2_segment_1.gpt2", 1, 10u, 0u, 1, NULL},
         {"gpt2_segment_2.gpt2", 1, 8u, 0u, 1, NULL},
         {"gpt2_segment_3.gpt2", 1, 5u, 0u, 1, NULL},
         {"gpt2_rollup_of_1_and_3.gpt2", 1, 15u, 0u, 0, NULL},
     };
-    /* Total vectors across all 5 suites (12 + 6 + 44 + 17 + 56 = 135) MUST match manifest.json exactly. */
-    CHECK_EQ_U64(135u, (uint64_t)count_manifest_cases());
+    /* Total vectors across all 5 suites (12 + 6 + 78 + 17 + 56 = 169) MUST match manifest.json exactly. */
+    CHECK_EQ_U64(169u, (uint64_t)count_manifest_cases());
 
     for (size_t i = 0u; i < sizeof cases / sizeof cases[0]; i++) {
         size_t len = 0u;
@@ -284,14 +318,18 @@ static void golden_gpt2_vectors_match_format_spec(void)
         struct verify_result vr;
         enum verify_status vst = tilefile_verify_buf(buf, len, &vr);
         if (cases[i].ok) {
-            CHECK(vst == VERIFY_OK);
-            CHECK(vr.format == 2);
-            CHECK_EQ_U64(cases[i].count, vr.count);
-            CHECK_EQ_U64(cases[i].pidx_count, vr.pyramid_tiles);
-            CHECK(vr.has_time == cases[i].has_time);
+            CHECK(vst == (cases[i].ok == 2 ? VERIFY_UNKNOWN : VERIFY_OK));
+            if (cases[i].ok == 1) {
+                CHECK(vr.format == 2);
+                CHECK_EQ_U64(cases[i].count, vr.count);
+                CHECK_EQ_U64(cases[i].pidx_count, vr.pyramid_tiles);
+                CHECK(vr.has_time == cases[i].has_time);
+                CHECK((vr.time_blocks != 0u) == (strstr(cases[i].file, "by_time") != NULL));
+            }
             struct tilefile tf;
             CHECK(tilefile_check(buf, len, &tf) == TILEFILE_OK);
             CHECK_EQ_U64(cases[i].count, tf.header.count);
+            CHECK((gpt2_time_order_bytes(tf.v2) != 0u) == (strstr(cases[i].file, "by_time") != NULL || strstr(cases[i].file, "unknown_ok") != NULL));
             if (cases[i].count > 0u) {
                 struct gpt2_cursor *cur = gpt2_cursor_new(tf.v2);
                 CHECK(cur != NULL);
@@ -353,11 +391,18 @@ static void golden_gpt2_vectors_match_format_spec(void)
             }
             tilefile_close(&tf);
         } else {
-            CHECK(vst != VERIFY_OK);
+            CHECK(vst == VERIFY_CORRUPT);
             CHECK(cases[i].err_section != NULL && strcmp(vr.section, cases[i].err_section) == 0);
+            CHECK(strstr(cases[i].file, "ends_descend") == NULL || strstr(vr.message, "up to bucket 5 are fewer") != NULL);
             struct tilefile tf;
-            if (strcmp(cases[i].err_section, "header") == 0) /* not only verify: no command or server may open it */
-                CHECK(tilefile_check(buf, len, &tf) != TILEFILE_OK);
+            /* Not only verify: no command or server may open it. What is wrong in a block shows when that is read. */
+            const int block = strstr(cases[i].file, "bad_block_crc") != NULL || strstr(cases[i].file, "first_key") != NULL ||
+                              strstr(cases[i].file, "by_time_other") != NULL;
+            if (strcmp(cases[i].err_section, "header") == 0 || (strcmp(cases[i].err_section, "time_order") == 0 && !block) ||
+                strstr(cases[i].file, "section_bad_pad") != NULL) {
+                const enum tilefile_status st = tilefile_check(buf, len, &tf);
+                CHECK(st != TILEFILE_OK && st != TILEFILE_NO_MEMORY && st != TILEFILE_OPEN_ERROR); /* and not for another reason */
+            }
         }
         free(buf);
     }

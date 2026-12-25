@@ -483,7 +483,7 @@ void blkcache_clear(struct blkcache *c)
     blkcache_purge_impl(c, 0u, 1);
 }
 
-size_t blkcache_used_bytes(const struct blkcache *c)
+SELDOM size_t blkcache_used_bytes(const struct blkcache *c)
 {
     if (c == NULL)
         return 0u;
@@ -497,7 +497,7 @@ size_t blkcache_used_bytes(const struct blkcache *c)
     return total;
 }
 
-size_t blkcache_entry_count(const struct blkcache *c)
+SELDOM size_t blkcache_entry_count(const struct blkcache *c)
 {
     if (c == NULL)
         return 0u;

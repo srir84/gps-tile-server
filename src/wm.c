@@ -6,6 +6,14 @@
 
 #include "wm.h"
 
+/* Not every processor of this kind has the instruction that counts bits (POPCNT), so the program asks the one that it runs on. */
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__POPCNT__)
+#define ASKS_FOR_POPCNT 1
+#include <cpuid.h>
+#else
+#define ASKS_FOR_POPCNT 0
+#endif
+
 #include <errno.h>
 #ifdef __linux__
 #include <fcntl.h>
@@ -18,6 +26,7 @@
 #include <unistd.h>
 #include <zlib.h>
 
+#include "ahead.h"
 #include "cache.h"
 #include "import.h"
 #include "read_batch.h"
@@ -25,6 +34,7 @@
 #include "sys.h"
 #include "threadctx.h"
 
+#define WM_CHUNK_BYTES ((size_t)WM_CHUNK_LINES * WM_LINE_BYTES)
 #define WM_CRC_CHUNK (16u * 1024u * 1024u)
 #define WM_STAGE_SIZE 65536u
 #ifndef WM_OPEN_STAGE_SIZE
@@ -83,124 +93,34 @@ uint32_t wm_popcount64_sw(uint64_t x)
     return (uint32_t)((x * UINT64_C(0x0101010101010101)) >> 56);
 }
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__POPCNT__)
+/* The loops below are written once, for both ways to count bits. `hw`: with the instruction. */
+#if ASKS_FOR_POPCNT || defined(__aarch64__) || defined(__POPCNT__) || defined(__wasm__)
+#define HAS_POPCNT 1 /* what a loop is compiled for, unless the program asks */
+#define COUNT_BITS(x, hw) ((hw) ? (uint32_t)__builtin_popcountll(x) : wm_popcount64_sw(x))
+#else
+#define HAS_POPCNT 0
+#define COUNT_BITS(x, hw) ((void)(hw), wm_popcount64_sw(x))
+#endif
+
+#if ASKS_FOR_POPCNT
 static _Atomic int g_wm_popcnt_state; /* 0=not asked yet, 1=software, 2=hardware */
 
 /* Every thread that asks first gets the same answer from the CPU, so no lock or once-guard is needed. One that asked
  * while a test forced an answer (wm_set_sw_popcnt_for_test) leaves that in place. */
-static inline int wm_x86_popcnt_supported(void)
+static NOINLINE int ask_for_popcnt(void)
 {
-    int s = atomic_load_explicit(&g_wm_popcnt_state, memory_order_relaxed);
-    if (s == 0) {
-        __builtin_cpu_init();
-        const int cpu = __builtin_cpu_supports("popcnt") ? 2 : 1;
-        if (atomic_compare_exchange_strong_explicit(&g_wm_popcnt_state, &s, cpu, memory_order_relaxed, memory_order_relaxed))
-            s = cpu; /* else s is now what the other thread stored */
-    }
-    return s == 2;
-}
-
-__attribute__((target("popcnt"))) static uint32_t popcount64_hw(uint64_t x)
-{
-    return (uint32_t)__builtin_popcountll(x);
-}
-
-__attribute__((target("popcnt"))) static uint64_t line_popcount7_hw(const uint64_t w[7])
-{
-    uint64_t pc = 0;
-    for (unsigned k = 0; k < 7u; k++)
-        pc += (uint64_t)__builtin_popcountll(w[k]);
-    return pc;
-}
-
-__attribute__((target("popcnt"))) static uint64_t rank1_in_line_hw(const struct wm_line *L, unsigned off_in_line)
-{
-    unsigned wi = off_in_line >> 6;
-    unsigned bi = off_in_line & 63u;
-    uint64_t r = L->prefix1;
-    for (unsigned k = 0; k < wi; k++)
-        r += (uint64_t)__builtin_popcountll(L->w[k]);
-    if (bi > 0u)
-        r += (uint64_t)__builtin_popcountll(L->w[wi] & ((UINT64_C(1) << bi) - 1u));
-    return r;
-}
-
-/* Evaluates sorted positions pos[i..limit) lying inside a single decoded chunk [chk_lo_bit, chk_hi_bit)
- * using hardware POPCNT and a per-line 7-word prefix sum, stopping at the first position >= chk_hi_bit
- * (returned in *end_out) so warm cache hits avoid a separate chunk-boundary pre-scan pass. */
-__attribute__((target("popcnt"))) static int eval_chunk_ranks_hw(const struct wm_line *restrict lines,
-                                                                 uint64_t chk_lo_bit, uint64_t chk_hi_bit,
-                                                                 uint64_t wm_n, uint64_t ones, uint64_t zeros_d,
-                                                                 const uint64_t *restrict pos, size_t i, size_t limit,
-                                                                 uint64_t *restrict out_r1, uint64_t *ranks_done_io,
-                                                                 size_t *end_out)
-{
-    uint64_t line_lo = 0u, line_hi = 0u;
-    const struct wm_line *cur_L = NULL;
-    uint64_t wpfx[7] = {0};
-    uint64_t prev_p = UINT64_MAX;
-    uint64_t prev_r1 = i > 0u ? out_r1[i - 1u] : 0u;
-    uint64_t dups = 0u;
-    size_t k = i;
-    for (; k < limit; k++) {
-        uint64_t p = pos[k];
-        if (p >= chk_hi_bit)
-            break;
-        if (k > i) {
-            if (p == prev_p) {
-                out_r1[k] = prev_r1;
-                dups++;
-                continue;
-            }
-            if ((p < prev_p) | (p > wm_n)) {
-                *ranks_done_io += (uint64_t)(k - i) - dups;
-                return -1;
-            }
-        } else if (p > wm_n) {
-            return -1;
-        }
-        if (p >= line_hi) {
-            uint32_t rem = (uint32_t)(p - chk_lo_bit);
-            uint32_t ln_rel = rem / WM_LINE_BITS;
-            cur_L = &lines[ln_rel];
-            line_lo = chk_lo_bit + (uint64_t)ln_rel * WM_LINE_BITS;
-            line_hi = line_lo + WM_LINE_BITS;
-            uint64_t acc = cur_L->prefix1;
-            wpfx[0] = acc;
-            acc += (uint64_t)__builtin_popcountll(cur_L->w[0]);
-            wpfx[1] = acc;
-            acc += (uint64_t)__builtin_popcountll(cur_L->w[1]);
-            wpfx[2] = acc;
-            acc += (uint64_t)__builtin_popcountll(cur_L->w[2]);
-            wpfx[3] = acc;
-            acc += (uint64_t)__builtin_popcountll(cur_L->w[3]);
-            wpfx[4] = acc;
-            acc += (uint64_t)__builtin_popcountll(cur_L->w[4]);
-            wpfx[5] = acc;
-            acc += (uint64_t)__builtin_popcountll(cur_L->w[5]);
-            wpfx[6] = acc;
-        }
-        unsigned off = (unsigned)(p - line_lo);
-        unsigned wi = off >> 6;
-        unsigned bi = off & 63u;
-        uint64_t r1 = wpfx[wi] + (uint64_t)__builtin_popcountll(cur_L->w[wi] & ((UINT64_C(1) << bi) - 1u));
-        if ((r1 > p) | (r1 > ones) | (p - r1 > zeros_d) | (r1 < prev_r1)) {
-            *ranks_done_io += (uint64_t)(k - i + 1u) - dups;
-            return -1;
-        }
-        out_r1[k] = r1;
-        prev_p = p;
-        prev_r1 = r1;
-    }
-    *ranks_done_io += (uint64_t)(k - i) - dups;
-    if (end_out != NULL)
-        *end_out = k;
-    return 0;
+    unsigned a, b, c = 0u, d;
+    int s = 0;
+    const int cpu = __get_cpuid(1u, &a, &b, &c, &d) != 0 && (c & bit_POPCNT) != 0u ? 2 : 1;
+    if (atomic_compare_exchange_strong_explicit(&g_wm_popcnt_state, &s, cpu, memory_order_relaxed, memory_order_relaxed))
+        s = cpu; /* else s is now what the other thread stored */
+    return s;
 }
 
 int wm_has_hw_popcnt(void)
 {
-    return wm_x86_popcnt_supported();
+    const int s = atomic_load_explicit(&g_wm_popcnt_state, memory_order_relaxed);
+    return (s != 0 ? s : ask_for_popcnt()) == 2;
 }
 
 void wm_set_sw_popcnt_for_test(int enable)
@@ -208,18 +128,19 @@ void wm_set_sw_popcnt_for_test(int enable)
     atomic_store_explicit(&g_wm_popcnt_state, enable ? 1 : 0, memory_order_relaxed); /* 0: ask the CPU again */
 }
 
+__attribute__((target("popcnt"))) static uint32_t popcount64_hw(uint64_t x)
+{
+    return COUNT_BITS(x, 1);
+}
+
 static uint32_t popcount64(uint64_t x)
 {
-    return wm_x86_popcnt_supported() ? popcount64_hw(x) : wm_popcount64_sw(x);
+    return wm_has_hw_popcnt() ? popcount64_hw(x) : wm_popcount64_sw(x);
 }
 #else
 int wm_has_hw_popcnt(void)
 {
-#if defined(__aarch64__) || defined(__POPCNT__)
-    return 1;
-#else
-    return 0;
-#endif
+    return HAS_POPCNT;
 }
 
 void wm_set_sw_popcnt_for_test(int enable)
@@ -229,11 +150,7 @@ void wm_set_sw_popcnt_for_test(int enable)
 
 static uint32_t popcount64(uint64_t x)
 {
-#if defined(__aarch64__) || defined(__POPCNT__)
-    return (uint32_t)__builtin_popcountll(x);
-#else
-    return wm_popcount64_sw(x);
-#endif
+    return COUNT_BITS(x, HAS_POPCNT);
 }
 #endif
 
@@ -267,7 +184,7 @@ static uint32_t crc32_chunked(uint32_t crc, const unsigned char *buf, size_t len
 
 /* ---- Parameter Selection, Filter Mapping & Wire Size Math ---- */
 
-int wm_choose_params(int64_t t_min, int64_t t_max, uint32_t user_step, struct wm_params *out,
+SELDOM int wm_choose_params(int64_t t_min, int64_t t_max, uint32_t user_step, struct wm_params *out,
                      uint32_t *min_step_out)
 {
     if (out == NULL || t_min > t_max)
@@ -382,7 +299,7 @@ static int wm_layout(uint64_t n, uint32_t wm_bits, uint64_t *lpl_out, uint64_t *
     return 0;
 }
 
-uint64_t wm_section_bytes(uint64_t n, uint32_t wm_bits)
+SELDOM uint64_t wm_section_bytes(uint64_t n, uint32_t wm_bits)
 {
     uint64_t total = 0;
     return wm_layout(n, wm_bits, NULL, NULL, NULL, NULL, &total) == 0 ? total : 0u;
@@ -426,7 +343,7 @@ static int pread_exact_fd(int fd, unsigned char *dst, size_t len, uint64_t off, 
             return -1;
         }
         size_t chunk = len > WM_PREAD_MAX ? WM_PREAD_MAX : len;
-        ssize_t got = sys_pread(fd, dst, chunk, (off_t)off);
+        ssize_t got = ahead_pread(fd, dst, chunk, (off_t)off);
         if (got < 0) {
             if (errno == EINTR)
                 continue;
@@ -450,7 +367,7 @@ static int pread_exact_fd(int fd, unsigned char *dst, size_t len, uint64_t off, 
  * Dual-Path Wavelet Matrix Writer (In-RAM Ping-Pong + O(1)-RAM Streaming)
  * ============================================================================ */
 
-static void encode_wm_header(unsigned char hdr[WM_HEADER_SIZE], uint64_t n, uint64_t lpl,
+static SELDOM void encode_wm_header(unsigned char hdr[WM_HEADER_SIZE], uint64_t n, uint64_t lpl,
                              const struct wm_params *p, const uint64_t zeros[WM_MAX_BITS])
 {
     memset(hdr, 0, WM_HEADER_SIZE);
@@ -1038,21 +955,33 @@ static void wm_fadvise_dontneed(const struct wm_index *wm, uint64_t off, size_t 
 #endif
 }
 
-/* Optional Linux readahead hint for multi-span ReadBatch windows. Disabled by default until
- * bare-metal Linux NVMe / EBS gp3 benchmarks (Step 39) confirm physical-cold gains without
- * warm OS-page-cache syscall regression; enable via -DGPSTILES_ENABLE_WILLNEED. */
-static void wm_fadvise_willneed(const struct wm_index *wm, const ReadBatch *rb)
-{
-#if defined(__linux__) && defined(POSIX_FADV_WILLNEED) && !defined(__wasm__) && defined(GPSTILES_ENABLE_WILLNEED)
-    if (wm->fd < 0 || wm->buf != NULL || rb == NULL || rb->n < 2u || wm_active_cache(wm) == NULL)
-        return;
-    /* Start at s = 1: v[0] is issued immediately via demand pread on si = 0. */
-    for (uint32_t s = 1u; s < rb->n; s++)
-        (void)posix_fadvise(wm->fd, (off_t)rb->v[s].off, (off_t)rb->v[s].len, POSIX_FADV_WILLNEED);
-#else
-    (void)wm;
-    (void)rb;
+#ifndef WM_TELL_MOST
+#define WM_TELL_MOST 1024u
 #endif
+
+/* The chunks of level d with the positions pos[i..m), which ascend, will be read, but for those in the cache; those before pos[least)
+ * now. Returns the first position that it said nothing about: the rest has to wait until so many chunks are read. */
+static size_t tell_level(const struct wm_index *wm, unsigned d, const uint64_t *pos, size_t i, size_t least, size_t m)
+{
+    struct blkcache *cache = wm_active_cache(wm);
+    const uint64_t id = atomic_load_explicit(&wm->dataset_id, memory_order_acquire);
+    struct ahead soon = {.fd = wm->fd};
+    uint64_t before = UINT64_MAX;
+    for (unsigned n = 0u; i < m && (i < least || n < WM_TELL_MOST); i++) {
+        const uint64_t chk = pos[i] / (WM_CHUNK_LINES * WM_LINE_BITS);
+        if (chk == before)
+            continue;
+        before = chk;
+        struct blkcache_entry *here = cache != NULL ? blkcache_get(cache, wm_cache_key_id(id, d, chk)) : NULL;
+        if (here == NULL) {
+            const uint64_t lines = wm->lpl - chk * WM_CHUNK_LINES; /* to the end of the level */
+            ahead_add(&soon, wm->lvl_off[d] + chk * WM_CHUNK_BYTES, lines < WM_CHUNK_LINES ? lines * WM_LINE_BYTES : WM_CHUNK_BYTES);
+            n++;
+        }
+        blkcache_release(here);
+    }
+    ahead_end(&soon);
+    return i;
 }
 
 static uint64_t chunk_prefix1(const struct wm_index *wm, unsigned d, uint64_t chk)
@@ -1104,21 +1033,64 @@ static int wm_read_src(const struct wm_index *wm, unsigned char *dst, size_t len
     return 0;
 }
 
-static uint64_t line_popcount7(const uint64_t w[7])
+ALWAYS_INLINE uint64_t line_ones(const uint64_t w[7], int hw)
 {
     uint64_t pc = 0;
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__POPCNT__)
-    if (wm_x86_popcnt_supported()) {
-        pc = line_popcount7_hw(w);
-    } else {
-        for (unsigned k = 0; k < 7u; k++)
-            pc += wm_popcount64_sw(w[k]);
-    }
-#else
     for (unsigned k = 0; k < 7u; k++)
-        pc += popcount64(w[k]);
-#endif
+        pc += COUNT_BITS(w[k], hw);
     return pc;
+}
+
+ALWAYS_INLINE uint64_t rank_in_line(const struct wm_line *L, unsigned off_in_line, int hw)
+{
+    unsigned wi = off_in_line >> 6;
+    unsigned bi = off_in_line & 63u;
+    uint64_t r = L->prefix1;
+    for (unsigned k = 0; k < wi; k++)
+        r += COUNT_BITS(L->w[k], hw);
+    if (bi > 0u)
+        r += COUNT_BITS(L->w[wi] & ((UINT64_C(1) << bi) - 1u), hw);
+    return r;
+}
+
+#if ASKS_FOR_POPCNT
+__attribute__((target("popcnt"))) static uint64_t line_popcount7_hw(const uint64_t w[7])
+{
+    return line_ones(w, 1);
+}
+
+static NOINLINE SELDOM uint64_t line_popcount7_sw(const uint64_t w[7])
+{
+    return line_ones(w, 0);
+}
+
+__attribute__((target("popcnt"))) static uint64_t rank1_in_line_hw(const struct wm_line *L, unsigned off_in_line)
+{
+    return rank_in_line(L, off_in_line, 1);
+}
+
+static NOINLINE SELDOM uint64_t rank1_in_line_sw(const struct wm_line *L, unsigned off_in_line)
+{
+    return rank_in_line(L, off_in_line, 0);
+}
+#endif
+
+static uint64_t line_popcount7(const uint64_t w[7])
+{
+#if ASKS_FOR_POPCNT
+    return wm_has_hw_popcnt() ? line_popcount7_hw(w) : line_popcount7_sw(w);
+#else
+    return line_ones(w, HAS_POPCNT);
+#endif
+}
+
+static uint64_t rank1_in_line(const struct wm_line *L, unsigned off_in_line)
+{
+#if ASKS_FOR_POPCNT
+    return wm_has_hw_popcnt() ? rank1_in_line_hw(L, off_in_line) : rank1_in_line_sw(L, off_in_line);
+#else
+    return rank_in_line(L, off_in_line, HAS_POPCNT);
+#endif
 }
 
 /* Decodes one 64-byte LE wm_line, enforces all structural anti-underflow invariants, and
@@ -1172,34 +1144,12 @@ static int decode_and_check_line(const struct wm_index *wm, unsigned d, uint64_t
     return decode_and_check_line_pc(wm, d, line_idx, raw, out, NULL);
 }
 
-static uint64_t rank1_in_line(const struct wm_line *L, unsigned off_in_line)
-{
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__POPCNT__)
-    if (wm_x86_popcnt_supported())
-        return rank1_in_line_hw(L, off_in_line);
-    unsigned wi = off_in_line >> 6;
-    unsigned bi = off_in_line & 63u;
-    uint64_t r = L->prefix1;
-    for (unsigned k = 0; k < wi; k++)
-        r += wm_popcount64_sw(L->w[k]);
-    if (bi > 0u)
-        r += wm_popcount64_sw(L->w[wi] & ((UINT64_C(1) << bi) - 1u));
-    return r;
-#else
-    unsigned wi = off_in_line >> 6;
-    unsigned bi = off_in_line & 63u;
-    uint64_t r = L->prefix1;
-    for (unsigned k = 0; k < wi; k++)
-        r += popcount64(L->w[k]);
-    if (bi > 0u)
-        r += popcount64(L->w[wi] & ((UINT64_C(1) << bi) - 1u));
-    return r;
-#endif
-}
-
-static int eval_chunk_ranks_base(const struct wm_line *restrict lines, uint64_t chk_lo_bit, uint64_t chk_hi_bit,
-                                 uint64_t wm_n, uint64_t ones, uint64_t zeros_d, const uint64_t *restrict pos, size_t i,
-                                 size_t limit, uint64_t *restrict out_r1, uint64_t *ranks_done_io, size_t *end_out)
+/* Evaluates sorted positions pos[i..limit) lying inside a single decoded chunk [chk_lo_bit, chk_hi_bit)
+ * using a per-line 7-word prefix sum, stopping at the first position >= chk_hi_bit
+ * (returned in *end_out) so warm cache hits avoid a separate chunk-boundary pre-scan pass. */
+ALWAYS_INLINE int chunk_ranks(const struct wm_line *restrict lines, uint64_t chk_lo_bit, uint64_t chk_hi_bit,
+                              uint64_t wm_n, uint64_t ones, uint64_t zeros_d, const uint64_t *restrict pos, size_t i,
+                              size_t limit, uint64_t *restrict out_r1, uint64_t *ranks_done_io, size_t *end_out, int hw)
 {
     uint64_t line_lo = 0u, line_hi = 0u;
     const struct wm_line *cur_L = NULL;
@@ -1233,23 +1183,23 @@ static int eval_chunk_ranks_base(const struct wm_line *restrict lines, uint64_t 
             line_hi = line_lo + WM_LINE_BITS;
             uint64_t acc = cur_L->prefix1;
             wpfx[0] = acc;
-            acc += popcount64(cur_L->w[0]);
+            acc += COUNT_BITS(cur_L->w[0], hw);
             wpfx[1] = acc;
-            acc += popcount64(cur_L->w[1]);
+            acc += COUNT_BITS(cur_L->w[1], hw);
             wpfx[2] = acc;
-            acc += popcount64(cur_L->w[2]);
+            acc += COUNT_BITS(cur_L->w[2], hw);
             wpfx[3] = acc;
-            acc += popcount64(cur_L->w[3]);
+            acc += COUNT_BITS(cur_L->w[3], hw);
             wpfx[4] = acc;
-            acc += popcount64(cur_L->w[4]);
+            acc += COUNT_BITS(cur_L->w[4], hw);
             wpfx[5] = acc;
-            acc += popcount64(cur_L->w[5]);
+            acc += COUNT_BITS(cur_L->w[5], hw);
             wpfx[6] = acc;
         }
         unsigned off = (unsigned)(p - line_lo);
         unsigned wi = off >> 6;
         unsigned bi = off & 63u;
-        uint64_t r1 = wpfx[wi] + popcount64(cur_L->w[wi] & ((UINT64_C(1) << bi) - 1u));
+        uint64_t r1 = wpfx[wi] + COUNT_BITS(cur_L->w[wi] & ((UINT64_C(1) << bi) - 1u), hw);
         if ((r1 > p) | (r1 > ones) | (p - r1 > zeros_d) | (r1 < prev_r1)) {
             *ranks_done_io += (uint64_t)(k - i + 1u) - dups;
             return -1;
@@ -1264,24 +1214,36 @@ static int eval_chunk_ranks_base(const struct wm_line *restrict lines, uint64_t 
     return 0;
 }
 
-static inline int eval_chunk_ranks(const struct wm_line *lines, uint64_t chk_lo_bit, uint64_t chk_hi_bit,
-                                   uint64_t wm_n, uint64_t ones, uint64_t zeros_d, const uint64_t *pos, size_t i,
-                                   size_t limit, uint64_t *out_r1, uint64_t *ranks_done_io, size_t *end_out)
+#define CHUNK_RANKS(name)                                                                                                       \
+    name(const struct wm_line *lines, uint64_t chk_lo_bit, uint64_t chk_hi_bit, uint64_t wm_n, uint64_t ones, uint64_t zeros_d, \
+         const uint64_t *pos, size_t i, size_t limit, uint64_t *out_r1, uint64_t *ranks_done_io, size_t *end_out)
+#define RANKS_ASKED lines, chk_lo_bit, chk_hi_bit, wm_n, ones, zeros_d, pos, i, limit, out_r1, ranks_done_io, end_out
+#if ASKS_FOR_POPCNT
+__attribute__((target("popcnt"))) static int CHUNK_RANKS(eval_chunk_ranks_hw)
 {
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__POPCNT__)
-    if (wm_x86_popcnt_supported())
-        return eval_chunk_ranks_hw(lines, chk_lo_bit, chk_hi_bit, wm_n, ones, zeros_d, pos, i, limit, out_r1,
-                                   ranks_done_io, end_out);
-#endif
-    return eval_chunk_ranks_base(lines, chk_lo_bit, chk_hi_bit, wm_n, ones, zeros_d, pos, i, limit, out_r1,
-                                 ranks_done_io, end_out);
+    return chunk_ranks(RANKS_ASKED, 1);
 }
+
+static NOINLINE SELDOM int CHUNK_RANKS(eval_chunk_ranks_sw)
+{
+    return chunk_ranks(RANKS_ASKED, 0);
+}
+
+static inline int CHUNK_RANKS(eval_chunk_ranks)
+{
+    return wm_has_hw_popcnt() ? eval_chunk_ranks_hw(RANKS_ASKED) : eval_chunk_ranks_sw(RANKS_ASKED);
+}
+#else
+static NOINLINE int CHUNK_RANKS(eval_chunk_ranks)
+{
+    return chunk_ranks(RANKS_ASKED, HAS_POPCNT);
+}
+#endif
 
 #ifdef GPSTILES_WASM
 /* ---- Files on a server (remote.h). What the index knows of the chunks comes page by page, and the chunks one by one. ---- */
 
 #define SET_REMOTE(wm, ix) ((wm)->remote = (ix))
-#define WM_CHUNK_BYTES ((size_t)WM_CHUNK_LINES * WM_LINE_BYTES)
 #define REMOTE_MAX_CHUNKS 65536u /* in one page, so that the products below stay under 2^64 */
 
 struct chunk_span {
@@ -1398,7 +1360,7 @@ static void remote_make_up(const struct wm_index *wm, unsigned d, uint64_t chk, 
 #define remote_tables(wm, ix) TILEFILE_OK
 #endif
 
-enum tilefile_status wm_open(int fd, const unsigned char *buf, uint64_t file_size, uint64_t n,
+SELDOM enum tilefile_status wm_open(int fd, const unsigned char *buf, uint64_t file_size, uint64_t n,
                              uint64_t wm_off, uint64_t wm_bytes, int64_t hdr_t_epoch, uint32_t hdr_t_step,
                              uint32_t hdr_wm_bits, uint32_t hdr_wm_crc32, struct wm_index **out)
 {
@@ -1739,7 +1701,7 @@ enum tilefile_status wm_open(int fd, const unsigned char *buf, uint64_t file_siz
     return TILEFILE_OK;
 }
 
-void wm_close(struct wm_index *wm)
+SELDOM void wm_close(struct wm_index *wm)
 {
     if (wm == NULL)
         return;
@@ -1782,13 +1744,13 @@ static uint64_t wm_mix64(uint64_t x)
     return x ^ (x >> 31);
 }
 
-static void wm_fp_u64(uint64_t *a, uint64_t *b, uint64_t v)
+static NOINLINE void wm_fp_u64(uint64_t *a, uint64_t *b, uint64_t v)
 {
     *a = wm_mix64(*a ^ v);
     *b = wm_mix64(*b + v + UINT64_C(0x9e3779b97f4a7c15));
 }
 
-void wm_meta_fingerprint(const struct wm_index *wm, uint64_t *fp1, uint64_t *fp2)
+SELDOM void wm_meta_fingerprint(const struct wm_index *wm, uint64_t *fp1, uint64_t *fp2)
 {
     if (wm == NULL) {
         if (fp1 != NULL)
@@ -2546,7 +2508,7 @@ static int level_rank1_sorted(struct wm_cursor *c, unsigned d, const uint64_t *p
     const uint64_t max_lines = (WM_IO_MAX / WM_LINE_BYTES) - WM_CHUNK_LINES; /* leave headroom for chunk widening */
     uint64_t ones = wm->n - wm->zeros[d];
     uint64_t ranks_done = 0u;
-    size_t i = 0;
+    size_t i = 0, told = 0;
     if (wm_charge_positions(c, (uint64_t)m) != 0)
         return -1;
 
@@ -2735,10 +2697,10 @@ restart_policy:;
                 wm_set_err(c, WM_E_NOMEM, ENOMEM);
                 return -1;
             }
-            if (rb.n >= 2u) {
-                wm_fadvise_willneed(wm, &rb);
+            if (rb.n >= 2u)
                 c->multi_span_batches++;
-            }
+            if (cur > told && ahead_due())
+                told = tell_level(wm, d, pos, told > i ? told : i, cur, m);
 
             for (uint32_t si = 0u; si < rb.n; si++) {
                 const struct wm_miss_span *sp = &spans[si];
@@ -2856,6 +2818,8 @@ restart_policy:;
             j++;
         }
 
+        if (j > told && ahead_due())
+            told = tell_level(wm, d, pos, told > i ? told : i, j, m);
         uint64_t buf_lo = 0;
         if (read_verified_lines(c, d, batch_lo, batch_hi, &buf_lo) != 0)
             return -1;
@@ -4582,7 +4546,7 @@ int wm_extract_many(struct wm_cursor *c, const struct wm_interval *iv, size_t k,
     int bad = lo > hi || (k > 0u && iv == NULL);
     for (size_t i = 0u; !bad && i < k; i++) {
         points += iv[i].b - iv[i].a;
-        bad = iv[i].a > iv[i].b || iv[i].b > wm->n || (i > 0u && iv[i].a < iv[i - 1u].b) || points > WM_EXTRACT_LIMIT;
+        bad = iv[i].a > iv[i].b || iv[i].b > wm->n || (i > 0u && iv[i].a < iv[i - 1u].b) || points > WM_EXTRACT_MOST;
     }
     if (bad || (points > 0u && out == NULL)) {
         wm_set_err(c, WM_E_ARG, 0);

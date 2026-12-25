@@ -59,6 +59,7 @@ struct build_finish_opts {
     int64_t grid_anchor;           /* global grid anchor A (Unix seconds in [IMPORT_TIME_MIN, IMPORT_TIME_MAX]) */
     int has_slot;                  /* 1 when --slot K pins the expected epoch slot index */
     int64_t want_slot;             /* expected slot index K when has_slot == 1 */
+    int by_time;                   /* 1: the points once more, in the order of their times (gpt2_writer_set_time_order) */
 };
 
 struct build;

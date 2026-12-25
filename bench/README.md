@@ -2,7 +2,271 @@
 
 Reproducible, containerized `4 GiB` and `2 GiB` (`swap=0`) head-to-head benchmarks for `gpstiles` against `gpstiles v1.0.0`, ClickHouse (`ORDER BY morton` and `ORDER BY (ts, morton)`), PostGIS, and `datamaps`.
 
+The newest is [a race against ClickHouse](#a-fair-race-against-clickhouse-step-47), with tables made for its questions. The others are older.
+
 All committed machine-readable results live in [`bench/results/step30/`](results/step30) (Stage 7 / v2.0 held-out 4 GiB suite) and [`bench/results/`](results) (Stage 6 / v1.0.0 baseline suite). Every table in this document and in [`README.md`](../README.md) is checked cell-for-cell against those JSON artifacts by [`tests/validate/step-30.sh`](../tests/validate/step-30.sh) and [`tests/validate/step-23.sh`](../tests/validate/step-23.sh).
+
+## A fair race against ClickHouse (step 47)
+
+*How many points are in this box, in this hour or on this day?* 600 new boxes for each of two datasets, through HTTP, in Docker with 4 GiB of memory and 4 processors.
+
+![Dots and lines on a logarithmic scale of milliseconds, for six kinds of question and two datasets: ClickHouse's best table, gpstiles, and gpstiles with the points in the order of time as well](../docs/images/race.svg)
+
+Step 30 (below) compared with a ClickHouse table that stored a number no question needs, and had no codecs. So this time ClickHouse's table was looked for first: 44 of them, by order, codec, marks and settings. Those that were best at one kind of question then raced, and so did two sorted by the exact second, whose turns in the search had been disturbed, with questions that neither side was tuned with.
+
+| | |
+|---|---|
+| **Fastest** | gpstiles with the points in the order of time, too (`build --by-time`), is faster than each of ClickHouse's tables at every kind of question, on both datasets, half of the answers and 95 of 100. Against the best table for each kind: 1.2 to 6.0 times as fast (half of the answers), 1.2 to 5.0 (95 of 100) on New York's taxis, 1.2 to 4.6 times as fast (half of the answers), 1.1 to 4.4 (95 of 100) on the ships. With an empty page cache, too, except here: 95 of 100 of the questions about *a part of a city within an hour* in New York (there were 20) took ClickHouse's `time-tlz4` 8.93 ms and gpstiles 18.58 and 9.38 ms in its two runs |
+| **What that costs** | Disk. New York's file has 5.94 GB, ClickHouse's tables 3.00 to 4.19 with one order and 5.53 with both. The ships' file has 12.11 GB, against 4.61 to 9.40 with one order and 8.47 to 10.76 with both |
+| **The goal** | set before the race: a city within an hour in New York faster than ClickHouse, at the median and at the 95th percentile, and in no more disk space than ClickHouse needs. The time is reached, the space isn't: 7.5 % more. That is why `--by-time` is an option |
+| **Without the points by time** | It is slower than ClickHouse on New York's taxis (half of the answers take 1.4 to 8.5 times as long). On the ships it is faster for four of the six kinds of question at the median and for three at the 95th percentile. It needs 3.18 and 5.24 GB; ClickHouse's smallest table that raced has 3.00 and 4.61 |
+| **Memory** | 132 to 179 MiB of its own for gpstiles, 804 to 940 for ClickHouse |
+| **The machine** | wasn't quiet: other programs used half of its processors and more during the whole race, for both sides. ClickHouse uses up to four processors for one question and gpstiles one, so it may have lost more by that. A hint of how much: on another day step 30's table for New York, sorted by time, answered *a city within an hour* in 2.21 / 2.73 ms, with other boxes and 8.41 GB; the best table here took 2.35 / 2.89 ms. gpstiles with the points by time was faster than step 30's numbers, too, at every kind of question, on both datasets |
+
+<details><summary>The race: every table and file, warm and cold</summary>
+
+A line is one table or file. *No question* is what a request costs without any data. ClickHouse's names are explained [below](#how-it-is-done). Each file of gpstiles raced twice, before and after ClickHouse.
+
+**NYC Taxi 668M · questions of step47 · 4 GiB, 4 CPUs · warm: p50 / p95 in ms**
+
+| Table or file | Disk (GB) | Memory (MiB) | No question | `wide_1d` | `wide_1h` | `city_1d` | `city_1h` | `local_1d` | `local_1h` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| bucket-tlz4-2048-small | 3.00 | 816 | 0.60 / 0.79 | 7.42 / 9.31 | 2.33 / 2.79 | 6.98 / 8.96 | 2.35 / 2.89 | 5.55 / 7.03 | 2.15 / 2.62 |
+| bucket-tlz4-2048-small-condition | 3.00 | 818 | 0.53 / 0.75 | 6.85 / 8.25 | 2.34 / 2.92 | 6.55 / 8.05 | 2.41 / 3.03 | 5.04 / 6.08 | 2.25 / 2.64 |
+| bucket-tlz4-1024-small | 3.05 | 832 | 0.66 / 0.88 | 10.62 / 13.58 | 2.62 / 3.14 | 9.89 / 12.26 | 2.66 / 3.29 | 6.62 / 8.38 | 2.33 / 2.99 |
+| time-tlz4 | 4.08 | 804 | 0.67 / 0.93 | 5.26 / 7.03 | 2.32 / 3.43 | 5.27 / 6.60 | 2.45 / 3.14 | 5.33 / 7.75 | 2.39 / 3.24 |
+| time-tlz4-2048-small | 4.19 | 844 | 0.67 / 1.00 | 6.37 / 9.68 | 2.70 / 4.09 | 6.33 / 9.49 | 2.86 / 3.94 | 6.97 / 9.24 | 2.83 / 3.96 |
+| bucket+place-tlz4-2048-small-direct | 5.53 | 840 | 0.59 / 0.85 | 7.72 / 14.51 | 2.33 / 5.53 | 7.53 / 15.66 | 2.37 / 4.42 | 5.66 / 9.70 | 2.21 / 6.49 |
+| gpstiles, by place (64 MiB cache) | 3.18 | 179 | 0.13 / 0.23 | 7.40 / 17.42 | 8.03 / 21.60 | 21.16 / 32.42 | 19.67 / 32.24 | 10.69 / 19.59 | 10.90 / 20.51 |
+| gpstiles, by place (again) (64 MiB cache) | 3.18 | 177 | 0.12 / 0.20 | 7.58 / 17.75 | 8.23 / 22.74 | 21.47 / 33.60 | 20.05 / 33.30 | 11.12 / 20.40 | 11.29 / 20.82 |
+| gpstiles, by place and by time (64 MiB cache) | 5.94 | 132 | 0.18 / 0.30 | 2.45 / 4.80 | 0.40 / 0.56 | 4.37 / 5.52 | 0.46 / 0.69 | 2.11 / 3.45 | 0.35 / 0.56 |
+| gpstiles, by place and by time (again) (64 MiB cache) | 5.94 | 132 | 0.11 / 0.30 | 2.49 / 4.76 | 0.39 / 0.56 | 4.22 / 5.36 | 0.49 / 0.64 | 2.12 / 3.73 | 0.36 / 0.48 |
+
+**NYC Taxi 668M · questions of step47 · 4 GiB, 4 CPUs · cold: p50 / p95 in ms**
+
+| Table or file | Disk (GB) | Memory (MiB) | No question | `wide_1d` | `wide_1h` | `city_1d` | `city_1h` | `local_1d` | `local_1h` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| bucket-tlz4-2048-small | 3.00 | 816 | — | 16.07 / 24.71 | 7.86 / 9.60 | 16.29 / 28.56 | 7.47 / 14.54 | 16.83 / 24.86 | 8.09 / 35.82 |
+| bucket-tlz4-2048-small-condition | 3.00 | 818 | — | 13.19 / 21.14 | 8.42 / 15.35 | 16.32 / 20.83 | 7.09 / 11.63 | 17.24 / 135.61 | 6.83 / 22.55 |
+| bucket-tlz4-1024-small | 3.05 | 832 | — | 19.19 / 25.88 | 9.96 / 24.80 | 17.91 / 24.31 | 7.98 / 14.51 | 22.89 / 72.61 | 8.32 / 19.13 |
+| time-tlz4 | 4.08 | 804 | — | 26.29 / 45.47 | 11.86 / 21.74 | 20.27 / 30.18 | 8.21 / 13.20 | 18.13 / 29.64 | 6.76 / 8.93 |
+| time-tlz4-2048-small | 4.19 | 844 | — | 42.29 / 143.46 | 25.67 / 36.59 | 28.36 / 41.50 | 10.99 / 23.76 | 27.36 / 43.22 | 12.03 / 18.73 |
+| bucket+place-tlz4-2048-small-direct | 5.53 | 840 | — | 14.95 / 21.65 | 7.66 / 10.96 | 15.36 / 20.87 | 7.07 / 10.90 | 16.12 / 25.98 | 7.19 / 27.65 |
+| gpstiles, by place (64 MiB cache) | 3.18 | 179 | — | 27.72 / 62.31 | 20.71 / 43.51 | 43.63 / 69.92 | 36.31 / 49.10 | 19.92 / 34.34 | 23.89 / 43.16 |
+| gpstiles, by place (again) (64 MiB cache) | 3.18 | 177 | — | 19.45 / 32.90 | 21.95 / 35.81 | 41.49 / 56.73 | 39.40 / 59.06 | 25.74 / 80.54 | 24.19 / 39.40 |
+| gpstiles, by place and by time (64 MiB cache) | 5.94 | 132 | — | 6.46 / 17.95 | 2.50 / 6.19 | 7.49 / 13.89 | 2.67 / 4.84 | 4.94 / 15.67 | 2.57 / 18.58 |
+| gpstiles, by place and by time (again) (64 MiB cache) | 5.94 | 132 | — | 6.09 / 11.99 | 2.32 / 4.99 | 7.61 / 11.46 | 2.53 / 4.83 | 5.03 / 10.79 | 2.61 / 9.38 |
+
+**NOAA AIS 1.2B · questions of step47 · 4 GiB, 4 CPUs · warm: p50 / p95 in ms**
+
+| Table or file | Disk (GB) | Memory (MiB) | No question | `wide_1d` | `wide_1h` | `city_1d` | `city_1h` | `local_1d` | `local_1h` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| bucketday-tlz4-2048-small | 4.61 | 896 | 0.56 / 0.78 | 13.45 / 34.23 | 7.89 / 17.70 | 5.88 / 9.35 | 4.00 / 7.46 | 3.85 / 5.66 | 3.23 / 4.70 |
+| buckethour-tlz4-2048-small | 5.63 | 895 | 0.55 / 0.76 | 21.81 / 41.94 | 4.78 / 6.57 | 14.22 / 24.23 | 3.47 / 4.52 | 13.05 / 17.60 | 3.13 / 4.24 |
+| bucket-tlz4-2048-small | 6.90 | 866 | 0.53 / 0.77 | 49.20 / 74.53 | 5.60 / 6.98 | 48.46 / 75.64 | 5.04 / 7.61 | 45.88 / 66.90 | 4.76 / 6.59 |
+| time-tlz4 | 9.15 | 819 | 0.48 / 0.72 | 28.24 / 35.81 | 4.08 / 5.16 | 26.95 / 35.61 | 4.31 / 5.66 | 26.44 / 33.44 | 4.25 / 5.30 |
+| time-tlz4-2048-small | 9.40 | 940 | 0.70 / 1.06 | 51.01 / 92.70 | 6.42 / 10.99 | 48.09 / 91.50 | 7.24 / 10.96 | 59.35 / 86.97 | 6.05 / 11.86 |
+| bucketday+place-tlz4-2048-small-direct | 8.47 | 939 | 0.59 / 0.80 | 14.37 / 35.18 | 8.83 / 20.15 | 6.26 / 9.71 | 4.14 / 7.90 | 4.14 / 6.30 | 3.30 / 5.06 |
+| bucket+place-tlz4-2048-small-direct | 10.76 | 895 | 0.68 / 1.08 | 48.51 / 67.25 | 5.43 / 6.86 | 44.88 / 72.28 | 5.28 / 7.37 | 42.10 / 66.00 | 4.93 / 6.91 |
+| gpstiles, by place (64 MiB cache) | 5.24 | 162 | 0.11 / 0.18 | 6.83 / 13.33 | 7.61 / 13.95 | 4.37 / 7.42 | 3.89 / 6.52 | 2.48 / 4.12 | 2.39 / 4.29 |
+| gpstiles, by place (again) (64 MiB cache) | 5.24 | 164 | 0.20 / 0.38 | 7.12 / 13.59 | 7.70 / 13.66 | 4.41 / 7.13 | 3.97 / 6.59 | 2.55 / 4.82 | 2.51 / 4.55 |
+| gpstiles, by place and by time (64 MiB cache) | 12.11 | 169 | 0.13 / 0.21 | 8.03 / 16.07 | 1.11 / 2.17 | 4.80 / 8.20 | 0.74 / 1.38 | 2.78 / 5.38 | 0.69 / 0.94 |
+| gpstiles, by place and by time (again) (64 MiB cache) | 12.11 | 160 | 0.22 / 0.38 | 7.66 / 14.53 | 1.08 / 1.91 | 4.59 / 8.13 | 0.75 / 1.51 | 2.58 / 5.05 | 0.66 / 0.96 |
+
+**NOAA AIS 1.2B · questions of step47 · 4 GiB, 4 CPUs · cold: p50 / p95 in ms**
+
+| Table or file | Disk (GB) | Memory (MiB) | No question | `wide_1d` | `wide_1h` | `city_1d` | `city_1h` | `local_1d` | `local_1h` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| bucketday-tlz4-2048-small | 4.61 | 896 | — | 60.21 / 121.25 | 32.56 / 61.82 | 29.58 / 93.50 | 24.11 / 39.90 | 24.50 / 51.69 | 14.64 / 25.20 |
+| buckethour-tlz4-2048-small | 5.63 | 895 | — | 81.09 / 132.54 | 25.64 / 47.97 | 72.63 / 104.68 | 29.83 / 41.33 | 62.16 / 160.27 | 13.69 / 31.12 |
+| bucket-tlz4-2048-small | 6.90 | 866 | — | 79.24 / 113.62 | 12.86 / 18.81 | 80.43 / 126.52 | 13.61 / 53.29 | 77.74 / 391.94 | 13.17 / 90.11 |
+| time-tlz4 | 9.15 | 819 | — | 49.83 / 117.66 | 12.39 / 23.26 | 57.08 / 147.95 | 13.42 / 19.72 | 58.23 / 97.64 | 10.83 / 19.30 |
+| time-tlz4-2048-small | 9.40 | 940 | — | 113.49 / 329.69 | 12.88 / 21.13 | 62.41 / 145.76 | 10.37 / 25.05 | 69.65 / 141.97 | 9.92 / 13.81 |
+| bucketday+place-tlz4-2048-small-direct | 8.47 | 939 | — | 52.14 / 87.09 | 35.74 / 74.11 | 24.78 / 40.79 | 11.57 / 25.96 | 28.72 / 133.39 | 29.59 / 106.24 |
+| bucket+place-tlz4-2048-small-direct | 10.76 | 895 | — | 67.76 / 131.26 | 11.52 / 17.44 | 80.79 / 160.70 | 16.26 / 29.25 | 95.59 / 105.10 | 15.73 / 24.71 |
+| gpstiles, by place (64 MiB cache) | 5.24 | 162 | — | 19.72 / 34.19 | 17.82 / 27.80 | 9.92 / 21.29 | 11.06 / 22.04 | 13.91 / 62.68 | 6.76 / 12.36 |
+| gpstiles, by place (again) (64 MiB cache) | 5.24 | 164 | — | 17.04 / 29.22 | 17.64 / 35.77 | 14.68 / 24.45 | 15.11 / 37.15 | 10.41 / 48.00 | 10.51 / 37.55 |
+| gpstiles, by place and by time (64 MiB cache) | 12.11 | 169 | — | 15.33 / 28.67 | 3.58 / 7.31 | 10.02 / 15.69 | 3.00 / 7.78 | 7.28 / 11.76 | 2.75 / 6.60 |
+| gpstiles, by place and by time (again) (64 MiB cache) | 12.11 | 160 | — | 16.64 / 32.93 | 3.85 / 8.66 | 11.67 / 31.56 | 3.64 / 5.73 | 7.34 / 21.46 | 3.09 / 9.21 |
+
+</details>
+
+<details><summary>How ClickHouse's table was found: 44 tables and settings</summary>
+
+With step 30's boxes, asked twice; the second time counts. The machine did other things, too, more in some stages than in others: compare tables within a stage, and don't make much of small differences. A note says when a result was no good; those tables were tried again.
+
+**NYC Taxi 668M · 1: orders · questions of step30 · 4 GiB, 4 CPUs · warm: p50 / p95 in ms**
+
+| Table or file | Disk (GB) | Memory (MiB) | No question | `wide_1d` | `wide_1h` | `city_1d` | `city_1h` | `local_1d` | `local_1h` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| time-dd (the machine was busy with something else: see the final) | 4.14 | 627 | 1.48 / 2.75 | 17.63 / 58.09 | 4.60 / 15.22 | 18.64 / 59.67 | 8.02 / 16.17 | 16.74 / 58.01 | 5.16 / 16.54 |
+| hour-dd | 4.67 | 711 | 0.63 / 0.90 | 13.65 / 16.40 | 4.21 / 5.68 | 13.12 / 16.33 | 4.00 / 5.75 | 10.16 / 14.06 | 3.62 / 5.05 |
+| day-dd | 4.75 | 768 | 0.58 / 0.88 | 22.77 / 27.99 | 13.14 / 16.43 | 17.54 / 24.22 | 11.08 / 13.76 | 7.38 / 10.64 | 5.36 / 7.96 |
+| bucket-dd | 3.08 | 803 | 0.70 / 1.13 | 11.22 / 16.92 | 3.35 / 6.22 | 10.47 / 16.59 | 3.42 / 6.18 | 10.74 / 15.11 | 3.48 / 6.28 |
+| code-dd | 2.63 | 820 | 0.60 / 0.76 | 14.45 / 17.35 | 5.82 / 7.32 | 14.05 / 17.57 | 5.40 / 6.95 | 11.50 / 15.69 | 5.16 / 6.53 |
+| codehour-dd | 2.73 | 820 | 0.55 / 0.75 | 18.11 / 21.00 | 6.84 / 8.40 | 17.28 / 21.30 | 6.41 / 8.22 | 13.70 / 16.99 | 5.93 / 7.51 |
+| codeday-dd | 3.02 | 764 | 0.63 / 0.91 | 26.29 / 31.66 | 14.48 / 18.47 | 20.36 / 29.28 | 12.24 / 17.11 | 9.18 / 12.48 | 6.77 / 10.05 |
+
+**NYC Taxi 668M · 2: marks · questions of step30 · 4 GiB, 4 CPUs · warm: p50 / p95 in ms**
+
+| Table or file | Disk (GB) | Memory (MiB) | No question | `wide_1d` | `wide_1h` | `city_1d` | `city_1h` | `local_1d` | `local_1h` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| bucket-dd-2048-small | 3.26 | 640 | 0.58 / 0.87 | 11.73 / 13.44 | 3.01 / 3.85 | 10.50 / 12.98 | 2.85 / 3.58 | 6.86 / 11.11 | 2.39 / 3.24 |
+| bucket-dd-1024-small | 3.44 | 697 | 0.49 / 0.70 | 15.33 / 19.14 | 3.09 / 4.16 | 13.81 / 17.29 | 3.08 / 3.93 | 7.91 / 13.14 | 2.51 / 3.47 |
+| bucket-dd-1024 | 3.08 | 748 | 0.50 / 0.69 | 12.59 / 14.50 | 2.91 / 3.55 | 12.38 / 14.64 | 2.92 / 3.65 | 11.68 / 14.32 | 2.66 / 3.35 |
+| hour-dd-2048-small | 4.89 | 761 | 0.56 / 0.76 | 17.12 / 19.93 | 3.90 / 5.95 | 14.37 / 19.11 | 3.87 / 5.64 | 9.30 / 14.82 | 3.05 / 4.69 |
+| hour-dd-1024-small | 5.10 | 825 | 0.44 / 0.58 | 20.40 / 23.96 | 4.34 / 6.00 | 16.28 / 22.05 | 3.91 / 5.91 | 10.73 / 18.46 | 2.92 / 4.18 |
+| code-dd-2048-small | 2.67 | 861 | 0.62 / 0.89 | 16.39 / 23.93 | 6.32 / 8.14 | 15.67 / 22.05 | 5.68 / 7.66 | 10.75 / 16.31 | 5.38 / 7.56 |
+| code-dd-1024-small | 2.67 | 867 | 0.57 / 0.89 | 17.05 / 20.46 | 6.02 / 7.52 | 15.98 / 21.53 | 5.52 / 7.25 | 10.58 / 14.74 | 5.06 / 6.57 |
+
+**NYC Taxi 668M · 3: codecs · questions of step30 · 4 GiB, 4 CPUs · warm: p50 / p95 in ms**
+
+| Table or file | Disk (GB) | Memory (MiB) | No question | `wide_1d` | `wide_1h` | `city_1d` | `city_1h` | `local_1d` | `local_1h` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| bucket-lz4-2048-small (the machine was busy with something else: see the next stage) | 5.15 | 679 | 2.08 / 2.91 | 28.54 / 60.71 | 9.45 / 14.18 | 27.65 / 70.62 | 8.87 / 20.77 | 22.29 / 60.24 | 8.58 / 15.94 |
+| bucket-dlz4-2048-small (the machine was busy with something else: see the next stage) | 4.53 | 771 | 1.70 / 2.64 | 21.69 / 31.30 | 6.76 / 10.49 | 21.27 / 38.91 | 6.83 / 11.87 | 17.15 / 26.96 | 6.53 / 8.75 |
+| bucket-z1-2048-small | 3.97 | 748 | 0.64 / 0.90 | 11.97 / 14.83 | 3.37 / 4.24 | 11.41 / 14.67 | 3.16 / 3.98 | 7.71 / 14.26 | 2.88 / 4.15 |
+| bucket-t64-2048-small (the machine was busy with something else: see the next stage) | 2.95 | 753 | 1.44 / 1.99 | 17.24 / 29.54 | 5.64 / 10.29 | 15.83 / 32.02 | 6.04 / 12.67 | 12.48 / 23.20 | 5.16 / 10.72 |
+| bucket-delta-2048-small | 3.26 | 746 | 0.62 / 0.96 | 12.45 / 15.14 | 3.18 / 4.00 | 11.46 / 15.27 | 3.12 / 4.02 | 7.82 / 12.57 | 2.75 / 3.56 |
+| code-dlz4 | 3.69 | 802 | 0.92 / 1.56 | 12.98 / 16.09 | 6.12 / 7.71 | 13.06 / 17.67 | 5.57 / 7.39 | 11.30 / 14.96 | 5.68 / 7.12 |
+| code-z1 | 2.90 | 792 | 0.58 / 0.84 | 13.85 / 16.61 | 5.90 / 7.30 | 13.56 / 17.63 | 5.66 / 7.01 | 11.72 / 15.39 | 5.41 / 6.75 |
+
+**NYC Taxi 668M · 4: settings and a second order · questions of step30 · 4 GiB, 4 CPUs · warm: p50 / p95 in ms**
+
+| Table or file | Disk (GB) | Memory (MiB) | No question | `wide_1d` | `wide_1h` | `city_1d` | `city_1h` | `local_1d` | `local_1h` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| bucket-lz4-2048-small | 5.15 | 682 | 0.56 / 0.77 | 7.94 / 10.42 | 2.65 / 3.36 | 7.82 / 9.67 | 2.52 / 3.32 | 5.93 / 12.15 | 2.27 / 3.46 |
+| bucket-dlz4-2048-small | 4.53 | 683 | 0.55 / 0.77 | 8.21 / 10.48 | 2.47 / 3.18 | 7.94 / 10.33 | 2.40 / 3.08 | 5.66 / 9.63 | 2.12 / 3.15 |
+| bucket-t64-2048-small | 2.95 | 715 | 0.61 / 0.93 | 7.59 / 10.96 | 2.50 / 3.48 | 7.38 / 9.82 | 2.49 / 3.08 | 5.42 / 7.65 | 2.27 / 2.98 |
+| bucket-dd-2048-small | 3.26 | 706 | 0.53 / 0.81 | 11.41 / 13.40 | 2.88 / 3.61 | 10.43 / 12.74 | 2.81 / 3.61 | 6.48 / 8.30 | 2.41 / 2.86 |
+| bucket-dd-2048-small-one | 3.26 | 693 | 0.61 / 0.88 | 16.59 / 19.11 | 2.97 / 3.86 | 15.00 / 18.20 | 2.87 / 3.53 | 8.32 / 10.69 | 2.54 / 3.07 |
+| bucket-dd-2048-small-cache (its cache of decoded blocks) | 3.26 | 2645 | 0.59 / 0.80 | 17.98 / 23.18 | 3.54 / 4.76 | 16.04 / 22.23 | 3.35 / 4.47 | 9.70 / 16.87 | 2.95 / 4.29 |
+| bucket-dd-2048-small-where (a cache that an earlier table's server had filled left little memory: see the next stage) | 3.26 | 2772 | 0.59 / 0.94 | 18.42 / 21.69 | 3.19 / 4.15 | 16.62 / 20.37 | 3.15 / 4.25 | 10.77 / 14.48 | 2.75 / 3.89 |
+| bucket-dd-2048-small-condition (a cache that an earlier table's server had filled left little memory: see the next stage) | 3.26 | 2746 | 0.57 / 0.86 | 17.97 / 22.52 | 3.48 / 5.75 | 16.45 / 20.27 | 3.45 / 4.85 | 11.40 / 17.26 | 3.16 / 4.68 |
+| bucket+place-dd-2048-small (a cache that an earlier table's server had filled left little memory: see the next stage) | 5.79 | 2734 | 0.56 / 0.79 | 1198.32 / 1833.86 | 1175.95 / 1436.21 | 664.48 / 1054.84 | 761.53 / 1040.49 | 43.98 / 115.21 | 35.04 / 119.78 |
+| code+place-dd-2048-small (a cache that an earlier table's server had filled left little memory: see the next stage) | 5.05 | 2851 | 0.59 / 0.82 | 26.49 / 31.57 | 7.75 / 9.99 | 24.52 / 33.88 | 7.67 / 10.53 | 16.24 / 22.46 | 7.36 / 10.02 |
+
+**NYC Taxi 668M · 5: the best ones, each with a new server and an empty page cache · questions of step30 · 4 GiB, 4 CPUs · warm: p50 / p95 in ms**
+
+| Table or file | Disk (GB) | Memory (MiB) | No question | `wide_1d` | `wide_1h` | `city_1d` | `city_1h` | `local_1d` | `local_1h` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| bucket-tlz4-2048-small | 3.00 | 713 | 0.51 / 0.82 | 8.14 / 9.67 | 2.43 / 2.97 | 7.38 / 9.36 | 2.35 / 2.83 | 5.74 / 7.07 | 2.19 / 2.64 |
+| bucket-t64-2048-small | 2.95 | 725 | 0.67 / 0.95 | 8.12 / 12.56 | 2.68 / 3.76 | 7.58 / 10.38 | 2.51 / 4.02 | 5.68 / 7.77 | 2.39 / 3.25 |
+| bucket-dlz4-2048-small | 4.53 | 793 | 0.54 / 0.74 | 8.08 / 10.13 | 2.46 / 3.06 | 7.82 / 10.06 | 2.39 / 3.12 | 5.55 / 9.80 | 2.21 / 2.99 |
+| bucket-lz4-2048-small | 5.15 | 702 | 0.65 / 0.94 | 7.95 / 10.37 | 2.61 / 3.27 | 8.05 / 10.97 | 2.49 / 3.53 | 5.62 / 12.18 | 2.36 / 3.59 |
+| bucket-tlz4-1024-small | 3.05 | 717 | 0.52 / 0.69 | 11.38 / 13.80 | 2.42 / 2.93 | 10.08 / 13.50 | 2.37 / 2.79 | 6.38 / 8.44 | 2.06 / 2.52 |
+| bucket-tlz4-2048-small-where | 3.00 | 737 | 0.58 / 0.79 | 7.57 / 9.81 | 2.42 / 2.99 | 6.90 / 9.21 | 2.33 / 3.20 | 5.07 / 7.40 | 2.19 / 2.74 |
+| bucket-tlz4-2048-small-condition | 3.00 | 780 | 0.52 / 0.80 | 6.93 / 9.18 | 2.40 / 2.99 | 6.65 / 8.24 | 2.25 / 2.82 | 4.97 / 6.49 | 2.14 / 2.67 |
+| bucket+place-tlz4-2048-small-direct (the machine was busy with something else: see the final) | 5.53 | 753 | 1.88 / 6.35 | 21.33 / 31.94 | 8.61 / 14.31 | 18.29 / 30.25 | 7.81 / 14.16 | 18.85 / 28.97 | 7.88 / 14.93 |
+| bucket+place-tlz4-2048-small | 5.53 | 759 | 0.54 / 0.81 | 1199.22 / 2062.54 | 1182.00 / 2047.04 | 654.66 / 1104.91 | 781.39 / 1398.75 | 44.86 / 123.33 | 41.89 / 97.22 |
+| hour-tlz4-2048-small | 4.11 | 787 | 0.51 / 0.77 | 8.63 / 10.99 | 2.88 / 3.80 | 7.99 / 10.67 | 2.77 / 3.70 | 6.72 / 9.94 | 2.68 / 3.75 |
+
+**NYC Taxi 668M · 6: the steps of an hour or a day together · questions of step30 · 4 GiB, 4 CPUs · warm: p50 / p95 in ms**
+
+| Table or file | Disk (GB) | Memory (MiB) | No question | `wide_1d` | `wide_1h` | `city_1d` | `city_1h` | `local_1d` | `local_1h` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| buckethour-tlz4-2048-small | 3.04 | 732 | 0.99 / 1.97 | 11.52 / 17.69 | 3.58 / 7.62 | 9.28 / 16.61 | 3.70 / 7.07 | 6.94 / 13.12 | 3.35 / 6.46 |
+| bucketday-tlz4-2048-small (the machine was busy with something else: see the last stage) | 3.20 | 737 | 1.75 / 4.28 | 28.38 / 45.57 | 18.57 / 30.78 | 19.35 / 41.45 | 17.42 / 28.11 | 11.77 / 20.29 | 8.61 / 15.87 |
+
+**NYC Taxi 668M · 7: once more, those that something else on the machine disturbed · questions of step30 · 4 GiB, 4 CPUs · warm: p50 / p95 in ms**
+
+| Table or file | Disk (GB) | Memory (MiB) | No question | `wide_1d` | `wide_1h` | `city_1d` | `city_1h` | `local_1d` | `local_1h` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| bucketday-tlz4-2048-small | 3.20 | 768 | 0.98 / 1.59 | 19.62 / 25.67 | 11.59 / 18.19 | 14.06 / 22.18 | 9.95 / 16.42 | 6.10 / 9.12 | 4.55 / 8.36 |
+| buckethour-tlz4-2048-small (the machine was busy with something else: see the stage before) | 3.04 | 731 | 1.36 / 2.80 | 14.67 / 21.56 | 5.42 / 8.95 | 12.88 / 19.65 | 4.99 / 9.37 | 9.65 / 16.45 | 4.59 / 7.54 |
+| time-dd (the machine was busy with something else: see the final) | 4.14 | 768 | 1.28 / 2.08 | 16.55 / 25.75 | 5.74 / 12.25 | 16.79 / 27.48 | 5.64 / 9.44 | 16.61 / 27.87 | 5.56 / 10.95 |
+
+**NOAA AIS 1.2B · 1: New York's best ones, and the steps of an hour or a day together · questions of step30 · 4 GiB, 4 CPUs · warm: p50 / p95 in ms**
+
+| Table or file | Disk (GB) | Memory (MiB) | No question | `wide_1d` | `wide_1h` | `city_1d` | `city_1h` | `local_1d` | `local_1h` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| bucket-tlz4-2048-small (the machine was busy with something else: see the final) | 6.90 | 667 | 1.20 / 1.83 | 81.59 / 182.10 | 9.66 / 18.79 | 67.91 / 172.48 | 9.13 / 16.70 | 66.32 / 170.81 | 8.13 / 20.93 |
+| buckethour-tlz4-2048-small | 5.63 | 731 | 0.64 / 0.99 | 26.27 / 52.83 | 5.29 / 9.03 | 17.96 / 33.97 | 4.43 / 7.20 | 15.47 / 31.62 | 4.02 / 7.12 |
+| bucketday-tlz4-2048-small | 4.61 | 935 | 0.57 / 0.86 | 15.03 / 32.24 | 8.85 / 18.94 | 6.27 / 10.55 | 4.64 / 8.04 | 4.24 / 7.02 | 3.27 / 4.66 |
+| bucket-tlz4-1024-small | 7.00 | 728 | 0.51 / 0.72 | 62.77 / 117.16 | 6.27 / 15.19 | 57.84 / 172.15 | 5.39 / 12.34 | 51.10 / 87.20 | 5.25 / 10.73 |
+| bucket-dd-2048-small (the machine was busy with something else: see the last stage) | 5.69 | 784 | 1.05 / 1.89 | 66.49 / 151.96 | 6.47 / 12.86 | 55.33 / 134.62 | 6.12 / 14.75 | 52.09 / 110.83 | 5.38 / 11.07 |
+| codehour-dlz4-2048-small | 6.60 | 804 | 0.52 / 0.69 | 26.58 / 56.09 | 7.33 / 11.90 | 19.00 / 28.86 | 6.60 / 9.65 | 15.64 / 30.40 | 6.14 / 9.64 |
+
+**NOAA AIS 1.2B · 2: the steps of a day together, with other marks and codecs · questions of step30 · 4 GiB, 4 CPUs · warm: p50 / p95 in ms**
+
+| Table or file | Disk (GB) | Memory (MiB) | No question | `wide_1d` | `wide_1h` | `city_1d` | `city_1h` | `local_1d` | `local_1h` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| bucketday-tlz4-1024-small | 4.71 | 788 | 0.82 / 1.63 | 19.82 / 44.32 | 12.12 / 26.62 | 8.85 / 12.51 | 6.05 / 10.55 | 5.31 / 8.15 | 3.98 / 5.88 |
+| bucketday-dlz4-2048-small | 5.76 | 956 | 0.53 / 0.85 | 17.73 / 39.95 | 11.51 / 23.96 | 7.24 / 13.40 | 5.50 / 8.90 | 4.82 / 8.79 | 3.77 / 9.40 |
+| bucketday-dd-2048-small (the machine was busy with something else: see the last stage) | 3.97 | 722 | 1.97 / 4.11 | 32.59 / 83.77 | 20.52 / 50.61 | 13.84 / 24.91 | 10.02 / 17.59 | 8.55 / 15.16 | 6.30 / 12.63 |
+| codeday-dlz4-2048-small (the machine was busy with something else: see the last stage) | 5.30 | 803 | 1.25 / 2.42 | 35.49 / 76.31 | 21.87 / 51.29 | 18.02 / 42.99 | 13.76 / 28.89 | 11.94 / 22.33 | 9.67 / 22.47 |
+
+**NOAA AIS 1.2B · 3: once more, those that something else on the machine disturbed · questions of step30 · 4 GiB, 4 CPUs · warm: p50 / p95 in ms**
+
+| Table or file | Disk (GB) | Memory (MiB) | No question | `wide_1d` | `wide_1h` | `city_1d` | `city_1h` | `local_1d` | `local_1h` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| bucketday-dd-2048-small (the machine was busy with something else this time, too) | 3.97 | 744 | 1.19 / 2.38 | 31.98 / 69.06 | 19.72 / 40.30 | 13.11 / 22.80 | 9.99 / 16.62 | 8.27 / 16.94 | 5.90 / 11.72 |
+| codeday-dlz4-2048-small (the machine was busy with something else this time, too) | 5.30 | 853 | 3.09 / 8.39 | 45.33 / 92.05 | 27.13 / 50.37 | 22.72 / 39.54 | 16.20 / 31.43 | 15.12 / 30.14 | 13.52 / 20.63 |
+| bucket-dd-2048-small (the machine was busy with something else this time, too) | 5.69 | 687 | 2.26 / 4.34 | 119.32 / 320.46 | 12.39 / 30.26 | 121.48 / 351.38 | 11.89 / 37.34 | 113.16 / 330.76 | 9.78 / 27.99 |
+
+What it shows:
+
+- **The order first.** *A city within an hour* took 11.08 / 13.76 ms in New York's table sorted by the day and then by place, 4.00 / 5.75 ms by the hour, and 3.42 / 6.18 ms by gpstiles' own steps of half an hour, because then all points of a step lie together by place.
+- **Sorted by the exact second** (`time`), as most people would do it: something else on the machine disturbed its turns in the search, so it raced in any case. In New York it is a good table: *a whole region on a day* took 5.26 / 7.03 ms, by steps (`bucket-tlz4-2048-small`) 7.42 / 9.31 ms, and *a city within an hour* 2.45 / 3.14 ms against 2.35 / 2.89 ms. It needs 4.08 GB instead of 3.00. On the ships it is the fastest of ClickHouse's tables for *a whole region in an hour* (4.08 / 5.16 ms), but it needs 9.15 GB, and *a city on a day* takes 26.95 / 35.61 ms, where the table grouped by day has 4.61 GB and takes 5.88 / 9.35 ms. The index's usual marks, every 8,192 rows, are better for this order than closer ones: the index knows nothing of places here.
+- **How many steps belong together depends on the data.** New York has 48 steps a day, and there each one alone is best. The ships have 288. Grouped by day and then sorted by place, in the race a city on a day took 5.88 / 9.35 ms instead of 48.46 / 75.64 ms, and the table has 4.61 GB instead of 6.90. Grouped by hour, a region within an hour is faster: 4.78 / 6.57 ms instead of 7.89 / 17.70 ms. At first the ships had raced with the tables that were best for New York. That wasn't fair, so we searched again on the ships' own data, and the better tables raced, too.
+- **Shorter stretches between the marks of the index**, 2,048 rows instead of 8,192: *a part of a city on a day* 6.86 / 11.11 ms instead of 10.74 / 15.11 ms. 1,024 gained nothing more.
+- **LZ4 on packed bits** (`T64, LZ4`) is unpacked faster than ZSTD and needs less room: *a whole region on a day* 8.14 / 9.67 ms with 3.00 GB, against 11.41 / 13.40 ms with 3.26 GB.
+- **Two columns, as a `.gpt2` has them** (`code`: the step and the Morton code, and the box as ranges of codes): the smallest table, 2.63 GB, but *a city within an hour* takes 5.40 / 6.95 ms instead of 3.42 / 6.18 ms.
+- **A second order by place** (`+place`, a projection) has to be kept away from these questions. The planner goes through all of its marks first: 781.39 / 1398.75 ms instead of 2.35 / 2.83 ms. With `optimize_use_projections = 0` (`direct`) that is gone, and it only costs disk.
+- **A question that uses one processor** (`one`) instead of four: *a whole region on a day* 16.59 / 19.11 ms instead of 11.41 / 13.40 ms; within an hour no difference.
+- **What we don't know:** three of the ships' tables (`bucket-dd-2048-small`, `bucketday-dd-2048-small`, `codeday-dlz4-2048-small`) were disturbed in each of their turns. We left it at that, because undisturbed tables with the same order or the same codecs were slower than those that raced, at every kind of question.
+
+</details>
+
+### How it is done
+
+Use Python 3.9+, the timed `.pts` files under `data/build/`, and the local step 30 images (`CLICKHOUSE_IMAGE` in `config.py` and `gpstiles-bench-v2:local`). Nothing is downloaded. Choose `tdrive`, `nyc` or `ais`. `--dry-run` shows the SQL without Docker.
+
+```sh
+python3 bench/step47.py selftest
+# 1. Choose tables: all rows, step 30's 600 boxes, the second time they are asked. Repeat --variant for more.
+python3 bench/step47.py explore --dataset nyc --variant hour-dd-2048 --variant code-dd-2048 --out build/explore.json
+# 2. The best of them with the 600 new boxes: 600 warm, 120 cold.
+python3 bench/step47.py final --dataset nyc --variant code-dd-2048 --variant code+place-dd-2048 --out build/final.json
+# 3. gpstiles with the same boxes. The tiles' pixels, which it is checked against, are made once.
+python3 -I -B bench/queries.py --dataset nyc --allow-residual-ambig --seed "gpstiles step 47: boxes that nobody has seen, 2026-12-23" --out build/queries_nyc.json --pixels-out build/pixels_nyc.bin
+build/gpstiles build --time-step 1800 --by-time -o build/nyc.gpt2 data/build/nyc-taxi-timed.pts
+python3 bench/step47.py gpstiles --dataset nyc --file build/nyc.gpt2 --pixels build/pixels_nyc.bin --out build/own.json
+# 4. One table of both.
+python3 bench/step47.py table build/final.json build/own.json
+```
+
+A table's name is `order[-codec][-spacing][-small][-profile]`:
+
+| Part | Values |
+|---|---|
+| Order | `time` (UTC DateTime), `time64` (Int64 seconds), `hour`, `day`, `bucket` (UInt16 steps from the first timestamp), `place` (the Morton code). Within the time, always by Morton code |
+| | `buckethour`, `bucketday`: the steps of an hour or a day together, by place, then by step |
+| | `code`, `codehour`, `codeday`: only two columns, as a `.gpt2` has them, the step and the Morton code. The question names up to 32 ranges of codes that cover the box; ClickHouse uses both in its key |
+| | `+place` (`hour+place` …): a projection by place as well, the same two access paths as a `.gpt2` built with `--by-time` |
+| Codec | `delta` (default), `t64`, `z1`, `z3`, `dd` (Delta on coordinates, DoubleDelta on time), all with ZSTD; `lz4`, `dlz4` (Delta) and `tlz4` (T64) with LZ4 |
+| Spacing of marks | 8192 (default), 2048, 1024. With `small`, each mark has a compressed block of its own |
+| Profile | `base`, `one` (one thread), `cache` (decoded blocks), `where` (no automatic PREWHERE), `condition` (cache granule decisions: a question that is asked again skips the granules that had nothing for it), `direct` (no projection is looked for: with one by place the planner goes through all of its marks before each question, up to 1.2 s for New York; the program knows that its windows are short). Whole-result caching stays off |
+
+`explore --every N` keeps about 1/N of the rows and checks answers against the staging table. That is good enough to compare codecs; orders and spacings only compare well on all rows.
+
+**What was done so that neither side has an advantage:**
+
+| | |
+|---|---|
+| The questions | Both sides were tuned with step 30's boxes: ClickHouse's table is chosen with them, and gpstiles' rule for when to go by time was fitted to them. `final` asks 600 others, drawn in the same way from another seed (`results/step47/queries_*.json`), that nothing was tuned with. The answers come from the raw points |
+| The tables that are published | All that ran, in the search and in `final`, not only the best one, and also those that failed. The results are in [`results/step47/`](results/step47) |
+| A new server for each table | One table's caches took another one's memory in stage 4 of the search. Since then each table gets a server of its own and an empty page cache |
+| A cold question | The server starts anew and is asked another question of the same kind, so that all it loads on first use is there: indexes, marks, and those of the projection. Then the page cache is emptied, and the question is timed. gpstiles reads its directory at the start |
+| The plan | `EXPLAIN` of all 600 questions is kept in the results: which key and which projection ClickHouse uses, and how many granules it reads. A run fails if the key isn't used, or if more than one part is left after `OPTIMIZE FINAL` |
+| What a request costs without data | 200 × `SELECT 1`, and 200 × a box without points for gpstiles. The table shows both |
+| A busy machine | Something else wanted the processors if half of those `SELECT 1` took more than 1 ms, instead of 0.5 to 0.7. Then the run was made again. `--passes N` only asks all questions again, up to N times, until it is quiet; the results name the passes that didn't count (`disturbed`) |
+| The query log | Off |
+| Loading | Not compared: ClickHouse gets its rows through a pipe, gpstiles reads a file |
+
+One difference is left: a ClickHouse question over 60 s ends the variant. Step 30's code, which runs gpstiles, notes such a question and goes on.
+
+---
 
 ## Methodology & Hardware Disclosure
 

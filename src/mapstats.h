@@ -38,8 +38,15 @@ struct mapstats_notes {
 #define MAPSTATS_NOTES_WORDS (sizeof(struct mapstats_notes) / sizeof(uint64_t))
 #define MAPSTATS_NOTES_SIZE 34056u
 
-/* The bucket that holds the point with `rank` points before it. */
-uint32_t mapstats_bucket_of_rank(const uint64_t *hist, uint64_t rank);
+/* What a file's header says about its points, counted one by one in the order of their codes. */
+struct mapstats_count {
+    uint64_t last;                    /* the code before */
+    uint64_t since[GEO_MAX_ZOOM + 1]; /* per zoom: the points before the pixel it is in */
+    uint64_t *hist;                   /* points per bucket in x, and after these in y */
+};
+int mapstats_count_start(struct mapstats_count *c); /* -1: no memory */
+void mapstats_count_point(struct mapstats_count *c, struct build_header *h, uint64_t code);
+void mapstats_count_end(struct mapstats_count *c, struct build_header *h); /* with the view box */
 
 /* Fills in h's view box and densest pixels from notes about h->count points. Returns 0, or 1 if the notes don't settle
  * them: too much has changed since every point was read, or they are damaged. */

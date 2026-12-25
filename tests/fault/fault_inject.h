@@ -31,6 +31,7 @@ enum fi_action {
     FI_ACT_SHORT,
     FI_ACT_EOF,
     FI_ACT_FLIP, /* one bit of what is written changes, and nobody is told */
+    FI_ACT_ONCE, /* half of one write is lost, and all writes and flushes after it work: only a look at its result tells */
     FI_ACT_KILL_BEFORE,
     FI_ACT_KILL_AFTER,
     FI_ACT_TERM_AFTER, /* SIGTERM, which a program may handle or hold back */

@@ -22,6 +22,8 @@ int main(void)
     check_suite(radix_cases, radix_cases_count);
     check_suite(gpt2_cases, gpt2_cases_count);
     check_suite(wm_cases, wm_cases_count);
+    check_suite(timeorder_cases, timeorder_cases_count);
+    check_suite(ahead_cases, ahead_cases_count);
     check_suite(server_cases, server_cases_count);
     check_suite(verify_cases, verify_cases_count);
     check_suite(format_golden_cases, format_golden_cases_count);

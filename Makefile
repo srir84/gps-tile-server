@@ -41,11 +41,12 @@ MODE_FLAGS ?= $(CFLAGS)
 ALL_CFLAGS  = $(WARN) $(MODE_FLAGS) -fvisibility=hidden -ffunction-sections -fdata-sections -D_FILE_OFFSET_BITS=64 -pthread -MMD -MP -Isrc -Itests -I$(B)/gen
 # How hard each file is squeezed on non-sanitizer builds (measured in docs/steps/step-40.md):
 #   -O2  the kernels that queries spend their time in: wm, gpt2, for64, radix, render, cache, geo (and everything not listed)
-#   -Os  query planning, import, build, verify, manifests: 12 KB smaller
-#   -Oz  the command line, HTTP framing with the export's row text, and the demo generator: 50 KB smaller (GCC: from 12 on)
+#   -Os  query planning, import, verify, the numbers' wire format: 12 KB smaller
+#   -Oz  the command line, HTTP framing with the export's row text, the demo generator: 50 KB smaller (GCC: from 12 on); and from
+#        step 47 on manifests, their statistics, opening a file and the build's outer part (the import would get 30% slower)
 # Together they cost no speed: 12 kinds of query take as long as with -O2 everywhere, single ones -6% to +3%.
-SMALLEST_OBJ = $(patsubst %,$(B)/obj/src/%.o,main server demo)
-COLD_OBJ     = $(patsubst %,$(B)/obj/src/%.o,verify manifest mapstats parallel tempfile tilefile build import area countswire)
+SMALLEST_OBJ = $(patsubst %,$(B)/obj/src/%.o,main server demo manifest mapstats parallel tempfile tilefile build)
+COLD_OBJ     = $(patsubst %,$(B)/obj/src/%.o,verify import area ahead countswire)
 OZ          := $(shell $(CC) -Oz -E -x c /dev/null > /dev/null 2>&1 && echo -Oz || echo -Os)
 COLD_CFLAGS     = $(if $(findstring -fsanitize,$(MODE_FLAGS)),$(ALL_CFLAGS),$(ALL_CFLAGS) -Os)
 SMALLEST_CFLAGS = $(if $(findstring -fsanitize,$(MODE_FLAGS)),$(ALL_CFLAGS),$(ALL_CFLAGS) $(OZ))
@@ -81,7 +82,7 @@ objects = $(patsubst %.c,$(B)/obj/%.o,$(1))
 
 # libgpstiles, include/gpstiles.h (make lib): the same sources once more, position-independent and without threads of their
 # own. Everything but gpstiles_*() stays hidden: in the .a too, which is one object that has been linked already.
-SO_SRC    := $(patsubst %,src/%.c,area arrow build cache for64 geo gpt2 import lib manifest mapstats parallel radix rows tempfile threadctx tilefile verify wm)
+SO_SRC    := $(patsubst %,src/%.c,ahead area arrow build cache for64 geo gpt2 import lib manifest mapstats parallel radix rows tempfile threadctx tilefile verify wm)
 SO_OBJ    := $(patsubst %.c,$(B)/obj/so/%.o,$(SO_SRC))
 SO_CFLAGS  = $(ALL_CFLAGS) -fPIC -DGPSTILES_LIB '-DGPSTILES_API=__attribute__((visibility("default")))'
 ifeq ($(UNAME_S),Darwin)
@@ -236,7 +237,7 @@ $(B)/obj/%.o: %.c $(CONFIG_STAMP)
 
 check: $(BIN) $(UNIT_BIN) $(SELF_BIN) $(DEMO_GEN) $(FUZZ_REPLAY_BIN) $(FAULT_UNIT_BIN) $(FAULT_CLI_BIN) $(LIB_CONTRACT_BIN) $(LIB_UNLOAD_BIN) $(REMOTE_TEST_BIN) $(SIDECAR_REPLAY_BIN) lib
 	@$(UNIT_BIN)
-	@$(FUZZ_REPLAY_BIN) tests/fuzz/corpus
+	@$(FUZZ_REPLAY_BIN) tests/fuzz/corpus tests/golden/format
 	@$(SIDECAR_REPLAY_BIN) tests/fuzz/corpus
 	@$(FAULT_UNIT_BIN)
 	@GPSTILES_BIN=$(BIN) GPSTILES_FI_BIN=$(FAULT_CLI_BIN) GPSTILES_REMOTE_BIN=$(REMOTE_TEST_BIN) CHECK_SELFTEST_BIN=$(SELF_BIN) $(PYTHON) -I -B tests/e2e/run.py

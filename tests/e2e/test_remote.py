@@ -42,7 +42,8 @@ def make_site():
 
 
 def make_data(folder):
-    """days.gpsm: four segments and their rollup. plain.gpt2: the same points without times. Most lie in a few places."""
+    """days.gpsm: four segments, two of them with their points by time, too (the reader has no use for these), and their rollup.
+    plain.gpt2: the same points without times. Most lie in a few places."""
     rng = random.Random(45)
     places = [(rng.uniform(-170, 170), rng.uniform(-60, 70), 10 ** rng.uniform(-4, 0)) for _ in range(12)]
     everything = bytearray()
@@ -57,7 +58,7 @@ def make_data(folder):
         (folder / "raw").write_bytes(raw)
         everything += raw
         run(BIN, "import", "--raw", "24", "-o", folder / "day.pts", folder / "raw")
-        run(BIN, "build", "--grid", f"{T0}:1", "-o", folder / f"day{day}.gpt2", folder / "day.pts")
+        run(BIN, "build", "--grid", f"{T0}:1", *(["--by-time"] if day % 2 else []), "-o", folder / f"day{day}.gpt2", folder / "day.pts")
     run(BIN, "manifest", "add", folder / "days.gpsm", *(folder / f"day{day}.gpt2" for day in range(4)))
     run(BIN, "merge", "--rollup", folder / "days.gpsm")
     (folder / "raw").write_bytes(b"".join(everything[i : i + 16] for i in range(0, len(everything), 24)))

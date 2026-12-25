@@ -20,7 +20,8 @@
 #define WM_IO_MAX (256u * 1024u)  /* max coalesced pread() size */
 #define WM_GAP_LINES 8u           /* merge reads separated by <= 8 lines (512 B) */
 #define WM_EXTRACT_MAX 4096u      /* points a query extracts in one wm_extract() batch */
-#define WM_EXTRACT_LIMIT 262144u  /* most points wm_extract() takes. The more at once, the less each one costs */
+#define WM_EXTRACT_LIMIT 262144u  /* a large batch: the more points at once, the less each one costs */
+#define WM_EXTRACT_MOST 4194304u  /* most points wm_extract() takes */
 
 enum wm_err {
     WM_OK = 0,
@@ -194,11 +195,11 @@ int wm_access(struct wm_cursor *c, uint64_t pos, uint16_t *bucket_out);
  * Returns 0 on success, or -1 on error. */
 int wm_select(struct wm_cursor *c, uint16_t bucket, uint64_t kth, int *found_out, uint64_t *pos_out);
 
-/* Extracts bucket[a..b) into out[0..b-a) in ascending position order (b - a <= WM_EXTRACT_LIMIT).
+/* Extracts bucket[a..b) into out[0..b-a) in ascending position order (b - a <= WM_EXTRACT_MOST).
  * Returns 0 or -1 on error. */
 int wm_extract(struct wm_cursor *c, uint64_t a, uint64_t b, uint16_t *out);
 
-/* The same for the points of k sorted, non-overlapping intervals, one interval after the other (WM_EXTRACT_LIMIT points in all),
+/* The same for the points of k sorted, non-overlapping intervals, one interval after the other (WM_EXTRACT_MOST points in all),
  * of which only those in the buckets lo..hi count: any other gets a bucket outside lo..hi. With exact == 0 one that counts
  * may get another bucket in lo..hi than its own. Points leave the walk as soon as that much is known. */
 int wm_extract_many(struct wm_cursor *c, const struct wm_interval *iv, size_t k, uint32_t lo, uint32_t hi, int exact,

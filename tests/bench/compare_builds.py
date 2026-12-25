@@ -2,8 +2,8 @@
 """compare_builds.py OLD NEW FILE.gpt2...: do two builds of gpstiles give the same answers, and is the new one as fast?
 Both serve the same files at the same time and get each query in turn (old new, new old, ...) on warm caches. Prints the
 median times. Exits 1 if an answer differs, if one query got more than 25% slower (and more than 0.1 ms), or if all of
-them together (geometric mean) got more than 5% slower. Queries for files that aren't given are left out. A header that
-came later (LATER) may be missing in the old one's answers, and only there. A .counts tile is compared unpacked: how
+them together (geometric mean) got more than 5% slower. Queries for files that aren't given are left out. The version of
+the data (X-Snapshot) isn't compared: another program gives them another one. A .counts tile is compared unpacked: how
 small it gets isn't part of the format (FORMAT.md 5.1)."""
 import http.client
 import math
@@ -33,20 +33,11 @@ QUERIES = [  # name, dataset, path after it ("/tiles/ID" or "/api/datasets/ID")
 ]
 
 
-LATER = {"x-snapshot"}  # the version of the data that an answer is of: step 46
-
-
 def unpacked(body):
     """A .counts tile without what depends on how it was compressed: body_len at 64 and the header's CRC-32 at 76."""
     if body[:8] != b"GPSCNT1\0":
         return body
     return body[:64] + body[68:76] + (zlib.decompress(body[80:]) if body[11] == 1 else body[80:])
-
-
-def without_later(old, new):
-    """The new answer without the headers of LATER that the old one doesn't have."""
-    had = {name for name, _ in old[1]}
-    return new[0], [(name, value) for name, value in new[1] if name in had or name not in LATER], new[2]
 
 
 class Server:
@@ -66,7 +57,7 @@ class Server:
         response = self.connection.getresponse()
         body = response.read()
         ms = (time.perf_counter() - start) * 1000
-        said = sorted((k.lower(), v) for k, v in response.getheaders() if k.lower().startswith(("x-", "content-type")))
+        said = sorted((k.lower(), v) for k, v in response.getheaders() if k.lower().startswith(("x-", "content-type")) and k.lower() != "x-snapshot")
         return ms, (response.status, said, re.sub(rb'"(query_ms|elapsed_ms|cache[^"]*)":[^,}]*', b"", unpacked(body)))
 
 
@@ -86,7 +77,7 @@ def main():
             path = path.format(dataset)
             (first_ms, answer), (_, other) = [s.get(path) for s in servers]
             answers = (answer, other)
-            times, odd = [[], []], other if without_later(answer, other) != answer else None
+            times, odd = [[], []], other if other != answer else None
             for i in range(16 if first_ms > 40 else 120):
                 for k in ((0, 1), (1, 0))[i % 2]:
                     ms, got = servers[k].get(path)

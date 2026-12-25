@@ -167,6 +167,32 @@ How it works, and what happens when a server fails or the data are replaced: [`d
 
 ## Benchmarks
 
+### Boxes in a window of time, against the best ClickHouse table we could find
+
+*How many points are in this box, in this hour or on this day?* 600 questions a dataset that neither side was tuned with, through HTTP, each server in Docker with 4 GiB of memory and 4 processors. We looked for ClickHouse's best table first, among 44. The picture shows the best of them for each kind of question, and of gpstiles the slower of two runs.
+
+![Dots and lines on a logarithmic scale of milliseconds, for six kinds of question and two datasets: ClickHouse's best table, gpstiles, and gpstiles with the points in the order of time as well](docs/images/race.svg)
+
+| | New York's taxis: on disk | a city, one hour | Ships: on disk | a city, one hour |
+|---|---:|---:|---:|---:|
+| ClickHouse, the fastest table for this | 3.0 GB | 2.35 / 2.89 ms | 5.6 GB | 3.47 / 4.52 ms |
+| ClickHouse, sorted by time and by place | 5.5 GB | 2.37 / 4.42 ms | 8.5 GB | 4.14 / 7.90 ms |
+| `gpstiles` | 3.2 GB | 20.05 / 33.30 ms | 5.2 GB | 3.97 / 6.59 ms |
+| `gpstiles --by-time` | 5.9 GB | 0.49 / 0.69 ms | 12.1 GB | 0.75 / 1.51 ms |
+
+*Half of the answers / 95 of 100 took less than this.*
+
+- **With `--by-time`** gpstiles is faster than each of these tables at every kind of question. Half of its answers come 1.2 to 6.0 times as fast as ClickHouse's on New York's taxis and 1.2 to 4.6 times on the ships; at the 95th percentile it is 1.2 to 5.0 and 1.1 to 4.4 times.
+- **It costs disk.** The file has every point twice, by place and by time: in New York 5.94 GB, where ClickHouse's tables have 3.00 to 4.19 with one order and 5.53 with both; on the ships 12.11 GB, against 4.61 to 9.40 with one order and 8.47 to 10.76 with both. We had set out to need no more than ClickHouse, and missed that, so it is an option of `build`.
+- **Without it** gpstiles is slower than ClickHouse on New York's taxis (half of the answers take 1.4 to 8.5 times as long). On the ships it is faster for four of the six kinds of question at the median and for three at the 95th percentile. It needs 3.18 and 5.24 GB; ClickHouse's smallest table that raced has 3.00 and 4.61.
+- **Memory:** 132 to 179 MiB for gpstiles' server, 804 to 940 for ClickHouse's.
+
+Every table we tried, how both sides were run, and what else ran on the machine: [`bench/README.md`](bench/README.md#a-fair-race-against-clickhouse-step-47).
+
+### Against PostGIS, and ClickHouse as step 30 had it
+
+These are older. ClickHouse's tables had no codecs and stored a number that no question needs, so for ClickHouse look at the race above.
+
 Every number below is measured inside strictly sequential Docker containers capped at **`4 GiB` RAM (`swap=0`, 4 CPUs)** over **600 frozen, non-tile-aligned held-out spatio-temporal boxes** (`6 classes × 100 boxes`) per dataset, verified with **`0` OOM kills** and **`0` count/pixel mismatches** against independent raw-data oracles (DuckDB over raw Parquet; standalone C11 scanner over raw zips/CSVs).
 
 ![4 GiB RAM cap held-out spatio-temporal benchmark overview comparing gpstiles v2, ClickHouse, and PostGIS](docs/images/bench-overview.svg)
@@ -192,7 +218,7 @@ All three datasets also built and passed `gpstiles verify` inside the same `4 Gi
 
 | Tool | Best when you need | How `gpstiles` differs |
 |---|---|---|
-| [ClickHouse / adsb.exposed](https://github.com/ClickHouse/adsb.exposed) | Arbitrary SQL (`WHERE fare > 20`), joins, streaming inserts, or narrow 1h/1d slices over multi-year single-city data (ClickHouse `ORDER BY (ts, morton)` wins NYC 668M `3.32` vs `13.95 ms`) | Zero database server: one `≤ 512 KiB` binary + one file per dataset, `3.6×` less disk (`4.88` vs `17.47 GiB` on AIS), `8×` lower process `VmHWM` (`164 MiB` vs `1.29 GiB`), faster on multi-region US AIS & T-Drive, and sparse-pyramid full-history tiles without a time scan |
+| [ClickHouse / adsb.exposed](https://github.com/ClickHouse/adsb.exposed) | Arbitrary SQL (`WHERE fare > 20`), joins, streaming inserts | No database: one program of `≤ 512 KiB`, one file per dataset, about a fifth of the memory. Boxes in a window of time are faster if the file has its points by time, too, which takes more disk ([the race](#benchmarks)). Map tiles of all time come from a pyramid, without a scan |
 | PostGIS | Transactional CRUD, polygons/lines, spatial joins, CRS reprojection | Strictly read-only Web Mercator points + optional bucketed time; `29×–38×` smaller disk (`4.88` vs `186.43 GiB` on AIS) and `42×–94×` lower warm median latency |
 | [datamaps](https://github.com/e-n-f/datamaps) (Erica Fischer) | Minimalist CLI dot-density PNGs over an `mmap`-ed Z-order file | Builds on the same sorted Z-order idea; adds compressed `pread()` `.gpt2` with per-block CRC-32, exact box/hover counts, Wavelet-Matrix time filtering & histograms, streamed CSV export, GPX/quoted-CSV import, and an embedded Leaflet UI |
 | tippecanoe | Pre-built vector tiles with per-feature attributes (often dropping points at low zooms) | Draws every point on demand from sorted Z-order slices + sparse dense-tile pyramids with no point dropping |
@@ -213,15 +239,15 @@ Number map squares in a "Z" pattern: two bits per zoom pick a quarter, so **ever
 
 ![The Z-order trick: every tile's squares share leading bits so each tile is one contiguous slice](docs/images/zorder-trick.png)
 
-![Inside a .gpt2 file: FOR-64 superblocks, sparse pyramid, Wavelet Matrix, and level-synchronous query path](docs/images/gpt2-architecture.svg)
+![Inside a .gpt2 file: the points by place in FOR-64 superblocks, a sparse pyramid, the directory, an optional copy of the points by time, and a Wavelet Matrix with the times; below, how a question with a time window is answered](docs/images/gpt2-architecture.svg)
 
 **Start reading the C code at:**
 - [`geo_code()` in `src/geo.c`](src/geo.c#L74) — 64-bit Morton Z-order bit interleaving
-- [`gpt2_tile_counts()` in `src/gpt2.c`](src/gpt2.c#L3545) — `.gpt2` sparse-pyramid + superblock tile renderer
+- [`gpt2_tile_counts()` in `src/gpt2.c`](src/gpt2.c#L3891) — `.gpt2` sparse-pyramid + superblock tile renderer
 - [`count_cell()` in `src/render.c`](src/render.c#L26) — 30-line implicit quadtree subdivision (v1 `.gpt` engine)
 - [`for64_encode_super()` in `src/for64.c`](src/for64.c#L116) — superblocked Frame-of-Reference delta compression
-- [`wm_range_count_many()` in `src/wm.c`](src/wm.c#L3348) — level-synchronous empty-dropping Wavelet-Matrix time engine
-- [`server_run()` in `src/server.c`](src/server.c#L5599) — non-blocking HTTP/1.1 keep-alive `poll()` reactor + isolated worker pools
+- [`wm_range_count_many()` in `src/wm.c`](src/wm.c#L3312) — level-synchronous empty-dropping Wavelet-Matrix time engine
+- [`server_run()` in `src/server.c`](src/server.c#L5597) — non-blocking HTTP/1.1 keep-alive `poll()` reactor + isolated worker pools
 
 ## Real-world gallery
 
@@ -252,9 +278,9 @@ Number map squares in a "Z" pattern: two bits per zoom pick a quarter, so **ever
 |---|---|
 | `gpstiles demo [--count N] [--port 8080] [-o OUT.gpt2] [--no-serve]` | Generate 2M synthetic timed global flights (`.gpt2`) and serve locally (auto-picks a free port if 8080 is busy) |
 | `gpstiles import (--lon-col C --lat-col C \| --polyline C \| --gpx) [--time-col C] [--delim D] [--skip N] [--strict] -o OUT.pts FILE...` | CSV/TSV (column index or header name, quoted fields, ISO-8601 UTC/offsets), polylines, or GPX → `.pts` |
-| `gpstiles build [--mem 1G] [--tmp DIR] [--format v1\|v2] [--time-step S \| --grid A:S [--slot K]] -o OUT.gpt2 IN.pts...` | External merge sort + `FOR-64` + dense pyramid + optional Wavelet-Matrix time index (or epoch-slot segment with `--grid`) |
+| `gpstiles build [--mem 1G] [--tmp DIR] [--format v1\|v2] [--time-step S \| --grid A:S [--slot K]] [--by-time] -o OUT.gpt2 IN.pts...` | External merge sort + `FOR-64` + dense pyramid + optional Wavelet-Matrix time index (or epoch-slot segment with `--grid`). `--by-time` stores the points in the order of time, too: counts in boxes and tiles within a few hours get 3 to 40 times as fast, the file about twice as large |
 | `gpstiles manifest (add\|drop\|gc) MANIFEST.gpsm ...` | A dataset in up to 64 segments, one per piece of time: add new data and drop old data without building again. Each change is atomic and mostly reads only the files that come or go; a single `.gpt2` remains the default |
-| `gpstiles merge [--mem 1G] [--compact \| --rollup] [--grid A:S] [-o OUT.gpt2\|.gpsm] INPUT...` | Streaming merge of `.gpt2`/`.gpsm` inputs into one `.gpt2`; `--compact` joins a manifest's segments that share a slot; `--rollup` adds one file without times that makes maps and counts of all time as fast as with a single file |
+| `gpstiles merge [--mem 1G] [--compact \| --rollup] [--grid A:S] [--by-time] [-o OUT.gpt2\|.gpsm] INPUT...` | Streaming merge of `.gpt2`/`.gpsm` inputs into one `.gpt2`; `--compact` joins a manifest's segments that share a slot; `--rollup` adds one file without times that makes maps and counts of all time as fast as with a single file; `--by-time` as for `build` |
 | `gpstiles verify FILE.gpt\|.gpt2\|.gpsm` | Streaming check of sort order, header stats, every CRC-32 block, pyramid tile, WM chunk, and manifest segments |
 | `gpstiles serve [--host 127.0.0.1] [--port 8080] [--cache-mib 64] [--access-log] [--cors ORIGIN] [--allow-host HOST] [--allow-frame-origin ORIGIN] [--public-cache] [--basemap URL\|none] [--basemap-credit TEXT] FILE...` | Serve up to 32 `.gpt`/`.gpt2`/`.gpsm` datasets over HTTP/1.1 with atomic `.gpsm` hot-reload (`--port 0` picks a free port). `--basemap` takes the map's background from your own tile server, or none: then the page asks no other host for anything |
 | `gpstiles info / count / render / bench / where / --version` | Inspect metadata, count points in a tile, `--bbox W,S,E,N` or `--poly LON,LAT,...`, render PNGs, benchmark pure rendering, map `(lon, lat)` → `Z/X/Y` |

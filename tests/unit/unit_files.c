@@ -27,8 +27,7 @@ static FILE *ut_open_tmp(void *ctx)
     return tmpfile();
 }
 
-int build_epoch_gpt2_file(const char *path, const struct pt_rec *pts, size_t n, int has_grid, int64_t anchor,
-                                 uint32_t step, int has_slot, int64_t slot, uint64_t pyr_thresh)
+static int build_file(const char *path, const struct pt_rec *pts, size_t n, const struct build_finish_opts *opts)
 {
     FILE *in = tmpfile();
     FILE *runs = tmpfile();
@@ -60,21 +59,9 @@ int build_epoch_gpt2_file(const char *path, const struct pt_rec *pts, size_t n, 
         build_free(b);
         goto fail;
     }
-    struct build_finish_opts opts = {
-        .format = BUILD_FORMAT_V2,
-        .pyr_thresh = pyr_thresh,
-        .time_step = step,
-        .min_time_step_out = NULL,
-        .open_tmp = ut_open_tmp,
-        .tmp_ctx = NULL,
-        .has_grid = has_grid,
-        .grid_anchor = anchor,
-        .has_slot = has_slot,
-        .want_slot = slot,
-    };
     struct build_header hdr;
     size_t runs_used = 0u;
-    enum build_status st = build_finish_opts(b, out, &opts, &hdr, &runs_used);
+    enum build_status st = build_finish_opts(b, out, opts, &hdr, &runs_used);
     build_free(b);
     fclose(in);
     fclose(runs);
@@ -89,6 +76,30 @@ fail:
     fclose(out);
     unlink(path);
     return -1;
+}
+
+int build_epoch_gpt2_file(const char *path, const struct pt_rec *pts, size_t n, int has_grid, int64_t anchor,
+                                 uint32_t step, int has_slot, int64_t slot, uint64_t pyr_thresh)
+{
+    struct build_finish_opts opts = {
+        .format = BUILD_FORMAT_V2,
+        .pyr_thresh = pyr_thresh,
+        .time_step = step,
+        .min_time_step_out = NULL,
+        .open_tmp = ut_open_tmp,
+        .tmp_ctx = NULL,
+        .has_grid = has_grid,
+        .grid_anchor = anchor,
+        .has_slot = has_slot,
+        .want_slot = slot,
+    };
+    return build_file(path, pts, n, &opts);
+}
+
+int build_by_time_file(const char *path, const struct pt_rec *pts, size_t n, uint32_t step)
+{
+    struct build_finish_opts opts = {.format = BUILD_FORMAT_V2, .time_step = step, .open_tmp = ut_open_tmp, .by_time = 1};
+    return build_file(path, pts, n, &opts);
 }
 
 void rm_tree_shallow(const char *dir)

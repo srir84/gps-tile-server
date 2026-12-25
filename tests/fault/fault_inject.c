@@ -305,7 +305,7 @@ static int action_valid_for_class(enum fi_class cls, enum fi_action act)
     case FI_PREAD:
         return act == FI_ACT_EIO || act == FI_ACT_EINTR || act == FI_ACT_EOF || act == FI_ACT_SHORT || act == FI_ACT_SLOW;
     case FI_WRITE:
-        return act == FI_ACT_ENOSPC || act == FI_ACT_EIO || act == FI_ACT_SHORT || act == FI_ACT_FLIP ||
+        return act == FI_ACT_ENOSPC || act == FI_ACT_EIO || act == FI_ACT_SHORT || act == FI_ACT_FLIP || act == FI_ACT_ONCE ||
                act == FI_ACT_KILL_BEFORE || act == FI_ACT_KILL_AFTER;
     case FI_FSYNC_FILE:
     case FI_FSYNC_DIR:
@@ -412,6 +412,8 @@ __attribute__((constructor)) static void fi_init_from_env(void)
         act = FI_ACT_EOF;
     else if (strcmp(c2, "flip") == 0)
         act = FI_ACT_FLIP;
+    else if (strcmp(c2, "once") == 0)
+        act = FI_ACT_ONCE;
     else if (strcmp(c2, "kill_before") == 0)
         act = FI_ACT_KILL_BEFORE;
     else if (strcmp(c2, "kill_after") == 0)
@@ -576,6 +578,11 @@ size_t sys_fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream)
             errno = ENOSPC;
             return 0u;
         }
+        if (act == FI_ACT_ONCE) {
+            const size_t some = fwrite(ptr, size, nmemb / 2u, stream);
+            errno = ENOSPC;
+            return some;
+        }
         size_t got = fwrite(ptr, size, nmemb, stream);
         if (act == FI_ACT_FLIP && got > 0u) {
             unsigned char last = (unsigned char)(((const unsigned char *)ptr)[got * size - 1u] ^ 1u);
@@ -601,7 +608,7 @@ int sys_fflush(FILE *stream)
         enum fi_action act = fi_step(FI_WRITE);
         if (act == FI_ACT_KILL_BEFORE)
             raise(SIGKILL);
-        if (act == FI_ACT_ENOSPC || act == FI_ACT_EIO || act == FI_ACT_SHORT) {
+        if (act == FI_ACT_ENOSPC || act == FI_ACT_EIO || act == FI_ACT_SHORT || act == FI_ACT_ONCE) {
             int e = action_errno(act, ENOSPC);
             poison_mark(stream, e);
             errno = e;

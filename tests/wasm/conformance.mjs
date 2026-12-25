@@ -284,9 +284,14 @@ async function main() {
       try {
         const vrc = mod._gpsw_verify_handle(handle, BigInt(size));
         if (c.expect === "ok") {
-          assert.equal(vrc, 0, `golden ${c.name} failed verify: ${lastErr()}`);
-          const info = JSON.parse(takeOut().buf.toString("utf8"));
-          assert.equal(info.points, c.count, `golden ${c.name} count`);
+          if ((c.sections || []).every((name) => name === "TORD")) {
+            assert.equal(vrc, 0, `golden ${c.name} failed verify: ${lastErr()}`);
+            const info = JSON.parse(takeOut().buf.toString("utf8"));
+            assert.equal(info.points, c.count, `golden ${c.name} count`);
+          } else { // a newer program's: it can be read, but not all of it can be checked
+            assert.notEqual(vrc, 0, `golden ${c.name}: verify says nothing about a part that it can't check`);
+            assert.match(lastErr(), /a section [A-Z]{4}, which this program doesn't know\. The rest is right/);
+          }
           const ds = withCString("g", (idp) => mod._gpsw_open(handle, BigInt(size), idp, 0));
           assert.ok(ds !== 0, `golden ${c.name} open failed: ${lastErr()}`);
           assert.equal(mod._gpsw_info_json(ds), 0);
@@ -368,7 +373,7 @@ async function main() {
       }
     }
   }
-  assert.equal(goldenGpt, 50, "expected 50 gpt/gpt2 golden vectors");
+  assert.equal(goldenGpt, 84, "expected 84 gpt/gpt2 golden vectors");
   assert.equal(goldenSidecars, 94, "expected 94 sidecar golden vectors");
   assert.equal(goldenCounts, 17, "expected 17 counts golden vectors");
   assert.equal(goldenManifest, 56, "expected 56 manifest golden vectors");

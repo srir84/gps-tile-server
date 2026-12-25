@@ -931,13 +931,7 @@ static struct route box_route(enum route_kind kind, const struct dataset *d, con
     return r;
 }
 
-#if defined(__GNUC__) || defined(__clang__)
-#define SERVER_NOINLINE __attribute__((noinline))
-#else
-#define SERVER_NOINLINE
-#endif
-
-SERVER_NOINLINE struct route server_route(const char *method, const char *target, const struct dataset *datasets,
+NOINLINE struct route server_route(const char *method, const char *target, const struct dataset *datasets,
                                           size_t count, char *poly_text)
 {
     if (strcmp(method, "GET") != 0 && strcmp(method, "HEAD") != 0)
@@ -1357,11 +1351,13 @@ static void add_dataset_view(struct text *t, const char *id, const struct tilefi
         add(t, ",\"time\":{\"min\":%" PRId64 ",\"max\":%" PRId64 ",\"step\":%" PRIu32 ",\"bits\":%" PRIu32 "}",
             tmin, tmax, tstep, tbits);
     }
+    uint64_t by_time = 0u;
     if (man != NULL) {
         uint64_t sbs = 0u, pyrs = 0u;
         for (uint32_t i = 0u; i < man->seg_count; i++) {
             sbs += tilefile_superblocks(&man->segs[i].tf);
             pyrs += tilefile_pyramid_tiles(&man->segs[i].tf);
+            by_time += gpt2_time_order_bytes(man->segs[i].tf.v2);
         }
         add(t,
             ",\"storage\":{\"bytes\":%" PRIu64 ",\"superblocks\":%" PRIu64 ",\"pyramid_tiles\":%" PRIu64
@@ -1371,12 +1367,14 @@ static void add_dataset_view(struct text *t, const char *id, const struct tilefi
         const struct manifest_seg *rollup = manifest_rollup(man, &covered);
         if (rollup != NULL)
             add(t, ",\"rollup_segments\":%" PRIu32 ",\"rollup_bytes\":%" PRIu64, covered, rollup->file_size);
-        add(t, "}");
     } else if (tf->format == TILEFILE_FORMAT_V2) {
-        add(t, ",\"storage\":{\"bytes\":%" PRIu64 ",\"superblocks\":%" PRIu64 ",\"pyramid_tiles\":%" PRIu64 "}",
+        add(t, ",\"storage\":{\"bytes\":%" PRIu64 ",\"superblocks\":%" PRIu64 ",\"pyramid_tiles\":%" PRIu64,
             tf->size, tilefile_superblocks(tf), tilefile_pyramid_tiles(tf));
+        by_time = gpt2_time_order_bytes(tf->v2);
     }
-    add(t, "}");
+    if (by_time != 0u)
+        add(t, ",\"by_time_bytes\":%" PRIu64, by_time);
+    add(t, is_v2 ? "}}" : "}");
 }
 
 static void add_tilejson_view(struct text *t, const char *id, const struct tilefile *tf, const struct manifest *man,
@@ -4899,7 +4897,7 @@ static int has_crlf(const char *buf, size_t used)
     return 0;
 }
 
-SERVER_NOINLINE void server_head_decide_opts(char *buf, struct server_head_state *st, const struct dataset *datasets,
+NOINLINE void server_head_decide_opts(char *buf, struct server_head_state *st, const struct dataset *datasets,
                                              size_t count, const char *const *allow_hosts, size_t allow_host_count,
                                              int allow_cors, struct server_head_decision *out)
 {
@@ -5053,7 +5051,7 @@ static void reactor_finish_inline(struct server_ctx *s, struct conn *c, enum met
     }
 }
 
-static SERVER_NOINLINE void reactor_enqueue_api(struct server_ctx *s, struct conn *c, size_t *active_conns,
+static NOINLINE void reactor_enqueue_api(struct server_ctx *s, struct conn *c, size_t *active_conns,
                                                 size_t *running_api, size_t *running_counts,
                                                 struct server_api_queue *api_wait)
 {

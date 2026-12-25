@@ -91,7 +91,7 @@ File size MUST equal `256 + 8 * count`.
 
 ## 4. Out-of-RAM Compressed Format `.gpt2` (v2)
 
-Exact section order and adjacency (no hidden gaps; `0..63` verified `0x00` alignment bytes ONLY before `wm_off` when bit 0 of `flags` is set):
+Exact section order and adjacency (no hidden gaps; `0..63` verified `0x00` alignment bytes ONLY before `wm_off` when bit 0 of `flags` is set, and before each further section when bit 3 is):
 
 ```text
 [0 .. 512)           512-byte Header
@@ -99,7 +99,8 @@ Exact section order and adjacency (no hidden gaps; `0..63` verified `0x00` align
 [pyr_off .. dir_off) Sparse Dense-Tile Pyramid Blobs (P blobs, z = 24..0)
 [dir_off .. pidx_off)Directory (20*B + 8 bytes)
 [pidx_off .. pidx_end)Pyramid Index (32*P bytes; pidx_end = pidx_off + 32*P)
-[pidx_end .. wm_off) 0..63 zero pad bytes (only when flags & 1; wm_off = (pidx_end + 63) & ~63)
+[pidx_end .. rest)   1 to 4 further sections (only when flags & 8, see 4.8; else rest = pidx_end)
+[rest .. wm_off)     0..63 zero pad bytes (only when flags & 1; wm_off = (rest + 63) & ~63)
 [wm_off .. file_size)Optional Wavelet Matrix section GPSTWM1\0 (only when flags & 1)
 ```
 
@@ -111,7 +112,7 @@ Exact section order and adjacency (no hidden gaps; `0..63` verified `0x00` align
 | 8 | 4 | `u32` | `version` | `2` (`0` = unfinished placeholder) |
 | 12 | 4 | `u32` | `header_size` | `512` |
 | 16 | 4 | `u32` | `header_crc32` | `crc32(0, hdr_with_16_19_zeroed, 512)` |
-| 20 | 4 | `u32` | `flags` | Bit 0 (`GPT2_FLAG_WM_TIME = 1`): WM present (requires `N > 0`). Bit 1 (`GPT2_FLAG_EPOCH_SLOT = 2`): epoch-grid aligned segment (REQUIRES bit 0). Bit 2 (`GPT2_FLAG_LOCAL_WM_BASE = 4`): the time index counts from inside the slot, §4.6 (REQUIRES bit 1). Bits 3..31 MUST be `0`, so `flags` is `0`, `1`, `3` or `7` |
+| 20 | 4 | `u32` | `flags` | Bit 0 (`GPT2_FLAG_WM_TIME = 1`): WM present (requires `N > 0`). Bit 1 (`GPT2_FLAG_EPOCH_SLOT = 2`): epoch-grid aligned segment (REQUIRES bit 0). Bit 2 (`GPT2_FLAG_LOCAL_WM_BASE = 4`): the time index counts from inside the slot, §4.6 (REQUIRES bit 1). Bit 3 (`GPT2_FLAG_SECTIONS = 8`): further sections, §4.8. Bits 4..31 MUST be `0`, so `flags` is `0`, `1`, `3` or `7`, or one of these and 8 |
 | 24 | 8 | `u64` | `count` | Number of points `N` |
 | 32 | 16 | `4 × u32` | `bounds` | `min_x, min_y, max_x, max_y` (all `0` when `N == 0`; else exact point bounds) |
 | 48 | 16 | `4 × u32` | `view_box` | `view_min_x, view_min_y, view_max_x, view_max_y` (exact 5%-trimmed `cut = N // 20` 65,536-unit bucket box; all `0` when `N == 0`) |
@@ -128,16 +129,18 @@ Exact section order and adjacency (no hidden gaps; `0..63` verified `0x00` align
 | 328 | 8 | `u64` | `file_size` | Exact total file size (`<= INT64_MAX`) |
 | 336 | 4 | `u32` | `dir_crc32` | `crc32(0, file[dir_off .. pidx_off))` |
 | 340 | 4 | `u32` | `pidx_crc32` | `crc32(0, file[pidx_off .. pidx_off + 32 * P))` (`0` when `P == 0`) |
-| 344 | 8 | `u64` | `wm_off` | `0` if `!(flags & 1)`, else `align64(pidx_off + 32 * P)` |
+| 344 | 8 | `u64` | `wm_off` | `0` if `!(flags & 1)`, else `align64(pidx_off + 32 * P)`, or `align64` of the end of the last further section (§4.8) |
 | 352 | 8 | `u64` | `wm_bytes` | `0` if `!(flags & 1)`, else `file_size - wm_off == wm_section_bytes(N, wm_bits)` |
-| 360 | 8 | `i64` | `t_epoch` | `0` if `!(flags & 1)`. If `flags == 1`: earliest quantized data timestamp `t_min` in `[IMPORT_TIME_MIN, IMPORT_TIME_MAX]`. If `flags == 3`: the slot's start `E = A + slot_index * 65536 * t_step`. If `flags == 7`: `E + base * t_step` with the `base > 0` of §4.6 |
+| 360 | 8 | `i64` | `t_epoch` | `0` if `!(flags & 1)`. If `flags & 7` is `1`: earliest quantized data timestamp `t_min` in `[IMPORT_TIME_MIN, IMPORT_TIME_MAX]`. If it is `3`: the slot's start `E = A + slot_index * 65536 * t_step`. If it is `7`: `E + base * t_step` with the `base > 0` of §4.6 |
 | 368 | 4 | `u32` | `t_step` | `0` if `!(flags & 1)`, else `>= 1` |
 | 372 | 4 | `u32` | `wm_crc32` | `0` if `!(flags & 1)`, else `crc32(hdr192 \|\| chunk_crcs \|\| chunk_ones)` |
 | 376 | 4 | `u32` | `wm_bits` | `0` if `!(flags & 1)`, else canonical minimal width `max(1, bit_width(max_bucket))` in `1..16` |
 | 380 | 8 | `i64` | `grid_anchor` | `0` if `!(flags & 2)`, else global grid anchor `A` in `[IMPORT_TIME_MIN, IMPORT_TIME_MAX]` |
 | 388 | 8 | `i64` | `slot_index` | `0` if `!(flags & 2)`, else signed 65,536-bucket slot index `k`. The slot starts at `E = A + k * 65536 * t_step`, in `[IMPORT_TIME_MIN, IMPORT_TIME_MAX]` and without `i64` overflow |
 | 396 | 8 | `i64` | `t_data_min` | `0` if `!(flags & 2)`, else earliest actual data timestamp in `[t_epoch, t_max]` whose floor bucket `min_bucket = floor((t_data_min - t_epoch) / t_step)` is occupied with zero points strictly below `min_bucket` |
-| 404 | 108 | bytes | `reserved` | All `0x00` (and bytes `380..403` MUST also be `0x00` whenever `!(flags & 2)`) |
+| 404 | 4 | bytes | `reserved` | All `0x00` (and bytes `380..403` MUST also be `0x00` whenever `!(flags & 2)`) |
+| 408 | 96 | `4 × 24` | `sections` | The list of further sections, §4.8. All `0x00` if `!(flags & 8)` |
+| 504 | 8 | bytes | `reserved` | All `0x00` |
 
 ### 4.2 `FOR-64` Superblocks (`[512 .. pyr_off)`)
 Superblock `b` (`0 <= b < B`) stores `n = min(4096, N - 4096*b)` sorted `uint64` codes across `nsb = ceil(n / 64)` sub-blocks (`1 <= nsb <= 64`):
@@ -169,7 +172,7 @@ Three contiguous little-endian arrays:
   - Total cells emitted MUST equal `65,536`, every cell MUST equal the exact count of superblock codes falling in that pixel, total sum MUST equal `tile_points`, and all `comp_len` bytes MUST be consumed cleanly.
 
 ### 4.5 Optional Wavelet Matrix (`GPSTWM1\0`, `[wm_off .. file_size)`)
-Present iff `(flags & 1) != 0` (which requires `N > 0`, `wm_bits ∈ [1, 16]`, `t_step >= 1`). `wm_off = (pidx_off + 32 * P + 63) & ~63` with all bytes in `[pidx_end .. wm_off)` equal to `0x00`.
+Present iff `(flags & 1) != 0` (which requires `N > 0`, `wm_bits ∈ [1, 16]`, `t_step >= 1`). `wm_off = (rest + 63) & ~63` with all bytes in `[rest .. wm_off)` equal to `0x00`, where `rest` is the end of the last further section (§4.8), or `pidx_end = pidx_off + 32 * P` where there is none.
 
 Let `L = floor(N / 448) + 1` (`lines_per_level`) and `C = ceil(L / 64)` (`chunks_per_level`):
 
@@ -203,21 +206,21 @@ Let `L = floor(N / 448) + 1` (`lines_per_level`) and `C = ceil(L / 64)` (`chunks
 5. **`chunk_ones` (`wm_bits * C * 2` bytes, `u16` LE):** Exact sum of `1`-bits inside each chunk; for every chunk `ci` in level `lv`, `line[ci*64].prefix1` MUST equal `sum_{j < ci} chunk_ones[lv][j]`, and the chunk's actual `popcount` MUST equal `chunk_ones[lv][ci]`.
 6. **Metadata integrity:** `header.wm_crc32` MUST equal `crc32(hdr192 || chunk_crcs || chunk_ones)`.
 
-### 4.6 Local Time Base (`flags = 7`)
-With `flags = 3` the time index counts its buckets from the slot's start `E`, so a file far into its slot needs up to 16 bits per point even for a few hours of data. With `flags = 7` it counts from bucket `base` of the slot instead: NYC's taxis of January 2010 on the grid `2009-01-01 / 30 min` lie in buckets `17520..19007`, which takes 15 bits from the slot's start and 11 from `base = 17408`.
+### 4.6 Local Time Base (`flags & 4`)
+With a slot and without this bit (`flags & 7 = 3`) the time index counts its buckets from the slot's start `E`, so a file far into its slot needs up to 16 bits per point even for a few hours of data. With this bit (`flags & 7 = 7`) it counts from bucket `base` of the slot instead: NYC's taxis of January 2010 on the grid `2009-01-01 / 30 min` lie in buckets `17520..19007`, which takes 15 bits from the slot's start and 11 from `base = 17408`.
 
 Let `lo = floor((t_data_min - E) / t_step)` and `hi = floor((t_max - E) / t_step)`, the first and the last bucket of the slot that hold data (`0 <= lo <= hi <= 65535`), and for a width `w` let `start(w) = lo - (lo mod 2^(w - 1))`. Then:
 
 - `wm_bits` is the smallest `w >= 1` with `hi - start(w) < 2^w`, `base = start(wm_bits)` and `t_epoch = E + base * t_step`.
 - Every other rule of §4.1 and §4.5 holds unchanged, counted from `t_epoch`: `max_bucket = hi - base`, `min_bucket = lo - base`.
-- `flags = 7` MUST be used only when `base > 0`. A reader MUST recompute `wm_bits` and `base` from `t_data_min` and `t_max`, and reject a file that differs.
-- A writer SHOULD use `flags = 7` whenever `base > 0`. `flags = 3` with `t_epoch = E` stays valid for every slot file (all of them before this flag existed).
+- The bit MUST be set only when `base > 0`. A reader MUST recompute `wm_bits` and `base` from `t_data_min` and `t_max`, and reject a file that differs.
+- A writer SHOULD set it whenever `base > 0`. Without it, `t_epoch = E` stays valid for every slot file (all of them before this flag existed).
 
 `base` is a multiple of `2^(wm_bits - 1)` so that a histogram over many segments stays exact and cheap: its bins, `2^s` buckets wide and counted from `E`, never begin inside a node of a segment's index.
 
 ### 4.7 Fingerprint
 
-128 bits that say whether two files are the same, without reading all of either: they are computed from the header and the indexes, which have a CRC-32 of every other piece in them. `gpstiles verify` prints them (`fp=`, first `fp1`, then `fp2`, 16 hexadecimal digits each), a `.gpsm` has those of its files (§6.2), and a sidecar those of what it belongs to (§7). They find mistakes, not forgeries: whoever wants two files with the same fingerprint can make them.
+128 bits that say whether two files are the same, without reading all of either: they are computed from the header and the indexes, which have a CRC-32 of every other piece in them. `gpstiles verify` prints them (`fp=`, first `fp1`, then `fp2`, 16 hexadecimal digits each), a `.gpsm` has those of its files (§6.2), and a sidecar those of what it belongs to (§7). They find mistakes, not forgeries: whoever wants two files with the same fingerprint can make them. Further sections (§4.8) are part of it through their records in the header, each with a CRC-32 of its own.
 
 All arithmetic is on `u64` and wraps around. A state `(a, b)` takes one word `v` after the other, and at the end gives the fingerprint:
 
@@ -232,6 +235,38 @@ end:      fp1 = mix(a ^ (b >> 13));  fp2 = mix(b ^ (a << 7))
 | a `.gpt2` | `0xcbf29ce484222325`, `0x243f6a8885a308d3` | The header as 64 words. `B`. For each superblock: `first_keys[i]`, then `block_crcs[i] << 32 \| (block_offs[i+1] - block_offs[i])`. `P`. For each dense tile: `tile_key`, then `blob_crc32 << 32 \| comp_len`. Without a time index: `0`. With one: `1`, then the `a` and the `b` of its own state (the next row), which has no end step |
 | its time index | `0x517cc1b727220a95`, `0x9e3779b97f4a7c15` | `N`, `t_epoch`, `t_step`, `wm_bits`, `max_bucket`, `zeros[0 .. wm_bits)`. For each chunk of each level: `chunk_crc << 32 \| chunk_ones` |
 | a `.gpsm` | `0x736f6d6570736575`, `0x646f72616e646f6d` | The header as 64 words. `K`. For each entry, a rollup's last: its first 64 bytes as 8 words, without the second one (`t_epoch`) |
+
+### 4.8 Further Sections (`flags & 8`)
+
+A file can carry more than §4.1 to §4.6 describe: up to four sections between the pyramid's index and the time index. A reader that doesn't know one leaves it aside and answers everything as before. So a new kind needs no new version.
+
+**The list** is in the header, bytes `408..503`: four records of 24 bytes.
+
+| Offset | Size | Type | Field | Rule |
+|---:|---:|---|---|---|
+| 0 | 4 | bytes | `name` | Four letters `A` to `Z`. No name twice |
+| 4 | 4 | `u32` | `crc32` | Of what the section's own rules say. It MUST vouch for the whole section, at least through other checksums that it covers |
+| 8 | 8 | `u64` | `offset` | `align64(pidx_end)` for the first, `align64(offset + size of the one before)` for the others |
+| 16 | 8 | `u64` | `size` | `>= 1`; the section ends inside the file |
+
+- `flags & 8` is set exactly when the first record is used. Unused records are all `0x00` and come last.
+- The `0..63` bytes before each section are `0x00`. In a file without times the last section ends the file.
+- A reader MUST check all of this for every record, also for names that it doesn't know. (One that has only parts of the file, §7.5, can't check the bytes between them.) `gpstiles verify` checks the rest of such a file and then says that it can't be checked: it can't vouch for bytes that it doesn't understand.
+- A file without further sections is what it was before this flag existed, byte for byte. Readers from before refuse a file with them (an unknown flag).
+
+**`TORD`: the points once more, in the order of their times** (REQUIRES bit 0). §4.2 has the points in the order of their places. One hour of a large city is spread over all superblocks of the city there, and in `TORD` it lies in one piece. A writer MUST store the same points in both, so a reader may answer a question from either.
+
+Let `M = max_bucket + 1` (§4.5), and `c[k]` the number of points in bucket `k` (`0 <= k < M`), counted from `t_epoch` as in the time index. The section holds, one right behind the other:
+
+1. **Superblocks** as in §4.2: the codes of bucket 0 in ascending order, then those of bucket 1, and so on. Every bucket begins a superblock of its own, and all of its superblocks but the last hold 4,096 codes. So there are `B' = sum of ceil(c[k] / 4096)` superblocks, and none for an empty bucket.
+2. **A directory** as in §4.3 (`20 * B' + 8` bytes): `first_keys[B']`, `block_offs[B' + 1]` (from the start of the file; `block_offs[0] == offset`, `block_offs[B']` is where this directory begins), `block_crcs[B']`. `first_keys` don't descend within a bucket.
+3. **`ends[M]`** (`8 * M` bytes, `u64`): `ends[k] = c[0] + ... + c[k]`, so `ends[M - 1] == N`.
+
+`crc32` in the record covers the directory and `ends`. `B'` is stored nowhere: a reader finds `ends` at `offset + size - 8 * M` and computes it. The section has no byte beyond these three parts, so a `size` below `8 * M + 20 * B' + 8` is invalid.
+
+When it opens a file, a reader that uses `TORD` checks the tables: the CRC-32, that `ends` doesn't descend and ends with `N`, that each superblock has a length that is possible for its number of codes, and the order of `first_keys`. When it uses a superblock, it checks that against its CRC-32, its encoding, its `first_key` and the next one in the same bucket, which its last code MUST NOT exceed: a reader counts a superblock as a whole when these two are inside a box. What it can't see without reading everything is whether both orders hold the same points.
+
+**The points are those of §4.2 with the times of §4.5.** The pyramid and `TORD` are made from them. A program that writes a new file from this one takes the points from there and makes the others anew. Where `TORD` says something else under right checksums, the file was written wrongly, and a reader that asks `TORD` gives a wrong number. `gpstiles verify` finds that: for each bucket it makes a 64-bit number from the codes in their order, once from either side, and compares the two. Two different lists have the same number by accident once in 2⁶⁴ times; it is no protection against somebody who looks for such lists. A tile's total is known from §4.2 and §4.5 in any case, so a reader SHOULD refuse a tile for which `TORD` gives another. (That doesn't find points in the wrong pixels of the right tile.)
 
 ---
 
@@ -308,7 +343,7 @@ Entries MUST be sorted strictly ascending in quantized time with pairwise disjoi
 | Offset | Size | Type | Field | Rule |
 |---:|---:|---|---|---|
 | 0 | 8 | `i64` | `slot_index` | Signed slot index `k` matching segment header |
-| 8 | 8 | `i64` | `t_epoch` | The slot's start: exact `grid_anchor + slot_index * 65536 * grid_step` (also for a segment with `flags = 7`, whose own `t_epoch` is later) |
+| 8 | 8 | `i64` | `t_epoch` | The slot's start: exact `grid_anchor + slot_index * 65536 * grid_step` (also for a segment with `flags & 4`, whose own `t_epoch` is later) |
 | 16 | 8 | `i64` | `t_data_min_q` | Quantized minimum timestamp `t_epoch + min_bkt * grid_step` (`min_bkt ∈ [0, 65535]`) |
 | 24 | 8 | `i64` | `t_data_max_q` | Quantized maximum timestamp `t_epoch + max_bkt * grid_step` (`max_bkt ∈ [min_bkt, 65535]`) |
 | 32 | 8 | `u64` | `count` | Segment point count (`>= 1`) |
@@ -427,8 +462,8 @@ Which times a bin has follows from the headers. Let `lo` and `hi` be the first a
 
 | Dataset | Buckets are counted from | `lo` | `hi` |
 |---|---|---|---|
-| `.gpt2` with `flags = 1` | `t_epoch` | `0` | `max_bucket` |
-| `.gpt2` with a slot (`flags = 3` or `7`) | the slot's start `E` | `floor((t_data_min - E) / t_step)` | `(t_epoch - E) / t_step + max_bucket` |
+| `.gpt2` with times and without a slot (`flags & 7 = 1`) | `t_epoch` | `0` | `max_bucket` |
+| `.gpt2` with a slot (`flags & 2`) | the slot's start `E` | `floor((t_data_min - E) / t_step)` | `(t_epoch - E) / t_step + max_bucket` |
 | `.gpsm` | the first segment's slot, `entry[0].t_epoch` | `(t_min_q - entry[0].t_epoch) / grid_step` | `(t_max_q - entry[0].t_epoch) / grid_step` |
 
 For `n` bins let `s` be the smallest number with `(hi >> s) - (lo >> s) < n`. Then bin `i` has the points of the buckets from `((lo >> s) + i) << s` to the start of the next bin. Every bin after `(hi >> s) - (lo >> s)` is `0`; that one and the first aren't. Each histogram has all `count` points, and what lies in a bin of a coarser one lies in the bins of the finer one that have the same times.
@@ -452,6 +487,7 @@ What it can't see without reading much more. For all of this it trusts whoever m
 | The fingerprints. They cover the checksums of all indexes, of which a reader sees some | Pieces that the reader kept from another version are taken for this one's, until their CRC-32 is compared |
 | For a `.gpsm`: whether the headers of its files are those in `ROOT` | A file that was replaced: its pieces don't fit the checksums |
 | Whether the indexes, the pyramid's counts, `t_data_min` and `max_bucket` are those of the points | An empty tile where there are points, or a wrong count |
+| The further sections of §4.8, and the zeros before them. It needs none of them | Nothing |
 
 `gpstiles verify` finds the last ones, because it reads the whole file.
 

@@ -1,0 +1,3694 @@
+{
+ "mode": "final",
+ "dataset": "nyc",
+ "runs": [
+  {
+   "suite": "held_out",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "1498daa9831691009042a0f8d40c118ef8b2dd5a688f0d31095c8eac63ba6e8c",
+   "oracle_sha256": "564db92e341f4b499cd7913d067d7ce7c86eafe9ba507544f870edfae074f3c8",
+   "questions": "step47",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "swap_bytes": 0,
+   "oom_kill_count": 0,
+   "every": 0,
+   "bench_sha": "f635bb2b2ab7a5e9",
+   "input_sha": "13273ca09f89d904",
+   "ingest_timeout_sec": 3600,
+   "warm_timeout_sec": 60,
+   "cold_timeout_sec": 180,
+   "answer_source": "frozen",
+   "variant": "bucket-tlz4-2048-small",
+   "order": "bucket",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(T64, LZ4), y UInt32 CODEC(T64, LZ4), bucket UInt16 CODEC(T64, LZ4)) ENGINE = MergeTree ORDER BY (bucket, mortonEncode(x, y)) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "select": "x, y, accurateCast(intDiv(ts - 1230768000, 1800), 'UInt16')",
+   "settings": {
+    "max_memory_usage": 3221225472,
+    "max_bytes_before_external_sort": 1610612736,
+    "max_bytes_before_external_group_by": 1610612736,
+    "max_threads": 4,
+    "use_query_cache": 0,
+    "analyze_index_with_space_filling_curves": 1,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1,
+    "log_queries": 0
+   },
+   "engine": "clickhouse_bucket-tlz4-2048-small",
+   "sql": {
+    "wide_1d": "SELECT count() FROM bench.t WHERE x BETWEEN 1262225819 AND 1266511516 AND y BETWEEN 1610841115 AND 1616510442 AND bucket >= 31420 AND bucket < 31468",
+    "wide_1h": "SELECT count() FROM bench.t WHERE x BETWEEN 1262286306 AND 1266518376 AND y BETWEEN 1610984472 AND 1616200918 AND bucket >= 18616 AND bucket < 18618",
+    "city_1d": "SELECT count() FROM bench.t WHERE x BETWEEN 1263405086 AND 1264659252 AND y BETWEEN 1614446452 AND 1615555926 AND bucket >= 11186 AND bucket < 11234",
+    "city_1h": "SELECT count() FROM bench.t WHERE x BETWEEN 1263852645 AND 1264956869 AND y BETWEEN 1614068213 AND 1614948309 AND bucket >= 548 AND bucket < 550",
+    "local_1d": "SELECT count() FROM bench.t WHERE x BETWEEN 1264662855 AND 1264790082 AND y BETWEEN 1614639913 AND 1614725816 AND bucket >= 22861 AND bucket < 22909",
+    "local_1h": "SELECT count() FROM bench.t WHERE x BETWEEN 1264738220 AND 1264904614 AND y BETWEEN 1614218592 AND 1614388649 AND bucket >= 2764 AND bucket < 2766"
+   },
+   "image_digest": "sha256:666c801aabe54c2a19be800cd569cc30f5d879fc367e11c2be16e684dbe440a9",
+   "client_image_digest": "sha256:a9a79b6b7f61b128a1a52291cb84e30586d89865e8a09af22de051f42d2f8d53",
+   "ingest_memory_peak_bytes": 4295258112,
+   "engine_version": "26.11.20.21",
+   "optimize_final_ok": true,
+   "ingest_sec": 181.3063,
+   "active_parts": 1,
+   "disk_bytes": 3001704299,
+   "column_bytes": {
+    "y": 1486203863,
+    "x": 1501723680,
+    "bucket": 11625928
+   },
+   "rows": 668475278,
+   "pre_warm_total_pages": 3539974,
+   "pre_warm_resident_pages": 0,
+   "memory_peak_bytes": 3962224640,
+   "vm_hwm_bytes": 1352630272,
+   "rss_anon_bytes": 856391680,
+   "primary_key_bytes_in_memory": 3264050,
+   "explain": {
+    "wide_1h": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 27\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  bucket < 31506 AND bucket >= 31504 AND x <= 1266370641 AND x >= 1262808861 AND y <= 1616458175 AND y >= 1612375058\n      Indexes:\n        PrimaryKey\n          Keys:\n            bucket\n            mortonEncode(x, y)\n          Condition: and((bucket in (-Inf, 31505]), and((bucket in [31504, +Inf)), (mortonEncode(x, y) has args in [1262808861, 1266370641] \u00d7 [1612375058, 1616458175])))\n          Parts: 1/1\n          Granules: 27/326404\n          Search Algorithm: generic exclusion search\n        Ranges: 1",
+    "wide_1d": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 470\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  bucket < 15135 AND bucket >= 15087 AND x <= 1267274827 AND x >= 1263148211 AND y <= 1616161368 AND y >= 1610729215\n      Indexes:\n        PrimaryKey\n          Keys:\n            bucket\n            mortonEncode(x, y)\n          Condition: and((bucket in (-Inf, 15134]), and((bucket in [15087, +Inf)), (mortonEncode(x, y) has args in [1263148211, 1267274827] \u00d7 [1610729215, 1616161368])))\n          Parts: 1/1\n          Granules: 470/326404\n          Search Algorithm: generic exclusion search\n        Ranges: 1",
+    "city_1h": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 17\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  bucket < 21740 AND bucket >= 21738 AND x <= 1265269364 AND x >= 1264031316 AND y <= 1614170243 AND y >= 1612574881\n      Indexes:\n        PrimaryKey\n          Keys:\n            bucket\n            mortonEncode(x, y)\n          Condition: and((bucket in (-Inf, 21739]), and((bucket in [21738, +Inf)), (mortonEncode(x, y) has args in [1264031316, 1265269364] \u00d7 [1612574881, 1614170243])))\n          Parts: 1/1\n          Granules: 17/326404\n          Search Algorithm: generic exclusion search\n        Ranges: 3",
+    "city_1d": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 506\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  bucket < 16173 AND bucket >= 16125 AND x <= 1265980742 AND x >= 1264590640 AND y <= 1614781695 AND y >= 1613393379\n      Indexes:\n        PrimaryKey\n          Keys:\n            bucket\n            mortonEncode(x, y)\n          Condition: and((bucket in (-Inf, 16172]), and((bucket in [16125, +Inf)), (mortonEncode(x, y) has args in [1264590640, 1265980742] \u00d7 [1613393379, 1614781695])))\n          Parts: 1/1\n          Granules: 506/326404\n          Search Algorithm: generic exclusion search\n        Ranges: 6",
+    "local_1d": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 161\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  bucket < 5547 AND bucket >= 5499 AND x <= 1264896072 AND x >= 1264704803 AND y <= 1613872283 AND y >= 1613730378\n      Indexes:\n        PrimaryKey\n          Keys:\n            bucket\n            mortonEncode(x, y)\n          Condition: and((bucket in (-Inf, 5546]), and((bucket in [5499, +Inf)), (mortonEncode(x, y) has args in [1264704803, 1264896072] \u00d7 [1613730378, 1613872283])))\n          Parts: 1/1\n          Granules: 161/326404\n          Search Algorithm: generic exclusion search\n        Ranges: 57",
+    "local_1h": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 11\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  bucket < 3764 AND bucket >= 3762 AND x <= 1265193832 AND x >= 1265052647 AND y <= 1614023132 AND y >= 1613929831\n      Indexes:\n        PrimaryKey\n          Keys:\n            bucket\n            mortonEncode(x, y)\n          Condition: and((bucket in (-Inf, 3763]), and((bucket in [3762, +Inf)), (mortonEncode(x, y) has args in [1265052647, 1265193832] \u00d7 [1613929831, 1614023132])))\n          Parts: 1/1\n          Granules: 11/326404\n          Search Algorithm: generic exclusion search\n        Ranges: 9"
+   },
+   "plans": {
+    "wide_1d": {
+     "reads": {
+      "t by bucket, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 458,
+     "granules_most": 712,
+     "granules_all": 326404
+    },
+    "wide_1h": {
+     "reads": {
+      "t by bucket, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 25,
+     "granules_most": 42,
+     "granules_all": 326404
+    },
+    "city_1d": {
+     "reads": {
+      "t by bucket, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 397,
+     "granules_most": 733,
+     "granules_all": 326404
+    },
+    "city_1h": {
+     "reads": {
+      "t by bucket, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 21,
+     "granules_most": 34,
+     "granules_all": 326404
+    },
+    "local_1d": {
+     "reads": {
+      "t by bucket, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 146,
+     "granules_most": 338,
+     "granules_all": 326404
+    },
+    "local_1h": {
+     "reads": {
+      "t by bucket, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 8,
+     "granules_most": 15,
+     "granules_all": 326404
+    }
+   },
+   "nothing_ms": {
+    "n": 200,
+    "min": 0.4212,
+    "p50": 0.5972,
+    "p95": 0.7861,
+    "p99": 0.9462,
+    "max": 1.0811,
+    "mean": 0.6126,
+    "p99_ci": [
+     0.7971,
+     1.0811
+    ]
+   },
+   "rss_scope": "all clickhouse processes (query-only container)",
+   "cold_total_pages": 3592288,
+   "cold_resident_pages": 0,
+   "held_out": {
+    "by_class": {
+     "wide_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 4.2288,
+       "p50": 7.42,
+       "p95": 9.3065,
+       "p99": 10.8702,
+       "max": 11.8028,
+       "mean": 7.5366,
+       "p99_ci": [
+        9.3065,
+        11.8028
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 12.4102,
+       "p50": 16.0744,
+       "p95": 24.713,
+       "p99": 31.4644,
+       "max": 31.4644,
+       "mean": 17.7416,
+       "p99_ci": [
+        24.311,
+        31.4644
+       ]
+      }
+     },
+     "wide_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 1.6804,
+       "p50": 2.332,
+       "p95": 2.786,
+       "p99": 3.2082,
+       "max": 3.6253,
+       "mean": 2.3448,
+       "p99_ci": [
+        2.786,
+        3.6253
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 5.2249,
+       "p50": 7.8567,
+       "p95": 9.6036,
+       "p99": 9.8632,
+       "max": 9.8632,
+       "mean": 7.7136,
+       "p99_ci": [
+        8.7238,
+        9.8632
+       ]
+      }
+     },
+     "city_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 3.9454,
+       "p50": 6.9757,
+       "p95": 8.9625,
+       "p99": 9.4179,
+       "max": 12.3698,
+       "mean": 7.1198,
+       "p99_ci": [
+        8.9625,
+        12.3698
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 11.404,
+       "p50": 16.2915,
+       "p95": 28.559,
+       "p99": 29.6244,
+       "max": 29.6244,
+       "mean": 16.9652,
+       "p99_ci": [
+        19.8755,
+        29.6244
+       ]
+      }
+     },
+     "city_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 1.8521,
+       "p50": 2.3474,
+       "p95": 2.8949,
+       "p99": 3.9119,
+       "max": 4.0476,
+       "mean": 2.3843,
+       "p99_ci": [
+        2.8949,
+        4.0476
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 5.955,
+       "p50": 7.4658,
+       "p95": 14.5439,
+       "p99": 14.9115,
+       "max": 14.9115,
+       "mean": 8.35,
+       "p99_ci": [
+        11.344,
+        14.9115
+       ]
+      }
+     },
+     "local_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 3.514,
+       "p50": 5.5483,
+       "p95": 7.0293,
+       "p99": 7.5752,
+       "max": 10.8426,
+       "mean": 5.5199,
+       "p99_ci": [
+        7.0293,
+        10.8426
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 13.7289,
+       "p50": 16.8332,
+       "p95": 24.8616,
+       "p99": 25.2524,
+       "max": 25.2524,
+       "mean": 18.2574,
+       "p99_ci": [
+        23.9979,
+        25.2524
+       ]
+      }
+     },
+     "local_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 1.6547,
+       "p50": 2.1513,
+       "p95": 2.6197,
+       "p99": 2.69,
+       "max": 2.7102,
+       "mean": 2.2002,
+       "p99_ci": [
+        2.6197,
+        2.7102
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 5.8214,
+       "p50": 8.0935,
+       "p95": 35.8197,
+       "p99": 59.6701,
+       "max": 59.6701,
+       "mean": 12.3012,
+       "p99_ci": [
+        12.535,
+        59.6701
+       ]
+      }
+     }
+    },
+    "aggregate_warm_ok": 600,
+    "aggregate_warm_censored": 0,
+    "aggregate_warm_ms": {
+     "n": 600,
+     "min": 1.6547,
+     "p50": 3.7861,
+     "p95": 8.628,
+     "p99": 9.7533,
+     "max": 12.3698,
+     "mean": 4.5176,
+     "p99_ci": [
+      9.0955,
+      10.8702
+     ]
+    },
+    "aggregate_cold_ok": 120,
+    "aggregate_cold_censored": 0,
+    "aggregate_cold_ms": {
+     "n": 120,
+     "min": 5.2249,
+     "p50": 13.1431,
+     "p95": 24.8616,
+     "p99": 35.8197,
+     "max": 59.6701,
+     "mean": 13.5548,
+     "p99_ci": [
+      24.713,
+      59.6701
+     ]
+    }
+   },
+   "cold_ms": {
+    "n": 120,
+    "min": 5.2249,
+    "p50": 13.1431,
+    "p95": 24.8616,
+    "p99": 35.8197,
+    "max": 59.6701,
+    "mean": 13.5548,
+    "p99_ci": [
+     24.713,
+     59.6701
+    ]
+   },
+   "warm_ms": {
+    "n": 600,
+    "min": 1.6547,
+    "p50": 3.7861,
+    "p95": 8.628,
+    "p99": 9.7533,
+    "max": 12.3698,
+    "mean": 4.5176,
+    "p99_ci": [
+     9.0955,
+     10.8702
+    ]
+   },
+   "status": "ok",
+   "parity": {
+    "kind": "count",
+    "ok": true,
+    "count_mismatches": 0
+   }
+  },
+  {
+   "suite": "held_out",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "1498daa9831691009042a0f8d40c118ef8b2dd5a688f0d31095c8eac63ba6e8c",
+   "oracle_sha256": "564db92e341f4b499cd7913d067d7ce7c86eafe9ba507544f870edfae074f3c8",
+   "questions": "step47",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "swap_bytes": 0,
+   "oom_kill_count": 0,
+   "every": 0,
+   "bench_sha": "f635bb2b2ab7a5e9",
+   "input_sha": "13273ca09f89d904",
+   "ingest_timeout_sec": 3600,
+   "warm_timeout_sec": 60,
+   "cold_timeout_sec": 180,
+   "answer_source": "frozen",
+   "variant": "bucket-tlz4-2048-small-condition",
+   "order": "bucket",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(T64, LZ4), y UInt32 CODEC(T64, LZ4), bucket UInt16 CODEC(T64, LZ4)) ENGINE = MergeTree ORDER BY (bucket, mortonEncode(x, y)) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "select": "x, y, accurateCast(intDiv(ts - 1230768000, 1800), 'UInt16')",
+   "settings": {
+    "max_memory_usage": 3221225472,
+    "max_bytes_before_external_sort": 1610612736,
+    "max_bytes_before_external_group_by": 1610612736,
+    "max_threads": 4,
+    "use_query_cache": 0,
+    "analyze_index_with_space_filling_curves": 1,
+    "use_query_condition_cache": 1,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1,
+    "log_queries": 0
+   },
+   "engine": "clickhouse_bucket-tlz4-2048-small-condition",
+   "sql": {
+    "wide_1d": "SELECT count() FROM bench.t WHERE x BETWEEN 1262225819 AND 1266511516 AND y BETWEEN 1610841115 AND 1616510442 AND bucket >= 31420 AND bucket < 31468",
+    "wide_1h": "SELECT count() FROM bench.t WHERE x BETWEEN 1262286306 AND 1266518376 AND y BETWEEN 1610984472 AND 1616200918 AND bucket >= 18616 AND bucket < 18618",
+    "city_1d": "SELECT count() FROM bench.t WHERE x BETWEEN 1263405086 AND 1264659252 AND y BETWEEN 1614446452 AND 1615555926 AND bucket >= 11186 AND bucket < 11234",
+    "city_1h": "SELECT count() FROM bench.t WHERE x BETWEEN 1263852645 AND 1264956869 AND y BETWEEN 1614068213 AND 1614948309 AND bucket >= 548 AND bucket < 550",
+    "local_1d": "SELECT count() FROM bench.t WHERE x BETWEEN 1264662855 AND 1264790082 AND y BETWEEN 1614639913 AND 1614725816 AND bucket >= 22861 AND bucket < 22909",
+    "local_1h": "SELECT count() FROM bench.t WHERE x BETWEEN 1264738220 AND 1264904614 AND y BETWEEN 1614218592 AND 1614388649 AND bucket >= 2764 AND bucket < 2766"
+   },
+   "image_digest": "sha256:666c801aabe54c2a19be800cd569cc30f5d879fc367e11c2be16e684dbe440a9",
+   "client_image_digest": "sha256:a9a79b6b7f61b128a1a52291cb84e30586d89865e8a09af22de051f42d2f8d53",
+   "ingest_memory_peak_bytes": 4295225344,
+   "engine_version": "26.11.20.21",
+   "optimize_final_ok": true,
+   "ingest_sec": 162.3314,
+   "active_parts": 1,
+   "disk_bytes": 3001704299,
+   "column_bytes": {
+    "y": 1486203863,
+    "x": 1501723680,
+    "bucket": 11625928
+   },
+   "rows": 668475278,
+   "pre_warm_total_pages": 3588183,
+   "pre_warm_resident_pages": 0,
+   "memory_peak_bytes": 4000526336,
+   "vm_hwm_bytes": 1353904128,
+   "rss_anon_bytes": 857837568,
+   "primary_key_bytes_in_memory": 3264050,
+   "explain": {
+    "wide_1h": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 27\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  bucket < 31506 AND bucket >= 31504 AND x <= 1266370641 AND x >= 1262808861 AND y <= 1616458175 AND y >= 1612375058\n      Indexes:\n        PrimaryKey\n          Keys:\n            bucket\n            mortonEncode(x, y)\n          Condition: and((bucket in (-Inf, 31505]), and((bucket in [31504, +Inf)), (mortonEncode(x, y) has args in [1262808861, 1266370641] \u00d7 [1612375058, 1616458175])))\n          Parts: 1/1\n          Granules: 27/326404\n          Search Algorithm: generic exclusion search\n        Ranges: 1",
+    "wide_1d": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 470\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  bucket < 15135 AND bucket >= 15087 AND x <= 1267274827 AND x >= 1263148211 AND y <= 1616161368 AND y >= 1610729215\n      Indexes:\n        PrimaryKey\n          Keys:\n            bucket\n            mortonEncode(x, y)\n          Condition: and((bucket in (-Inf, 15134]), and((bucket in [15087, +Inf)), (mortonEncode(x, y) has args in [1263148211, 1267274827] \u00d7 [1610729215, 1616161368])))\n          Parts: 1/1\n          Granules: 470/326404\n          Search Algorithm: generic exclusion search\n        Ranges: 1",
+    "city_1h": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 17\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  bucket < 21740 AND bucket >= 21738 AND x <= 1265269364 AND x >= 1264031316 AND y <= 1614170243 AND y >= 1612574881\n      Indexes:\n        PrimaryKey\n          Keys:\n            bucket\n            mortonEncode(x, y)\n          Condition: and((bucket in (-Inf, 21739]), and((bucket in [21738, +Inf)), (mortonEncode(x, y) has args in [1264031316, 1265269364] \u00d7 [1612574881, 1614170243])))\n          Parts: 1/1\n          Granules: 17/326404\n          Search Algorithm: generic exclusion search\n        Ranges: 3",
+    "city_1d": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 506\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  bucket < 16173 AND bucket >= 16125 AND x <= 1265980742 AND x >= 1264590640 AND y <= 1614781695 AND y >= 1613393379\n      Indexes:\n        PrimaryKey\n          Keys:\n            bucket\n            mortonEncode(x, y)\n          Condition: and((bucket in (-Inf, 16172]), and((bucket in [16125, +Inf)), (mortonEncode(x, y) has args in [1264590640, 1265980742] \u00d7 [1613393379, 1614781695])))\n          Parts: 1/1\n          Granules: 506/326404\n          Search Algorithm: generic exclusion search\n        Ranges: 6",
+    "local_1d": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 161\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  bucket < 5547 AND bucket >= 5499 AND x <= 1264896072 AND x >= 1264704803 AND y <= 1613872283 AND y >= 1613730378\n      Indexes:\n        PrimaryKey\n          Keys:\n            bucket\n            mortonEncode(x, y)\n          Condition: and((bucket in (-Inf, 5546]), and((bucket in [5499, +Inf)), (mortonEncode(x, y) has args in [1264704803, 1264896072] \u00d7 [1613730378, 1613872283])))\n          Parts: 1/1\n          Granules: 161/326404\n          Search Algorithm: generic exclusion search\n        Ranges: 57",
+    "local_1h": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 11\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  bucket < 3764 AND bucket >= 3762 AND x <= 1265193832 AND x >= 1265052647 AND y <= 1614023132 AND y >= 1613929831\n      Indexes:\n        PrimaryKey\n          Keys:\n            bucket\n            mortonEncode(x, y)\n          Condition: and((bucket in (-Inf, 3763]), and((bucket in [3762, +Inf)), (mortonEncode(x, y) has args in [1265052647, 1265193832] \u00d7 [1613929831, 1614023132])))\n          Parts: 1/1\n          Granules: 11/326404\n          Search Algorithm: generic exclusion search\n        Ranges: 9"
+   },
+   "plans": {
+    "wide_1d": {
+     "reads": {
+      "t by bucket, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 458,
+     "granules_most": 712,
+     "granules_all": 326404
+    },
+    "wide_1h": {
+     "reads": {
+      "t by bucket, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 25,
+     "granules_most": 42,
+     "granules_all": 326404
+    },
+    "city_1d": {
+     "reads": {
+      "t by bucket, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 397,
+     "granules_most": 733,
+     "granules_all": 326404
+    },
+    "city_1h": {
+     "reads": {
+      "t by bucket, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 21,
+     "granules_most": 34,
+     "granules_all": 326404
+    },
+    "local_1d": {
+     "reads": {
+      "t by bucket, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 146,
+     "granules_most": 338,
+     "granules_all": 326404
+    },
+    "local_1h": {
+     "reads": {
+      "t by bucket, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 8,
+     "granules_most": 15,
+     "granules_all": 326404
+    }
+   },
+   "nothing_ms": {
+    "n": 200,
+    "min": 0.4019,
+    "p50": 0.5346,
+    "p95": 0.7532,
+    "p99": 0.8911,
+    "max": 0.9973,
+    "mean": 0.5598,
+    "p99_ci": [
+     0.8021,
+     0.9973
+    ]
+   },
+   "rss_scope": "all clickhouse processes (query-only container)",
+   "cold_total_pages": 3640918,
+   "cold_resident_pages": 0,
+   "held_out": {
+    "by_class": {
+     "wide_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 4.0243,
+       "p50": 6.849,
+       "p95": 8.2464,
+       "p99": 8.9586,
+       "max": 9.5889,
+       "mean": 6.8477,
+       "p99_ci": [
+        8.2464,
+        9.5889
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 11.4228,
+       "p50": 13.1881,
+       "p95": 21.1427,
+       "p99": 21.6661,
+       "max": 21.6661,
+       "mean": 14.5988,
+       "p99_ci": [
+        18.6146,
+        21.6661
+       ]
+      }
+     },
+     "wide_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 1.7925,
+       "p50": 2.3425,
+       "p95": 2.9162,
+       "p99": 3.1663,
+       "max": 3.2199,
+       "mean": 2.3909,
+       "p99_ci": [
+        2.9162,
+        3.2199
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 5.5618,
+       "p50": 8.4156,
+       "p95": 15.352,
+       "p99": 16.3526,
+       "max": 16.3526,
+       "mean": 9.4129,
+       "p99_ci": [
+        13.4552,
+        16.3526
+       ]
+      }
+     },
+     "city_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 3.6342,
+       "p50": 6.5483,
+       "p95": 8.046,
+       "p99": 8.8495,
+       "max": 9.8724,
+       "mean": 6.5024,
+       "p99_ci": [
+        8.046,
+        9.8724
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 12.2747,
+       "p50": 16.3154,
+       "p95": 20.8317,
+       "p99": 23.4377,
+       "max": 23.4377,
+       "mean": 16.799,
+       "p99_ci": [
+        20.6389,
+        23.4377
+       ]
+      }
+     },
+     "city_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 1.7982,
+       "p50": 2.4117,
+       "p95": 3.0311,
+       "p99": 3.2628,
+       "max": 3.781,
+       "mean": 2.4533,
+       "p99_ci": [
+        3.0311,
+        3.781
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 5.8285,
+       "p50": 7.0896,
+       "p95": 11.6287,
+       "p99": 15.6999,
+       "max": 15.6999,
+       "mean": 7.7744,
+       "p99_ci": [
+        9.051,
+        15.6999
+       ]
+      }
+     },
+     "local_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 3.519,
+       "p50": 5.0395,
+       "p95": 6.0815,
+       "p99": 6.5721,
+       "max": 7.1217,
+       "mean": 5.013,
+       "p99_ci": [
+        6.0815,
+        7.1217
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 12.2029,
+       "p50": 17.2354,
+       "p95": 135.6065,
+       "p99": 139.0427,
+       "max": 139.0427,
+       "mean": 32.3014,
+       "p99_ci": [
+        63.7899,
+        139.0427
+       ]
+      }
+     },
+     "local_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 1.8073,
+       "p50": 2.2454,
+       "p95": 2.6351,
+       "p99": 2.8325,
+       "max": 2.9106,
+       "mean": 2.261,
+       "p99_ci": [
+        2.6351,
+        2.9106
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 5.8544,
+       "p50": 6.8323,
+       "p95": 22.5472,
+       "p99": 63.039,
+       "max": 63.039,
+       "mean": 11.3541,
+       "p99_ci": [
+        14.5055,
+        63.039
+       ]
+      }
+     }
+    },
+    "aggregate_warm_ok": 600,
+    "aggregate_warm_censored": 0,
+    "aggregate_warm_ms": {
+     "n": 600,
+     "min": 1.7925,
+     "p50": 3.519,
+     "p95": 7.5822,
+     "p99": 8.3344,
+     "max": 9.8724,
+     "mean": 4.2447,
+     "p99_ci": [
+      8.051,
+      8.9586
+     ]
+    },
+    "aggregate_cold_ok": 120,
+    "aggregate_cold_censored": 0,
+    "aggregate_cold_ms": {
+     "n": 120,
+     "min": 5.5618,
+     "p50": 12.6655,
+     "p95": 24.073,
+     "p99": 135.6065,
+     "max": 139.0427,
+     "mean": 15.3734,
+     "p99_ci": [
+      23.4377,
+      139.0427
+     ]
+    }
+   },
+   "cold_ms": {
+    "n": 120,
+    "min": 5.5618,
+    "p50": 12.6655,
+    "p95": 24.073,
+    "p99": 135.6065,
+    "max": 139.0427,
+    "mean": 15.3734,
+    "p99_ci": [
+     23.4377,
+     139.0427
+    ]
+   },
+   "warm_ms": {
+    "n": 600,
+    "min": 1.7925,
+    "p50": 3.519,
+    "p95": 7.5822,
+    "p99": 8.3344,
+    "max": 9.8724,
+    "mean": 4.2447,
+    "p99_ci": [
+     8.051,
+     8.9586
+    ]
+   },
+   "status": "ok",
+   "parity": {
+    "kind": "count",
+    "ok": true,
+    "count_mismatches": 0
+   }
+  },
+  {
+   "suite": "held_out",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "1498daa9831691009042a0f8d40c118ef8b2dd5a688f0d31095c8eac63ba6e8c",
+   "oracle_sha256": "564db92e341f4b499cd7913d067d7ce7c86eafe9ba507544f870edfae074f3c8",
+   "questions": "step47",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "swap_bytes": 0,
+   "oom_kill_count": 0,
+   "every": 0,
+   "bench_sha": "f635bb2b2ab7a5e9",
+   "input_sha": "13273ca09f89d904",
+   "ingest_timeout_sec": 3600,
+   "warm_timeout_sec": 60,
+   "cold_timeout_sec": 180,
+   "answer_source": "frozen",
+   "variant": "bucket-tlz4-1024-small",
+   "order": "bucket",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(T64, LZ4), y UInt32 CODEC(T64, LZ4), bucket UInt16 CODEC(T64, LZ4)) ENGINE = MergeTree ORDER BY (bucket, mortonEncode(x, y)) SETTINGS index_granularity = 1024, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 4096",
+   "select": "x, y, accurateCast(intDiv(ts - 1230768000, 1800), 'UInt16')",
+   "settings": {
+    "max_memory_usage": 3221225472,
+    "max_bytes_before_external_sort": 1610612736,
+    "max_bytes_before_external_group_by": 1610612736,
+    "max_threads": 4,
+    "use_query_cache": 0,
+    "analyze_index_with_space_filling_curves": 1,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1,
+    "log_queries": 0
+   },
+   "engine": "clickhouse_bucket-tlz4-1024-small",
+   "sql": {
+    "wide_1d": "SELECT count() FROM bench.t WHERE x BETWEEN 1262225819 AND 1266511516 AND y BETWEEN 1610841115 AND 1616510442 AND bucket >= 31420 AND bucket < 31468",
+    "wide_1h": "SELECT count() FROM bench.t WHERE x BETWEEN 1262286306 AND 1266518376 AND y BETWEEN 1610984472 AND 1616200918 AND bucket >= 18616 AND bucket < 18618",
+    "city_1d": "SELECT count() FROM bench.t WHERE x BETWEEN 1263405086 AND 1264659252 AND y BETWEEN 1614446452 AND 1615555926 AND bucket >= 11186 AND bucket < 11234",
+    "city_1h": "SELECT count() FROM bench.t WHERE x BETWEEN 1263852645 AND 1264956869 AND y BETWEEN 1614068213 AND 1614948309 AND bucket >= 548 AND bucket < 550",
+    "local_1d": "SELECT count() FROM bench.t WHERE x BETWEEN 1264662855 AND 1264790082 AND y BETWEEN 1614639913 AND 1614725816 AND bucket >= 22861 AND bucket < 22909",
+    "local_1h": "SELECT count() FROM bench.t WHERE x BETWEEN 1264738220 AND 1264904614 AND y BETWEEN 1614218592 AND 1614388649 AND bucket >= 2764 AND bucket < 2766"
+   },
+   "image_digest": "sha256:666c801aabe54c2a19be800cd569cc30f5d879fc367e11c2be16e684dbe440a9",
+   "client_image_digest": "sha256:a9a79b6b7f61b128a1a52291cb84e30586d89865e8a09af22de051f42d2f8d53",
+   "ingest_memory_peak_bytes": 4295458816,
+   "engine_version": "26.11.20.21",
+   "optimize_final_ok": true,
+   "ingest_sec": 153.1582,
+   "active_parts": 1,
+   "disk_bytes": 3049160474,
+   "column_bytes": {
+    "y": 1502737561,
+    "x": 1520004992,
+    "bucket": 22342965
+   },
+   "rows": 668475278,
+   "pre_warm_total_pages": 3647411,
+   "pre_warm_resident_pages": 0,
+   "memory_peak_bytes": 4036509696,
+   "vm_hwm_bytes": 1369436160,
+   "rss_anon_bytes": 872947712,
+   "primary_key_bytes_in_memory": 6528090,
+   "explain": {
+    "wide_1h": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 54\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  bucket < 31506 AND bucket >= 31504 AND x <= 1266370641 AND x >= 1262808861 AND y <= 1616458175 AND y >= 1612375058\n      Indexes:\n        PrimaryKey\n          Keys:\n            bucket\n            mortonEncode(x, y)\n          Condition: and((bucket in (-Inf, 31505]), and((bucket in [31504, +Inf)), (mortonEncode(x, y) has args in [1262808861, 1266370641] \u00d7 [1612375058, 1616458175])))\n          Parts: 1/1\n          Granules: 54/652808\n          Search Algorithm: generic exclusion search\n        Ranges: 1",
+    "wide_1d": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 939\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  bucket < 15135 AND bucket >= 15087 AND x <= 1267274827 AND x >= 1263148211 AND y <= 1616161368 AND y >= 1610729215\n      Indexes:\n        PrimaryKey\n          Keys:\n            bucket\n            mortonEncode(x, y)\n          Condition: and((bucket in (-Inf, 15134]), and((bucket in [15087, +Inf)), (mortonEncode(x, y) has args in [1263148211, 1267274827] \u00d7 [1610729215, 1616161368])))\n          Parts: 1/1\n          Granules: 939/652808\n          Search Algorithm: generic exclusion search\n        Ranges: 1",
+    "city_1h": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 27\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  bucket < 21740 AND bucket >= 21738 AND x <= 1265269364 AND x >= 1264031316 AND y <= 1614170243 AND y >= 1612574881\n      Indexes:\n        PrimaryKey\n          Keys:\n            bucket\n            mortonEncode(x, y)\n          Condition: and((bucket in (-Inf, 21739]), and((bucket in [21738, +Inf)), (mortonEncode(x, y) has args in [1264031316, 1265269364] \u00d7 [1612574881, 1614170243])))\n          Parts: 1/1\n          Granules: 27/652808\n          Search Algorithm: generic exclusion search\n        Ranges: 5",
+    "city_1d": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 963\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  bucket < 16173 AND bucket >= 16125 AND x <= 1265980742 AND x >= 1264590640 AND y <= 1614781695 AND y >= 1613393379\n      Indexes:\n        PrimaryKey\n          Keys:\n            bucket\n            mortonEncode(x, y)\n          Condition: and((bucket in (-Inf, 16172]), and((bucket in [16125, +Inf)), (mortonEncode(x, y) has args in [1264590640, 1265980742] \u00d7 [1613393379, 1614781695])))\n          Parts: 1/1\n          Granules: 963/652808\n          Search Algorithm: generic exclusion search\n        Ranges: 51",
+    "local_1d": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 230\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  bucket < 5547 AND bucket >= 5499 AND x <= 1264896072 AND x >= 1264704803 AND y <= 1613872283 AND y >= 1613730378\n      Indexes:\n        PrimaryKey\n          Keys:\n            bucket\n            mortonEncode(x, y)\n          Condition: and((bucket in (-Inf, 5546]), and((bucket in [5499, +Inf)), (mortonEncode(x, y) has args in [1264704803, 1264896072] \u00d7 [1613730378, 1613872283])))\n          Parts: 1/1\n          Granules: 230/652808\n          Search Algorithm: generic exclusion search\n        Ranges: 90",
+    "local_1h": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 12\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  bucket < 3764 AND bucket >= 3762 AND x <= 1265193832 AND x >= 1265052647 AND y <= 1614023132 AND y >= 1613929831\n      Indexes:\n        PrimaryKey\n          Keys:\n            bucket\n            mortonEncode(x, y)\n          Condition: and((bucket in (-Inf, 3763]), and((bucket in [3762, +Inf)), (mortonEncode(x, y) has args in [1265052647, 1265193832] \u00d7 [1613929831, 1614023132])))\n          Parts: 1/1\n          Granules: 12/652808\n          Search Algorithm: generic exclusion search\n        Ranges: 9"
+   },
+   "plans": {
+    "wide_1d": {
+     "reads": {
+      "t by bucket, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 914,
+     "granules_most": 1376,
+     "granules_all": 652808
+    },
+    "wide_1h": {
+     "reads": {
+      "t by bucket, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 48,
+     "granules_most": 83,
+     "granules_all": 652808
+    },
+    "city_1d": {
+     "reads": {
+      "t by bucket, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 718,
+     "granules_most": 1461,
+     "granules_all": 652808
+    },
+    "city_1h": {
+     "reads": {
+      "t by bucket, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 37,
+     "granules_most": 64,
+     "granules_all": 652808
+    },
+    "local_1d": {
+     "reads": {
+      "t by bucket, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 193,
+     "granules_most": 476,
+     "granules_all": 652808
+    },
+    "local_1h": {
+     "reads": {
+      "t by bucket, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 9,
+     "granules_most": 20,
+     "granules_all": 652808
+    }
+   },
+   "nothing_ms": {
+    "n": 200,
+    "min": 0.465,
+    "p50": 0.6645,
+    "p95": 0.8849,
+    "p99": 1.0271,
+    "max": 1.189,
+    "mean": 0.6818,
+    "p99_ci": [
+     0.9527,
+     1.189
+    ]
+   },
+   "rss_scope": "all clickhouse processes (query-only container)",
+   "cold_total_pages": 3700969,
+   "cold_resident_pages": 0,
+   "held_out": {
+    "by_class": {
+     "wide_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 4.3441,
+       "p50": 10.6222,
+       "p95": 13.5822,
+       "p99": 13.7885,
+       "max": 15.131,
+       "mean": 10.4814,
+       "p99_ci": [
+        13.5822,
+        15.131
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 15.2391,
+       "p50": 19.19,
+       "p95": 25.8818,
+       "p99": 26.3371,
+       "max": 26.3371,
+       "mean": 20.5263,
+       "p99_ci": [
+        24.2275,
+        26.3371
+       ]
+      }
+     },
+     "wide_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 1.8792,
+       "p50": 2.6175,
+       "p95": 3.1445,
+       "p99": 3.4758,
+       "max": 3.6008,
+       "mean": 2.6607,
+       "p99_ci": [
+        3.1445,
+        3.6008
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 5.7382,
+       "p50": 9.9584,
+       "p95": 24.8039,
+       "p99": 30.5395,
+       "max": 30.5395,
+       "mean": 11.737,
+       "p99_ci": [
+        18.6628,
+        30.5395
+       ]
+      }
+     },
+     "city_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 4.2336,
+       "p50": 9.8858,
+       "p95": 12.264,
+       "p99": 13.9824,
+       "max": 14.2202,
+       "mean": 9.7382,
+       "p99_ci": [
+        12.264,
+        14.2202
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 15.1405,
+       "p50": 17.9051,
+       "p95": 24.3123,
+       "p99": 25.164,
+       "max": 25.164,
+       "mean": 19.2667,
+       "p99_ci": [
+        23.3467,
+        25.164
+       ]
+      }
+     },
+     "city_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 1.9562,
+       "p50": 2.659,
+       "p95": 3.2895,
+       "p99": 3.7004,
+       "max": 5.9449,
+       "mean": 2.6801,
+       "p99_ci": [
+        3.2895,
+        5.9449
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 5.8248,
+       "p50": 7.9834,
+       "p95": 14.5125,
+       "p99": 16.354,
+       "max": 16.354,
+       "mean": 8.9687,
+       "p99_ci": [
+        11.9023,
+        16.354
+       ]
+      }
+     },
+     "local_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 3.6344,
+       "p50": 6.6198,
+       "p95": 8.3808,
+       "p99": 9.265,
+       "max": 10.5718,
+       "mean": 6.629,
+       "p99_ci": [
+        8.3808,
+        10.5718
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 17.6292,
+       "p50": 22.8945,
+       "p95": 72.6063,
+       "p99": 220.9485,
+       "max": 220.9485,
+       "mean": 36.6134,
+       "p99_ci": [
+        50.633,
+        220.9485
+       ]
+      }
+     },
+     "local_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 1.8926,
+       "p50": 2.3274,
+       "p95": 2.993,
+       "p99": 3.1202,
+       "max": 13.008,
+       "mean": 2.4771,
+       "p99_ci": [
+        2.993,
+        13.008
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 6.3484,
+       "p50": 8.3201,
+       "p95": 19.1256,
+       "p99": 29.2627,
+       "max": 29.2627,
+       "mean": 10.6876,
+       "p99_ci": [
+        15.2515,
+        29.2627
+       ]
+      }
+     }
+    },
+    "aggregate_warm_ok": 600,
+    "aggregate_warm_censored": 0,
+    "aggregate_warm_ms": {
+     "n": 600,
+     "min": 1.8792,
+     "p50": 4.2336,
+     "p95": 11.7012,
+     "p99": 13.6298,
+     "max": 15.131,
+     "mean": 5.7778,
+     "p99_ci": [
+      12.8338,
+      13.9824
+     ]
+    },
+    "aggregate_cold_ok": 120,
+    "aggregate_cold_censored": 0,
+    "aggregate_cold_ms": {
+     "n": 120,
+     "min": 5.7382,
+     "p50": 16.6765,
+     "p95": 26.3371,
+     "p99": 72.6063,
+     "max": 220.9485,
+     "mean": 17.9666,
+     "p99_ci": [
+      25.8818,
+      220.9485
+     ]
+    }
+   },
+   "cold_ms": {
+    "n": 120,
+    "min": 5.7382,
+    "p50": 16.6765,
+    "p95": 26.3371,
+    "p99": 72.6063,
+    "max": 220.9485,
+    "mean": 17.9666,
+    "p99_ci": [
+     25.8818,
+     220.9485
+    ]
+   },
+   "warm_ms": {
+    "n": 600,
+    "min": 1.8792,
+    "p50": 4.2336,
+    "p95": 11.7012,
+    "p99": 13.6298,
+    "max": 15.131,
+    "mean": 5.7778,
+    "p99_ci": [
+     12.8338,
+     13.9824
+    ]
+   },
+   "status": "ok",
+   "parity": {
+    "kind": "count",
+    "ok": true,
+    "count_mismatches": 0
+   }
+  },
+  {
+   "suite": "held_out",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "1498daa9831691009042a0f8d40c118ef8b2dd5a688f0d31095c8eac63ba6e8c",
+   "oracle_sha256": "564db92e341f4b499cd7913d067d7ce7c86eafe9ba507544f870edfae074f3c8",
+   "questions": "step47",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "swap_bytes": 0,
+   "oom_kill_count": 0,
+   "every": 0,
+   "bench_sha": "25082abbb1b9494e",
+   "input_sha": "13273ca09f89d904",
+   "ingest_timeout_sec": 3600,
+   "warm_timeout_sec": 60,
+   "cold_timeout_sec": 180,
+   "passes": 25,
+   "answer_source": "frozen",
+   "variant": "time-tlz4",
+   "order": "time",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(T64, LZ4), y UInt32 CODEC(T64, LZ4), ts DateTime('UTC') CODEC(T64, LZ4)) ENGINE = MergeTree ORDER BY (ts, mortonEncode(x, y)) SETTINGS index_granularity = 8192, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1",
+   "select": "x, y, toDateTime(ts, 'UTC')",
+   "settings": {
+    "max_memory_usage": 3221225472,
+    "max_bytes_before_external_sort": 1610612736,
+    "max_bytes_before_external_group_by": 1610612736,
+    "max_threads": 4,
+    "use_query_cache": 0,
+    "analyze_index_with_space_filling_curves": 1,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1,
+    "log_queries": 0
+   },
+   "engine": "clickhouse_time-tlz4",
+   "sql": {
+    "wide_1d": "SELECT count() FROM bench.t WHERE x BETWEEN 1262225819 AND 1266511516 AND y BETWEEN 1610841115 AND 1616510442 AND ts >= 1287324000 AND ts < 1287410400",
+    "wide_1h": "SELECT count() FROM bench.t WHERE x BETWEEN 1262286306 AND 1266518376 AND y BETWEEN 1610984472 AND 1616200918 AND ts >= 1264276800 AND ts < 1264280400",
+    "city_1d": "SELECT count() FROM bench.t WHERE x BETWEEN 1263405086 AND 1264659252 AND y BETWEEN 1614446452 AND 1615555926 AND ts >= 1250902800 AND ts < 1250989200",
+    "city_1h": "SELECT count() FROM bench.t WHERE x BETWEEN 1263852645 AND 1264956869 AND y BETWEEN 1614068213 AND 1614948309 AND ts >= 1231754400 AND ts < 1231758000",
+    "local_1d": "SELECT count() FROM bench.t WHERE x BETWEEN 1264662855 AND 1264790082 AND y BETWEEN 1614639913 AND 1614725816 AND ts >= 1271917800 AND ts < 1272004200",
+    "local_1h": "SELECT count() FROM bench.t WHERE x BETWEEN 1264738220 AND 1264904614 AND y BETWEEN 1614218592 AND 1614388649 AND ts >= 1235743200 AND ts < 1235746800"
+   },
+   "image_digest": "sha256:666c801aabe54c2a19be800cd569cc30f5d879fc367e11c2be16e684dbe440a9",
+   "client_image_digest": "sha256:a9a79b6b7f61b128a1a52291cb84e30586d89865e8a09af22de051f42d2f8d53",
+   "ingest_memory_peak_bytes": 4295393280,
+   "engine_version": "26.11.20.21",
+   "optimize_final_ok": true,
+   "ingest_sec": 211.0599,
+   "active_parts": 1,
+   "disk_bytes": 4078608662,
+   "column_bytes": {
+    "ts": 223597647,
+    "y": 1929515206,
+    "x": 1924639966
+   },
+   "rows": 668475278,
+   "pre_warm_total_pages": 4884971,
+   "pre_warm_resident_pages": 0,
+   "memory_peak_bytes": 4294967296,
+   "vm_hwm_bytes": 1339600896,
+   "rss_anon_bytes": 843214848,
+   "primary_key_bytes_in_memory": 326408,
+   "explain": {
+    "wide_1h": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 8\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  ts < 1287478800 AND ts >= 1287475200 AND y <= 1616458175 AND y >= 1612375058 AND x <= 1266370641 AND x >= 1262808861\n      Indexes:\n        PrimaryKey\n          Keys:\n            ts\n            mortonEncode(x, y)\n          Condition: and((ts in (-Inf, 1287478799]), and((ts in [1287475200, +Inf)), (mortonEncode(x, y) has args in [1262808861, 1266370641] \u00d7 [1612375058, 1616458175])))\n          Parts: 1/1\n          Granules: 8/81601\n          Search Algorithm: generic exclusion search\n        Ranges: 1",
+    "wide_1d": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 118\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  ts < 1258011000 AND ts >= 1257924600 AND y <= 1616161368 AND y >= 1610729215 AND x <= 1267274827 AND x >= 1263148211\n      Indexes:\n        PrimaryKey\n          Keys:\n            ts\n            mortonEncode(x, y)\n          Condition: and((ts in (-Inf, 1258010999]), and((ts in [1257924600, +Inf)), (mortonEncode(x, y) has args in [1263148211, 1267274827] \u00d7 [1610729215, 1616161368])))\n          Parts: 1/1\n          Granules: 118/81601\n          Search Algorithm: generic exclusion search\n        Ranges: 1",
+    "city_1h": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 6\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  ts < 1269900000 AND ts >= 1269896400 AND y <= 1614170243 AND y >= 1612574881 AND x <= 1265269364 AND x >= 1264031316\n      Indexes:\n        PrimaryKey\n          Keys:\n            ts\n            mortonEncode(x, y)\n          Condition: and((ts in (-Inf, 1269899999]), and((ts in [1269896400, +Inf)), (mortonEncode(x, y) has args in [1264031316, 1265269364] \u00d7 [1612574881, 1614170243])))\n          Parts: 1/1\n          Granules: 6/81601\n          Search Algorithm: generic exclusion search\n        Ranges: 1",
+    "city_1d": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 128\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  ts < 1259879400 AND ts >= 1259793000 AND y <= 1614781695 AND y >= 1613393379 AND x <= 1265980742 AND x >= 1264590640\n      Indexes:\n        PrimaryKey\n          Keys:\n            ts\n            mortonEncode(x, y)\n          Condition: and((ts in (-Inf, 1259879399]), and((ts in [1259793000, +Inf)), (mortonEncode(x, y) has args in [1264590640, 1265980742] \u00d7 [1613393379, 1614781695])))\n          Parts: 1/1\n          Granules: 128/81601\n          Search Algorithm: generic exclusion search\n        Ranges: 1",
+    "local_1d": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 126\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  ts < 1240752600 AND ts >= 1240666200 AND y <= 1613872283 AND y >= 1613730378 AND x <= 1264896072 AND x >= 1264704803\n      Indexes:\n        PrimaryKey\n          Keys:\n            ts\n            mortonEncode(x, y)\n          Condition: and((ts in (-Inf, 1240752599]), and((ts in [1240666200, +Inf)), (mortonEncode(x, y) has args in [1264704803, 1264896072] \u00d7 [1613730378, 1613872283])))\n          Parts: 1/1\n          Granules: 126/81601\n          Search Algorithm: generic exclusion search\n        Ranges: 1",
+    "local_1h": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 8\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  ts < 1237543200 AND ts >= 1237539600 AND y <= 1614023132 AND y >= 1613929831 AND x <= 1265193832 AND x >= 1265052647\n      Indexes:\n        PrimaryKey\n          Keys:\n            ts\n            mortonEncode(x, y)\n          Condition: and((ts in (-Inf, 1237543199]), and((ts in [1237539600, +Inf)), (mortonEncode(x, y) has args in [1265052647, 1265193832] \u00d7 [1613929831, 1614023132])))\n          Parts: 1/1\n          Granules: 8/81601\n          Search Algorithm: generic exclusion search\n        Ranges: 1"
+   },
+   "plans": {
+    "wide_1d": {
+     "reads": {
+      "t by ts, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 118,
+     "granules_most": 187,
+     "granules_all": 81601
+    },
+    "wide_1h": {
+     "reads": {
+      "t by ts, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 7,
+     "granules_most": 12,
+     "granules_all": 81601
+    },
+    "city_1d": {
+     "reads": {
+      "t by ts, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 116,
+     "granules_most": 184,
+     "granules_all": 81601
+    },
+    "city_1h": {
+     "reads": {
+      "t by ts, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 7,
+     "granules_most": 10,
+     "granules_all": 81601
+    },
+    "local_1d": {
+     "reads": {
+      "t by ts, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 121,
+     "granules_most": 170,
+     "granules_all": 81601
+    },
+    "local_1h": {
+     "reads": {
+      "t by ts, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 7,
+     "granules_most": 11,
+     "granules_all": 81601
+    }
+   },
+   "nothing_ms": {
+    "n": 200,
+    "min": 0.4321,
+    "p50": 0.6675,
+    "p95": 0.9265,
+    "p99": 1.1657,
+    "max": 1.4027,
+    "mean": 0.6868,
+    "p99_ci": [
+     0.9645,
+     1.4027
+    ]
+   },
+   "disturbed": [],
+   "rss_scope": "all clickhouse processes (query-only container)",
+   "cold_total_pages": 4937602,
+   "cold_resident_pages": 0,
+   "held_out": {
+    "by_class": {
+     "wide_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 3.4473,
+       "p50": 5.2615,
+       "p95": 7.0259,
+       "p99": 8.0337,
+       "max": 8.493,
+       "mean": 5.4319,
+       "p99_ci": [
+        7.0259,
+        8.493
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 13.4661,
+       "p50": 26.2932,
+       "p95": 45.4718,
+       "p99": 59.8083,
+       "max": 59.8083,
+       "mean": 27.1805,
+       "p99_ci": [
+        38.3504,
+        59.8083
+       ]
+      }
+     },
+     "wide_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 1.8189,
+       "p50": 2.3205,
+       "p95": 3.4293,
+       "p99": 4.0785,
+       "max": 4.8818,
+       "mean": 2.482,
+       "p99_ci": [
+        3.4293,
+        4.8818
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 6.7847,
+       "p50": 11.8622,
+       "p95": 21.739,
+       "p99": 68.0263,
+       "max": 68.0263,
+       "mean": 15.2065,
+       "p99_ci": [
+        21.5593,
+        68.0263
+       ]
+      }
+     },
+     "city_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 3.9058,
+       "p50": 5.272,
+       "p95": 6.5998,
+       "p99": 7.4822,
+       "max": 10.5382,
+       "mean": 5.3576,
+       "p99_ci": [
+        6.5998,
+        10.5382
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 10.3145,
+       "p50": 20.2696,
+       "p95": 30.1802,
+       "p99": 35.4488,
+       "max": 35.4488,
+       "mean": 20.4961,
+       "p99_ci": [
+        27.8152,
+        35.4488
+       ]
+      }
+     },
+     "city_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 1.8031,
+       "p50": 2.4467,
+       "p95": 3.1432,
+       "p99": 3.3337,
+       "max": 3.3824,
+       "mean": 2.5132,
+       "p99_ci": [
+        3.1432,
+        3.3824
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 6.257,
+       "p50": 8.2091,
+       "p95": 13.2034,
+       "p99": 13.6799,
+       "max": 13.6799,
+       "mean": 9.2878,
+       "p99_ci": [
+        12.4773,
+        13.6799
+       ]
+      }
+     },
+     "local_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 3.8175,
+       "p50": 5.3286,
+       "p95": 7.7487,
+       "p99": 8.5759,
+       "max": 9.2451,
+       "mean": 5.5788,
+       "p99_ci": [
+        7.7487,
+        9.2451
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 11.7824,
+       "p50": 18.1251,
+       "p95": 29.6372,
+       "p99": 31.7622,
+       "max": 31.7622,
+       "mean": 20.1537,
+       "p99_ci": [
+        28.9921,
+        31.7622
+       ]
+      }
+     },
+     "local_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 1.7172,
+       "p50": 2.3943,
+       "p95": 3.2385,
+       "p99": 3.6163,
+       "max": 3.9922,
+       "mean": 2.4734,
+       "p99_ci": [
+        3.2385,
+        3.9922
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 5.1513,
+       "p50": 6.759,
+       "p95": 8.9278,
+       "p99": 11.074,
+       "max": 11.074,
+       "mean": 6.983,
+       "p99_ci": [
+        8.0858,
+        11.074
+       ]
+      }
+     }
+    },
+    "aggregate_warm_ok": 600,
+    "aggregate_warm_censored": 0,
+    "aggregate_warm_ms": {
+     "n": 600,
+     "min": 1.7172,
+     "p50": 3.8175,
+     "p95": 6.5998,
+     "p99": 8.0118,
+     "max": 10.5382,
+     "mean": 3.9728,
+     "p99_ci": [
+      7.2971,
+      8.5759
+     ]
+    },
+    "aggregate_cold_ok": 120,
+    "aggregate_cold_censored": 0,
+    "aggregate_cold_ms": {
+     "n": 120,
+     "min": 5.1513,
+     "p50": 13.6372,
+     "p95": 33.271,
+     "p99": 59.8083,
+     "max": 68.0263,
+     "mean": 16.5513,
+     "p99_ci": [
+      31.7622,
+      68.0263
+     ]
+    }
+   },
+   "cold_ms": {
+    "n": 120,
+    "min": 5.1513,
+    "p50": 13.6372,
+    "p95": 33.271,
+    "p99": 59.8083,
+    "max": 68.0263,
+    "mean": 16.5513,
+    "p99_ci": [
+     31.7622,
+     68.0263
+    ]
+   },
+   "warm_ms": {
+    "n": 600,
+    "min": 1.7172,
+    "p50": 3.8175,
+    "p95": 6.5998,
+    "p99": 8.0118,
+    "max": 10.5382,
+    "mean": 3.9728,
+    "p99_ci": [
+     7.2971,
+     8.5759
+    ]
+   },
+   "status": "ok",
+   "parity": {
+    "kind": "count",
+    "ok": true,
+    "count_mismatches": 0
+   }
+  },
+  {
+   "suite": "held_out",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "1498daa9831691009042a0f8d40c118ef8b2dd5a688f0d31095c8eac63ba6e8c",
+   "oracle_sha256": "564db92e341f4b499cd7913d067d7ce7c86eafe9ba507544f870edfae074f3c8",
+   "questions": "step47",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "swap_bytes": 0,
+   "oom_kill_count": 0,
+   "every": 0,
+   "bench_sha": "25082abbb1b9494e",
+   "input_sha": "13273ca09f89d904",
+   "ingest_timeout_sec": 3600,
+   "warm_timeout_sec": 60,
+   "cold_timeout_sec": 180,
+   "passes": 25,
+   "answer_source": "frozen",
+   "variant": "time-tlz4-2048-small",
+   "order": "time",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(T64, LZ4), y UInt32 CODEC(T64, LZ4), ts DateTime('UTC') CODEC(T64, LZ4)) ENGINE = MergeTree ORDER BY (ts, mortonEncode(x, y)) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "select": "x, y, toDateTime(ts, 'UTC')",
+   "settings": {
+    "max_memory_usage": 3221225472,
+    "max_bytes_before_external_sort": 1610612736,
+    "max_bytes_before_external_group_by": 1610612736,
+    "max_threads": 4,
+    "use_query_cache": 0,
+    "analyze_index_with_space_filling_curves": 1,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1,
+    "log_queries": 0
+   },
+   "engine": "clickhouse_time-tlz4-2048-small",
+   "sql": {
+    "wide_1d": "SELECT count() FROM bench.t WHERE x BETWEEN 1262225819 AND 1266511516 AND y BETWEEN 1610841115 AND 1616510442 AND ts >= 1287324000 AND ts < 1287410400",
+    "wide_1h": "SELECT count() FROM bench.t WHERE x BETWEEN 1262286306 AND 1266518376 AND y BETWEEN 1610984472 AND 1616200918 AND ts >= 1264276800 AND ts < 1264280400",
+    "city_1d": "SELECT count() FROM bench.t WHERE x BETWEEN 1263405086 AND 1264659252 AND y BETWEEN 1614446452 AND 1615555926 AND ts >= 1250902800 AND ts < 1250989200",
+    "city_1h": "SELECT count() FROM bench.t WHERE x BETWEEN 1263852645 AND 1264956869 AND y BETWEEN 1614068213 AND 1614948309 AND ts >= 1231754400 AND ts < 1231758000",
+    "local_1d": "SELECT count() FROM bench.t WHERE x BETWEEN 1264662855 AND 1264790082 AND y BETWEEN 1614639913 AND 1614725816 AND ts >= 1271917800 AND ts < 1272004200",
+    "local_1h": "SELECT count() FROM bench.t WHERE x BETWEEN 1264738220 AND 1264904614 AND y BETWEEN 1614218592 AND 1614388649 AND ts >= 1235743200 AND ts < 1235746800"
+   },
+   "image_digest": "sha256:666c801aabe54c2a19be800cd569cc30f5d879fc367e11c2be16e684dbe440a9",
+   "client_image_digest": "sha256:a9a79b6b7f61b128a1a52291cb84e30586d89865e8a09af22de051f42d2f8d53",
+   "ingest_memory_peak_bytes": 4296052736,
+   "engine_version": "26.11.20.21",
+   "optimize_final_ok": true,
+   "ingest_sec": 463.9899,
+   "active_parts": 1,
+   "disk_bytes": 4185132846,
+   "column_bytes": {
+    "ts": 263049438,
+    "y": 1966863963,
+    "x": 1951850805
+   },
+   "rows": 668475278,
+   "pre_warm_total_pages": 5035914,
+   "pre_warm_resident_pages": 0,
+   "memory_peak_bytes": 4294967296,
+   "vm_hwm_bytes": 1384939520,
+   "rss_anon_bytes": 885526528,
+   "primary_key_bytes_in_memory": 1305620,
+   "explain": {
+    "wide_1h": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 27\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  ts < 1287478800 AND ts >= 1287475200 AND y <= 1616458175 AND y >= 1612375058 AND x <= 1266370641 AND x >= 1262808861\n      Indexes:\n        PrimaryKey\n          Keys:\n            ts\n            mortonEncode(x, y)\n          Condition: and((ts in (-Inf, 1287478799]), and((ts in [1287475200, +Inf)), (mortonEncode(x, y) has args in [1262808861, 1266370641] \u00d7 [1612375058, 1616458175])))\n          Parts: 1/1\n          Granules: 27/326404\n          Search Algorithm: generic exclusion search\n        Ranges: 1",
+    "wide_1d": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 470\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  ts < 1258011000 AND ts >= 1257924600 AND y <= 1616161368 AND y >= 1610729215 AND x <= 1267274827 AND x >= 1263148211\n      Indexes:\n        PrimaryKey\n          Keys:\n            ts\n            mortonEncode(x, y)\n          Condition: and((ts in (-Inf, 1258010999]), and((ts in [1257924600, +Inf)), (mortonEncode(x, y) has args in [1263148211, 1267274827] \u00d7 [1610729215, 1616161368])))\n          Parts: 1/1\n          Granules: 470/326404\n          Search Algorithm: generic exclusion search\n        Ranges: 1",
+    "city_1h": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 22\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  ts < 1269900000 AND ts >= 1269896400 AND y <= 1614170243 AND y >= 1612574881 AND x <= 1265269364 AND x >= 1264031316\n      Indexes:\n        PrimaryKey\n          Keys:\n            ts\n            mortonEncode(x, y)\n          Condition: and((ts in (-Inf, 1269899999]), and((ts in [1269896400, +Inf)), (mortonEncode(x, y) has args in [1264031316, 1265269364] \u00d7 [1612574881, 1614170243])))\n          Parts: 1/1\n          Granules: 22/326404\n          Search Algorithm: generic exclusion search\n        Ranges: 1",
+    "city_1d": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 511\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  ts < 1259879400 AND ts >= 1259793000 AND y <= 1614781695 AND y >= 1613393379 AND x <= 1265980742 AND x >= 1264590640\n      Indexes:\n        PrimaryKey\n          Keys:\n            ts\n            mortonEncode(x, y)\n          Condition: and((ts in (-Inf, 1259879399]), and((ts in [1259793000, +Inf)), (mortonEncode(x, y) has args in [1264590640, 1265980742] \u00d7 [1613393379, 1614781695])))\n          Parts: 1/1\n          Granules: 511/326404\n          Search Algorithm: generic exclusion search\n        Ranges: 1",
+    "local_1d": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 500\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  ts < 1240752600 AND ts >= 1240666200 AND y <= 1613872283 AND y >= 1613730378 AND x <= 1264896072 AND x >= 1264704803\n      Indexes:\n        PrimaryKey\n          Keys:\n            ts\n            mortonEncode(x, y)\n          Condition: and((ts in (-Inf, 1240752599]), and((ts in [1240666200, +Inf)), (mortonEncode(x, y) has args in [1264704803, 1264896072] \u00d7 [1613730378, 1613872283])))\n          Parts: 1/1\n          Granules: 500/326404\n          Search Algorithm: generic exclusion search\n        Ranges: 1",
+    "local_1h": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 27\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  ts < 1237543200 AND ts >= 1237539600 AND y <= 1614023132 AND y >= 1613929831 AND x <= 1265193832 AND x >= 1265052647\n      Indexes:\n        PrimaryKey\n          Keys:\n            ts\n            mortonEncode(x, y)\n          Condition: and((ts in (-Inf, 1237543199]), and((ts in [1237539600, +Inf)), (mortonEncode(x, y) has args in [1265052647, 1265193832] \u00d7 [1613929831, 1614023132])))\n          Parts: 1/1\n          Granules: 27/326404\n          Search Algorithm: generic exclusion search\n        Ranges: 1"
+   },
+   "plans": {
+    "wide_1d": {
+     "reads": {
+      "t by ts, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 468,
+     "granules_most": 742,
+     "granules_all": 326404
+    },
+    "wide_1h": {
+     "reads": {
+      "t by ts, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 25,
+     "granules_most": 42,
+     "granules_all": 326404
+    },
+    "city_1d": {
+     "reads": {
+      "t by ts, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 463,
+     "granules_most": 733,
+     "granules_all": 326404
+    },
+    "city_1h": {
+     "reads": {
+      "t by ts, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 24,
+     "granules_most": 34,
+     "granules_all": 326404
+    },
+    "local_1d": {
+     "reads": {
+      "t by ts, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 481,
+     "granules_most": 679,
+     "granules_all": 326404
+    },
+    "local_1h": {
+     "reads": {
+      "t by ts, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 24,
+     "granules_most": 42,
+     "granules_all": 326404
+    }
+   },
+   "nothing_ms": {
+    "n": 200,
+    "min": 0.4575,
+    "p50": 0.6667,
+    "p95": 1.0034,
+    "p99": 1.1928,
+    "max": 1.5364,
+    "mean": 0.7051,
+    "p99_ci": [
+     1.067,
+     1.5364
+    ]
+   },
+   "disturbed": [
+    {
+     "nothing_ms": 1.4905,
+     "by_class": {
+      "wide_1d": {
+       "p50": 10.7434,
+       "p95": 20.6927
+      },
+      "wide_1h": {
+       "p50": 4.1757,
+       "p95": 8.587
+      },
+      "city_1d": {
+       "p50": 10.2573,
+       "p95": 20.3158
+      },
+      "city_1h": {
+       "p50": 4.3896,
+       "p95": 8.4721
+      },
+      "local_1d": {
+       "p50": 11.091,
+       "p95": 18.452
+      },
+      "local_1h": {
+       "p50": 4.3977,
+       "p95": 8.3929
+      }
+     }
+    }
+   ],
+   "rss_scope": "all clickhouse processes (query-only container)",
+   "cold_total_pages": 4777824,
+   "cold_resident_pages": 0,
+   "held_out": {
+    "by_class": {
+     "wide_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 4.2143,
+       "p50": 6.3703,
+       "p95": 9.6829,
+       "p99": 10.6594,
+       "max": 12.8274,
+       "mean": 6.7366,
+       "p99_ci": [
+        9.6829,
+        12.8274
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 15.0533,
+       "p50": 42.2949,
+       "p95": 143.4565,
+       "p99": 146.4665,
+       "max": 146.4665,
+       "mean": 56.2463,
+       "p99_ci": [
+        121.0525,
+        146.4665
+       ]
+      }
+     },
+     "wide_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 1.9001,
+       "p50": 2.6967,
+       "p95": 4.0904,
+       "p99": 4.9821,
+       "max": 275.6005,
+       "mean": 5.5404,
+       "p99_ci": [
+        4.0904,
+        275.6005
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 9.3972,
+       "p50": 25.6703,
+       "p95": 36.5945,
+       "p99": 50.2258,
+       "max": 50.2258,
+       "mean": 24.8769,
+       "p99_ci": [
+        34.095,
+        50.2258
+       ]
+      }
+     },
+     "city_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 4.6667,
+       "p50": 6.3299,
+       "p95": 9.488,
+       "p99": 22.1351,
+       "max": 272.4217,
+       "mean": 9.6707,
+       "p99_ci": [
+        9.488,
+        272.4217
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 17.9165,
+       "p50": 28.3565,
+       "p95": 41.4979,
+       "p99": 49.7834,
+       "max": 49.7834,
+       "mean": 29.3069,
+       "p99_ci": [
+        37.5395,
+        49.7834
+       ]
+      }
+     },
+     "city_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 1.9404,
+       "p50": 2.8555,
+       "p95": 3.9396,
+       "p99": 6.2132,
+       "max": 6.2252,
+       "mean": 2.9184,
+       "p99_ci": [
+        3.9396,
+        6.2252
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 7.6092,
+       "p50": 10.9924,
+       "p95": 23.7572,
+       "p99": 26.1642,
+       "max": 26.1642,
+       "mean": 12.4491,
+       "p99_ci": [
+        15.8236,
+        26.1642
+       ]
+      }
+     },
+     "local_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 4.5468,
+       "p50": 6.9682,
+       "p95": 9.2392,
+       "p99": 11.2018,
+       "max": 12.3243,
+       "mean": 7.1923,
+       "p99_ci": [
+        9.2392,
+        12.3243
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 21.2303,
+       "p50": 27.356,
+       "p95": 43.2232,
+       "p99": 52.3363,
+       "max": 52.3363,
+       "mean": 30.4212,
+       "p99_ci": [
+        41.7076,
+        52.3363
+       ]
+      }
+     },
+     "local_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 1.861,
+       "p50": 2.8308,
+       "p95": 3.9574,
+       "p99": 6.1966,
+       "max": 6.539,
+       "mean": 2.9601,
+       "p99_ci": [
+        3.9574,
+        6.539
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 8.5854,
+       "p50": 12.0341,
+       "p95": 18.7342,
+       "p99": 31.8671,
+       "max": 31.8671,
+       "mean": 14.1851,
+       "p99_ci": [
+        17.8937,
+        31.8671
+       ]
+      }
+     }
+    },
+    "aggregate_warm_ok": 600,
+    "aggregate_warm_censored": 0,
+    "aggregate_warm_ms": {
+     "n": 600,
+     "min": 1.861,
+     "p50": 5.0823,
+     "p95": 8.7203,
+     "p99": 12.3243,
+     "max": 275.6005,
+     "mean": 5.8364,
+     "p99_ci": [
+      9.9657,
+      22.1351
+     ]
+    },
+    "aggregate_cold_ok": 120,
+    "aggregate_cold_censored": 0,
+    "aggregate_cold_ms": {
+     "n": 120,
+     "min": 7.6092,
+     "p50": 23.6914,
+     "p95": 60.6273,
+     "p99": 143.4565,
+     "max": 146.4665,
+     "mean": 27.9142,
+     "p99_ci": [
+      52.3363,
+      146.4665
+     ]
+    }
+   },
+   "cold_ms": {
+    "n": 120,
+    "min": 7.6092,
+    "p50": 23.6914,
+    "p95": 60.6273,
+    "p99": 143.4565,
+    "max": 146.4665,
+    "mean": 27.9142,
+    "p99_ci": [
+     52.3363,
+     146.4665
+    ]
+   },
+   "warm_ms": {
+    "n": 600,
+    "min": 1.861,
+    "p50": 5.0823,
+    "p95": 8.7203,
+    "p99": 12.3243,
+    "max": 275.6005,
+    "mean": 5.8364,
+    "p99_ci": [
+     9.9657,
+     22.1351
+    ]
+   },
+   "status": "ok",
+   "parity": {
+    "kind": "count",
+    "ok": true,
+    "count_mismatches": 0
+   }
+  },
+  {
+   "suite": "held_out",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "1498daa9831691009042a0f8d40c118ef8b2dd5a688f0d31095c8eac63ba6e8c",
+   "oracle_sha256": "564db92e341f4b499cd7913d067d7ce7c86eafe9ba507544f870edfae074f3c8",
+   "questions": "step47",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "swap_bytes": 0,
+   "oom_kill_count": 0,
+   "every": 0,
+   "bench_sha": "f635bb2b2ab7a5e9",
+   "input_sha": "13273ca09f89d904",
+   "ingest_timeout_sec": 3600,
+   "warm_timeout_sec": 60,
+   "cold_timeout_sec": 180,
+   "answer_source": "frozen",
+   "variant": "bucket+place-tlz4-2048-small-direct",
+   "order": "bucket+place",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(T64, LZ4), y UInt32 CODEC(T64, LZ4), bucket UInt16 CODEC(T64, LZ4), PROJECTION by_place (SELECT x, y, bucket ORDER BY mortonEncode(x, y))) ENGINE = MergeTree ORDER BY (bucket, mortonEncode(x, y)) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "select": "x, y, accurateCast(intDiv(ts - 1230768000, 1800), 'UInt16')",
+   "settings": {
+    "max_memory_usage": 3221225472,
+    "max_bytes_before_external_sort": 1610612736,
+    "max_bytes_before_external_group_by": 1610612736,
+    "max_threads": 4,
+    "use_query_cache": 0,
+    "analyze_index_with_space_filling_curves": 1,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1,
+    "log_queries": 0,
+    "optimize_use_projections": 0
+   },
+   "engine": "clickhouse_bucket+place-tlz4-2048-small-direct",
+   "sql": {
+    "wide_1d": "SELECT count() FROM bench.t WHERE x BETWEEN 1262225819 AND 1266511516 AND y BETWEEN 1610841115 AND 1616510442 AND bucket >= 31420 AND bucket < 31468",
+    "wide_1h": "SELECT count() FROM bench.t WHERE x BETWEEN 1262286306 AND 1266518376 AND y BETWEEN 1610984472 AND 1616200918 AND bucket >= 18616 AND bucket < 18618",
+    "city_1d": "SELECT count() FROM bench.t WHERE x BETWEEN 1263405086 AND 1264659252 AND y BETWEEN 1614446452 AND 1615555926 AND bucket >= 11186 AND bucket < 11234",
+    "city_1h": "SELECT count() FROM bench.t WHERE x BETWEEN 1263852645 AND 1264956869 AND y BETWEEN 1614068213 AND 1614948309 AND bucket >= 548 AND bucket < 550",
+    "local_1d": "SELECT count() FROM bench.t WHERE x BETWEEN 1264662855 AND 1264790082 AND y BETWEEN 1614639913 AND 1614725816 AND bucket >= 22861 AND bucket < 22909",
+    "local_1h": "SELECT count() FROM bench.t WHERE x BETWEEN 1264738220 AND 1264904614 AND y BETWEEN 1614218592 AND 1614388649 AND bucket >= 2764 AND bucket < 2766"
+   },
+   "image_digest": "sha256:666c801aabe54c2a19be800cd569cc30f5d879fc367e11c2be16e684dbe440a9",
+   "client_image_digest": "sha256:a9a79b6b7f61b128a1a52291cb84e30586d89865e8a09af22de051f42d2f8d53",
+   "ingest_memory_peak_bytes": 4296155136,
+   "engine_version": "26.11.20.21",
+   "optimize_final_ok": true,
+   "ingest_sec": 270.3999,
+   "active_parts": 1,
+   "disk_bytes": 5528124965,
+   "column_bytes": {
+    "y": 1486203863,
+    "x": 1501723680,
+    "bucket": 11625928
+   },
+   "projection_active_parts": 1,
+   "projection_disk_bytes": 2526420666,
+   "projection_column_bytes": {
+    "y": 509014625,
+    "x": 676083013,
+    "bucket": 1340217374
+   },
+   "rows": 668475278,
+   "pre_warm_total_pages": 8062973,
+   "pre_warm_resident_pages": 0,
+   "memory_peak_bytes": 4132605952,
+   "vm_hwm_bytes": 1377972224,
+   "rss_anon_bytes": 881172480,
+   "primary_key_bytes_in_memory": 5875290,
+   "explain": {
+    "wide_1h": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 27\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  bucket < 31506 AND bucket >= 31504 AND x <= 1266370641 AND x >= 1262808861 AND y <= 1616458175 AND y >= 1612375058\n      Indexes:\n        PrimaryKey\n          Keys:\n            bucket\n            mortonEncode(x, y)\n          Condition: and((bucket in (-Inf, 31505]), and((bucket in [31504, +Inf)), (mortonEncode(x, y) has args in [1262808861, 1266370641] \u00d7 [1612375058, 1616458175])))\n          Parts: 1/1\n          Granules: 27/326404\n          Search Algorithm: generic exclusion search\n        Ranges: 1",
+    "wide_1d": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 470\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  bucket < 15135 AND bucket >= 15087 AND x <= 1267274827 AND x >= 1263148211 AND y <= 1616161368 AND y >= 1610729215\n      Indexes:\n        PrimaryKey\n          Keys:\n            bucket\n            mortonEncode(x, y)\n          Condition: and((bucket in (-Inf, 15134]), and((bucket in [15087, +Inf)), (mortonEncode(x, y) has args in [1263148211, 1267274827] \u00d7 [1610729215, 1616161368])))\n          Parts: 1/1\n          Granules: 470/326404\n          Search Algorithm: generic exclusion search\n        Ranges: 1",
+    "city_1h": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 17\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  bucket < 21740 AND bucket >= 21738 AND x <= 1265269364 AND x >= 1264031316 AND y <= 1614170243 AND y >= 1612574881\n      Indexes:\n        PrimaryKey\n          Keys:\n            bucket\n            mortonEncode(x, y)\n          Condition: and((bucket in (-Inf, 21739]), and((bucket in [21738, +Inf)), (mortonEncode(x, y) has args in [1264031316, 1265269364] \u00d7 [1612574881, 1614170243])))\n          Parts: 1/1\n          Granules: 17/326404\n          Search Algorithm: generic exclusion search\n        Ranges: 3",
+    "city_1d": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 506\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  bucket < 16173 AND bucket >= 16125 AND x <= 1265980742 AND x >= 1264590640 AND y <= 1614781695 AND y >= 1613393379\n      Indexes:\n        PrimaryKey\n          Keys:\n            bucket\n            mortonEncode(x, y)\n          Condition: and((bucket in (-Inf, 16172]), and((bucket in [16125, +Inf)), (mortonEncode(x, y) has args in [1264590640, 1265980742] \u00d7 [1613393379, 1614781695])))\n          Parts: 1/1\n          Granules: 506/326404\n          Search Algorithm: generic exclusion search\n        Ranges: 6",
+    "local_1d": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 161\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  bucket < 5547 AND bucket >= 5499 AND x <= 1264896072 AND x >= 1264704803 AND y <= 1613872283 AND y >= 1613730378\n      Indexes:\n        PrimaryKey\n          Keys:\n            bucket\n            mortonEncode(x, y)\n          Condition: and((bucket in (-Inf, 5546]), and((bucket in [5499, +Inf)), (mortonEncode(x, y) has args in [1264704803, 1264896072] \u00d7 [1613730378, 1613872283])))\n          Parts: 1/1\n          Granules: 161/326404\n          Search Algorithm: generic exclusion search\n        Ranges: 57",
+    "local_1h": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 11\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  bucket < 3764 AND bucket >= 3762 AND x <= 1265193832 AND x >= 1265052647 AND y <= 1614023132 AND y >= 1613929831\n      Indexes:\n        PrimaryKey\n          Keys:\n            bucket\n            mortonEncode(x, y)\n          Condition: and((bucket in (-Inf, 3763]), and((bucket in [3762, +Inf)), (mortonEncode(x, y) has args in [1265052647, 1265193832] \u00d7 [1613929831, 1614023132])))\n          Parts: 1/1\n          Granules: 11/326404\n          Search Algorithm: generic exclusion search\n        Ranges: 9"
+   },
+   "plans": {
+    "wide_1d": {
+     "reads": {
+      "t by bucket, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 458,
+     "granules_most": 712,
+     "granules_all": 326404
+    },
+    "wide_1h": {
+     "reads": {
+      "t by bucket, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 25,
+     "granules_most": 42,
+     "granules_all": 326404
+    },
+    "city_1d": {
+     "reads": {
+      "t by bucket, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 397,
+     "granules_most": 733,
+     "granules_all": 326404
+    },
+    "city_1h": {
+     "reads": {
+      "t by bucket, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 21,
+     "granules_most": 34,
+     "granules_all": 326404
+    },
+    "local_1d": {
+     "reads": {
+      "t by bucket, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 146,
+     "granules_most": 338,
+     "granules_all": 326404
+    },
+    "local_1h": {
+     "reads": {
+      "t by bucket, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 8,
+     "granules_most": 15,
+     "granules_all": 326404
+    }
+   },
+   "nothing_ms": {
+    "n": 200,
+    "min": 0.4396,
+    "p50": 0.5915,
+    "p95": 0.8483,
+    "p99": 0.9574,
+    "max": 1.2337,
+    "mean": 0.6156,
+    "p99_ci": [
+     0.886,
+     1.2337
+    ]
+   },
+   "rss_scope": "all clickhouse processes (query-only container)",
+   "cold_total_pages": 8118762,
+   "cold_resident_pages": 0,
+   "held_out": {
+    "by_class": {
+     "wide_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 4.1231,
+       "p50": 7.7211,
+       "p95": 14.511,
+       "p99": 24.8109,
+       "max": 28.6813,
+       "mean": 8.5283,
+       "p99_ci": [
+        14.511,
+        28.6813
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 9.8882,
+       "p50": 14.949,
+       "p95": 21.6455,
+       "p99": 218.701,
+       "max": 218.701,
+       "mean": 25.6204,
+       "p99_ci": [
+        20.859,
+        218.701
+       ]
+      }
+     },
+     "wide_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 1.5843,
+       "p50": 2.3332,
+       "p95": 5.5284,
+       "p99": 7.5902,
+       "max": 8.9227,
+       "mean": 2.6799,
+       "p99_ci": [
+        5.5284,
+        8.9227
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 5.2289,
+       "p50": 7.664,
+       "p95": 10.9612,
+       "p99": 35.3217,
+       "max": 35.3217,
+       "mean": 9.1601,
+       "p99_ci": [
+        9.6095,
+        35.3217
+       ]
+      }
+     },
+     "city_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 3.7427,
+       "p50": 7.5316,
+       "p95": 15.6573,
+       "p99": 17.4049,
+       "max": 19.1468,
+       "mean": 8.1153,
+       "p99_ci": [
+        15.6573,
+        19.1468
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 13.1902,
+       "p50": 15.3572,
+       "p95": 20.8672,
+       "p99": 21.7826,
+       "max": 21.7826,
+       "mean": 16.3342,
+       "p99_ci": [
+        20.5768,
+        21.7826
+       ]
+      }
+     },
+     "city_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 1.718,
+       "p50": 2.3671,
+       "p95": 4.4174,
+       "p99": 6.8797,
+       "max": 7.7891,
+       "mean": 2.6009,
+       "p99_ci": [
+        4.4174,
+        7.7891
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 5.3663,
+       "p50": 7.0739,
+       "p95": 10.8955,
+       "p99": 11.0594,
+       "max": 11.0594,
+       "mean": 7.4807,
+       "p99_ci": [
+        10.6578,
+        11.0594
+       ]
+      }
+     },
+     "local_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 3.4254,
+       "p50": 5.6555,
+       "p95": 9.7017,
+       "p99": 17.9459,
+       "max": 27.5173,
+       "mean": 6.1895,
+       "p99_ci": [
+        9.7017,
+        27.5173
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 11.1989,
+       "p50": 16.1203,
+       "p95": 25.9823,
+       "p99": 28.43,
+       "max": 28.43,
+       "mean": 18.0222,
+       "p99_ci": [
+        24.9664,
+        28.43
+       ]
+      }
+     },
+     "local_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 1.5934,
+       "p50": 2.2146,
+       "p95": 6.4918,
+       "p99": 7.8981,
+       "max": 8.7231,
+       "mean": 2.6572,
+       "p99_ci": [
+        6.4918,
+        8.7231
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 4.6753,
+       "p50": 7.1907,
+       "p95": 27.6526,
+       "p99": 35.7018,
+       "max": 35.7018,
+       "mean": 10.1078,
+       "p99_ci": [
+        14.5501,
+        35.7018
+       ]
+      }
+     }
+    },
+    "aggregate_warm_ok": 600,
+    "aggregate_warm_censored": 0,
+    "aggregate_warm_ms": {
+     "n": 600,
+     "min": 1.5843,
+     "p50": 4.4186,
+     "p95": 10.6818,
+     "p99": 17.4049,
+     "max": 28.6813,
+     "mean": 5.1285,
+     "p99_ci": [
+      15.6573,
+      24.8109
+     ]
+    },
+    "aggregate_cold_ok": 120,
+    "aggregate_cold_censored": 0,
+    "aggregate_cold_ms": {
+     "n": 120,
+     "min": 4.6753,
+     "p50": 11.8825,
+     "p95": 24.9664,
+     "p99": 35.7018,
+     "max": 218.701,
+     "mean": 14.4542,
+     "p99_ci": [
+      24.8223,
+      218.701
+     ]
+    }
+   },
+   "cold_ms": {
+    "n": 120,
+    "min": 4.6753,
+    "p50": 11.8825,
+    "p95": 24.9664,
+    "p99": 35.7018,
+    "max": 218.701,
+    "mean": 14.4542,
+    "p99_ci": [
+     24.8223,
+     218.701
+    ]
+   },
+   "warm_ms": {
+    "n": 600,
+    "min": 1.5843,
+    "p50": 4.4186,
+    "p95": 10.6818,
+    "p99": 17.4049,
+    "max": 28.6813,
+    "mean": 5.1285,
+    "p99_ci": [
+     15.6573,
+     24.8109
+    ]
+   },
+   "status": "ok",
+   "parity": {
+    "kind": "count",
+    "ok": true,
+    "count_mismatches": 0
+   }
+  },
+  {
+   "suite": "held_out",
+   "engine": "gpstiles_v2",
+   "cache_mib": 64,
+   "image_digest": "sha256:a9a79b6b7f61b128a1a52291cb84e30586d89865e8a09af22de051f42d2f8d53",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "1498daa9831691009042a0f8d40c118ef8b2dd5a688f0d31095c8eac63ba6e8c",
+   "oracle_sha256": "564db92e341f4b499cd7913d067d7ce7c86eafe9ba507544f870edfae074f3c8",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "swap_bytes": 0,
+   "disk_bytes": 3180606944,
+   "status": "ok",
+   "pre_warm_total_pages": 776516,
+   "pre_warm_resident_pages": 0,
+   "cold_total_pages": 776516,
+   "cold_resident_pages": 0,
+   "cold_ms": {
+    "n": 120,
+    "min": 5.5703,
+    "p50": 27.996,
+    "p95": 60.0175,
+    "p99": 101.3424,
+    "max": 101.7453,
+    "mean": 31.5819,
+    "p99_ci": [
+     58.2048,
+     101.7453
+    ]
+   },
+   "warm_ms": {
+    "n": 600,
+    "min": 0.7424,
+    "p50": 12.2131,
+    "p95": 28.6713,
+    "p99": 34.6914,
+    "max": 46.0341,
+    "mean": 13.7192,
+    "p99_ci": [
+     32.2377,
+     37.6457
+    ]
+   },
+   "memory_peak_bytes": 2206240768,
+   "vm_hwm_bytes": 200617984,
+   "rss_anon_bytes": 188477440,
+   "oom_kill_count": 0,
+   "rss_scope": "gpstiles serve PID 1 /proc/1/status",
+   "parity": {
+    "kind": "pixels",
+    "ok": true,
+    "count_mismatches": 0,
+    "tiles_verified": 18,
+    "tiles_total": 18,
+    "pixels_checked": 1179648,
+    "pixel_mismatches": 0
+   },
+   "held_out": {
+    "by_class": {
+     "wide_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 2.2201,
+       "p50": 7.4015,
+       "p95": 17.4208,
+       "p99": 20.1063,
+       "max": 28.4429,
+       "mean": 8.7034,
+       "p99_ci": [
+        17.4208,
+        28.4429
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 10.8207,
+       "p50": 27.7206,
+       "p95": 62.3141,
+       "p99": 101.7453,
+       "max": 101.7453,
+       "mean": 34.786,
+       "p99_ci": [
+        60.0175,
+        101.7453
+       ]
+      }
+     },
+     "wide_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 2.0933,
+       "p50": 8.0335,
+       "p95": 21.5988,
+       "p99": 26.8657,
+       "max": 37.4636,
+       "mean": 9.5697,
+       "p99_ci": [
+        21.5988,
+        37.4636
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 11.8265,
+       "p50": 20.7147,
+       "p95": 43.5144,
+       "p99": 60.0504,
+       "max": 60.0504,
+       "mean": 24.9892,
+       "p99_ci": [
+        38.6127,
+        60.0504
+       ]
+      }
+     },
+     "city_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 1.7843,
+       "p50": 21.1587,
+       "p95": 32.4237,
+       "p99": 37.6457,
+       "max": 41.337,
+       "mean": 21.2133,
+       "p99_ci": [
+        32.4237,
+        41.337
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 17.1136,
+       "p50": 43.6343,
+       "p95": 69.9186,
+       "p99": 88.2717,
+       "max": 88.2717,
+       "mean": 43.7179,
+       "p99_ci": [
+        58.2048,
+        88.2717
+       ]
+      }
+     },
+     "city_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 1.7202,
+       "p50": 19.6695,
+       "p95": 32.2377,
+       "p99": 35.1971,
+       "max": 46.0341,
+       "mean": 20.6391,
+       "p99_ci": [
+        32.2377,
+        46.0341
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 26.1001,
+       "p50": 36.3072,
+       "p95": 49.104,
+       "p99": 101.3424,
+       "max": 101.3424,
+       "mean": 39.3022,
+       "p99_ci": [
+        46.0175,
+        101.3424
+       ]
+      }
+     },
+     "local_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 1.2753,
+       "p50": 10.6933,
+       "p95": 19.5917,
+       "p99": 22.1175,
+       "max": 22.7049,
+       "mean": 10.8433,
+       "p99_ci": [
+        19.5917,
+        22.7049
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 5.5703,
+       "p50": 19.9206,
+       "p95": 34.3443,
+       "p99": 34.8288,
+       "max": 34.8288,
+       "mean": 19.7366,
+       "p99_ci": [
+        29.9003,
+        34.8288
+       ]
+      }
+     },
+     "local_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 0.7424,
+       "p50": 10.9011,
+       "p95": 20.5129,
+       "p99": 22.834,
+       "max": 23.9221,
+       "mean": 11.346,
+       "p99_ci": [
+        20.5129,
+        23.9221
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 17.9259,
+       "p50": 23.8942,
+       "p95": 43.1643,
+       "p99": 52.8483,
+       "max": 52.8483,
+       "mean": 26.9593,
+       "p99_ci": [
+        31.0264,
+        52.8483
+       ]
+      }
+     }
+    },
+    "aggregate_warm_ok": 600,
+    "aggregate_warm_censored": 0,
+    "aggregate_warm_ms": {
+     "n": 600,
+     "min": 0.7424,
+     "p50": 12.2131,
+     "p95": 28.6713,
+     "p99": 34.6914,
+     "max": 46.0341,
+     "mean": 13.7192,
+     "p99_ci": [
+      32.2377,
+      37.6457
+     ]
+    },
+    "aggregate_cold_ok": 120,
+    "aggregate_cold_censored": 0,
+    "aggregate_cold_ms": {
+     "n": 120,
+     "min": 5.5703,
+     "p50": 27.996,
+     "p95": 60.0175,
+     "p99": 101.3424,
+     "max": 101.7453,
+     "mean": 31.5819,
+     "p99_ci": [
+      58.2048,
+      101.7453
+     ]
+    }
+   },
+   "nothing_ms": {
+    "n": 200,
+    "min": 0.0812,
+    "p50": 0.1285,
+    "p95": 0.2341,
+    "p99": 0.3156,
+    "max": 2.0023,
+    "mean": 0.1521,
+    "p99_ci": [
+     0.2904,
+     2.0023
+    ]
+   },
+   "variant": "gpstiles, by place",
+   "file": "nyc-taxi-timed.gpt2",
+   "program": "57552a490ed4+bdefb39bf97bea57",
+   "questions": "step47",
+   "every": 0,
+   "warm_timeout_sec": 60,
+   "cold_timeout_sec": 180
+  },
+  {
+   "suite": "held_out",
+   "engine": "gpstiles_v2",
+   "cache_mib": 64,
+   "image_digest": "sha256:a9a79b6b7f61b128a1a52291cb84e30586d89865e8a09af22de051f42d2f8d53",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "1498daa9831691009042a0f8d40c118ef8b2dd5a688f0d31095c8eac63ba6e8c",
+   "oracle_sha256": "564db92e341f4b499cd7913d067d7ce7c86eafe9ba507544f870edfae074f3c8",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "swap_bytes": 0,
+   "disk_bytes": 3180606944,
+   "status": "ok",
+   "pre_warm_total_pages": 776516,
+   "pre_warm_resident_pages": 0,
+   "cold_total_pages": 776516,
+   "cold_resident_pages": 0,
+   "cold_ms": {
+    "n": 120,
+    "min": 7.8178,
+    "p50": 27.3634,
+    "p95": 59.0607,
+    "p99": 98.1661,
+    "max": 127.9436,
+    "mean": 31.6507,
+    "p99_ci": [
+     56.7273,
+     127.9436
+    ]
+   },
+   "warm_ms": {
+    "n": 600,
+    "min": 0.8561,
+    "p50": 12.4729,
+    "p95": 29.3259,
+    "p99": 35.7046,
+    "max": 53.0101,
+    "mean": 13.9898,
+    "p99_ci": [
+     33.3047,
+     39.1059
+    ]
+   },
+   "memory_peak_bytes": 2213601280,
+   "vm_hwm_bytes": 193875968,
+   "rss_anon_bytes": 186576896,
+   "oom_kill_count": 0,
+   "rss_scope": "gpstiles serve PID 1 /proc/1/status",
+   "parity": {
+    "kind": "pixels",
+    "ok": true,
+    "count_mismatches": 0,
+    "tiles_verified": 18,
+    "tiles_total": 18,
+    "pixels_checked": 1179648,
+    "pixel_mismatches": 0
+   },
+   "held_out": {
+    "by_class": {
+     "wide_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 2.2935,
+       "p50": 7.5787,
+       "p95": 17.7527,
+       "p99": 20.3055,
+       "max": 27.888,
+       "mean": 8.8693,
+       "p99_ci": [
+        17.7527,
+        27.888
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 12.1399,
+       "p50": 19.4453,
+       "p95": 32.8983,
+       "p99": 127.9436,
+       "max": 127.9436,
+       "mean": 26.0647,
+       "p99_ci": [
+        31.9345,
+        127.9436
+       ]
+      }
+     },
+     "wide_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 2.166,
+       "p50": 8.232,
+       "p95": 22.7427,
+       "p99": 27.281,
+       "max": 39.1059,
+       "mean": 9.7642,
+       "p99_ci": [
+        22.7427,
+        39.1059
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 12.6091,
+       "p50": 21.9456,
+       "p95": 35.8137,
+       "p99": 50.9065,
+       "max": 50.9065,
+       "mean": 23.1063,
+       "p99_ci": [
+        28.4658,
+        50.9065
+       ]
+      }
+     },
+     "city_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 2.0042,
+       "p50": 21.4695,
+       "p95": 33.5958,
+       "p99": 38.1219,
+       "max": 41.4857,
+       "mean": 21.5415,
+       "p99_ci": [
+        33.5958,
+        41.4857
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 14.3815,
+       "p50": 41.4858,
+       "p95": 56.7273,
+       "p99": 75.2238,
+       "max": 75.2238,
+       "mean": 42.0324,
+       "p99_ci": [
+        56.611,
+        75.2238
+       ]
+      }
+     },
+     "city_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 1.8843,
+       "p50": 20.0507,
+       "p95": 33.3047,
+       "p99": 36.2366,
+       "max": 53.0101,
+       "mean": 21.2056,
+       "p99_ci": [
+        33.3047,
+        53.0101
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 23.2904,
+       "p50": 39.3955,
+       "p95": 59.0607,
+       "p99": 59.6913,
+       "max": 59.6913,
+       "mean": 39.8821,
+       "p99_ci": [
+        46.5819,
+        59.6913
+       ]
+      }
+     },
+     "local_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 1.3588,
+       "p50": 11.1237,
+       "p95": 20.4017,
+       "p99": 21.9658,
+       "max": 22.1214,
+       "mean": 11.0376,
+       "p99_ci": [
+        20.4017,
+        22.1214
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 7.8178,
+       "p50": 25.7439,
+       "p95": 80.5432,
+       "p99": 98.1661,
+       "max": 98.1661,
+       "mean": 33.1007,
+       "p99_ci": [
+        59.2428,
+        98.1661
+       ]
+      }
+     },
+     "local_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 0.8561,
+       "p50": 11.2905,
+       "p95": 20.8243,
+       "p99": 23.1912,
+       "max": 23.5189,
+       "mean": 11.5206,
+       "p99_ci": [
+        20.8243,
+        23.5189
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 12.9308,
+       "p50": 24.1876,
+       "p95": 39.4035,
+       "p99": 47.2778,
+       "max": 47.2778,
+       "mean": 25.718,
+       "p99_ci": [
+        36.9081,
+        47.2778
+       ]
+      }
+     }
+    },
+    "aggregate_warm_ok": 600,
+    "aggregate_warm_censored": 0,
+    "aggregate_warm_ms": {
+     "n": 600,
+     "min": 0.8561,
+     "p50": 12.4729,
+     "p95": 29.3259,
+     "p99": 35.7046,
+     "max": 53.0101,
+     "mean": 13.9898,
+     "p99_ci": [
+      33.3047,
+      39.1059
+     ]
+    },
+    "aggregate_cold_ok": 120,
+    "aggregate_cold_censored": 0,
+    "aggregate_cold_ms": {
+     "n": 120,
+     "min": 7.8178,
+     "p50": 27.3634,
+     "p95": 59.0607,
+     "p99": 98.1661,
+     "max": 127.9436,
+     "mean": 31.6507,
+     "p99_ci": [
+      56.7273,
+      127.9436
+     ]
+    }
+   },
+   "nothing_ms": {
+    "n": 200,
+    "min": 0.0781,
+    "p50": 0.1205,
+    "p95": 0.205,
+    "p99": 0.3024,
+    "max": 1.5628,
+    "mean": 0.1364,
+    "p99_ci": [
+     0.2245,
+     1.5628
+    ]
+   },
+   "variant": "gpstiles, by place (again)",
+   "file": "nyc-taxi-timed.gpt2",
+   "program": "57552a490ed4+bdefb39bf97bea57",
+   "questions": "step47",
+   "every": 0,
+   "warm_timeout_sec": 60,
+   "cold_timeout_sec": 180
+  },
+  {
+   "suite": "held_out",
+   "engine": "gpstiles_v2",
+   "cache_mib": 64,
+   "image_digest": "sha256:a9a79b6b7f61b128a1a52291cb84e30586d89865e8a09af22de051f42d2f8d53",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "1498daa9831691009042a0f8d40c118ef8b2dd5a688f0d31095c8eac63ba6e8c",
+   "oracle_sha256": "564db92e341f4b499cd7913d067d7ce7c86eafe9ba507544f870edfae074f3c8",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "swap_bytes": 0,
+   "disk_bytes": 5944502816,
+   "status": "ok",
+   "pre_warm_total_pages": 1451295,
+   "pre_warm_resident_pages": 0,
+   "cold_total_pages": 1451295,
+   "cold_resident_pages": 0,
+   "cold_ms": {
+    "n": 120,
+    "min": 1.5537,
+    "p50": 4.4712,
+    "p95": 16.8299,
+    "p99": 21.5104,
+    "max": 25.5744,
+    "mean": 5.9161,
+    "p99_ci": [
+     15.96,
+     25.5744
+    ]
+   },
+   "warm_ms": {
+    "n": 600,
+    "min": 0.1305,
+    "p50": 0.7692,
+    "p95": 4.9383,
+    "p99": 5.5233,
+    "max": 6.0381,
+    "mean": 1.728,
+    "p99_ci": [
+     5.1908,
+     5.6958
+    ]
+   },
+   "memory_peak_bytes": 869470208,
+   "vm_hwm_bytes": 141602816,
+   "rss_anon_bytes": 139448320,
+   "oom_kill_count": 0,
+   "rss_scope": "gpstiles serve PID 1 /proc/1/status",
+   "parity": {
+    "kind": "pixels",
+    "ok": true,
+    "count_mismatches": 0,
+    "tiles_verified": 18,
+    "tiles_total": 18,
+    "pixels_checked": 1179648,
+    "pixel_mismatches": 0
+   },
+   "held_out": {
+    "by_class": {
+     "wide_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 1.1382,
+       "p50": 2.4481,
+       "p95": 4.7967,
+       "p99": 5.2445,
+       "max": 6.0381,
+       "mean": 2.7851,
+       "p99_ci": [
+        4.7967,
+        6.0381
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 3.9743,
+       "p50": 6.4552,
+       "p95": 17.9465,
+       "p99": 25.5744,
+       "max": 25.5744,
+       "mean": 7.8709,
+       "p99_ci": [
+        9.1614,
+        25.5744
+       ]
+      }
+     },
+     "wide_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 0.1305,
+       "p50": 0.3977,
+       "p95": 0.5597,
+       "p99": 0.6407,
+       "max": 0.6978,
+       "mean": 0.3964,
+       "p99_ci": [
+        0.5597,
+        0.6978
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 1.5537,
+       "p50": 2.4973,
+       "p95": 6.1903,
+       "p99": 6.7904,
+       "max": 6.7904,
+       "mean": 2.8389,
+       "p99_ci": [
+        3.628,
+        6.7904
+       ]
+      }
+     },
+     "city_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 0.8569,
+       "p50": 4.3657,
+       "p95": 5.5233,
+       "p99": 5.6958,
+       "max": 5.8456,
+       "mean": 4.1331,
+       "p99_ci": [
+        5.5233,
+        5.8456
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 4.5938,
+       "p50": 7.4923,
+       "p95": 13.889,
+       "p99": 17.2494,
+       "max": 17.2494,
+       "mean": 8.5187,
+       "p99_ci": [
+        13.1144,
+        17.2494
+       ]
+      }
+     },
+     "city_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 0.1705,
+       "p50": 0.4633,
+       "p95": 0.6869,
+       "p99": 0.7508,
+       "max": 0.7692,
+       "mean": 0.4748,
+       "p99_ci": [
+        0.6869,
+        0.7692
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 1.9112,
+       "p50": 2.6736,
+       "p95": 4.838,
+       "p99": 6.9988,
+       "max": 6.9988,
+       "mean": 3.1858,
+       "p99_ci": [
+        4.6285,
+        6.9988
+       ]
+      }
+     },
+     "local_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 0.8392,
+       "p50": 2.1076,
+       "p95": 3.4537,
+       "p99": 4.3657,
+       "max": 4.3672,
+       "mean": 2.204,
+       "p99_ci": [
+        3.4537,
+        4.3672
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 2.8847,
+       "p50": 4.9376,
+       "p95": 15.674,
+       "p99": 18.7142,
+       "max": 18.7142,
+       "mean": 6.6712,
+       "p99_ci": [
+        13.3855,
+        18.7142
+       ]
+      }
+     },
+     "local_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 0.1362,
+       "p50": 0.3514,
+       "p95": 0.5641,
+       "p99": 0.6152,
+       "max": 0.7215,
+       "mean": 0.3744,
+       "p99_ci": [
+        0.5641,
+        0.7215
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 1.6232,
+       "p50": 2.5702,
+       "p95": 18.5765,
+       "p99": 21.5104,
+       "max": 21.5104,
+       "mean": 6.4111,
+       "p99_ci": [
+        16.8299,
+        21.5104
+       ]
+      }
+     }
+    },
+    "aggregate_warm_ok": 600,
+    "aggregate_warm_censored": 0,
+    "aggregate_warm_ms": {
+     "n": 600,
+     "min": 0.1305,
+     "p50": 0.7692,
+     "p95": 4.9383,
+     "p99": 5.5233,
+     "max": 6.0381,
+     "mean": 1.728,
+     "p99_ci": [
+      5.1908,
+      5.6958
+     ]
+    },
+    "aggregate_cold_ok": 120,
+    "aggregate_cold_censored": 0,
+    "aggregate_cold_ms": {
+     "n": 120,
+     "min": 1.5537,
+     "p50": 4.4712,
+     "p95": 16.8299,
+     "p99": 21.5104,
+     "max": 25.5744,
+     "mean": 5.9161,
+     "p99_ci": [
+      15.96,
+      25.5744
+     ]
+    }
+   },
+   "nothing_ms": {
+    "n": 200,
+    "min": 0.1001,
+    "p50": 0.1781,
+    "p95": 0.3034,
+    "p99": 0.518,
+    "max": 2.0073,
+    "mean": 0.203,
+    "p99_ci": [
+     0.3335,
+     2.0073
+    ]
+   },
+   "variant": "gpstiles, by place and by time",
+   "file": "nyc.gpt2",
+   "program": "57552a490ed4+bdefb39bf97bea57",
+   "questions": "step47",
+   "every": 0,
+   "warm_timeout_sec": 60,
+   "cold_timeout_sec": 180
+  },
+  {
+   "suite": "held_out",
+   "engine": "gpstiles_v2",
+   "cache_mib": 64,
+   "image_digest": "sha256:a9a79b6b7f61b128a1a52291cb84e30586d89865e8a09af22de051f42d2f8d53",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "1498daa9831691009042a0f8d40c118ef8b2dd5a688f0d31095c8eac63ba6e8c",
+   "oracle_sha256": "564db92e341f4b499cd7913d067d7ce7c86eafe9ba507544f870edfae074f3c8",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "swap_bytes": 0,
+   "disk_bytes": 5944502816,
+   "status": "ok",
+   "pre_warm_total_pages": 1451295,
+   "pre_warm_resident_pages": 0,
+   "cold_total_pages": 1451295,
+   "cold_resident_pages": 0,
+   "cold_ms": {
+    "n": 120,
+    "min": 1.7398,
+    "p50": 3.8871,
+    "p95": 10.9982,
+    "p99": 13.09,
+    "max": 25.0214,
+    "mean": 5.1812,
+    "p99_ci": [
+     10.8784,
+     25.0214
+    ]
+   },
+   "warm_ms": {
+    "n": 600,
+    "min": 0.1521,
+    "p50": 0.8336,
+    "p95": 4.8622,
+    "p99": 5.3644,
+    "max": 6.0252,
+    "mean": 1.7152,
+    "p99_ci": [
+     5.1042,
+     5.809
+    ]
+   },
+   "memory_peak_bytes": 870137856,
+   "vm_hwm_bytes": 141602816,
+   "rss_anon_bytes": 139448320,
+   "oom_kill_count": 0,
+   "rss_scope": "gpstiles serve PID 1 /proc/1/status",
+   "parity": {
+    "kind": "pixels",
+    "ok": true,
+    "count_mismatches": 0,
+    "tiles_verified": 18,
+    "tiles_total": 18,
+    "pixels_checked": 1179648,
+    "pixel_mismatches": 0
+   },
+   "held_out": {
+    "by_class": {
+     "wide_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 0.9938,
+       "p50": 2.493,
+       "p95": 4.7642,
+       "p99": 5.1042,
+       "max": 6.0252,
+       "mean": 2.7774,
+       "p99_ci": [
+        4.7642,
+        6.0252
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 3.709,
+       "p50": 6.094,
+       "p95": 11.9881,
+       "p99": 13.09,
+       "max": 13.09,
+       "mean": 7.1631,
+       "p99_ci": [
+        10.9982,
+        13.09
+       ]
+      }
+     },
+     "wide_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 0.1615,
+       "p50": 0.3907,
+       "p95": 0.5568,
+       "p99": 0.6379,
+       "max": 0.6822,
+       "mean": 0.39,
+       "p99_ci": [
+        0.5568,
+        0.6822
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 1.7398,
+       "p50": 2.3223,
+       "p95": 4.9891,
+       "p99": 5.1026,
+       "max": 5.1026,
+       "mean": 2.7191,
+       "p99_ci": [
+        4.8995,
+        5.1026
+       ]
+      }
+     },
+     "city_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 0.8211,
+       "p50": 4.2182,
+       "p95": 5.3644,
+       "p99": 5.809,
+       "max": 5.9306,
+       "mean": 4.0791,
+       "p99_ci": [
+        5.3644,
+        5.9306
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 3.3538,
+       "p50": 7.6123,
+       "p95": 11.4578,
+       "p99": 11.4765,
+       "max": 11.4765,
+       "mean": 7.7687,
+       "p99_ci": [
+        10.2163,
+        11.4765
+       ]
+      }
+     },
+     "city_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 0.1521,
+       "p50": 0.4852,
+       "p95": 0.642,
+       "p99": 0.7467,
+       "max": 0.917,
+       "mean": 0.4773,
+       "p99_ci": [
+        0.642,
+        0.917
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 2.218,
+       "p50": 2.5299,
+       "p95": 4.8293,
+       "p99": 5.9294,
+       "max": 5.9294,
+       "mean": 2.904,
+       "p99_ci": [
+        3.3462,
+        5.9294
+       ]
+      }
+     },
+     "local_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 0.8336,
+       "p50": 2.1163,
+       "p95": 3.7344,
+       "p99": 4.2347,
+       "max": 4.4111,
+       "mean": 2.2048,
+       "p99_ci": [
+        3.7344,
+        4.4111
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 2.5507,
+       "p50": 5.0341,
+       "p95": 10.7907,
+       "p99": 12.8292,
+       "max": 12.8292,
+       "mean": 5.9112,
+       "p99_ci": [
+        10.091,
+        12.8292
+       ]
+      }
+     },
+     "local_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 0.1587,
+       "p50": 0.3558,
+       "p95": 0.4846,
+       "p99": 0.5114,
+       "max": 0.8419,
+       "mean": 0.3625,
+       "p99_ci": [
+        0.4846,
+        0.8419
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 1.8741,
+       "p50": 2.6062,
+       "p95": 9.3771,
+       "p99": 25.0214,
+       "max": 25.0214,
+       "mean": 4.6214,
+       "p99_ci": [
+        8.8254,
+        25.0214
+       ]
+      }
+     }
+    },
+    "aggregate_warm_ok": 600,
+    "aggregate_warm_censored": 0,
+    "aggregate_warm_ms": {
+     "n": 600,
+     "min": 0.1521,
+     "p50": 0.8336,
+     "p95": 4.8622,
+     "p99": 5.3644,
+     "max": 6.0252,
+     "mean": 1.7152,
+     "p99_ci": [
+      5.1042,
+      5.809
+     ]
+    },
+    "aggregate_cold_ok": 120,
+    "aggregate_cold_censored": 0,
+    "aggregate_cold_ms": {
+     "n": 120,
+     "min": 1.7398,
+     "p50": 3.8871,
+     "p95": 10.9982,
+     "p99": 13.09,
+     "max": 25.0214,
+     "mean": 5.1812,
+     "p99_ci": [
+      10.8784,
+      25.0214
+     ]
+    }
+   },
+   "nothing_ms": {
+    "n": 200,
+    "min": 0.0553,
+    "p50": 0.1141,
+    "p95": 0.3019,
+    "p99": 1.5663,
+    "max": 1.9873,
+    "mean": 0.1628,
+    "p99_ci": [
+     0.4646,
+     1.9873
+    ]
+   },
+   "variant": "gpstiles, by place and by time (again)",
+   "file": "nyc.gpt2",
+   "program": "57552a490ed4+bdefb39bf97bea57",
+   "questions": "step47",
+   "every": 0,
+   "warm_timeout_sec": 60,
+   "cold_timeout_sec": 180
+  }
+ ]
+}

@@ -20,6 +20,25 @@
 #define SYS_HAS_POSIX 0
 #endif
 
+/* NOINLINE keeps a function on its own: called from several places it is there once, or it is compiled in another way than its caller.
+ * SELDOM is for what runs once for a file or a command and not for each question, in the modules that the Makefile builds with -O2: small
+ * instead of fast. ALWAYS_INLINE is for a function that is to be compiled in several ways, once in each of its callers. */
+#if defined(__clang__) || defined(__GNUC__)
+#define ALWAYS_INLINE static inline __attribute__((always_inline))
+#else
+#define ALWAYS_INLINE static inline
+#endif
+#if defined(__clang__)
+#define NOINLINE __attribute__((noinline))
+#define SELDOM __attribute__((minsize))
+#elif defined(__GNUC__)
+#define NOINLINE __attribute__((noinline))
+#define SELDOM __attribute__((cold))
+#else
+#define NOINLINE
+#define SELDOM
+#endif
+
 #ifdef GPSTILES_FAULT_INJECT
 
 void *sys_malloc(size_t size);

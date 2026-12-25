@@ -55,6 +55,7 @@ void tilefile_explain_add(const struct tilefile_explain *delta)
     t->explain.intervals += delta->intervals;
     t->explain.edges += delta->edges;
     t->explain.wm_extracts += delta->wm_extracts;
+    t->explain.by_time += delta->by_time;
 }
 
 /* Adds to one of this thread's counters (nothing to add to when the thread has no context). */
@@ -114,6 +115,11 @@ void tilefile_explain_inc_edges(uint64_t n)
 void tilefile_explain_inc_wm_extracts(uint64_t n)
 {
     COUNT_EXPLAIN(wm_extracts, n);
+}
+
+void tilefile_explain_inc_by_time(void)
+{
+    COUNT_EXPLAIN(by_time, 1u);
 }
 
 struct tilefile_counts_tls {
@@ -325,8 +331,10 @@ void tilefile_stat_settle(const struct tilefile_stat_snap *snaps, uint32_t n)
 #else
     const clockid_t dates = CLOCK_REALTIME;
 #endif
-    for (int ms = 0; ms < 2500; ms++) { /* a date from the future (the clock was set back) must not hold us up */
-        struct timespec now;
+    struct timespec now, began;
+    if (clock_gettime(CLOCK_MONOTONIC, &began) != 0)
+        return;
+    do { /* a sleep may take much longer than it is asked to */
         if (clock_gettime(dates, &now) != 0)
             return;
         uint32_t i = 0u;
@@ -339,7 +347,7 @@ void tilefile_stat_settle(const struct tilefile_stat_snap *snaps, uint32_t n)
             return;
         const struct timespec one_ms = {.tv_sec = 0, .tv_nsec = 1000000};
         (void)nanosleep(&one_ms, NULL);
-    }
+    } while (clock_gettime(CLOCK_MONOTONIC, &now) == 0 && now.tv_sec - began.tv_sec < 4); /* a date from the future (the clock was set back) must not hold us up */
 }
 
 /* Closes fd, keeping errno, and returns status. */

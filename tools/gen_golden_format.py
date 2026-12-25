@@ -92,6 +92,60 @@ def with_time_index(gpt2: bytes, slot_buckets: list, step: int, t_max: int, bits
     return bytes(b)
 
 
+def for64_block(keys: list) -> bytes:
+    """FORMAT.md 4.2: up to 4,096 ascending keys."""
+    subs = []
+    for i in range(0, len(keys), 64):
+        k = keys[i : i + 64]
+        width = (k[-1] - k[0]).bit_length()
+        packed = sum((v - k[0]) << (width * j) for j, v in enumerate(k[1:]))
+        subs.append(struct.pack("<QB", k[0], width) + packed.to_bytes(((len(k) - 1) * width + 7) // 8, "little"))
+    offs, at = b"", 2 * len(subs)
+    for s in subs:
+        offs += struct.pack("<H", at)
+        at += len(s)
+    return offs + b"".join(subs)
+
+
+def points_by_time(lists: list, start: int, change=lambda tables: None):
+    """FORMAT.md 4.8.2: the section TORD, which begins at `start`, for the codes of each bucket, and its CRC-32. `change` may spoil
+    the tables before that is made."""
+    blocks = [codes[i : i + 4096] for codes in lists for i in range(0, len(codes), 4096)]
+    raw = [for64_block(b) for b in blocks]
+    tables = types.SimpleNamespace(first=[b[0] for b in blocks], offs=[start], crcs=[crc32(r) for r in raw], ends=[])
+    for r in raw:
+        tables.offs.append(tables.offs[-1] + len(r))
+    for codes in lists:
+        tables.ends.append(len(codes) + (tables.ends[-1] if tables.ends else 0))
+    change(tables)
+    n = len(blocks)
+    packed = struct.pack(f"<{n}Q{n + 1}Q{n}I{len(lists)}Q", *tables.first, *tables.offs, *tables.crcs, *tables.ends)
+    return b"".join(raw) + packed, crc32(packed)
+
+
+def with_sections(gpt2: bytes, *sections) -> bytes:
+    """FORMAT.md 4.8.1: the same file with sections: pairs of a name and what makes its bytes and CRC-32 from its place."""
+    pidx_count, = struct.unpack_from("<Q", gpt2, 288)
+    pidx_off, = struct.unpack_from("<Q", gpt2, 320)
+    wm_off, = struct.unpack_from("<Q", gpt2, 344)
+    out, records = gpt2[: pidx_off + 32 * pidx_count], b""
+    for name, make in sections:
+        out += bytes(-len(out) % 64)
+        data, crc = make(len(out))
+        records += struct.pack("<4sIQQ", name, crc, len(out), len(data))
+        out += data
+    b = bytearray(out)
+    if wm_off:
+        b += bytes(-len(b) % 64)
+        struct.pack_into("<Q", b, 344, len(b))
+        b += gpt2[wm_off:]
+    struct.pack_into("<I", b, 20, struct.unpack_from("<I", b, 20)[0] | 8)
+    struct.pack_into("<Q", b, 328, len(b))
+    b[408 : 408 + len(records)] = records
+    repair_gpt2_hdr_crc(b)
+    return bytes(b)
+
+
 def sidecar_pages(side: bytes) -> list:
     """(table 0..2, where ROOT has its CRC-32, where it begins, its size) of each page of a sidecar with one file."""
     root = struct.unpack_from("<Q", side, 64 + 24 + 8)[0]
@@ -726,8 +780,8 @@ def main() -> int:
         def bad(name, data, match):
             add(f"gpt2_local_base_{name}", f"gpt2_local_base_{name}.gpt2", "gpt2", "err", data, error_match=match)
 
-        b = bytearray(g2); struct.pack_into("<I", b, 20, 15); repair_gpt2_hdr_crc(b)
-        bad("unknown_flag_bit3", bytes(b), "unknown .gpt2 flag bits")
+        b = bytearray(g2); struct.pack_into("<I", b, 20, 16 + 7); repair_gpt2_hdr_crc(b)
+        bad("unknown_flag_bit4", bytes(b), "unknown .gpt2 flag bits")
         b = bytearray(g2); struct.pack_into("<I", b, 20, 5); b[380:404] = bytes(24); repair_gpt2_hdr_crc(b)
         bad("without_slot", bytes(b), "unknown .gpt2 flag combination: LOCAL_WM_BASE")
         b = bytearray(g2); struct.pack_into("<I", b, 20, 3); repair_gpt2_hdr_crc(b)
@@ -758,6 +812,126 @@ def main() -> int:
         g2b, slot_b, t_max = slot_file("local_base_end", 65529)  # moved one bucket later: 65530..65536, and a slot has 65536
         b = bytearray(g2b); struct.pack_into("<q", b, 396, struct.unpack_from("<q", b, 396)[0] + 60)
         bad("past_the_slot", with_time_index(bytes(b), [v + 1 for v in slot_b], 60, t_max + 60, bits=4, base=65528), "outside the epoch slot")
+
+        # ---- 6c. Sections, and the points once more in the order of their times (Step 47: 4 positive + 30 negative) ----
+        # 4,206 points in minutes 0..9: 4,100 in minute 4 (two blocks), 30 each in minutes 6 and 7, none in minutes 5 and 8.
+        minute = [4] * 4100 + [6] * 30 + [7] * 30 + [0, 1, 2, 3, 9, 9] + [3] * 40
+        bt_raw, bt_pts, bt_plain, bt_file = (tmp / f"by_time{e}" for e in (".bin", ".pts", ".gpt2", "_too.gpt2"))
+        bt_raw.write_bytes(b"".join(struct.pack("<ddq", 13.0 + (i * 37 % 4206) * 1e-5, 52.5 + (i * 91 % 61) * 1e-5, 1700000000 + m * 60 + i % 60 * (m > 0)) for i, m in enumerate(minute)))
+        subprocess.run([str(BIN), "import", "--raw", "24", "--strict", "-o", str(bt_pts), str(bt_raw)], check=True, stdout=subprocess.DEVNULL)
+
+        def by_time_file(out, *options):
+            subprocess.run([str(BIN), "build", *options, "-o", str(out), str(bt_pts)], check=True, stdout=subprocess.DEVNULL)
+            return out.read_bytes()
+
+        records = sorted(struct.iter_unpack("<Qq", bt_pts.read_bytes()[36:]))
+        lists = [[c for c, ts in records if (ts - 1700000000) // 60 == m] for m in range(10)]
+        assert [len(x) for x in lists] == [1, 1, 1, 41, 4100, 0, 30, 30, 0, 2]
+        plain = by_time_file(bt_plain, "--time-step", "60")
+
+        def tord(change=lambda tables: None, points=lists):
+            return b"TORD", lambda start: points_by_time(points, start, change)
+
+        # The builder's file must be byte for byte the one written here from the spec.
+        by_time = by_time_file(bt_file, "--time-step", "60", "--by-time")
+        if by_time != with_sections(plain, tord()):
+            raise SystemExit("gpstiles build --by-time and FORMAT.md 4.8 disagree")
+        add("gpt2_by_time_ok", "gpt2_by_time_ok.gpt2", "gpt2", "ok", by_time, format="gpt2", count=4206, pidx_count=0, sections=["TORD"], without_times=True)
+        # In a segment whose time index counts from inside its slot (flags = 15) the buckets are those of the time index.
+        segment = by_time_file(tmp / "by_time_seg.gpt2", "--grid", "1699940000:60", "--by-time")
+        assert struct.unpack_from("<I", segment, 20)[0] == 15
+        before = [[]] * (1000 - format_ref.local_time_base(1000, 1009)[1])
+        if segment != with_sections(by_time_file(tmp / "by_time_seg0.gpt2", "--grid", "1699940000:60"), tord(points=before + lists)):
+            raise SystemExit("gpstiles build --grid --by-time and FORMAT.md 4.8 disagree")
+        add("gpt2_by_time_segment_ok", "gpt2_by_time_segment_ok.gpt2", "gpt2", "ok", segment, format="gpt2", count=4206, pidx_count=0, sections=["TORD"])
+
+        def note(start):  # a section that no program knows
+            return b"written by a later version", 12345
+
+        add("gpt2_section_unknown_ok", "gpt2_section_unknown_ok.gpt2", "gpt2", "ok", with_sections(plain, (b"NOTE", note), tord()), format="gpt2", count=4206, sections=["NOTE", "TORD"])
+        add("gpt2_section_untimed_ok", "gpt2_section_untimed_ok.gpt2", "gpt2", "ok", with_sections(g2_65_bytes, (b"NOTE", note)), format="gpt2", count=65, sections=["NOTE"])
+
+        # The wrong ones have the ten points of gpt2_timed_wm: minutes 0 to 8, two points in minute 0. Where it can be done, a file
+        # breaks a single rule, so that a reader which forgets this rule takes the file.
+        few = [[c for c, b in zip(wm_codes, wm_buckets) if b == m] for m in range(9)]
+        assert [len(x) for x in few] == [2, 1, 1, 1, 1, 1, 1, 1, 1]
+        good = with_sections(g2_wm_bytes, tord(points=few))
+
+        def wrong(name, data, match):
+            b = bytearray(data)
+            repair_gpt2_hdr_crc(b)
+            add(f"gpt2_section_{name}", f"gpt2_section_{name}.gpt2", "gpt2", "err", bytes(b), error_match=match)
+
+        def patched(data, at, new):
+            return data[:at] + new + data[at + len(new) :]
+
+        record = good[408:432]
+        off, size = struct.unpack_from("<QQ", record, 8)
+        wrong("none", patched(g2_wm_bytes, 20, struct.pack("<I", 1 + 8)), "without a section")
+        wrong("not_marked", patched(good, 20, struct.pack("<I", 1)), "reserved")
+        wrong("bad_name", patched(good, 408, b"TORd"), "section name")
+        wrong("after_an_unused_one", patched(good, 408, bytes(24) + record), "section name")
+        both = with_sections(g2_wm_bytes, tord(points=few), (b"NOTE", note))
+        wrong("gap_in_the_list", patched(both, 432, bytes(24) + both[432:456]), "section name")
+        wrong("twice", with_sections(g2_wm_bytes, tord(points=few), tord(points=few)), "repeated section name")
+        wrong("unknown_twice", with_sections(g2_wm_bytes, (b"NOTE", note), (b"NOTE", note)), "repeated section name")
+        wrong("reserved", patched(good, 504, b"\x01"), "reserved")
+        gap = with_sections(g2_wm_bytes, (b"NOTE", lambda start: (bytes(64) + b"this", 1)))
+        wrong("not_right_behind", patched(gap, 416, struct.pack("<QQ", off + 64, 4)), "right behind")
+        wrong("empty", with_sections(g2_wm_bytes, (b"NOTE", lambda start: (b"", 0))), "right behind")
+        wrong("past_the_end", patched(good, 424, struct.pack("<Q", len(good) - off + 1)), "right behind")
+        # NOTE's end, counted in 64 bits, is one byte before its beginning: so MORE, and all behind it, seem to be right.
+        more = with_sections(g2_wm_bytes, (b"MORE", note))
+        wrong("wraps_around", patched(more, 408, struct.pack("<4sIQQ", b"NOTE", 0, off, 2**64 - 1) + more[408:432]), "right behind")
+        wrong("untimed", with_sections(g2_65_bytes, tord(points=few)), "without times")
+        wrong("bad_pad", patched(good, off - 1, b"\x01"), "padding")
+        wrong("bad_pad_behind", patched(good, off + size, b"\x01"), "padding")
+        untimed = with_sections(g2_65_bytes, (b"NOTE", note))
+        wrong("bad_pad_untimed", patched(untimed, struct.unpack_from("<Q", untimed, 416)[0] - 1, b"\x01"), "padding")
+
+        def wrong_order(name, change, match, **more):
+            add(f"gpt2_by_time_{name}", f"gpt2_by_time_{name}.gpt2", "gpt2", "err", with_sections(g2_wm_bytes, tord(change, few)), error_match=match, **more)
+
+        def swap(values, i, k):
+            values[i], values[k] = values[k], values[i]
+
+        def set_to(values, i, by):
+            values[i] += by
+
+        add("gpt2_by_time_no_room_for_buckets", "gpt2_by_time_no_room_for_buckets.gpt2", "gpt2", "err", with_sections(g2_wm_bytes, (b"TORD", lambda start: (bytes(71), 0))), error_match="no room for the buckets")
+        tables = struct.pack("<9Q", *(sum(len(x) for x in few[: m + 1]) for m in range(9)))
+        add("gpt2_by_time_no_room_for_directory", "gpt2_by_time_no_room_for_directory.gpt2", "gpt2", "err", with_sections(g2_wm_bytes, (b"TORD", lambda start: (bytes(8) + tables, crc32(bytes(8) + tables)))), error_match="no room for the directory")
+        wrong_order("ends_descend", lambda t: set_to(t.ends, 5, -2), "numbers of points", without_times=True)
+        add("gpt2_by_time_a_point_less", "gpt2_by_time_a_point_less.gpt2", "gpt2", "err", with_sections(g2_wm_bytes, tord(points=[*few[:8], []])), error_match="numbers of points", without_times=True)
+        wrong("bad_tables", patched(good, 412, struct.pack("<I", struct.unpack_from("<I", good, 412)[0] ^ 1)), "directory CRC-32")
+
+        def with_gap(before, behind):  # unused bytes before the first superblock or behind the last one, and every table right
+            def make(start):
+                data, crc = points_by_time(few, start + before)
+                tables = 9 * 20 + 8 + 9 * 8
+                return bytes(before) + data[:-tables] + bytes(behind) + data[-tables:], crc
+            return b"TORD", make
+
+        add("gpt2_by_time_gap_before_the_blocks", "gpt2_by_time_gap_before_the_blocks.gpt2", "gpt2", "err", with_sections(g2_wm_bytes, with_gap(1, 0)), error_match="places of the superblocks")
+        add("gpt2_by_time_gap_behind_the_blocks", "gpt2_by_time_gap_behind_the_blocks.gpt2", "gpt2", "err", with_sections(g2_wm_bytes, with_gap(0, 1)), error_match="places of the superblocks")
+
+        # Minute 3 has a superblock of 41 points: 11 to 331 bytes. The next one, of 4,096 points, takes or gives the rest.
+        def third(size):
+            return tord(lambda t: t.offs.__setitem__(4, t.offs[3] + size))
+
+        for name, size in (("short", 10), ("long", 332)):
+            add(f"gpt2_by_time_block_too_{name}", f"gpt2_by_time_block_too_{name}.gpt2", "gpt2", "err", with_sections(plain, third(size)), error_match="superblock 3")
+        wrong_order("bad_block_crc", lambda t: set_to(t.crcs, 5, 1), "superblock 5 CRC-32")
+        wrong_order("bad_first_key", lambda t: set_to(t.first, 5, -1), "superblock 5 first_key")
+        other = [*few[:6], few[7], few[6], few[8]]
+        add("gpt2_by_time_other_points", "gpt2_by_time_other_points.gpt2", "gpt2", "err", with_sections(g2_wm_bytes, tord(points=other)), error_match="not the points of each bucket")
+
+        # The first point of minute 6 is counted for the empty minute 5: the same codes one after the other, and other hours.
+        moved = [*lists[:5], lists[6][:1], lists[6][1:], *lists[7:]]
+        add("gpt2_by_time_other_hour", "gpt2_by_time_other_hour.gpt2", "gpt2", "err", with_sections(plain, tord(points=moved)), error_match="numbers of points")
+
+        first_last = [*lists[:4], lists[4][4:] + lists[4][:4], *lists[5:]]  # minute 4: its first four points in the second block
+        add("gpt2_by_time_blocks_descend", "gpt2_by_time_blocks_descend.gpt2", "gpt2", "err", with_sections(plain, tord(points=first_last)), error_match="not the points of each bucket", without_times=True)
 
         # ---- 7. Binary .gpsm manifests (steps 38 and 41) ----
         def repair_man_crcs(buf: bytearray, repair_entries: bool = True) -> bytes:

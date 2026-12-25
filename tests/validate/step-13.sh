@@ -68,6 +68,8 @@ PY
 
 [ -f "$PORTO_DATA" ] || exit 0
 bench=$ROOT/build/validate/step-13-bench.txt
+# This times the drawing, not the disk: the files compared above (38 GB) can have pushed this one out of memory.
+cat "$PORTO_GPT" > /dev/null || fail "can't read Porto's file"
 build/gpstiles bench "$PORTO_GPT" > "$bench" || fail "bench failed"
 [ "$(awk '$1 ~ /^[0-9]+$/' "$bench" | wc -l | tr -d ' ')" = 25 ] || fail "bench printed $(wc -l < "$bench") lines, not a row a zoom"
 worst=$(awk '$1 ~ /^[0-9]+$/ && $1 <= 13 { if ($5 > w) w = $5 } END { print w }' "$bench")

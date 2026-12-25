@@ -3303,7 +3303,6 @@ static void wm_extract_many_matches_the_points(void)
     CHECK(merged > 100u && empty > 100u && over_chunks > 20u && half > 1000000u); /* or the test shows nothing */
 }
 
-/* More points than WM_EXTRACT_LIMIT at once are refused, and that many are not. */
 static void wm_window_up_to_the_last_bucket_has_one_border(void)
 {
     enum { N = 130000, BITS = 16 };
@@ -3348,9 +3347,10 @@ static void wm_window_up_to_the_last_bucket_has_one_border(void)
     free(sec);
 }
 
+/* More points than WM_EXTRACT_MOST at once are refused, and that many are not. */
 static void wm_extract_many_has_a_limit(void)
 {
-    enum { N = WM_EXTRACT_LIMIT + 1 };
+    enum { N = WM_EXTRACT_MOST + 1 };
     uint16_t *b = malloc(N * sizeof *b), *got = malloc(N * sizeof *got);
     CHECK(b != NULL && got != NULL);
     for (size_t i = 0u; b != NULL && i < N; i++)
@@ -4235,6 +4235,22 @@ static void wm_read_batch_spans_carry_hit_fence_generation_and_corrupt(void)
     blkcache_free(cache);
 }
 
+/* Intel's and AMD's first processors with 64 bits can't count bits by themselves: the same questions once more in the way that they are asked there.
+ * (Elsewhere there is only one way.) */
+static void the_index_is_right_without_the_instruction_that_counts_bits(void)
+{
+    const int asks = wm_has_hw_popcnt();
+    wm_set_sw_popcnt_for_test(1);
+    if (wm_has_hw_popcnt() != asks) {
+        wm_roundtrip_boundaries_and_random_queries_match_linear_scan();
+        cached_gpt2_wm_parity_explain_corrupt_and_1mib_stress();
+        wm_batch_total_and_partition_edge_cases_match_oracle();
+        wm_histogram_window_matches_brute_force_and_refuses_points_outside();
+        wm_extract_many_matches_the_points();
+    }
+    wm_set_sw_popcnt_for_test(0);
+}
+
 const struct check_case wm_cases[] = {
     {"wm_popcount_dispatch_matches_scalar_swar",
      "broken x86-64 popcnt dispatch, wrong SWAR bitmask, untested software fallback, unsafe error sanitization, or a data race when threads first ask which popcount the CPU has (step 24)",
@@ -4299,5 +4315,8 @@ const struct check_case wm_cases[] = {
     {"wm_read_batch_spans_carry_hit_fence_generation_and_corrupt",
      "ReadBatch rb_push/rb_copy_buf overflow or overlap bug, scalar fallback skipping multi-span ReadBatch, broken 9th-run or byte-cap carry across WM_IO_MAX, wrong hit-fence handling, stale cache epoch after rotation, or mid-batch CRC/prefix1 corruption failing to halt remaining demand reads (step 35)",
      wm_read_batch_spans_carry_hit_fence_generation_and_corrupt},
+    {"the_index_is_right_without_the_instruction_that_counts_bits",
+     "wrong numbers on processors without POPCNT, the first ones with 64 bits, which no machine that runs these tests is (step 47)",
+     the_index_is_right_without_the_instruction_that_counts_bits},
 };
 const size_t wm_cases_count = sizeof wm_cases / sizeof wm_cases[0];

@@ -1136,12 +1136,16 @@ static int cmd_build(int argc, char **argv)
     enum build_format format = BUILD_FORMAT_V1;
     int format_explicit = 0;
     uint32_t time_step = 0u;
-    int has_grid = 0, has_slot = 0;
+    int has_grid = 0, has_slot = 0, by_time = 0;
     int64_t grid_anchor = 0, want_slot = 0;
     uint32_t grid_step = 0u;
     int i = 1;
     for (; i < argc && argv[i][0] == '-'; i++) {
         const char *option = argv[i];
+        if (strcmp(option, "--by-time") == 0) {
+            by_time = 1;
+            continue;
+        }
         if (i + 1 >= argc)
             return build_error("argument", option, NULL);
         const char *value = argv[++i];
@@ -1196,9 +1200,9 @@ static int cmd_build(int argc, char **argv)
         fputs("gpstiles build: --grid cannot be combined with --time-step\n", stderr);
         return 2;
     }
-    if (has_grid) {
+    if (has_grid || by_time) {
         if (format_explicit && format != BUILD_FORMAT_V2) {
-            fputs("gpstiles build: --grid requires v2 .gpt2 format\n", stderr);
+            fprintf(stderr, "gpstiles build: %s requires v2 .gpt2 format\n", has_grid ? "--grid" : "--by-time");
             return 2;
         }
         format = BUILD_FORMAT_V2;
@@ -1288,8 +1292,8 @@ static int cmd_build(int argc, char **argv)
             goto done;
         }
     }
-    if ((time_step != 0u || has_grid) && !build_is_timed(b)) {
-        fputs("gpstiles build: --time-step / --grid requires timed .pts input from import --time-col\n", stderr);
+    if ((time_step != 0u || has_grid || by_time) && !build_is_timed(b)) {
+        fputs("gpstiles build: --time-step / --grid / --by-time requires timed .pts input from import --time-col\n", stderr);
         status = 2;
         goto done;
     }
@@ -1307,6 +1311,7 @@ static int cmd_build(int argc, char **argv)
         .grid_anchor = grid_anchor,
         .has_slot = has_slot,
         .want_slot = want_slot,
+        .by_time = by_time,
     };
     enum build_status result = build_finish_opts(b, tmp.fp, &fopts, &header, &runs_used);
     status = result == BUILD_OK ? 0 : build_failed(result, errno, NULL, out_path, tmp_folder, min_step);
@@ -1439,6 +1444,8 @@ static int cmd_info(int argc, char **argv)
             printf("grid_anchor=%" PRId64 "\nslot_index=%" PRId64 "\nt_data_min=%" PRId64 "\n", es.grid_anchor,
                    es.slot_index, es.t_data_min);
         }
+        if (gpt2_time_order_bytes(tf.v2) != 0u)
+            printf("by_time_bytes=%" PRIu64 "\n", gpt2_time_order_bytes(tf.v2));
     }
     tilefile_close(&tf);
     return 0;
@@ -1450,6 +1457,23 @@ static void print_rollup(uint32_t segments, int removed)
     if (segments > 0u)
         printf(" rollup_segments=%" PRIu32, segments);
     puts(removed ? " rollup=removed" : "");
+}
+
+static const char *verify_word(enum verify_status st)
+{
+    switch (st) {
+    case VERIFY_UNFINISHED:
+        return "unfinished";
+    case VERIFY_IO_ERROR:
+    case VERIFY_NOT_REGULAR:
+        return "I/O error";
+    case VERIFY_NO_MEMORY:
+        return "out of memory";
+    case VERIFY_UNKNOWN:
+        return "can't be checked";
+    default:
+        return "corrupt";
+    }
 }
 
 /* gpstiles verify FILE: full streaming integrity check (DESIGN §12.9, step 29/38). */
@@ -1471,11 +1495,7 @@ static int cmd_verify(int argc, char **argv)
             return 0;
         }
         char detail[256];
-        snprintf(detail, sizeof detail, "%s (%s): %s",
-                 mst == VERIFY_IO_ERROR || mst == VERIFY_NOT_REGULAR ? "I/O error"
-                 : mst == VERIFY_NO_MEMORY                           ? "out of memory"
-                                                                     : "corrupt",
-                 mr.section[0] != '\0' ? mr.section : "manifest", mr.message);
+        snprintf(detail, sizeof detail, "%s (%s): %s", verify_word(mst), mr.section[0] != '\0' ? mr.section : "manifest", mr.message);
         return file_error("verify", argv[1], detail);
     }
     struct verify_result r;
@@ -1486,9 +1506,11 @@ static int cmd_verify(int argc, char **argv)
                    r.count, r.file_size, r.legacy_1pct ? " view=legacy-1pct" : "");
         } else if (r.has_time) {
             printf("ok format=2 points=%" PRIu64 " bytes=%" PRIu64 " superblocks=%" PRIu64 " pyramid_tiles=%" PRIu64
-                   " time=yes wm_bits=%" PRIu32 " wm_chunks=%" PRIu64 " fp=%016" PRIx64 "%016" PRIx64
-                   " checksums=verified\n",
-                   r.count, r.file_size, r.superblocks, r.pyramid_tiles, r.wm_bits, r.wm_chunks, r.fp1, r.fp2);
+                   " time=yes wm_bits=%" PRIu32 " wm_chunks=%" PRIu64,
+                   r.count, r.file_size, r.superblocks, r.pyramid_tiles, r.wm_bits, r.wm_chunks);
+            if (r.time_blocks != 0u)
+                printf(" by_time_superblocks=%" PRIu64, r.time_blocks);
+            printf(" fp=%016" PRIx64 "%016" PRIx64 " checksums=verified\n", r.fp1, r.fp2);
         } else {
             printf("ok format=2 points=%" PRIu64 " bytes=%" PRIu64 " superblocks=%" PRIu64 " pyramid_tiles=%" PRIu64
                    " time=no fp=%016" PRIx64 "%016" PRIx64 " checksums=verified\n",
@@ -1497,14 +1519,10 @@ static int cmd_verify(int argc, char **argv)
         return 0;
     }
     char detail[256];
-    if (st == VERIFY_UNFINISHED)
-        snprintf(detail, sizeof detail, "unfinished: %s", r.message);
-    else if (st == VERIFY_IO_ERROR || st == VERIFY_NOT_REGULAR)
-        snprintf(detail, sizeof detail, "I/O error: %s", r.message);
-    else if (st == VERIFY_NO_MEMORY)
-        snprintf(detail, sizeof detail, "out of memory: %s", r.message);
-    else
+    if (st == VERIFY_CORRUPT)
         snprintf(detail, sizeof detail, "corrupt (%s): %s", r.section[0] != '\0' ? r.section : "file", r.message);
+    else
+        snprintf(detail, sizeof detail, "%s: %s", verify_word(st), r.message);
     return file_error("verify", argv[1], detail);
 }
 
@@ -1529,8 +1547,11 @@ static int parse_tile(const char *command, char **text, unsigned *zoom, uint32_t
 static void print_explain(const struct tilefile_explain *ex)
 {
     printf("explain: chunk_reads=%" PRIu64 " cache_hits=%" PRIu64 " bytes_crc=%" PRIu64 " ranks=%" PRIu64
-           " K=%" PRIu64 " edges=%" PRIu64 " wm_extracts=%" PRIu64 "\n",
+           " K=%" PRIu64 " edges=%" PRIu64 " wm_extracts=%" PRIu64,
            ex->chunk_reads, ex->cache_hits, ex->bytes_crc, ex->ranks, ex->intervals, ex->edges, ex->wm_extracts);
+    if (ex->by_time != 0u)
+        printf(" by_time=%" PRIu64, ex->by_time);
+    puts("");
 }
 
 static int parse_cache_mib(const char *command, const char *value, unsigned *out)
@@ -2136,6 +2157,10 @@ static int cmd_merge(int argc, char **argv)
             rollup = 1;
             continue;
         }
+        if (strcmp(option, "--by-time") == 0) {
+            opts.by_time = 1;
+            continue;
+        }
         if (i + 1 >= argc)
             return bad_argument("merge", "argument", option, NULL);
         const char *value = argv[++i];
@@ -2173,8 +2198,8 @@ static int cmd_merge(int argc, char **argv)
     char err[192];
     err[0] = '\0';
     if (rollup) {
-        if (input_n != 1 || !is_gpsm_path(inputs[0]) || compact || opts.has_grid || out_path != NULL)
-            return bad_argument("merge", "--rollup", inputs[0], "want one MANIFEST.gpsm, and no --compact, --grid or -o");
+        if (input_n != 1 || !is_gpsm_path(inputs[0]) || compact || opts.has_grid || opts.by_time || out_path != NULL)
+            return bad_argument("merge", "--rollup", inputs[0], "want one MANIFEST.gpsm, and no --compact, --grid, --by-time or -o");
         struct manifest_commit_info info;
         if (manifest_cmd_rollup(inputs[0], &opts, &info, err, sizeof err) != 0)
             return file_error("merge", inputs[0], err[0] != '\0' ? err : "rollup failed");

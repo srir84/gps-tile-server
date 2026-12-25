@@ -19,6 +19,9 @@
 #define GPT2_FLAG_WM_TIME 1u            /* header flags bit 0: Wavelet Matrix time index present */
 #define GPT2_FLAG_EPOCH_SLOT 2u         /* header flags bit 1: aligned 2^16-bucket epoch slot (requires bit 0) */
 #define GPT2_FLAG_LOCAL_WM_BASE 4u      /* header flags bit 2: the time index counts from inside the slot (requires bit 1) */
+#define GPT2_FLAG_SECTIONS 8u           /* header flags bit 3: there are sections, named in bytes 408..503 */
+#define GPT2_SECTIONS 4u                /* so many at most */
+#define GPT2_TIME_ORDER "TORD"          /* the section with the points once more, in the order of their times (requires bit 0) */
 #define GPT2_DEFAULT_PYR_THRESH 131072u /* 32 * 4096 points */
 #define GPT2_MIN_PYR_THRESH 4096u       /* >= 4096 rejects empty-sibling pidx entries against first_keys[] */
 #define GPT2_MAX_PYR_THRESH 131072u     /* caps sparse tile scans to at most 33 superblocks */
@@ -88,6 +91,10 @@ int gpt2_slot_wm_params(int64_t anchor, uint32_t step, int64_t slot, int64_t t_m
 /* Tags an active timed writer to emit GPT2_FLAG_EPOCH_SLOT metadata in header bytes 380..403 (and GPT2_FLAG_LOCAL_WM_BASE
  * if its time index doesn't start with the slot). */
 void gpt2_writer_set_epoch_slot(struct gpt2_writer *w, int64_t grid_anchor, int64_t slot_index, int64_t t_data_min);
+
+/* Has the writer put the points into the file once more, in the order of their times. Before the first push. Changes nothing
+ * for a writer without times. Returns BUILD_OK or BUILD_NO_MEMORY. */
+enum build_status gpt2_writer_set_time_order(struct gpt2_writer *w);
 
 /* Pushes one sorted Z-order code (must be nondecreasing). Buffers 4,096 codes per FOR-64 superblock. */
 enum build_status gpt2_writer_push(struct gpt2_writer *w, uint64_t code);
@@ -182,6 +189,34 @@ int gpt2_scan(struct gpt2_cursor *c, uint64_t first, uint64_t end,
 /* Reads, CRC-verifies, and decodes all n <= FOR64_SUPER sorted keys of superblock `blk_idx` into
  * `keys_out` (sets *n_out = n). Returns 0 on success or -1 on error (see gpt2_cursor_error). */
 int gpt2_read_block_keys(struct gpt2_cursor *c, uint64_t blk_idx, uint64_t keys_out[FOR64_SUPER], size_t *n_out);
+
+/* ---- The points in the order of their times: a file can have them once more, for questions about short windows ---- */
+
+/* Bytes of the file they take; 0 if it doesn't have them. */
+uint64_t gpt2_time_order_bytes(const struct gpt2_file *g);
+
+/* Frees what the file keeps in memory for them, for somebody who won't ask short windows. gpt2_time_order_bytes still tells of them. */
+void gpt2_drop_time_order(struct gpt2_file *g);
+
+/* 1 and the name of a section that this program doesn't know, or 0: whoever makes a new file of this one would lose it. */
+int gpt2_unknown_section(const struct gpt2_file *g, char name[5]);
+
+/* A box of positions: its sides' bits lie as in a code, x in the even ones and y in the odd ones. */
+struct gpt2_box {
+    uint64_t x0, x1, y0, y1;
+};
+
+/* The cursor is going to look for the edges of this box by place, so it knows which blocks it will read (ahead.h). */
+void gpt2_expect_box(struct gpt2_cursor *c, const struct gpt2_box *box);
+
+/* 1 if the points of the buckets lo..hi in the box are counted faster in the order of times than by place. Reads nothing. */
+int gpt2_time_order_faster(const struct gpt2_file *g, uint32_t lo, uint32_t hi, const struct gpt2_box *box);
+
+/* Counts them in the order of times. Returns 0 or -1 (see gpt2_cursor_error). */
+int gpt2_time_order_count(struct gpt2_cursor *c, uint32_t lo, uint32_t hi, const struct gpt2_box *box, uint64_t *count_out);
+
+/* For tests: 1 answers every question with a time by place, 2 in the order of times, 0 (usual) the faster way. */
+void gpt2_set_way_for_test(int way);
 
 /* Encodes an unsigned 64-bit integer as canonical LEB128 (1..10 bytes). Shared by pyramid blobs
  * and GPSCNT1 .counts tiles (step 33). */

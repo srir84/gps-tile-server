@@ -1,0 +1,166 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="588" viewBox="0 0 1200 588" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <!-- Made by tools/gen_race_chart.py from bench/results/step47/race_*.json -->
+  <rect width="1200" height="588" rx="14" fill="#ffffff"/>
+  <text x="28" y="36" font-size="19" font-weight="700" fill="#111827">How many points are in this box, in this hour or on this day?</text>
+  <text x="28" y="56" font-size="12.5" fill="#4b5563">600 questions a dataset that neither side was tuned with, over HTTP, 4 GiB of memory, 4 processors. The dot: half of the answers took less. The end of the line: 95 of 100 did.</text>
+  <circle cx="34" cy="78" r="5" fill="#4f46e5"/>
+  <text x="46" y="82" font-size="12" font-weight="600" fill="#374151">ClickHouse: for each kind of question the best of its tables</text>
+  <circle cx="461" cy="78" r="4" fill="#9ca3af"/>
+  <text x="473" y="82" font-size="12" font-weight="600" fill="#374151">gpstiles, points by place only</text>
+  <circle cx="697" cy="78" r="5" fill="#0d9488"/>
+  <text x="709" y="82" font-size="12" font-weight="600" fill="#374151">gpstiles build --by-time: the slower of two runs</text>
+  <rect x="20" y="96" width="572" height="476" rx="10" fill="#f9fafb" stroke="#e5e7eb" stroke-width="1.5"/>
+  <text x="36" y="121" font-size="14.5" font-weight="700" fill="#111827">New York's taxis, 668 million points</text>
+  <text x="576" y="121" font-size="11" fill="#4b5563" text-anchor="end">times as fast, half / 95 %</text>
+  <line x1="136.0" y1="134" x2="136.0" y2="542" stroke="#e5e7eb" stroke-width="1"/>
+  <text x="136.0" y="559" font-size="10.5" fill="#6b7280" text-anchor="middle">0.1 ms</text>
+  <line x1="238.4" y1="134" x2="238.4" y2="542" stroke="#e5e7eb" stroke-width="1"/>
+  <text x="238.4" y="559" font-size="10.5" fill="#6b7280" text-anchor="middle">1 ms</text>
+  <line x1="340.8" y1="134" x2="340.8" y2="542" stroke="#e5e7eb" stroke-width="1"/>
+  <text x="340.8" y="559" font-size="10.5" fill="#6b7280" text-anchor="middle">10 ms</text>
+  <line x1="443.2" y1="134" x2="443.2" y2="542" stroke="#e5e7eb" stroke-width="1"/>
+  <text x="443.2" y="559" font-size="10.5" fill="#6b7280" text-anchor="middle">100 ms</text>
+  <text x="124" y="165" font-size="12" font-weight="600" fill="#374151" text-anchor="end">wide · 1 day</text>
+  <line x1="312.2" y1="146" x2="325.1" y2="146" stroke="#4f46e5" stroke-width="2" stroke-linecap="round"/>
+  <line x1="325.1" y1="142" x2="325.1" y2="150" stroke="#4f46e5" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="312.2" cy="146" r="5" fill="#4f46e5" stroke="#f9fafb" stroke-width="2" paint-order="stroke"/>
+  <line x1="328.5" y1="161" x2="366.3" y2="161" stroke="#9ca3af" stroke-width="2" stroke-linecap="round"/>
+  <line x1="366.3" y1="157" x2="366.3" y2="165" stroke="#9ca3af" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="328.5" cy="161" r="4" fill="#9ca3af" stroke="#f9fafb" stroke-width="2" paint-order="stroke"/>
+  <line x1="279.0" y1="176" x2="308.1" y2="176" stroke="#0d9488" stroke-width="2" stroke-linecap="round"/>
+  <line x1="308.1" y1="172" x2="308.1" y2="180" stroke="#0d9488" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="279.0" cy="176" r="5" fill="#0d9488" stroke="#f9fafb" stroke-width="2" paint-order="stroke"/>
+  <text x="576" y="165" font-size="12.5" font-weight="700" fill="#111827" text-anchor="end">2.1 / 1.5</text>
+  <text x="124" y="229" font-size="12" font-weight="600" fill="#374151" text-anchor="end">wide · 1 hour</text>
+  <line x1="275.8" y1="210" x2="284.0" y2="210" stroke="#4f46e5" stroke-width="2" stroke-linecap="round"/>
+  <line x1="284.0" y1="206" x2="284.0" y2="214" stroke="#4f46e5" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="275.8" cy="210" r="5" fill="#4f46e5" stroke="#f9fafb" stroke-width="2" paint-order="stroke"/>
+  <line x1="332.1" y1="225" x2="377.3" y2="225" stroke="#9ca3af" stroke-width="2" stroke-linecap="round"/>
+  <line x1="377.3" y1="221" x2="377.3" y2="229" stroke="#9ca3af" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="332.1" cy="225" r="4" fill="#9ca3af" stroke="#f9fafb" stroke-width="2" paint-order="stroke"/>
+  <line x1="197.4" y1="240" x2="212.6" y2="240" stroke="#0d9488" stroke-width="2" stroke-linecap="round"/>
+  <line x1="212.6" y1="236" x2="212.6" y2="244" stroke="#0d9488" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="197.4" cy="240" r="5" fill="#0d9488" stroke="#f9fafb" stroke-width="2" paint-order="stroke"/>
+  <text x="576" y="229" font-size="12.5" font-weight="700" fill="#111827" text-anchor="end">5.8 / 5.0</text>
+  <text x="124" y="293" font-size="12" font-weight="600" fill="#374151" text-anchor="end">city · 1 day</text>
+  <line x1="312.3" y1="274" x2="322.3" y2="274" stroke="#4f46e5" stroke-width="2" stroke-linecap="round"/>
+  <line x1="322.3" y1="270" x2="322.3" y2="278" stroke="#4f46e5" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="312.3" cy="274" r="5" fill="#4f46e5" stroke="#f9fafb" stroke-width="2" paint-order="stroke"/>
+  <line x1="374.8" y1="289" x2="394.7" y2="289" stroke="#9ca3af" stroke-width="2" stroke-linecap="round"/>
+  <line x1="394.7" y1="285" x2="394.7" y2="293" stroke="#9ca3af" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="374.8" cy="289" r="4" fill="#9ca3af" stroke="#f9fafb" stroke-width="2" paint-order="stroke"/>
+  <line x1="303.9" y1="304" x2="314.4" y2="304" stroke="#0d9488" stroke-width="2" stroke-linecap="round"/>
+  <line x1="314.4" y1="300" x2="314.4" y2="308" stroke="#0d9488" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="303.9" cy="304" r="5" fill="#0d9488" stroke="#f9fafb" stroke-width="2" paint-order="stroke"/>
+  <text x="576" y="293" font-size="12.5" font-weight="700" fill="#111827" text-anchor="end">1.2 / 1.2</text>
+  <text x="124" y="357" font-size="12" font-weight="600" fill="#374151" text-anchor="end">city · 1 hour</text>
+  <line x1="276.3" y1="338" x2="285.7" y2="338" stroke="#4f46e5" stroke-width="2" stroke-linecap="round"/>
+  <line x1="285.7" y1="334" x2="285.7" y2="342" stroke="#4f46e5" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="276.3" cy="338" r="5" fill="#4f46e5" stroke="#f9fafb" stroke-width="2" paint-order="stroke"/>
+  <line x1="371.7" y1="353" x2="394.3" y2="353" stroke="#9ca3af" stroke-width="2" stroke-linecap="round"/>
+  <line x1="394.3" y1="349" x2="394.3" y2="357" stroke="#9ca3af" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="371.7" cy="353" r="4" fill="#9ca3af" stroke="#f9fafb" stroke-width="2" paint-order="stroke"/>
+  <line x1="206.2" y1="368" x2="221.7" y2="368" stroke="#0d9488" stroke-width="2" stroke-linecap="round"/>
+  <line x1="221.7" y1="364" x2="221.7" y2="372" stroke="#0d9488" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="206.2" cy="368" r="5" fill="#0d9488" stroke="#f9fafb" stroke-width="2" paint-order="stroke"/>
+  <text x="576" y="357" font-size="12.5" font-weight="700" fill="#111827" text-anchor="end">4.8 / 4.2</text>
+  <text x="124" y="421" font-size="12" font-weight="600" fill="#374151" text-anchor="end">local · 1 day</text>
+  <line x1="310.3" y1="402" x2="318.7" y2="402" stroke="#4f46e5" stroke-width="2" stroke-linecap="round"/>
+  <line x1="318.7" y1="398" x2="318.7" y2="406" stroke="#4f46e5" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="310.3" cy="402" r="5" fill="#4f46e5" stroke="#f9fafb" stroke-width="2" paint-order="stroke"/>
+  <line x1="345.5" y1="417" x2="372.5" y2="417" stroke="#9ca3af" stroke-width="2" stroke-linecap="round"/>
+  <line x1="372.5" y1="413" x2="372.5" y2="421" stroke="#9ca3af" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="345.5" cy="417" r="4" fill="#9ca3af" stroke="#f9fafb" stroke-width="2" paint-order="stroke"/>
+  <line x1="271.7" y1="432" x2="297.0" y2="432" stroke="#0d9488" stroke-width="2" stroke-linecap="round"/>
+  <line x1="297.0" y1="428" x2="297.0" y2="436" stroke="#0d9488" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="271.7" cy="432" r="5" fill="#0d9488" stroke="#f9fafb" stroke-width="2" paint-order="stroke"/>
+  <text x="576" y="421" font-size="12.5" font-weight="700" fill="#111827" text-anchor="end">2.4 / 1.6</text>
+  <text x="124" y="485" font-size="12" font-weight="600" fill="#374151" text-anchor="end">local · 1 hour</text>
+  <line x1="272.5" y1="466" x2="281.2" y2="466" stroke="#4f46e5" stroke-width="2" stroke-linecap="round"/>
+  <line x1="281.2" y1="462" x2="281.2" y2="470" stroke="#4f46e5" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="272.5" cy="466" r="5" fill="#4f46e5" stroke="#f9fafb" stroke-width="2" paint-order="stroke"/>
+  <line x1="346.2" y1="481" x2="373.4" y2="481" stroke="#9ca3af" stroke-width="2" stroke-linecap="round"/>
+  <line x1="373.4" y1="477" x2="373.4" y2="485" stroke="#9ca3af" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="346.2" cy="481" r="4" fill="#9ca3af" stroke="#f9fafb" stroke-width="2" paint-order="stroke"/>
+  <line x1="192.4" y1="496" x2="212.9" y2="496" stroke="#0d9488" stroke-width="2" stroke-linecap="round"/>
+  <line x1="212.9" y1="492" x2="212.9" y2="500" stroke="#0d9488" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="192.4" cy="496" r="5" fill="#0d9488" stroke="#f9fafb" stroke-width="2" paint-order="stroke"/>
+  <text x="576" y="485" font-size="12.5" font-weight="700" fill="#111827" text-anchor="end">6.0 / 4.6</text>
+  <rect x="608" y="96" width="572" height="476" rx="10" fill="#f9fafb" stroke="#e5e7eb" stroke-width="1.5"/>
+  <text x="624" y="121" font-size="14.5" font-weight="700" fill="#111827">Ships off the US, 1.2 billion points</text>
+  <text x="1164" y="121" font-size="11" fill="#4b5563" text-anchor="end">times as fast, half / 95 %</text>
+  <line x1="724.0" y1="134" x2="724.0" y2="542" stroke="#e5e7eb" stroke-width="1"/>
+  <text x="724.0" y="559" font-size="10.5" fill="#6b7280" text-anchor="middle">0.1 ms</text>
+  <line x1="826.4" y1="134" x2="826.4" y2="542" stroke="#e5e7eb" stroke-width="1"/>
+  <text x="826.4" y="559" font-size="10.5" fill="#6b7280" text-anchor="middle">1 ms</text>
+  <line x1="928.8" y1="134" x2="928.8" y2="542" stroke="#e5e7eb" stroke-width="1"/>
+  <text x="928.8" y="559" font-size="10.5" fill="#6b7280" text-anchor="middle">10 ms</text>
+  <line x1="1031.2" y1="134" x2="1031.2" y2="542" stroke="#e5e7eb" stroke-width="1"/>
+  <text x="1031.2" y="559" font-size="10.5" fill="#6b7280" text-anchor="middle">100 ms</text>
+  <text x="712" y="165" font-size="12" font-weight="600" fill="#374151" text-anchor="end">wide · 1 day</text>
+  <line x1="942.0" y1="146" x2="983.5" y2="146" stroke="#4f46e5" stroke-width="2" stroke-linecap="round"/>
+  <line x1="983.5" y1="142" x2="983.5" y2="150" stroke="#4f46e5" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="942.0" cy="146" r="5" fill="#4f46e5" stroke="#f9fafb" stroke-width="2" paint-order="stroke"/>
+  <line x1="913.7" y1="161" x2="942.4" y2="161" stroke="#9ca3af" stroke-width="2" stroke-linecap="round"/>
+  <line x1="942.4" y1="157" x2="942.4" y2="165" stroke="#9ca3af" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="913.7" cy="161" r="4" fill="#9ca3af" stroke="#f9fafb" stroke-width="2" paint-order="stroke"/>
+  <line x1="919.0" y1="176" x2="949.9" y2="176" stroke="#0d9488" stroke-width="2" stroke-linecap="round"/>
+  <line x1="949.9" y1="172" x2="949.9" y2="180" stroke="#0d9488" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="919.0" cy="176" r="5" fill="#0d9488" stroke="#f9fafb" stroke-width="2" paint-order="stroke"/>
+  <text x="1164" y="165" font-size="12.5" font-weight="700" fill="#111827" text-anchor="end">1.7 / 2.1</text>
+  <text x="712" y="229" font-size="12" font-weight="600" fill="#374151" text-anchor="end">wide · 1 hour</text>
+  <line x1="888.9" y1="210" x2="899.3" y2="210" stroke="#4f46e5" stroke-width="2" stroke-linecap="round"/>
+  <line x1="899.3" y1="206" x2="899.3" y2="214" stroke="#4f46e5" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="888.9" cy="210" r="5" fill="#4f46e5" stroke="#f9fafb" stroke-width="2" paint-order="stroke"/>
+  <line x1="917.1" y1="225" x2="943.6" y2="225" stroke="#9ca3af" stroke-width="2" stroke-linecap="round"/>
+  <line x1="943.6" y1="221" x2="943.6" y2="229" stroke="#9ca3af" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="917.1" cy="225" r="4" fill="#9ca3af" stroke="#f9fafb" stroke-width="2" paint-order="stroke"/>
+  <line x1="830.9" y1="240" x2="860.9" y2="240" stroke="#0d9488" stroke-width="2" stroke-linecap="round"/>
+  <line x1="860.9" y1="236" x2="860.9" y2="244" stroke="#0d9488" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="830.9" cy="240" r="5" fill="#0d9488" stroke="#f9fafb" stroke-width="2" paint-order="stroke"/>
+  <text x="1164" y="229" font-size="12.5" font-weight="700" fill="#111827" text-anchor="end">3.7 / 2.4</text>
+  <text x="712" y="293" font-size="12" font-weight="600" fill="#374151" text-anchor="end">city · 1 day</text>
+  <line x1="905.2" y1="274" x2="925.8" y2="274" stroke="#4f46e5" stroke-width="2" stroke-linecap="round"/>
+  <line x1="925.8" y1="270" x2="925.8" y2="278" stroke="#4f46e5" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="905.2" cy="274" r="5" fill="#4f46e5" stroke="#f9fafb" stroke-width="2" paint-order="stroke"/>
+  <line x1="892.4" y1="289" x2="915.5" y2="289" stroke="#9ca3af" stroke-width="2" stroke-linecap="round"/>
+  <line x1="915.5" y1="285" x2="915.5" y2="293" stroke="#9ca3af" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="892.4" cy="289" r="4" fill="#9ca3af" stroke="#f9fafb" stroke-width="2" paint-order="stroke"/>
+  <line x1="896.2" y1="304" x2="920.0" y2="304" stroke="#0d9488" stroke-width="2" stroke-linecap="round"/>
+  <line x1="920.0" y1="300" x2="920.0" y2="308" stroke="#0d9488" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="896.2" cy="304" r="5" fill="#0d9488" stroke="#f9fafb" stroke-width="2" paint-order="stroke"/>
+  <text x="1164" y="293" font-size="12.5" font-weight="700" fill="#111827" text-anchor="end">1.2 / 1.1</text>
+  <text x="712" y="357" font-size="12" font-weight="600" fill="#374151" text-anchor="end">city · 1 hour</text>
+  <line x1="881.8" y1="338" x2="893.4" y2="338" stroke="#4f46e5" stroke-width="2" stroke-linecap="round"/>
+  <line x1="893.4" y1="334" x2="893.4" y2="342" stroke="#4f46e5" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="881.8" cy="338" r="5" fill="#4f46e5" stroke="#f9fafb" stroke-width="2" paint-order="stroke"/>
+  <line x1="887.7" y1="353" x2="910.3" y2="353" stroke="#9ca3af" stroke-width="2" stroke-linecap="round"/>
+  <line x1="910.3" y1="349" x2="910.3" y2="357" stroke="#9ca3af" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="887.7" cy="353" r="4" fill="#9ca3af" stroke="#f9fafb" stroke-width="2" paint-order="stroke"/>
+  <line x1="813.4" y1="368" x2="844.7" y2="368" stroke="#0d9488" stroke-width="2" stroke-linecap="round"/>
+  <line x1="844.7" y1="364" x2="844.7" y2="372" stroke="#0d9488" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="813.4" cy="368" r="5" fill="#0d9488" stroke="#f9fafb" stroke-width="2" paint-order="stroke"/>
+  <text x="1164" y="357" font-size="12.5" font-weight="700" fill="#111827" text-anchor="end">4.6 / 3.0</text>
+  <text x="712" y="421" font-size="12" font-weight="600" fill="#374151" text-anchor="end">local · 1 day</text>
+  <line x1="886.4" y1="402" x2="903.5" y2="402" stroke="#4f46e5" stroke-width="2" stroke-linecap="round"/>
+  <line x1="903.5" y1="398" x2="903.5" y2="406" stroke="#4f46e5" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="886.4" cy="402" r="5" fill="#4f46e5" stroke="#f9fafb" stroke-width="2" paint-order="stroke"/>
+  <line x1="867.9" y1="417" x2="896.3" y2="417" stroke="#9ca3af" stroke-width="2" stroke-linecap="round"/>
+  <line x1="896.3" y1="413" x2="896.3" y2="421" stroke="#9ca3af" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="867.9" cy="417" r="4" fill="#9ca3af" stroke="#f9fafb" stroke-width="2" paint-order="stroke"/>
+  <line x1="871.9" y1="432" x2="901.2" y2="432" stroke="#0d9488" stroke-width="2" stroke-linecap="round"/>
+  <line x1="901.2" y1="428" x2="901.2" y2="436" stroke="#0d9488" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="871.9" cy="432" r="5" fill="#0d9488" stroke="#f9fafb" stroke-width="2" paint-order="stroke"/>
+  <text x="1164" y="421" font-size="12.5" font-weight="700" fill="#111827" text-anchor="end">1.4 / 1.1</text>
+  <text x="712" y="485" font-size="12" font-weight="600" fill="#374151" text-anchor="end">local · 1 hour</text>
+  <line x1="877.1" y1="466" x2="890.6" y2="466" stroke="#4f46e5" stroke-width="2" stroke-linecap="round"/>
+  <line x1="890.6" y1="462" x2="890.6" y2="470" stroke="#4f46e5" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="877.1" cy="466" r="5" fill="#4f46e5" stroke="#f9fafb" stroke-width="2" paint-order="stroke"/>
+  <line x1="867.3" y1="481" x2="893.8" y2="481" stroke="#9ca3af" stroke-width="2" stroke-linecap="round"/>
+  <line x1="893.8" y1="477" x2="893.8" y2="485" stroke="#9ca3af" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="867.3" cy="481" r="4" fill="#9ca3af" stroke="#f9fafb" stroke-width="2" paint-order="stroke"/>
+  <line x1="809.9" y1="496" x2="824.7" y2="496" stroke="#0d9488" stroke-width="2" stroke-linecap="round"/>
+  <line x1="824.7" y1="492" x2="824.7" y2="500" stroke="#0d9488" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="809.9" cy="496" r="5" fill="#0d9488" stroke="#f9fafb" stroke-width="2" paint-order="stroke"/>
+  <text x="1164" y="485" font-size="12.5" font-weight="700" fill="#111827" text-anchor="end">4.5 / 4.4</text>
+</svg>

@@ -72,6 +72,12 @@ int area_make_bbox(const double v[4], struct area_box *box, const char **why)
     return 0;
 }
 
+/* The box's sides, their bits lying as in a code. */
+static struct gpt2_box box_sides(const struct area_box *b)
+{
+    return (struct gpt2_box){geo_code(b->x0, 0u), geo_code(b->x1, 0u), geo_code(0u, b->y0), geo_code(0u, b->y1)};
+}
+
 struct walk {
     const struct tilefile *tf;
     struct gpt2_cursor *cur; /* non-NULL for .gpt2: one heap cursor reused across the whole walk */
@@ -172,7 +178,9 @@ static void walk(struct walk *w, unsigned level, uint32_t sx, uint32_t sy, uint6
             uint64_t c_first = lo_k == k ? lo : search_bound(w, lo, end, c_start);
             if (w->failed)
                 return;
-            uint64_t c_end = k == 3 || c_first == end ? end : search_bound(w, c_first, end, c_start + quarter);
+            if (k % 2 == 0 && sx >= b->x0 && ex <= b->x1 && cy >= b->y0 && cey <= b->y1)
+                k++; /* the next one, east of it, lies inside, too: both are taken as one, so nothing looks for the border */
+            uint64_t c_end = k == 3 || c_first == end ? end : search_bound(w, c_first, end, start + (k + 1) * quarter);
             if (w->failed)
                 return;
             lo = c_end;
@@ -235,6 +243,8 @@ int area_count_checked(const struct tilefile *tf, const struct area_box *box, ui
             tilefile_record_error("area", "out of memory allocating gpt2 cursor", 0, 0, ENOMEM);
             return AREA_NO_MEMORY;
         }
+        const struct gpt2_box sides = box_sides(box);
+        gpt2_expect_box(cur, &sides);
     }
     struct walk w = {tf, cur, box, 0, 0, NULL, NULL, stats, 0, 0, 0};
     walk(&w, 0, 0, 0, 0, 0, tf->header.count);
@@ -379,7 +389,7 @@ struct time_count_walk {
     struct wm_cursor *wcur;
     struct wm_time_filter flt;
     const struct area_box *box;
-    uint64_t sx0, sx1, sy0, sy1; /* pre-spread inclusive x/y bounds for direct Morton comparison */
+    struct gpt2_box sides; /* the box's, inclusive, for direct comparison with codes */
     struct area_stats *stats;
     struct area_iv_pool *pool;
     size_t len;
@@ -511,12 +521,12 @@ static int collect_edge_cb(const uint64_t *keys, size_t n, void *uctx)
 {
     struct edge_collect_ctx *ec = uctx;
     struct time_count_walk *w = ec->w;
-    const uint64_t sx0 = w->sx0, sx1 = w->sx1, sy0 = w->sy0, sy1 = w->sy1;
+    const struct gpt2_box s = w->sides;
     for (size_t i = 0u; i < n; i++) {
         uint64_t code = keys[i];
         uint64_t kx = code & UINT64_C(0x5555555555555555);
         uint64_t ky = code & UINT64_C(0xAAAAAAAAAAAAAAAA);
-        int hit = kx >= sx0 && kx <= sx1 && ky >= sy0 && ky <= sy1;
+        int hit = kx >= s.x0 && kx <= s.x1 && ky >= s.y0 && ky <= s.y1;
         uint64_t pos = ec->cur_pos++;
         if (hit) {
             if (!ec->run_open) {
@@ -569,7 +579,9 @@ static void walk_timed_count(struct time_count_walk *w, unsigned level, uint32_t
             uint64_t c_first = lo_k == k ? lo : count_search_bound(w, lo, end, c_start);
             if (w->failed)
                 return;
-            uint64_t c_end = k == 3 || c_first == end ? end : count_search_bound(w, c_first, end, c_start + quarter);
+            if (k % 2 == 0 && sx >= b->x0 && ex <= b->x1 && cy >= b->y0 && cey <= b->y1)
+                k++; /* as in walk() */
+            uint64_t c_end = k == 3 || c_first == end ? end : count_search_bound(w, c_first, end, start + (k + 1) * quarter);
             if (w->failed)
                 return;
             lo = c_end;
@@ -622,6 +634,20 @@ int area_count_checked_time(const struct tilefile *tf, const struct area_box *bo
     if (!flt.active)
         return area_count_checked(tf, box, count_out, stats);
 
+    const struct gpt2_box sides = box_sides(box);
+    if (gpt2_time_order_faster(tf->v2, flt.lo, flt.hi, &sides)) {
+        struct gpt2_cursor *cur = gpt2_cursor_acquire(tf->v2);
+        if (cur == NULL)
+            return AREA_NO_MEMORY;
+        uint64_t n = 0u;
+        const int rc = gpt2_time_order_count(cur, flt.lo, flt.hi, &sides, &n);
+        const enum area_status st = rc != 0 ? area_err_from_gpt2(gpt2_cursor_error(cur)->code) : AREA_OK;
+        gpt2_cursor_release(cur);
+        if (count_out != NULL)
+            *count_out = n;
+        return st;
+    }
+
     struct time_count_walk w;
     memset(&w, 0, sizeof w);
     w.cur = gpt2_cursor_acquire(tf->v2);
@@ -629,10 +655,7 @@ int area_count_checked_time(const struct tilefile *tf, const struct area_box *bo
     w.pool = area_iv_acquire();
     w.flt = flt;
     w.box = box;
-    w.sx0 = geo_code(box->x0, 0u);
-    w.sx1 = geo_code(box->x1, 0u);
-    w.sy0 = geo_code(0u, box->y0);
-    w.sy1 = geo_code(0u, box->y1);
+    w.sides = sides;
     w.stats = stats;
     if (w.cur == NULL || w.wcur == NULL || w.pool == NULL) {
         area_iv_release(w.pool);
@@ -642,6 +665,7 @@ int area_count_checked_time(const struct tilefile *tf, const struct area_box *bo
         return AREA_NO_MEMORY;
     }
 
+    gpt2_expect_box(w.cur, &sides);
     walk_timed_count(&w, 0, 0, 0, 0, 0, tf->header.count);
     flush_count_intervals(&w);
 
@@ -659,15 +683,12 @@ int area_box_rows(const struct tilefile *tf, const struct area_box *box, size_t 
                   size_t *n_out)
 {
     struct area_iv_pool pool = {.iv = NULL, .cap = 0u};
-    struct time_count_walk w = {.cur = gpt2_cursor_acquire(tf->v2), .pool = &pool, .box = box, .collect = 1, .keep = max};
-    w.sx0 = geo_code(box->x0, 0u);
-    w.sx1 = geo_code(box->x1, 0u);
-    w.sy0 = geo_code(0u, box->y0);
-    w.sy1 = geo_code(0u, box->y1);
+    struct time_count_walk w = {.cur = gpt2_cursor_acquire(tf->v2), .pool = &pool, .box = box, .sides = box_sides(box), .collect = 1, .keep = max};
     *iv_out = NULL;
     *n_out = 0u;
     if (w.cur == NULL)
         return AREA_NO_MEMORY;
+    gpt2_expect_box(w.cur, &w.sides);
     walk_timed_count(&w, 0, 0, 0, 0, 0, tf->header.count);
     gpt2_cursor_release(w.cur);
     if (w.failed) {
@@ -761,10 +782,7 @@ int area_histogram_add(const struct tilefile *tf, const struct area_box *box, co
     w.wcur = wm_cursor_acquire(tilefile_wm(tf));
     w.pool = area_iv_acquire();
     w.box = box;
-    w.sx0 = geo_code(box->x0, 0u);
-    w.sx1 = geo_code(box->x1, 0u);
-    w.sy0 = geo_code(0u, box->y0);
-    w.sy1 = geo_code(0u, box->y1);
+    w.sides = box_sides(box);
     w.stats = stats;
     w.hist_counts = counts;
     w.hist = map;
@@ -773,6 +791,7 @@ int area_histogram_add(const struct tilefile *tf, const struct area_box *box, co
         w.failed = 1;
         w.err_status = AREA_NO_MEMORY;
     } else {
+        gpt2_expect_box(w.cur, &w.sides);
         walk_timed_count(&w, 0, 0, 0, 0, 0, tf->header.count);
         flush_count_intervals(&w);
     }
@@ -1770,19 +1789,13 @@ int area_poly_charge_shape(const struct area_polygon *poly, uint64_t *geom_ops)
     return 0;
 }
 
-#if defined(__GNUC__) || defined(__clang__)
-#define AREA_NOINLINE __attribute__((noinline))
-#else
-#define AREA_NOINLINE
-#endif
-
 static uint64_t poly_mag(int64_t d)
 {
     return (uint64_t)(d < 0 ? -d : d); /* only differences of uint32_t: |d| <= 2^32 - 1 */
 }
 
 /* Exact sign of (b.x - a.x)*(p.y - a.y) - (b.y - a.y)*(p.x - a.x) in C11 without float or __int128. */
-static AREA_NOINLINE int poly_orient(struct area_xy a, struct area_xy b, struct area_xy p)
+static NOINLINE int poly_orient(struct area_xy a, struct area_xy b, struct area_xy p)
 {
     int64_t dx = (int64_t)b.x - (int64_t)a.x;
     int64_t dy = (int64_t)b.y - (int64_t)a.y;
@@ -1985,7 +1998,7 @@ enum area_status area_parse_poly(const char *s, struct area_polygon *out)
 }
 
 /* Exact boundary-inclusive ST_Covers point-in-polygon. Returns 1 (covered), 0 (outside), or -1 (budget). */
-static AREA_NOINLINE int poly_covers_budget(const struct area_polygon *poly, struct area_xy p, uint64_t *geom_left)
+static NOINLINE int poly_covers_budget(const struct area_polygon *poly, struct area_xy p, uint64_t *geom_left)
 {
     if (p.x < poly->bounds.x0 || p.x > poly->bounds.x1 || p.y < poly->bounds.y0 || p.y > poly->bounds.y1)
         return 0;
@@ -2024,7 +2037,7 @@ static AREA_NOINLINE int poly_covers_budget(const struct area_polygon *poly, str
 enum { POLY_CELL_OUTSIDE = 0, POLY_CELL_INSIDE = 1, POLY_CELL_PARTIAL = 2 };
 
 /* Sound 3-state classifier for closed cell [sx, ex] x [sy, ey]. Returns POLY_CELL_* or -1 on budget. */
-static AREA_NOINLINE int poly_classify_cell(const struct area_polygon *poly, uint32_t sx, uint32_t sy, uint32_t ex,
+static NOINLINE int poly_classify_cell(const struct area_polygon *poly, uint32_t sx, uint32_t sy, uint32_t ex,
                                             uint32_t ey, uint64_t *geom_left)
 {
     uint32_t n = poly->n;

@@ -159,6 +159,77 @@ flowchart LR
 - Same sorted file, same binary search as tiles
 - Export = same box logic, streaming the points out as CSV
 
+### 5.7 The same points once more, in the order of time (step 47)
+
+`gpstiles build --by-time` keeps every point twice: sorted by place, as always, and sorted by time step, within a step by place. The file gets about twice as large, so it is an option.
+
+![Two rows of blocks with the same 256 points. Sorted by place, a box with one hour needs 22 blocks. Sorted by hour, it needs 4](images/two-orders.svg)
+
+| Question | Sorted by place | Sorted by time |
+|---|---|---|
+| A city box, one hour | The box's edge cuts hundreds of blocks. Each has to be unpacked and asked for the times of its points, and hardly one of them is from this hour | The hour is one piece of the file, and within each step the box's points lie together |
+| A city box, half a year | Most blocks lie in the box as a whole: the time index counts them without looking at a point | Half of all points would have to be looked at |
+
+So the program compares both for every question and takes the one that it expects to be faster. The tables that it keeps in memory tell enough, nothing is read for this:
+
+| | What it expects |
+|---|---|
+| By time | 60 ns for each time step, 3 ns for each block that lies between the first and the last key of the box or tile, 700 ns for each one that has to be read (for a box only those that its edge cuts), 110 ns for each 64 points of a full block, or of the step's points if they don't fill one. It looks at up to 16 steps, at places in the window that no day or week repeats |
+| By place, a box | 8 µs for each block that its edge cuts |
+| By place, a tile | in the pyramid 100 µs, 15 ns for each byte of its pixels, 300 ns for each piece of the time index that they need; otherwise 50 µs, and 10 ns for each point |
+
+These numbers come from 1,800 boxes and 1,200 tiles of three datasets, timed both ways; `tests/validate/step-47.sh` times them again ([step 47](steps/step-47.md)). It guesses wrong most for New York's map tiles of a week, which take a fifth longer in sum than with the faster way for each tile. A wrong guess costs time and not a point, because both orders hold the same points: `gpstiles verify` compares them, by a 64-bit number for each time step that is made of all its points. The tests and the fuzzing ask each question both ways.
+
+It serves counts in boxes and tiles within a window of time, also in the segments of a `.gpsm`, in the C library, Python and DuckDB. Polygons, histograms, exported rows (but for their number), and files on a web server (§9.7) use the points by place.
+
+To write them, `build` and `merge` go through the points by place once for each part of the time that fits into `--mem`, and at most about 512 times. So they take at least 32 KiB for each million points, whatever `--mem` says.
+
+### 5.8 Reading ahead (step 47)
+
+A question about an area reads up to some thousand small pieces of the file, and it knows most of them before it reads the first. If they aren't in memory, one after the other takes as many times the disk's delay. So the program tells the system what it is going to read, and the disk fetches it side by side.
+
+![1,851 reads as bars over time. One after the other they fill the row and go on far beyond it. Said at once they take 18 waits](images/reading-ahead.svg)
+
+| | |
+|---|---|
+| **When** | A read took longer than it can from memory: 40 µs, and half a nanosecond for each byte. If all is in memory, nothing is said, and a question pays for two looks at the clock with each read. What is in the program's own cache isn't read at all |
+| **How** | `posix_fadvise(POSIX_FADV_WILLNEED)` on Linux, `fcntl(F_RDADVISE)` on macOS. Pieces with less than 16 KiB between them go together. The reads themselves are the same `pread()` calls as before |
+| **What** | The blocks that a box's edge cuts · the time index's pieces, a level at a time · the blocks of the hours that are read by time · a tile's blocks, and those with which a tile that has pixels in the pyramid is compared when it is first asked with a time |
+| **What not** | A polygon's blocks (its times are said), and exported rows. A tile without times is read in a few large pieces anyway |
+| **Limits** | At most 1,024 pieces of a level at once. About one byte in twelve is said and then not needed. An answer never depends on any of this |
+
+Reads and waits, if all that is said at once comes at once: medians of 100 boxes and 6 tiles each, and in brackets the most waits.
+
+| | New York, by place | New York, by time | Ships, by place | Ships, by time |
+|---|---|---|---|---|
+| Wide box, a day | 704 → 18 (18) | 119 → 2 (2) | 481 → 18 (18) | 570 → 2 (2) |
+| Wide box, an hour | 709 → 18 (32) | 6 → 2 (2) | 556 → 18 (18) | 25 → 2 (2) |
+| City, a day | 2,046 → 18 (34) | 194 → 2 (2) | 263 → 18 (18) | 334 → 2 (2) |
+| City, an hour | 1,863 → 18 (31) | 9 → 2 (2) | 238 → 17 (18) | 12 → 2 (2) |
+| Neighborhood, a day | 894 → 18 (18) | 81 → 2 (2) | 116 → 17 (18) | 289 → 2 (2) |
+| Neighborhood, an hour | 960 → 17 (18) | 4 → 2 (2) | 109 → 18 (18) | 12 → 2 (2) |
+| Tile, far out | 13,270 → 48 (51) | 162 → 20 (20) | 1,729 → 32 (37) | 216 → 20 (20) |
+| Tile, middle | 31,889 → 66 (70) | 139 → 20 (20) | 426 → 28 (29) | 192 → 19 (20) |
+| Tile, close up | 547 → 28 (31) | 62 → 20 (20) | 108 → 25 (28) | 183 → 19 (20) |
+
+What remains are the time index's 16 levels, each of which depends on the one before, and for a tile the search for each of its parts.
+
+The first question to a server that has just started, with nothing of New York's file in memory, in Docker on this project's Mac (4 processors, 4 GB): median and 95th percentile of 12 boxes or 6 tiles, in milliseconds.
+
+| | One order: before | One order: reading ahead | Both orders: before | Both orders: reading ahead |
+|---|---|---|---|---|
+| Wide box, a day | 30.3 / 56.5 | 11.8 / 19.2 | 4.37 / 5.30 | 2.27 / 3.94 |
+| Wide box, an hour | 30.2 / 107 | 11.8 / 35.2 | 0.57 / 0.77 | 0.43 / 0.70 |
+| City, a day | 88.5 / 142 | 28.7 / 53.1 | 4.92 / 6.25 | 4.18 / 5.99 |
+| City, an hour | 82.7 / 106 | 27.2 / 39.8 | 0.58 / 0.66 | 0.50 / 0.63 |
+| Neighborhood, a day | 29.8 / 51.6 | 11.8 / 18.4 | 4.05 / 5.61 | 1.82 / 3.23 |
+| Neighborhood, an hour | 50.3 / 67.1 | 18.8 / 25.6 | 0.42 / 0.56 | 0.37 / 0.52 |
+| Tile, far out | 464 / 502 | 198 / 223 | 6.36 / 44.1 | 6.07 / 11.3 |
+| Tile, middle | 982 / 1055 | 526 / 586 | 5.64 / 12.9 | 5.45 / 10.2 |
+| Tile, close up | 80.9 / 113 | 69.8 / 116 | 2.92 / 5.21 | 2.69 / 4.60 |
+
+This disk answers in well under 0.1 ms, which is the case where waiting side by side gains least. Cloud disks take about ten times as long; what it is worth there isn't measured yet (step 39). With the file in memory the same questions took 0.91 to 1.04 times as long as before.
+
 ---
 
 ## 6. Components (source modules)
@@ -213,6 +284,7 @@ flowchart TB
 | `gpt2` | `.gpt2` out-of-RAM format & sparse pyramid | sorted stream → `.gpt2`; `pread()` + CRC32 queries | 20, 21, 25 |
 | `wm` | Optional Wavelet-Matrix time index | quantized timestamps → `GPSTWM1\0` section; `pread()` BFS range counts & extracts | 21, 24, 25 |
 | `cache` | Bounded 16-shard refcounted CLOCK checked-data cache | verified WM chunks, FOR-64 superblocks & pyramid blobs → 0-pread/0-CRC warm hits | 25 |
+| `ahead` | Reading ahead (§5.8) | what a question is going to read, once a read had to wait for the disk → the system fetches it side by side | 47 |
 | `threadctx` | One context per thread for everything that used to be static thread state | thread → query counters, last error, reusable buffers; freed when the thread ends | 40 |
 | `manifest` | A dataset of up to 64 segments, one per piece of time, read as if it were one file; adding, dropping, joining and rolling up segments | `.gpsm` + `.gpt2` segments → the answers of one file; old manifest → new manifest, or the old one untouched | 38, 41 |
 | `mapstats` | What the map needs to know about several files together: bounds, start view, the most points in one pixel per zoom | files, and notes about those that were there before → exact numbers and new notes, from the files that change alone, or by reading all | 41 |
@@ -372,7 +444,7 @@ flowchart TD
 | Command | Does | Step |
 |---|---|---|
 | `gpstiles import (--lon-col C --lat-col C \| --polyline C \| --gpx) [--time-col C] [--delim D] [--skip N] -o out.pts FILE...` | Text → `.pts`, prints counts. `--time-col C` parses UTC ISO-8601 or signed Unix seconds into a timed `.pts` (incompatible with `--gpx`) | 2, 12, 16, 21 |
-| `gpstiles build [--mem 1G] [--tmp DIR] [--format v1\|v2] [--time-step S] -o out.gpt\|out.gpt2 in.pts...` | External merge sort → `.gpt` (v1) or `.gpt2` (v2). Timed `.pts` require `.gpt2` (`--format v2`) and append an optional Wavelet-Matrix time index (`--time-step` defaults to the smallest clean step keeping `≤ 65,536` buckets) | 3a, 20, 21 |
+| `gpstiles build [--mem 1G] [--tmp DIR] [--format v1\|v2] [--time-step S \| --grid A:S [--slot K]] [--by-time] -o out.gpt\|out.gpt2 in.pts...` | External merge sort → `.gpt` (v1) or `.gpt2` (v2). Timed `.pts` require `.gpt2` (`--format v2`) and append an optional Wavelet-Matrix time index (`--time-step` defaults to the smallest clean step keeping `≤ 65,536` buckets). `--by-time` writes the points in the order of time, too (§5.7) | 3a, 20, 21, 47 |
 | `gpstiles serve [--host 127.0.0.1] [--port 8080] [--timeout 10] [--cache-mib 64] [--access-log] [--basemap URL\|none] [--basemap-credit TEXT] FILE.gpt\|.gpt2\|.gpsm...` | Web server for up to 32 datasets (v1 `.gpt` and v2 `.gpt2` side by side); `--port 0` picks a free port; `--timeout`: seconds a client has to send its request; `--cache-mib 0..4096` sets the shared checked-data CLOCK cache budget (`0` disables); `--access-log` emits non-blocking HTTP access lines on a lower-priority SPSC ring (never drops 5xx logs); `--basemap`: where the map's background comes from (§9.2) | 5a, 20, 21, 25, 27, 42 |
 | `gpstiles where LON LAT --zoom Z` | Print the tile for a location | 1 |
 | `gpstiles info file.gpt\|.gpt2` | Print header: count, bounds, size (plus `format`, `superblocks`, `pyramid_tiles` for `.gpt2`, and `time_min`, `time_max`, `time_step`, `time_bits` when timed) | 3b, 20, 21 |
@@ -380,7 +452,7 @@ flowchart TD
 | `gpstiles render file.gpt\|.gpt2 Z X Y [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain] -o tile.png` | Draw one tile to a file (optionally within `[t0, t1]`, colored on the unfiltered zoom scale, with checked-data cache defaulting to 64 MiB, repeat loop, and `--explain`) | 4, 20, 21, 25 |
 | `gpstiles bench file.gpt\|.gpt2 [--t0 SEC --t1 SEC] [--cache-mib 64]` | Tile speed per zoom (p50/p99), unfiltered or time-filtered | 9, 20, 21, 25 |
 | `gpstiles manifest add\|drop\|gc M.gpsm ...` | A dataset in segments: `add` copies segments built with `build --grid A:S` in, `drop --before SEC \| --slot K \| --file NAME` takes some out, `gc [--dry-run]` deletes files no manifest names | 38, 41 |
-| `gpstiles merge [--compact \| --rollup] [--grid A:S] [--mem 1G] [--tmp DIR] [-o OUT] INPUT...` | Several datasets → one `.gpt2`; `--compact` joins the segments that share a slot; `--rollup` adds one file with all points of a `.gpsm` without their times, which maps and counts of all time then ask instead of every segment | 38, 41 |
+| `gpstiles merge [--compact \| --rollup] [--grid A:S] [--by-time] [--mem 1G] [--tmp DIR] [-o OUT] INPUT...` | Several datasets → one `.gpt2`. It has the points in the order of time (§5.7), too, if all inputs have them or `--by-time` says so; `--compact` joins the segments that share a slot; `--rollup` adds one file with all points of a `.gpsm` without their times, which maps and counts of all time then ask instead of every segment | 38, 41, 47 |
 | `gpstiles verify file.gpt\|.gpt2\|.gpsm` | Streaming O(1)-RAM (`pread()` only, `O_NONBLOCK`) integrity verifier: 100% single-bit-flip + CRC-repaired semantic forgery + concurrent-mutation detection and `fp=<32hex>` dataset-swap fingerprint on `.gpt2` (`checksums=verified`); sorted order, exact stats, and Step 11 legacy-1% view-box (`view=legacy-1pct`) on v1 `.gpt` (`checksums=none`) | 29 |
 | `gpstiles version` / `gpstiles --version` | Print `gpstiles <version>` on stdout and exit 0 | 24 |
 
@@ -478,7 +550,7 @@ The frozen, authoritative byte-level specification for `.pts` (untimed & timed `
 Summary of formats:
 - **`.pts`** (output of `import`): untimed raw little-endian `uint64` Morton codes (`8 × N`), or timed 36-byte `"GPSTPTT\0"` header + `16 × N` `(uint64 code, int64 ts)` records (`36 + 16 × N ≡ 4 mod 8`).
 - **`.gpt`** (v1 legacy flat format, step 3a): 256-byte `"GPSTILE\0"` header + `N` sorted `uint64` Morton codes (memory-mapped, no block checksums).
-- **`.gpt2`** (v2 out-of-RAM compressed format, steps 20–21): 512-byte CRC-checked `"GPSTILE2"` header → `FOR-64` superblocks (per-block CRC-32) → sparse dense-tile pyramid (Morton LEB128) → directory → pyramid index → optional 64-byte-aligned `"GPSTWM1\0"` Wavelet Matrix (per-4 KiB chunk CRC-32 + `prefix1` continuity). Strictly read via `pread()` (zero `mmap`); any CRC mismatch, unknown flag/version, non-zero reserved byte, or non-canonical encoding fails closed.
+- **`.gpt2`** (v2 out-of-RAM compressed format, steps 20–21): 512-byte CRC-checked `"GPSTILE2"` header → `FOR-64` superblocks (per-block CRC-32) → sparse dense-tile pyramid (Morton LEB128) → directory → pyramid index → up to four optional sections, named in the header (so far one: the points in the order of time, §5.7) → optional 64-byte-aligned `"GPSTWM1\0"` Wavelet Matrix (per-4 KiB chunk CRC-32 + `prefix1` continuity). Strictly read via `pread()` (zero `mmap`); any CRC mismatch, unknown flag/version, non-zero reserved byte, or non-canonical encoding fails closed.
 
 ### 9.4 Point encoding
 
@@ -960,7 +1032,7 @@ Steps 31–38 (stages 8 and 9) are described in their [step reports](steps/READM
 | 45 Files on object storage | A paged metadata sidecar and a resumable reader, so a browser can query a remote file by range requests | Same answers as the local reader · changed file refused |
 | 46 The page paints from numbers | The page draws `.counts` tiles on the graphics card | The same colors as the PNG tiles · moving the mouse and changing colors ask the server nothing |
 | **Wave 3 · analytics** | | |
-| 47 Fair race on NYC | A ClickHouse schema its authors would sign; optional time-first copy (`.gpti`) if it wins | Same answers from every engine · published losses included |
+| 47 Fair race on NYC | A ClickHouse schema its authors would sign; optional copy of the points in the order of time (§5.7) if it wins; reading ahead (§5.8) | Same answers from every engine · published losses included |
 | 48 Zones | Compiled multipolygons with holes and a cacheable `/zonal` | PostGIS agrees on every zone |
 | 49 Seconds | The remainder below the time step, so any second can be asked | Same as filtering the raw rows |
 | 50 Columns | Row-aligned categories and measures (sum, average, min, max) | DuckDB agrees |
@@ -979,6 +1051,7 @@ Each step adds its row here when it is built:
 | 44 | `gpstiles_scan_to_arrow()` (`src/arrow.c`), `python/src/gpstiles/_lib.py`, `duckdb/`, a release package with the library and the extension (`tools/release-lib.sh`), `tests/duckdb/`, `tests/validate/step-44.sh` | `tests/validate/step-44.sh` · `make check`, `sanitize`, `tsan` · the wheels workflow | The same 2,000 questions give the same answers from HTTP, the browser reader, Python and DuckDB · DuckDB's joins with our file = DuckDB alone on the raw points · rows in Python `≥ 20` times faster than as CSV from the server · one extension file works in DuckDB 1.2 to 2.0 |
 | 45 | `tools/site.py`, the `.gpri` sidecar ([FORMAT.md](FORMAT.md) section 7), `src/remote.h`, `wasm/{remote,pixels}.c`, `wasm/remote.js`, a page that lies in any folder and opens `site.json` or `?url=`, `tests/e2e/test_remote.py`, `tests/fuzz/fuzz_sidecar.c`, `tests/validate/step-45.sh` | `tests/validate/step-45.sh` · `make check`, `sanitize`, `tsan` · `make wasm` and its test · `bash tools/fuzz.sh soak 24.0` | 2,000 random questions get the answers of gpstiles' own server, while every tenth answer of the web server is a wrong one · replaced or damaged data: an error, never another answer · over a line of 40 ms and 50 Mbit/s a view of the whole world takes `≤ 1 MiB`, and 95 of 100 counts of a place in a window of time come within 1 s · the program grows by less than 1 KiB |
 | 46 | `www/unpack.js`, a page that keeps and paints numbers (§9.8), `.counts` compressed like the pictures (`src/countswire.c`), `tests/e2e/test_paint.py`, `tests/validate/step-46.sh` | `tests/validate/step-46.sh` · `make check`, `sanitize`, `tsan` · `make wasm` and its test · `bash tools/fuzz.sh soak 24.0` | Each pixel on the map has the server's color, with the loop and with WebGL, on four real datasets · points in view and under the mouse = `/count` · 200 moves of the mouse and 60 changes of color: no request · the timeline at 60 frames a second with 12 tiles on the screen, 10 of 10 times · at most 32 MiB of numbers kept |
+| 47 | `build --by-time` and `merge --by-time` (§5.7), named sections in a `.gpt2` ([FORMAT.md](FORMAT.md) section 4.8), `bench/step47.py`, `tests/bench/two_orders.c`, reading ahead (`src/ahead.c`, §5.8), `tests/unit/test_{timeorder,ahead}.c`, `tests/e2e/test_by_time.py`, `tests/validate/step-47.sh` | `tests/validate/step-47.sh`, with `STEP47_LARGE=1` for NYC and AIS · `make check`, `sanitize`, `tsan` · `bash tools/fuzz.sh soak 24.0` · the race, by the commands in [bench/README.md](../bench/README.md) | Both orders give the answers counted from the raw points · the program's choice between them loses at most a few hundredths of a millisecond a question against the faster one · a box waits for the disk at most 40 times · a file without the second order is byte for byte what it was · results of the race for every table that came into its last round, lost or won |
 
 ---
 

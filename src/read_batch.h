@@ -1,6 +1,6 @@
 /* read_batch.h: bounded, Sans-I/O read-span batch planner (step 35). Collects up to RB_MAX
- * strictly increasing, non-overlapping extent candidates within a byte cap for Linux
- * POSIX_FADV_WILLNEED readahead and WASM buffer/FileReaderSync consumers. */
+ * strictly increasing, non-overlapping extent candidates within a byte cap, for native reads and
+ * WASM buffer/FileReaderSync consumers. */
 #ifndef READ_BATCH_H
 #define READ_BATCH_H
 

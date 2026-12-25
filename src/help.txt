@@ -9,11 +9,11 @@ commands:
   where LON LAT --zoom Z   print the map tile zoom/x/y for a place
   import (--lon-col C --lat-col C | --polyline C | --gpx | --raw 16|24) [--time-col C] [--delim D] [--skip N] [--strict] -o OUT.pts FILE...
                            read CSV/TSV rows (column number or header name), polylines, GPX, or raw LE f64/i64 into .pts
-  build [--mem SIZE] [--tmp DIR] [--format v1|v2] [--time-step S | --grid A:S [--slot K]] -o OUT.gpt|.gpt2 IN.pts...
+  build [--mem SIZE] [--tmp DIR] [--format v1|v2] [--time-step S | --grid A:S [--slot K]] [--by-time] -o OUT.gpt|.gpt2 IN.pts...
                            sort the points into a .gpt (v1) or compressed .gpt2 (v2) file
   manifest (add|drop|gc) MANIFEST.gpsm ...
                            manage an opt-in disjoint time-epoch segment manifest (.gpsm)
-  merge [--mem SIZE] [--tmp DIR] [--compact] [--grid A:S] [-o OUT.gpt2|.gpsm] INPUT...
+  merge [--mem SIZE] [--tmp DIR] [--compact] [--grid A:S] [--by-time] [-o OUT.gpt2|.gpsm] INPUT...
                            merge .gpt2/.gpsm inputs into one .gpt2 or compact a .gpsm manifest by slot
   info FILE.gpt|.gpt2|.gpsm
                            print point count, file size, bounds, start view and densest pixel per zoom
@@ -67,7 +67,7 @@ Options:
   --strict         fail (exit 1) without replacing -o if any malformed row is encountered
   -o OUT.pts       output .pts file (written atomically)
 @ build
-usage: gpstiles build [--mem SIZE] [--tmp DIR] [--format v1|v2] [--time-step S | --grid A:S [--slot K]] -o OUT.gpt|.gpt2 IN.pts...
+usage: gpstiles build [--mem SIZE] [--tmp DIR] [--format v1|v2] [--time-step S | --grid A:S [--slot K]] [--by-time] -o OUT.gpt|.gpt2 IN.pts...
 
 Sort .pts records into a v1 .gpt or compressed v2 .gpt2 dataset file.
 Options:
@@ -77,6 +77,9 @@ Options:
   --time-step S    quantization step in seconds for timed .gpt2 builds (default auto)
   --grid A:S       align timed .gpt2 to global epoch grid (anchor A Unix sec, step S sec)
   --slot K         require --grid input to fall strictly inside signed slot index K
+  --by-time        write the points once more, in the order of their times: counts in boxes and tiles
+                   within a few hours get much faster, and the file about twice as large. Takes at least
+                   32K of memory for each million points, whatever --mem says
   -o OUT           output .gpt or .gpt2 file (written atomically)
 @ manifest
 usage: gpstiles manifest (add MANIFEST.gpsm SEG.gpt2... | drop MANIFEST.gpsm (--before SEC | --slot K | --file NAME) | gc MANIFEST.gpsm [--dry-run])
@@ -88,7 +91,7 @@ Subcommands:
                                              rollup by its file name; a rollup with dropped points goes too
   gc MANIFEST.gpsm [--dry-run]               remove unreferenced segment and rollup files
 @ merge
-usage: gpstiles merge [--mem SIZE] [--tmp DIR] [--compact | --rollup] [--grid A:S] [-o OUT.gpt2|.gpsm] INPUT...
+usage: gpstiles merge [--mem SIZE] [--tmp DIR] [--compact | --rollup] [--grid A:S] [--by-time] [-o OUT.gpt2|.gpsm] INPUT...
 
 Merge .gpt2/.gpsm datasets into one .gpt2 or compact a .gpsm manifest's same-slot segments.
 Options:
@@ -99,6 +102,8 @@ Options:
                    counts of all time ask this file and not every segment. It repeats the points, which
                    takes about half as much disk again. Run it again to include segments added later
   --grid A:S       emit an epoch-slot aligned .gpt2 when merging into a single file
+  --by-time        write the points in the order of their times, too, as build --by-time does (without
+                   this, only if all inputs have them). Also for a single input
   -o OUT           output .gpt2 (or .gpsm with --compact)
 @ info
 usage: gpstiles info FILE.gpt|.gpt2|.gpsm

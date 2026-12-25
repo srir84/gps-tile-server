@@ -427,7 +427,7 @@ static int read_points(const struct reading *r, struct tally *t)
 
 /* ---- Notes ---- */
 
-uint32_t mapstats_bucket_of_rank(const uint64_t *hist, uint64_t rank)
+static uint32_t bucket_of_rank(const uint64_t *hist, uint64_t rank)
 {
     uint64_t seen = 0u;
     uint32_t b = 0u;
@@ -437,6 +437,60 @@ uint32_t mapstats_bucket_of_rank(const uint64_t *hist, uint64_t rank)
             break;
     }
     return b;
+}
+
+int mapstats_count_start(struct mapstats_count *c)
+{
+    *c = (struct mapstats_count){.hist = sys_calloc(2u * MAPSTATS_BUCKETS, sizeof *c->hist)};
+    return c->hist == NULL ? -1 : 0;
+}
+
+/* The pixels that end between the last code and one that differs from it in the bits `changed`. */
+static void count_pixels(struct mapstats_count *c, struct build_header *h, uint64_t changed)
+{
+    const unsigned bit = 63u - (unsigned)__builtin_clzll(changed);
+    uint32_t x = 0u, y = 0u;
+    geo_split(c->last, &x, &y);
+    if (c->since[GEO_MAX_ZOOM] == 0u) { /* the first ones */
+        h->min_x = h->max_x = x;
+        h->min_y = h->max_y = y;
+    }
+    h->min_x = x < h->min_x ? x : h->min_x;
+    h->max_x = x > h->max_x ? x : h->max_x;
+    h->min_y = y < h->min_y ? y : h->min_y;
+    h->max_y = y > h->max_y ? y : h->max_y;
+    for (unsigned z = GEO_MAX_ZOOM + 1u; z-- > 0u && bit + 2u * z >= 48u;) { /* a pixel is the first 2 (z + 8) bits */
+        const uint64_t points = h->count - c->since[z];
+        c->since[z] = h->count;
+        h->max_pixel_count[z] = points > h->max_pixel_count[z] ? points : h->max_pixel_count[z];
+        if (z == 8u) { /* as wide and as high as a bucket */
+            c->hist[x >> 16] += points;
+            c->hist[MAPSTATS_BUCKETS + (y >> 16)] += points;
+        }
+    }
+}
+
+void mapstats_count_point(struct mapstats_count *c, struct build_header *h, uint64_t code)
+{
+    if (h->count > 0u && code != c->last)
+        count_pixels(c, h, code ^ c->last);
+    c->last = code;
+    h->count++;
+}
+
+/* The view box is the middle 90% of the points on each axis (DESIGN §9.3: 98% let GeoLife's travels set the view). */
+void mapstats_count_end(struct mapstats_count *c, struct build_header *h)
+{
+    if (h->count > 0u) {
+        const uint64_t cut = h->count / 20u, *hist_y = c->hist + MAPSTATS_BUCKETS;
+        count_pixels(c, h, UINT64_MAX);
+        h->view_min_x = bucket_of_rank(c->hist, cut) << 16;
+        h->view_min_y = bucket_of_rank(hist_y, cut) << 16;
+        h->view_max_x = bucket_of_rank(c->hist, h->count - 1u - cut) << 16 | 0xFFFFu;
+        h->view_max_y = bucket_of_rank(hist_y, h->count - 1u - cut) << 16 | 0xFFFFu;
+    }
+    free(c->hist);
+    c->hist = NULL;
 }
 
 static void write_notes(const struct tally *t, struct mapstats_notes *notes)
@@ -458,7 +512,7 @@ static void write_notes(const struct tally *t, struct mapstats_notes *notes)
     for (unsigned e = 0u; e < 4u; e++) {
         struct mapstats_edge *n = &notes->edge[e];
         const uint64_t *hist = t->along[e & 1u];
-        const uint32_t b = mapstats_bucket_of_rank(hist, edge_rank(e, t->count)), half = MAPSTATS_NEAR / 2u;
+        const uint32_t b = bucket_of_rank(hist, edge_rank(e, t->count)), half = MAPSTATS_NEAR / 2u;
         n->first = b < half ? 0u : b - half > MAPSTATS_BUCKETS - MAPSTATS_NEAR ? MAPSTATS_BUCKETS - MAPSTATS_NEAR : b - half;
         for (uint32_t i = 0u; i < n->first; i++)
             n->before += hist[i];

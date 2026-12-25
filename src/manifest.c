@@ -39,12 +39,6 @@
 #include "tempfile.h"
 #include "wm.h"
 
-#if defined(__GNUC__) || defined(__clang__)
-#define MAN_NOINLINE __attribute__((noinline))
-#else
-#define MAN_NOINLINE
-#endif
-
 #define MAN_ITER_BUF 256u
 #define MAN_SCAN_LIMIT 64u
 #define MAN_COPY_BUF (64u * 1024u)
@@ -235,7 +229,7 @@ static void load_notes(const unsigned char *p, struct mapstats_notes *notes)
 }
 
 /* 1 if the notes at p lead to the statistics in the header. */
-static MAN_NOINLINE int notes_agree(const unsigned char *p, const struct build_header *h)
+static NOINLINE int notes_agree(const unsigned char *p, const struct build_header *h)
 {
     struct mapstats_notes notes;
     struct build_header got = *h;
@@ -673,6 +667,8 @@ static int manifest_build_from_wire(const unsigned char *man_buf, size_t man_len
                 *err_errno_out = MANIFEST_RETRY;
             goto fail;
         }
+        if (cache == MANIFEST_UNASKED)
+            gpt2_drop_time_order(s->tf.v2); /* before the next one comes */
     }
     if (remote_noted() != 0u) {
         man_set_err(err, err_cap, "not all of the files' indexes are here yet");
@@ -686,7 +682,7 @@ static int manifest_build_from_wire(const unsigned char *man_buf, size_t man_len
     }
 
     man_compute_fp(m);
-    if (cache != NULL)
+    if (cache != NULL && cache != MANIFEST_UNASKED)
         manifest_set_cache(m, cache);
     *out = m;
     return 0;
@@ -1063,7 +1059,7 @@ int manifest_reopen(const struct manifest *m, struct manifest **out, char *err, 
             for (; n < w.file_count && (fds[n] = man_dup_stat(gpt2_fd(m->segs[n].tf.v2), &sizes[n], &snaps[n])) >= 0; n++)
                 ;
             if (n == w.file_count) {
-                rc = manifest_build_from_wire(buf, len, &w, fds, sizes, snaps, NULL, out, &reason, err, err_cap);
+                rc = manifest_build_from_wire(buf, len, &w, fds, sizes, snaps, MANIFEST_UNASKED, out, &reason, err, err_cap);
             } else {
                 reason = errno;
                 while (n > 0u)
@@ -1453,7 +1449,7 @@ static int box_scan_fill_cb(const uint64_t *keys, size_t n, void *uctx)
     return 0;
 }
 
-static MAN_NOINLINE int seg_box_iter_refill(struct seg_box_iter *it)
+static NOINLINE int seg_box_iter_refill(struct seg_box_iter *it)
 {
     it->head = 0u;
     it->len = 0u;
@@ -1758,7 +1754,7 @@ static int poly_fill_cb(const uint64_t *keys, size_t n, void *uctx)
     return 0;
 }
 
-static MAN_NOINLINE int seg_poly_iter_refill(struct seg_poly_iter *it, uint64_t *considered_left)
+static NOINLINE int seg_poly_iter_refill(struct seg_poly_iter *it, uint64_t *considered_left)
 {
     it->head = 0u;
     it->len = 0u;
@@ -2258,7 +2254,7 @@ static int man_holds(int fd, const unsigned char *buf, size_t len)
 
 /* Atomically writes buf[0..len) to (dir_fd, base_name) via 0600 temp -> fflush -> fsync -> read back -> fchmod -> renameat
  * -> dir fsync. */
-static MAN_NOINLINE int man_write_atomic_at(int dir_fd, const char *base_name, const unsigned char *buf, size_t len,
+static NOINLINE int man_write_atomic_at(int dir_fd, const char *base_name, const unsigned char *buf, size_t len,
                                             char *err, size_t err_cap)
 {
     mode_t mode = man_target_mode(dir_fd, base_name, man_default_mode());
@@ -2382,7 +2378,7 @@ static int man_check_existing_seg(int dir_fd, const char *cname, uint64_t want_s
     struct verify_result vr;
     enum verify_status vs = tilefile_verify_fd(fd, (uint64_t)ost.st_size, &vr);
     close(fd);
-    if (vs == VERIFY_NO_MEMORY || vs == VERIFY_IO_ERROR) {
+    if (vs == VERIFY_NO_MEMORY || vs == VERIFY_IO_ERROR || vs == VERIFY_UNKNOWN) {
         man_set_err(err, err_cap, "cannot verify existing %s: %s", cname, vr.message);
         return -1;
     }
@@ -2543,7 +2539,7 @@ enum verify_status manifest_verify_path(const char *path, struct manifest_verify
 
     struct manifest *m = NULL;
     int open_err = 0;
-    if (manifest_open_at_stat(dfd, base, NULL, &m, NULL, &open_err, err, sizeof err) != 0) {
+    if (manifest_open_at_stat(dfd, base, MANIFEST_UNASKED, &m, NULL, &open_err, err, sizeof err) != 0) {
         close(dfd);
         out->status = open_err == ENOMEM ? VERIFY_NO_MEMORY : open_err != 0 ? VERIFY_IO_ERROR : VERIFY_CORRUPT;
         snprintf(out->section, sizeof out->section, "manifest");
@@ -2657,7 +2653,7 @@ static int cmp_cand_seg(const void *a, const void *b)
 }
 
 /* Commits a manifest of `file_count` candidates: segments, and a rollup at most. */
-static MAN_NOINLINE int commit_manifest_from_cands(int dir_fd, const char *base_name, uint64_t next_gen,
+static NOINLINE int commit_manifest_from_cands(int dir_fd, const char *base_name, uint64_t next_gen,
                                                    int64_t grid_anchor, uint32_t grid_step, struct cand_seg *cands,
                                                    uint32_t file_count, const struct manifest *from,
                                                    const struct tilefile *const *gone, uint32_t gone_n,
@@ -2864,6 +2860,7 @@ static int man_take_staged(int dfd, const struct staged *f, const char *label, c
         man_set_err(err, err_cap, "%s: failed to open staged .gpt2", label);
         goto refused;
     }
+    gpt2_drop_time_order(tf.v2);
     struct gpt2_epoch_slot es;
     uint32_t t_step = 0u;
     uint64_t fp1 = 0u, fp2 = 0u;
@@ -2947,7 +2944,7 @@ int manifest_cmd_add(const char *manifest_path, const char *const *seg_paths, si
 
     struct stat mst;
     if (fstatat(dfd, base, &mst, AT_SYMLINK_NOFOLLOW) == 0) {
-        if (manifest_open_at(dfd, base, NULL, &existing, err, err_cap) != 0)
+        if (manifest_open_at(dfd, base, MANIFEST_UNASKED, &existing, err, err_cap) != 0)
             goto done;
     } else if (errno != ENOENT) {
         man_set_err(err, err_cap, "%s: %s", manifest_path, strerror(errno));
@@ -3050,7 +3047,7 @@ int manifest_cmd_drop(const char *manifest_path, enum manifest_drop_kind kind, i
     struct manifest *m = NULL;
     struct cand_seg *cands = NULL;
     int rc = -1;
-    if (manifest_open_at(dfd, base, NULL, &m, err, err_cap) != 0)
+    if (manifest_open_at(dfd, base, MANIFEST_UNASKED, &m, err, err_cap) != 0)
         goto done;
     if (m->generation == UINT64_MAX) {
         man_set_err(err, err_cap, "manifest generation overflow");
@@ -3316,7 +3313,7 @@ int manifest_cmd_gc(const char *manifest_path, int dry_run, uint32_t *removed_ou
     DIR *dir = NULL;
     struct gc_ref *refs = NULL;
     int rc = -1;
-    if (manifest_open_at(dfd, base, NULL, &m, err, err_cap) != 0)
+    if (manifest_open_at(dfd, base, MANIFEST_UNASKED, &m, err, err_cap) != 0)
         goto done;
     dir = man_open_folder(dfd, err, err_cap);
     size_t nrefs = 0u;
@@ -3411,28 +3408,46 @@ struct merge_src {
     uint32_t t_step;
     uint64_t total_blocks;
     uint64_t next_block;
-    uint64_t keys[FOR64_SUPER];
-    uint16_t bkts[FOR64_SUPER];
+    size_t batch; /* so many blocks are read at once */
+    uint64_t *keys;
+    uint16_t *bkts;
     size_t have;
     size_t pos;
 };
 
+/* How many blocks of each source to read at once. The times of a block's points lie all over the lower levels of the time index,
+ * and what is read there is checked every time: with many blocks at once that is a small part of the work. For five months of ships
+ * with 65,536 times: 1,024 blocks at once take a twentieth of the time of 64. They get an eighth of the memory: 24 bytes for a
+ * point (its key, its bucket, and in wm_extract), and there 52 for each run of points, of which there are at most 65,536. */
+static size_t merge_batch(uint64_t mem, size_t sources)
+{
+    const uint64_t each = mem / 8u / sources, runs = 65536u * 52u;
+    const uint64_t blocks = (each > runs + 65536u * 24u ? (each - runs) / 24u : each / 76u) / FOR64_SUPER;
+    return blocks < 1u ? 1u : blocks < WM_EXTRACT_MOST / FOR64_SUPER ? (size_t)blocks : WM_EXTRACT_MOST / FOR64_SUPER;
+}
+
+static void merge_srcs_free(struct merge_src *srcs, size_t n)
+{
+    for (size_t i = 0u; srcs != NULL && i < n; i++) {
+        free(srcs[i].bkts);
+        free(srcs[i].keys);
+        wm_cursor_free(srcs[i].wcur);
+        gpt2_cursor_free(srcs[i].cur);
+    }
+    free(srcs);
+}
+
 static int merge_src_refill(struct merge_src *s, int timed)
 {
+    const uint64_t a = s->next_block * FOR64_SUPER;
     s->pos = 0u;
     s->have = 0u;
-    if (s->next_block >= s->total_blocks)
-        return 0;
-    uint64_t blk = s->next_block;
-    if (gpt2_read_block_keys(s->cur, blk, s->keys, &s->have) != 0)
-        return -1;
-    if (timed && s->have > 0u) {
-        uint64_t a = blk * FOR64_SUPER;
-        if (wm_extract(s->wcur, a, a + (uint64_t)s->have, s->bkts) != 0)
+    for (size_t b = 0u, n = 0u; b < s->batch && s->next_block < s->total_blocks; b++, s->next_block++) {
+        if (gpt2_read_block_keys(s->cur, s->next_block, s->keys + s->have, &n) != 0)
             return -1;
+        s->have += n;
     }
-    s->next_block++;
-    return 0;
+    return timed && s->have > 0u ? wm_extract(s->wcur, a, a + (uint64_t)s->have, s->bkts) : 0;
 }
 
 static int64_t merge_src_ts(const struct merge_src *s)
@@ -3495,7 +3510,7 @@ enum merge_kind {
 };
 
 /* Streams `n_in` open v2 .gpt2 files directly into an open seekable `out_fp` (zero external sort). */
-static MAN_NOINLINE int merge_gpt2_stream(const struct tilefile *const *tfs, size_t n_in, FILE *out_fp,
+static NOINLINE int merge_gpt2_stream(const struct tilefile *const *tfs, size_t n_in, FILE *out_fp,
                                           int default_tmp_dfd, const struct manifest_merge_opts *opts,
                                           enum merge_kind kind, int64_t slot_anchor, uint32_t slot_step,
                                           int64_t slot_idx, struct build_header *hdr_out, char *err, size_t err_cap)
@@ -3506,8 +3521,8 @@ static MAN_NOINLINE int merge_gpt2_stream(const struct tilefile *const *tfs, siz
     }
     const int force_slot = kind == MERGE_SLOT;
     int timed = kind != MERGE_ROLLUP && tilefile_has_time(tfs[0]);
-    if (!timed && (force_slot || (opts != NULL && opts->has_grid))) {
-        man_set_err(err, err_cap, "--grid requires timed .gpt2 inputs");
+    if (!timed && (force_slot || (opts != NULL && (opts->has_grid || opts->by_time)))) {
+        man_set_err(err, err_cap, "%s requires timed .gpt2 inputs", force_slot || opts->has_grid ? "--grid" : "--by-time");
         return -1;
     }
     uint64_t total_points = 0u;
@@ -3516,11 +3531,16 @@ static MAN_NOINLINE int merge_gpt2_stream(const struct tilefile *const *tfs, siz
     int64_t raw_t_min_all = 0, raw_t_max_all = 0;
     int64_t common_ep = 0, common_anchor = 0;
     uint32_t common_step = 0u;
-    int all_same_step = 1, all_same_phase = 1, all_epoch_slot = 1, all_same_anchor = 1;
+    int all_same_step = 1, all_same_phase = 1, all_epoch_slot = 1, all_same_anchor = 1, all_by_time = 1;
 
     for (size_t i = 0u; i < n_in; i++) {
         if (tfs[i]->format != TILEFILE_FORMAT_V2) {
             man_set_err(err, err_cap, "merge requires v2 .gpt2 inputs");
+            return -1;
+        }
+        char name[5];
+        if (kind != MERGE_ROLLUP && gpt2_unknown_section(tfs[i]->v2, name)) {
+            man_set_err(err, err_cap, "input %zu has a section %s, which this program doesn't know", i + 1u, name);
             return -1;
         }
         if (kind != MERGE_ROLLUP && tilefile_has_time(tfs[i]) != timed) {
@@ -3545,6 +3565,8 @@ static MAN_NOINLINE int merge_gpt2_stream(const struct tilefile *const *tfs, siz
             int64_t rmax = wp != NULL ? wp->t_max : tmax_q;
             if (!is_es)
                 all_epoch_slot = 0;
+            if (gpt2_time_order_bytes(tfs[i]->v2) == 0u)
+                all_by_time = 0;
             if (!have_tb) {
                 t_min_q_all = tmin_q;
                 t_max_q_all = tmax_q;
@@ -3643,6 +3665,8 @@ static MAN_NOINLINE int merge_gpt2_stream(const struct tilefile *const *tfs, siz
                             common_step);
                 return -1;
             }
+            if (raw_t_max_all >= t_max_q_all && (uint64_t)raw_t_max_all - (uint64_t)t_max_q_all < common_step)
+                wm_p.t_max = raw_t_max_all; /* the last time itself, not only its bucket */
             wm_ptr = &wm_p;
         }
     }
@@ -3660,13 +3684,14 @@ static MAN_NOINLINE int merge_gpt2_stream(const struct tilefile *const *tfs, siz
     }
     if (write_slot)
         gpt2_writer_set_epoch_slot(w, out_anchor, out_slot, out_t_data_min);
+    const int with_times = timed && (all_by_time || (opts != NULL && opts->by_time)); /* does nothing for a file without points */
+    const int time_order_failed = with_times && gpt2_writer_set_time_order(w) != BUILD_OK;
 
     struct merge_src *srcs = sys_calloc(n_in, sizeof *srcs);
     size_t *heap = sys_calloc(n_in, sizeof *heap);
-    uint64_t *hx = sys_calloc(MAPSTATS_BUCKETS, sizeof *hx);
-    uint64_t *hy = sys_calloc(MAPSTATS_BUCKETS, sizeof *hy);
+    struct mapstats_count stats;
     int rc = -1;
-    if (srcs == NULL || heap == NULL || hx == NULL || hy == NULL) {
+    if (mapstats_count_start(&stats) != 0 || srcs == NULL || heap == NULL || time_order_failed) {
         man_set_err(err, err_cap, "out of memory allocating merge state");
         goto cleanup;
     }
@@ -3691,6 +3716,15 @@ static MAN_NOINLINE int merge_gpt2_stream(const struct tilefile *const *tfs, siz
             }
         }
         srcs[i].total_blocks = gpt2_block_count(tfs[i]->v2);
+        srcs[i].batch = merge_batch(mem_budget, n_in);
+        if (srcs[i].batch > srcs[i].total_blocks)
+            srcs[i].batch = srcs[i].total_blocks != 0u ? (size_t)srcs[i].total_blocks : 1u;
+        srcs[i].keys = sys_malloc(srcs[i].batch * FOR64_SUPER * sizeof *srcs[i].keys);
+        srcs[i].bkts = timed ? sys_malloc(srcs[i].batch * FOR64_SUPER * sizeof *srcs[i].bkts) : NULL;
+        if (srcs[i].keys == NULL || (timed && srcs[i].bkts == NULL)) {
+            man_set_err(err, err_cap, "out of memory");
+            goto cleanup;
+        }
         if (merge_src_refill(&srcs[i], timed) != 0) {
             man_set_err(err, err_cap, "corrupt input .gpt2 while merging");
             goto cleanup;
@@ -3703,10 +3737,6 @@ static MAN_NOINLINE int merge_gpt2_stream(const struct tilefile *const *tfs, siz
 
     struct build_header ghdr;
     memset(&ghdr, 0, sizeof ghdr);
-    uint64_t pixel[GEO_MAX_ZOOM + 1];
-    uint64_t same[GEO_MAX_ZOOM + 1];
-    memset(pixel, 0, sizeof pixel);
-    memset(same, 0, sizeof same);
 
     while (hn > 0u) {
         struct merge_src *s = &srcs[heap[0]];
@@ -3714,36 +3744,7 @@ static MAN_NOINLINE int merge_gpt2_stream(const struct tilefile *const *tfs, siz
         int64_t ts = timed ? merge_src_ts(s) : 0;
         s->pos++;
 
-        uint32_t x = 0u, y = 0u;
-        geo_split(code, &x, &y);
-        if (ghdr.count == 0u) {
-            ghdr.min_x = ghdr.max_x = x;
-            ghdr.min_y = ghdr.max_y = y;
-        } else {
-            if (x < ghdr.min_x)
-                ghdr.min_x = x;
-            if (x > ghdr.max_x)
-                ghdr.max_x = x;
-            if (y < ghdr.min_y)
-                ghdr.min_y = y;
-            if (y > ghdr.max_y)
-                ghdr.max_y = y;
-        }
-        hx[x >> 16]++;
-        hy[y >> 16]++;
-        for (unsigned z = 0u; z <= GEO_MAX_ZOOM; z++) {
-            uint64_t px = code >> (48u - 2u * z);
-            if (ghdr.count > 0u && px == pixel[z]) {
-                same[z]++;
-            } else {
-                pixel[z] = px;
-                same[z] = 1u;
-            }
-            if (same[z] > ghdr.max_pixel_count[z])
-                ghdr.max_pixel_count[z] = same[z];
-        }
-        ghdr.count++;
-
+        mapstats_count_point(&stats, &ghdr, code);
         if (wm_ptr != NULL) {
             bst = gpt2_writer_push_timed(w, code, wm_bucket_of(wm_ptr, ts));
         } else {
@@ -3766,13 +3767,9 @@ static MAN_NOINLINE int merge_gpt2_stream(const struct tilefile *const *tfs, siz
             merge_heap_sift(heap, hn, srcs, timed, 0u);
     }
 
-    if (ghdr.count > 0u) {
-        uint64_t cut = ghdr.count / 20u;
-        ghdr.view_min_x = mapstats_bucket_of_rank(hx, cut) << 16;
-        ghdr.view_min_y = mapstats_bucket_of_rank(hy, cut) << 16;
-        ghdr.view_max_x = (mapstats_bucket_of_rank(hx, ghdr.count - 1u - cut) << 16) | 0xFFFFu;
-        ghdr.view_max_y = (mapstats_bucket_of_rank(hy, ghdr.count - 1u - cut) << 16) | 0xFFFFu;
-    }
+    mapstats_count_end(&stats, &ghdr);
+    merge_srcs_free(srcs, n_in); /* the writer takes all of the memory now */
+    srcs = NULL;
     if (gpt2_writer_finish(w, &ghdr) != BUILD_OK) {
         man_set_err(err, err_cap, "failed finalizing merged .gpt2");
         goto cleanup;
@@ -3782,16 +3779,9 @@ static MAN_NOINLINE int merge_gpt2_stream(const struct tilefile *const *tfs, siz
     rc = 0;
 
 cleanup:
-    if (srcs != NULL) {
-        for (size_t i = 0u; i < n_in; i++) {
-            wm_cursor_free(srcs[i].wcur);
-            gpt2_cursor_free(srcs[i].cur);
-        }
-        free(srcs);
-    }
+    merge_srcs_free(srcs, n_in);
     free(heap);
-    free(hx);
-    free(hy);
+    free(stats.hist);
     gpt2_writer_free(w);
     if (own_tmp_dfd >= 0)
         close(own_tmp_dfd);
@@ -3799,7 +3789,7 @@ cleanup:
 }
 
 /* Merges some files of `m` into one new file in dfd: segments of one slot into a segment, or any files into a rollup. */
-static MAN_NOINLINE int man_merge_files(const struct manifest *m, const uint32_t *files, uint32_t n, int is_rollup,
+static NOINLINE int man_merge_files(const struct manifest *m, const uint32_t *files, uint32_t n, int is_rollup,
                                         const struct manifest_merge_opts *opts, int dfd, const char *ds_id,
                                         struct cand_seg *cand_out, char *err, size_t err_cap)
 {
@@ -3860,7 +3850,7 @@ int manifest_cmd_rollup(const char *manifest_path, const struct manifest_merge_o
     struct manifest *m = NULL;
     struct cand_seg *cands = NULL;
     uint32_t nc = 0u, files[MANIFEST_MAX_FILES];
-    if (manifest_open_at(dfd, base, NULL, &m, err, err_cap) != 0)
+    if (manifest_open_at(dfd, base, MANIFEST_UNASKED, &m, err, err_cap) != 0)
         goto done;
     /* An older rollup and the segments it doesn't cover hold all points, in fewer files. */
     const uint32_t n = manifest_files_to_ask(m, 0, 0, 0, 0, files);
@@ -3955,7 +3945,7 @@ int manifest_cmd_merge_compact(const char *in_manifest, const char *out_manifest
         goto done;
 
     /* Open input strictly through the pinned directory fd (dst_dfd when same_dir!). */
-    if (manifest_open_at(same_dir ? dst_dfd : in_dfd, in_base, NULL, &m, err, err_cap) != 0)
+    if (manifest_open_at(same_dir ? dst_dfd : in_dfd, in_base, MANIFEST_UNASKED, &m, err, err_cap) != 0)
         goto done;
     if (before_segs_out != NULL)
         *before_segs_out = m->seg_count;
@@ -3971,7 +3961,7 @@ int manifest_cmd_merge_compact(const char *in_manifest, const char *out_manifest
         next_gen = m->generation + 1u;
     } else if (fstatat(dst_dfd, dst_base, &existing_dst_st, AT_SYMLINK_NOFOLLOW) == 0) {
         struct manifest *dst_existing = NULL;
-        if (manifest_open_at(dst_dfd, dst_base, NULL, &dst_existing, err, err_cap) != 0)
+        if (manifest_open_at(dst_dfd, dst_base, MANIFEST_UNASKED, &dst_existing, err, err_cap) != 0)
             goto done;
         uint64_t dg = dst_existing->generation;
         manifest_close(dst_existing);
@@ -3996,7 +3986,8 @@ int manifest_cmd_merge_compact(const char *in_manifest, const char *out_manifest
         uint32_t j = i + 1u;
         while (j < m->seg_count && m->segs[j].slot_index == m->segs[i].slot_index)
             j++;
-        if (j - i == 1u) { /* alone in its slot, or the rollup */
+        const int lacks_order = opts != NULL && opts->by_time && i < m->seg_count && gpt2_time_order_bytes(m->segs[i].tf.v2) == 0u;
+        if (j - i == 1u && !lacks_order) { /* alone in its slot, or the rollup */
             const struct manifest_seg *s = &m->segs[i];
             char cname[MANIFEST_NAME_MAX];
             if (format_canon_seg_name(ds_id, i < m->seg_count ? &s->slot_index : NULL, s->fp1, cname, err, err_cap) != 0)
@@ -4088,7 +4079,7 @@ int manifest_cmd_merge_to_gpt2(const char *const *inputs, size_t input_n, const 
                 goto done;
             }
             struct manifest *om = NULL;
-            if (manifest_open(inputs[i], NULL, &om, err, err_cap) != 0)
+            if (manifest_open(inputs[i], MANIFEST_UNASKED, &om, err, err_cap) != 0)
                 goto done;
             opened_mans[opened_mans_n++] = om;
             if (all_n + om->seg_count > MANIFEST_MAX_SEGMENTS) {
@@ -4106,6 +4097,8 @@ int manifest_cmd_merge_to_gpt2(const char *const *inputs, size_t input_n, const 
                 man_set_err(err, err_cap, "%s: failed to open as valid .gpt2", inputs[i]);
                 goto done;
             }
+            if (owned_tfs[owned_n].v2 != NULL)
+                gpt2_drop_time_order(owned_tfs[owned_n].v2); /* before the next one comes */
             all_tfs[all_n++] = &owned_tfs[owned_n];
             owned_n++;
         }

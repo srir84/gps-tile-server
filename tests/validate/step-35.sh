@@ -1,7 +1,7 @@
 #!/bin/bash
 # step-35.sh: validates Step 35 (monthly-NYC ABBA proof artifacts & synthetic smoke, Sans-I/O
 # ReadBatch planner in src/read_batch.h / src/wm.c / src/gpt2.c, standalone area.o link,
-# freestanding read_batch.h check, opt-in WILLNEED compile check, and <= +5,120 B size gate).
+# freestanding read_batch.h check, and <= +5,120 B size gate).
 set -u
 # shellcheck source=lib.sh
 source "$(dirname "$0")/lib.sh"
@@ -42,7 +42,7 @@ int main(void) {
 }
 EOF
 "${CC:-cc}" -std=c11 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror -O2 -D_FILE_OFFSET_BITS=64 -pthread -Isrc \
-    "$work/area_link.c" src/area.c src/tilefile.c src/threadctx.c src/gpt2.c src/wm.c src/cache.c src/for64.c src/geo.c src/import.c \
+    "$work/area_link.c" src/ahead.c src/area.c src/tilefile.c src/threadctx.c src/gpt2.c src/wm.c src/cache.c src/for64.c src/geo.c src/import.c \
     -lm -lz -o "$work/area_link" && "$work/area_link" ||
     fail "Step 19 standalone area.o link check failed"
 ok "read_batch.h freestanding C11 check & Step 19 standalone area.o link passed"
@@ -98,7 +98,8 @@ PY
 STEP30_SKIP_DOCKER=1 bash "$ROOT/tests/validate/step-30.sh" >/dev/null || fail "step-30.sh doc/anchor check failed"
 ok "step-30.sh doc/anchor/release verification green"
 
-# 5. Verify native + manylinux_2_28 size gates (<= 446,032 B x86_64, <= 524,288 B all targets) & opt-in WILLNEED build on Linux.
+# 5. Verify native + manylinux_2_28 size gates (<= 446,032 B x86_64, <= 524,288 B all targets).
+# The switched-off read-ahead hint that this step compiled here, too, is gone: step 47 has one that is always on (src/ahead.h).
 SOURCE_DATE_EPOCH=1700000000 bash "$ROOT/tools/release.sh" --package-only test "$work/rel-native" >/dev/null ||
     fail "native release build failed"
 pkg=$(ls "$work/rel-native"/gpstiles-test-*.tar.gz)
@@ -109,7 +110,7 @@ ok "native release size-gate passed"
 ML_ARM64="quay.io/pypa/manylinux_2_28_aarch64@sha256:1f465d74b21124b939ef162897c89b92d97d287e3e82480618edd5a9ae5126a6"
 ML_X86="quay.io/pypa/manylinux_2_28_x86_64@sha256:70ef1f19865cfe172f19bc340a8937d119f29a00822803ae3f1880a6e5ae4de7"
 if [ "${STEP35_SKIP_DOCKER:-0}" = "1" ]; then
-    echo "  SKIPPED (manylinux_2_28 size-gate & Linux WILLNEED compile check): STEP35_SKIP_DOCKER=1"
+    echo "  SKIPPED (manylinux_2_28 size-gate): STEP35_SKIP_DOCKER=1"
     skipped=1
 elif command -v docker > /dev/null 2>&1 && docker info > /dev/null 2>&1; then
     for pair in "arm64:$ML_ARM64:524288" "x86_64:$ML_X86:${STEP35_X86_CAP:-524288}"; do
@@ -122,10 +123,8 @@ elif command -v docker > /dev/null 2>&1 && docker info > /dev/null 2>&1; then
                 RELEASE_MAX_GLIBC=2.28 SOURCE_DATE_EPOCH=1700000000 bash tools/release.sh --package-only test /tmp/out >/dev/null
                 pkg=\$(ls /tmp/out/gpstiles-test-*.tar.gz)
                 GITHUB_STEP_SUMMARY='' bash tools/size-gate.sh --candidate \"\$pkg\" --max-bytes $cap --min-arm64-gap 8192 --label \"step35-$arch\"
-                # Also compile wm.c with -DGPSTILES_ENABLE_WILLNEED to guarantee opt-in POSIX_FADV_WILLNEED stays warning-free!
-                cc -std=c11 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror -O2 -D_FILE_OFFSET_BITS=64 -DGPSTILES_ENABLE_WILLNEED -Isrc -c src/wm.c -o /tmp/wm_wn.o
-            " 2>&1) || fail "manylinux_2_28 ($arch) size-gate/WILLNEED check failed: $d_out"
-            ok "manylinux_2_28 ($arch) size-gate & opt-in WILLNEED compile green ($(echo "$d_out" | grep 'size-gate \[PASS\]'))"
+            " 2>&1) || fail "manylinux_2_28 ($arch) size-gate failed: $d_out"
+            ok "manylinux_2_28 ($arch) size-gate green ($(echo "$d_out" | grep 'size-gate \[PASS\]'))"
         else
             echo "  SKIPPED (manylinux_2_28 $arch): image not present locally"
             skipped=1

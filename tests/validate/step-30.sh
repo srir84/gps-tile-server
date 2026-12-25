@@ -248,7 +248,7 @@ def verify_granule_table(text, heading):
             assert row[idx] == f"{int(gp[cls]['selected']):,}", (ds_lbl, cls, row[idx], gp[cls])
 
 def verify_readme_summary_table(readme_txt):
-    _, rows = parse_table_after(readme_txt, "## Benchmarks")
+    _, rows = parse_table_after(readme_txt, "### Against PostGIS, and ClickHouse as step 30 had it")
     assert len(rows) == 12, (len(rows), rows)
     cur_ds = None
     seen = {}

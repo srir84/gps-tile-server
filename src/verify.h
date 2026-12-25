@@ -13,7 +13,8 @@ enum verify_status {
     VERIFY_UNFINISHED,
     VERIFY_NOT_REGULAR,
     VERIFY_IO_ERROR,
-    VERIFY_NO_MEMORY
+    VERIFY_NO_MEMORY,
+    VERIFY_UNKNOWN /* the file has a section that only a later program knows: it may be all right */
 };
 
 struct verify_result {
@@ -26,6 +27,7 @@ struct verify_result {
     int has_time;           /* 1 if v2 Wavelet Matrix time index present */
     uint32_t wm_bits;       /* v2 WM bit width (1..16) */
     uint64_t wm_chunks;     /* total WM 4 KiB chunks verified across all levels */
+    uint64_t time_blocks;   /* superblocks with the points once more, in the order of their times; 0: the file has none */
     int legacy_1pct;        /* 1 if v1 view_box matched Step 11 legacy 1% trim (not 5%) */
     uint64_t fp1;           /* v2 128-bit content fingerprint (matches gpt2_header_fingerprint) */
     uint64_t fp2;

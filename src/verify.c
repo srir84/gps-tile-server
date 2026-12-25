@@ -541,6 +541,8 @@ struct vr_v2_meta {
     int64_t grid_anchor;
     int64_t slot_index;
     int64_t t_data_min;
+    uint64_t order_off, order_size;    /* the points in the order of their times; size 0: there are none */
+    uint32_t order_crc32;
 };
 
 static int vr_is_v2_placeholder(const unsigned char h[GPT2_HEADER_SIZE])
@@ -592,7 +594,7 @@ static int vr_parse_v2_header(const unsigned char in[GPT2_HEADER_SIZE], uint64_t
     }
 
     uint32_t flags = load_le32(in + 20);
-    if ((flags & ~(GPT2_FLAG_WM_TIME | GPT2_FLAG_EPOCH_SLOT | GPT2_FLAG_LOCAL_WM_BASE)) != 0u) {
+    if ((flags & ~(GPT2_FLAG_WM_TIME | GPT2_FLAG_EPOCH_SLOT | GPT2_FLAG_LOCAL_WM_BASE | GPT2_FLAG_SECTIONS)) != 0u) {
         vr_set_err(r, VERIFY_CORRUPT, "header", 0, "unknown header flags 0x%08" PRIx32 " (offset 20)", flags);
         return -1;
     }
@@ -606,7 +608,7 @@ static int vr_parse_v2_header(const unsigned char in[GPT2_HEADER_SIZE], uint64_t
     }
     size_t res_start = (flags & GPT2_FLAG_EPOCH_SLOT) != 0u ? 404u : 380u;
     for (size_t i = res_start; i < GPT2_HEADER_SIZE; i++) {
-        if (in[i] != 0u) {
+        if (in[i] != 0u && !((flags & GPT2_FLAG_SECTIONS) != 0u && i >= 408u && i < 504u)) {
             vr_set_err(r, VERIFY_CORRUPT, "header", 0, "non-zero reserved header byte at offset %zu", i);
             return -1;
         }
@@ -725,7 +727,31 @@ static int vr_parse_v2_header(const unsigned char in[GPT2_HEADER_SIZE], uint64_t
         vr_set_err(r, VERIFY_CORRUPT, "header", 0, "pidx extends past EOF");
         return -1;
     }
-    uint64_t end_pidx = m->pidx_off + pidx_bytes;
+    uint64_t at = m->pidx_off + pidx_bytes; /* the end of the part before */
+    for (unsigned i = 0u, n = 0u; (flags & GPT2_FLAG_SECTIONS) != 0u && i < GPT2_SECTIONS; i++) {
+        static const unsigned char UNUSED[24];
+        const unsigned char *rec = in + 408u + 24u * i;
+        if (i > 0u && memcmp(rec, UNUSED, sizeof UNUSED) == 0)
+            continue;
+        const uint64_t off = load_le64(rec + 8), size = load_le64(rec + 16);
+        const int by_time = memcmp(rec, GPT2_TIME_ORDER, 4u) == 0;
+        int good = n++ == i && (!by_time || (flags & GPT2_FLAG_WM_TIME) != 0u) && off == ((at + 63u) & ~UINT64_C(63)) &&
+                   off < m->file_size && size != 0u && size <= m->file_size - off;
+        for (unsigned k = 0u; k < 4u; k++)
+            good &= rec[k] >= 'A' && rec[k] <= 'Z';
+        for (unsigned k = 0u; k < i; k++)
+            good &= memcmp(in + 408u + 24u * k, rec, 4u) != 0;
+        if (!good) {
+            vr_set_err(r, VERIFY_CORRUPT, "header", 0, "section %u: wrong name, place or size, or no times (offset %u)", i, 408u + 24u * i);
+            return -1;
+        }
+        if (by_time) {
+            m->order_crc32 = load_le32(rec + 4);
+            m->order_off = off;
+            m->order_size = size;
+        }
+        at = off + size;
+    }
 
     if ((flags & GPT2_FLAG_WM_TIME) == 0u) {
         if (m->wm_off != 0u || m->wm_bytes != 0u || m->t_epoch != 0 || m->t_step != 0u || m->wm_crc32 != 0u ||
@@ -733,18 +759,18 @@ static int vr_parse_v2_header(const unsigned char in[GPT2_HEADER_SIZE], uint64_t
             vr_set_err(r, VERIFY_CORRUPT, "header", 0, "non-zero WM header fields without WM flag");
             return -1;
         }
-        if (end_pidx != m->file_size) {
+        if (at != m->file_size) {
             vr_set_err(r, VERIFY_CORRUPT, "header", 0, "trailing bytes after pidx (end=%" PRIu64 ", size=%" PRIu64 ")",
-                       end_pidx, m->file_size);
+                       at, m->file_size);
             return -1;
         }
     } else {
         if (m->wm_bits == 0u || m->wm_bits > WM_MAX_BITS || m->t_step == 0u || h->count == 0u ||
-            end_pidx > UINT64_MAX - 63u) {
+            at > UINT64_MAX - 63u) {
             vr_set_err(r, VERIFY_CORRUPT, "header", 0, "invalid WM parameters in header");
             return -1;
         }
-        uint64_t want_wm_off = (end_pidx + 63u) & ~UINT64_C(63);
+        uint64_t want_wm_off = (at + 63u) & ~UINT64_C(63);
         uint64_t want_wm = wm_section_bytes(h->count, m->wm_bits);
         if (want_wm == 0u || m->wm_off != want_wm_off || m->wm_bytes != want_wm || m->wm_off > m->file_size ||
             m->wm_bytes != m->file_size - m->wm_off) {
@@ -943,24 +969,42 @@ static uint64_t vr_wm_line_rank_prefix(const uint64_t w[7], unsigned off)
     return r1;
 }
 
+/* Between two parts of the file, each of which begins at a multiple of 64, lie zeros. */
+static int vr_padding(const struct vr_src *src, uint64_t from, uint64_t to, struct verify_result *r)
+{
+    unsigned char pbuf[64] = {0};
+    if (to != from && vr_read_exact(src, pbuf, (size_t)(to - from), from, r, "padding") != 0)
+        return -1;
+    for (size_t i = 0u; i < sizeof pbuf; i++) {
+        if (pbuf[i] != 0u) {
+            vr_set_err(r, VERIFY_CORRUPT, "padding", 0, "non-zero alignment pad byte at offset %" PRIu64, from + (uint64_t)i);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* The same before each section of the header's list and before the time index. Returns the first section that this program doesn't
+ * know, or NULL. */
+static const unsigned char *vr_gaps(const struct vr_src *src, const unsigned char in[GPT2_HEADER_SIZE], const struct vr_v2_meta *m,
+                                    struct verify_result *r)
+{
+    const unsigned char *unknown = NULL;
+    uint64_t at = m->pidx_off + m->pidx_count * GPT2_PENTRY_WIRE_SIZE;
+    for (const unsigned char *rec = in + 408u; (m->flags & GPT2_FLAG_SECTIONS) != 0u && rec < in + 504u && rec[0] != 0u; rec += 24u) {
+        const uint64_t off = load_le64(rec + 8);
+        if (vr_padding(src, at, off, r) != 0)
+            return NULL;
+        at = off + load_le64(rec + 16);
+        if (unknown == NULL && memcmp(rec, GPT2_TIME_ORDER, 4u) != 0)
+            unknown = rec;
+    }
+    return m->wm_off != 0u && vr_padding(src, at, m->wm_off, r) != 0 ? NULL : unknown;
+}
+
 static int vr_verify_wm(const struct vr_src *src, const struct build_header *hdr, const struct vr_v2_meta *m,
                         uint64_t *wm_fp1_out, uint64_t *wm_fp2_out, uint64_t *wm_chunks_out, struct verify_result *r)
 {
-    uint64_t end_pidx = m->pidx_off + m->pidx_count * GPT2_PENTRY_WIRE_SIZE;
-    size_t pad = (size_t)(m->wm_off - end_pidx);
-    if (pad > 0u) {
-        unsigned char pbuf[64];
-        if (vr_read_exact(src, pbuf, pad, end_pidx, r, "padding") != 0)
-            return -1;
-        for (size_t i = 0u; i < pad; i++) {
-            if (pbuf[i] != 0u) {
-                vr_set_err(r, VERIFY_CORRUPT, "padding", 0, "non-zero WM alignment pad byte at offset %" PRIu64,
-                           end_pidx + (uint64_t)i);
-                return -1;
-            }
-        }
-    }
-
     unsigned char whdr[WM_HEADER_SIZE];
     if (vr_read_exact(src, whdr, sizeof whdr, m->wm_off, r, "wm_header") != 0)
         return -1;
@@ -1300,9 +1344,110 @@ static int vr_wm_buckets(struct wm_cursor *wc, uint64_t a, uint64_t b, uint16_t 
     return -1;
 }
 
+/* The points in the order of their times: every block, the directory, and that each bucket has the same points as by place, in the
+ * same order. For that `seen` has a number per bucket that was made from the bucket's keys by place, one after the other
+ * (vr_chain); two different lists of keys give the same number by accident once in 2^64 times. So this also finds a point too few
+ * and blocks out of order. */
+static uint64_t vr_chain(uint64_t so_far, uint64_t key)
+{
+    return vr_mix64(so_far + key) + UINT64_C(0x9e3779b97f4a7c15);
+}
+
+static int vr_verify_time_order(const struct vr_src *src, const struct build_header *hdr, const struct vr_v2_meta *m, uint32_t buckets,
+                                const uint64_t *seen, struct verify_result *r)
+{
+    const char *const what = "time_order";
+    const uint64_t end = m->order_off + m->order_size, ends_off = end - buckets * UINT64_C(8);
+    uint64_t *keys = sys_malloc(FOR64_SUPER * sizeof *keys);
+    unsigned char *raw = sys_malloc(FOR64_MAX_SUPER_BYTES), *bufs = sys_malloc(4u * VR_DIR_BUF_BYTES), v[8];
+    int rc = -1;
+    if (keys == NULL || raw == NULL || bufs == NULL) {
+        vr_set_err(r, VERIFY_NO_MEMORY, what, ENOMEM, "out of memory");
+        goto done;
+    }
+    struct vr_stream ends, first, offs, crcs;
+    vr_stream_init(&ends, src, ends_off, end, bufs, VR_DIR_BUF_BYTES, 0);
+    uint64_t blocks = 0u, sum = 0u;
+    for (uint32_t k = 0u; k < buckets; k++) {
+        if (vr_stream_read(&ends, v, 8u, r, what) != 0)
+            goto done;
+        const uint64_t points = load_le64(v) - sum; /* far too many if the number goes down */
+        if (points > hdr->count - sum) {
+            vr_set_err(r, VERIFY_CORRUPT, what, 0, "the points up to bucket %" PRIu32 " are fewer than before, or too many", k);
+            goto done;
+        }
+        blocks += (points + FOR64_SUPER - 1u) / FOR64_SUPER;
+        sum += points;
+    }
+    const uint64_t first_off = ends_off - (blocks * 20u + 8u), offs_off = first_off + blocks * 8u, crcs_off = offs_off + (blocks + 1u) * 8u;
+    vr_stream_init(&ends, src, first_off, end, bufs, VR_DIR_BUF_BYTES, 1);
+    while (vr_stream_remaining(&ends) != 0u) {
+        if (vr_stream_read(&ends, v, vr_stream_remaining(&ends) < 8u ? 4u : 8u, r, what) != 0)
+            goto done;
+    }
+    if (ends.crc != m->order_crc32) {
+        vr_set_err(r, VERIFY_CORRUPT, what, 0, "directory CRC-32 mismatch (stored=0x%08" PRIx32 ", actual=0x%08" PRIx32 ")",
+                   m->order_crc32, ends.crc);
+        goto done;
+    }
+
+    vr_stream_init(&ends, src, ends_off, end, bufs, VR_DIR_BUF_BYTES, 0);
+    vr_stream_init(&first, src, first_off, offs_off, bufs + VR_DIR_BUF_BYTES, VR_DIR_BUF_BYTES, 0);
+    vr_stream_init(&offs, src, offs_off, crcs_off, bufs + 2u * VR_DIR_BUF_BYTES, VR_DIR_BUF_BYTES, 0);
+    vr_stream_init(&crcs, src, crcs_off, ends_off, bufs + 3u * VR_DIR_BUF_BYTES, VR_DIR_BUF_BYTES, 0);
+    if (vr_stream_read(&offs, v, 8u, r, what) != 0)
+        goto done;
+    uint64_t at = load_le64(v), b = 0u;
+    int fits = at == m->order_off;
+    sum = 0u;
+    for (uint32_t k = 0u; fits && k < buckets; k++) {
+        if (vr_stream_read(&ends, v, 8u, r, what) != 0)
+            goto done;
+        uint64_t left = load_le64(v) - sum, chain = k;
+        sum += left;
+        for (; left > 0u; b++) {
+            const size_t n = left < FOR64_SUPER ? (size_t)left : FOR64_SUPER;
+            unsigned char f[8], o[8], c[4];
+            if (vr_stream_read(&first, f, 8u, r, what) != 0 || vr_stream_read(&offs, o, 8u, r, what) != 0 ||
+                vr_stream_read(&crcs, c, 4u, r, what) != 0)
+                goto done;
+            const uint64_t next = load_le64(o), len = next - at; /* far too large if it ends before it begins */
+            fits = len <= FOR64_MAX_SUPER_BYTES;
+            if (fits) {
+                if (vr_read_exact(src, raw, (size_t)len, at, r, what) != 0)
+                    goto done;
+                fits = vr_crc32(0u, raw, (size_t)len) == load_le32(c) && for64_decode_super(raw, (size_t)len, n, keys) == 0 &&
+                       keys[0] == load_le64(f);
+            }
+            if (!fits)
+                break; /* b is its number */
+            for (size_t i = 0u; i < n; i++)
+                chain = vr_chain(chain, keys[i]);
+            at = next;
+            left -= n;
+        }
+        if (fits && chain != seen[k]) {
+            vr_set_err(r, VERIFY_CORRUPT, what, 0, "bucket %" PRIu32 " has other points by time than by place", k);
+            goto done;
+        }
+    }
+    if (!fits || at != first_off) {
+        vr_set_err(r, VERIFY_CORRUPT, what, 0, "superblock %" PRIu64 " by time has a wrong place, CRC-32, encoding or order", b);
+        goto done;
+    }
+    r->time_blocks = blocks;
+    rc = 0;
+done:
+    free(bufs);
+    free(raw);
+    free(keys);
+    return rc;
+}
+
 /* The points of one code must be in time order. Reads the codes of many blocks, then the times of the repeated ones: in
  * the lower levels of the time index they are far apart, and in a larger batch more of them are close together. Half of
- * this batch would take 1.9 times as long for New York's taxis. */
+ * this batch would take 1.9 times as long for New York's taxis. A file with its points in the order of their times, too: reads all
+ * times, and checks that part. */
 static int vr_verify_equal_code_buckets(const struct vr_src *src, const struct build_header *hdr,
                                         const struct vr_v2_meta *m, unsigned char *stage, struct verify_result *r)
 {
@@ -1323,11 +1468,16 @@ static int vr_verify_equal_code_buckets(const struct vr_src *src, const struct b
     uint64_t *keys = sys_malloc(FOR64_SUPER * sizeof *keys), key = UINT64_MAX; /* no code is that large */
     unsigned char *same = sys_malloc(BATCH * FOR64_SUPER + 1u);                /* 1: the code of the point before */
     uint16_t *bkts = sys_malloc((BATCH * FOR64_SUPER + 1u) * sizeof *bkts);
+    const uint32_t buckets = m->order_size != 0u ? wm_get_params(wm)->max_bucket + 1u : 0u;
+    uint64_t *seen = buckets != 0u ? sys_malloc(buckets * sizeof *seen) : NULL; /* see vr_verify_time_order */
+    uint64_t *all = buckets != 0u ? sys_malloc((BATCH * FOR64_SUPER + 1u) * sizeof *all) : NULL;
     int rc = -1;
-    if (wc == NULL || sb_buf == NULL || keys == NULL || same == NULL || bkts == NULL) {
+    if (wc == NULL || sb_buf == NULL || keys == NULL || same == NULL || bkts == NULL || (buckets != 0u && (seen == NULL || all == NULL))) {
         vr_set_err(r, VERIFY_NO_MEMORY, "wm_chunk", ENOMEM, "out of memory");
         goto done;
     }
+    for (uint32_t k = 0u; k < buckets; k++)
+        seen[k] = k;
     struct vr_stream bo_st;
     uint64_t bo_off = m->dir_off + m->block_count * 8u;
     vr_stream_init(&bo_st, src, bo_off, bo_off + (m->block_count + 1u) * 8u, stage, VR_STAGE_BYTES, 0);
@@ -1354,6 +1504,8 @@ static int vr_verify_equal_code_buckets(const struct vr_src *src, const struct b
             goto done;
         }
         prev_off = next_off;
+        if (buckets != 0u)
+            memcpy(all + n, keys, bn * sizeof *keys);
         for (size_t k = 0u; k < bn; k++) {
             same[n++] = keys[k] == key;
             key = keys[k];
@@ -1362,12 +1514,19 @@ static int vr_verify_equal_code_buckets(const struct vr_src *src, const struct b
             continue;
 
         size_t from = 1u, to = n; /* the first and the last repeated code */
-        while (from < to && !same[from])
+        while (buckets == 0u && from < to && !same[from])
             from++;
-        while (from < to && !same[to - 1u])
+        while (buckets == 0u && from < to && !same[to - 1u])
             to--;
-        if (from < to && vr_wm_buckets(wc, pos + from - 1u, pos + to, bkts + from - 1u, r) != 0)
+        if ((from < to || buckets != 0u) && vr_wm_buckets(wc, pos + from - 1u, pos + to, bkts + from - 1u, r) != 0)
             goto done;
+        for (size_t k = pos == 0u ? 0u : 1u; buckets != 0u && k < n; k++) {
+            if (bkts[k] >= buckets) {
+                vr_set_err(r, VERIFY_CORRUPT, "wm_chunk", 0, "a time after the last one at index %" PRIu64, pos + k);
+                goto done;
+            }
+            seen[bkts[k]] = vr_chain(seen[bkts[k]], all[k]);
+        }
         for (size_t k = from; k < to; k++) {
             if (same[k] & (bkts[k] < bkts[k - 1u])) {
                 vr_set_err(r, VERIFY_CORRUPT, "wm_chunk", 0,
@@ -1380,8 +1539,10 @@ static int vr_verify_equal_code_buckets(const struct vr_src *src, const struct b
         pos += n - 1u; /* `key` is the code of this one */
         n = 1u;
     }
-    rc = 0;
+    rc = buckets != 0u ? vr_verify_time_order(src, hdr, m, buckets, seen, r) : 0;
 done:
+    free(all);
+    free(seen);
     free(bkts);
     free(same);
     free(keys);
@@ -1753,11 +1914,14 @@ static enum verify_status verify_v2(const struct vr_src *src, const unsigned cha
     zs = NULL;
 
     /* Pass 3: zero alignment padding + streaming Wavelet Matrix chunks & extrema. */
+    const unsigned char *unknown = vr_gaps(src, hbuf, &m, r);
+    if (r->status != VERIFY_OK)
+        goto cleanup;
     if ((m.flags & GPT2_FLAG_WM_TIME) != 0u) {
         uint64_t wm_fp1 = 0u, wm_fp2 = 0u, wm_chks = 0u;
         if (vr_verify_wm(src, &hdr, &m, &wm_fp1, &wm_fp2, &wm_chks, r) != 0)
             goto cleanup;
-        if (has_equal_codes && vr_verify_equal_code_buckets(src, &hdr, &m, stage, r) != 0)
+        if ((has_equal_codes || m.order_size != 0u) && vr_verify_equal_code_buckets(src, &hdr, &m, stage, r) != 0)
             goto cleanup;
         r->wm_chunks = wm_chks;
         vr_fp_u64(&fp_a, &fp_b, UINT64_C(1));
@@ -1769,6 +1933,8 @@ static enum verify_status verify_v2(const struct vr_src *src, const unsigned cha
 
     r->fp1 = vr_mix64(fp_a ^ (fp_b >> 13));
     r->fp2 = vr_mix64(fp_b ^ (fp_a << 7));
+    if (unknown != NULL)
+        vr_set_err(r, VERIFY_UNKNOWN, "header", 0, "it has a section %.4s, which this program doesn't know. The rest is right", (const char *)unknown);
 
 cleanup:
     free(stage);

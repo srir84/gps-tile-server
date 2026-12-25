@@ -13,12 +13,14 @@
 #include <string.h>
 #include <zlib.h>
 
+#include "ahead.h"
 #include "area.h"
 #include "build.h"
 #include "for64.h"
 #include "geo.h"
 #include "gpt2.h"
 #include "import.h"
+#include "threadctx.h"
 #include "tilefile.h"
 #include "verify.h"
 #include "wm.h"
@@ -29,16 +31,46 @@
 static uint64_t g_tile_counts[GPT2_TILE_PIXELS];
 static uint64_t g_tile_counts_t[GPT2_TILE_PIXELS];
 
-static uint64_t g_gpt2_verified_hits;
+static uint64_t g_gpt2_verified_hits, g_gpt2_by_time_hits;
 
 uint64_t fuzz_gpt2_verified_hits(void)
 {
     return g_gpt2_verified_hits;
 }
 
+uint64_t fuzz_gpt2_by_time_hits(void)
+{
+    return g_gpt2_by_time_hits;
+}
+
 static void fuzz_abort(void)
 {
     abort();
+}
+
+/* No read is slow in a file in memory, so nothing would ever be said about what is read next (src/ahead.h). It is said all the same if
+ * one was slow before the question, and behind everything that was said. All of it must lie in the file. */
+static uint64_t g_file_size, g_said;
+
+static void slow_read(void)
+{
+    struct threadctx *t = threadctx_get();
+    if (t != NULL)
+        t->waited = 1;
+}
+
+static int hear(int said, uint64_t off, uint64_t size)
+{
+    if (said && (size == 0u || off > g_file_size || size > g_file_size - off))
+        fuzz_abort();
+    g_said++;
+    slow_read();
+    return 1;
+}
+
+uint64_t fuzz_gpt2_said(void)
+{
+    return g_said;
 }
 
 static uint32_t le32(const uint8_t *p)
@@ -211,7 +243,33 @@ static int repair_gpt2_crcs(uint8_t *buf, size_t size, int fix_wm_struct, int sk
         }
     }
 
-    /* 4. Header CRC-32 LAST. */
+    /* 4. The points by time: each block's CRC, then that of the tables. The first record must be theirs. */
+    if ((flags & GPT2_FLAG_SECTIONS) != 0u && memcmp(buf + 408, GPT2_TIME_ORDER, 4u) == 0 && skip_section != 7) {
+        const uint64_t off = le64(buf + 416), len = le64(buf + 424), wm_off = le64(buf + 344);
+        const uint64_t buckets = range_ok(size, wm_off, WM_HEADER_SIZE) ? (uint64_t)le32(buf + wm_off + 48u) + 1u : 0u;
+        if (range_ok(size, off, len) && buckets > 0u && buckets <= len / 8u) {
+            const uint64_t ends = off + len - buckets * 8u;
+            uint64_t blocks = 0u, sum = 0u;
+            for (uint64_t k = 0u; k < buckets; k++) {
+                const uint64_t end = le64(buf + ends + 8u * k);
+                if (end < sum || end - sum > size)
+                    return 1;
+                blocks += (end - sum + 4095u) / 4096u;
+                sum = end;
+            }
+            if (blocks * 20u + 8u <= ends - off) {
+                const uint64_t dir = ends - blocks * 20u - 8u;
+                for (uint64_t b = 0u; b < blocks; b++) {
+                    const uint64_t from = le64(buf + dir + (blocks + b) * 8u), to = le64(buf + dir + (blocks + b + 1u) * 8u);
+                    if (to > from && range_ok(size, from, to - from))
+                        put32(buf + dir + (2u * blocks + 1u) * 8u + 4u * b, (uint32_t)crc32(0u, buf + from, (uInt)(to - from)));
+                }
+                put32(buf + 412, (uint32_t)crc32(0u, buf + dir, (uInt)(off + len - dir)));
+            }
+        }
+    }
+
+    /* 5. Header CRC-32 LAST. */
     if (skip_section != 6) {
         uint8_t hcopy[GPT2_HEADER_SIZE];
         memcpy(hcopy, buf, GPT2_HEADER_SIZE);
@@ -254,7 +312,7 @@ size_t LLVMFuzzerCustomMutator(uint8_t *Data, size_t Size, size_t MaxSize, unsig
             else
                 Data[pos] = 0xFFu;
         }
-        int skip = (roll >= 60u) ? (int)(1u + (prng_next(&rng) % 6u)) : 0;
+        int skip = (roll >= 60u) ? (int)(1u + (prng_next(&rng) % 7u)) : 0;
         int fix_wm = (prng_next(&rng) & 1u) != 0u;
         (void)repair_gpt2_crcs(Data + base, plen, fix_wm, skip);
         return Size;
@@ -450,8 +508,6 @@ static void run_verified_cross_oracle(const struct tilefile *tf, const struct ve
         uint64_t tc_full = 0u, tc_sub = 0u;
         if (area_count_checked_time(tf, &box, tmin, tmax, &tc_full, NULL) != AREA_OK || tc_full != brute_box)
             fuzz_abort();
-        if (area_count_checked_time(tf, &box, t_lo, t_hi, &tc_sub, NULL) != AREA_OK)
-            fuzz_abort();
         uint64_t brute_sub_box = 0u;
         memset(g_brute_pix_t, 0, sizeof g_brute_pix_t);
         uint64_t brute_sub_tile = 0u;
@@ -469,13 +525,19 @@ static void run_verified_cross_oracle(const struct tilefile *tf, const struct ve
                 brute_sub_tile++;
             }
         }
-        if (tc_sub != brute_sub_box)
-            fuzz_abort();
-
-        uint64_t ttp_sub = 0u;
-        if (tilefile_tile_counts_time(tf, tile.zoom, tile.x, tile.y, t_lo, t_hi, g_tile_counts_t, &ttp_sub) != 0 ||
-            ttp_sub != brute_sub_tile || memcmp(g_tile_counts_t, g_brute_pix_t, sizeof g_brute_pix_t) != 0)
-            fuzz_abort();
+        /* By the way that the program takes, from the points by place, and from those by time where the file has them. */
+        for (int way = 0; way < 3; way++) {
+            gpt2_set_way_for_test(way);
+            slow_read();
+            if (area_count_checked_time(tf, &box, t_lo, t_hi, &tc_sub, NULL) != AREA_OK || tc_sub != brute_sub_box)
+                fuzz_abort();
+            uint64_t ttp_sub = 0u;
+            if (tilefile_tile_counts_time(tf, tile.zoom, tile.x, tile.y, t_lo, t_hi, g_tile_counts_t, &ttp_sub) != 0 ||
+                ttp_sub != brute_sub_tile || memcmp(g_tile_counts_t, g_brute_pix_t, sizeof g_brute_pix_t) != 0)
+                fuzz_abort();
+        }
+        gpt2_set_way_for_test(0);
+        g_gpt2_by_time_hits += gpt2_time_order_bytes(tf->v2) != 0u;
 
         /* Partition additivity across [tmin, b_end] + [b_next, tmax] == full box! */
         if (wp->max_bucket > 0u) {
@@ -528,6 +590,8 @@ int fuzz_gpt2_one(const uint8_t *data, size_t size)
         return 0;
     if (pay_len > 0u)
         memcpy(exact, pay, pay_len);
+    g_file_size = pay_len;
+    ahead_watch_for_test(hear);
 
     /* Always run tilefile_verify_buf() unless a huge untimed duplicate-key bomb (header count > 65536
      * with valid dir_crc32) would stall verify on decompression; header checks on large counts still run
@@ -568,7 +632,9 @@ int fuzz_gpt2_one(const uint8_t *data, size_t size)
             if (aps == AREA_POINTS_OK)
                 fuzz_abort(); /* full scan decoded every superblock yet missed verify's superblock error! */
         }
-        if (run_verify && vr.status == VERIFY_CORRUPT && strcmp(vr.section, "wm_chunk") == 0 &&
+        /* The index can be read and say something that breaks a rule: a time after the last one, or two at one place out of order. */
+        const int only_wrong_times = strstr(vr.message, "a time after the last") != NULL || strstr(vr.message, "decreasing timestamp") != NULL;
+        if (run_verify && vr.status == VERIFY_CORRUPT && strcmp(vr.section, "wm_chunk") == 0 && !only_wrong_times &&
             tilefile_has_time(&tf) && tf.header.count > 0u && tf.header.count <= FUZZ_GPT2_ORACLE_MAX_N) {
             const struct wm_index *wm = gpt2_wm(tf.v2);
             struct wm_cursor *wcur = wm != NULL ? wm_cursor_new(wm) : NULL;
@@ -630,15 +696,21 @@ int fuzz_gpt2_one(const uint8_t *data, size_t size)
                 uint32_t tstep = 0u, tbits = 0u;
                 if (tilefile_time_info(&tf, &tmin, &tmax, &tstep, &tbits) == 0) {
                     int64_t mid = tmin + (int64_t)(((uint64_t)tmax - (uint64_t)tmin) / 2u);
-                    (void)area_count_checked_time(&tf, &box, tmin, mid, &cnt, NULL);
                     struct area_histogram h;
                     (void)area_histogram_checked(&tf, &box, 64u, &h, NULL);
-                    uint64_t ttp = 0u;
-                    (void)tilefile_tile_counts_time(&tf, z, tx, ty, tmin, mid, g_tile_counts_t, &ttp);
+                    for (int way = 1; way < 3; way++) {
+                        uint64_t ttp = 0u;
+                        gpt2_set_way_for_test(way);
+                        slow_read();
+                        (void)area_count_checked_time(&tf, &box, tmin, mid, &cnt, NULL);
+                        (void)tilefile_tile_counts_time(&tf, z, tx, ty, tmin, mid, g_tile_counts_t, &ttp);
+                    }
+                    gpt2_set_way_for_test(0);
                 }
             }
         }
     }
+    ahead_watch_for_test(NULL);
     if (ost == TILEFILE_OK)
         tilefile_close(&tf);
     free(exact);

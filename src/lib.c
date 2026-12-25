@@ -479,6 +479,8 @@ static int verify_fail(gpstiles_error *err, enum verify_status st, int system_er
         return no_memory(err);
     if (st == VERIFY_IO_ERROR)
         return fail(err, GPSTILES_ERR_IO, system_error != 0 ? system_error : EIO, "can't read (%s): %s", section, message);
+    if (st == VERIFY_UNKNOWN)
+        return fail(err, GPSTILES_ERR_UNSUPPORTED, 0, "can't be checked: %s", message);
     return fail(err, GPSTILES_ERR_CORRUPT, 0, "damaged (%s): %s", section, message);
 }
 

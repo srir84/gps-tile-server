@@ -1,0 +1,4480 @@
+{
+ "mode": "explore",
+ "dataset": "nyc",
+ "runs": [
+  {
+   "stage": "1: orders",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "time-dd",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(Delta, ZSTD(1)), y UInt32 CODEC(Delta, ZSTD(1)), ts DateTime('UTC') CODEC(DoubleDelta, ZSTD(1))) ENGINE = MergeTree ORDER BY (ts, mortonEncode(x, y)) SETTINGS index_granularity = 8192, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 4141173183,
+   "column_bytes": {
+    "ts": 56156986,
+    "y": 2037699499,
+    "x": 2046460855
+   },
+   "rss_anon_bytes": 657940480,
+   "ingest_sec": 122.8569,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 1.4766,
+    "p95": 2.753
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 17.6276,
+      "p95": 58.0882
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 4.6016,
+      "p95": 15.2192
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 18.6357,
+      "p95": 59.6738
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 8.0195,
+      "p95": 16.169
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 16.7373,
+      "p95": 58.0113
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 5.16,
+      "p95": 16.5403
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by ts, mortonEncode(x, y)": 100
+    },
+    "wide_1h": {
+     "t by ts, mortonEncode(x, y)": 100
+    },
+    "city_1d": {
+     "t by ts, mortonEncode(x, y)": 100
+    },
+    "city_1h": {
+     "t by ts, mortonEncode(x, y)": 100
+    },
+    "local_1d": {
+     "t by ts, mortonEncode(x, y)": 100
+    },
+    "local_1h": {
+     "t by ts, mortonEncode(x, y)": 100
+    }
+   },
+   "note": "the machine was busy with something else: see the final"
+  },
+  {
+   "stage": "1: orders",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "hour-dd",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(Delta, ZSTD(1)), y UInt32 CODEC(Delta, ZSTD(1)), ts DateTime('UTC') CODEC(DoubleDelta, ZSTD(1))) ENGINE = MergeTree ORDER BY (toStartOfHour(ts), mortonEncode(x, y), ts) SETTINGS index_granularity = 8192, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 4672661912,
+   "column_bytes": {
+    "ts": 1739393809,
+    "y": 1428515728,
+    "x": 1503892499
+   },
+   "rss_anon_bytes": 745816064,
+   "ingest_sec": 140.6775,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.6252,
+    "p95": 0.9037
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 13.6532,
+      "p95": 16.3998
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 4.2081,
+      "p95": 5.684
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 13.1228,
+      "p95": 16.3338
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 4.0041,
+      "p95": 5.7483
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 10.1563,
+      "p95": 14.0552
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 3.6222,
+      "p95": 5.053
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by toStartOfHour(ts), mortonEncode(x, y), ts": 100
+    },
+    "wide_1h": {
+     "t by toStartOfHour(ts), mortonEncode(x, y), ts": 100
+    },
+    "city_1d": {
+     "t by toStartOfHour(ts), mortonEncode(x, y), ts": 100
+    },
+    "city_1h": {
+     "t by toStartOfHour(ts), mortonEncode(x, y), ts": 100
+    },
+    "local_1d": {
+     "t by toStartOfHour(ts), mortonEncode(x, y), ts": 100
+    },
+    "local_1h": {
+     "t by toStartOfHour(ts), mortonEncode(x, y), ts": 100
+    }
+   }
+  },
+  {
+   "stage": "1: orders",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "day-dd",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(Delta, ZSTD(1)), y UInt32 CODEC(Delta, ZSTD(1)), ts DateTime('UTC') CODEC(DoubleDelta, ZSTD(1))) ENGINE = MergeTree ORDER BY (toDate(ts), mortonEncode(x, y), ts) SETTINGS index_granularity = 8192, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 4753570650,
+   "column_bytes": {
+    "ts": 2384243487,
+    "y": 1131098471,
+    "x": 1237356105
+   },
+   "rss_anon_bytes": 805961728,
+   "ingest_sec": 143.353,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.5835,
+    "p95": 0.8819
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 22.7712,
+      "p95": 27.9853
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 13.1359,
+      "p95": 16.4332
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 17.5357,
+      "p95": 24.2177
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 11.0808,
+      "p95": 13.7619
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 7.3792,
+      "p95": 10.6372
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 5.3638,
+      "p95": 7.9635
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by toDate(ts), mortonEncode(x, y), ts": 100
+    },
+    "wide_1h": {
+     "t by toDate(ts), mortonEncode(x, y), ts": 100
+    },
+    "city_1d": {
+     "t by toDate(ts), mortonEncode(x, y), ts": 100
+    },
+    "city_1h": {
+     "t by toDate(ts), mortonEncode(x, y), ts": 100
+    },
+    "local_1d": {
+     "t by toDate(ts), mortonEncode(x, y), ts": 100
+    },
+    "local_1h": {
+     "t by toDate(ts), mortonEncode(x, y), ts": 100
+    }
+   }
+  },
+  {
+   "stage": "1: orders",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "bucket-dd",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(Delta, ZSTD(1)), y UInt32 CODEC(Delta, ZSTD(1)), bucket UInt16 CODEC(DoubleDelta, ZSTD(1))) ENGINE = MergeTree ORDER BY (bucket, mortonEncode(x, y)) SETTINGS index_granularity = 8192, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 3077185139,
+   "column_bytes": {
+    "y": 1506043729,
+    "x": 1568721818,
+    "bucket": 1787837
+   },
+   "rss_anon_bytes": 842977280,
+   "ingest_sec": 101.0261,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.7021,
+    "p95": 1.1257
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 11.217,
+      "p95": 16.9196
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 3.3503,
+      "p95": 6.217
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 10.4697,
+      "p95": 16.5902
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 3.4225,
+      "p95": 6.1797
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 10.7406,
+      "p95": 15.1105
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 3.479,
+      "p95": 6.2795
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "wide_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    }
+   }
+  },
+  {
+   "stage": "1: orders",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "code-dd",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (m UInt64 CODEC(Delta, ZSTD(1)), bucket UInt16 CODEC(DoubleDelta, ZSTD(1))) ENGINE = MergeTree ORDER BY (bucket, m) SETTINGS index_granularity = 8192, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 2628676079,
+   "column_bytes": {
+    "m": 2626259092,
+    "bucket": 1787837
+   },
+   "rss_anon_bytes": 860221440,
+   "ingest_sec": 83.5557,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.5997,
+    "p95": 0.7624
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 14.4476,
+      "p95": 17.3511
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 5.815,
+      "p95": 7.3175
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 14.0472,
+      "p95": 17.574
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 5.3968,
+      "p95": 6.9545
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 11.5036,
+      "p95": 15.693
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 5.1605,
+      "p95": 6.5272
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by bucket, m": 100
+    },
+    "wide_1h": {
+     "t by bucket, m": 100
+    },
+    "city_1d": {
+     "t by bucket, m": 100
+    },
+    "city_1h": {
+     "t by bucket, m": 100
+    },
+    "local_1d": {
+     "t by bucket, m": 100
+    },
+    "local_1h": {
+     "t by bucket, m": 100
+    }
+   }
+  },
+  {
+   "stage": "1: orders",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "codehour-dd",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (m UInt64 CODEC(Delta, ZSTD(1)), bucket UInt16 CODEC(DoubleDelta, ZSTD(1))) ENGINE = MergeTree ORDER BY (intDiv(bucket, 2), m, bucket) SETTINGS index_granularity = 8192, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 2727401563,
+   "column_bytes": {
+    "m": 2546777611,
+    "bucket": 179910119
+   },
+   "rss_anon_bytes": 860524544,
+   "ingest_sec": 108.6061,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.5511,
+    "p95": 0.7538
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 18.1072,
+      "p95": 21.0002
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 6.841,
+      "p95": 8.402
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 17.2807,
+      "p95": 21.2989
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 6.4149,
+      "p95": 8.2208
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 13.6953,
+      "p95": 16.9871
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 5.9275,
+      "p95": 7.5107
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by intDiv(bucket, 2), m, bucket": 100
+    },
+    "wide_1h": {
+     "t by intDiv(bucket, 2), m, bucket": 100
+    },
+    "city_1d": {
+     "t by intDiv(bucket, 2), m, bucket": 100
+    },
+    "city_1h": {
+     "t by intDiv(bucket, 2), m, bucket": 100
+    },
+    "local_1d": {
+     "t by intDiv(bucket, 2), m, bucket": 100
+    },
+    "local_1h": {
+     "t by intDiv(bucket, 2), m, bucket": 100
+    }
+   }
+  },
+  {
+   "stage": "1: orders",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "codeday-dd",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (m UInt64 CODEC(Delta, ZSTD(1)), bucket UInt16 CODEC(DoubleDelta, ZSTD(1))) ENGINE = MergeTree ORDER BY (intDiv(bucket, 48), m, bucket) SETTINGS index_granularity = 8192, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 3018721808,
+   "column_bytes": {
+    "m": 2277776763,
+    "bucket": 740237290
+   },
+   "rss_anon_bytes": 801255424,
+   "ingest_sec": 108.3077,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.626,
+    "p95": 0.9144
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 26.2897,
+      "p95": 31.6553
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 14.4833,
+      "p95": 18.4702
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 20.3632,
+      "p95": 29.2821
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 12.242,
+      "p95": 17.1122
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 9.1827,
+      "p95": 12.4834
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 6.7745,
+      "p95": 10.0507
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by intDiv(bucket, 48), m, bucket": 100
+    },
+    "wide_1h": {
+     "t by intDiv(bucket, 48), m, bucket": 100
+    },
+    "city_1d": {
+     "t by intDiv(bucket, 48), m, bucket": 100
+    },
+    "city_1h": {
+     "t by intDiv(bucket, 48), m, bucket": 100
+    },
+    "local_1d": {
+     "t by intDiv(bucket, 48), m, bucket": 100
+    },
+    "local_1h": {
+     "t by intDiv(bucket, 48), m, bucket": 100
+    }
+   }
+  },
+  {
+   "stage": "2: marks",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "bucket-dd-2048-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(Delta, ZSTD(1)), y UInt32 CODEC(Delta, ZSTD(1)), bucket UInt16 CODEC(DoubleDelta, ZSTD(1))) ENGINE = MergeTree ORDER BY (bucket, mortonEncode(x, y)) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 3262436395,
+   "column_bytes": {
+    "y": 1586682717,
+    "x": 1661121239,
+    "bucket": 12481611
+   },
+   "rss_anon_bytes": 671707136,
+   "ingest_sec": 117.3839,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.5751,
+    "p95": 0.8735
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 11.7328,
+      "p95": 13.4393
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 3.009,
+      "p95": 3.8529
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 10.501,
+      "p95": 12.9819
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.8526,
+      "p95": 3.5816
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 6.8636,
+      "p95": 11.1083
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.3873,
+      "p95": 3.2413
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "wide_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    }
+   }
+  },
+  {
+   "stage": "2: marks",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "bucket-dd-1024-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(Delta, ZSTD(1)), y UInt32 CODEC(Delta, ZSTD(1)), bucket UInt16 CODEC(DoubleDelta, ZSTD(1))) ENGINE = MergeTree ORDER BY (bucket, mortonEncode(x, y)) SETTINGS index_granularity = 1024, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 4096",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 3437337955,
+   "column_bytes": {
+    "y": 1668393710,
+    "x": 1740128909,
+    "bucket": 24740380
+   },
+   "rss_anon_bytes": 731504640,
+   "ingest_sec": 131.268,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.4934,
+    "p95": 0.7013
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 15.3301,
+      "p95": 19.1405
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 3.0884,
+      "p95": 4.1577
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 13.814,
+      "p95": 17.2899
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 3.0798,
+      "p95": 3.9303
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 7.9147,
+      "p95": 13.1416
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.5088,
+      "p95": 3.4694
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "wide_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    }
+   }
+  },
+  {
+   "stage": "2: marks",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "bucket-dd-1024",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(Delta, ZSTD(1)), y UInt32 CODEC(Delta, ZSTD(1)), bucket UInt16 CODEC(DoubleDelta, ZSTD(1))) ENGINE = MergeTree ORDER BY (bucket, mortonEncode(x, y)) SETTINGS index_granularity = 1024, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 3082059505,
+   "column_bytes": {
+    "y": 1506523781,
+    "x": 1569203867,
+    "bucket": 2256901
+   },
+   "rss_anon_bytes": 784629760,
+   "ingest_sec": 125.3452,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.4964,
+    "p95": 0.6898
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 12.5922,
+      "p95": 14.5006
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.9066,
+      "p95": 3.5525
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 12.3844,
+      "p95": 14.6412
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.9215,
+      "p95": 3.6505
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 11.6781,
+      "p95": 14.317
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.6568,
+      "p95": 3.3519
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "wide_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    }
+   }
+  },
+  {
+   "stage": "2: marks",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "hour-dd-2048-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(Delta, ZSTD(1)), y UInt32 CODEC(Delta, ZSTD(1)), ts DateTime('UTC') CODEC(DoubleDelta, ZSTD(1))) ENGINE = MergeTree ORDER BY (toStartOfHour(ts), mortonEncode(x, y), ts) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 4889280700,
+   "column_bytes": {
+    "ts": 1775818791,
+    "y": 1511777259,
+    "x": 1598571971
+   },
+   "rss_anon_bytes": 798908416,
+   "ingest_sec": 163.1112,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.5621,
+    "p95": 0.7612
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 17.1201,
+      "p95": 19.9346
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 3.905,
+      "p95": 5.9536
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 14.3679,
+      "p95": 19.1089
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 3.8697,
+      "p95": 5.6438
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 9.3042,
+      "p95": 14.8248
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 3.048,
+      "p95": 4.6905
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by toStartOfHour(ts), mortonEncode(x, y), ts": 100
+    },
+    "wide_1h": {
+     "t by toStartOfHour(ts), mortonEncode(x, y), ts": 100
+    },
+    "city_1d": {
+     "t by toStartOfHour(ts), mortonEncode(x, y), ts": 100
+    },
+    "city_1h": {
+     "t by toStartOfHour(ts), mortonEncode(x, y), ts": 100
+    },
+    "local_1d": {
+     "t by toStartOfHour(ts), mortonEncode(x, y), ts": 100
+    },
+    "local_1h": {
+     "t by toStartOfHour(ts), mortonEncode(x, y), ts": 100
+    }
+   }
+  },
+  {
+   "stage": "2: marks",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "hour-dd-1024-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(Delta, ZSTD(1)), y UInt32 CODEC(Delta, ZSTD(1)), ts DateTime('UTC') CODEC(DoubleDelta, ZSTD(1))) ENGINE = MergeTree ORDER BY (toStartOfHour(ts), mortonEncode(x, y), ts) SETTINGS index_granularity = 1024, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 4096",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 5100573801,
+   "column_bytes": {
+    "ts": 1816679537,
+    "y": 1596890888,
+    "x": 1680926582
+   },
+   "rss_anon_bytes": 865394688,
+   "ingest_sec": 176.0883,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.4405,
+    "p95": 0.5844
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 20.3965,
+      "p95": 23.9592
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 4.3422,
+      "p95": 6.0026
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 16.2771,
+      "p95": 22.0491
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 3.9064,
+      "p95": 5.9083
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 10.7314,
+      "p95": 18.4649
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.92,
+      "p95": 4.1811
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by toStartOfHour(ts), mortonEncode(x, y), ts": 100
+    },
+    "wide_1h": {
+     "t by toStartOfHour(ts), mortonEncode(x, y), ts": 100
+    },
+    "city_1d": {
+     "t by toStartOfHour(ts), mortonEncode(x, y), ts": 100
+    },
+    "city_1h": {
+     "t by toStartOfHour(ts), mortonEncode(x, y), ts": 100
+    },
+    "local_1d": {
+     "t by toStartOfHour(ts), mortonEncode(x, y), ts": 100
+    },
+    "local_1h": {
+     "t by toStartOfHour(ts), mortonEncode(x, y), ts": 100
+    }
+   }
+  },
+  {
+   "stage": "2: marks",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "code-dd-2048-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (m UInt64 CODEC(Delta, ZSTD(1)), bucket UInt16 CODEC(DoubleDelta, ZSTD(1))) ENGINE = MergeTree ORDER BY (bucket, m) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 2673807836,
+   "column_bytes": {
+    "m": 2659178002,
+    "bucket": 12481611
+   },
+   "rss_anon_bytes": 903110656,
+   "ingest_sec": 94.4101,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.6215,
+    "p95": 0.8922
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 16.3868,
+      "p95": 23.9342
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 6.3246,
+      "p95": 8.1373
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 15.6747,
+      "p95": 22.0475
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 5.6799,
+      "p95": 7.6556
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 10.7504,
+      "p95": 16.3113
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 5.3807,
+      "p95": 7.5629
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by bucket, m": 100
+    },
+    "wide_1h": {
+     "t by bucket, m": 100
+    },
+    "city_1d": {
+     "t by bucket, m": 100
+    },
+    "city_1h": {
+     "t by bucket, m": 100
+    },
+    "local_1d": {
+     "t by bucket, m": 100
+    },
+    "local_1h": {
+     "t by bucket, m": 100
+    }
+   }
+  },
+  {
+   "stage": "2: marks",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "code-dd-1024-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (m UInt64 CODEC(Delta, ZSTD(1)), bucket UInt16 CODEC(DoubleDelta, ZSTD(1))) ENGINE = MergeTree ORDER BY (bucket, m) SETTINGS index_granularity = 1024, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 4096",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 2671613723,
+   "column_bytes": {
+    "m": 2642800992,
+    "bucket": 24740380
+   },
+   "rss_anon_bytes": 910073856,
+   "ingest_sec": 119.099,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.5725,
+    "p95": 0.8857
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 17.0525,
+      "p95": 20.4577
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 6.0188,
+      "p95": 7.5228
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 15.9753,
+      "p95": 21.5288
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 5.5239,
+      "p95": 7.2472
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 10.5805,
+      "p95": 14.7427
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 5.063,
+      "p95": 6.5678
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by bucket, m": 100
+    },
+    "wide_1h": {
+     "t by bucket, m": 100
+    },
+    "city_1d": {
+     "t by bucket, m": 100
+    },
+    "city_1h": {
+     "t by bucket, m": 100
+    },
+    "local_1d": {
+     "t by bucket, m": 100
+    },
+    "local_1h": {
+     "t by bucket, m": 100
+    }
+   }
+  },
+  {
+   "stage": "3: codecs",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "bucket-lz4-2048-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(LZ4), y UInt32 CODEC(LZ4), bucket UInt16 CODEC(LZ4)) ENGINE = MergeTree ORDER BY (bucket, mortonEncode(x, y)) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 5148295196,
+   "column_bytes": {
+    "y": 2551916505,
+    "x": 2582307777,
+    "bucket": 11920086
+   },
+   "rss_anon_bytes": 712216576,
+   "ingest_sec": 170.6148,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 2.0832,
+    "p95": 2.9077
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 28.5418,
+      "p95": 60.7056
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 9.4487,
+      "p95": 14.1769
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 27.6526,
+      "p95": 70.6182
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 8.8654,
+      "p95": 20.7656
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 22.2921,
+      "p95": 60.2429
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 8.579,
+      "p95": 15.9396
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "wide_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    }
+   },
+   "note": "the machine was busy with something else: see the next stage"
+  },
+  {
+   "stage": "3: codecs",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "bucket-dlz4-2048-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(Delta, LZ4), y UInt32 CODEC(Delta, LZ4), bucket UInt16 CODEC(Delta, LZ4)) ENGINE = MergeTree ORDER BY (bucket, mortonEncode(x, y)) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 4529370306,
+   "column_bytes": {
+    "y": 2214304421,
+    "x": 2296991903,
+    "bucket": 15923154
+   },
+   "rss_anon_bytes": 809320448,
+   "ingest_sec": 257.426,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 1.6964,
+    "p95": 2.6397
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 21.6899,
+      "p95": 31.3033
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 6.7577,
+      "p95": 10.4861
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 21.2743,
+      "p95": 38.9123
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 6.8347,
+      "p95": 11.8671
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 17.1513,
+      "p95": 26.9593
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 6.5279,
+      "p95": 8.7483
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "wide_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    }
+   },
+   "note": "the machine was busy with something else: see the next stage"
+  },
+  {
+   "stage": "3: codecs",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "bucket-z1-2048-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(ZSTD(1)), y UInt32 CODEC(ZSTD(1)), bucket UInt16 CODEC(ZSTD(1))) ENGINE = MergeTree ORDER BY (bucket, mortonEncode(x, y)) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 3968339463,
+   "column_bytes": {
+    "y": 1966173064,
+    "x": 1992173351,
+    "bucket": 7842220
+   },
+   "rss_anon_bytes": 785227776,
+   "ingest_sec": 215.8568,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.6416,
+    "p95": 0.9
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 11.9656,
+      "p95": 14.8305
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 3.3661,
+      "p95": 4.2396
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 11.4091,
+      "p95": 14.6727
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 3.1591,
+      "p95": 3.975
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 7.7077,
+      "p95": 14.2575
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.8759,
+      "p95": 4.1466
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "wide_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    }
+   }
+  },
+  {
+   "stage": "3: codecs",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "bucket-t64-2048-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(T64, ZSTD(1)), y UInt32 CODEC(T64, ZSTD(1)), bucket UInt16 CODEC(T64, ZSTD(1))) ENGINE = MergeTree ORDER BY (bucket, mortonEncode(x, y)) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 2953441645,
+   "column_bytes": {
+    "y": 1462316652,
+    "x": 1475283650,
+    "bucket": 13690515
+   },
+   "rss_anon_bytes": 789622784,
+   "ingest_sec": 138.4831,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 1.4388,
+    "p95": 1.9864
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 17.242,
+      "p95": 29.5406
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 5.6426,
+      "p95": 10.2882
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 15.8333,
+      "p95": 32.0183
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 6.0434,
+      "p95": 12.6734
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 12.48,
+      "p95": 23.2035
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 5.1613,
+      "p95": 10.7234
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "wide_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    }
+   },
+   "note": "the machine was busy with something else: see the next stage"
+  },
+  {
+   "stage": "3: codecs",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "bucket-delta-2048-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(Delta, ZSTD(1)), y UInt32 CODEC(Delta, ZSTD(1)), bucket UInt16 CODEC(Delta, ZSTD(1))) ENGINE = MergeTree ORDER BY (bucket, mortonEncode(x, y)) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 3261772381,
+   "column_bytes": {
+    "y": 1586682717,
+    "x": 1661121239,
+    "bucket": 11817597
+   },
+   "rss_anon_bytes": 783241216,
+   "ingest_sec": 207.7453,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.6247,
+    "p95": 0.9608
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 12.4462,
+      "p95": 15.1419
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 3.183,
+      "p95": 4.0037
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 11.4578,
+      "p95": 15.2722
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 3.1221,
+      "p95": 4.0187
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 7.8162,
+      "p95": 12.5731
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.7482,
+      "p95": 3.564
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "wide_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    }
+   }
+  },
+  {
+   "stage": "3: codecs",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "code-dlz4",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (m UInt64 CODEC(Delta, LZ4), bucket UInt16 CODEC(Delta, LZ4)) ENGINE = MergeTree ORDER BY (bucket, m) SETTINGS index_granularity = 8192, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 3693365778,
+   "column_bytes": {
+    "m": 3685931229,
+    "bucket": 6805399
+   },
+   "rss_anon_bytes": 841326592,
+   "ingest_sec": 76.0977,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.9153,
+    "p95": 1.562
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 12.9772,
+      "p95": 16.0913
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 6.1195,
+      "p95": 7.7112
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 13.065,
+      "p95": 17.6676
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 5.5715,
+      "p95": 7.3927
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 11.3038,
+      "p95": 14.955
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 5.6765,
+      "p95": 7.1188
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by bucket, m": 100
+    },
+    "wide_1h": {
+     "t by bucket, m": 100
+    },
+    "city_1d": {
+     "t by bucket, m": 100
+    },
+    "city_1h": {
+     "t by bucket, m": 100
+    },
+    "local_1d": {
+     "t by bucket, m": 100
+    },
+    "local_1h": {
+     "t by bucket, m": 100
+    }
+   }
+  },
+  {
+   "stage": "3: codecs",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "code-z1",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (m UInt64 CODEC(ZSTD(1)), bucket UInt16 CODEC(ZSTD(1))) ENGINE = MergeTree ORDER BY (bucket, m) SETTINGS index_granularity = 8192, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 2904199340,
+   "column_bytes": {
+    "m": 2902395024,
+    "bucket": 1175166
+   },
+   "rss_anon_bytes": 830570496,
+   "ingest_sec": 103.6171,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.5812,
+    "p95": 0.837
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 13.8482,
+      "p95": 16.6103
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 5.902,
+      "p95": 7.2976
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 13.56,
+      "p95": 17.6294
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 5.6645,
+      "p95": 7.0082
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 11.7194,
+      "p95": 15.3916
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 5.4055,
+      "p95": 6.7549
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by bucket, m": 100
+    },
+    "wide_1h": {
+     "t by bucket, m": 100
+    },
+    "city_1d": {
+     "t by bucket, m": 100
+    },
+    "city_1h": {
+     "t by bucket, m": 100
+    },
+    "local_1d": {
+     "t by bucket, m": 100
+    },
+    "local_1h": {
+     "t by bucket, m": 100
+    }
+   }
+  },
+  {
+   "stage": "4: settings and a second order",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "bucket-lz4-2048-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(LZ4), y UInt32 CODEC(LZ4), bucket UInt16 CODEC(LZ4)) ENGINE = MergeTree ORDER BY (bucket, mortonEncode(x, y)) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 5148295196,
+   "column_bytes": {
+    "y": 2551916505,
+    "x": 2582307777,
+    "bucket": 11920086
+   },
+   "rss_anon_bytes": 715235328,
+   "ingest_sec": 83.4143,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.5608,
+    "p95": 0.7662
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 7.9386,
+      "p95": 10.4173
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.6544,
+      "p95": 3.3619
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 7.8203,
+      "p95": 9.667
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.524,
+      "p95": 3.3229
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 5.9337,
+      "p95": 12.152
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.2658,
+      "p95": 3.4635
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "wide_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    }
+   }
+  },
+  {
+   "stage": "4: settings and a second order",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "bucket-dlz4-2048-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(Delta, LZ4), y UInt32 CODEC(Delta, LZ4), bucket UInt16 CODEC(Delta, LZ4)) ENGINE = MergeTree ORDER BY (bucket, mortonEncode(x, y)) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 4529370306,
+   "column_bytes": {
+    "y": 2214304421,
+    "x": 2296991903,
+    "bucket": 15923154
+   },
+   "rss_anon_bytes": 716394496,
+   "ingest_sec": 96.9729,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.5488,
+    "p95": 0.7732
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 8.2138,
+      "p95": 10.4832
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.4702,
+      "p95": 3.1811
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 7.9387,
+      "p95": 10.3275
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.3954,
+      "p95": 3.0813
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 5.664,
+      "p95": 9.6315
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.1202,
+      "p95": 3.1452
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "wide_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    }
+   }
+  },
+  {
+   "stage": "4: settings and a second order",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "bucket-t64-2048-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(T64, ZSTD(1)), y UInt32 CODEC(T64, ZSTD(1)), bucket UInt16 CODEC(T64, ZSTD(1))) ENGINE = MergeTree ORDER BY (bucket, mortonEncode(x, y)) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 2953441645,
+   "column_bytes": {
+    "y": 1462316652,
+    "x": 1475283650,
+    "bucket": 13690515
+   },
+   "rss_anon_bytes": 749748224,
+   "ingest_sec": 93.7975,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.6066,
+    "p95": 0.9332
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 7.5876,
+      "p95": 10.9565
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.4982,
+      "p95": 3.4813
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 7.3792,
+      "p95": 9.8189
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.492,
+      "p95": 3.0785
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 5.4196,
+      "p95": 7.6466
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.2678,
+      "p95": 2.9785
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "wide_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    }
+   }
+  },
+  {
+   "stage": "4: settings and a second order",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "bucket-dd-2048-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(Delta, ZSTD(1)), y UInt32 CODEC(Delta, ZSTD(1)), bucket UInt16 CODEC(DoubleDelta, ZSTD(1))) ENGINE = MergeTree ORDER BY (bucket, mortonEncode(x, y)) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 3262436395,
+   "column_bytes": {
+    "y": 1586682717,
+    "x": 1661121239,
+    "bucket": 12481611
+   },
+   "rss_anon_bytes": 740311040,
+   "ingest_sec": 115.011,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.531,
+    "p95": 0.8111
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 11.4126,
+      "p95": 13.3973
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.8793,
+      "p95": 3.6087
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 10.4342,
+      "p95": 12.7429
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.8055,
+      "p95": 3.6119
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 6.4788,
+      "p95": 8.2975
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.4094,
+      "p95": 2.8603
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "wide_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    }
+   }
+  },
+  {
+   "stage": "4: settings and a second order",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "bucket-dd-2048-small-one",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(Delta, ZSTD(1)), y UInt32 CODEC(Delta, ZSTD(1)), bucket UInt16 CODEC(DoubleDelta, ZSTD(1))) ENGINE = MergeTree ORDER BY (bucket, mortonEncode(x, y)) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 3262436395,
+   "column_bytes": {
+    "y": 1586682717,
+    "x": 1661121239,
+    "bucket": 12481611
+   },
+   "rss_anon_bytes": 727306240,
+   "ingest_sec": 117.713,
+   "settings": {
+    "max_threads": 1,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.6071,
+    "p95": 0.8762
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 16.5928,
+      "p95": 19.1102
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.9749,
+      "p95": 3.8613
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 14.9957,
+      "p95": 18.1956
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.8715,
+      "p95": 3.5341
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 8.3247,
+      "p95": 10.6913
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.5395,
+      "p95": 3.068
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "wide_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    }
+   }
+  },
+  {
+   "stage": "4: settings and a second order",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "bucket-dd-2048-small-cache",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(Delta, ZSTD(1)), y UInt32 CODEC(Delta, ZSTD(1)), bucket UInt16 CODEC(DoubleDelta, ZSTD(1))) ENGINE = MergeTree ORDER BY (bucket, mortonEncode(x, y)) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 3262436395,
+   "column_bytes": {
+    "y": 1586682717,
+    "x": 1661121239,
+    "bucket": 12481611
+   },
+   "rss_anon_bytes": 2774249472,
+   "ingest_sec": 104.7132,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 1,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.5946,
+    "p95": 0.8038
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 17.9753,
+      "p95": 23.1801
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 3.539,
+      "p95": 4.7628
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 16.037,
+      "p95": 22.2327
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 3.3454,
+      "p95": 4.4662
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 9.7026,
+      "p95": 16.8672
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.9467,
+      "p95": 4.2878
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "wide_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    }
+   },
+   "note": "its cache of decoded blocks"
+  },
+  {
+   "stage": "4: settings and a second order",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "bucket-dd-2048-small-where",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(Delta, ZSTD(1)), y UInt32 CODEC(Delta, ZSTD(1)), bucket UInt16 CODEC(DoubleDelta, ZSTD(1))) ENGINE = MergeTree ORDER BY (bucket, mortonEncode(x, y)) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 3262436395,
+   "column_bytes": {
+    "y": 1586682717,
+    "x": 1661121239,
+    "bucket": 12481611
+   },
+   "rss_anon_bytes": 2907299840,
+   "ingest_sec": 117.928,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 0
+   },
+   "nothing_ms": {
+    "p50": 0.589,
+    "p95": 0.942
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 18.4224,
+      "p95": 21.6871
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 3.1943,
+      "p95": 4.1478
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 16.622,
+      "p95": 20.369
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 3.1504,
+      "p95": 4.2483
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 10.7693,
+      "p95": 14.4826
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.7511,
+      "p95": 3.8854
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "wide_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    }
+   },
+   "note": "a cache that an earlier table's server had filled left little memory: see the next stage"
+  },
+  {
+   "stage": "4: settings and a second order",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "bucket-dd-2048-small-condition",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(Delta, ZSTD(1)), y UInt32 CODEC(Delta, ZSTD(1)), bucket UInt16 CODEC(DoubleDelta, ZSTD(1))) ENGINE = MergeTree ORDER BY (bucket, mortonEncode(x, y)) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 3262436395,
+   "column_bytes": {
+    "y": 1586682717,
+    "x": 1661121239,
+    "bucket": 12481611
+   },
+   "rss_anon_bytes": 2879897600,
+   "ingest_sec": 116.7112,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 1,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.5681,
+    "p95": 0.8638
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 17.9696,
+      "p95": 22.5237
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 3.4768,
+      "p95": 5.7535
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 16.4525,
+      "p95": 20.2672
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 3.4469,
+      "p95": 4.8525
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 11.4038,
+      "p95": 17.2638
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 3.156,
+      "p95": 4.6792
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "wide_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    }
+   },
+   "note": "a cache that an earlier table's server had filled left little memory: see the next stage"
+  },
+  {
+   "stage": "4: settings and a second order",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "bucket+place-dd-2048-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(Delta, ZSTD(1)), y UInt32 CODEC(Delta, ZSTD(1)), bucket UInt16 CODEC(DoubleDelta, ZSTD(1)), PROJECTION by_place (SELECT x, y, bucket ORDER BY mortonEncode(x, y))) ENGINE = MergeTree ORDER BY (bucket, mortonEncode(x, y)) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 5788857061,
+   "column_bytes": {
+    "y": 1586682717,
+    "x": 1661121239,
+    "bucket": 12481611
+   },
+   "rss_anon_bytes": 2867232768,
+   "ingest_sec": 254.593,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.5573,
+    "p95": 0.7909
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 1198.3185,
+      "p95": 1833.8572
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 1175.9531,
+      "p95": 1436.21
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 664.4845,
+      "p95": 1054.8394
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 761.5258,
+      "p95": 1040.4928
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 43.9767,
+      "p95": 115.2067
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 35.039,
+      "p95": 119.7815
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "wide_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1d": {
+     "t by bucket, mortonEncode(x, y)": 99,
+     "by_place by mortonEncode(x, y)": 1
+    },
+    "city_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1d": {
+     "t by bucket, mortonEncode(x, y)": 98,
+     "by_place by mortonEncode(x, y)": 2
+    },
+    "local_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    }
+   },
+   "note": "a cache that an earlier table's server had filled left little memory: see the next stage"
+  },
+  {
+   "stage": "4: settings and a second order",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "code+place-dd-2048-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (m UInt64 CODEC(Delta, ZSTD(1)), bucket UInt16 CODEC(DoubleDelta, ZSTD(1)), PROJECTION by_place (SELECT m, bucket ORDER BY m)) ENGINE = MergeTree ORDER BY (bucket, m) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 5045276354,
+   "column_bytes": {
+    "m": 2659178002,
+    "bucket": 12481611
+   },
+   "rss_anon_bytes": 2990452736,
+   "ingest_sec": 197.657,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.5916,
+    "p95": 0.8172
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 26.4891,
+      "p95": 31.5697
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 7.7502,
+      "p95": 9.9862
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 24.5237,
+      "p95": 33.8812
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 7.6731,
+      "p95": 10.5258
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 16.2429,
+      "p95": 22.4633
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 7.3564,
+      "p95": 10.0169
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by bucket, m": 100
+    },
+    "wide_1h": {
+     "t by bucket, m": 100
+    },
+    "city_1d": {
+     "t by bucket, m": 99,
+     "by_place by m": 1
+    },
+    "city_1h": {
+     "t by bucket, m": 100
+    },
+    "local_1d": {
+     "t by bucket, m": 98,
+     "by_place by m": 2
+    },
+    "local_1h": {
+     "t by bucket, m": 100
+    }
+   },
+   "note": "a cache that an earlier table's server had filled left little memory: see the next stage"
+  },
+  {
+   "stage": "5: the best ones, each with a new server and an empty page cache",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "bucket-tlz4-2048-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(T64, LZ4), y UInt32 CODEC(T64, LZ4), bucket UInt16 CODEC(T64, LZ4)) ENGINE = MergeTree ORDER BY (bucket, mortonEncode(x, y)) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 3001704299,
+   "column_bytes": {
+    "y": 1486203863,
+    "x": 1501723680,
+    "bucket": 11625928
+   },
+   "rss_anon_bytes": 747728896,
+   "ingest_sec": 74.4586,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.5115,
+    "p95": 0.8216
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 8.1438,
+      "p95": 9.6725
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.4321,
+      "p95": 2.9681
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 7.3831,
+      "p95": 9.3596
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.3469,
+      "p95": 2.831
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 5.7395,
+      "p95": 7.0732
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.1907,
+      "p95": 2.6396
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "wide_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    }
+   }
+  },
+  {
+   "stage": "5: the best ones, each with a new server and an empty page cache",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "bucket-t64-2048-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(T64, ZSTD(1)), y UInt32 CODEC(T64, ZSTD(1)), bucket UInt16 CODEC(T64, ZSTD(1))) ENGINE = MergeTree ORDER BY (bucket, mortonEncode(x, y)) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 2953441645,
+   "column_bytes": {
+    "y": 1462316652,
+    "x": 1475283650,
+    "bucket": 13690515
+   },
+   "rss_anon_bytes": 760999936,
+   "ingest_sec": 98.7503,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.6736,
+    "p95": 0.9529
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 8.1178,
+      "p95": 12.5619
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.6793,
+      "p95": 3.7558
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 7.5801,
+      "p95": 10.3832
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.5131,
+      "p95": 4.022
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 5.6831,
+      "p95": 7.7745
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.392,
+      "p95": 3.2494
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "wide_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    }
+   }
+  },
+  {
+   "stage": "5: the best ones, each with a new server and an empty page cache",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "bucket-dlz4-2048-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(Delta, LZ4), y UInt32 CODEC(Delta, LZ4), bucket UInt16 CODEC(Delta, LZ4)) ENGINE = MergeTree ORDER BY (bucket, mortonEncode(x, y)) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 4529370306,
+   "column_bytes": {
+    "y": 2214304421,
+    "x": 2296991903,
+    "bucket": 15923154
+   },
+   "rss_anon_bytes": 832565248,
+   "ingest_sec": 91.9119,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.537,
+    "p95": 0.7387
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 8.0815,
+      "p95": 10.1273
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.4646,
+      "p95": 3.0616
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 7.8192,
+      "p95": 10.0623
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.3862,
+      "p95": 3.1214
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 5.5492,
+      "p95": 9.8013
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.2102,
+      "p95": 2.9903
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "wide_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    }
+   }
+  },
+  {
+   "stage": "5: the best ones, each with a new server and an empty page cache",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "bucket-lz4-2048-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(LZ4), y UInt32 CODEC(LZ4), bucket UInt16 CODEC(LZ4)) ENGINE = MergeTree ORDER BY (bucket, mortonEncode(x, y)) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 5148295196,
+   "column_bytes": {
+    "y": 2551916505,
+    "x": 2582307777,
+    "bucket": 11920086
+   },
+   "rss_anon_bytes": 736669696,
+   "ingest_sec": 88.1189,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.6467,
+    "p95": 0.9418
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 7.9544,
+      "p95": 10.3722
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.6061,
+      "p95": 3.2705
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 8.0525,
+      "p95": 10.9657
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.4916,
+      "p95": 3.5266
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 5.6196,
+      "p95": 12.1795
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.3581,
+      "p95": 3.5898
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "wide_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    }
+   }
+  },
+  {
+   "stage": "5: the best ones, each with a new server and an empty page cache",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "bucket-tlz4-1024-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(T64, LZ4), y UInt32 CODEC(T64, LZ4), bucket UInt16 CODEC(T64, LZ4)) ENGINE = MergeTree ORDER BY (bucket, mortonEncode(x, y)) SETTINGS index_granularity = 1024, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 4096",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 3049160474,
+   "column_bytes": {
+    "y": 1502737561,
+    "x": 1520004992,
+    "bucket": 22342965
+   },
+   "rss_anon_bytes": 752353280,
+   "ingest_sec": 88.2341,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.5204,
+    "p95": 0.686
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 11.3808,
+      "p95": 13.8003
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.4205,
+      "p95": 2.9263
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 10.0817,
+      "p95": 13.498
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.3719,
+      "p95": 2.7853
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 6.3769,
+      "p95": 8.4361
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.0585,
+      "p95": 2.5239
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "wide_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    }
+   }
+  },
+  {
+   "stage": "5: the best ones, each with a new server and an empty page cache",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "bucket-tlz4-2048-small-where",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(T64, LZ4), y UInt32 CODEC(T64, LZ4), bucket UInt16 CODEC(T64, LZ4)) ENGINE = MergeTree ORDER BY (bucket, mortonEncode(x, y)) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 3001704299,
+   "column_bytes": {
+    "y": 1486203863,
+    "x": 1501723680,
+    "bucket": 11625928
+   },
+   "rss_anon_bytes": 773242880,
+   "ingest_sec": 79.1242,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 0
+   },
+   "nothing_ms": {
+    "p50": 0.576,
+    "p95": 0.7904
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 7.5692,
+      "p95": 9.815
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.4195,
+      "p95": 2.992
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 6.9015,
+      "p95": 9.2092
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.3305,
+      "p95": 3.2042
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 5.0698,
+      "p95": 7.4044
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.1852,
+      "p95": 2.7399
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "wide_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    }
+   }
+  },
+  {
+   "stage": "5: the best ones, each with a new server and an empty page cache",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "bucket-tlz4-2048-small-condition",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(T64, LZ4), y UInt32 CODEC(T64, LZ4), bucket UInt16 CODEC(T64, LZ4)) ENGINE = MergeTree ORDER BY (bucket, mortonEncode(x, y)) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 3001704299,
+   "column_bytes": {
+    "y": 1486203863,
+    "x": 1501723680,
+    "bucket": 11625928
+   },
+   "rss_anon_bytes": 818343936,
+   "ingest_sec": 83.4088,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 1,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.5231,
+    "p95": 0.7995
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 6.9298,
+      "p95": 9.1787
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.3973,
+      "p95": 2.9856
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 6.6499,
+      "p95": 8.2429
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.2498,
+      "p95": 2.8222
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 4.9675,
+      "p95": 6.4943
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.1378,
+      "p95": 2.6679
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "wide_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    }
+   }
+  },
+  {
+   "stage": "5: the best ones, each with a new server and an empty page cache",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "bucket+place-tlz4-2048-small-direct",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(T64, LZ4), y UInt32 CODEC(T64, LZ4), bucket UInt16 CODEC(T64, LZ4), PROJECTION by_place (SELECT x, y, bucket ORDER BY mortonEncode(x, y))) ENGINE = MergeTree ORDER BY (bucket, mortonEncode(x, y)) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 5528206175,
+   "column_bytes": {
+    "y": 1486203863,
+    "x": 1501723680,
+    "bucket": 11625928
+   },
+   "rss_anon_bytes": 790216704,
+   "ingest_sec": 206.1038,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1,
+    "optimize_use_projections": 0
+   },
+   "nothing_ms": {
+    "p50": 1.8773,
+    "p95": 6.3483
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 21.3293,
+      "p95": 31.9401
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 8.6109,
+      "p95": 14.3097
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 18.2861,
+      "p95": 30.2462
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 7.8051,
+      "p95": 14.1624
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 18.8452,
+      "p95": 28.9682
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 7.8794,
+      "p95": 14.9327
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "wide_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    }
+   },
+   "note": "the machine was busy with something else: see the final"
+  },
+  {
+   "stage": "5: the best ones, each with a new server and an empty page cache",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "bucket+place-tlz4-2048-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(T64, LZ4), y UInt32 CODEC(T64, LZ4), bucket UInt16 CODEC(T64, LZ4), PROJECTION by_place (SELECT x, y, bucket ORDER BY mortonEncode(x, y))) ENGINE = MergeTree ORDER BY (bucket, mortonEncode(x, y)) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 5528223226,
+   "column_bytes": {
+    "y": 1486203863,
+    "x": 1501723680,
+    "bucket": 11625928
+   },
+   "rss_anon_bytes": 796131328,
+   "ingest_sec": 201.3302,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.5406,
+    "p95": 0.8092
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 1199.2227,
+      "p95": 2062.5395
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 1181.9961,
+      "p95": 2047.0387
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 654.6598,
+      "p95": 1104.91
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 781.3895,
+      "p95": 1398.7533
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 44.858,
+      "p95": 123.3283
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 41.893,
+      "p95": 97.2198
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "wide_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "city_1d": {
+     "t by bucket, mortonEncode(x, y)": 99,
+     "by_place by mortonEncode(x, y)": 1
+    },
+    "city_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    },
+    "local_1d": {
+     "t by bucket, mortonEncode(x, y)": 98,
+     "by_place by mortonEncode(x, y)": 2
+    },
+    "local_1h": {
+     "t by bucket, mortonEncode(x, y)": 100
+    }
+   }
+  },
+  {
+   "stage": "5: the best ones, each with a new server and an empty page cache",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "hour-tlz4-2048-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(T64, LZ4), y UInt32 CODEC(T64, LZ4), ts DateTime('UTC') CODEC(T64, LZ4)) ENGINE = MergeTree ORDER BY (toStartOfHour(ts), mortonEncode(x, y), ts) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 4105439907,
+   "column_bytes": {
+    "ts": 1163914976,
+    "y": 1461859056,
+    "x": 1476553196
+   },
+   "rss_anon_bytes": 825798656,
+   "ingest_sec": 85.7228,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.511,
+    "p95": 0.7668
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 8.635,
+      "p95": 10.9932
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.8827,
+      "p95": 3.8007
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 7.9939,
+      "p95": 10.6697
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.7707,
+      "p95": 3.6997
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 6.7154,
+      "p95": 9.9438
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 2.6793,
+      "p95": 3.7525
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by toStartOfHour(ts), mortonEncode(x, y), ts": 100
+    },
+    "wide_1h": {
+     "t by toStartOfHour(ts), mortonEncode(x, y), ts": 100
+    },
+    "city_1d": {
+     "t by toStartOfHour(ts), mortonEncode(x, y), ts": 100
+    },
+    "city_1h": {
+     "t by toStartOfHour(ts), mortonEncode(x, y), ts": 100
+    },
+    "local_1d": {
+     "t by toStartOfHour(ts), mortonEncode(x, y), ts": 100
+    },
+    "local_1h": {
+     "t by toStartOfHour(ts), mortonEncode(x, y), ts": 100
+    }
+   }
+  },
+  {
+   "stage": "6: the steps of an hour or a day together",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "buckethour-tlz4-2048-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(T64, LZ4), y UInt32 CODEC(T64, LZ4), bucket UInt16 CODEC(T64, LZ4)) ENGINE = MergeTree ORDER BY (intDiv(bucket, 2), mortonEncode(x, y), bucket) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 3041194315,
+   "column_bytes": {
+    "y": 1461859056,
+    "x": 1476553196,
+    "bucket": 100418638
+   },
+   "rss_anon_bytes": 768069632,
+   "ingest_sec": 99.1528,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.9906,
+    "p95": 1.9685
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 11.5159,
+      "p95": 17.6875
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 3.5831,
+      "p95": 7.6215
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 9.2777,
+      "p95": 16.6057
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 3.6965,
+      "p95": 7.0682
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 6.9403,
+      "p95": 13.1228
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 3.3518,
+      "p95": 6.4628
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by intDiv(bucket, 2), mortonEncode(x, y), bucket": 100
+    },
+    "wide_1h": {
+     "t by intDiv(bucket, 2), mortonEncode(x, y), bucket": 100
+    },
+    "city_1d": {
+     "t by intDiv(bucket, 2), mortonEncode(x, y), bucket": 100
+    },
+    "city_1h": {
+     "t by intDiv(bucket, 2), mortonEncode(x, y), bucket": 100
+    },
+    "local_1d": {
+     "t by intDiv(bucket, 2), mortonEncode(x, y), bucket": 100
+    },
+    "local_1h": {
+     "t by intDiv(bucket, 2), mortonEncode(x, y), bucket": 100
+    }
+   }
+  },
+  {
+   "stage": "6: the steps of an hour or a day together",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "bucketday-tlz4-2048-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(T64, LZ4), y UInt32 CODEC(T64, LZ4), bucket UInt16 CODEC(T64, LZ4)) ENGINE = MergeTree ORDER BY (intDiv(bucket, 48), mortonEncode(x, y), bucket) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 3202249403,
+   "column_bytes": {
+    "y": 1266799630,
+    "x": 1340872074,
+    "bucket": 592004902
+   },
+   "rss_anon_bytes": 772894720,
+   "ingest_sec": 91.452,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 1.752,
+    "p95": 4.2848
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 28.3781,
+      "p95": 45.5653
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 18.5698,
+      "p95": 30.7838
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 19.3527,
+      "p95": 41.4505
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 17.4192,
+      "p95": 28.1053
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 11.7734,
+      "p95": 20.2901
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 8.6077,
+      "p95": 15.8719
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by intDiv(bucket, 48), mortonEncode(x, y), bucket": 100
+    },
+    "wide_1h": {
+     "t by intDiv(bucket, 48), mortonEncode(x, y), bucket": 100
+    },
+    "city_1d": {
+     "t by intDiv(bucket, 48), mortonEncode(x, y), bucket": 100
+    },
+    "city_1h": {
+     "t by intDiv(bucket, 48), mortonEncode(x, y), bucket": 100
+    },
+    "local_1d": {
+     "t by intDiv(bucket, 48), mortonEncode(x, y), bucket": 100
+    },
+    "local_1h": {
+     "t by intDiv(bucket, 48), mortonEncode(x, y), bucket": 100
+    }
+   },
+   "note": "the machine was busy with something else: see the last stage"
+  },
+  {
+   "stage": "7: once more, those that something else on the machine disturbed",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "bucketday-tlz4-2048-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(T64, LZ4), y UInt32 CODEC(T64, LZ4), bucket UInt16 CODEC(T64, LZ4)) ENGINE = MergeTree ORDER BY (intDiv(bucket, 48), mortonEncode(x, y), bucket) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 3202249403,
+   "column_bytes": {
+    "y": 1266799630,
+    "x": 1340872074,
+    "bucket": 592004902
+   },
+   "rss_anon_bytes": 805761024,
+   "ingest_sec": 86.4201,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 0.9762,
+    "p95": 1.5945
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 19.6152,
+      "p95": 25.6685
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 11.5947,
+      "p95": 18.191
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 14.0633,
+      "p95": 22.1751
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 9.9453,
+      "p95": 16.4151
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 6.0982,
+      "p95": 9.1246
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 4.55,
+      "p95": 8.3587
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by intDiv(bucket, 48), mortonEncode(x, y), bucket": 100
+    },
+    "wide_1h": {
+     "t by intDiv(bucket, 48), mortonEncode(x, y), bucket": 100
+    },
+    "city_1d": {
+     "t by intDiv(bucket, 48), mortonEncode(x, y), bucket": 100
+    },
+    "city_1h": {
+     "t by intDiv(bucket, 48), mortonEncode(x, y), bucket": 100
+    },
+    "local_1d": {
+     "t by intDiv(bucket, 48), mortonEncode(x, y), bucket": 100
+    },
+    "local_1h": {
+     "t by intDiv(bucket, 48), mortonEncode(x, y), bucket": 100
+    }
+   }
+  },
+  {
+   "stage": "7: once more, those that something else on the machine disturbed",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "buckethour-tlz4-2048-small",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(T64, LZ4), y UInt32 CODEC(T64, LZ4), bucket UInt16 CODEC(T64, LZ4)) ENGINE = MergeTree ORDER BY (intDiv(bucket, 2), mortonEncode(x, y), bucket) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 3041194315,
+   "column_bytes": {
+    "y": 1461859056,
+    "x": 1476553196,
+    "bucket": 100418638
+   },
+   "rss_anon_bytes": 766943232,
+   "ingest_sec": 87.4015,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 1.358,
+    "p95": 2.8046
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 14.667,
+      "p95": 21.5553
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 5.4222,
+      "p95": 8.9505
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 12.885,
+      "p95": 19.6494
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 4.9865,
+      "p95": 9.368
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 9.6454,
+      "p95": 16.4541
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 4.587,
+      "p95": 7.5434
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by intDiv(bucket, 2), mortonEncode(x, y), bucket": 100
+    },
+    "wide_1h": {
+     "t by intDiv(bucket, 2), mortonEncode(x, y), bucket": 100
+    },
+    "city_1d": {
+     "t by intDiv(bucket, 2), mortonEncode(x, y), bucket": 100
+    },
+    "city_1h": {
+     "t by intDiv(bucket, 2), mortonEncode(x, y), bucket": 100
+    },
+    "local_1d": {
+     "t by intDiv(bucket, 2), mortonEncode(x, y), bucket": 100
+    },
+    "local_1h": {
+     "t by intDiv(bucket, 2), mortonEncode(x, y), bucket": 100
+    }
+   },
+   "note": "the machine was busy with something else: see the stage before"
+  },
+  {
+   "stage": "7: once more, those that something else on the machine disturbed",
+   "suite": "explore",
+   "dataset": "NYC Taxi 668M",
+   "manifest_sha256": "25faeb0196d05fe3c23b7b152d674a300e78fccd0ead66188be9458259a26635",
+   "questions": "step30",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "every": 1,
+   "variant": "time-dd",
+   "engine_version": "26.11.20.21",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(Delta, ZSTD(1)), y UInt32 CODEC(Delta, ZSTD(1)), ts DateTime('UTC') CODEC(DoubleDelta, ZSTD(1))) ENGINE = MergeTree ORDER BY (ts, mortonEncode(x, y)) SETTINGS index_granularity = 8192, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1",
+   "status": "ok",
+   "rows": 668475278,
+   "disk_bytes": 4141173183,
+   "column_bytes": {
+    "ts": 56156986,
+    "y": 2037699499,
+    "x": 2046460855
+   },
+   "rss_anon_bytes": 806309888,
+   "ingest_sec": 116.0286,
+   "settings": {
+    "max_threads": 4,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1
+   },
+   "nothing_ms": {
+    "p50": 1.2813,
+    "p95": 2.0805
+   },
+   "by_class": {
+    "wide_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 16.5457,
+      "p95": 25.7457
+     }
+    },
+    "wide_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 5.7353,
+      "p95": 12.246
+     }
+    },
+    "city_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 16.7947,
+      "p95": 27.4815
+     }
+    },
+    "city_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 5.6406,
+      "p95": 9.4395
+     }
+    },
+    "local_1d": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 16.6132,
+      "p95": 27.8721
+     }
+    },
+    "local_1h": {
+     "warm_ms": {
+      "n": 100,
+      "p50": 5.5602,
+      "p95": 10.953
+     }
+    }
+   },
+   "reads": {
+    "wide_1d": {
+     "t by ts, mortonEncode(x, y)": 100
+    },
+    "wide_1h": {
+     "t by ts, mortonEncode(x, y)": 100
+    },
+    "city_1d": {
+     "t by ts, mortonEncode(x, y)": 100
+    },
+    "city_1h": {
+     "t by ts, mortonEncode(x, y)": 100
+    },
+    "local_1d": {
+     "t by ts, mortonEncode(x, y)": 100
+    },
+    "local_1h": {
+     "t by ts, mortonEncode(x, y)": 100
+    }
+   },
+   "note": "the machine was busy with something else: see the final"
+  }
+ ]
+}

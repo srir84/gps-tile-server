@@ -279,6 +279,11 @@ int for64_decode_subblock(const unsigned char *src, size_t len, size_t n, size_t
     return 0;
 }
 
+uint64_t for64_subblock_base(const unsigned char *src, size_t sub_idx)
+{
+    return load_le64(src + load_le16(src + 2u * sub_idx));
+}
+
 int for64_lower_bound(const unsigned char *src, size_t len, size_t n, size_t lo, size_t hi,
                       uint64_t value, size_t *idx_out, uint64_t *probes_out)
 {

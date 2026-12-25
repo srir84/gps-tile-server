@@ -1,0 +1,4073 @@
+{
+ "mode": "final",
+ "dataset": "ais",
+ "runs": [
+  {
+   "suite": "held_out",
+   "dataset": "NOAA AIS 1.2B",
+   "manifest_sha256": "bb41be80342819241da8e9765e632510060dffcb6eb9ed081be80d0d337dd800",
+   "oracle_sha256": "a787f06c88047c4d5abd6298c203e615baaa9a7c07a8dbf13fc9be1d6029ef39",
+   "questions": "step47",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "swap_bytes": 0,
+   "oom_kill_count": 0,
+   "every": 0,
+   "bench_sha": "6cb0a2e738a5a830",
+   "input_sha": "d30ed10ab592ba6a",
+   "ingest_timeout_sec": 3600,
+   "warm_timeout_sec": 60,
+   "cold_timeout_sec": 180,
+   "answer_source": "frozen",
+   "variant": "bucketday-tlz4-2048-small",
+   "order": "bucketday",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(T64, LZ4), y UInt32 CODEC(T64, LZ4), bucket UInt16 CODEC(T64, LZ4)) ENGINE = MergeTree ORDER BY (intDiv(bucket, 288), mortonEncode(x, y), bucket) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "select": "x, y, accurateCast(intDiv(ts - 1672531200, 300), 'UInt16')",
+   "settings": {
+    "max_memory_usage": 3221225472,
+    "max_bytes_before_external_sort": 1610612736,
+    "max_bytes_before_external_group_by": 1610612736,
+    "max_threads": 4,
+    "use_query_cache": 0,
+    "analyze_index_with_space_filling_curves": 1,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1,
+    "log_queries": 0
+   },
+   "engine": "clickhouse_bucketday-tlz4-2048-small",
+   "sql": {
+    "wide_1d": "SELECT count() FROM bench.t WHERE x BETWEEN 217292798 AND 270393090 AND y BETWEEN 1828105486 AND 1893645613 AND bucket >= 7595 AND bucket < 7883",
+    "wide_1h": "SELECT count() FROM bench.t WHERE x BETWEEN 622701049 AND 710518623 AND y BETWEEN 1429863124 AND 1496125682 AND bucket >= 26673 AND bucket < 26685",
+    "city_1d": "SELECT count() FROM bench.t WHERE x BETWEEN 1187153895 AND 1195019221 AND y BETWEEN 1820954010 AND 1828128791 AND bucket >= 5501 AND bucket < 5789",
+    "city_1h": "SELECT count() FROM bench.t WHERE x BETWEEN 1042493682 AND 1050295943 AND y BETWEEN 1772015405 AND 1777157749 AND bucket >= 7749 AND bucket < 7761",
+    "local_1d": "SELECT count() FROM bench.t WHERE x BETWEEN 1175117690 AND 1176231590 AND y BETWEEN 1766489690 AND 1767703655 AND bucket >= 39140 AND bucket < 39428",
+    "local_1h": "SELECT count() FROM bench.t WHERE x BETWEEN 654406223 AND 655248788 AND y BETWEEN 1499560904 AND 1500432080 AND bucket >= 20616 AND bucket < 20628"
+   },
+   "image_digest": "sha256:666c801aabe54c2a19be800cd569cc30f5d879fc367e11c2be16e684dbe440a9",
+   "client_image_digest": "sha256:a9a79b6b7f61b128a1a52291cb84e30586d89865e8a09af22de051f42d2f8d53",
+   "ingest_memory_peak_bytes": 4295680000,
+   "engine_version": "26.11.20.21",
+   "optimize_final_ok": true,
+   "ingest_sec": 562.8158,
+   "active_parts": 1,
+   "disk_bytes": 4614317791,
+   "column_bytes": {
+    "y": 1506965302,
+    "x": 1656456145,
+    "bucket": 1445133501
+   },
+   "rows": 1216355854,
+   "pre_warm_total_pages": 5946583,
+   "pre_warm_resident_pages": 0,
+   "memory_peak_bytes": 3415068672,
+   "vm_hwm_bytes": 1436745728,
+   "rss_anon_bytes": 940195840,
+   "primary_key_bytes_in_memory": 5939250,
+   "explain": {
+    "city_1h": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 101\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  x <= 682832798 AND x >= 673513852 AND y <= 1475231558 AND y >= 1467565342 AND bucket < 16150 AND bucket >= 16138\n      Indexes:\n        PrimaryKey\n          Keys:\n            intDiv(bucket, 288)\n            mortonEncode(x, y)\n            bucket\n          Condition: and(and((intDiv(bucket, 288) in (-Inf, 56]), (bucket in (-Inf, 16149])), and(and((intDiv(bucket, 288) in [56, +Inf)), (bucket in [16138, +Inf))), (mortonEncode(x, y) has args in [673513852, 682832798] \u00d7 [1467565342, 1475231558])))\n          Parts: 1/1\n          Granules: 101/593924\n          Search Algorithm: generic exclusion search\n        Ranges: 5",
+    "city_1d": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 149\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  x <= 689882665 AND x >= 680184450 AND y <= 1661983723 AND y >= 1651940284 AND bucket < 8773 AND bucket >= 8485\n      Indexes:\n        PrimaryKey\n          Keys:\n            intDiv(bucket, 288)\n            mortonEncode(x, y)\n            bucket\n          Condition: and(and((intDiv(bucket, 288) in (-Inf, 30]), (bucket in (-Inf, 8772])), and(and((intDiv(bucket, 288) in [29, +Inf)), (bucket in [8485, +Inf))), (mortonEncode(x, y) has args in [680184450, 689882665] \u00d7 [1651940284, 1661983723])))\n          Parts: 1/1\n          Granules: 149/593924\n          Search Algorithm: generic exclusion search\n        Ranges: 12",
+    "wide_1d": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 535\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  x <= 1031825508 AND x >= 941330201 AND y <= 1859056951 AND y >= 1779521712 AND bucket < 2747 AND bucket >= 2459\n      Indexes:\n        PrimaryKey\n          Keys:\n            intDiv(bucket, 288)\n            mortonEncode(x, y)\n            bucket\n          Condition: and(and((intDiv(bucket, 288) in (-Inf, 9]), (bucket in (-Inf, 2746])), and(and((intDiv(bucket, 288) in [8, +Inf)), (bucket in [2459, +Inf))), (mortonEncode(x, y) has args in [941330201, 1031825508] \u00d7 [1779521712, 1859056951])))\n          Parts: 1/1\n          Granules: 535/593924\n          Search Algorithm: generic exclusion search\n        Ranges: 20",
+    "local_1h": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 14\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  x <= 1015530700 AND x >= 1014116117 AND y <= 1780966307 AND y >= 1779675553 AND bucket < 35417 AND bucket >= 35405\n      Indexes:\n        PrimaryKey\n          Keys:\n            intDiv(bucket, 288)\n            mortonEncode(x, y)\n            bucket\n          Condition: and(and((intDiv(bucket, 288) in (-Inf, 122]), (bucket in (-Inf, 35416])), and(and((intDiv(bucket, 288) in [122, +Inf)), (bucket in [35405, +Inf))), (mortonEncode(x, y) has args in [1014116117, 1015530700] \u00d7 [1779675553, 1780966307])))\n          Parts: 1/1\n          Granules: 14/593924\n          Search Algorithm: generic exclusion search\n        Ranges: 5",
+    "wide_1h": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 230\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  x <= 804464530 AND x >= 728597655 AND y <= 1769914710 AND y >= 1686034889 AND bucket < 40389 AND bucket >= 40377\n      Indexes:\n        PrimaryKey\n          Keys:\n            intDiv(bucket, 288)\n            mortonEncode(x, y)\n            bucket\n          Condition: and(and((intDiv(bucket, 288) in (-Inf, 140]), (bucket in (-Inf, 40388])), and(and((intDiv(bucket, 288) in [140, +Inf)), (bucket in [40377, +Inf))), (mortonEncode(x, y) has args in [728597655, 804464530] \u00d7 [1686034889, 1769914710])))\n          Parts: 1/1\n          Granules: 230/593924\n          Search Algorithm: generic exclusion search\n        Ranges: 8",
+    "local_1d": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 58\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  x <= 750005717 AND x >= 749211685 AND y <= 1734641087 AND y >= 1733672326 AND bucket < 10496 AND bucket >= 10208\n      Indexes:\n        PrimaryKey\n          Keys:\n            intDiv(bucket, 288)\n            mortonEncode(x, y)\n            bucket\n          Condition: and(and((intDiv(bucket, 288) in (-Inf, 36]), (bucket in (-Inf, 10495])), and(and((intDiv(bucket, 288) in [35, +Inf)), (bucket in [10208, +Inf))), (mortonEncode(x, y) has args in [749211685, 750005717] \u00d7 [1733672326, 1734641087])))\n          Parts: 1/1\n          Granules: 58/593924\n          Search Algorithm: generic exclusion search\n        Ranges: 9"
+   },
+   "plans": {
+    "wide_1d": {
+     "reads": {
+      "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+     },
+     "granules_p50": 618,
+     "granules_most": 2473,
+     "granules_all": 593924
+    },
+    "wide_1h": {
+     "reads": {
+      "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+     },
+     "granules_p50": 288,
+     "granules_most": 1187,
+     "granules_all": 593924
+    },
+    "city_1d": {
+     "reads": {
+      "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+     },
+     "granules_p50": 111,
+     "granules_most": 506,
+     "granules_all": 593924
+    },
+    "city_1h": {
+     "reads": {
+      "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+     },
+     "granules_p50": 38,
+     "granules_most": 310,
+     "granules_all": 593924
+    },
+    "local_1d": {
+     "reads": {
+      "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+     },
+     "granules_p50": 20,
+     "granules_most": 169,
+     "granules_all": 593924
+    },
+    "local_1h": {
+     "reads": {
+      "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+     },
+     "granules_p50": 14,
+     "granules_most": 82,
+     "granules_all": 593924
+    }
+   },
+   "nothing_ms": {
+    "n": 200,
+    "min": 0.4276,
+    "p50": 0.5566,
+    "p95": 0.7787,
+    "p99": 0.8943,
+    "max": 1.2264,
+    "mean": 0.5831,
+    "p99_ci": [
+     0.7913,
+     1.2264
+    ]
+   },
+   "rss_scope": "all clickhouse processes (query-only container)",
+   "cold_total_pages": 6017111,
+   "cold_resident_pages": 0,
+   "held_out": {
+    "by_class": {
+     "wide_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 4.1184,
+       "p50": 13.4519,
+       "p95": 34.2339,
+       "p99": 37.4328,
+       "max": 38.8999,
+       "mean": 15.6898,
+       "p99_ci": [
+        34.2339,
+        38.8999
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 10.5303,
+       "p50": 60.2102,
+       "p95": 121.2497,
+       "p99": 157.8338,
+       "max": 157.8338,
+       "mean": 65.037,
+       "p99_ci": [
+        105.6037,
+        157.8338
+       ]
+      }
+     },
+     "wide_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 3.2254,
+       "p50": 7.8901,
+       "p95": 17.7049,
+       "p99": 19.6451,
+       "max": 21.6484,
+       "mean": 9.062,
+       "p99_ci": [
+        17.7049,
+        21.6484
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 10.9487,
+       "p50": 32.5596,
+       "p95": 61.8245,
+       "p99": 67.0789,
+       "max": 67.0789,
+       "mean": 32.5924,
+       "p99_ci": [
+        45.5128,
+        67.0789
+       ]
+      }
+     },
+     "city_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 2.4171,
+       "p50": 5.8788,
+       "p95": 9.3492,
+       "p99": 11.2993,
+       "max": 11.6409,
+       "mean": 6.1283,
+       "p99_ci": [
+        9.3492,
+        11.6409
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 8.7507,
+       "p50": 29.584,
+       "p95": 93.5048,
+       "p99": 111.026,
+       "max": 111.026,
+       "mean": 38.6582,
+       "p99_ci": [
+        76.7702,
+        111.026
+       ]
+      }
+     },
+     "city_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 2.1854,
+       "p50": 4.003,
+       "p95": 7.4584,
+       "p99": 9.2008,
+       "max": 11.2717,
+       "mean": 4.4398,
+       "p99_ci": [
+        7.4584,
+        11.2717
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 10.5692,
+       "p50": 24.1052,
+       "p95": 39.896,
+       "p99": 46.467,
+       "max": 46.467,
+       "mean": 23.4845,
+       "p99_ci": [
+        33.2622,
+        46.467
+       ]
+      }
+     },
+     "local_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 2.4342,
+       "p50": 3.8543,
+       "p95": 5.6571,
+       "p99": 6.943,
+       "max": 7.5464,
+       "mean": 4.1663,
+       "p99_ci": [
+        5.6571,
+        7.5464
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 14.4465,
+       "p50": 24.5033,
+       "p95": 51.6894,
+       "p99": 70.5124,
+       "max": 70.5124,
+       "mean": 29.54,
+       "p99_ci": [
+        47.0416,
+        70.5124
+       ]
+      }
+     },
+     "local_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 2.0796,
+       "p50": 3.2288,
+       "p95": 4.6953,
+       "p99": 5.5507,
+       "max": 7.1804,
+       "mean": 3.3097,
+       "p99_ci": [
+        4.6953,
+        7.1804
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 8.5547,
+       "p50": 14.6435,
+       "p95": 25.1977,
+       "p99": 26.1283,
+       "max": 26.1283,
+       "mean": 16.0981,
+       "p99_ci": [
+        23.3827,
+        26.1283
+       ]
+      }
+     }
+    },
+    "aggregate_warm_ok": 600,
+    "aggregate_warm_censored": 0,
+    "aggregate_warm_ms": {
+     "n": 600,
+     "min": 2.0796,
+     "p50": 5.0535,
+     "p95": 19.1714,
+     "p99": 33.4816,
+     "max": 38.8999,
+     "mean": 7.1326,
+     "p99_ci": [
+      26.0107,
+      35.7527
+     ]
+    },
+    "aggregate_cold_ok": 120,
+    "aggregate_cold_censored": 0,
+    "aggregate_cold_ms": {
+     "n": 120,
+     "min": 8.5547,
+     "p50": 26.3301,
+     "p95": 76.7702,
+     "p99": 121.2497,
+     "max": 157.8338,
+     "mean": 34.235,
+     "p99_ci": [
+      74.6627,
+      157.8338
+     ]
+    }
+   },
+   "cold_ms": {
+    "n": 120,
+    "min": 8.5547,
+    "p50": 26.3301,
+    "p95": 76.7702,
+    "p99": 121.2497,
+    "max": 157.8338,
+    "mean": 34.235,
+    "p99_ci": [
+     74.6627,
+     157.8338
+    ]
+   },
+   "warm_ms": {
+    "n": 600,
+    "min": 2.0796,
+    "p50": 5.0535,
+    "p95": 19.1714,
+    "p99": 33.4816,
+    "max": 38.8999,
+    "mean": 7.1326,
+    "p99_ci": [
+     26.0107,
+     35.7527
+    ]
+   },
+   "status": "ok",
+   "parity": {
+    "kind": "count",
+    "ok": true,
+    "count_mismatches": 0
+   }
+  },
+  {
+   "suite": "held_out",
+   "dataset": "NOAA AIS 1.2B",
+   "manifest_sha256": "bb41be80342819241da8e9765e632510060dffcb6eb9ed081be80d0d337dd800",
+   "oracle_sha256": "a787f06c88047c4d5abd6298c203e615baaa9a7c07a8dbf13fc9be1d6029ef39",
+   "questions": "step47",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "swap_bytes": 0,
+   "oom_kill_count": 0,
+   "every": 0,
+   "bench_sha": "6cb0a2e738a5a830",
+   "input_sha": "d30ed10ab592ba6a",
+   "ingest_timeout_sec": 3600,
+   "warm_timeout_sec": 60,
+   "cold_timeout_sec": 180,
+   "answer_source": "frozen",
+   "variant": "buckethour-tlz4-2048-small",
+   "order": "buckethour",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(T64, LZ4), y UInt32 CODEC(T64, LZ4), bucket UInt16 CODEC(T64, LZ4)) ENGINE = MergeTree ORDER BY (intDiv(bucket, 12), mortonEncode(x, y), bucket) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "select": "x, y, accurateCast(intDiv(ts - 1672531200, 300), 'UInt16')",
+   "settings": {
+    "max_memory_usage": 3221225472,
+    "max_bytes_before_external_sort": 1610612736,
+    "max_bytes_before_external_group_by": 1610612736,
+    "max_threads": 4,
+    "use_query_cache": 0,
+    "analyze_index_with_space_filling_curves": 1,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1,
+    "log_queries": 0
+   },
+   "engine": "clickhouse_buckethour-tlz4-2048-small",
+   "sql": {
+    "wide_1d": "SELECT count() FROM bench.t WHERE x BETWEEN 217292798 AND 270393090 AND y BETWEEN 1828105486 AND 1893645613 AND bucket >= 7595 AND bucket < 7883",
+    "wide_1h": "SELECT count() FROM bench.t WHERE x BETWEEN 622701049 AND 710518623 AND y BETWEEN 1429863124 AND 1496125682 AND bucket >= 26673 AND bucket < 26685",
+    "city_1d": "SELECT count() FROM bench.t WHERE x BETWEEN 1187153895 AND 1195019221 AND y BETWEEN 1820954010 AND 1828128791 AND bucket >= 5501 AND bucket < 5789",
+    "city_1h": "SELECT count() FROM bench.t WHERE x BETWEEN 1042493682 AND 1050295943 AND y BETWEEN 1772015405 AND 1777157749 AND bucket >= 7749 AND bucket < 7761",
+    "local_1d": "SELECT count() FROM bench.t WHERE x BETWEEN 1175117690 AND 1176231590 AND y BETWEEN 1766489690 AND 1767703655 AND bucket >= 39140 AND bucket < 39428",
+    "local_1h": "SELECT count() FROM bench.t WHERE x BETWEEN 654406223 AND 655248788 AND y BETWEEN 1499560904 AND 1500432080 AND bucket >= 20616 AND bucket < 20628"
+   },
+   "image_digest": "sha256:666c801aabe54c2a19be800cd569cc30f5d879fc367e11c2be16e684dbe440a9",
+   "client_image_digest": "sha256:a9a79b6b7f61b128a1a52291cb84e30586d89865e8a09af22de051f42d2f8d53",
+   "ingest_memory_peak_bytes": 4295819264,
+   "engine_version": "26.11.20.21",
+   "optimize_final_ok": true,
+   "ingest_sec": 600.8928,
+   "active_parts": 1,
+   "disk_bytes": 5633068245,
+   "column_bytes": {
+    "y": 2385807798,
+    "x": 2501334076,
+    "bucket": 740413418
+   },
+   "rows": 1216355854,
+   "pre_warm_total_pages": 6558905,
+   "pre_warm_resident_pages": 0,
+   "memory_peak_bytes": 4294967296,
+   "vm_hwm_bytes": 1435369472,
+   "rss_anon_bytes": 938569728,
+   "primary_key_bytes_in_memory": 5939250,
+   "explain": {
+    "city_1h": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 13\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  x <= 682832798 AND x >= 673513852 AND y <= 1475231558 AND y >= 1467565342 AND bucket < 16150 AND bucket >= 16138\n      Indexes:\n        PrimaryKey\n          Keys:\n            intDiv(bucket, 12)\n            mortonEncode(x, y)\n            bucket\n          Condition: and(and((intDiv(bucket, 12) in (-Inf, 1345]), (bucket in (-Inf, 16149])), and(and((intDiv(bucket, 12) in [1344, +Inf)), (bucket in [16138, +Inf))), (mortonEncode(x, y) has args in [673513852, 682832798] \u00d7 [1467565342, 1475231558])))\n          Parts: 1/1\n          Granules: 13/593924\n          Search Algorithm: generic exclusion search\n        Ranges: 3",
+    "city_1d": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 137\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  x <= 689882665 AND x >= 680184450 AND y <= 1661983723 AND y >= 1651940284 AND bucket < 8773 AND bucket >= 8485\n      Indexes:\n        PrimaryKey\n          Keys:\n            intDiv(bucket, 12)\n            mortonEncode(x, y)\n            bucket\n          Condition: and(and((intDiv(bucket, 12) in (-Inf, 731]), (bucket in (-Inf, 8772])), and(and((intDiv(bucket, 12) in [707, +Inf)), (bucket in [8485, +Inf))), (mortonEncode(x, y) has args in [680184450, 689882665] \u00d7 [1651940284, 1661983723])))\n          Parts: 1/1\n          Granules: 137/593924\n          Search Algorithm: generic exclusion search\n        Ranges: 51",
+    "wide_1d": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 387\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  x <= 1031825508 AND x >= 941330201 AND y <= 1859056951 AND y >= 1779521712 AND bucket < 2747 AND bucket >= 2459\n      Indexes:\n        PrimaryKey\n          Keys:\n            intDiv(bucket, 12)\n            mortonEncode(x, y)\n            bucket\n          Condition: and(and((intDiv(bucket, 12) in (-Inf, 228]), (bucket in (-Inf, 2746])), and(and((intDiv(bucket, 12) in [204, +Inf)), (bucket in [2459, +Inf))), (mortonEncode(x, y) has args in [941330201, 1031825508] \u00d7 [1779521712, 1859056951])))\n          Parts: 1/1\n          Granules: 387/593924\n          Search Algorithm: generic exclusion search\n        Ranges: 101",
+    "local_1h": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 9\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  x <= 1015530700 AND x >= 1014116117 AND y <= 1780966307 AND y >= 1779675553 AND bucket < 35417 AND bucket >= 35405\n      Indexes:\n        PrimaryKey\n          Keys:\n            intDiv(bucket, 12)\n            mortonEncode(x, y)\n            bucket\n          Condition: and(and((intDiv(bucket, 12) in (-Inf, 2951]), (bucket in (-Inf, 35416])), and(and((intDiv(bucket, 12) in [2950, +Inf)), (bucket in [35405, +Inf))), (mortonEncode(x, y) has args in [1014116117, 1015530700] \u00d7 [1779675553, 1780966307])))\n          Parts: 1/1\n          Granules: 9/593924\n          Search Algorithm: generic exclusion search\n        Ranges: 5",
+    "wide_1h": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 28\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  x <= 804464530 AND x >= 728597655 AND y <= 1769914710 AND y >= 1686034889 AND bucket < 40389 AND bucket >= 40377\n      Indexes:\n        PrimaryKey\n          Keys:\n            intDiv(bucket, 12)\n            mortonEncode(x, y)\n            bucket\n          Condition: and(and((intDiv(bucket, 12) in (-Inf, 3365]), (bucket in (-Inf, 40388])), and(and((intDiv(bucket, 12) in [3364, +Inf)), (bucket in [40377, +Inf))), (mortonEncode(x, y) has args in [728597655, 804464530] \u00d7 [1686034889, 1769914710])))\n          Parts: 1/1\n          Granules: 28/593924\n          Search Algorithm: generic exclusion search\n        Ranges: 5",
+    "local_1d": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 101\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  x <= 750005717 AND x >= 749211685 AND y <= 1734641087 AND y >= 1733672326 AND bucket < 10496 AND bucket >= 10208\n      Indexes:\n        PrimaryKey\n          Keys:\n            intDiv(bucket, 12)\n            mortonEncode(x, y)\n            bucket\n          Condition: and(and((intDiv(bucket, 12) in (-Inf, 874]), (bucket in (-Inf, 10495])), and(and((intDiv(bucket, 12) in [850, +Inf)), (bucket in [10208, +Inf))), (mortonEncode(x, y) has args in [749211685, 750005717] \u00d7 [1733672326, 1734641087])))\n          Parts: 1/1\n          Granules: 101/593924\n          Search Algorithm: generic exclusion search\n        Ranges: 54"
+   },
+   "plans": {
+    "wide_1d": {
+     "reads": {
+      "t by intDiv(bucket, 12), mortonEncode(x, y), bucket": 100
+     },
+     "granules_p50": 496,
+     "granules_most": 1457,
+     "granules_all": 593924
+    },
+    "wide_1h": {
+     "reads": {
+      "t by intDiv(bucket, 12), mortonEncode(x, y), bucket": 100
+     },
+     "granules_p50": 37,
+     "granules_most": 118,
+     "granules_all": 593924
+    },
+    "city_1d": {
+     "reads": {
+      "t by intDiv(bucket, 12), mortonEncode(x, y), bucket": 100
+     },
+     "granules_p50": 139,
+     "granules_most": 373,
+     "granules_all": 593924
+    },
+    "city_1h": {
+     "reads": {
+      "t by intDiv(bucket, 12), mortonEncode(x, y), bucket": 100
+     },
+     "granules_p50": 11,
+     "granules_most": 35,
+     "granules_all": 593924
+    },
+    "local_1d": {
+     "reads": {
+      "t by intDiv(bucket, 12), mortonEncode(x, y), bucket": 100
+     },
+     "granules_p50": 67,
+     "granules_most": 188,
+     "granules_all": 593924
+    },
+    "local_1h": {
+     "reads": {
+      "t by intDiv(bucket, 12), mortonEncode(x, y), bucket": 100
+     },
+     "granules_p50": 6,
+     "granules_most": 16,
+     "granules_all": 593924
+    }
+   },
+   "nothing_ms": {
+    "n": 200,
+    "min": 0.4112,
+    "p50": 0.5506,
+    "p95": 0.7587,
+    "p99": 0.9454,
+    "max": 1.1465,
+    "mean": 0.5694,
+    "p99_ci": [
+     0.8007,
+     1.1465
+    ]
+   },
+   "rss_scope": "all clickhouse processes (query-only container)",
+   "cold_total_pages": 5857891,
+   "cold_resident_pages": 0,
+   "held_out": {
+    "by_class": {
+     "wide_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 9.6497,
+       "p50": 21.8061,
+       "p95": 41.9406,
+       "p99": 45.7585,
+       "max": 46.5568,
+       "mean": 23.3087,
+       "p99_ci": [
+        41.9406,
+        46.5568
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 46.5307,
+       "p50": 81.093,
+       "p95": 132.545,
+       "p99": 195.129,
+       "max": 195.129,
+       "mean": 91.0609,
+       "p99_ci": [
+        127.5246,
+        195.129
+       ]
+      }
+     },
+     "wide_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 2.7828,
+       "p50": 4.7788,
+       "p95": 6.5718,
+       "p99": 7.1593,
+       "max": 7.4593,
+       "mean": 4.7773,
+       "p99_ci": [
+        6.5718,
+        7.4593
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 12.7678,
+       "p50": 25.644,
+       "p95": 47.9732,
+       "p99": 59.5663,
+       "max": 59.5663,
+       "mean": 28.5164,
+       "p99_ci": [
+        37.1847,
+        59.5663
+       ]
+      }
+     },
+     "city_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 7.582,
+       "p50": 14.2213,
+       "p95": 24.2259,
+       "p99": 27.8803,
+       "max": 28.9231,
+       "mean": 15.4819,
+       "p99_ci": [
+        24.2259,
+        28.9231
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 46.1213,
+       "p50": 72.6331,
+       "p95": 104.6758,
+       "p99": 108.2213,
+       "max": 108.2213,
+       "mean": 73.7094,
+       "p99_ci": [
+        100.1997,
+        108.2213
+       ]
+      }
+     },
+     "city_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 2.3804,
+       "p50": 3.4745,
+       "p95": 4.5166,
+       "p99": 5.9265,
+       "max": 6.329,
+       "mean": 3.6242,
+       "p99_ci": [
+        4.5166,
+        6.329
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 12.9829,
+       "p50": 29.8307,
+       "p95": 41.3331,
+       "p99": 55.6137,
+       "max": 55.6137,
+       "mean": 27.6995,
+       "p99_ci": [
+        37.3185,
+        55.6137
+       ]
+      }
+     },
+     "local_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 7.4863,
+       "p50": 13.0471,
+       "p95": 17.6038,
+       "p99": 19.0655,
+       "max": 21.8851,
+       "mean": 13.2016,
+       "p99_ci": [
+        17.6038,
+        21.8851
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 18.0378,
+       "p50": 62.164,
+       "p95": 160.2653,
+       "p99": 186.2362,
+       "max": 186.2362,
+       "mean": 78.6728,
+       "p99_ci": [
+        149.6363,
+        186.2362
+       ]
+      }
+     },
+     "local_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 2.3144,
+       "p50": 3.1262,
+       "p95": 4.239,
+       "p99": 8.721,
+       "max": 10.5717,
+       "mean": 3.3192,
+       "p99_ci": [
+        4.239,
+        10.5717
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 8.9755,
+       "p50": 13.6858,
+       "p95": 31.1224,
+       "p99": 34.0456,
+       "max": 34.0456,
+       "mean": 16.4282,
+       "p99_ci": [
+        29.0081,
+        34.0456
+       ]
+      }
+     }
+    },
+    "aggregate_warm_ok": 600,
+    "aggregate_warm_censored": 0,
+    "aggregate_warm_ms": {
+     "n": 600,
+     "min": 2.3144,
+     "p50": 7.582,
+     "p95": 27.8803,
+     "p99": 40.4037,
+     "max": 46.5568,
+     "mean": 10.6188,
+     "p99_ci": [
+      34.0429,
+      45.6277
+     ]
+    },
+    "aggregate_cold_ok": 120,
+    "aggregate_cold_censored": 0,
+    "aggregate_cold_ms": {
+     "n": 120,
+     "min": 8.9755,
+     "p50": 43.3904,
+     "p95": 111.5723,
+     "p99": 186.2362,
+     "max": 195.129,
+     "mean": 52.6812,
+     "p99_ci": [
+      109.8129,
+      195.129
+     ]
+    }
+   },
+   "cold_ms": {
+    "n": 120,
+    "min": 8.9755,
+    "p50": 43.3904,
+    "p95": 111.5723,
+    "p99": 186.2362,
+    "max": 195.129,
+    "mean": 52.6812,
+    "p99_ci": [
+     109.8129,
+     195.129
+    ]
+   },
+   "warm_ms": {
+    "n": 600,
+    "min": 2.3144,
+    "p50": 7.582,
+    "p95": 27.8803,
+    "p99": 40.4037,
+    "max": 46.5568,
+    "mean": 10.6188,
+    "p99_ci": [
+     34.0429,
+     45.6277
+    ]
+   },
+   "status": "ok",
+   "parity": {
+    "kind": "count",
+    "ok": true,
+    "count_mismatches": 0
+   }
+  },
+  {
+   "suite": "held_out",
+   "dataset": "NOAA AIS 1.2B",
+   "manifest_sha256": "bb41be80342819241da8e9765e632510060dffcb6eb9ed081be80d0d337dd800",
+   "oracle_sha256": "a787f06c88047c4d5abd6298c203e615baaa9a7c07a8dbf13fc9be1d6029ef39",
+   "questions": "step47",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "swap_bytes": 0,
+   "oom_kill_count": 0,
+   "every": 0,
+   "bench_sha": "f635bb2b2ab7a5e9",
+   "input_sha": "d30ed10ab592ba6a",
+   "ingest_timeout_sec": 3600,
+   "warm_timeout_sec": 60,
+   "cold_timeout_sec": 180,
+   "answer_source": "frozen",
+   "variant": "bucket-tlz4-2048-small",
+   "order": "bucket",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(T64, LZ4), y UInt32 CODEC(T64, LZ4), bucket UInt16 CODEC(T64, LZ4)) ENGINE = MergeTree ORDER BY (bucket, mortonEncode(x, y)) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "select": "x, y, accurateCast(intDiv(ts - 1672531200, 300), 'UInt16')",
+   "settings": {
+    "max_memory_usage": 3221225472,
+    "max_bytes_before_external_sort": 1610612736,
+    "max_bytes_before_external_group_by": 1610612736,
+    "max_threads": 4,
+    "use_query_cache": 0,
+    "analyze_index_with_space_filling_curves": 1,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1,
+    "log_queries": 0
+   },
+   "engine": "clickhouse_bucket-tlz4-2048-small",
+   "sql": {
+    "wide_1d": "SELECT count() FROM bench.t WHERE x BETWEEN 217292798 AND 270393090 AND y BETWEEN 1828105486 AND 1893645613 AND bucket >= 7595 AND bucket < 7883",
+    "wide_1h": "SELECT count() FROM bench.t WHERE x BETWEEN 622701049 AND 710518623 AND y BETWEEN 1429863124 AND 1496125682 AND bucket >= 26673 AND bucket < 26685",
+    "city_1d": "SELECT count() FROM bench.t WHERE x BETWEEN 1187153895 AND 1195019221 AND y BETWEEN 1820954010 AND 1828128791 AND bucket >= 5501 AND bucket < 5789",
+    "city_1h": "SELECT count() FROM bench.t WHERE x BETWEEN 1042493682 AND 1050295943 AND y BETWEEN 1772015405 AND 1777157749 AND bucket >= 7749 AND bucket < 7761",
+    "local_1d": "SELECT count() FROM bench.t WHERE x BETWEEN 1175117690 AND 1176231590 AND y BETWEEN 1766489690 AND 1767703655 AND bucket >= 39140 AND bucket < 39428",
+    "local_1h": "SELECT count() FROM bench.t WHERE x BETWEEN 654406223 AND 655248788 AND y BETWEEN 1499560904 AND 1500432080 AND bucket >= 20616 AND bucket < 20628"
+   },
+   "image_digest": "sha256:666c801aabe54c2a19be800cd569cc30f5d879fc367e11c2be16e684dbe440a9",
+   "client_image_digest": "sha256:a9a79b6b7f61b128a1a52291cb84e30586d89865e8a09af22de051f42d2f8d53",
+   "ingest_memory_peak_bytes": 4295311360,
+   "engine_version": "26.11.20.21",
+   "optimize_final_ok": true,
+   "ingest_sec": 275.1615,
+   "active_parts": 1,
+   "disk_bytes": 6904448110,
+   "column_bytes": {
+    "y": 3419881194,
+    "x": 3458271959,
+    "bucket": 20671981
+   },
+   "rows": 1216355854,
+   "pre_warm_total_pages": 8886213,
+   "pre_warm_resident_pages": 0,
+   "memory_peak_bytes": 4294967296,
+   "vm_hwm_bytes": 1405218816,
+   "rss_anon_bytes": 908759040,
+   "primary_key_bytes_in_memory": 5939250,
+   "explain": {
+    "city_1h": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 18\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  bucket < 16150 AND bucket >= 16138 AND x <= 682832798 AND x >= 673513852 AND y <= 1475231558 AND y >= 1467565342\n      Indexes:\n        PrimaryKey\n          Keys:\n            bucket\n            mortonEncode(x, y)\n          Condition: and((bucket in (-Inf, 16149]), and((bucket in [16138, +Inf)), (mortonEncode(x, y) has args in [673513852, 682832798] \u00d7 [1467565342, 1475231558])))\n          Parts: 1/1\n          Granules: 18/593924\n          Search Algorithm: generic exclusion search\n        Ranges: 13",
+    "city_1d": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 676\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  bucket < 8773 AND bucket >= 8485 AND x <= 689882665 AND x >= 680184450 AND y <= 1661983723 AND y >= 1651940284\n      Indexes:\n        PrimaryKey\n          Keys:\n            bucket\n            mortonEncode(x, y)\n          Condition: and((bucket in (-Inf, 8772]), and((bucket in [8485, +Inf)), (mortonEncode(x, y) has args in [680184450, 689882665] \u00d7 [1651940284, 1661983723])))\n          Parts: 1/1\n          Granules: 676/593924\n          Search Algorithm: generic exclusion search\n        Ranges: 575",
+    "wide_1d": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 1251\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  bucket < 2747 AND bucket >= 2459 AND y <= 1859056951 AND y >= 1779521712 AND x <= 1031825508 AND x >= 941330201\n      Indexes:\n        PrimaryKey\n          Keys:\n            bucket\n            mortonEncode(x, y)\n          Condition: and((bucket in (-Inf, 2746]), and((bucket in [2459, +Inf)), (mortonEncode(x, y) has args in [941330201, 1031825508] \u00d7 [1779521712, 1859056951])))\n          Parts: 1/1\n          Granules: 1251/593924\n          Search Algorithm: generic exclusion search\n        Ranges: 853",
+    "local_1h": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 25\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  bucket < 35417 AND bucket >= 35405 AND x <= 1015530700 AND x >= 1014116117 AND y <= 1780966307 AND y >= 1779675553\n      Indexes:\n        PrimaryKey\n          Keys:\n            bucket\n            mortonEncode(x, y)\n          Condition: and((bucket in (-Inf, 35416]), and((bucket in [35405, +Inf)), (mortonEncode(x, y) has args in [1014116117, 1015530700] \u00d7 [1779675553, 1780966307])))\n          Parts: 1/1\n          Granules: 25/593924\n          Search Algorithm: generic exclusion search\n        Ranges: 25",
+    "wide_1h": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 37\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  bucket < 40389 AND bucket >= 40377 AND y <= 1769914710 AND y >= 1686034889 AND x <= 804464530 AND x >= 728597655\n      Indexes:\n        PrimaryKey\n          Keys:\n            bucket\n            mortonEncode(x, y)\n          Condition: and((bucket in (-Inf, 40388]), and((bucket in [40377, +Inf)), (mortonEncode(x, y) has args in [728597655, 804464530] \u00d7 [1686034889, 1769914710])))\n          Parts: 1/1\n          Granules: 37/593924\n          Search Algorithm: generic exclusion search\n        Ranges: 25",
+    "local_1d": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 607\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  bucket < 10496 AND bucket >= 10208 AND x <= 750005717 AND x >= 749211685 AND y <= 1734641087 AND y >= 1733672326\n      Indexes:\n        PrimaryKey\n          Keys:\n            bucket\n            mortonEncode(x, y)\n          Condition: and((bucket in (-Inf, 10495]), and((bucket in [10208, +Inf)), (mortonEncode(x, y) has args in [749211685, 750005717] \u00d7 [1733672326, 1734641087])))\n          Parts: 1/1\n          Granules: 607/593924\n          Search Algorithm: generic exclusion search\n        Ranges: 556"
+   },
+   "plans": {
+    "wide_1d": {
+     "reads": {
+      "t by bucket, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 945,
+     "granules_most": 2766,
+     "granules_all": 593924
+    },
+    "wide_1h": {
+     "reads": {
+      "t by bucket, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 50,
+     "granules_most": 118,
+     "granules_all": 593924
+    },
+    "city_1d": {
+     "reads": {
+      "t by bucket, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 682,
+     "granules_most": 1371,
+     "granules_all": 593924
+    },
+    "city_1h": {
+     "reads": {
+      "t by bucket, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 30,
+     "granules_most": 57,
+     "granules_all": 593924
+    },
+    "local_1d": {
+     "reads": {
+      "t by bucket, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 590,
+     "granules_most": 968,
+     "granules_all": 593924
+    },
+    "local_1h": {
+     "reads": {
+      "t by bucket, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 25,
+     "granules_most": 41,
+     "granules_all": 593924
+    }
+   },
+   "nothing_ms": {
+    "n": 200,
+    "min": 0.407,
+    "p50": 0.5336,
+    "p95": 0.7669,
+    "p99": 0.898,
+    "max": 1.0941,
+    "mean": 0.5606,
+    "p99_ci": [
+     0.8184,
+     1.0941
+    ]
+   },
+   "rss_scope": "all clickhouse processes (query-only container)",
+   "cold_total_pages": 8956240,
+   "cold_resident_pages": 0,
+   "held_out": {
+    "by_class": {
+     "wide_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 21.6411,
+       "p50": 49.2025,
+       "p95": 74.5338,
+       "p99": 80.0941,
+       "max": 88.7067,
+       "mean": 49.4668,
+       "p99_ci": [
+        74.5338,
+        88.7067
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 59.953,
+       "p50": 79.2412,
+       "p95": 113.6207,
+       "p99": 272.4385,
+       "max": 272.4385,
+       "mean": 91.7297,
+       "p99_ci": [
+        108.3635,
+        272.4385
+       ]
+      }
+     },
+     "wide_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 3.2459,
+       "p50": 5.6025,
+       "p95": 6.9833,
+       "p99": 7.2848,
+       "max": 8.4054,
+       "mean": 5.4468,
+       "p99_ci": [
+        6.9833,
+        8.4054
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 8.2886,
+       "p50": 12.8561,
+       "p95": 18.808,
+       "p99": 19.3747,
+       "max": 19.3747,
+       "mean": 13.4619,
+       "p99_ci": [
+        17.6063,
+        19.3747
+       ]
+      }
+     },
+     "city_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 18.1314,
+       "p50": 48.4572,
+       "p95": 75.6445,
+       "p99": 81.3644,
+       "max": 81.8577,
+       "mean": 48.0266,
+       "p99_ci": [
+        75.6445,
+        81.8577
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 57.2125,
+       "p50": 80.4252,
+       "p95": 126.5175,
+       "p99": 128.6597,
+       "max": 128.6597,
+       "mean": 83.8517,
+       "p99_ci": [
+        122.4828,
+        128.6597
+       ]
+      }
+     },
+     "city_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 2.8228,
+       "p50": 5.0442,
+       "p95": 7.6117,
+       "p99": 14.2789,
+       "max": 17.6489,
+       "mean": 5.3187,
+       "p99_ci": [
+        7.6117,
+        17.6489
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 9.3295,
+       "p50": 13.6133,
+       "p95": 53.2857,
+       "p99": 163.5153,
+       "max": 163.5153,
+       "mean": 23.3178,
+       "p99_ci": [
+        19.298,
+        163.5153
+       ]
+      }
+     },
+     "local_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 19.2948,
+       "p50": 45.8751,
+       "p95": 66.8997,
+       "p99": 73.6506,
+       "max": 75.5216,
+       "mean": 45.2742,
+       "p99_ci": [
+        66.8997,
+        75.5216
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 54.1836,
+       "p50": 77.744,
+       "p95": 391.939,
+       "p99": 1535.1593,
+       "max": 1535.1593,
+       "mean": 167.2778,
+       "p99_ci": [
+        103.0418,
+        1535.1593
+       ]
+      }
+     },
+     "local_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 2.6668,
+       "p50": 4.7647,
+       "p95": 6.5861,
+       "p99": 6.952,
+       "max": 7.0365,
+       "mean": 4.7918,
+       "p99_ci": [
+        6.5861,
+        7.0365
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 8.9105,
+       "p50": 13.1739,
+       "p95": 90.1062,
+       "p99": 98.7258,
+       "max": 98.7258,
+       "mean": 22.1977,
+       "p99_ci": [
+        21.9621,
+        98.7258
+       ]
+      }
+     }
+    },
+    "aggregate_warm_ok": 600,
+    "aggregate_warm_censored": 0,
+    "aggregate_warm_ms": {
+     "n": 600,
+     "min": 2.6668,
+     "p50": 17.6489,
+     "p95": 66.0788,
+     "p99": 77.6618,
+     "max": 88.7067,
+     "mean": 26.3875,
+     "p99_ci": [
+      74.5338,
+      81.3644
+     ]
+    },
+    "aggregate_cold_ok": 120,
+    "aggregate_cold_censored": 0,
+    "aggregate_cold_ms": {
+     "n": 120,
+     "min": 8.2886,
+     "p50": 57.2125,
+     "p95": 122.4828,
+     "p99": 391.939,
+     "max": 1535.1593,
+     "mean": 66.9728,
+     "p99_ci": [
+      113.6207,
+      1535.1593
+     ]
+    }
+   },
+   "cold_ms": {
+    "n": 120,
+    "min": 8.2886,
+    "p50": 57.2125,
+    "p95": 122.4828,
+    "p99": 391.939,
+    "max": 1535.1593,
+    "mean": 66.9728,
+    "p99_ci": [
+     113.6207,
+     1535.1593
+    ]
+   },
+   "warm_ms": {
+    "n": 600,
+    "min": 2.6668,
+    "p50": 17.6489,
+    "p95": 66.0788,
+    "p99": 77.6618,
+    "max": 88.7067,
+    "mean": 26.3875,
+    "p99_ci": [
+     74.5338,
+     81.3644
+    ]
+   },
+   "status": "ok",
+   "parity": {
+    "kind": "count",
+    "ok": true,
+    "count_mismatches": 0
+   }
+  },
+  {
+   "suite": "held_out",
+   "dataset": "NOAA AIS 1.2B",
+   "manifest_sha256": "bb41be80342819241da8e9765e632510060dffcb6eb9ed081be80d0d337dd800",
+   "oracle_sha256": "a787f06c88047c4d5abd6298c203e615baaa9a7c07a8dbf13fc9be1d6029ef39",
+   "questions": "step47",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "swap_bytes": 0,
+   "oom_kill_count": 0,
+   "every": 0,
+   "bench_sha": "25082abbb1b9494e",
+   "input_sha": "d30ed10ab592ba6a",
+   "ingest_timeout_sec": 3600,
+   "warm_timeout_sec": 60,
+   "cold_timeout_sec": 180,
+   "passes": 25,
+   "answer_source": "frozen",
+   "variant": "time-tlz4",
+   "order": "time",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(T64, LZ4), y UInt32 CODEC(T64, LZ4), ts DateTime('UTC') CODEC(T64, LZ4)) ENGINE = MergeTree ORDER BY (ts, mortonEncode(x, y)) SETTINGS index_granularity = 8192, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1",
+   "select": "x, y, toDateTime(ts, 'UTC')",
+   "settings": {
+    "max_memory_usage": 3221225472,
+    "max_bytes_before_external_sort": 1610612736,
+    "max_bytes_before_external_group_by": 1610612736,
+    "max_threads": 4,
+    "use_query_cache": 0,
+    "analyze_index_with_space_filling_curves": 1,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1,
+    "log_queries": 0
+   },
+   "engine": "clickhouse_time-tlz4",
+   "sql": {
+    "wide_1d": "SELECT count() FROM bench.t WHERE x BETWEEN 217292798 AND 270393090 AND y BETWEEN 1828105486 AND 1893645613 AND ts >= 1674809700 AND ts < 1674896100",
+    "wide_1h": "SELECT count() FROM bench.t WHERE x BETWEEN 622701049 AND 710518623 AND y BETWEEN 1429863124 AND 1496125682 AND ts >= 1680533100 AND ts < 1680536700",
+    "city_1d": "SELECT count() FROM bench.t WHERE x BETWEEN 1187153895 AND 1195019221 AND y BETWEEN 1820954010 AND 1828128791 AND ts >= 1674181500 AND ts < 1674267900",
+    "city_1h": "SELECT count() FROM bench.t WHERE x BETWEEN 1042493682 AND 1050295943 AND y BETWEEN 1772015405 AND 1777157749 AND ts >= 1674855900 AND ts < 1674859500",
+    "local_1d": "SELECT count() FROM bench.t WHERE x BETWEEN 1175117690 AND 1176231590 AND y BETWEEN 1766489690 AND 1767703655 AND ts >= 1684273200 AND ts < 1684359600",
+    "local_1h": "SELECT count() FROM bench.t WHERE x BETWEEN 654406223 AND 655248788 AND y BETWEEN 1499560904 AND 1500432080 AND ts >= 1678716000 AND ts < 1678719600"
+   },
+   "image_digest": "sha256:666c801aabe54c2a19be800cd569cc30f5d879fc367e11c2be16e684dbe440a9",
+   "client_image_digest": "sha256:a9a79b6b7f61b128a1a52291cb84e30586d89865e8a09af22de051f42d2f8d53",
+   "ingest_memory_peak_bytes": 4295356416,
+   "engine_version": "26.11.20.21",
+   "optimize_final_ok": true,
+   "ingest_sec": 258.1779,
+   "active_parts": 1,
+   "disk_bytes": 9147340784,
+   "column_bytes": {
+    "ts": 163272554,
+    "y": 4479234578,
+    "x": 4503156180
+   },
+   "rows": 1216355854,
+   "pre_warm_total_pages": 12170200,
+   "pre_warm_resident_pages": 0,
+   "memory_peak_bytes": 4294967296,
+   "vm_hwm_bytes": 1355055104,
+   "rss_anon_bytes": 858931200,
+   "primary_key_bytes_in_memory": 593928,
+   "explain": {
+    "city_1h": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 40\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  ts < 1677376200 AND ts >= 1677372600 AND x <= 682832798 AND x >= 673513852 AND y <= 1475231558 AND y >= 1467565342\n      Indexes:\n        PrimaryKey\n          Keys:\n            ts\n            mortonEncode(x, y)\n          Condition: and((ts in (-Inf, 1677376199]), and((ts in [1677372600, +Inf)), (mortonEncode(x, y) has args in [673513852, 682832798] \u00d7 [1467565342, 1475231558])))\n          Parts: 1/1\n          Granules: 40/148481\n          Search Algorithm: generic exclusion search\n        Ranges: 1",
+    "city_1d": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 906\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  ts < 1675163100 AND ts >= 1675076700 AND x <= 689882665 AND x >= 680184450 AND y <= 1661983723 AND y >= 1651940284\n      Indexes:\n        PrimaryKey\n          Keys:\n            ts\n            mortonEncode(x, y)\n          Condition: and((ts in (-Inf, 1675163099]), and((ts in [1675076700, +Inf)), (mortonEncode(x, y) has args in [680184450, 689882665] \u00d7 [1651940284, 1661983723])))\n          Parts: 1/1\n          Granules: 906/148481\n          Search Algorithm: generic exclusion search\n        Ranges: 1",
+    "wide_1d": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 1021\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  ts < 1673355300 AND ts >= 1673268900 AND y <= 1859056951 AND y >= 1779521712 AND x <= 1031825508 AND x >= 941330201\n      Indexes:\n        PrimaryKey\n          Keys:\n            ts\n            mortonEncode(x, y)\n          Condition: and((ts in (-Inf, 1673355299]), and((ts in [1673268900, +Inf)), (mortonEncode(x, y) has args in [941330201, 1031825508] \u00d7 [1779521712, 1859056951])))\n          Parts: 1/1\n          Granules: 1021/148481\n          Search Algorithm: generic exclusion search\n        Ranges: 1",
+    "local_1h": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 44\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  ts < 1683156300 AND ts >= 1683152700 AND x <= 1015530700 AND x >= 1014116117 AND y <= 1780966307 AND y >= 1779675553\n      Indexes:\n        PrimaryKey\n          Keys:\n            ts\n            mortonEncode(x, y)\n          Condition: and((ts in (-Inf, 1683156299]), and((ts in [1683152700, +Inf)), (mortonEncode(x, y) has args in [1014116117, 1015530700] \u00d7 [1779675553, 1780966307])))\n          Parts: 1/1\n          Granules: 44/148481\n          Search Algorithm: generic exclusion search\n        Ranges: 1",
+    "wide_1h": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 42\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  ts < 1684647900 AND ts >= 1684644300 AND y <= 1769914710 AND y >= 1686034889 AND x <= 804464530 AND x >= 728597655\n      Indexes:\n        PrimaryKey\n          Keys:\n            ts\n            mortonEncode(x, y)\n          Condition: and((ts in (-Inf, 1684647899]), and((ts in [1684644300, +Inf)), (mortonEncode(x, y) has args in [728597655, 804464530] \u00d7 [1686034889, 1769914710])))\n          Parts: 1/1\n          Granules: 42/148481\n          Search Algorithm: generic exclusion search\n        Ranges: 1",
+    "local_1d": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 842\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  ts < 1675680000 AND ts >= 1675593600 AND x <= 750005717 AND x >= 749211685 AND y <= 1734641087 AND y >= 1733672326\n      Indexes:\n        PrimaryKey\n          Keys:\n            ts\n            mortonEncode(x, y)\n          Condition: and((ts in (-Inf, 1675679999]), and((ts in [1675593600, +Inf)), (mortonEncode(x, y) has args in [749211685, 750005717] \u00d7 [1733672326, 1734641087])))\n          Parts: 1/1\n          Granules: 842/148481\n          Search Algorithm: generic exclusion search\n        Ranges: 1"
+   },
+   "plans": {
+    "wide_1d": {
+     "reads": {
+      "t by ts, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 1017,
+     "granules_most": 1127,
+     "granules_all": 148481
+    },
+    "wide_1h": {
+     "reads": {
+      "t by ts, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 43,
+     "granules_most": 50,
+     "granules_all": 148481
+    },
+    "city_1d": {
+     "reads": {
+      "t by ts, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 1021,
+     "granules_most": 1126,
+     "granules_all": 148481
+    },
+    "city_1h": {
+     "reads": {
+      "t by ts, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 42,
+     "granules_most": 50,
+     "granules_all": 148481
+    },
+    "local_1d": {
+     "reads": {
+      "t by ts, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 1008,
+     "granules_most": 1124,
+     "granules_all": 148481
+    },
+    "local_1h": {
+     "reads": {
+      "t by ts, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 42,
+     "granules_most": 50,
+     "granules_all": 148481
+    }
+   },
+   "nothing_ms": {
+    "n": 200,
+    "min": 0.3986,
+    "p50": 0.4757,
+    "p95": 0.724,
+    "p99": 0.8762,
+    "max": 1.1324,
+    "mean": 0.5154,
+    "p99_ci": [
+     0.751,
+     1.1324
+    ]
+   },
+   "disturbed": [],
+   "rss_scope": "all clickhouse processes (query-only container)",
+   "cold_total_pages": 12231831,
+   "cold_resident_pages": 0,
+   "held_out": {
+    "by_class": {
+     "wide_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 20.1634,
+       "p50": 28.2374,
+       "p95": 35.8143,
+       "p99": 39.3109,
+       "max": 49.722,
+       "mean": 28.7829,
+       "p99_ci": [
+        35.8143,
+        49.722
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 41.4752,
+       "p50": 49.8321,
+       "p95": 117.6609,
+       "p99": 129.6898,
+       "max": 129.6898,
+       "mean": 59.7395,
+       "p99_ci": [
+        82.903,
+        129.6898
+       ]
+      }
+     },
+     "wide_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 2.5282,
+       "p50": 4.0765,
+       "p95": 5.1579,
+       "p99": 5.545,
+       "max": 10.3748,
+       "mean": 4.1918,
+       "p99_ci": [
+        5.1579,
+        10.3748
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 6.5465,
+       "p50": 12.3856,
+       "p95": 23.2566,
+       "p99": 24.8163,
+       "max": 24.8163,
+       "mean": 13.1399,
+       "p99_ci": [
+        20.7107,
+        24.8163
+       ]
+      }
+     },
+     "city_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 14.2917,
+       "p50": 26.9493,
+       "p95": 35.6068,
+       "p99": 37.4327,
+       "max": 38.5172,
+       "mean": 27.7737,
+       "p99_ci": [
+        35.6068,
+        38.5172
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 44.9122,
+       "p50": 57.0802,
+       "p95": 147.9515,
+       "p99": 148.2979,
+       "max": 148.2979,
+       "mean": 83.7689,
+       "p99_ci": [
+        122.8804,
+        148.2979
+       ]
+      }
+     },
+     "city_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 3.0,
+       "p50": 4.3122,
+       "p95": 5.6555,
+       "p99": 6.0209,
+       "max": 6.8109,
+       "mean": 4.2988,
+       "p99_ci": [
+        5.6555,
+        6.8109
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 9.1185,
+       "p50": 13.4188,
+       "p95": 19.7167,
+       "p99": 24.2232,
+       "max": 24.2232,
+       "mean": 14.3351,
+       "p99_ci": [
+        16.745,
+        24.2232
+       ]
+      }
+     },
+     "local_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 19.9035,
+       "p50": 26.4441,
+       "p95": 33.4395,
+       "p99": 35.4791,
+       "max": 39.0997,
+       "mean": 27.182,
+       "p99_ci": [
+        33.4395,
+        39.0997
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 40.3671,
+       "p50": 58.2278,
+       "p95": 97.6407,
+       "p99": 105.6805,
+       "max": 105.6805,
+       "mean": 68.345,
+       "p99_ci": [
+        96.9108,
+        105.6805
+       ]
+      }
+     },
+     "local_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 2.9959,
+       "p50": 4.2495,
+       "p95": 5.2956,
+       "p99": 14.4881,
+       "max": 36.9224,
+       "mean": 4.6048,
+       "p99_ci": [
+        5.2956,
+        36.9224
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 6.5195,
+       "p50": 10.8312,
+       "p95": 19.2984,
+       "p99": 23.1707,
+       "max": 23.1707,
+       "mean": 12.0235,
+       "p99_ci": [
+        18.7788,
+        23.1707
+       ]
+      }
+     }
+    },
+    "aggregate_warm_ok": 600,
+    "aggregate_warm_censored": 0,
+    "aggregate_warm_ms": {
+     "n": 600,
+     "min": 2.5282,
+     "p50": 14.4881,
+     "p95": 33.2816,
+     "p99": 36.6754,
+     "max": 49.722,
+     "mean": 16.139,
+     "p99_ci": [
+      35.8143,
+      39.0997
+     ]
+    },
+    "aggregate_cold_ok": 120,
+    "aggregate_cold_censored": 0,
+    "aggregate_cold_ms": {
+     "n": 120,
+     "min": 6.5195,
+     "p50": 24.8163,
+     "p95": 119.1731,
+     "p99": 147.9515,
+     "max": 148.2979,
+     "mean": 41.892,
+     "p99_ci": [
+      117.6609,
+      148.2979
+     ]
+    }
+   },
+   "cold_ms": {
+    "n": 120,
+    "min": 6.5195,
+    "p50": 24.8163,
+    "p95": 119.1731,
+    "p99": 147.9515,
+    "max": 148.2979,
+    "mean": 41.892,
+    "p99_ci": [
+     117.6609,
+     148.2979
+    ]
+   },
+   "warm_ms": {
+    "n": 600,
+    "min": 2.5282,
+    "p50": 14.4881,
+    "p95": 33.2816,
+    "p99": 36.6754,
+    "max": 49.722,
+    "mean": 16.139,
+    "p99_ci": [
+     35.8143,
+     39.0997
+    ]
+   },
+   "status": "ok",
+   "parity": {
+    "kind": "count",
+    "ok": true,
+    "count_mismatches": 0
+   }
+  },
+  {
+   "suite": "held_out",
+   "dataset": "NOAA AIS 1.2B",
+   "manifest_sha256": "bb41be80342819241da8e9765e632510060dffcb6eb9ed081be80d0d337dd800",
+   "oracle_sha256": "a787f06c88047c4d5abd6298c203e615baaa9a7c07a8dbf13fc9be1d6029ef39",
+   "questions": "step47",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "swap_bytes": 0,
+   "oom_kill_count": 0,
+   "every": 0,
+   "bench_sha": "25082abbb1b9494e",
+   "input_sha": "d30ed10ab592ba6a",
+   "ingest_timeout_sec": 3600,
+   "warm_timeout_sec": 60,
+   "cold_timeout_sec": 180,
+   "passes": 25,
+   "answer_source": "frozen",
+   "variant": "time-tlz4-2048-small",
+   "order": "time",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(T64, LZ4), y UInt32 CODEC(T64, LZ4), ts DateTime('UTC') CODEC(T64, LZ4)) ENGINE = MergeTree ORDER BY (ts, mortonEncode(x, y)) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "select": "x, y, toDateTime(ts, 'UTC')",
+   "settings": {
+    "max_memory_usage": 3221225472,
+    "max_bytes_before_external_sort": 1610612736,
+    "max_bytes_before_external_group_by": 1610612736,
+    "max_threads": 4,
+    "use_query_cache": 0,
+    "analyze_index_with_space_filling_curves": 1,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1,
+    "log_queries": 0
+   },
+   "engine": "clickhouse_time-tlz4-2048-small",
+   "sql": {
+    "wide_1d": "SELECT count() FROM bench.t WHERE x BETWEEN 217292798 AND 270393090 AND y BETWEEN 1828105486 AND 1893645613 AND ts >= 1674809700 AND ts < 1674896100",
+    "wide_1h": "SELECT count() FROM bench.t WHERE x BETWEEN 622701049 AND 710518623 AND y BETWEEN 1429863124 AND 1496125682 AND ts >= 1680533100 AND ts < 1680536700",
+    "city_1d": "SELECT count() FROM bench.t WHERE x BETWEEN 1187153895 AND 1195019221 AND y BETWEEN 1820954010 AND 1828128791 AND ts >= 1674181500 AND ts < 1674267900",
+    "city_1h": "SELECT count() FROM bench.t WHERE x BETWEEN 1042493682 AND 1050295943 AND y BETWEEN 1772015405 AND 1777157749 AND ts >= 1674855900 AND ts < 1674859500",
+    "local_1d": "SELECT count() FROM bench.t WHERE x BETWEEN 1175117690 AND 1176231590 AND y BETWEEN 1766489690 AND 1767703655 AND ts >= 1684273200 AND ts < 1684359600",
+    "local_1h": "SELECT count() FROM bench.t WHERE x BETWEEN 654406223 AND 655248788 AND y BETWEEN 1499560904 AND 1500432080 AND ts >= 1678716000 AND ts < 1678719600"
+   },
+   "image_digest": "sha256:666c801aabe54c2a19be800cd569cc30f5d879fc367e11c2be16e684dbe440a9",
+   "client_image_digest": "sha256:a9a79b6b7f61b128a1a52291cb84e30586d89865e8a09af22de051f42d2f8d53",
+   "ingest_memory_peak_bytes": 4296200192,
+   "engine_version": "26.11.20.21",
+   "optimize_final_ok": true,
+   "ingest_sec": 637.3943,
+   "active_parts": 1,
+   "disk_bytes": 9401781455,
+   "column_bytes": {
+    "ts": 265749363,
+    "y": 4545871504,
+    "x": 4583559896
+   },
+   "rows": 1216355854,
+   "pre_warm_total_pages": 10919073,
+   "pre_warm_resident_pages": 0,
+   "memory_peak_bytes": 4294967296,
+   "vm_hwm_bytes": 1482764288,
+   "rss_anon_bytes": 986300416,
+   "primary_key_bytes_in_memory": 2375700,
+   "explain": {
+    "city_1h": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 154\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  ts < 1677376200 AND ts >= 1677372600 AND x <= 682832798 AND x >= 673513852 AND y <= 1475231558 AND y >= 1467565342\n      Indexes:\n        PrimaryKey\n          Keys:\n            ts\n            mortonEncode(x, y)\n          Condition: and((ts in (-Inf, 1677376199]), and((ts in [1677372600, +Inf)), (mortonEncode(x, y) has args in [673513852, 682832798] \u00d7 [1467565342, 1475231558])))\n          Parts: 1/1\n          Granules: 154/593924\n          Search Algorithm: generic exclusion search\n        Ranges: 1",
+    "city_1d": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 3622\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  ts < 1675163100 AND ts >= 1675076700 AND x <= 689882665 AND x >= 680184450 AND y <= 1661983723 AND y >= 1651940284\n      Indexes:\n        PrimaryKey\n          Keys:\n            ts\n            mortonEncode(x, y)\n          Condition: and((ts in (-Inf, 1675163099]), and((ts in [1675076700, +Inf)), (mortonEncode(x, y) has args in [680184450, 689882665] \u00d7 [1651940284, 1661983723])))\n          Parts: 1/1\n          Granules: 3622/593924\n          Search Algorithm: generic exclusion search\n        Ranges: 1",
+    "wide_1d": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 4080\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  ts < 1673355300 AND ts >= 1673268900 AND y <= 1859056951 AND y >= 1779521712 AND x <= 1031825508 AND x >= 941330201\n      Indexes:\n        PrimaryKey\n          Keys:\n            ts\n            mortonEncode(x, y)\n          Condition: and((ts in (-Inf, 1673355299]), and((ts in [1673268900, +Inf)), (mortonEncode(x, y) has args in [941330201, 1031825508] \u00d7 [1779521712, 1859056951])))\n          Parts: 1/1\n          Granules: 4080/593924\n          Search Algorithm: generic exclusion search\n        Ranges: 1",
+    "local_1h": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 173\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  ts < 1683156300 AND ts >= 1683152700 AND x <= 1015530700 AND x >= 1014116117 AND y <= 1780966307 AND y >= 1779675553\n      Indexes:\n        PrimaryKey\n          Keys:\n            ts\n            mortonEncode(x, y)\n          Condition: and((ts in (-Inf, 1683156299]), and((ts in [1683152700, +Inf)), (mortonEncode(x, y) has args in [1014116117, 1015530700] \u00d7 [1779675553, 1780966307])))\n          Parts: 1/1\n          Granules: 173/593924\n          Search Algorithm: generic exclusion search\n        Ranges: 1",
+    "wide_1h": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 164\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  ts < 1684647900 AND ts >= 1684644300 AND y <= 1769914710 AND y >= 1686034889 AND x <= 804464530 AND x >= 728597655\n      Indexes:\n        PrimaryKey\n          Keys:\n            ts\n            mortonEncode(x, y)\n          Condition: and((ts in (-Inf, 1684647899]), and((ts in [1684644300, +Inf)), (mortonEncode(x, y) has args in [728597655, 804464530] \u00d7 [1686034889, 1769914710])))\n          Parts: 1/1\n          Granules: 164/593924\n          Search Algorithm: generic exclusion search\n        Ranges: 1",
+    "local_1d": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 3363\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  ts < 1675680000 AND ts >= 1675593600 AND x <= 750005717 AND x >= 749211685 AND y <= 1734641087 AND y >= 1733672326\n      Indexes:\n        PrimaryKey\n          Keys:\n            ts\n            mortonEncode(x, y)\n          Condition: and((ts in (-Inf, 1675679999]), and((ts in [1675593600, +Inf)), (mortonEncode(x, y) has args in [749211685, 750005717] \u00d7 [1733672326, 1734641087])))\n          Parts: 1/1\n          Granules: 3363/593924\n          Search Algorithm: generic exclusion search\n        Ranges: 1"
+   },
+   "plans": {
+    "wide_1d": {
+     "reads": {
+      "t by ts, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 4065,
+     "granules_most": 4508,
+     "granules_all": 593924
+    },
+    "wide_1h": {
+     "reads": {
+      "t by ts, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 167,
+     "granules_most": 199,
+     "granules_all": 593924
+    },
+    "city_1d": {
+     "reads": {
+      "t by ts, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 4080,
+     "granules_most": 4501,
+     "granules_all": 593924
+    },
+    "city_1h": {
+     "reads": {
+      "t by ts, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 165,
+     "granules_most": 197,
+     "granules_all": 593924
+    },
+    "local_1d": {
+     "reads": {
+      "t by ts, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 4027,
+     "granules_most": 4491,
+     "granules_all": 593924
+    },
+    "local_1h": {
+     "reads": {
+      "t by ts, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 166,
+     "granules_most": 196,
+     "granules_all": 593924
+    }
+   },
+   "nothing_ms": {
+    "n": 200,
+    "min": 0.4689,
+    "p50": 0.7007,
+    "p95": 1.056,
+    "p99": 1.3467,
+    "max": 1.677,
+    "mean": 0.7246,
+    "p99_ci": [
+     1.1543,
+     1.677
+    ]
+   },
+   "disturbed": [],
+   "rss_scope": "all clickhouse processes (query-only container)",
+   "cold_total_pages": 8960372,
+   "cold_resident_pages": 0,
+   "held_out": {
+    "by_class": {
+     "wide_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 25.4795,
+       "p50": 51.0085,
+       "p95": 92.6973,
+       "p99": 102.5201,
+       "max": 121.5023,
+       "mean": 56.0367,
+       "p99_ci": [
+        92.6973,
+        121.5023
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 45.2411,
+       "p50": 113.4929,
+       "p95": 329.6914,
+       "p99": 383.9685,
+       "max": 383.9685,
+       "mean": 142.7746,
+       "p99_ci": [
+        249.8982,
+        383.9685
+       ]
+      }
+     },
+     "wide_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 4.0299,
+       "p50": 6.4157,
+       "p95": 10.9919,
+       "p99": 14.9923,
+       "max": 15.488,
+       "mean": 7.1281,
+       "p99_ci": [
+        10.9919,
+        15.488
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 6.3286,
+       "p50": 12.8844,
+       "p95": 21.1269,
+       "p99": 32.4677,
+       "max": 32.4677,
+       "mean": 14.2399,
+       "p99_ci": [
+        20.5701,
+        32.4677
+       ]
+      }
+     },
+     "city_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 22.8187,
+       "p50": 48.0894,
+       "p95": 91.501,
+       "p99": 104.5044,
+       "max": 110.2763,
+       "mean": 55.5166,
+       "p99_ci": [
+        91.501,
+        110.2763
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 45.9729,
+       "p50": 62.4089,
+       "p95": 145.7558,
+       "p99": 172.026,
+       "max": 172.026,
+       "mean": 73.3619,
+       "p99_ci": [
+        92.6894,
+        172.026
+       ]
+      }
+     },
+     "city_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 3.9832,
+       "p50": 7.2394,
+       "p95": 10.9615,
+       "p99": 12.874,
+       "max": 14.6149,
+       "mean": 7.4478,
+       "p99_ci": [
+        10.9615,
+        14.6149
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 6.99,
+       "p50": 10.3685,
+       "p95": 25.05,
+       "p99": 25.8207,
+       "max": 25.8207,
+       "mean": 12.5804,
+       "p99_ci": [
+        19.4102,
+        25.8207
+       ]
+      }
+     },
+     "local_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 23.2007,
+       "p50": 59.3532,
+       "p95": 86.9718,
+       "p99": 91.2518,
+       "max": 93.6684,
+       "mean": 57.1513,
+       "p99_ci": [
+        86.9718,
+        93.6684
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 44.7157,
+       "p50": 69.6452,
+       "p95": 141.9691,
+       "p99": 154.9379,
+       "max": 154.9379,
+       "mean": 91.7224,
+       "p99_ci": [
+        133.5645,
+        154.9379
+       ]
+      }
+     },
+     "local_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 3.7623,
+       "p50": 6.0532,
+       "p95": 11.8639,
+       "p99": 13.6014,
+       "max": 14.4269,
+       "mean": 7.0116,
+       "p99_ci": [
+        11.8639,
+        14.4269
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 6.8314,
+       "p50": 9.9247,
+       "p95": 13.8124,
+       "p99": 20.528,
+       "max": 20.528,
+       "mean": 10.6208,
+       "p99_ci": [
+        12.9994,
+        20.528
+       ]
+      }
+     }
+    },
+    "aggregate_warm_ok": 600,
+    "aggregate_warm_censored": 0,
+    "aggregate_warm_ms": {
+     "n": 600,
+     "min": 3.7623,
+     "p50": 15.488,
+     "p95": 82.1352,
+     "p99": 97.7101,
+     "max": 121.5023,
+     "mean": 31.7153,
+     "p99_ci": [
+      91.501,
+      104.5044
+     ]
+    },
+    "aggregate_cold_ok": 120,
+    "aggregate_cold_censored": 0,
+    "aggregate_cold_ms": {
+     "n": 120,
+     "min": 6.3286,
+     "p50": 32.4677,
+     "p95": 154.9379,
+     "p99": 329.6914,
+     "max": 383.9685,
+     "mean": 57.55,
+     "p99_ci": [
+      145.7558,
+      383.9685
+     ]
+    }
+   },
+   "cold_ms": {
+    "n": 120,
+    "min": 6.3286,
+    "p50": 32.4677,
+    "p95": 154.9379,
+    "p99": 329.6914,
+    "max": 383.9685,
+    "mean": 57.55,
+    "p99_ci": [
+     145.7558,
+     383.9685
+    ]
+   },
+   "warm_ms": {
+    "n": 600,
+    "min": 3.7623,
+    "p50": 15.488,
+    "p95": 82.1352,
+    "p99": 97.7101,
+    "max": 121.5023,
+    "mean": 31.7153,
+    "p99_ci": [
+     91.501,
+     104.5044
+    ]
+   },
+   "status": "ok",
+   "parity": {
+    "kind": "count",
+    "ok": true,
+    "count_mismatches": 0
+   }
+  },
+  {
+   "suite": "held_out",
+   "dataset": "NOAA AIS 1.2B",
+   "manifest_sha256": "bb41be80342819241da8e9765e632510060dffcb6eb9ed081be80d0d337dd800",
+   "oracle_sha256": "a787f06c88047c4d5abd6298c203e615baaa9a7c07a8dbf13fc9be1d6029ef39",
+   "questions": "step47",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "swap_bytes": 0,
+   "oom_kill_count": 0,
+   "every": 0,
+   "bench_sha": "6cb0a2e738a5a830",
+   "input_sha": "d30ed10ab592ba6a",
+   "ingest_timeout_sec": 3600,
+   "warm_timeout_sec": 60,
+   "cold_timeout_sec": 180,
+   "answer_source": "frozen",
+   "variant": "bucketday+place-tlz4-2048-small-direct",
+   "order": "bucketday+place",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(T64, LZ4), y UInt32 CODEC(T64, LZ4), bucket UInt16 CODEC(T64, LZ4), PROJECTION by_place (SELECT x, y, bucket ORDER BY mortonEncode(x, y))) ENGINE = MergeTree ORDER BY (intDiv(bucket, 288), mortonEncode(x, y), bucket) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "select": "x, y, accurateCast(intDiv(ts - 1672531200, 300), 'UInt16')",
+   "settings": {
+    "max_memory_usage": 3221225472,
+    "max_bytes_before_external_sort": 1610612736,
+    "max_bytes_before_external_group_by": 1610612736,
+    "max_threads": 4,
+    "use_query_cache": 0,
+    "analyze_index_with_space_filling_curves": 1,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1,
+    "log_queries": 0,
+    "optimize_use_projections": 0
+   },
+   "engine": "clickhouse_bucketday+place-tlz4-2048-small-direct",
+   "sql": {
+    "wide_1d": "SELECT count() FROM bench.t WHERE x BETWEEN 217292798 AND 270393090 AND y BETWEEN 1828105486 AND 1893645613 AND bucket >= 7595 AND bucket < 7883",
+    "wide_1h": "SELECT count() FROM bench.t WHERE x BETWEEN 622701049 AND 710518623 AND y BETWEEN 1429863124 AND 1496125682 AND bucket >= 26673 AND bucket < 26685",
+    "city_1d": "SELECT count() FROM bench.t WHERE x BETWEEN 1187153895 AND 1195019221 AND y BETWEEN 1820954010 AND 1828128791 AND bucket >= 5501 AND bucket < 5789",
+    "city_1h": "SELECT count() FROM bench.t WHERE x BETWEEN 1042493682 AND 1050295943 AND y BETWEEN 1772015405 AND 1777157749 AND bucket >= 7749 AND bucket < 7761",
+    "local_1d": "SELECT count() FROM bench.t WHERE x BETWEEN 1175117690 AND 1176231590 AND y BETWEEN 1766489690 AND 1767703655 AND bucket >= 39140 AND bucket < 39428",
+    "local_1h": "SELECT count() FROM bench.t WHERE x BETWEEN 654406223 AND 655248788 AND y BETWEEN 1499560904 AND 1500432080 AND bucket >= 20616 AND bucket < 20628"
+   },
+   "image_digest": "sha256:666c801aabe54c2a19be800cd569cc30f5d879fc367e11c2be16e684dbe440a9",
+   "client_image_digest": "sha256:a9a79b6b7f61b128a1a52291cb84e30586d89865e8a09af22de051f42d2f8d53",
+   "ingest_memory_peak_bytes": 4295798784,
+   "engine_version": "26.11.20.21",
+   "optimize_final_ok": true,
+   "ingest_sec": 500.7738,
+   "active_parts": 1,
+   "disk_bytes": 8473261335,
+   "column_bytes": {
+    "y": 1506965302,
+    "x": 1656456145,
+    "bucket": 1445133501
+   },
+   "projection_active_parts": 1,
+   "projection_disk_bytes": 3858943544,
+   "projection_column_bytes": {
+    "y": 748525294,
+    "x": 862653615,
+    "bucket": 2245188040
+   },
+   "rows": 1216355854,
+   "pre_warm_total_pages": 12583536,
+   "pre_warm_resident_pages": 0,
+   "memory_peak_bytes": 3413549056,
+   "vm_hwm_bytes": 1481502720,
+   "rss_anon_bytes": 985026560,
+   "primary_key_bytes_in_memory": 10690650,
+   "explain": {
+    "city_1h": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 101\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  x <= 682832798 AND x >= 673513852 AND y <= 1475231558 AND y >= 1467565342 AND bucket < 16150 AND bucket >= 16138\n      Indexes:\n        PrimaryKey\n          Keys:\n            intDiv(bucket, 288)\n            mortonEncode(x, y)\n            bucket\n          Condition: and(and((intDiv(bucket, 288) in (-Inf, 56]), (bucket in (-Inf, 16149])), and(and((intDiv(bucket, 288) in [56, +Inf)), (bucket in [16138, +Inf))), (mortonEncode(x, y) has args in [673513852, 682832798] \u00d7 [1467565342, 1475231558])))\n          Parts: 1/1\n          Granules: 101/593924\n          Search Algorithm: generic exclusion search\n        Ranges: 5",
+    "city_1d": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 149\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  x <= 689882665 AND x >= 680184450 AND y <= 1661983723 AND y >= 1651940284 AND bucket < 8773 AND bucket >= 8485\n      Indexes:\n        PrimaryKey\n          Keys:\n            intDiv(bucket, 288)\n            mortonEncode(x, y)\n            bucket\n          Condition: and(and((intDiv(bucket, 288) in (-Inf, 30]), (bucket in (-Inf, 8772])), and(and((intDiv(bucket, 288) in [29, +Inf)), (bucket in [8485, +Inf))), (mortonEncode(x, y) has args in [680184450, 689882665] \u00d7 [1651940284, 1661983723])))\n          Parts: 1/1\n          Granules: 149/593924\n          Search Algorithm: generic exclusion search\n        Ranges: 12",
+    "wide_1d": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 535\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  x <= 1031825508 AND x >= 941330201 AND y <= 1859056951 AND y >= 1779521712 AND bucket < 2747 AND bucket >= 2459\n      Indexes:\n        PrimaryKey\n          Keys:\n            intDiv(bucket, 288)\n            mortonEncode(x, y)\n            bucket\n          Condition: and(and((intDiv(bucket, 288) in (-Inf, 9]), (bucket in (-Inf, 2746])), and(and((intDiv(bucket, 288) in [8, +Inf)), (bucket in [2459, +Inf))), (mortonEncode(x, y) has args in [941330201, 1031825508] \u00d7 [1779521712, 1859056951])))\n          Parts: 1/1\n          Granules: 535/593924\n          Search Algorithm: generic exclusion search\n        Ranges: 20",
+    "local_1h": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 14\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  x <= 1015530700 AND x >= 1014116117 AND y <= 1780966307 AND y >= 1779675553 AND bucket < 35417 AND bucket >= 35405\n      Indexes:\n        PrimaryKey\n          Keys:\n            intDiv(bucket, 288)\n            mortonEncode(x, y)\n            bucket\n          Condition: and(and((intDiv(bucket, 288) in (-Inf, 122]), (bucket in (-Inf, 35416])), and(and((intDiv(bucket, 288) in [122, +Inf)), (bucket in [35405, +Inf))), (mortonEncode(x, y) has args in [1014116117, 1015530700] \u00d7 [1779675553, 1780966307])))\n          Parts: 1/1\n          Granules: 14/593924\n          Search Algorithm: generic exclusion search\n        Ranges: 5",
+    "wide_1h": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 230\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  x <= 804464530 AND x >= 728597655 AND y <= 1769914710 AND y >= 1686034889 AND bucket < 40389 AND bucket >= 40377\n      Indexes:\n        PrimaryKey\n          Keys:\n            intDiv(bucket, 288)\n            mortonEncode(x, y)\n            bucket\n          Condition: and(and((intDiv(bucket, 288) in (-Inf, 140]), (bucket in (-Inf, 40388])), and(and((intDiv(bucket, 288) in [140, +Inf)), (bucket in [40377, +Inf))), (mortonEncode(x, y) has args in [728597655, 804464530] \u00d7 [1686034889, 1769914710])))\n          Parts: 1/1\n          Granules: 230/593924\n          Search Algorithm: generic exclusion search\n        Ranges: 8",
+    "local_1d": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 58\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  x <= 750005717 AND x >= 749211685 AND y <= 1734641087 AND y >= 1733672326 AND bucket < 10496 AND bucket >= 10208\n      Indexes:\n        PrimaryKey\n          Keys:\n            intDiv(bucket, 288)\n            mortonEncode(x, y)\n            bucket\n          Condition: and(and((intDiv(bucket, 288) in (-Inf, 36]), (bucket in (-Inf, 10495])), and(and((intDiv(bucket, 288) in [35, +Inf)), (bucket in [10208, +Inf))), (mortonEncode(x, y) has args in [749211685, 750005717] \u00d7 [1733672326, 1734641087])))\n          Parts: 1/1\n          Granules: 58/593924\n          Search Algorithm: generic exclusion search\n        Ranges: 9"
+   },
+   "plans": {
+    "wide_1d": {
+     "reads": {
+      "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+     },
+     "granules_p50": 618,
+     "granules_most": 2473,
+     "granules_all": 593924
+    },
+    "wide_1h": {
+     "reads": {
+      "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+     },
+     "granules_p50": 288,
+     "granules_most": 1187,
+     "granules_all": 593924
+    },
+    "city_1d": {
+     "reads": {
+      "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+     },
+     "granules_p50": 111,
+     "granules_most": 506,
+     "granules_all": 593924
+    },
+    "city_1h": {
+     "reads": {
+      "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+     },
+     "granules_p50": 38,
+     "granules_most": 310,
+     "granules_all": 593924
+    },
+    "local_1d": {
+     "reads": {
+      "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+     },
+     "granules_p50": 20,
+     "granules_most": 169,
+     "granules_all": 593924
+    },
+    "local_1h": {
+     "reads": {
+      "t by intDiv(bucket, 288), mortonEncode(x, y), bucket": 100
+     },
+     "granules_p50": 14,
+     "granules_most": 82,
+     "granules_all": 593924
+    }
+   },
+   "nothing_ms": {
+    "n": 200,
+    "min": 0.4278,
+    "p50": 0.5935,
+    "p95": 0.7954,
+    "p99": 0.9684,
+    "max": 1.1412,
+    "mean": 0.6141,
+    "p99_ci": [
+     0.8324,
+     1.1412
+    ]
+   },
+   "rss_scope": "all clickhouse processes (query-only container)",
+   "cold_total_pages": 12654218,
+   "cold_resident_pages": 0,
+   "held_out": {
+    "by_class": {
+     "wide_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 4.8828,
+       "p50": 14.3698,
+       "p95": 35.178,
+       "p99": 45.4651,
+       "max": 48.6379,
+       "mean": 16.8808,
+       "p99_ci": [
+        35.178,
+        48.6379
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 33.2445,
+       "p50": 52.1374,
+       "p95": 87.0856,
+       "p99": 116.7638,
+       "max": 116.7638,
+       "mean": 59.0109,
+       "p99_ci": [
+        85.3423,
+        116.7638
+       ]
+      }
+     },
+     "wide_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 3.2888,
+       "p50": 8.8311,
+       "p95": 20.1469,
+       "p99": 24.9863,
+       "max": 26.7209,
+       "mean": 10.3163,
+       "p99_ci": [
+        20.1469,
+        26.7209
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 12.4533,
+       "p50": 35.7365,
+       "p95": 74.1071,
+       "p99": 94.2661,
+       "max": 94.2661,
+       "mean": 42.3693,
+       "p99_ci": [
+        67.7459,
+        94.2661
+       ]
+      }
+     },
+     "city_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 3.0648,
+       "p50": 6.2559,
+       "p95": 9.7063,
+       "p99": 11.9732,
+       "max": 15.0242,
+       "mean": 6.4796,
+       "p99_ci": [
+        9.7063,
+        15.0242
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 12.6262,
+       "p50": 24.7796,
+       "p95": 40.7878,
+       "p99": 46.4869,
+       "max": 46.4869,
+       "mean": 26.0059,
+       "p99_ci": [
+        37.6587,
+        46.4869
+       ]
+      }
+     },
+     "city_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 2.3023,
+       "p50": 4.1375,
+       "p95": 7.8964,
+       "p99": 9.7713,
+       "max": 10.1128,
+       "mean": 4.597,
+       "p99_ci": [
+        7.8964,
+        10.1128
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 6.0046,
+       "p50": 11.5707,
+       "p95": 25.9609,
+       "p99": 33.94,
+       "max": 33.94,
+       "mean": 13.7279,
+       "p99_ci": [
+        18.5198,
+        33.94
+       ]
+      }
+     },
+     "local_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 2.4983,
+       "p50": 4.1414,
+       "p95": 6.2957,
+       "p99": 6.7227,
+       "max": 6.7352,
+       "mean": 4.2816,
+       "p99_ci": [
+        6.2957,
+        6.7352
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 8.3573,
+       "p50": 28.7186,
+       "p95": 133.3912,
+       "p99": 137.63,
+       "max": 137.63,
+       "mean": 49.9336,
+       "p99_ci": [
+        106.3783,
+        137.63
+       ]
+      }
+     },
+     "local_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 2.3008,
+       "p50": 3.3016,
+       "p95": 5.0588,
+       "p99": 5.8361,
+       "max": 8.4537,
+       "mean": 3.533,
+       "p99_ci": [
+        5.0588,
+        8.4537
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 12.3129,
+       "p50": 29.5935,
+       "p95": 106.2442,
+       "p99": 150.911,
+       "max": 150.911,
+       "mean": 43.68,
+       "p99_ci": [
+        79.272,
+        150.911
+       ]
+      }
+     }
+    },
+    "aggregate_warm_ok": 600,
+    "aggregate_warm_censored": 0,
+    "aggregate_warm_ms": {
+     "n": 600,
+     "min": 2.3008,
+     "p50": 5.2902,
+     "p95": 20.1469,
+     "p99": 32.2802,
+     "max": 48.6379,
+     "mean": 7.6814,
+     "p99_ci": [
+      30.4721,
+      40.3037
+     ]
+    },
+    "aggregate_cold_ok": 120,
+    "aggregate_cold_censored": 0,
+    "aggregate_cold_ms": {
+     "n": 120,
+     "min": 6.0046,
+     "p50": 30.5374,
+     "p95": 105.0635,
+     "p99": 137.63,
+     "max": 150.911,
+     "mean": 39.1213,
+     "p99_ci": [
+      100.7143,
+      150.911
+     ]
+    }
+   },
+   "cold_ms": {
+    "n": 120,
+    "min": 6.0046,
+    "p50": 30.5374,
+    "p95": 105.0635,
+    "p99": 137.63,
+    "max": 150.911,
+    "mean": 39.1213,
+    "p99_ci": [
+     100.7143,
+     150.911
+    ]
+   },
+   "warm_ms": {
+    "n": 600,
+    "min": 2.3008,
+    "p50": 5.2902,
+    "p95": 20.1469,
+    "p99": 32.2802,
+    "max": 48.6379,
+    "mean": 7.6814,
+    "p99_ci": [
+     30.4721,
+     40.3037
+    ]
+   },
+   "status": "ok",
+   "parity": {
+    "kind": "count",
+    "ok": true,
+    "count_mismatches": 0
+   }
+  },
+  {
+   "suite": "held_out",
+   "dataset": "NOAA AIS 1.2B",
+   "manifest_sha256": "bb41be80342819241da8e9765e632510060dffcb6eb9ed081be80d0d337dd800",
+   "oracle_sha256": "a787f06c88047c4d5abd6298c203e615baaa9a7c07a8dbf13fc9be1d6029ef39",
+   "questions": "step47",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "swap_bytes": 0,
+   "oom_kill_count": 0,
+   "every": 0,
+   "bench_sha": "f635bb2b2ab7a5e9",
+   "input_sha": "d30ed10ab592ba6a",
+   "ingest_timeout_sec": 3600,
+   "warm_timeout_sec": 60,
+   "cold_timeout_sec": 180,
+   "answer_source": "frozen",
+   "variant": "bucket+place-tlz4-2048-small-direct",
+   "order": "bucket+place",
+   "ddl": "CREATE TABLE bench.t (x UInt32 CODEC(T64, LZ4), y UInt32 CODEC(T64, LZ4), bucket UInt16 CODEC(T64, LZ4), PROJECTION by_place (SELECT x, y, bucket ORDER BY mortonEncode(x, y))) ENGINE = MergeTree ORDER BY (bucket, mortonEncode(x, y)) SETTINGS index_granularity = 2048, min_bytes_for_wide_part = 0, primary_key_lazy_load = 0, prewarm_mark_cache = 1, min_compress_block_size = 8192",
+   "select": "x, y, accurateCast(intDiv(ts - 1672531200, 300), 'UInt16')",
+   "settings": {
+    "max_memory_usage": 3221225472,
+    "max_bytes_before_external_sort": 1610612736,
+    "max_bytes_before_external_group_by": 1610612736,
+    "max_threads": 4,
+    "use_query_cache": 0,
+    "analyze_index_with_space_filling_curves": 1,
+    "use_query_condition_cache": 0,
+    "use_uncompressed_cache": 0,
+    "optimize_move_to_prewhere": 1,
+    "log_queries": 0,
+    "optimize_use_projections": 0
+   },
+   "engine": "clickhouse_bucket+place-tlz4-2048-small-direct",
+   "sql": {
+    "wide_1d": "SELECT count() FROM bench.t WHERE x BETWEEN 217292798 AND 270393090 AND y BETWEEN 1828105486 AND 1893645613 AND bucket >= 7595 AND bucket < 7883",
+    "wide_1h": "SELECT count() FROM bench.t WHERE x BETWEEN 622701049 AND 710518623 AND y BETWEEN 1429863124 AND 1496125682 AND bucket >= 26673 AND bucket < 26685",
+    "city_1d": "SELECT count() FROM bench.t WHERE x BETWEEN 1187153895 AND 1195019221 AND y BETWEEN 1820954010 AND 1828128791 AND bucket >= 5501 AND bucket < 5789",
+    "city_1h": "SELECT count() FROM bench.t WHERE x BETWEEN 1042493682 AND 1050295943 AND y BETWEEN 1772015405 AND 1777157749 AND bucket >= 7749 AND bucket < 7761",
+    "local_1d": "SELECT count() FROM bench.t WHERE x BETWEEN 1175117690 AND 1176231590 AND y BETWEEN 1766489690 AND 1767703655 AND bucket >= 39140 AND bucket < 39428",
+    "local_1h": "SELECT count() FROM bench.t WHERE x BETWEEN 654406223 AND 655248788 AND y BETWEEN 1499560904 AND 1500432080 AND bucket >= 20616 AND bucket < 20628"
+   },
+   "image_digest": "sha256:666c801aabe54c2a19be800cd569cc30f5d879fc367e11c2be16e684dbe440a9",
+   "client_image_digest": "sha256:a9a79b6b7f61b128a1a52291cb84e30586d89865e8a09af22de051f42d2f8d53",
+   "ingest_memory_peak_bytes": 4296151040,
+   "engine_version": "26.11.20.21",
+   "optimize_final_ok": true,
+   "ingest_sec": 428.3537,
+   "active_parts": 1,
+   "disk_bytes": 10763391654,
+   "column_bytes": {
+    "y": 3419881194,
+    "x": 3458271959,
+    "bucket": 20671981
+   },
+   "projection_active_parts": 1,
+   "projection_disk_bytes": 3858943544,
+   "projection_column_bytes": {
+    "y": 748525294,
+    "x": 862653615,
+    "bucket": 2245188040
+   },
+   "rows": 1216355854,
+   "pre_warm_total_pages": 15705387,
+   "pre_warm_resident_pages": 0,
+   "memory_peak_bytes": 4294967296,
+   "vm_hwm_bytes": 1437691904,
+   "rss_anon_bytes": 938496000,
+   "primary_key_bytes_in_memory": 10690650,
+   "explain": {
+    "city_1h": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 18\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  bucket < 16150 AND bucket >= 16138 AND x <= 682832798 AND x >= 673513852 AND y <= 1475231558 AND y >= 1467565342\n      Indexes:\n        PrimaryKey\n          Keys:\n            bucket\n            mortonEncode(x, y)\n          Condition: and((bucket in (-Inf, 16149]), and((bucket in [16138, +Inf)), (mortonEncode(x, y) has args in [673513852, 682832798] \u00d7 [1467565342, 1475231558])))\n          Parts: 1/1\n          Granules: 18/593924\n          Search Algorithm: generic exclusion search\n        Ranges: 13",
+    "city_1d": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 676\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  bucket < 8773 AND bucket >= 8485 AND x <= 689882665 AND x >= 680184450 AND y <= 1661983723 AND y >= 1651940284\n      Indexes:\n        PrimaryKey\n          Keys:\n            bucket\n            mortonEncode(x, y)\n          Condition: and((bucket in (-Inf, 8772]), and((bucket in [8485, +Inf)), (mortonEncode(x, y) has args in [680184450, 689882665] \u00d7 [1651940284, 1661983723])))\n          Parts: 1/1\n          Granules: 676/593924\n          Search Algorithm: generic exclusion search\n        Ranges: 575",
+    "wide_1d": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 1251\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  bucket < 2747 AND bucket >= 2459 AND y <= 1859056951 AND y >= 1779521712 AND x <= 1031825508 AND x >= 941330201\n      Indexes:\n        PrimaryKey\n          Keys:\n            bucket\n            mortonEncode(x, y)\n          Condition: and((bucket in (-Inf, 2746]), and((bucket in [2459, +Inf)), (mortonEncode(x, y) has args in [941330201, 1031825508] \u00d7 [1779521712, 1859056951])))\n          Parts: 1/1\n          Granules: 1251/593924\n          Search Algorithm: generic exclusion search\n        Ranges: 853",
+    "local_1h": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 25\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  bucket < 35417 AND bucket >= 35405 AND x <= 1015530700 AND x >= 1014116117 AND y <= 1780966307 AND y >= 1779675553\n      Indexes:\n        PrimaryKey\n          Keys:\n            bucket\n            mortonEncode(x, y)\n          Condition: and((bucket in (-Inf, 35416]), and((bucket in [35405, +Inf)), (mortonEncode(x, y) has args in [1014116117, 1015530700] \u00d7 [1779675553, 1780966307])))\n          Parts: 1/1\n          Granules: 25/593924\n          Search Algorithm: generic exclusion search\n        Ranges: 25",
+    "wide_1h": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 37\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  bucket < 40389 AND bucket >= 40377 AND y <= 1769914710 AND y >= 1686034889 AND x <= 804464530 AND x >= 728597655\n      Indexes:\n        PrimaryKey\n          Keys:\n            bucket\n            mortonEncode(x, y)\n          Condition: and((bucket in (-Inf, 40388]), and((bucket in [40377, +Inf)), (mortonEncode(x, y) has args in [728597655, 804464530] \u00d7 [1686034889, 1769914710])))\n          Parts: 1/1\n          Granules: 37/593924\n          Search Algorithm: generic exclusion search\n        Ranges: 25",
+    "local_1d": "Output: count()\n\nAggregating\n\u2502  Keys:\n\u2502  Aggregates: count()\n\u2502  Skip merging: 0\n\u2514\u2500\u2500ReadFromMergeTree (bench.t)\n      Read type: Default\n      Parts: 1 | Granules: 607\n      Output: Empty\n      Prewhere filter\n      Prewhere filter column:  bucket < 10496 AND bucket >= 10208 AND x <= 750005717 AND x >= 749211685 AND y <= 1734641087 AND y >= 1733672326\n      Indexes:\n        PrimaryKey\n          Keys:\n            bucket\n            mortonEncode(x, y)\n          Condition: and((bucket in (-Inf, 10495]), and((bucket in [10208, +Inf)), (mortonEncode(x, y) has args in [749211685, 750005717] \u00d7 [1733672326, 1734641087])))\n          Parts: 1/1\n          Granules: 607/593924\n          Search Algorithm: generic exclusion search\n        Ranges: 556"
+   },
+   "plans": {
+    "wide_1d": {
+     "reads": {
+      "t by bucket, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 945,
+     "granules_most": 2766,
+     "granules_all": 593924
+    },
+    "wide_1h": {
+     "reads": {
+      "t by bucket, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 50,
+     "granules_most": 118,
+     "granules_all": 593924
+    },
+    "city_1d": {
+     "reads": {
+      "t by bucket, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 682,
+     "granules_most": 1371,
+     "granules_all": 593924
+    },
+    "city_1h": {
+     "reads": {
+      "t by bucket, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 30,
+     "granules_most": 57,
+     "granules_all": 593924
+    },
+    "local_1d": {
+     "reads": {
+      "t by bucket, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 590,
+     "granules_most": 968,
+     "granules_all": 593924
+    },
+    "local_1h": {
+     "reads": {
+      "t by bucket, mortonEncode(x, y)": 100
+     },
+     "granules_p50": 25,
+     "granules_most": 41,
+     "granules_all": 593924
+    }
+   },
+   "nothing_ms": {
+    "n": 200,
+    "min": 0.4371,
+    "p50": 0.6845,
+    "p95": 1.0821,
+    "p99": 1.9638,
+    "max": 3.6814,
+    "mean": 0.7385,
+    "p99_ci": [
+     1.2063,
+     3.6814
+    ]
+   },
+   "rss_scope": "all clickhouse processes (query-only container)",
+   "cold_total_pages": 14674995,
+   "cold_resident_pages": 0,
+   "held_out": {
+    "by_class": {
+     "wide_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 21.8524,
+       "p50": 48.511,
+       "p95": 67.2512,
+       "p99": 76.7327,
+       "max": 79.8492,
+       "mean": 47.1154,
+       "p99_ci": [
+        67.2512,
+        79.8492
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 59.957,
+       "p50": 67.7639,
+       "p95": 131.2632,
+       "p99": 149.5681,
+       "max": 149.5681,
+       "mean": 77.8073,
+       "p99_ci": [
+        95.6057,
+        149.5681
+       ]
+      }
+     },
+     "wide_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 2.7933,
+       "p50": 5.4253,
+       "p95": 6.8571,
+       "p99": 8.1598,
+       "max": 8.2135,
+       "mean": 5.3216,
+       "p99_ci": [
+        6.8571,
+        8.2135
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 7.4855,
+       "p50": 11.5238,
+       "p95": 17.4423,
+       "p99": 19.0182,
+       "max": 19.0182,
+       "mean": 11.9322,
+       "p99_ci": [
+        15.9431,
+        19.0182
+       ]
+      }
+     },
+     "city_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 14.539,
+       "p50": 44.8758,
+       "p95": 72.2825,
+       "p99": 76.9259,
+       "max": 89.8486,
+       "mean": 44.981,
+       "p99_ci": [
+        72.2825,
+        89.8486
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 57.3542,
+       "p50": 80.7887,
+       "p95": 160.7018,
+       "p99": 250.9202,
+       "max": 250.9202,
+       "mean": 96.5636,
+       "p99_ci": [
+        121.3988,
+        250.9202
+       ]
+      }
+     },
+     "city_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 2.5931,
+       "p50": 5.2754,
+       "p95": 7.3684,
+       "p99": 11.5695,
+       "max": 11.6658,
+       "mean": 5.2696,
+       "p99_ci": [
+        7.3684,
+        11.6658
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 11.9075,
+       "p50": 16.2567,
+       "p95": 29.2469,
+       "p99": 41.2238,
+       "max": 41.2238,
+       "mean": 18.2457,
+       "p99_ci": [
+        22.8412,
+        41.2238
+       ]
+      }
+     },
+     "local_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 18.732,
+       "p50": 42.1017,
+       "p95": 66.0048,
+       "p99": 75.454,
+       "max": 78.476,
+       "mean": 42.1688,
+       "p99_ci": [
+        66.0048,
+        78.476
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 78.0937,
+       "p50": 95.5904,
+       "p95": 105.1043,
+       "p99": 105.4898,
+       "max": 105.4898,
+       "mean": 95.5687,
+       "p99_ci": [
+        104.2493,
+        105.4898
+       ]
+      }
+     },
+     "local_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 2.8114,
+       "p50": 4.9301,
+       "p95": 6.907,
+       "p99": 9.1366,
+       "max": 9.3424,
+       "mean": 4.9229,
+       "p99_ci": [
+        6.907,
+        9.3424
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 10.1579,
+       "p50": 15.7296,
+       "p95": 24.7085,
+       "p99": 135.8857,
+       "max": 135.8857,
+       "mean": 23.2645,
+       "p99_ci": [
+        24.538,
+        135.8857
+       ]
+      }
+     }
+    },
+    "aggregate_warm_ok": 600,
+    "aggregate_warm_censored": 0,
+    "aggregate_warm_ms": {
+     "n": 600,
+     "min": 2.5931,
+     "p50": 11.6658,
+     "p95": 63.2316,
+     "p99": 75.5115,
+     "max": 89.8486,
+     "mean": 24.9632,
+     "p99_ci": [
+      70.256,
+      78.476
+     ]
+    },
+    "aggregate_cold_ok": 120,
+    "aggregate_cold_censored": 0,
+    "aggregate_cold_ms": {
+     "n": 120,
+     "min": 7.4855,
+     "p50": 57.3542,
+     "p95": 119.3304,
+     "p99": 160.7018,
+     "max": 250.9202,
+     "mean": 53.897,
+     "p99_ci": [
+      112.2416,
+      250.9202
+     ]
+    }
+   },
+   "cold_ms": {
+    "n": 120,
+    "min": 7.4855,
+    "p50": 57.3542,
+    "p95": 119.3304,
+    "p99": 160.7018,
+    "max": 250.9202,
+    "mean": 53.897,
+    "p99_ci": [
+     112.2416,
+     250.9202
+    ]
+   },
+   "warm_ms": {
+    "n": 600,
+    "min": 2.5931,
+    "p50": 11.6658,
+    "p95": 63.2316,
+    "p99": 75.5115,
+    "max": 89.8486,
+    "mean": 24.9632,
+    "p99_ci": [
+     70.256,
+     78.476
+    ]
+   },
+   "status": "ok",
+   "parity": {
+    "kind": "count",
+    "ok": true,
+    "count_mismatches": 0
+   }
+  },
+  {
+   "suite": "held_out",
+   "engine": "gpstiles_v2",
+   "cache_mib": 64,
+   "image_digest": "sha256:a9a79b6b7f61b128a1a52291cb84e30586d89865e8a09af22de051f42d2f8d53",
+   "dataset": "NOAA AIS 1.2B",
+   "manifest_sha256": "bb41be80342819241da8e9765e632510060dffcb6eb9ed081be80d0d337dd800",
+   "oracle_sha256": "a787f06c88047c4d5abd6298c203e615baaa9a7c07a8dbf13fc9be1d6029ef39",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "swap_bytes": 0,
+   "disk_bytes": 5235172352,
+   "status": "ok",
+   "pre_warm_total_pages": 1278119,
+   "pre_warm_resident_pages": 0,
+   "cold_total_pages": 1278119,
+   "cold_resident_pages": 0,
+   "cold_ms": {
+    "n": 120,
+    "min": 3.9599,
+    "p50": 12.3585,
+    "p95": 32.291,
+    "p99": 62.681,
+    "max": 63.48,
+    "mean": 14.7275,
+    "p99_ci": [
+     31.5852,
+     63.48
+    ]
+   },
+   "warm_ms": {
+    "n": 600,
+    "min": 0.7725,
+    "p50": 4.0317,
+    "p95": 10.7373,
+    "p99": 14.2905,
+    "max": 18.6338,
+    "mean": 4.8235,
+    "p99_ci": [
+     13.5327,
+     16.789
+    ]
+   },
+   "memory_peak_bytes": 1464102912,
+   "vm_hwm_bytes": 172920832,
+   "rss_anon_bytes": 170766336,
+   "oom_kill_count": 0,
+   "rss_scope": "gpstiles serve PID 1 /proc/1/status",
+   "parity": {
+    "kind": "pixels",
+    "ok": true,
+    "count_mismatches": 0,
+    "tiles_verified": 18,
+    "tiles_total": 18,
+    "pixels_checked": 1179648,
+    "pixel_mismatches": 0
+   },
+   "held_out": {
+    "by_class": {
+     "wide_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 2.4496,
+       "p50": 6.8324,
+       "p95": 13.332,
+       "p99": 16.789,
+       "max": 18.6338,
+       "mean": 7.4988,
+       "p99_ci": [
+        13.332,
+        18.6338
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 7.5151,
+       "p50": 19.7228,
+       "p95": 34.1931,
+       "p99": 36.5511,
+       "max": 36.5511,
+       "mean": 21.4151,
+       "p99_ci": [
+        32.9145,
+        36.5511
+       ]
+      }
+     },
+     "wide_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 2.7072,
+       "p50": 7.6118,
+       "p95": 13.9538,
+       "p99": 15.498,
+       "max": 17.7896,
+       "mean": 7.9431,
+       "p99_ci": [
+        13.9538,
+        17.7896
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 6.9377,
+       "p50": 17.8165,
+       "p95": 27.7956,
+       "p99": 32.291,
+       "max": 32.291,
+       "mean": 18.5053,
+       "p99_ci": [
+        26.012,
+        32.291
+       ]
+      }
+     },
+     "city_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 1.6239,
+       "p50": 4.3745,
+       "p95": 7.4179,
+       "p99": 8.0867,
+       "max": 9.3162,
+       "mean": 4.3421,
+       "p99_ci": [
+        7.4179,
+        9.3162
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 7.0586,
+       "p50": 9.9203,
+       "p95": 21.2949,
+       "p99": 22.5253,
+       "max": 22.5253,
+       "mean": 11.6575,
+       "p99_ci": [
+        16.7597,
+        22.5253
+       ]
+      }
+     },
+     "city_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 1.1839,
+       "p50": 3.8893,
+       "p95": 6.5246,
+       "p99": 7.5146,
+       "max": 7.7101,
+       "mean": 4.0525,
+       "p99_ci": [
+        6.5246,
+        7.7101
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 5.9465,
+       "p50": 11.0593,
+       "p95": 22.0351,
+       "p99": 24.5268,
+       "max": 24.5268,
+       "mean": 12.4866,
+       "p99_ci": [
+        18.5981,
+        24.5268
+       ]
+      }
+     },
+     "local_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 0.9313,
+       "p50": 2.4798,
+       "p95": 4.1243,
+       "p99": 7.1965,
+       "max": 8.3117,
+       "mean": 2.5605,
+       "p99_ci": [
+        4.1243,
+        8.3117
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 4.8016,
+       "p50": 13.9052,
+       "p95": 62.681,
+       "p99": 63.48,
+       "max": 63.48,
+       "mean": 16.749,
+       "p99_ci": [
+        23.2339,
+        63.48
+       ]
+      }
+     },
+     "local_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 0.7725,
+       "p50": 2.3942,
+       "p95": 4.2917,
+       "p99": 5.0221,
+       "max": 7.3635,
+       "mean": 2.5443,
+       "p99_ci": [
+        4.2917,
+        7.3635
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 3.9599,
+       "p50": 6.7603,
+       "p95": 12.3585,
+       "p99": 14.8383,
+       "max": 14.8383,
+       "mean": 7.5518,
+       "p99_ci": [
+        10.2998,
+        14.8383
+       ]
+      }
+     }
+    },
+    "aggregate_warm_ok": 600,
+    "aggregate_warm_censored": 0,
+    "aggregate_warm_ms": {
+     "n": 600,
+     "min": 0.7725,
+     "p50": 4.0317,
+     "p95": 10.7373,
+     "p99": 14.2905,
+     "max": 18.6338,
+     "mean": 4.8235,
+     "p99_ci": [
+      13.5327,
+      16.789
+     ]
+    },
+    "aggregate_cold_ok": 120,
+    "aggregate_cold_censored": 0,
+    "aggregate_cold_ms": {
+     "n": 120,
+     "min": 3.9599,
+     "p50": 12.3585,
+     "p95": 32.291,
+     "p99": 62.681,
+     "max": 63.48,
+     "mean": 14.7275,
+     "p99_ci": [
+      31.5852,
+      63.48
+     ]
+    }
+   },
+   "nothing_ms": {
+    "n": 200,
+    "min": 0.0763,
+    "p50": 0.1077,
+    "p95": 0.1839,
+    "p99": 0.3274,
+    "max": 1.5798,
+    "mean": 0.1285,
+    "p99_ci": [
+     0.2226,
+     1.5798
+    ]
+   },
+   "variant": "gpstiles, by place",
+   "file": "ais-2023-timed.gpt2",
+   "program": "57552a490ed4+bdefb39bf97bea57",
+   "questions": "step47",
+   "every": 0,
+   "warm_timeout_sec": 60,
+   "cold_timeout_sec": 180
+  },
+  {
+   "suite": "held_out",
+   "engine": "gpstiles_v2",
+   "cache_mib": 64,
+   "image_digest": "sha256:a9a79b6b7f61b128a1a52291cb84e30586d89865e8a09af22de051f42d2f8d53",
+   "dataset": "NOAA AIS 1.2B",
+   "manifest_sha256": "bb41be80342819241da8e9765e632510060dffcb6eb9ed081be80d0d337dd800",
+   "oracle_sha256": "a787f06c88047c4d5abd6298c203e615baaa9a7c07a8dbf13fc9be1d6029ef39",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "swap_bytes": 0,
+   "disk_bytes": 5235172352,
+   "status": "ok",
+   "pre_warm_total_pages": 1278119,
+   "pre_warm_resident_pages": 0,
+   "cold_total_pages": 1278119,
+   "cold_resident_pages": 0,
+   "cold_ms": {
+    "n": 120,
+    "min": 4.7827,
+    "p50": 14.6842,
+    "p95": 37.5501,
+    "p99": 58.4259,
+    "max": 69.0082,
+    "mean": 17.6837,
+    "p99_ci": [
+     37.1482,
+     69.0082
+    ]
+   },
+   "warm_ms": {
+    "n": 600,
+    "min": 0.7765,
+    "p50": 4.288,
+    "p95": 11.4058,
+    "p99": 14.6017,
+    "max": 18.7307,
+    "mean": 4.9788,
+    "p99_ci": [
+     13.5865,
+     16.9603
+    ]
+   },
+   "memory_peak_bytes": 1442381824,
+   "vm_hwm_bytes": 174624768,
+   "rss_anon_bytes": 172208128,
+   "oom_kill_count": 0,
+   "rss_scope": "gpstiles serve PID 1 /proc/1/status",
+   "parity": {
+    "kind": "pixels",
+    "ok": true,
+    "count_mismatches": 0,
+    "tiles_verified": 18,
+    "tiles_total": 18,
+    "pixels_checked": 1179648,
+    "pixel_mismatches": 0
+   },
+   "held_out": {
+    "by_class": {
+     "wide_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 2.3108,
+       "p50": 7.1243,
+       "p95": 13.5865,
+       "p99": 17.9856,
+       "max": 18.7307,
+       "mean": 7.7588,
+       "p99_ci": [
+        13.5865,
+        18.7307
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 7.0623,
+       "p50": 17.0435,
+       "p95": 29.2173,
+       "p99": 32.6628,
+       "max": 32.6628,
+       "mean": 17.5278,
+       "p99_ci": [
+        26.7058,
+        32.6628
+       ]
+      }
+     },
+     "wide_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 2.4281,
+       "p50": 7.6961,
+       "p95": 13.6636,
+       "p99": 15.0698,
+       "max": 15.2869,
+       "mean": 7.9759,
+       "p99_ci": [
+        13.6636,
+        15.2869
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 7.1743,
+       "p50": 17.6405,
+       "p95": 35.7743,
+       "p99": 53.8708,
+       "max": 53.8708,
+       "mean": 21.2295,
+       "p99_ci": [
+        30.2386,
+        53.8708
+       ]
+      }
+     },
+     "city_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 1.8696,
+       "p50": 4.4084,
+       "p95": 7.1279,
+       "p99": 8.4566,
+       "max": 9.557,
+       "mean": 4.4662,
+       "p99_ci": [
+        7.1279,
+        9.557
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 7.8292,
+       "p50": 14.6842,
+       "p95": 24.4467,
+       "p99": 35.8354,
+       "max": 35.8354,
+       "mean": 16.3033,
+       "p99_ci": [
+        24.349,
+        35.8354
+       ]
+      }
+     },
+     "city_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 1.021,
+       "p50": 3.9713,
+       "p95": 6.5936,
+       "p99": 8.3596,
+       "max": 9.662,
+       "mean": 4.2331,
+       "p99_ci": [
+        6.5936,
+        9.662
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 5.5468,
+       "p50": 15.1116,
+       "p95": 37.1482,
+       "p99": 58.4259,
+       "max": 58.4259,
+       "mean": 19.1847,
+       "p99_ci": [
+        33.7698,
+        58.4259
+       ]
+      }
+     },
+     "local_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 0.9122,
+       "p50": 2.5459,
+       "p95": 4.8188,
+       "p99": 6.7174,
+       "max": 7.2433,
+       "mean": 2.7674,
+       "p99_ci": [
+        4.8188,
+        7.2433
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 4.7827,
+       "p50": 10.4125,
+       "p95": 47.9995,
+       "p99": 69.0082,
+       "max": 69.0082,
+       "mean": 16.6251,
+       "p99_ci": [
+        41.5745,
+        69.0082
+       ]
+      }
+     },
+     "local_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 0.7765,
+       "p50": 2.5101,
+       "p95": 4.5502,
+       "p99": 5.7464,
+       "max": 5.8673,
+       "mean": 2.6711,
+       "p99_ci": [
+        4.5502,
+        5.8673
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 4.9506,
+       "p50": 10.5075,
+       "p95": 37.5501,
+       "p99": 39.1562,
+       "max": 39.1562,
+       "mean": 15.2315,
+       "p99_ci": [
+        27.1319,
+        39.1562
+       ]
+      }
+     }
+    },
+    "aggregate_warm_ok": 600,
+    "aggregate_warm_censored": 0,
+    "aggregate_warm_ms": {
+     "n": 600,
+     "min": 0.7765,
+     "p50": 4.288,
+     "p95": 11.4058,
+     "p99": 14.6017,
+     "max": 18.7307,
+     "mean": 4.9788,
+     "p99_ci": [
+      13.5865,
+      16.9603
+     ]
+    },
+    "aggregate_cold_ok": 120,
+    "aggregate_cold_censored": 0,
+    "aggregate_cold_ms": {
+     "n": 120,
+     "min": 4.7827,
+     "p50": 14.6842,
+     "p95": 37.5501,
+     "p99": 58.4259,
+     "max": 69.0082,
+     "mean": 17.6837,
+     "p99_ci": [
+      37.1482,
+      69.0082
+     ]
+    }
+   },
+   "nothing_ms": {
+    "n": 200,
+    "min": 0.1028,
+    "p50": 0.1996,
+    "p95": 0.3801,
+    "p99": 1.5199,
+    "max": 3.1807,
+    "mean": 0.2542,
+    "p99_ci": [
+     0.4553,
+     3.1807
+    ]
+   },
+   "variant": "gpstiles, by place (again)",
+   "file": "ais-2023-timed.gpt2",
+   "program": "57552a490ed4+bdefb39bf97bea57",
+   "questions": "step47",
+   "every": 0,
+   "warm_timeout_sec": 60,
+   "cold_timeout_sec": 180
+  },
+  {
+   "suite": "held_out",
+   "engine": "gpstiles_v2",
+   "cache_mib": 64,
+   "image_digest": "sha256:a9a79b6b7f61b128a1a52291cb84e30586d89865e8a09af22de051f42d2f8d53",
+   "dataset": "NOAA AIS 1.2B",
+   "manifest_sha256": "bb41be80342819241da8e9765e632510060dffcb6eb9ed081be80d0d337dd800",
+   "oracle_sha256": "a787f06c88047c4d5abd6298c203e615baaa9a7c07a8dbf13fc9be1d6029ef39",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "swap_bytes": 0,
+   "disk_bytes": 12112171840,
+   "status": "ok",
+   "pre_warm_total_pages": 2957074,
+   "pre_warm_resident_pages": 0,
+   "cold_total_pages": 2957074,
+   "cold_resident_pages": 0,
+   "cold_ms": {
+    "n": 120,
+    "min": 1.8494,
+    "p50": 5.9379,
+    "p95": 18.7354,
+    "p99": 28.6725,
+    "max": 36.9839,
+    "mean": 7.77,
+    "p99_ci": [
+     18.3859,
+     36.9839
+    ]
+   },
+   "warm_ms": {
+    "n": 600,
+    "min": 0.466,
+    "p50": 1.6659,
+    "p95": 10.3488,
+    "p99": 15.2331,
+    "max": 21.8635,
+    "mean": 3.2193,
+    "p99_ci": [
+     14.0373,
+     17.7168
+    ]
+   },
+   "memory_peak_bytes": 1147621376,
+   "vm_hwm_bytes": 180285440,
+   "rss_anon_bytes": 178130944,
+   "oom_kill_count": 0,
+   "rss_scope": "gpstiles serve PID 1 /proc/1/status",
+   "parity": {
+    "kind": "pixels",
+    "ok": true,
+    "count_mismatches": 0,
+    "tiles_verified": 18,
+    "tiles_total": 18,
+    "pixels_checked": 1179648,
+    "pixel_mismatches": 0
+   },
+   "held_out": {
+    "by_class": {
+     "wide_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 2.9457,
+       "p50": 8.0253,
+       "p95": 16.0674,
+       "p99": 20.5418,
+       "max": 21.8635,
+       "mean": 8.7516,
+       "p99_ci": [
+        16.0674,
+        21.8635
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 5.9365,
+       "p50": 15.3298,
+       "p95": 28.6725,
+       "p99": 36.9839,
+       "max": 36.9839,
+       "mean": 16.2759,
+       "p99_ci": [
+        25.184,
+        36.9839
+       ]
+      }
+     },
+     "wide_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 0.486,
+       "p50": 1.1078,
+       "p95": 2.1723,
+       "p99": 2.6281,
+       "max": 2.9471,
+       "mean": 1.2567,
+       "p99_ci": [
+        2.1723,
+        2.9471
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 1.9176,
+       "p50": 3.584,
+       "p95": 7.3101,
+       "p99": 8.6467,
+       "max": 8.6467,
+       "mean": 4.0735,
+       "p99_ci": [
+        5.8562,
+        8.6467
+       ]
+      }
+     },
+     "city_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 1.7674,
+       "p50": 4.804,
+       "p95": 8.1987,
+       "p99": 9.8553,
+       "max": 10.8949,
+       "mean": 4.837,
+       "p99_ci": [
+        8.1987,
+        10.8949
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 5.6823,
+       "p50": 10.0244,
+       "p95": 15.688,
+       "p99": 18.7354,
+       "max": 18.7354,
+       "mean": 10.6186,
+       "p99_ci": [
+        14.8785,
+        18.7354
+       ]
+      }
+     },
+     "city_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 0.4806,
+       "p50": 0.7396,
+       "p95": 1.3754,
+       "p99": 1.4931,
+       "max": 1.637,
+       "mean": 0.821,
+       "p99_ci": [
+        1.3754,
+        1.637
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 1.8494,
+       "p50": 3.0036,
+       "p95": 7.7753,
+       "p99": 10.8287,
+       "max": 10.8287,
+       "mean": 3.9499,
+       "p99_ci": [
+        7.3674,
+        10.8287
+       ]
+      }
+     },
+     "local_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 0.8581,
+       "p50": 2.7824,
+       "p95": 5.3769,
+       "p99": 7.3269,
+       "max": 8.8392,
+       "mean": 2.9363,
+       "p99_ci": [
+        5.3769,
+        8.8392
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 4.104,
+       "p50": 7.277,
+       "p95": 11.7639,
+       "p99": 12.5529,
+       "max": 12.5529,
+       "mean": 8.1422,
+       "p99_ci": [
+        11.0886,
+        12.5529
+       ]
+      }
+     },
+     "local_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 0.466,
+       "p50": 0.6894,
+       "p95": 0.9427,
+       "p99": 1.3518,
+       "max": 1.4178,
+       "mean": 0.7135,
+       "p99_ci": [
+        0.9427,
+        1.4178
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 2.274,
+       "p50": 2.7547,
+       "p95": 6.6039,
+       "p99": 8.3803,
+       "max": 8.3803,
+       "mean": 3.5602,
+       "p99_ci": [
+        5.2297,
+        8.3803
+       ]
+      }
+     }
+    },
+    "aggregate_warm_ok": 600,
+    "aggregate_warm_censored": 0,
+    "aggregate_warm_ms": {
+     "n": 600,
+     "min": 0.466,
+     "p50": 1.6659,
+     "p95": 10.3488,
+     "p99": 15.2331,
+     "max": 21.8635,
+     "mean": 3.2193,
+     "p99_ci": [
+      14.0373,
+      17.7168
+     ]
+    },
+    "aggregate_cold_ok": 120,
+    "aggregate_cold_censored": 0,
+    "aggregate_cold_ms": {
+     "n": 120,
+     "min": 1.8494,
+     "p50": 5.9379,
+     "p95": 18.7354,
+     "p99": 28.6725,
+     "max": 36.9839,
+     "mean": 7.77,
+     "p99_ci": [
+      18.3859,
+      36.9839
+     ]
+    }
+   },
+   "nothing_ms": {
+    "n": 200,
+    "min": 0.0786,
+    "p50": 0.1264,
+    "p95": 0.2139,
+    "p99": 0.2904,
+    "max": 1.8263,
+    "mean": 0.1428,
+    "p99_ci": [
+     0.2307,
+     1.8263
+    ]
+   },
+   "variant": "gpstiles, by place and by time",
+   "file": "ais.gpt2",
+   "program": "57552a490ed4+bdefb39bf97bea57",
+   "questions": "step47",
+   "every": 0,
+   "warm_timeout_sec": 60,
+   "cold_timeout_sec": 180
+  },
+  {
+   "suite": "held_out",
+   "engine": "gpstiles_v2",
+   "cache_mib": 64,
+   "image_digest": "sha256:a9a79b6b7f61b128a1a52291cb84e30586d89865e8a09af22de051f42d2f8d53",
+   "dataset": "NOAA AIS 1.2B",
+   "manifest_sha256": "bb41be80342819241da8e9765e632510060dffcb6eb9ed081be80d0d337dd800",
+   "oracle_sha256": "a787f06c88047c4d5abd6298c203e615baaa9a7c07a8dbf13fc9be1d6029ef39",
+   "cap_bytes": 4294967296,
+   "cpus": 4,
+   "swap_bytes": 0,
+   "disk_bytes": 12112171840,
+   "status": "ok",
+   "pre_warm_total_pages": 2957074,
+   "pre_warm_resident_pages": 0,
+   "cold_total_pages": 2957074,
+   "cold_resident_pages": 0,
+   "cold_ms": {
+    "n": 120,
+    "min": 2.0446,
+    "p50": 7.0276,
+    "p95": 28.2803,
+    "p99": 44.9445,
+    "max": 103.3218,
+    "mean": 10.2333,
+    "p99_ci": [
+     26.3279,
+     103.3218
+    ]
+   },
+   "warm_ms": {
+    "n": 600,
+    "min": 0.3557,
+    "p50": 1.7045,
+    "p95": 9.5714,
+    "p99": 13.9008,
+    "max": 20.0567,
+    "mean": 3.0624,
+    "p99_ci": [
+     12.4297,
+     16.8165
+    ]
+   },
+   "memory_peak_bytes": 1136762880,
+   "vm_hwm_bytes": 177717248,
+   "rss_anon_bytes": 168288256,
+   "oom_kill_count": 0,
+   "rss_scope": "gpstiles serve PID 1 /proc/1/status",
+   "parity": {
+    "kind": "pixels",
+    "ok": true,
+    "count_mismatches": 0,
+    "tiles_verified": 18,
+    "tiles_total": 18,
+    "pixels_checked": 1179648,
+    "pixel_mismatches": 0
+   },
+   "held_out": {
+    "by_class": {
+     "wide_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 2.6249,
+       "p50": 7.6598,
+       "p95": 14.5291,
+       "p99": 19.5565,
+       "max": 20.0567,
+       "mean": 8.0045,
+       "p99_ci": [
+        14.5291,
+        20.0567
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 6.6973,
+       "p50": 16.6444,
+       "p95": 32.9268,
+       "p99": 103.3218,
+       "max": 103.3218,
+       "mean": 21.9462,
+       "p99_ci": [
+        29.5737,
+        103.3218
+       ]
+      }
+     },
+     "wide_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 0.3557,
+       "p50": 1.0811,
+       "p95": 1.9091,
+       "p99": 2.1401,
+       "max": 2.2003,
+       "mean": 1.1962,
+       "p99_ci": [
+        1.9091,
+        2.2003
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 2.3603,
+       "p50": 3.847,
+       "p95": 8.6609,
+       "p99": 9.7082,
+       "max": 9.7082,
+       "mean": 4.8471,
+       "p99_ci": [
+        8.1749,
+        9.7082
+       ]
+      }
+     },
+     "city_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 1.8405,
+       "p50": 4.5927,
+       "p95": 8.1336,
+       "p99": 8.9345,
+       "max": 10.8556,
+       "mean": 4.6257,
+       "p99_ci": [
+        8.1336,
+        10.8556
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 6.1386,
+       "p50": 11.6679,
+       "p95": 31.5643,
+       "p99": 44.9445,
+       "max": 44.9445,
+       "mean": 15.396,
+       "p99_ci": [
+        28.2803,
+        44.9445
+       ]
+      }
+     },
+     "city_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 0.4695,
+       "p50": 0.7474,
+       "p95": 1.5077,
+       "p99": 1.7038,
+       "max": 8.3649,
+       "mean": 0.898,
+       "p99_ci": [
+        1.5077,
+        8.3649
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 2.0446,
+       "p50": 3.6365,
+       "p95": 5.7322,
+       "p99": 7.2786,
+       "max": 7.2786,
+       "mean": 3.9788,
+       "p99_ci": [
+        5.6177,
+        7.2786
+       ]
+      }
+     },
+     "local_1d": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 0.7836,
+       "p50": 2.5768,
+       "p95": 5.0477,
+       "p99": 12.4297,
+       "max": 13.9008,
+       "mean": 2.9296,
+       "p99_ci": [
+        5.0477,
+        13.9008
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 5.419,
+       "p50": 7.3388,
+       "p95": 21.457,
+       "p99": 24.6298,
+       "max": 24.6298,
+       "mean": 10.2765,
+       "p99_ci": [
+        18.3047,
+        24.6298
+       ]
+      }
+     },
+     "local_1h": {
+      "n_boxes": 100,
+      "warm_ok": 100,
+      "warm_censored": 0,
+      "warm_ms": {
+       "n": 100,
+       "min": 0.4243,
+       "p50": 0.6569,
+       "p95": 0.962,
+       "p99": 1.3762,
+       "max": 3.4148,
+       "mean": 0.7205,
+       "p99_ci": [
+        0.962,
+        3.4148
+       ]
+      },
+      "cold_ok": 20,
+      "cold_censored": 0,
+      "cold_ms": {
+       "n": 20,
+       "min": 2.0602,
+       "p50": 3.0895,
+       "p95": 9.2109,
+       "p99": 17.9952,
+       "max": 17.9952,
+       "mean": 4.9549,
+       "p99_ci": [
+        8.5588,
+        17.9952
+       ]
+      }
+     }
+    },
+    "aggregate_warm_ok": 600,
+    "aggregate_warm_censored": 0,
+    "aggregate_warm_ms": {
+     "n": 600,
+     "min": 0.3557,
+     "p50": 1.7045,
+     "p95": 9.5714,
+     "p99": 13.9008,
+     "max": 20.0567,
+     "mean": 3.0624,
+     "p99_ci": [
+      12.4297,
+      16.8165
+     ]
+    },
+    "aggregate_cold_ok": 120,
+    "aggregate_cold_censored": 0,
+    "aggregate_cold_ms": {
+     "n": 120,
+     "min": 2.0446,
+     "p50": 7.0276,
+     "p95": 28.2803,
+     "p99": 44.9445,
+     "max": 103.3218,
+     "mean": 10.2333,
+     "p99_ci": [
+      26.3279,
+      103.3218
+     ]
+    }
+   },
+   "nothing_ms": {
+    "n": 200,
+    "min": 0.1073,
+    "p50": 0.2168,
+    "p95": 0.3781,
+    "p99": 1.9984,
+    "max": 4.6626,
+    "mean": 0.2829,
+    "p99_ci": [
+     0.4448,
+     4.6626
+    ]
+   },
+   "variant": "gpstiles, by place and by time (again)",
+   "file": "ais.gpt2",
+   "program": "57552a490ed4+bdefb39bf97bea57",
+   "questions": "step47",
+   "every": 0,
+   "warm_timeout_sec": 60,
+   "cold_timeout_sec": 180
+  }
+ ]
+}
