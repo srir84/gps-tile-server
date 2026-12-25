@@ -13,7 +13,8 @@
 #include <string.h>
 
 #define GPS_ABSENT (-INT32_MAX) /* wasm/io_wasm.c */
-#define MAX_FILES 140
+#define MAX_FILES 260
+#define MAX_SETS 4
 #define MAX_WANTS 65536u
 #define PLACES 512
 
@@ -47,6 +48,11 @@ int gpsw_poly(struct gpsw_ds *ds, const char *s, int has_time, int64_t t0, int64
               int include_time, int headers_only);
 int gpsw_export_csv(struct gpsw_ds *ds, const char *bbox_str, int has_time, int64_t t0, int64_t t1, uint32_t limit,
                     int include_time);
+uint32_t gpsw_zone_files(const struct gpsw_ds *ds);
+int gpsw_zone_file(const struct gpsw_ds *ds, int handle, uint64_t size);
+int gpsw_zone_open(struct gpsw_ds *ds, const char *name, const int *handles, const uint64_t *sizes);
+int gpsw_zone_sets(const struct gpsw_ds *ds);
+int gpsw_zonal(struct gpsw_ds *ds, const char *name, const char *zone, int has_time, int64_t t0, int64_t t1, uint64_t every, int format);
 
 /* ---- The host: files, of which some lie "on a server" ---- */
 struct host_file {
@@ -180,11 +186,30 @@ static int differs(const struct host_file *f, uint64_t off, uint64_t len)
     return memcmp(f->got + off, f->data + off, (size_t)len) != 0;
 }
 
+/* The same for a table of zones (docs/FORMAT.md, 9): its header, its zones' header, their names, all of its zones, a row, or a block. */
+static int is_piece_of_zones(const struct host_file *f, uint64_t off, uint64_t len)
+{
+    const unsigned char *p = f->data;
+    const uint64_t zones = get64(p + 80), rows = get64(p + 120), row = 24u + 8u * (3u + (uint64_t)get32(p + 180));
+    if (!differs(f, off, len))
+        return 0;
+    if (off < 512u + zones)
+        return off == 0u ? len == 512u : off == 512u ? len == 64u || len == zones : off == 576u && len == get32(p + 512 + 28);
+    if (off >= rows)
+        return len == row && (off - rows) % row == 0u;
+    for (uint64_t at = rows; at < f->size; at += row)
+        if (get64(p + at) == off && get32(p + at + 8u) == len)
+            return 1;
+    return 0;
+}
+
 /* Whether these bytes, all of which are in the file, came wrong, and have a checksum of their own (docs/FORMAT.md, 4 and 7): only
  * then can anybody say so. */
 static int is_piece(const struct host_file *f, uint64_t off, uint64_t len)
 {
     const unsigned char *p = f->data;
+    if (memcmp(p, "GPSSIDE1\1\0\0\0GPZT", 16u) == 0)
+        return is_piece_of_zones(f, off, len);
     if (memcmp(p, "GPSSIDE1", 8u) == 0) { /* a page of one of its tables */
         const unsigned char *root = p + get64(p + 96);
         for (uint32_t i = 0u; i < 3u * get32(root); i++) {
@@ -303,6 +328,12 @@ static void deliver(void)
 }
 
 /* ---- Datasets ---- */
+struct zones { /* a set of zones: a table for each file with points, once here and once on the server */
+    char name[33], id[16][65]; /* id: of some of its zones */
+    int here[MAX_FILES / 2], there[MAX_FILES / 2], ids;
+    uint64_t sizes[MAX_FILES / 2];
+    int open; /* there: nothing of their beginnings is missing any more */
+};
 struct data {
     struct gpsw_ds *here, *there;
     const unsigned char *head; /* the .gpsm, or the start of the .gpt2 */
@@ -316,6 +347,9 @@ struct data {
     } place[PLACES]; /* of points in the file */
     int places, has_time;
     int64_t t_min, t_max, t_step;
+    struct zones zones[MAX_SETS];
+    int sets;
+    int no_pages; /* only what the sidecar says at its start is used, as after one of its pages was wrong */
 };
 
 /* The reader gets the first `len` bytes of the sidecar in memory of exactly that size, and only while it opens the dataset: so ASan
@@ -327,7 +361,7 @@ static struct gpsw_ds *open_with(const struct data *d, uint32_t len, uint32_t pa
         die("out of memory");
     if (len != 0u)
         memcpy(start, files[d->side].data, len);
-    struct gpsw_ds *const ds = gpsw_open_remote(start, len, d->side, d->head, d->head_len, d->handles, parts, d->size, "x");
+    struct gpsw_ds *const ds = gpsw_open_remote(start, len, d->no_pages ? -1 : d->side, d->head, d->head_len, d->handles, parts, d->size, "x");
     free(start);
     return ds;
 }
@@ -337,9 +371,12 @@ static struct gpsw_ds *open_with(const struct data *d, uint32_t len, uint32_t pa
 static const char *open_there(struct data *d)
 {
     const struct host_file *side = d->side < 0 ? NULL : &files[d->side];
+    const int at_once = side != NULL && !d->no_pages; /* all that it needs is in the sidecar's start */
     if (d->there != NULL)
         gpsw_close(d->there);
     d->there = NULL;
+    for (int i = 0; i < d->sets; i++)
+        d->zones[i].open = 0;
     uint32_t len = 0u;
     if (side != NULL) {
         uint64_t root_end = 0u, bytes = 0u;
@@ -359,7 +396,7 @@ static const char *open_there(struct data *d)
         const int done = d->there != NULL, missing = gpsw_remote_missing() != 0u, damaged = gpsw_remote_damaged();
         if (done && (missing || damaged))
             die("a dataset is open although its index isn't all here, and right");
-        if (done || side != NULL || (!missing && !damaged) || (lasting && wrong_total - wrong_before >= 3u)) {
+        if (done || at_once || (!missing && !damaged) || (lasting && wrong_total - wrong_before >= 3u)) {
             opening = tries > opening ? tries : opening;
             return done ? NULL : gpsw_last_error();
         }
@@ -426,12 +463,36 @@ static void add_places(struct data *d, const char *box, int upto, uint32_t rows)
     }
 }
 
+/* Opens the tables that are here, and finds out which zones they have. NULL if it could, else why not. */
+static const char *open_zones(struct data *d, struct gpsw_ds *ds)
+{
+    for (int i = 0; i < d->sets; i++) {
+        struct zones *z = &d->zones[i];
+        z->ids = 0;
+        if (gpsw_zone_open(ds, z->name, z->here, z->sizes) != 0 || gpsw_zonal(ds, z->name, NULL, 0, 0, 0, 0u, 0) != 0)
+            return gpsw_last_error();
+        const char *at = (const char *)gpsw_out_ptr(), *const end = at + gpsw_out_len(); /* no zero follows this text */
+        for (; z->ids < 16 && end - at > 7; at++) {
+            if (memcmp(at, "{\"id\":\"", 7u) != 0)
+                continue;
+            size_t n = 7u;
+            while (at + n < end && at[n] != '"' && at[n] != '\\')
+                n++;
+            if (at + n < end && at[n] == '"' && n - 7u <= 64u)
+                snprintf(z->id[z->ids++], sizeof z->id[0], "%.*s", (int)n - 7, at + 7);
+        }
+    }
+    return NULL;
+}
+
 /* ---- Questions ---- */
 struct question {
-    int kind, has_time, has_diff, include_time, headers_only;
+    int kind, has_time, has_diff, include_time, headers_only, set, format;
     unsigned z;
     uint32_t x, y, bins, limit, k;
     int64_t t0, t1, t0b, t1b;
+    uint64_t every;
+    char zone[65];
     char shape[2048], says[2400];
 };
 
@@ -517,11 +578,25 @@ static void random_box(const struct data *d, double lon, double lat, char *out, 
                  fmin(180.0, lon + w * unit()), fmin(85.05, lat + h * unit()));
 }
 
+static void random_zones(const struct data *d, struct question *q)
+{
+    const struct zones *z = &d->zones[q->set = (int)below((uint64_t)d->sets)];
+    const uint64_t steps = d->has_time ? (uint64_t)((d->t_max - d->t_min) / d->t_step) + 1u : 1u;
+    q->format = below(10u) == 0u ? 2 : (int)below(2u);
+    if (below(3u) == 0u && z->ids > 0)
+        snprintf(q->zone, sizeof q->zone, "%s", below(20u) == 0u ? "nobody" : z->id[below((uint64_t)z->ids)]);
+    if (below(3u) != 0u) /* from a few numbers for each zone to more than there may be */
+        q->every = d->has_time ? (uint64_t)d->t_step * (1u + steps / (1u + below(below(9u) == 0u ? steps : 100u))) : below(3u);
+    if (below(30u) == 0u)
+        q->every++;
+    snprintf(q->says, sizeof q->says, "zonal %s zone='%s' every=%" PRIu64 " format=%d", z->name, q->zone, q->every, q->format);
+}
+
 static void random_question(const struct data *d, struct question *q)
 {
     static const uint32_t BINS[3] = {64u, 128u, 256u};
     memset(q, 0, sizeof *q);
-    q->kind = (int)below(20u);
+    q->kind = d->sets > 0 && below(5u) == 0u ? 20 : (int)below(20u);
     double lon, lat;
     random_place(d, &lon, &lat);
     q->has_time = d->has_time && below(3u) != 0u;
@@ -537,6 +612,10 @@ static void random_question(const struct data *d, struct question *q)
         q->y = (uint32_t)fmin(n - 1.0, fmax(0.0, (1.0 - log(tan(rad) + 1.0 / cos(rad)) / PI) / 2.0 * n));
         q->limit = below(3u) == 0u ? 1u + (uint32_t)below(1000u) : 0u; /* max= */
         snprintf(q->says, sizeof q->says, "tile %u/%" PRIu32 "/%" PRIu32 " %s", q->z, q->x, q->y, q->kind < 5 ? "counts" : "png");
+        return;
+    }
+    if (q->kind == 20) {
+        random_zones(d, q);
         return;
     }
     random_box(d, lon, lat, q->shape, sizeof q->shape);
@@ -581,8 +660,28 @@ static void next_question(const struct data *d, struct question *q)
         q->t1 = was.t1 > q->t0 ? was.t1 : q->t0;
 }
 
-static int ask(struct gpsw_ds *ds, const struct question *q)
+#define WRONG_TABLE (-99)
+
+/* As the page's worker does it: the first question about a set of zones on the server opens its tables, in each of its runs, until nothing of
+ * their beginnings is missing. */
+static int ask_zones(struct data *d, struct gpsw_ds *ds, const struct question *q)
 {
+    struct zones *z = &d->zones[q->set];
+    if (ds == d->there && !z->open) {
+        const int rc = gpsw_zone_open(ds, z->name, z->there, NULL);
+        if (gpsw_remote_missing() == 0u && !gpsw_remote_damaged()) {
+            if (rc != 0)
+                return WRONG_TABLE;
+            z->open = 1;
+        }
+    }
+    return gpsw_zonal(ds, z->name, q->zone[0] != '\0' ? q->zone : NULL, q->has_time, q->t0, q->t1, q->every, q->format);
+}
+
+static int ask(struct data *d, struct gpsw_ds *ds, const struct question *q)
+{
+    if (q->kind == 20)
+        return ask_zones(d, ds, q);
     if (q->kind < 5)
         return gpsw_tile_counts(ds, q->z, q->x, q->y, q->has_time, q->t0, q->t1);
     if (q->kind < 9)
@@ -636,15 +735,19 @@ enum outcome { ANSWERED, SPOILED, GIVEN_UP };
 
 /* Asks the dataset on the server as often as it takes. SPOILED: it says that something is wrong, and that stays so. GIVEN_UP: the
  * page doesn't want the answer any more. Whatever the last run left behind then must not matter to the next question. */
-static enum outcome ask_there(const struct data *d, const struct question *q, struct answer *got, uint64_t *rounds)
+static enum outcome ask_there(struct data *d, const struct question *q, struct answer *got, uint64_t *rounds)
 {
     const uint64_t wrong_before = wrong_total;
     for (uint64_t round = 0u;; round++) {
         const uint64_t wrong = wrong_total;
         begin();
-        const int rc = ask(d->there, q);
+        const int rc = ask(d, d->there, q);
         *rounds = round;
         if (gpsw_remote_missing() == 0u && !gpsw_remote_damaged()) {
+            if (rc == WRONG_TABLE && lasting)
+                return SPOILED;
+            if (rc == WRONG_TABLE)
+                die("%s: %s", q->says, gpsw_last_error());
             take_answer(got, rc);
             return ANSWERED;
         }

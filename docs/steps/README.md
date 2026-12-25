@@ -54,6 +54,7 @@ gpstiles is being built in small, reviewed steps across ten stages (v1 in stages
 | | [45](step-45.md) | A map as a folder on any web server or object storage: the browser fetches only the parts of the files that an answer needs, checks each, and computes exact answers itself; `tools/site.py` makes the folder |
 | | [46](step-46.md) | The page gets numbers instead of pictures and paints them itself: the points under the mouse, the points in view and other colors need no request, a comparison fetches only the window that moved |
 | | [47](step-47.md) | A second race against ClickHouse, with the tables that suit it best, and an option that stores the points once more in the order of time: a city within one hour reads only that hour |
+| | [48](step-48.md) | Zones: districts, regions or any areas from GeoJSON, with holes and islands. Their points are counted once, for each time step; then the map, HTTP and the browser reader know every zone's number for any window at once |
 
 ## Where the evidence is
 

@@ -144,7 +144,7 @@
 
   /* Legend: www/app.js gives it its colors, but for the diverging Blue-0-Red */
   #legend-bar { height: 9px; border-radius: 3px; }
-  #palette { max-width: 84px; background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 6px; font-size: 11px; }
+  #palette, #zones { max-width: 84px; background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 6px; font-size: 11px; }
   #legend-bar.diff-bar {
     background: linear-gradient(90deg, #e0f2fe 0%, #38bdf8 22%, #1d4ed8 46%, #1e2430 50%, #b91c1c 54%, #f97316 78%, #fef08a 100%); }
   #legend-labels { display: flex; justify-content: space-between; color: var(--muted); margin-top: 3px; font: 10.5px var(--mono); }
@@ -190,8 +190,8 @@
   /* Floating cursor tooltip */
   #map-tip { position: fixed; z-index: 1200; pointer-events: none; padding: 3px 7px; border-radius: 6px;
     background: rgba(14, 17, 23, 0.90); border: 1px solid var(--accent); color: var(--text);
-    font: 600 11px var(--mono); white-space: nowrap; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45); }
-  #map-tip[hidden] { display: none; }
+    font: 600 11px var(--mono); white-space: pre; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45); }
+  #map-tip[hidden], #zones-row[hidden] { display: none; }
 
   /* Guide / Use-my-data modal */
   .modal-backdrop { position: fixed; inset: 0; z-index: 2000; background: rgba(6, 8, 12, 0.68);
@@ -225,7 +225,9 @@
   .drawing, .drawing .leaflet-interactive { cursor: crosshair !important; touch-action: none !important; }
   #error { display: none; top: 50%; left: 50%; transform: translate(-50%, -50%); padding: 16px 20px; }
   .heat-tile canvas { display: block; }
-  .behind .heat-layer { filter: grayscale(1) opacity(0.5); }
+  .behind .heat-layer, .behind .leaflet-zones-pane { filter: grayscale(1) opacity(0.5); }
+  .leaflet-zones-pane { z-index: 350; pointer-events: none; }
+  body:not(.zones-on) .only-zones, .zones-on .no-zones { display: none; }
   #map .heat-tile { visibility: inherit; }
   .heat-tile.failed { background: repeating-linear-gradient(45deg, #fb7185 0 2px, transparent 2px 12px); }
   .tile-border { outline: 1px solid rgba(79, 209, 181, 0.6); outline-offset: -1px; }

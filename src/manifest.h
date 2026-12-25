@@ -230,6 +230,18 @@ struct manifest_commit_info {
     int rollup_removed;       /* the commit left out the rollup, because it held points that aren't in the data any more */
 };
 
+/* Opens the folder that a file is in, and finds the file's name in its path. -1 with errno and the reason in err. */
+int manifest_open_folder(const char *path, int *dir_fd, const char **name, char *err, size_t err_cap);
+struct zones_file;
+/* A manifest's segments, up to MANIFEST_MAX_SEGMENTS, as zones.h wants them; how many. */
+size_t manifest_zones_files(const struct manifest *m, struct zones_file *files);
+
+/* 1 if only a manifest's commands give files such a name. */
+int manifest_is_segment(const char *name);
+
+/* Locks a folder for commands that write into it: waits for another one to end. Closing the descriptor frees it. -1 with the reason in err. */
+int manifest_lock_folder(int dir_fd, char *err, size_t err_cap);
+
 int manifest_cmd_add(const char *manifest_path, const char *const *seg_paths, size_t seg_n,
                      struct manifest_commit_info *info_out, char *err, size_t err_cap);
 
@@ -246,6 +258,7 @@ int manifest_cmd_gc(const char *manifest_path, int dry_run, uint32_t *removed_ou
 
 struct manifest_merge_opts {
     uint64_t mem_bytes;
+    int mem_given; /* somebody has set this limit: the tables of zones keep to it, too. 0: they take what they need */
     const char *tmp_dir;
     int has_grid;
     int64_t grid_anchor;

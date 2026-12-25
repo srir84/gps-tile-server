@@ -181,39 +181,6 @@ int counts_wire_encode(const uint64_t rowmajor[COUNTSWIRE_PIXELS], unsigned z, u
     return 0;
 }
 
-static int decode_leb128_canon(const unsigned char **pp, const unsigned char *end, uint64_t *out)
-{
-    const unsigned char *p = *pp;
-    if (p >= end)
-        return -1;
-    unsigned char b0 = *p++;
-    if ((b0 & 0x80u) == 0u) {
-        *pp = p;
-        *out = b0;
-        return 0;
-    }
-    uint64_t v = (uint64_t)(b0 & 0x7Fu);
-    unsigned shift = 7u;
-    size_t bytes = 1u;
-    for (;;) {
-        if (p >= end || bytes >= 10u)
-            return -1;
-        unsigned char b = *p++;
-        bytes++;
-        if (bytes == 10u && b > 1u)
-            return -1;
-        if (b == 0u)
-            return -1; /* non-canonical trailing 0x00 continuation byte */
-        v |= (uint64_t)(b & 0x7Fu) << shift;
-        if ((b & 0x80u) == 0u) {
-            *pp = p;
-            *out = v;
-            return 0;
-        }
-        shift += 7u;
-    }
-}
-
 int counts_wire_decode(const unsigned char *buf, size_t len, struct countswire_header *hdr_out,
                        uint64_t rowmajor_out[COUNTSWIRE_PIXELS])
 {
@@ -318,7 +285,7 @@ int counts_wire_decode(const unsigned char *buf, size_t len, struct countswire_h
 
     while (p < end) {
         uint64_t tok = 0u;
-        if (decode_leb128_canon(&p, end, &tok) != 0 || tok == 0u) {
+        if (gpt2_decode_leb128(&p, end, &tok) != 0 || tok == 0u) {
             free(inflated);
             return -1;
         }

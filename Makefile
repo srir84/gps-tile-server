@@ -41,12 +41,17 @@ MODE_FLAGS ?= $(CFLAGS)
 ALL_CFLAGS  = $(WARN) $(MODE_FLAGS) -fvisibility=hidden -ffunction-sections -fdata-sections -D_FILE_OFFSET_BITS=64 -pthread -MMD -MP -Isrc -Itests -I$(B)/gen
 # How hard each file is squeezed on non-sanitizer builds (measured in docs/steps/step-40.md):
 #   -O2  the kernels that queries spend their time in: wm, gpt2, for64, radix, render, cache, geo (and everything not listed)
-#   -Os  query planning, import, verify, the numbers' wire format: 12 KB smaller
-#   -Oz  the command line, HTTP framing with the export's row text, the demo generator: 50 KB smaller (GCC: from 12 on); and from
-#        step 47 on manifests, their statistics, opening a file and the build's outer part (the import would get 30% slower)
+#   -Os  query planning, import, the numbers' wire format: 9 KB smaller
+#   -Oz  the command line, HTTP framing with the export's row text, the demo generator: 50 KB smaller (GCC: from 12 on); from step 47
+#        on manifests, their statistics, opening a file and the build's outer part (the import would get 30% slower); from step 48 on
+#        verify and zones
 # Together they cost no speed: 12 kinds of query take as long as with -O2 everywhere, single ones -6% to +3%.
-SMALLEST_OBJ = $(patsubst %,$(B)/obj/src/%.o,main server demo manifest mapstats parallel tempfile tilefile build)
-COLD_OBJ     = $(patsubst %,$(B)/obj/src/%.o,verify import area ahead countswire)
+# Clang's -O2 copies loops and functions so often that the kernels get a third larger. On macOS that gains nothing (18 kinds of query
+# take the same processor time with -Os, `verify` 3% more), on Linux only in wm: so it builds the other kernels, except for64, with -Os.
+SMALLEST_OBJ = $(patsubst %,$(B)/obj/src/%.o,main server demo unpack manifest mapstats parallel tempfile tilefile build verify zones ztable)
+CLANG       := $(findstring clang,$(shell $(CC) --version 2>/dev/null))
+KERNELS     := gpt2 radix render cache geo threadctx $(if $(findstring Darwin,$(UNAME_S)),wm)
+COLD_OBJ     = $(patsubst %,$(B)/obj/src/%.o,import area ahead countswire $(if $(CLANG),$(KERNELS)))
 OZ          := $(shell $(CC) -Oz -E -x c /dev/null > /dev/null 2>&1 && echo -Oz || echo -Os)
 COLD_CFLAGS     = $(if $(findstring -fsanitize,$(MODE_FLAGS)),$(ALL_CFLAGS),$(ALL_CFLAGS) -Os)
 SMALLEST_CFLAGS = $(if $(findstring -fsanitize,$(MODE_FLAGS)),$(ALL_CFLAGS),$(ALL_CFLAGS) $(OZ))
@@ -54,13 +59,13 @@ SMALLEST_CFLAGS = $(if $(findstring -fsanitize,$(MODE_FLAGS)),$(ALL_CFLAGS),$(AL
 SRC      := $(filter-out src/lib.c src/arrow.c,$(wildcard src/*.c))
 LIB_SRC  := $(filter-out src/main.c,$(SRC)) src/lib.c src/arrow.c
 UNIT_SRC := $(wildcard tests/unit/*.c) tests/check.c
-FUZZ_SRC := tests/fuzz/fuzz_for64.c tests/fuzz/fuzz_gpt2.c tests/fuzz/fuzz_wm.c tests/fuzz/fuzz_http.c tests/fuzz/fuzz_import.c tests/fuzz/fuzz_counts.c tests/fuzz/fuzz_manifest.c
+FUZZ_SRC := tests/fuzz/fuzz_for64.c tests/fuzz/fuzz_gpt2.c tests/fuzz/fuzz_wm.c tests/fuzz/fuzz_http.c tests/fuzz/fuzz_import.c tests/fuzz/fuzz_counts.c tests/fuzz/fuzz_manifest.c tests/fuzz/fuzz_zones.c
 
 # The browser reader's sources (make wasm), and the program that tries them on this machine (tests/e2e/test_remote.py).
-WASM_SRC := src/gpt2.c src/wm.c src/for64.c src/geo.c src/area.c src/render.c src/countswire.c src/tilefile.c src/threadctx.c src/cache.c src/import.c src/verify.c src/manifest.c src/mapstats.c wasm/io_wasm.c wasm/remote.c wasm/pixels.c wasm/gpsw.c
+WASM_SRC := src/gpt2.c src/wm.c src/for64.c src/geo.c src/area.c src/render.c src/countswire.c src/tilefile.c src/threadctx.c src/cache.c src/import.c src/verify.c src/manifest.c src/mapstats.c src/ztable.c wasm/io_wasm.c wasm/remote.c wasm/pixels.c wasm/gpsw.c
 WASM_OBJ  = $(patsubst %.c,$(B)/obj/wasm/%.o,$(WASM_SRC))
 
-# The map page, Leaflet and the command line's help, compiled into the program (src/www.h, tools/embed.sh).
+# The map page, Leaflet and the command line's help, packed into the program (src/www.h, tools/embed.sh).
 WWW      := www/index.html www/app.css www/app.js www/unpack.js www/leaflet/leaflet.css www/leaflet/leaflet.js
 WWW_OBJ  := $(B)/obj/www.o
 
@@ -76,13 +81,13 @@ LIB_UNLOAD_BIN  := $(B)/tests/unload
 REMOTE_TEST_BIN := $(B)/tests/remote
 SIDECAR_REPLAY_BIN := $(B)/tests/sidecar_replay
 # Test-only fault-injection flags (linked only into build/*/tests/{fault_unit,gpstiles-fi}).
-FAULT_CFLAGS     = $(ALL_CFLAGS) -DGPSTILES_FAULT_INJECT -Itests/fault -Dfree=fi_free
+FAULT_CFLAGS     = $(ALL_CFLAGS) -DGPSTILES_FAULT_INJECT -DZONES_MOST_PIECES=64u -DZONES_LEAST_POINTS=40000u -Itests/fault -Dfree=fi_free
 
 objects = $(patsubst %.c,$(B)/obj/%.o,$(1))
 
 # libgpstiles, include/gpstiles.h (make lib): the same sources once more, position-independent and without threads of their
 # own. Everything but gpstiles_*() stays hidden: in the .a too, which is one object that has been linked already.
-SO_SRC    := $(patsubst %,src/%.c,ahead area arrow build cache for64 geo gpt2 import lib manifest mapstats parallel radix rows tempfile threadctx tilefile verify wm)
+SO_SRC    := $(patsubst %,src/%.c,ahead area arrow build cache for64 geo gpt2 import lib manifest mapstats parallel radix rows tempfile threadctx tilefile verify wm zones ztable)
 SO_OBJ    := $(patsubst %.c,$(B)/obj/so/%.o,$(SO_SRC))
 SO_CFLAGS  = $(ALL_CFLAGS) -fPIC -DGPSTILES_LIB '-DGPSTILES_API=__attribute__((visibility("default")))'
 ifeq ($(UNAME_S),Darwin)
@@ -209,9 +214,9 @@ $(FAULT_CLI_BIN): $(patsubst %.c,$(B)/obj/fi/%.o,$(SRC)) $(B)/obj/tests/fault/fa
 	@mkdir -p $(dir $@)
 	$(CC) $(ALL_CFLAGS) $(GC_LDFLAGS) -o $@ $^ $(LDLIBS)
 
-$(B)/gen/www.c: src/help.txt $(WWW) tools/embed.sh tools/minify.py
+$(B)/gen/www.c: src/help.txt $(WWW) tools/embed.sh tools/minify.py tools/pack.c src/unpack.c
 	@mkdir -p $(dir $@)
-	PYTHON="$(PYTHON)" sh tools/embed.sh src/help.txt $(WWW) > $@.tmp && mv $@.tmp $@
+	CC="$(CC)" PYTHON="$(PYTHON)" sh tools/embed.sh src/help.txt $(WWW) > $@.tmp && mv $@.tmp $@
 
 $(WWW_OBJ): $(B)/gen/www.c src/www.h $(CONFIG_STAMP)
 	@mkdir -p $(dir $@)

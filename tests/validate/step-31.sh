@@ -11,27 +11,26 @@ trap 'rm -rf "$work"' EXIT
 
 skipped=0
 
-# 1. Build, verify www/index.html is zlib-compressed in build/gen/www.c, and verify stripped release has_page().
+# 1. Build, verify that the page is packed in build/gen/www.c (zlib until step 48), and verify stripped release has_page().
 make --no-print-directory -s all > /dev/null || fail "make all failed"
-python3 -I -B - "$ROOT/build/gen/www.c" <<'PY' || fail "www/index.html is not zlib-compressed in build/gen/www.c"
+python3 -I -B - "$ROOT/build/gen/www.c" <<'PY' || fail "the page isn't packed in build/gen/www.c"
 import pathlib, re, sys
 txt = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
-m = re.search(r'\{"/",\s*"text/html; charset=utf-8",\s*file\d+,\s*(\d+)u,\s*(\d+)u\}', txt)
-assert m, "missing root www_file entry"
-raw_sz, z_sz = int(m.group(1)), int(m.group(2))
-assert raw_sz > 10000 and 0 < z_sz < raw_sz // 2, (raw_sz, z_sz)
-print(f"  ok  www/index.html compressed in build/gen/www.c: {raw_sz} B -> {z_sz} B (saved {raw_sz - z_sz} B)")
+raw_sz = int(re.search(r"www_size = (\d+)u;", txt)[1])
+packed_sz = len(re.findall("0x[0-9a-f]{2},", txt))
+assert '{"/", "text/html; charset=utf-8", ' in txt and raw_sz > 200000 and 0 < packed_sz < raw_sz // 4, (raw_sz, packed_sz)
+print(f"  ok  the help and the page are packed in build/gen/www.c: {raw_sz} B -> {packed_sz} B")
 PY
 LC_ALL=C grep -q 'src="/app.js"' "$ROOT/build/gpstiles" || fail "build/gpstiles fails deploy.sh has_page()"
-# Verify uncompressed embed.sh fallback (no python3) also passes unit tests cleanly.
+# Without python3 tools/embed.sh takes the page's files as they are: verify that this passes the unit tests, too.
 make --no-print-directory -s B="$work/uncomp_b" PYTHON=/nonexistent-py "$work/uncomp_b/tests/unit" > "$work/uncomp.log" 2>&1 ||
-    fail "uncompressed embed.sh unit build failed: $(tail -10 "$work/uncomp.log")"
+    fail "unit build without python3 failed: $(tail -10 "$work/uncomp.log")"
 "$work/uncomp_b/tests/unit" > "$work/uncomp_run.log" 2>&1 ||
-    fail "uncompressed embed.sh unit run failed: $(tail -10 "$work/uncomp_run.log")"
+    fail "unit run without python3 failed: $(tail -10 "$work/uncomp_run.log")"
 make --no-print-directory -s B="$work/uncomp_b" PYTHON=/nonexistent-py "$work/uncomp_b/gpstiles" > "$work/uncomp.log" 2>&1 ||
-    fail "uncompressed embed.sh build failed: $(tail -10 "$work/uncomp.log")"
-cmp <("$work/uncomp_b/gpstiles" help serve) <("$ROOT/build/gpstiles" help serve) || fail "the uncompressed help differs"
-ok "uncompressed embed.sh fallback passes unit suite cleanly, and the help is the same"
+    fail "build without python3 failed: $(tail -10 "$work/uncomp.log")"
+cmp <("$work/uncomp_b/gpstiles" help serve) <("$ROOT/build/gpstiles" help serve) || fail "the help differs without python3"
+ok "a build without python3 passes the unit suite, and its help is the same"
 
 # 2. README factual accuracy (incl. caption numbers vs bench_ais.json) + Step 30 doc/table/anchor integrity.
 python3 -I -B - "$ROOT/README.md" "$ROOT/bench/results/step30/bench_ais.json" <<'PY' || fail "README factual checks failed"

@@ -386,14 +386,13 @@ def test_no_raw_libc_alloc_or_io_calls_in_fault_covered_modules():
     """catches: future edits adding raw malloc/pread/fwrite/fsync/renameat calls in fault-covered
     src/*.c modules that silently bypass SQLite-style Nth-fault injection (step 29)"""
     covered = [
-        "src/ahead.c", "src/area.c", "src/build.c", "src/cache.c", "src/gpt2.c", "src/import.c",
-        "src/main.c", "src/radix.c", "src/render.c", "src/threadctx.c", "src/tilefile.c",
-        "src/verify.c", "src/wm.c",
+        str(p.relative_to(ROOT)) for p in sorted((ROOT / "src").glob("*.c")) if p.name != "server.c"
     ]
+    assert len(covered) > 20, covered
     funcs = {
         "malloc", "calloc", "realloc", "strdup", "posix_memalign",
         "pread", "fread", "fwrite", "fflush", "fclose", "ferror",
-        "fsync", "fseeko", "ftruncate", "renameat", "tmpfile", "fdopen", "pthread_create",
+        "fsync", "fseeko", "ftruncate", "renameat", "linkat", "tmpfile", "fdopen", "pthread_create",
     }
     tok_re = re.compile(
         r'/\*[\s\S]*?\*/|//[^\n]*|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[A-Za-z_][A-Za-z0-9_]*|[^A-Za-z_/"\']+|.'

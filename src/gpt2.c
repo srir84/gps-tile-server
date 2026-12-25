@@ -118,6 +118,11 @@ static inline int decode_leb128(const unsigned char **pp, const unsigned char *e
     }
 }
 
+int gpt2_decode_leb128(const unsigned char **pp, const unsigned char *end, uint64_t *out)
+{
+    return decode_leb128(pp, end, out);
+}
+
 /* ---- Exact Positioned pread() Helper ---- */
 
 static int pread_exact_fd(int fd, unsigned char *dst, size_t len, uint64_t off, uint64_t file_size,
@@ -1560,18 +1565,31 @@ static NOINLINE void gpt2_fp_u64(uint64_t *a, uint64_t *b, uint64_t v)
     *b = gpt2_mix64(*b + v + UINT64_C(0x9e3779b97f4a7c15));
 }
 
+/* Begins with whole u64 numbers. */
+static void gpt2_fp_bytes(const unsigned char *data, size_t size, uint64_t *a, uint64_t *b)
+{
+    *a = UINT64_C(14695981039346656037);
+    *b = UINT64_C(0x243f6a8885a308d3);
+    for (size_t i = 0u; i + 8u <= size; i += 8u)
+        gpt2_fp_u64(a, b, load_le64(data + i));
+}
+
+static void gpt2_fp_end(uint64_t a, uint64_t b, uint64_t *fp1, uint64_t *fp2)
+{
+    if (fp1 != NULL)
+        *fp1 = gpt2_mix64(a ^ (b >> 13));
+    if (fp2 != NULL)
+        *fp2 = gpt2_mix64(b ^ (a << 7));
+}
+
 /* Computes a 128-bit content fingerprint over the validated 512-byte header, every superblock CRC,
  * every pyramid tile CRC/key/len, and every WM chunk CRC/popcount already loaded in RAM (Step 27).
  * Computed on demand in gpt2_header_fingerprint() (called once per dataset at server startup) so
  * single-shot CLI opens (render/count/info) on billion-point datasets pay zero open-time hashing cost. */
 static void gpt2_compute_fingerprint(const struct gpt2_file *g, uint64_t *fp1, uint64_t *fp2)
 {
-    uint64_t a = UINT64_C(14695981039346656037);
-    uint64_t b = UINT64_C(0x243f6a8885a308d3);
-    for (size_t i = 0; i < GPT2_HEADER_SIZE; i += 8u) {
-        uint64_t w = load_le64(g->open_hdr + i);
-        gpt2_fp_u64(&a, &b, w);
-    }
+    uint64_t a, b;
+    gpt2_fp_bytes(g->open_hdr, GPT2_HEADER_SIZE, &a, &b);
     gpt2_fp_u64(&a, &b, g->block_count);
     for (uint64_t i = 0u; i < g->block_count; i++) {
         gpt2_fp_u64(&a, &b, g->first_keys[i]);
@@ -1591,10 +1609,14 @@ static void gpt2_compute_fingerprint(const struct gpt2_file *g, uint64_t *fp1, u
     } else {
         gpt2_fp_u64(&a, &b, UINT64_C(0));
     }
-    if (fp1 != NULL)
-        *fp1 = gpt2_mix64(a ^ (b >> 13));
-    if (fp2 != NULL)
-        *fp2 = gpt2_mix64(b ^ (a << 7));
+    gpt2_fp_end(a, b, fp1, fp2);
+}
+
+void gpt2_fingerprint(const unsigned char *data, size_t size, uint64_t *fp1, uint64_t *fp2)
+{
+    uint64_t a, b;
+    gpt2_fp_bytes(data, size, &a, &b);
+    gpt2_fp_end(a, b, fp1, fp2);
 }
 
 #ifdef __linux__

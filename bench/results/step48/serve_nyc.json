@@ -1,0 +1,25 @@
+{
+ "program": "gpstiles 2.3.0-208-gcb2cc4b-dirty",
+ "points": 668475278,
+ "zones": 260,
+ "steps": 41232,
+ "all_of_the_time_in_64_bins": {
+  "p50_ms": 4.335,
+  "p95_ms": 4.753,
+  "max_ms": 5.604,
+  "questions": 100
+ },
+ "windows_in_64_bins": {
+  "p50_ms": 3.096,
+  "p95_ms": 5.029,
+  "max_ms": 5.157,
+  "questions": 100
+ },
+ "one_number_for_each_zone": {
+  "p50_ms": 0.25,
+  "p95_ms": 0.429,
+  "max_ms": 0.617,
+  "questions": 100
+ },
+ "answer_bytes": 90341
+}

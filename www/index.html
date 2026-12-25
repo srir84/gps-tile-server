@@ -90,7 +90,8 @@
   <section id="hotspots-section">
     <div class="section-head">
       <h2 id="hotspots-title">WHERE TO LOOK</h2>
-      <label class="inline-opt" title="Show numbered hotspot rings on the map"><input type="checkbox" id="show-rings" checked> Rings</label>
+      <label class="inline-opt no-zones" title="Show numbered hotspot rings on the map"><input type="checkbox" id="show-rings" checked> Rings</label>
+      <a id="zones-csv" class="tool tool-sm only-zones" title="All zones with the points of the time that is shown">CSV</a>
     </div>
     <div id="hotspots-list" class="hs-list" aria-live="polite"></div>
     <form id="jump-form" class="jump-row" autocomplete="off">
@@ -127,7 +128,8 @@
       <label class="chip"><input type="checkbox" id="light-base"> Light</label>
       <label class="chip" title="Show tile grid &amp; click any tile to inspect its 64-bit Morton Z-order key slice"><input type="checkbox" id="show-borders"> Grid</label>
     </div>
-    <label class="row slider">Heat opacity <input id="heat-opacity" type="range" min="25" max="100" step="5" value="90"><b id="heat-opacity-val">90%</b></label>
+    <div id="zones-row" class="row" hidden>Zones <span class="val"><label class="inline-opt only-zones" title="Colors by points per km² instead of points per zone"><input type="checkbox" id="zones-km2"> per km²</label> <select id="zones" aria-label="Zones"></select></span></div>
+    <label class="row slider">Opacity <input id="heat-opacity" type="range" min="25" max="100" step="5" value="90"><b id="heat-opacity-val">90%</b></label>
     <div id="morton-out" class="note mono" hidden></div>
   </section>
 
@@ -194,6 +196,7 @@
       <li><b>Where to look:</b> click any numbered hotspot ring (auto-discovered from your current view).</li>
       <li><b>What changed:</b> click <b>Compare</b> on the timeline to render exact Blue (drop) / Red (surge) change maps.</li>
       <li><b>Bring out detail:</b> <b>Hide below</b> leaves out thin traffic, <b>Brightest from</b> lifts faint streets, both without a request.</li>
+      <li><b>Count by district:</b> <code>gpstiles zones data.gpt2 districts.gpzone</code>, then choose it under <b>Zones</b>.</li>
       <li><b>Compare two places:</b> draw a box or a polygon, click <b>Pin Area A</b>, then draw Area B for side-by-side density.</li>
       <li><b>Shortcuts:</b> <code>Space</code> play/pause · <code>,</code> <code>.</code> step window · <code>Esc</code> cancel · click the RAM pill for Engine benchmarks.</li>
     </ul>

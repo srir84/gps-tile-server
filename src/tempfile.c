@@ -11,9 +11,9 @@
 #include <time.h>
 #include <unistd.h>
 
-/* The files made last, more than any command has at one time. One that has been renamed or removed since stays in the list:
- * no other file gets such a name. */
-enum { TEMP_MAX = 128 };
+/* The files made last, more than any command has at one time: a manifest's 65 files, and for 64 sets of zones a table of each. One that has been
+ * renamed or removed since stays in the list: no other file gets such a name. */
+enum { TEMP_MAX = 4352 };
 static struct {
     int dir_fd;
     char name[256];

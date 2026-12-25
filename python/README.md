@@ -31,6 +31,16 @@ ds.verify()
 
 Points are read in batches, about 24 MB for a million rows of numbers.
 
+## Points in your own areas
+
+```python
+from gpstiles import zones
+
+zones.write("taxi.gpzone", "taxi_zones.geojson", id="locationid", name="zone")   # GeoJSON as a path or a dict, or a GeoDataFrame
+```
+
+or `python -m gpstiles.zones taxi_zones.geojson taxi.gpzone --id locationid --name zone`. Then `gpstiles zones trips.gpt2 taxi.gpzone` counts the points in each zone at each time step, once. The map, `gpstiles zones trips.gpt2 taxi --csv` and `/zonal` answer from that table for any window of time. Holes, islands, zones on top of each other and across the 180th meridian all work. What isn't clear is refused with the feature's name: another coordinate system, a border that crosses itself, two names for one id.
+
 ## Show it, or serve it
 
 ```python

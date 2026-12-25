@@ -10,8 +10,8 @@ WORKDIR /src
 COPY Makefile ./
 COPY src/ ./src/
 COPY www/ ./www/
-# The pattern matches nothing in commits before step 40, which have no minify.py.
-COPY tools/embed.sh tools/minify.p[y] ./tools/
+# The patterns match nothing in commits before steps 40 and 48, which have no minify.py and no pack.c.
+COPY tools/embed.sh tools/minify.p[y] tools/pack.[c] ./tools/
 COPY bench/evict_check.c /tmp/evict_check.c
 
 ARG EXTRA_CFLAGS=""

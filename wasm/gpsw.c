@@ -27,6 +27,7 @@
 #include "tilefile.h"
 #include "verify.h"
 #include "version.h"
+#include "ztable.h"
 
 #define GPSW_OK 0
 #define GPSW_E_BAD_ARG -1
@@ -44,6 +45,15 @@
 #define GPSW_VTAG_LEN 32u
 #define GPSW_ETAG_SIZE 40u
 
+/* A set of zones: a table for each of the dataset's files with points. */
+struct zone_set {
+    struct zone_set *next; /* in the order of their names */
+    char name[33];
+    struct remote_set *remote; /* they lie on a server */
+    uint32_t files;
+    struct ztable *table[MANIFEST_MAX_SEGMENTS];
+};
+
 struct gpsw_ds {
     struct tilefile tf;
     struct manifest *man;
@@ -55,6 +65,7 @@ struct gpsw_ds {
     int corrupt;
     int mutated;
     struct remote_set *remote; /* the dataset lies on a server */
+    struct zone_set *zones;    /* those that are open */
 };
 
 static unsigned char *g_out_buf = NULL;
@@ -223,13 +234,6 @@ static void compute_tile_etag(const struct gpsw_ds *ds, unsigned fmt, unsigned z
 }
 
 /* ---- Dynamic text builder ---- */
-
-struct text {
-    char *data;
-    size_t length;
-    size_t capacity;
-    int failed;
-};
 
 static void text_add(struct text *t, const char *fmt, ...)
 {
@@ -434,35 +438,6 @@ static int read_exact_handle(int handle, unsigned char *dst, size_t len, uint64_
 
 /* ---- CSV export helpers (byte-identical to src/server.c) ---- */
 
-static int format_utc_sec(int64_t ts, char *out, size_t cap)
-{
-    int64_t days, sod;
-    if (ts >= 0) {
-        days = ts / 86400;
-        sod = ts % 86400;
-    } else {
-        uint64_t mag = (uint64_t)(-(ts + 1)) + 1u;
-        uint64_t udays = (mag - 1u) / 86400u + 1u;
-        days = -(int64_t)udays;
-        uint64_t rem = mag % 86400u;
-        sod = rem == 0u ? 0 : (int64_t)(86400u - rem);
-    }
-    int64_t z = days + 719468;
-    int64_t era = (z >= 0 ? z : z - 146096) / 146097;
-    unsigned doe = (unsigned)(z - era * 146097);
-    unsigned yoe = (doe - doe / 1460u + doe / 36524u - doe / 146096u) / 365u;
-    int64_t y = (int64_t)yoe + era * 400;
-    unsigned doy = doe - (365u * yoe + yoe / 4u - yoe / 100u);
-    unsigned mp = (5u * doy + 2u) / 153u;
-    unsigned d = doy - (153u * mp + 2u) / 5u + 1u;
-    unsigned m = mp < 10u ? mp + 3u : mp - 9u;
-    y += (m <= 2u);
-    unsigned hh = (unsigned)(sod / 3600);
-    unsigned mm = (unsigned)((sod % 3600) / 60);
-    unsigned ss = (unsigned)(sod % 60);
-    return snprintf(out, cap, "%04" PRId64 "-%02u-%02uT%02u:%02u:%02uZ", y, m, d, hh, mm, ss);
-}
-
 static int put_degrees(char *out, size_t size, double v, double low, double high, uint32_t unit,
                        uint32_t (*to_unit)(double))
 {
@@ -551,7 +526,7 @@ static int csv_emit_ts(uint32_t x, uint32_t y, int64_t ts, void *context)
         return 1;
     n += 1 + m;
     row[n++] = ',';
-    int tn = format_utc_sec(ts, row + n, sizeof row - (size_t)n - 1u);
+    int tn = text_utc(ts, row + n, sizeof row - (size_t)n - 1u);
     if (tn <= 0 || (size_t)(n + tn + 1) >= sizeof row)
         return 1;
     n += tn;
@@ -779,11 +754,23 @@ struct gpsw_ds *gpsw_open_manifest(const unsigned char *man_buf, uint32_t man_le
     return open_manifest(man_buf, man_len, handles, sizes, file_count, id);
 }
 
+static void close_zones(struct zone_set *z)
+{
+    for (uint32_t i = 0u; i < z->files; i++)
+        ztable_close(z->table[i]);
+    remote_set_free(z->remote);
+    free(z);
+}
+
 void gpsw_close(struct gpsw_ds *ds)
 {
     pixels_forget(ds);
     if (ds == NULL)
         return;
+    for (struct zone_set *z = ds->zones, *next; z != NULL; z = next) {
+        next = z->next;
+        close_zones(z);
+    }
     if (ds->man != NULL)
         manifest_close(ds->man);
     else
@@ -1016,11 +1003,13 @@ int gpsw_info_json(const struct gpsw_ds *ds)
         text_add(&t, ",\"time\":{\"min\":%" PRId64 ",\"max\":%" PRId64 ",\"step\":%" PRIu32 ",\"bits\":%" PRIu32 "}",
                  tmin, tmax, tstep, tbits);
     }
+    uint64_t by_time = 0u;
     if (ds->man != NULL) {
         uint64_t sbs = 0u, pyrs = 0u;
         for (uint32_t i = 0u; i < ds->man->seg_count; i++) {
             sbs += tilefile_superblocks(&ds->man->segs[i].tf);
             pyrs += tilefile_pyramid_tiles(&ds->man->segs[i].tf);
+            by_time += gpt2_time_order_bytes(ds->man->segs[i].tf.v2);
         }
         text_add(&t,
                  ",\"storage\":{\"bytes\":%" PRIu64 ",\"superblocks\":%" PRIu64 ",\"pyramid_tiles\":%" PRIu64
@@ -1030,12 +1019,14 @@ int gpsw_info_json(const struct gpsw_ds *ds)
         const struct manifest_seg *rollup = manifest_rollup(ds->man, &covered);
         if (rollup != NULL)
             text_add(&t, ",\"rollup_segments\":%" PRIu32 ",\"rollup_bytes\":%" PRIu64, covered, rollup->file_size);
-        text_add(&t, "}");
-    } else if (ds->tf.format == TILEFILE_FORMAT_V2) {
-        text_add(&t, ",\"storage\":{\"bytes\":%" PRIu64 ",\"superblocks\":%" PRIu64 ",\"pyramid_tiles\":%" PRIu64 "}",
+    } else if (is_v2) {
+        text_add(&t, ",\"storage\":{\"bytes\":%" PRIu64 ",\"superblocks\":%" PRIu64 ",\"pyramid_tiles\":%" PRIu64,
                  ds->tf.size, tilefile_superblocks(&ds->tf), tilefile_pyramid_tiles(&ds->tf));
+        by_time = gpt2_time_order_bytes(ds->tf.v2);
     }
-    text_add(&t, "}");
+    if (by_time != 0u)
+        text_add(&t, ",\"by_time_bytes\":%" PRIu64, by_time);
+    text_add(&t, is_v2 ? "}}" : "}");
     return commit_text(&t);
 }
 
@@ -1710,4 +1701,147 @@ int gpsw_explain_json(void)
              ex.chunk_reads, ex.cache_hits, ex.bytes_crc, ex.ranks, ex.intervals, ex.edges, ex.wm_extracts, cs.used_bytes, cs.capacity_bytes,
              cs.hits, cs.misses);
     return commit_text(&t);
+}
+
+/* ---- Zones (step 48). These functions return 0, or the HTTP status of the answer that gpsw_last_error() is. ---- */
+
+/* How many tables a set of zones has: 0 if the dataset can't have any. */
+uint32_t gpsw_zone_files(const struct gpsw_ds *ds)
+{
+    return ds == NULL ? 0u : ds->man != NULL ? ds->man->seg_count : ds->tf.format == TILEFILE_FORMAT_V2;
+}
+
+static struct zones_file file_of(const struct gpsw_ds *ds, uint32_t i)
+{
+    const struct manifest_seg *s = ds->man != NULL ? &ds->man->segs[i] : NULL;
+    return s != NULL ? (struct zones_file){s->filename, s->fp1, s->fp2, &s->tf} : (struct zones_file){ds->id, ds->fp1, ds->fp2, &ds->tf};
+}
+
+/* Which of the dataset's files this table was made from, from 0 on. -1: none of them, or it isn't a table. */
+int gpsw_zone_file(const struct gpsw_ds *ds, int handle, uint64_t size)
+{
+    start(NULL);
+    struct ztable *t = NULL;
+    if (ztable_open(handle, size, 0, &t) != ZTABLE_OK)
+        return -1;
+    int found = -1;
+    for (uint32_t i = 0u; i < gpsw_zone_files(ds) && found < 0; i++) {
+        const struct zones_file file = file_of(ds, i);
+        found = ztable_unfit(t, &file, t) == NULL ? (int)i : -1;
+    }
+    ztable_close(t);
+    return found;
+}
+
+/* What is wrong with the i-th table of the set, or NULL. */
+static const char *unfit(const struct gpsw_ds *ds, const struct zone_set *z, uint32_t i)
+{
+    const struct ztable *t = z->table[i], *first = z->table[0] != NULL ? z->table[0] : t;
+    for (uint32_t k = 0u; z->remote != NULL && k < ds->remote->zone_sets; k++) {
+        const struct remote_zones said = remote_zones_of(ds->remote, k);
+        if (strcmp(said.name, z->name) == 0 && (said.fp1 != t->zones.fp1 || said.fp2 != t->zones.fp2 || said.count != t->zones.zones || said.bytes != t->zones_bytes))
+            return "was made from other zones than the data's sidecar says: tools/site.py makes that again";
+    }
+    const struct zones_file file = file_of(ds, i);
+    return ztable_unfit(t, &file, first);
+}
+
+/* Opens a set of zones, in place of an older one of this name. handles, sizes: a table for each file, in the files' order. sizes NULL: they lie on
+ * a server. Then the set can be asked at once, and is to be opened again after each run in which something was missing. After an error
+ * gpsw_out_u64(0) says which table it is about. */
+int gpsw_zone_open(struct gpsw_ds *ds, const char *name, const int *handles, const uint64_t *sizes)
+{
+    start(ds);
+    const uint32_t files = gpsw_zone_files(ds);
+    if (files == 0u || files > MANIFEST_MAX_SEGMENTS || !valid_id(name)) {
+        set_err("this dataset can't have zones");
+        return 404;
+    }
+    struct zone_set *z = calloc(1, sizeof *z);
+    const char *why = "out of memory";
+    int status = 500;
+    if (z == NULL)
+        goto failed;
+    snprintf(z->name, sizeof z->name, "%s", name);
+    if (sizes == NULL && (z->remote = remote_set_plain(handles, files)) == NULL)
+        goto failed;
+    uint32_t absent = 0u;
+    for (uint32_t i = 0u; i < files; i++) {
+        const enum ztable_status opened = ztable_open(handles[i], sizes != NULL ? sizes[i] : 0u, i == 0u, &z->table[i]);
+        z->files = i + 1u;
+        g_out_u64[0] = i;
+        if (opened == ZTABLE_IO_ERROR && remote_missing != 0u) {
+            absent++; /* it will come together with the starts of the others */
+            continue;
+        }
+        why = opened == ZTABLE_OK          ? unfit(ds, z, i)
+              : opened == ZTABLE_NOT_ONE   ? "isn't a table that this program can read"
+              : opened == ZTABLE_NO_MEMORY ? "out of memory"
+                                           : "can't be read";
+        status = opened == ZTABLE_OK || opened == ZTABLE_NOT_ONE ? 404 : 500;
+        if (why != NULL)
+            goto failed;
+    }
+    why = "isn't here yet";
+    if (absent != 0u)
+        goto failed;
+    struct zone_set **at = &ds->zones;
+    while (*at != NULL && strcmp((*at)->name, name) < 0)
+        at = &(*at)->next;
+    z->next = *at;
+    if (*at != NULL && strcmp((*at)->name, name) == 0) {
+        z->next = (*at)->next;
+        close_zones(*at);
+    }
+    *at = z;
+    return 0;
+failed:
+    set_err("%s", why);
+    if (z != NULL)
+        close_zones(z);
+    return status;
+}
+
+/* All sets of zones: on a server those that the sidecar names, open or not. */
+int gpsw_zone_sets(const struct gpsw_ds *ds)
+{
+    start(ds);
+    static const char one[] = "%s{\"name\":\"%s\",\"zv\":\"%016" PRIx64 "%016" PRIx64 "\",\"count\":%" PRIu32 ",\"bytes\":%" PRIu32 "}";
+    struct text t = {0};
+    const char *comma = "";
+    text_add(&t, "{\"id\":\"%s\",\"zones\":[", ds->id);
+    for (uint32_t i = 0u; ds->remote != NULL && i < ds->remote->zone_sets; i++, comma = ",") {
+        const struct remote_zones z = remote_zones_of(ds->remote, i);
+        text_add(&t, one, comma, z.name, z.fp1, z.fp2, z.count, z.bytes);
+    }
+    for (const struct zone_set *z = ds->remote == NULL ? ds->zones : NULL; z != NULL; z = z->next, comma = ",") {
+        const struct ztable *first = z->table[0];
+        text_add(&t, one, comma, z->name, first->zones.fp1, first->zones.fp2, first->zones.zones, first->zones_bytes);
+    }
+    text_add(&t, "]}\n");
+    return commit_text(&t) == GPSW_OK ? 0 : 500;
+}
+
+/* What a set of zones says. zone: only the one with this id, or NULL. every: see struct zonal_ask. format: 0 JSON, 1 CSV, 2 the .gpzone. */
+int gpsw_zonal(struct gpsw_ds *ds, const char *name, const char *zone, int has_time, int64_t t0, int64_t t1, uint64_t every, int format)
+{
+    start(ds);
+    const struct zone_set *z = ds->zones;
+    while (z != NULL && strcmp(z->name, name) != 0)
+        z = z->next;
+    if (z == NULL) {
+        set_err("no such zones");
+        return 404;
+    }
+    struct text t = {0};
+    const struct zonal_ask ask = {has_time, t0, t1, every, zone, format == 1};
+    const enum zonal_status said = format == 2 ? ztable_zones(z->table[0], &t)
+                                               : zonal_answer((const struct ztable *const *)z->table, z->files, ds->id, name, &ask, &t);
+    int status = 200;
+    const char *why = zonal_reason(said, &status);
+    if (said == ZONAL_OK)
+        return commit_text(&t) == GPSW_OK ? 0 : 500;
+    free(t.data);
+    set_err("%s", why);
+    return status;
 }

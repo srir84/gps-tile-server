@@ -203,6 +203,7 @@ ok "a failed first install leaves nothing installed"
 # 2. A good release goes live.
 deploy test-good-1 build/gpstiles || fail "the good release didn't deploy: $(tail -3 "$work/deploy.out")"
 [ "$(current)" = releases/test-good-1 ] || fail "current isn't the good release"
+launchctl print "$DOMAIN/$GPSTILES_LABEL" | grep -q 'spawn type = interactive' || fail "the service has to wait for all other programs: launchd doesn't take it for an interactive one"
 ok "good release live on 127.0.0.1:$GPSTILES_PORT: $(grep 'smoke test green' "$work/deploy.out" | sed 's/^deploy: //')"
 
 # 3. A release name is never reused (it may be the one running).

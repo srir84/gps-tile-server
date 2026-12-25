@@ -31,3 +31,8 @@ _gpsw_poly
 _gpsw_hotspots
 _gpsw_export_csv
 _gpsw_explain_json
+_gpsw_zone_files
+_gpsw_zone_file
+_gpsw_zone_open
+_gpsw_zone_sets
+_gpsw_zonal

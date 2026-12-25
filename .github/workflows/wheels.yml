@@ -19,6 +19,8 @@ on:
       - 'LICENSE'
       - 'tools/release*.sh'
       - 'tools/embed.sh'
+      - 'tools/minify.py'
+      - 'tools/pack.c'
       - 'tools/install-lib.sh'
       - 'tools/gpstiles.pc.in'
       - 'tools/README-*.md'

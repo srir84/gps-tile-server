@@ -96,7 +96,7 @@ max_delta = int(sys.argv[5]) if sys.argv[5] != "" else None
 min_arm64_gap = int(sys.argv[6]) if sys.argv[6] != "" else None
 label = sys.argv[7] or cand_in.name
 summary_path = pathlib.Path(sys.argv[8]) if sys.argv[8] else None
-ROOM_PLAN = {"macOS": 18432, "AArch64": 18432, "X86-64": 18432}
+ROOM_PLAN = {"macOS": 12288, "AArch64": 12288, "X86-64": 12288}
 min_gap = sys.argv[9] or None  # a number of bytes, or "plan"
 
 
@@ -161,9 +161,9 @@ def inspect_elf(bin_path: pathlib.Path, size_bytes: int, ceiling: int):
     spare = []
     for cur, nxt in zip(loads, loads[1:]):
         gap = nxt["off"] - (cur["off"] + cur["filesz"])
-        # tools/release.sh pads the read-only-after-start data in memory: it starts right after the code in the file, and what
-        # follows it (if the C library's start-up files bring any .data) right after it.
-        in_memory = relro is not None and relro[0] in (cur["off"], nxt["off"]) and relro[4] > relro[3] and gap < 64
+        # tools/release.sh pads in memory: in the file each part starts right after the one before it, wherever that is in a page.
+        # An ordinary file does so by chance at most with its read-only-after-start data, which then isn't padded in memory.
+        in_memory = gap < 128 and nxt["off"] % page != 0 and (relro is None or relro[0] != nxt["off"] or relro[4] > relro[3])
         if not in_memory:
             spare.append(gap % page)
     info["packed"] = not spare
@@ -171,16 +171,18 @@ def inspect_elf(bin_path: pathlib.Path, size_bytes: int, ceiling: int):
     sections = subprocess.check_output(["readelf", "-SW", str(bin_path)], text=True, env=c_env)
     shift = sum(max(0, int(ln.split()[-1]) - 1) for ln in sections.splitlines() if re.match(r"\s*\[ *\d+\]", ln))
     info["ceiling_gap"] = room(ceiling - size_bytes - shift, spare, page)
-    if "AArch64" in machine:
-        # The rules the kernel loads by, for every page size arm64 Linux uses.
-        for page in (4096, 16384, 65536):
-            ends = 0
-            for seg in loads:
-                if (seg["off"] - seg["vaddr"]) % page or seg["vaddr"] // page * page < ends:
-                    info["unloadable"] = f"LOAD at {hex(seg['vaddr'])} can't be mapped with {page // 1024} KiB pages"
-                ends = (seg["vaddr"] + seg["memsz"] + page - 1) // page * page
-        if relro is None or (relro[1] + relro[4]) % 65536:
-            info["unprotected"] = "the read-only-after-start data doesn't end on a 64 KiB page: some kernels would leave it writable"
+    # The rules the kernel loads by, for every page size that Linux uses on this processor.
+    pages = (4096, 16384, 65536) if "AArch64" in machine else (page,)
+    for page in pages:
+        ends = 0
+        for seg in loads:
+            if (seg["off"] - seg["vaddr"]) % page or seg["vaddr"] // page * page < ends:
+                info["unloadable"] = f"LOAD at {hex(seg['vaddr'])} can't be mapped with {page // 1024} KiB pages"
+            ends = (seg["vaddr"] + seg["memsz"] + page - 1) // page * page
+    if relro is None:
+        info["unprotected"] = "the data that is read-only after start isn't protected: there is no GNU_RELRO"
+    elif (relro[1] + relro[4]) % pages[-1]:
+        info["unprotected"] = f"the read-only-after-start data doesn't end on a {pages[-1] // 1024} KiB page: some kernels would leave it writable"
     return info
 
 
@@ -283,10 +285,10 @@ elif elf:
     gap = elf["ceiling_gap"]
     loads = f"{len(elf['loads'])} LOAD segments"
     gap_str = f"{loads}, no padding in the file" if elf["packed"] else f"{loads} on {elf['min_align'] // 1024} KiB pages"
+    errors += [elf[k] for k in ("unloadable", "unprotected") if k in elf]
     if "AArch64" in elf["machine"]:
         if elf["min_align"] < 65536:
             errors.append(f"AArch64 ELF LOAD alignment {hex(elf['min_align'])} < 0x10000")
-        errors += [elf[k] for k in ("unloadable", "unprotected") if k in elf]
         if min_arm64_gap is not None and gap < min_arm64_gap:
             errors.append(f"AArch64 room of {gap:,} B < required {min_arm64_gap:,} B")
 elif macho:

@@ -15,7 +15,6 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
-#include <zlib.h>
 
 #include "area.h"
 #include "build.h"
@@ -29,10 +28,13 @@
 #include "tempfile.h"
 #include "threadctx.h"
 #include "tilefile.h"
+#include "unpack.h"
 #include "verify.h"
 #include "version.h"
 #include "www.h"
 #include "sys.h"
+#include "zones.h"
+#include "ztable.h"
 
 #ifndef GPSTILES_VERSION
 #define GPSTILES_VERSION "2.3.1-dev"
@@ -51,21 +53,14 @@ static void printable_copy(char *out, size_t size, const char *in)
 }
 
 /* What `gpstiles help COMMAND` prints; NULL: no such command, or no memory. The texts are in src/help.txt, each after a line
- * "@ COMMAND", and lie compressed in the program (tools/embed.sh). */
+ * "@ COMMAND". */
 static char *help_for(const char *command)
 {
     static char *text; /* stays: what this returns lies in it */
-    uLongf size = (uLongf)www_help.size;
-    if (text == NULL) {
-        text = sys_calloc(size + 2u, 1u);
-        if (text == NULL)
-            return NULL;
-        text[0] = '\n';
-        if (www_help.zsize == 0u)
-            memcpy(text + 1, www_help.data, www_help.size);
-        else if (uncompress((unsigned char *)text + 1, &size, www_help.data, (uLong)www_help.zsize) != Z_OK)
-            text[1] = '\0';
-    }
+    if (text == NULL)
+        text = unpack(www_packed, www_packed_size, www_help_size);
+    if (text == NULL)
+        return NULL;
     const size_t length = strlen(command);
     for (char *at = text; (at = strstr(at, "\n@ ")) != NULL; at++) {
         if (strncmp(at + 3, command, length) == 0 && at[3u + length] == '\n') {
@@ -1329,36 +1324,43 @@ done:
     return status;
 }
 
+/* Why a .gpt can't be used. */
+static const char *open_reason(enum tilefile_status status)
+{
+    switch (status) {
+    case TILEFILE_OK:
+        break;
+    case TILEFILE_OPEN_ERROR:
+        return strerror(errno);
+    case TILEFILE_NOT_REGULAR:
+        return "not a regular file";
+    case TILEFILE_NOT_GPT:
+        return "not a .gpt file (it doesn't start with the GPSTILE or GPSTILE2 label)";
+    case TILEFILE_UNFINISHED:
+        return "an unfinished .gpt (its build was stopped before the end): build it again";
+    case TILEFILE_BAD_VERSION:
+        return "a .gpt version this gpstiles can't read (it reads v1 .gpt and v2 .gpt2)";
+    case TILEFILE_BAD_HEADER:
+        return "broken .gpt: invalid header size, flags or reserved bytes";
+    case TILEFILE_CUT_SHORT:
+        return "broken .gpt: cut short inside the header";
+    case TILEFILE_SIZE_MISMATCH:
+        return "broken .gpt: the file size doesn't match the header's point count or layout";
+    case TILEFILE_BAD_STATS:
+        return "broken .gpt: impossible header stats (bounds, view box or densest pixels)";
+    case TILEFILE_CORRUPT:
+        return "broken .gpt: checksum mismatch or corrupt structure";
+    case TILEFILE_NO_MEMORY:
+        return "out of memory";
+    }
+    return "can't be read";
+}
+
 /* Opens a .gpt for `command`. Returns 0, or 1 after printing why the file can't be used. */
 static int open_gpt(const char *command, const char *path, struct tilefile *tf)
 {
-    switch (tilefile_open(path, tf)) {
-    case TILEFILE_OK:
-        return 0;
-    case TILEFILE_OPEN_ERROR:
-        return file_error(command, path, strerror(errno));
-    case TILEFILE_NOT_REGULAR:
-        return file_error(command, path, "not a regular file");
-    case TILEFILE_NOT_GPT:
-        return file_error(command, path, "not a .gpt file (it doesn't start with the GPSTILE or GPSTILE2 label)");
-    case TILEFILE_UNFINISHED:
-        return file_error(command, path, "an unfinished .gpt (its build was stopped before the end): build it again");
-    case TILEFILE_BAD_VERSION:
-        return file_error(command, path, "a .gpt version this gpstiles can't read (it reads v1 .gpt and v2 .gpt2)");
-    case TILEFILE_BAD_HEADER:
-        return file_error(command, path, "broken .gpt: invalid header size, flags or reserved bytes");
-    case TILEFILE_CUT_SHORT:
-        return file_error(command, path, "broken .gpt: cut short inside the header");
-    case TILEFILE_SIZE_MISMATCH:
-        return file_error(command, path, "broken .gpt: the file size doesn't match the header's point count or layout");
-    case TILEFILE_BAD_STATS:
-        return file_error(command, path, "broken .gpt: impossible header stats (bounds, view box or densest pixels)");
-    case TILEFILE_CORRUPT:
-        return file_error(command, path, "broken .gpt: checksum mismatch or corrupt structure");
-    case TILEFILE_NO_MEMORY:
-        return file_error(command, path, "out of memory");
-    }
-    return file_error(command, path, "can't be read");
+    const enum tilefile_status status = tilefile_open(path, tf);
+    return status == TILEFILE_OK ? 0 : file_error(command, path, open_reason(status));
 }
 
 /* The argument to blame in a usage error: the first one that looks like an option (a mistyped one,
@@ -1476,6 +1478,53 @@ static const char *verify_word(enum verify_status st)
     }
 }
 
+/* gpstiles verify FILE.gpt2.SET.gpzt: counts the points in the zones once more, and compares. */
+static int verify_table(const char *path)
+{
+    char *data = sys_strdup(path), err[256] = "a table of zones has a name like FILE.gpt2.SET.gpzt, and lies beside FILE.gpt2";
+    if (data == NULL)
+        return file_error("verify", path, "out of memory");
+    data[strlen(path) - 5u] = '\0'; /* without .gpzt */
+    char *dot = strrchr(data, '.');
+    struct tilefile tf;
+    int status = 1;
+    if (dot == NULL || !server_valid_id(dot + 1)) {
+        file_error("verify", path, err);
+    } else if (*dot = '\0', open_gpt("verify", data, &tf) == 0) {
+        struct zones_file file = {.tf = &tf};
+        struct zones_set *set = NULL;
+        struct zones *z = NULL;
+        struct zones_result r;
+        struct text shapes = {0};
+        int dir_fd = -1, http;
+        (void)tilefile_header_fingerprint(&tf, &file.fp1, &file.fp2);
+        if (manifest_open_folder(data, &dir_fd, &file.name, err, sizeof err) == 0 &&
+            (set = zones_open_set(dir_fd, dot + 1, 1, &file, 1u, &http, err, sizeof err)) != NULL) {
+            const enum zonal_status read = ztable_zones(set->table[0], &shapes);
+            const char *why = zonal_reason(read, NULL);
+            if (read != ZONAL_OK || (z = zones_read((const unsigned char *)shapes.data, shapes.length, ZONES_OR_MORE, &why)) == NULL)
+                snprintf(err, sizeof err, "%s", why);
+            else
+                status = zones_count(z, &file, 1024 * MIB | ZONES_OR_MORE, NULL, set->table[0]->fd, &r, err, sizeof err) != 0;
+        }
+        if (status == 0)
+            printf("ok format=zones zones=%" PRIu32 " points=%" PRIu64 " in_any_zone=%" PRIu64 " in_several_zones=%" PRIu64 " bytes=%" PRIu64
+                   " fp=%016" PRIx64 "%016" PRIx64 " zv=%016" PRIx64 "%016" PRIx64 " checksums=verified\n",
+                   set->table[0]->zones.zones, r.points, r.in_any, r.in_several, r.bytes, file.fp1, file.fp2, set->table[0]->zones.fp1,
+                   set->table[0]->zones.fp2);
+        else
+            file_error("verify", path, err);
+        zones_free(z);
+        zones_close_set(set);
+        free(shapes.data);
+        if (dir_fd >= 0)
+            close(dir_fd);
+        tilefile_close(&tf);
+    }
+    free(data);
+    return status;
+}
+
 /* gpstiles verify FILE: full streaming integrity check (DESIGN §12.9, step 29/38). */
 static int cmd_verify(int argc, char **argv)
 {
@@ -1484,6 +1533,8 @@ static int cmd_verify(int argc, char **argv)
     }
     if (argv[1][0] == '-' || argc > 2)
         return bad_argument("verify", "argument", first_option(argc, argv, 2), NULL);
+    if (strlen(argv[1]) > 5u && strcmp(argv[1] + strlen(argv[1]) - 5u, ".gpzt") == 0)
+        return verify_table(argv[1]);
     if (is_gpsm_path(argv[1])) {
         struct manifest_verify_result mr;
         enum verify_status mst = manifest_verify_path(argv[1], &mr);
@@ -1748,7 +1799,162 @@ static int cmd_count(int argc, char **argv)
     return 0;
 }
 
-/* gpstiles render FILE.gpt Z X Y ... -o OUT.png: draws one tile to a PNG file. */
+/* Reads all of a zones file. NULL after printing why not. */
+static unsigned char *read_zones_file(const char *path, size_t *size)
+{
+    FILE *f = fopen(path, "rb");
+    struct stat st;
+    /* one more than there may be: then it is too large; and of a file whose size is known no more than that, as it counts for --mem */
+    const size_t room = f != NULL && fstat(fileno(f), &st) == 0 && S_ISREG(st.st_mode) && st.st_size < (off_t)ZONES_MOST_BYTES ? (size_t)st.st_size + 1u
+                                                                                                                            : ZONES_MOST_BYTES + 1u;
+    unsigned char *data = f == NULL ? NULL : sys_malloc(room);
+    *size = data == NULL ? 0u : sys_fread(data, 1u, room, f);
+    if (data == NULL || sys_ferror(f)) {
+        file_error("zones", path, strerror(errno));
+        free(data);
+        data = NULL;
+    }
+    if (f != NULL)
+        sys_fclose(f);
+    return data;
+}
+
+/* gpstiles zones FILE.gpt2|.gpsm ZONES.gpzone [--mem SIZE]: counts the points in each zone at each time, into tables beside the data.
+ * gpstiles zones FILE.gpt2|.gpsm ZONES [--t0 SEC --t1 SEC] [--every SEC] [--zone ID] [--csv]: answers from them. */
+static int cmd_zones(int argc, char **argv)
+{
+    uint64_t mem = 1024 * MIB;
+    const char *args[2], *text[2] = {NULL, NULL};
+    struct zonal_ask ask = {0};
+    int n = 0, has_mem = 0;
+    for (int i = 1; i < argc; i++) {
+        const char *option = argv[i], *value = i + 1 < argc ? argv[i + 1] : NULL;
+        if (option[0] != '-') {
+            if (n == 2)
+                return bad_argument("zones", "argument", option, NULL);
+            args[n++] = option;
+            continue;
+        }
+        if (strcmp(option, "--csv") == 0) {
+            ask.csv = 1;
+            continue;
+        }
+        const int t = strcmp(option, "--t0") == 0 ? 0 : strcmp(option, "--t1") == 0 ? 1 : -1;
+        if (value == NULL || (t < 0 && strcmp(option, "--mem") != 0 && strcmp(option, "--every") != 0 && strcmp(option, "--zone") != 0))
+            return bad_argument("zones", "argument", option, NULL);
+        i++;
+        if (t >= 0 && parse_i64_cli(value, t == 0 ? &ask.t0 : &ask.t1) != 0)
+            return bad_argument("zones", option, value, "want a whole signed integer (Unix seconds)");
+        if (t >= 0)
+            text[t] = value;
+        else if (strcmp(option, "--zone") == 0)
+            ask.zone = value;
+        else if (strcmp(option, "--every") == 0 && parse_u64_pos(value, UINT64_MAX, &ask.every) != 0)
+            return bad_argument("zones", option, value, "want a whole number of seconds");
+        else if (strcmp(option, "--mem") == 0 && (has_mem = 1) != 0 && parse_mem(value, &mem) != 0)
+            return bad_argument("zones", option, value, "want a size from 1M to 64G, like 512M or 1G");
+    }
+    if (n < 2)
+        return missing("zones", "arguments");
+    ask.has_time = text[0] != NULL;
+    if ((text[0] == NULL) != (text[1] == NULL) || ask.t0 > ask.t1)
+        return bad_argument("zones", "--t0", text[0] != NULL ? text[0] : "", "want --t0 and --t1, and --t0 not after --t1");
+
+    /* SET is the name of ZONES.gpzone without its folder and ending. */
+    const char *path = args[0], *slash = strrchr(args[1], '/'), *base = slash != NULL ? slash + 1 : args[1], *dot = strrchr(base, '.');
+    const int make = dot != NULL && strcmp(dot, ".gpzone") == 0;
+    const size_t length = make ? (size_t)(dot - base) : strlen(base);
+    char set[ZONES_MOST_SET + 1u] = "", err[256] = "";
+    if (length <= ZONES_MOST_SET)
+        memcpy(set, base, length);
+    if (!server_valid_id(set))
+        return bad_argument("zones", "zones", args[1], "want ZONES.gpzone to count, or ZONES to ask, with a name of 1 to 32 of a-z 0-9 - _");
+    if (make && (ask.has_time || ask.every != 0u || ask.zone != NULL || ask.csv))
+        return bad_argument("zones", "zones", args[1], "to count, only --mem can be given");
+    if (!make && has_mem)
+        return bad_argument("zones", "--mem", set, "only for counting, with ZONES.gpzone");
+
+    struct tilefile tf = {0};
+    struct manifest *m = NULL;
+    struct zones_file files[MANIFEST_MAX_SEGMENTS];
+    struct zones *zones = NULL;
+    struct zones_set *tables = NULL;
+    struct text out = {0};
+    unsigned char *data = NULL;
+    size_t count = 1u, size = 0u;
+    int status = 1, dir_fd = -1, lock = -1;
+    const int is_manifest = is_gpsm_path(path);
+    if (make) { /* before anything else is opened: a wrong file of zones is found at once */
+        const char *why = NULL;
+        data = read_zones_file(args[1], &size);
+        zones = data != NULL ? zones_read(data, size, mem, &why) : NULL;
+        if (zones == NULL) {
+            if (data != NULL)
+                file_error("zones", args[1], why);
+            free(data);
+            return 1;
+        }
+    }
+    /* The folder's lock before a manifest or its segment is opened: or gc takes a segment away that is just being counted, or its new table. */
+    int here = manifest_open_folder(path, &dir_fd, &base, err, sizeof err) == 0;
+    if (here && make && (is_manifest || manifest_is_segment(base)))
+        here = (lock = manifest_lock_folder(dir_fd, err, sizeof err)) >= 0;
+    if (here && is_manifest) {
+        count = manifest_open_at(dir_fd, base, MANIFEST_UNASKED, &m, err, sizeof err) == 0 ? manifest_zones_files(m, files) : 0u;
+    } else if (here) {
+        const enum tilefile_status opened = tilefile_open(path, &tf);
+        files[0] = (struct zones_file){.name = base, .tf = &tf};
+        if (opened != TILEFILE_OK)
+            snprintf(err, sizeof err, "%s", open_reason(opened));
+        else
+            (void)tilefile_header_fingerprint(&tf, &files[0].fp1, &files[0].fp2); /* a .gpt has none, and no tables */
+        count = opened == TILEFILE_OK;
+    }
+    if (!here || count == 0u) {
+        file_error("zones", path, err);
+    } else if (make) {
+        struct zones_result sum;
+        struct text made = {0};
+        sigset_t before;
+        temp_handle_signals();
+        const size_t done = zones_make(zones, set, dir_fd, files, count, mem, &made, &sum, err, sizeof err);
+        status = done < count ? file_error("zones", files[done].name, err) : 0;
+        temp_hold_signals(&before);
+        if (status == 0 && zones_place(dir_fd, &made, err, sizeof err) != 0)
+            status = file_error("zones", path, err);
+        zones_end(dir_fd, &made, status == 0);
+        pthread_sigmask(SIG_SETMASK, &before, NULL);
+        if (status == 0)
+            printf("tables=%zu points=%" PRIu64 " in_any_zone=%" PRIu64 " in_several_zones=%" PRIu64 " bytes=%" PRIu64 "\n", count, sum.points,
+                   sum.in_any, sum.in_several, sum.bytes);
+    } else if ((tables = zones_open_set(dir_fd, set, 1, files, count, &status, err, sizeof err)) == NULL) {
+        status = 1;
+        file_error("zones", path, err);
+    } else {
+        char id[ZONES_MOST_SET + 1u];
+        snprintf(id, sizeof id, "%.*s", (int)strcspn(base, "."), base);
+        if (!text_is_plain(id, strlen(id)))
+            snprintf(id, sizeof id, "?");
+        const enum zonal_status answer = zonal_answer((const struct ztable *const *)tables->table, count, id, set, &ask, &out);
+        status = answer != ZONAL_OK ? file_error("zones", path, zonal_reason(answer, NULL)) : 0;
+        if (status == 0)
+            (void)sys_fwrite(out.data, 1u, out.length, stdout); /* the end of main() looks whether it went out */
+    }
+    free(out.data);
+    zones_close_set(tables);
+    zones_free(zones);
+    free(data);
+    if (is_manifest)
+        manifest_close(m);
+    else
+        tilefile_close(&tf);
+    if (lock >= 0)
+        close(lock);
+    if (dir_fd >= 0)
+        close(dir_fd);
+    return status;
+}
+
 static int cmd_render(int argc, char **argv)
 {
     const char *out_path = NULL;
@@ -2167,6 +2373,7 @@ static int cmd_merge(int argc, char **argv)
         if (strcmp(option, "--mem") == 0) {
             if (parse_mem(value, &opts.mem_bytes) != 0)
                 return bad_argument("merge", "--mem", value, "want a size from 1M to 64G, like 512M or 1G");
+            opts.mem_given = 1;
         } else if (strcmp(option, "--tmp") == 0) {
             if (value[0] == '\0')
                 return bad_argument("merge", "--tmp", value, "want a folder");
@@ -2272,24 +2479,6 @@ static const char *basemap_problem(char *url)
     return ok ? NULL : want;
 }
 
-/* 1 if `s` is 1 to 200 bytes of UTF-8 without control characters. */
-static int valid_credit(const char *s)
-{
-    const unsigned char *p = (const unsigned char *)s;
-    while (*p != '\0') {
-        unsigned c = *p++, next = *p, need = c >= 0xf0u ? 3u : c >= 0xe0u ? 2u : c >= 0xc2u ? 1u : 0u;
-        /* C0 controls and DEL, stray or overlong bytes, C1 controls, surrogates, beyond U+10FFFF */
-        if (c < 0x20u || c == 0x7fu || (c >= 0x80u && need == 0u) || c > 0xf4u ||
-            ((c == 0xc2u || c == 0xe0u) && next < 0xa0u) || (c == 0xedu && next >= 0xa0u) ||
-            (c == 0xf0u && next < 0x90u) || (c == 0xf4u && next >= 0x90u))
-            return 0;
-        for (; need > 0u; need--, p++)
-            if ((*p & 0xc0u) != 0x80u)
-                return 0;
-    }
-    return p != (const unsigned char *)s && p - (const unsigned char *)s <= 200;
-}
-
 static int valid_cors_origin(const char *s)
 {
     size_t len = strlen(s);
@@ -2387,7 +2576,7 @@ static int cmd_serve(int argc, char **argv)
     if (why != NULL)
         return serve_error("--basemap", basemap, why);
     /* A URL starts with h; the only other value is none. */
-    if (credit != NULL && (basemap == NULL || *basemap == 'n' || !valid_credit(credit)))
+    if (credit != NULL && (basemap == NULL || *basemap == 'n' || *credit == '\0' || strlen(credit) > 200u || !text_is_plain(credit, strlen(credit))))
         return serve_error("--basemap-credit", credit, "want 1-200 bytes of UTF-8, no controls, and --basemap URL");
     int count = argc - i;
     if (count == 0) {
@@ -2466,6 +2655,7 @@ static int cmd_serve(int argc, char **argv)
     for (int d = 0; d < count; d++) {
         if (datasets[d].manifest_path != NULL)
             continue;
+        datasets[d].path = argv[i + d];
         if (open_gpt("serve", argv[i + d], &datasets[d].file) != 0) {
             for (int e = 0; e < d; e++) {
                 if (datasets[e].manifest_path == NULL)
@@ -2834,7 +3024,7 @@ static int run(int argc, char **argv)
     } commands[] = {
         {"demo", cmd_demo}, {"where", cmd_where}, {"import", cmd_import}, {"build", cmd_build},
         {"manifest", cmd_manifest}, {"merge", cmd_merge}, {"info", cmd_info}, {"verify", cmd_verify},
-        {"count", cmd_count}, {"render", cmd_render}, {"bench", cmd_bench}, {"serve", cmd_serve},
+        {"count", cmd_count}, {"zones", cmd_zones}, {"render", cmd_render}, {"bench", cmd_bench}, {"serve", cmd_serve},
     };
     if (strcmp(argv[1], "help") == 0 || is_help_flag(argv[1])) {
         const char *help = strcmp(argv[1], "help") == 0 && argc == 3 ? help_for(argv[2]) : NULL;

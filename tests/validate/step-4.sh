@@ -77,10 +77,12 @@ fi
 rm -f "$ROOT/build/validate/step-4.png" # an old picture must never pass for a new one
 "$chrome" --headless=new --disable-gpu --hide-scrollbars --no-first-run --no-default-browser-check \
     --user-data-dir="$out/chrome" --window-size=1600,1700 --virtual-time-budget=10000 \
-    --screenshot="$ROOT/build/validate/step-4.png" "file://$out/compare.html" > /dev/null 2>&1 ||
-    fail "headless Chrome failed"
+    --screenshot="$ROOT/build/validate/step-4.png" "file://$out/compare.html" > /dev/null 2>&1
+said=$? # on a full machine Chrome 159 gives up while it ends, and reports a failure although the picture is there: so the picture counts
 rm -rf "$out/chrome"
-[ -s "$ROOT/build/validate/step-4.png" ] || fail "headless Chrome saved no screenshot"
+[ -s "$ROOT/build/validate/step-4.png" ] || fail "headless Chrome saved no screenshot (exit code $said)"
+[ "$(tail -c 8 "$ROOT/build/validate/step-4.png" | od -An -tx1 | tr -d ' \n')" = 49454e44ae426082 ] ||
+    fail "the end of the screenshot is missing (exit code $said)"
 count=$(echo $tiles | wc -w | tr -d ' ')
 if [ "$loaded" = "$count" ]; then
     ok "screenshot for a person to check: build/validate/step-4.png (all $count OpenStreetMap tiles downloaded and checked)"

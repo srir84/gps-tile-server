@@ -40,7 +40,9 @@
 #include "render.h"
 #include "sys.h"
 #include "threadctx.h"
+#include "unpack.h"
 #include "version.h"
+#include "zones.h"
 
 #ifndef GPSTILES_VERSION
 #define GPSTILES_VERSION "2.3.1-dev"
@@ -516,8 +518,10 @@ static int hex_digit(char c)
     return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
 }
 
+/* Copies a parameter's value: 1 if it is there, 0 if not, or what is wrong with it. `plus` is what a + stands for: in a text a space, for so programs write
+ * one (URLSearchParams, urllib), and else itself. */
 enum { QUERY_TWICE = -1, QUERY_TOO_LONG = -2, QUERY_BAD_ESCAPE = -3 };
-static int query_value(const char *query, const char *name, char *out, size_t size)
+static int query_text(const char *query, const char *name, char plus, char *out, size_t size)
 {
     int found = 0;
     size_t name_length = strlen(name);
@@ -530,7 +534,7 @@ static int query_value(const char *query, const char *name, char *out, size_t si
         size_t n = 0;
         int too_long = 0;
         for (const char *v = p + name_length + 1; v < p + length; v++) {
-            int c = (unsigned char)*v;
+            int c = *v == '+' ? plus : (unsigned char)*v;
             if (c == '%') {
                 int high = v + 2 < p + length ? hex_digit(v[1]) : -1, low = high >= 0 ? hex_digit(v[2]) : -1;
                 if (low < 0)
@@ -550,6 +554,11 @@ static int query_value(const char *query, const char *name, char *out, size_t si
         out[n] = '\0';
     }
     return found;
+}
+
+static int query_value(const char *query, const char *name, char *out, size_t size)
+{
+    return query_text(query, name, '+', out, size);
 }
 
 static int known_parameters(const char *query, const char *const *allowed)
@@ -884,6 +893,37 @@ static struct route hotspots_route(const struct dataset *d, const char *query)
     return r;
 }
 
+static struct route zonal_route(const struct dataset *d, const char *query)
+{
+    static const char *const names[] = {"zones", "t0", "t1", "every", "zone", "format", "snapshot", "zv", NULL};
+    static const char *const formats[] = {[ZONAL_JSON] = "json", [ZONAL_CSV] = "csv", [ZONAL_SHAPES] = "gpzone"};
+    struct route r = {.kind = ROUTE_ZONAL, .dataset = d};
+    char text[24] = "json";
+    const char *why = NULL;
+    if (!known_parameters(query, names))
+        return error_route(ROUTE_BAD_REQUEST, "unknown parameter: zonal takes zones, t0, t1, every, zone, format, snapshot, zv");
+    const int found = query_value(query, "zones", r.zones, sizeof r.zones);
+    if (found < 0 || (found == 0 ? *query != '\0' : !server_valid_id(r.zones)))
+        return error_route(ROUTE_BAD_REQUEST, "zones must be one set's name, 1 to 32 of a-z 0-9 - _");
+    if (query_text(query, "zone", ' ', r.zone, sizeof r.zone) < 0)
+        return error_route(ROUTE_BAD_REQUEST, "zone must be one zone's id, at most 64 bytes");
+    if (query_value(query, "zv", r.zv, sizeof r.zv) < 0)
+        return error_route(ROUTE_BAD_REQUEST, "zv must be the zones' version from zonal");
+    if (query_value(query, "format", text, sizeof text) < 0)
+        text[0] = '\0';
+    while (strcmp(formats[r.format], text) != 0) {
+        if (r.format == ZONAL_SHAPES)
+            return error_route(ROUTE_BAD_REQUEST, "format must be json, csv or gpzone");
+        r.format++;
+    }
+    const int every = query_value(query, "every", text, sizeof text);
+    if (every < 0 || (every > 0 && parse_u64_pos(text, &r.every) != 0))
+        return error_route(ROUTE_BAD_REQUEST, "every must be a whole number of seconds");
+    if (parse_time_query(query, d, &r.has_time, &r.t0, &r.t1, &why) != 0 || parse_snapshot(query, &r, &why) != 0)
+        return error_route(ROUTE_BAD_REQUEST, why);
+    return r;
+}
+
 static struct route box_route(enum route_kind kind, const struct dataset *d, const char *query, char *poly_text)
 {
     static const char *const count_names[] = {"bbox", "poly", "t0", "t1", "snapshot", NULL};
@@ -955,6 +995,7 @@ NOINLINE struct route server_route(const char *method, const char *target, const
         size_t rest = (size_t)(end - id_end);
         enum route_kind kind = rest == 0                                                 ? ROUTE_DATASET
                                : rest == 6 && memcmp(id_end, "/count", 6) == 0           ? ROUTE_COUNT
+                               : rest == 6 && memcmp(id_end, "/zonal", 6) == 0           ? ROUTE_ZONAL
                                : rest == 9 && memcmp(id_end, "/hotspots", 9) == 0        ? ROUTE_HOTSPOTS
                                : rest == 10 && memcmp(id_end, "/histogram", 10) == 0     ? ROUTE_HISTOGRAM
                                : rest == 11 && memcmp(id_end, "/export.csv", 11) == 0    ? ROUTE_EXPORT
@@ -976,6 +1017,8 @@ NOINLINE struct route server_route(const char *method, const char *target, const
             return histogram_route(d, query, poly_text);
         if (kind == ROUTE_HOTSPOTS)
             return hotspots_route(d, query);
+        if (kind == ROUTE_ZONAL)
+            return zonal_route(d, query);
         return box_route(kind, d, query, poly_text);
     }
     if (length > sizeof tiles - 1 && memcmp(target, tiles, sizeof tiles - 1) == 0) {
@@ -1283,12 +1326,6 @@ static size_t format_error_response(char *out, size_t cap, int status, const cha
 
 /* ---- JSON builder ---- */
 
-struct text {
-    char *data;
-    size_t length, capacity;
-    int failed;
-};
-
 static void add(struct text *t, const char *format, ...)
 {
     for (int attempt = 0; attempt < 2 && !t->failed; attempt++) {
@@ -1534,36 +1571,6 @@ struct csv {
     char data[65536];
 };
 
-/* Formats signed Unix seconds into ISO-8601 UTC YYYY-MM-DDTHH:MM:SSZ (pre-1970 & INT64_MIN safe, Hinnant). */
-static int format_utc_sec(int64_t ts, char *out, size_t cap)
-{
-    int64_t days, sod;
-    if (ts >= 0) {
-        days = ts / 86400;
-        sod = ts % 86400;
-    } else {
-        uint64_t mag = (uint64_t)(-(ts + 1)) + 1u;
-        uint64_t udays = (mag - 1u) / 86400u + 1u;
-        days = -(int64_t)udays;
-        uint64_t rem = mag % 86400u;
-        sod = rem == 0u ? 0 : (int64_t)(86400u - rem);
-    }
-    int64_t z = days + 719468;
-    int64_t era = (z >= 0 ? z : z - 146096) / 146097;
-    unsigned doe = (unsigned)(z - era * 146097);
-    unsigned yoe = (doe - doe / 1460u + doe / 36524u - doe / 146096u) / 365u;
-    int64_t y = (int64_t)yoe + era * 400;
-    unsigned doy = doe - (365u * yoe + yoe / 4u - yoe / 100u);
-    unsigned mp = (5u * doy + 2u) / 153u;
-    unsigned d = doy - (153u * mp + 2u) / 5u + 1u;
-    unsigned m = mp < 10u ? mp + 3u : mp - 9u;
-    y += (m <= 2u);
-    unsigned hh = (unsigned)(sod / 3600);
-    unsigned mm = (unsigned)((sod % 3600) / 60);
-    unsigned ss = (unsigned)(sod % 60);
-    return snprintf(out, cap, "%04" PRId64 "-%02u-%02uT%02u:%02u:%02uZ", y, m, d, hh, mm, ss);
-}
-
 static int flush_csv(struct csv *c)
 {
     char size[24];
@@ -1621,7 +1628,7 @@ static int add_row_ts(uint32_t x, uint32_t y, int64_t ts, void *context)
     n += 1 + put_degrees(row + n + 1, room - (size_t)n - 1, geo_lat(y + 0.5), b->south, b->north, y, geo_world_y);
     row[n] = ',';
     size_t tcap = room - (size_t)n - 2u;
-    int tn = format_utc_sec(ts, row + n + 1, tcap);
+    int tn = text_utc(ts, row + n + 1, tcap);
     if (tn <= 0 || (size_t)tn >= tcap)
         return 1;
     n += 1 + tn;
@@ -1672,6 +1679,8 @@ static const char *route_kind_name(enum route_kind k)
         return "histogram";
     case ROUTE_HOTSPOTS:
         return "hotspots";
+    case ROUTE_ZONAL:
+        return "zonal";
     case ROUTE_EXPORT:
         return "export";
     case ROUTE_METRICS:
@@ -2746,6 +2755,7 @@ enum metric_route {
     MROUTE_COUNT,
     MROUTE_HISTOGRAM,
     MROUTE_HOTSPOTS,
+    MROUTE_ZONAL,
     MROUTE_EXPORT,
     MROUTE_METRICS,
     MROUTE_HEALTHZ,
@@ -2785,7 +2795,7 @@ enum metric_bypass {
 
 static const char *const MROUTE_NAMES[MROUTE_N] = {
     "file",     "datasets", "dataset", "tilejson", "tile",    "counts_tile", "count",
-    "histogram", "hotspots", "export",  "metrics",  "healthz", "options",     "error"
+    "histogram", "hotspots", "zonal", "export",  "metrics",  "healthz", "options",     "error"
 };
 
 static const char *const MCODE_NAMES[MCODE_N] = {
@@ -2825,8 +2835,8 @@ struct server_metrics {
 struct ds_state {
     int is_v2;
     int is_manifest;
-    int dir_fd; /* pinned directory fd for .gpsm openat/fstatat (-1 if non-reloadable) */
-    char manifest_base[256];
+    int dir_fd; /* of the folder that the .gpsm or .gpt2 was opened in (-1: it wasn't opened by its name) */
+    const char *manifest_base; /* its name there */
     struct dsview *view; /* reactor-owned active manifest view (NULL for single-file datasets) */
     int reload_inflight;
     int reload_again;
@@ -2959,7 +2969,7 @@ struct conn_queue {
 struct reload_req {
     size_t ds_idx;
     int dir_fd;
-    char base[256];
+    const char *base;
     char ds_id[SERVER_MAX_ID + 1];
 };
 
@@ -3005,9 +3015,8 @@ struct server_ctx {
     size_t allow_host_count;
     uint64_t render_fp1;
     uint64_t render_fp2;
-    char (*www_etags)[SERVER_ETAG_SIZE];
-    const unsigned char **www_bodies;
-    unsigned char **www_owned;
+    char *www[2]; /* the page alone, and all of its files, unpacked once somebody has asked for them; under www_lock */
+    pthread_mutex_t www_lock;
     char *datasets_json;
     size_t datasets_json_len;
     char datasets_etag[SERVER_ETAG_SIZE];
@@ -3270,18 +3279,14 @@ static void answer_headers(const struct server_ctx *s, const struct conn *c, dou
         out[0] = '\0';
 }
 
-static void set_resp_json_st_cc(struct conn *c, struct server_ctx *s, struct text *t, const char *hdrs, size_t hlen,
-                                const char *st_hdr, const char *cc)
+static void set_resp_text(struct conn *c, struct server_ctx *s, struct text *t, const char *hdrs, size_t hlen, const char *st_hdr, const char *type,
+                          const char *cc)
 {
     if (t->failed) {
         free(t->data);
         set_resp_error(c, s, 500, "out of memory");
         return;
     }
-    if (st_hdr == NULL)
-        st_hdr = "";
-    if (cc == NULL)
-        cc = "private, no-cache";
     char etag[SERVER_ETAG_SIZE];
     server_etag_compute(t->data, t->length, 0, 0, etag);
     memcpy(c->req_etag, etag, sizeof etag);
@@ -3295,18 +3300,18 @@ static void set_resp_json_st_cc(struct conn *c, struct server_ctx *s, struct tex
     int en = snprintf(extra, sizeof extra, "ETag: %s\r\nCache-Control: %s\r\n%s", etag, cc, st_hdr);
     if (en <= 0 || (size_t)en >= sizeof extra)
         snprintf(extra, sizeof extra, "ETag: %s\r\nCache-Control: %s\r\n", etag, cc);
-    set_resp_200(c, s, "application/json", extra, (const unsigned char *)t->data, (unsigned char *)t->data, t->length);
+    set_resp_200(c, s, type, extra, (const unsigned char *)t->data, (unsigned char *)t->data, t->length);
 }
 
 static void set_resp_json_st(struct conn *c, struct server_ctx *s, struct text *t, const char *hdrs, size_t hlen,
                              const char *st_hdr)
 {
-    set_resp_json_st_cc(c, s, t, hdrs, hlen, st_hdr, "private, no-cache");
+    set_resp_text(c, s, t, hdrs, hlen, st_hdr, "application/json", "private, no-cache");
 }
 
-static int route_is_box_query(enum route_kind k)
+static int route_is_count(enum route_kind k)
 {
-    return k == ROUTE_COUNT || k == ROUTE_HISTOGRAM || k == ROUTE_HOTSPOTS;
+    return k == ROUTE_COUNT || k == ROUTE_HISTOGRAM || k == ROUTE_HOTSPOTS || k == ROUTE_ZONAL;
 }
 
 static const char *tile_cache_control(const struct server_ctx *s, const struct conn *c)
@@ -3485,6 +3490,83 @@ static int run_poly_api(struct conn *c, struct server_ctx *s, const struct route
     return 0;
 }
 
+static void zones_version(const struct zones_set *z, char out[SERVER_VTAG_LEN + 1])
+{
+    snprintf(out, SERVER_VTAG_LEN + 1u, "%016" PRIx64 "%016" PRIx64, z->table[0]->zones.fp1, z->table[0]->zones.fp2);
+}
+
+/* The points in each zone of ?zones=, or those zones' shapes, or without it a list of what there is. A table is opened for each request, so a new
+ * one is there as soon as gpstiles zones has written it. */
+static void answer_zonal(struct server_ctx *s, struct conn *c, const char *hdrs, size_t hlen, const struct timespec *start)
+{
+    static const char *const types[] = {[ZONAL_JSON] = "application/json", [ZONAL_CSV] = "text/csv; charset=utf-8",
+                                        [ZONAL_SHAPES] = "application/octet-stream"};
+    const struct route *r = &c->route;
+    const struct ds_state *ds = &s->ds[c->ds_idx];
+    const struct manifest *man = c->view != NULL ? c->view->man : NULL;
+    struct zones_file files[MANIFEST_MAX_SEGMENTS];
+    size_t n = 1u;
+    if (man != NULL)
+        n = manifest_zones_files(man, files);
+    else /* (of a manifest these numbers belong to the reactor, which may be changing them) */
+        files[0] = (struct zones_file){ds->manifest_base, ds->fp1, ds->fp2, &r->dataset->file};
+    struct text t = {NULL, 0, 0, 0}, sets = {NULL, 0, 0, 0};
+    char why[320] = "this dataset can't have zones", zv[SERVER_VTAG_LEN + 1];
+    int status = 404;
+    if (r->zones[0] == '\0') {
+        const char *comma = "";
+        add(&t, "{\"id\":\"%s\",\"zones\":[", r->dataset->id);
+        if (ds->is_v2 && ds->dir_fd >= 0 && zones_sets(ds->dir_fd, files[0].name, &sets) != 0) {
+            status = 500;
+            snprintf(why, sizeof why, "the dataset's folder can't be read");
+        }
+        for (size_t i = 0u; status == 404 && i < sets.length; i += ZONES_MOST_SET + 1u) {
+            const char *set = sets.data + i;
+            struct zones_set *z = zones_open_set(ds->dir_fd, set, 0, files, n, &status, why, sizeof why);
+            if (z == NULL)
+                continue; /* 404: the set isn't complete */
+            status = 404;
+            zones_version(z, zv);
+            add(&t, "%s{\"name\":\"%s\",\"zv\":\"%s\",\"count\":%" PRIu32 ",\"bytes\":%" PRIu32 "}", comma, set, zv, z->table[0]->zones.zones,
+                z->table[0]->zones_bytes);
+            comma = ",";
+            zones_close_set(z);
+        }
+        free(sets.data);
+        if (status != 404) {
+            free(t.data);
+            set_resp_error(c, s, status, why);
+            return;
+        }
+        add(&t, "]}\n");
+    } else {
+        struct zones_set *z = !ds->is_v2 || ds->dir_fd < 0 ? NULL : zones_open_set(ds->dir_fd, r->zones, 1, files, n, &status, why, sizeof why);
+        if (z == NULL) {
+            set_resp_error(c, s, status, why);
+            return;
+        }
+        zones_version(z, zv);
+        const int moved = r->zv[0] != '\0' && strcmp(r->zv, zv) != 0;
+        c->v_match = r->has_snapshot && r->zv[0] != '\0'; /* both versions are the ones asked for: this answer stays right for ever */
+        const struct zonal_ask ask = {r->has_time, r->t0, r->t1, r->every, r->zone[0] != '\0' ? r->zone : NULL, r->format == ZONAL_CSV};
+        const enum zonal_status said =
+            moved                         ? ZONAL_OK
+            : r->format == ZONAL_SHAPES ? ztable_zones(z->table[0], &t)
+                                          : zonal_answer((const struct ztable *const *)z->table, n, r->dataset->id, r->zones, &ask, &t);
+        zones_close_set(z);
+        if (moved || said != ZONAL_OK) {
+            free(t.data);
+            const char *reason = zonal_reason(said, &status);
+            snprintf(why, sizeof why, "the zones' version is now %s", zv);
+            set_resp_error(c, s, moved ? 409 : status, moved ? why : reason);
+            return;
+        }
+    }
+    char st_hdr[ANSWER_HEADERS];
+    answer_headers(s, c, elapsed_ms_since(start), 0, st_hdr);
+    set_resp_text(c, s, &t, hdrs, hlen, st_hdr, types[r->format], tile_cache_control(s, c));
+}
+
 /* The message for a ?snapshot= that isn't the version of the view this request holds, or NULL. */
 static const char *snapshot_moved(const struct server_ctx *s, const struct conn *c, char msg[80])
 {
@@ -3495,6 +3577,23 @@ static const char *snapshot_moved(const struct server_ctx *s, const struct conn 
         return NULL;
     snprintf(msg, 80, "the dataset's version is now %s", now);
     return msg;
+}
+
+/* The page's files, unpacked (www.h) up to the end of this one; NULL: no memory. The first one who asks for a script waits for all of them, about 0.1 s.
+ * The page itself lies in front: a health check, or a deploy that only looks whether the server answers, waits for a tenth of that. */
+static const char *www_text(struct server_ctx *s, const struct www_file *file)
+{
+    /* tools/deploy.sh finds this in a program that has a page. `volatile` keeps it there in one piece. */
+    static const char *const volatile script = "src=\"/app.js\"";
+    char **www = &s->www[file != www_files];
+    pthread_mutex_lock(&s->www_lock);
+    if (*www == NULL && (*www = unpack(www_packed, www_packed_size, file != www_files ? www_size : file->at + file->size)) != NULL && strstr(*www, script) == NULL) {
+        free(*www);
+        *www = NULL;
+    }
+    const char *text = *www;
+    pthread_mutex_unlock(&s->www_lock);
+    return text;
 }
 
 /* Executes one non-export request purely in memory on an API worker thread. Never touches c->fd. */
@@ -3522,7 +3621,7 @@ static void run_api_request(struct server_ctx *s, struct conn *c)
     const struct manifest *man = view != NULL ? view->man : NULL;
 
     if (r->dataset != NULL && c->ds_idx < s->count) {
-        int is_data_route = r->kind == ROUTE_TILE || route_is_box_query(r->kind);
+        int is_data_route = r->kind == ROUTE_TILE || route_is_count(r->kind);
         if (view != NULL) {
             dsview_drain_purge(view);
             if (is_data_route && verify_pending_hdr(NULL, man, &view->hdr_need_gen, &view->hdr_ok_gen) != 0) {
@@ -3569,14 +3668,15 @@ static void run_api_request(struct server_ctx *s, struct conn *c)
     }
     switch (r->kind) {
     case ROUTE_FILE: {
-        size_t idx = (size_t)(r->file - www_files);
-        const char *etag = s->www_etags[idx];
+        const char *etag = r->file->etag, *text = NULL;
         if (headers_match_etag(hdrs, hlen, etag)) {
             set_resp_304(c, s, etag, "private, no-cache", s->www_csp);
+        } else if ((text = www_text(s, r->file)) == NULL) {
+            set_resp_error(c, s, 500, "out of memory");
         } else {
             char extra[sizeof s->www_csp + 128u];
             snprintf(extra, sizeof extra, "ETag: %s\r\nCache-Control: private, no-cache\r\n%s", etag, s->www_csp);
-            set_resp_200(c, s, r->file->type, extra, s->www_bodies[idx], NULL, r->file->size);
+            set_resp_200(c, s, r->file->type, extra, (const unsigned char *)text + r->file->at, NULL, r->file->size);
         }
         break;
     }
@@ -3889,9 +3989,12 @@ static void run_api_request(struct server_ctx *s, struct conn *c)
                 h->delta, h->west, h->south, h->east, h->north);
         }
         add(&t, "]}\n");
-        set_resp_json_st_cc(c, s, &t, hdrs, hlen, st_hdr, tile_cache_control(s, c));
+        set_resp_text(c, s, &t, hdrs, hlen, st_hdr, "application/json", tile_cache_control(s, c));
         break;
     }
+    case ROUTE_ZONAL:
+        answer_zonal(s, c, hdrs, hlen, &w_t0);
+        break;
     case ROUTE_BAD_REQUEST:
         set_resp_error(c, s, 400, r->message);
         break;
@@ -4168,6 +4271,8 @@ static enum metric_route metric_route_of_route(const struct route *r)
         return MROUTE_HISTOGRAM;
     case ROUTE_HOTSPOTS:
         return MROUTE_HOTSPOTS;
+    case ROUTE_ZONAL:
+        return MROUTE_ZONAL;
     case ROUTE_EXPORT:
         return MROUTE_EXPORT;
     case ROUTE_METRICS:
@@ -4361,7 +4466,7 @@ static void reactor_try_queue_reload(struct server_ctx *s, size_t ds_idx)
     memset(&req, 0, sizeof req);
     req.ds_idx = ds_idx;
     req.dir_fd = ds->dir_fd;
-    memcpy(req.base, ds->manifest_base, sizeof req.base);
+    req.base = ds->manifest_base;
     memcpy(req.ds_id, s->datasets[ds_idx].id, sizeof req.ds_id);
     if (reload_queue_push_req(&s->reload_q, &req) == 0) {
         s->reload_reserved_fds += fd_need;
@@ -4472,7 +4577,7 @@ static int socket_has_error(int fd)
 
 static int api_wait_add(struct server_api_queue *wl, struct conn *c)
 {
-    return server_apiq_push(wl, c, route_is_box_query(c->route.kind));
+    return server_apiq_push(wl, c, route_is_count(c->route.kind));
 }
 
 static void api_wait_remove(struct server_api_queue *wl, struct conn *c)
@@ -5055,7 +5160,7 @@ static NOINLINE void reactor_enqueue_api(struct server_ctx *s, struct conn *c, s
                                                 size_t *running_api, size_t *running_counts,
                                                 struct server_api_queue *api_wait)
 {
-    int is_count = route_is_box_query(c->route.kind);
+    int is_count = route_is_count(c->route.kind);
     int can_run = (*running_api < SERVER_API_WORKERS) && (!is_count || *running_counts < SERVER_MAX_COUNTS);
     if (can_run) {
         c->state = CONN_IN_API;
@@ -5152,7 +5257,7 @@ static void reactor_dispatch_parsed(struct server_ctx *s, struct conn *c, size_t
                 (void)reactor_park_reload(s, c, reload_wait, active_conns);
                 return;
             }
-        } else if (r.kind == ROUTE_TILE || route_is_box_query(r.kind) || r.kind == ROUTE_EXPORT ||
+        } else if (r.kind == ROUTE_TILE || route_is_count(r.kind) || r.kind == ROUTE_EXPORT ||
                    r.kind == ROUTE_TILEJSON) {
             reactor_check_dataset_stat(s, ds_idx);
         }
@@ -5184,8 +5289,7 @@ static void reactor_dispatch_parsed(struct server_ctx *s, struct conn *c, size_t
         const char *etag = NULL;
         const char *extra = "";
         if (r.kind == ROUTE_FILE) {
-            size_t fi = (size_t)(r.file - www_files);
-            etag = s->www_etags[fi];
+            etag = r.file->etag;
             extra = s->www_csp;
         } else if (r.kind == ROUTE_DATASETS) {
             etag = s->datasets_etag;
@@ -5421,9 +5525,9 @@ static void reactor_promote_api_waiters(struct server_ctx *s, size_t *active_con
             continue;
         }
         if (w->route.dataset != NULL && w->ds_idx < s->count &&
-            (w->route.kind == ROUTE_TILE || route_is_box_query(w->route.kind)))
+            (w->route.kind == ROUTE_TILE || route_is_count(w->route.kind)))
             reactor_check_retained_view(s, w->view, w->ds_idx);
-        int is_count = route_is_box_query(w->route.kind);
+        int is_count = route_is_count(w->route.kind);
         w->was_export = 0;
         w->was_count = is_count;
         w->state = CONN_IN_API;
@@ -5524,60 +5628,11 @@ static int rebuild_datasets_json(struct server_ctx *s)
     return 0;
 }
 
-static int open_manifest_dir_base(const char *path, int *dir_fd_out, char base_out[256], char *err, size_t err_cap)
-{
-    *dir_fd_out = -1;
-    const char *slash = strrchr(path, '/');
-    const char *base = slash != NULL ? slash + 1 : path;
-    size_t blen = strlen(base);
-    if (blen == 0u || blen >= 256u) {
-        snprintf(err, err_cap, "invalid manifest path");
-        return -1;
-    }
-    memcpy(base_out, base, blen + 1u);
-    int dfd = -1;
-    if (slash == NULL) {
-        do {
-            dfd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        } while (dfd < 0 && errno == EINTR);
-    } else if (slash == path) {
-        do {
-            dfd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        } while (dfd < 0 && errno == EINTR);
-    } else {
-        size_t dlen = (size_t)(slash - path);
-        char *dir = malloc(dlen + 1u);
-        if (dir == NULL) {
-            snprintf(err, err_cap, "out of memory");
-            return -1;
-        }
-        memcpy(dir, path, dlen);
-        dir[dlen] = '\0';
-        do {
-            dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        } while (dfd < 0 && errno == EINTR);
-        free(dir);
-    }
-    if (dfd < 0) {
-        snprintf(err, err_cap, "%s", strerror(errno));
-        return -1;
-    }
-    *dir_fd_out = dfd;
-    return 0;
-}
-
 static void server_ctx_free_precomputed(struct server_ctx *s)
 {
-    if (s->www_owned != NULL) {
-        for (size_t i = 0u; i < www_file_count; i++)
-            free(s->www_owned[i]);
-        free(s->www_owned);
-        s->www_owned = NULL;
-    }
-    free((void *)s->www_bodies);
-    s->www_bodies = NULL;
-    free(s->www_etags);
-    s->www_etags = NULL;
+    free(s->www[0]);
+    free(s->www[1]);
+    s->www[0] = s->www[1] = NULL;
     free(s->datasets_json);
     s->datasets_json = NULL;
     for (size_t i = 0u; i < s->count && i < SERVER_MAX_DATASETS; i++) {
@@ -5597,61 +5652,6 @@ static void server_ctx_free_precomputed(struct server_ctx *s)
 int server_run(const char *host, unsigned port, unsigned timeout, const struct dataset *datasets, size_t count)
 {
     return server_run_opts(host, port, timeout, datasets, count, NULL);
-}
-
-static int bytes_contain_lit(const unsigned char *hay, size_t hay_len, const char *needle)
-{
-    size_t nlen = strlen(needle);
-    if (nlen == 0u)
-        return 1;
-    if (hay == NULL || hay_len < nlen)
-        return 0;
-    for (size_t i = 0u; i <= hay_len - nlen; i++) {
-        if (hay[i] == (unsigned char)needle[0] && memcmp(hay + i, needle, nlen) == 0)
-            return 1;
-    }
-    return 0;
-}
-
-/* Read-only volatile pointer (in .data.rel.ro under RELRO) prevents -O2 inline memcmp immediate
- * folding from eliding the literal in .rodata, keeping tools/deploy.sh has_page() true while
- * server_www_prepare_file() enforces that the inflated "/" root page actually contains it. */
-static const char *const volatile www_root_marker = "src=\"/app.js\"";
-
-int server_www_prepare_file(const struct www_file *f, const unsigned char **body_out, unsigned char **owned_out)
-{
-    if (f == NULL || body_out == NULL || owned_out == NULL || (f->size > 0u && f->data == NULL))
-        return -1;
-    *body_out = NULL;
-    *owned_out = NULL;
-
-    const unsigned char *body = NULL;
-    unsigned char *owned = NULL;
-    if (f->zsize > 0u) {
-        if (f->data == NULL)
-            return -1;
-        owned = malloc(f->size > 0u ? f->size : 1u);
-        if (owned == NULL)
-            return -1;
-        uLongf out_len = (uLongf)f->size;
-        if (uncompress(owned, &out_len, f->data, (uLong)f->zsize) != Z_OK || (size_t)out_len != f->size) {
-            free(owned);
-            return -1;
-        }
-        body = owned;
-    } else {
-        body = f->data;
-    }
-
-    /* Self-check the inflated root map page and retain src="/app.js" for tools/deploy.sh has_page(). */
-    if (f->path != NULL && strcmp(f->path, "/") == 0 && !bytes_contain_lit(body, f->size, www_root_marker)) {
-        free(owned);
-        return -1;
-    }
-
-    *body_out = body;
-    *owned_out = owned;
-    return 0;
 }
 
 static void on_pid1_stop(int sig)
@@ -5770,18 +5770,9 @@ int server_run_opts(const char *host, unsigned port, unsigned timeout, const str
              origin, WWW_CSP_B, fo != NULL ? "'self' " : "'none'", fo != NULL ? fo : "");
 
     struct conn *conns = calloc(SERVER_MAX_CONNECTIONS, sizeof *conns);
-    size_t www_n = www_file_count > 0 ? www_file_count : 1u;
-    s.www_etags = calloc(www_n, sizeof *s.www_etags);
-    s.www_bodies = calloc(www_n, sizeof *s.www_bodies);
-    s.www_owned = calloc(www_n, sizeof *s.www_owned);
     s.etag_table = calloc(ETAG_CACHE_SETS, sizeof *s.etag_table);
 
-    int precomp_ok = (s.www_bodies != NULL && s.www_owned != NULL &&
-                      server_render_fingerprint(&s.render_fp1, &s.render_fp2) == 0);
-    for (size_t i = 0; i < www_file_count && precomp_ok; i++) {
-        if (server_www_prepare_file(&www_files[i], &s.www_bodies[i], &s.www_owned[i]) != 0)
-            precomp_ok = 0;
-    }
+    int precomp_ok = pthread_mutex_init(&s.www_lock, NULL) == 0 && server_render_fingerprint(&s.render_fp1, &s.render_fp2) == 0;
     s.base_png_encodes = tilefile_total_png_encodes();
     s.base_chunk_reads = tilefile_total_chunk_reads();
     for (size_t i = 0u; i < SERVER_MAX_DATASETS; i++)
@@ -5800,8 +5791,8 @@ int server_run_opts(const char *host, unsigned port, unsigned timeout, const str
             struct manifest *man = datasets[i].manifest;
             int owns_man = 0;
             if (datasets[i].manifest_path != NULL) {
-                if (open_manifest_dir_base(datasets[i].manifest_path, &ds->dir_fd, ds->manifest_base, man_err,
-                                           sizeof man_err) != 0) {
+                if (manifest_open_folder(datasets[i].manifest_path, &ds->dir_fd, &ds->manifest_base, man_err,
+                                         sizeof man_err) != 0) {
                     man_err_path = datasets[i].manifest_path;
                     precomp_ok = 0;
                     break;
@@ -5828,6 +5819,8 @@ int server_run_opts(const char *host, unsigned port, unsigned timeout, const str
             memcpy(ds->v_tag, ds->view->v_tag, sizeof ds->v_tag);
         } else {
             ds->last_stat = datasets[i].file.open_stat;
+            if (datasets[i].path != NULL) /* for its tables of zones; without the folder it has none */
+                (void)manifest_open_folder(datasets[i].path, &ds->dir_fd, &ds->manifest_base, man_err, sizeof man_err);
             if (tilefile_header_fingerprint(&datasets[i].file, &ds->fp1, &ds->fp2) == 0) {
                 ds->is_v2 = 1;
                 server_dataset_vtag(ds->fp1, ds->fp2, s.render_fp1, s.render_fp2, ds->v_tag);
@@ -5861,7 +5854,7 @@ int server_run_opts(const char *host, unsigned port, unsigned timeout, const str
         server_etag_compute(ds->json, ds->json_len, 0, 0, ds->json_etag);
     }
 
-    if (conns == NULL || s.www_etags == NULL || s.etag_table == NULL || !precomp_ok || pipe(s.wake_pipe) != 0 ||
+    if (conns == NULL || s.etag_table == NULL || !precomp_ok || pipe(s.wake_pipe) != 0 ||
         set_nonblock_cloexec(s.wake_pipe[0]) != 0 || set_nonblock_cloexec(s.wake_pipe[1]) != 0 ||
         queue_init(&s.api_q, SERVER_API_WORKERS) != 0 || queue_init(&s.export_q, SERVER_MAX_EXPORTS) != 0 ||
         queue_init(&s.ret_q, SERVER_MAX_CONNECTIONS) != 0 || log_queue_init(&s.log_q, access_log) != 0 ||
@@ -5886,8 +5879,6 @@ int server_run_opts(const char *host, unsigned port, unsigned timeout, const str
     }
     for (size_t i = 0; i < SERVER_MAX_CONNECTIONS; i++)
         conns[i].fd = -1;
-    for (size_t i = 0; i < www_file_count; i++)
-        server_etag_compute(s.www_bodies[i], www_files[i].size, 0, 0, s.www_etags[i]);
 
     pthread_t api_threads[SERVER_API_WORKERS];
     pthread_t export_threads[SERVER_MAX_EXPORTS];
@@ -6116,7 +6107,7 @@ int server_run_opts(const char *host, unsigned port, unsigned timeout, const str
             }
             /* Fail closed across ALL tile/count/histogram routes once a dataset latches corrupt or mutated,
              * re-stating right before committing polygon responses so in-flight mutations never return 200/422. */
-            if ((ret->route.kind == ROUTE_TILE || route_is_box_query(ret->route.kind)) && ret->route.dataset != NULL &&
+            if ((ret->route.kind == ROUTE_TILE || route_is_count(ret->route.kind)) && ret->route.dataset != NULL &&
                 ret->ds_idx < s.count) {
                 if (ret->route.has_poly && ret->resp_status < 500)
                     reactor_check_retained_view(&s, ret->view, ret->ds_idx);

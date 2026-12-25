@@ -1112,18 +1112,11 @@ static int decode_and_check_line_pc(const struct wm_index *wm, unsigned d, uint6
     if (out->prefix1 > base)
         return -1;
 
-    /* Unused bits at or beyond nb (including all bits of a sentinel line where nb == 0) must be 0. */
-    for (unsigned k = 0; k < 7u; k++) {
-        uint64_t wstart = (uint64_t)k * 64u;
-        if (wstart >= nb) {
-            if (out->w[k] != 0u)
-                return -1;
-        } else if (nb - wstart < 64u) {
-            unsigned valid = (unsigned)(nb - wstart);
-            uint64_t mask = (UINT64_C(1) << valid) - 1u;
-            if ((out->w[k] & ~mask) != 0u)
-                return -1;
-        }
+    /* Bits from nb on aren't used (none in a full line, all in a sentinel line, where nb == 0) and must be 0. */
+    unsigned used = (unsigned)(nb % 64u);
+    for (unsigned k = (unsigned)(nb / 64u); k < 7u; k++, used = 0u) {
+        if (out->w[k] >> used != 0u)
+            return -1;
     }
     uint64_t pc = line_popcount7(out->w);
 
@@ -4494,9 +4487,9 @@ struct wm_extract {
 };
 
 /* Points who[0..n) have the bits `prefix`, with `left` bits to come. Returns 1 if they go on to the next level, as a new run
- * or as part of the last one, and 0 if nothing more is to be found out about them. */
+ * or as part of the last one, and 0 if nothing more is to be found out about them. Runs lie at run[0], run[way], run[2 * way], ... */
 static int extract_child(const struct wm_extract *x, uint32_t prefix, unsigned left, uint64_t pos, const uint32_t *who,
-                         uint32_t n, struct wm_run *run, size_t *runs)
+                         uint32_t n, struct wm_run *run, ptrdiff_t way, size_t *runs)
 {
     const uint32_t first = prefix << left, last = first + ((UINT32_C(1) << left) - 1u);
     if (n == 0u || last < x->lo || first > x->hi)
@@ -4506,18 +4499,20 @@ static int extract_child(const struct wm_extract *x, uint32_t prefix, unsigned l
             x->out[who[i]] = (uint16_t)first;
         return 0;
     }
-    struct wm_run *before = *runs > 0u ? &run[*runs - 1u] : NULL;
-    if (before != NULL && before->prefix == prefix && before->pos + before->n == pos)
-        before->n += n;
-    else
-        run[(*runs)++] = (struct wm_run){.pos = pos, .n = n, .prefix = prefix};
+    run += way * (ptrdiff_t)*runs;
+    if (*runs > 0u && run[-way].prefix == prefix && run[-way].pos + run[-way].n == pos) {
+        run[-way].n += n;
+    } else {
+        *run = (struct wm_run){.pos = pos, .n = n, .prefix = prefix};
+        ++*runs;
+    }
     return 1;
 }
 
-/* Room for `points` numbers and `runs` runs, three times each, and a little more: the next batch may be a little larger. */
+/* Room for `points` numbers and `runs` runs, twice each, and a little more: the next batch may be a little larger. */
 static int ensure_extract_room(struct wm_cursor *c, size_t points, size_t runs)
 {
-    const size_t need = 3u * (points * sizeof(uint32_t) + runs * sizeof(struct wm_run));
+    const size_t need = 2u * (points * sizeof(uint32_t) + runs * sizeof(struct wm_run));
     if (need <= c->room_bytes)
         return 0;
     free(c->room); /* first: with a large batch, two of them are much memory */
@@ -4562,8 +4557,8 @@ int wm_extract_many(struct wm_cursor *c, const struct wm_interval *iv, size_t k,
     const size_t m = (size_t)points, most = k <= m >> (bits - 1u) ? k << (bits - 1u) : m;
     if (ensure_extract_room(c, m, most) != 0)
         return -1;
-    struct wm_run *run = c->room, *next = run + most, *next1 = next + most;
-    uint32_t *who = (uint32_t *)(void *)(next1 + most), *zero = who + m, *one = zero + m;
+    struct wm_run *run = c->room, *next = run + most;
+    uint32_t *who = (uint32_t *)(void *)(next + most), *then = who + m;
     hi = open_end(c, hi); /* or the group with the last bucket and unused ones after it doesn't lie inside */
     const struct wm_extract x = {.lo = lo, .hi = hi, .exact = exact, .out = out};
     const uint16_t outside = lo > 0u || hi >= wm->params.max_bucket ? 0u : (uint16_t)(hi + 1u);
@@ -4581,20 +4576,26 @@ int wm_extract_many(struct wm_cursor *c, const struct wm_interval *iv, size_t k,
 
     const uint64_t noted = remote_noted();
     unsigned lost = bits; /* the first level with a chunk that isn't here yet */
+    size_t turn = n;      /* the points of run[turn], run[turn + 1], ... lie in who[] from its end on, in reverse; those of the others from its front on */
     uint64_t ranks = 0u;
     int rc = 0;
     for (unsigned d = 0u; rc == 0 && d < bits && n > 0u; d++) {
         const unsigned left = bits - 1u - d;
         const uint64_t z = wm->zeros[d];
         const uint32_t *from = who;
+        ptrdiff_t way = 1;
         const struct wm_line *lines = NULL;
         uint64_t chk = UINT64_MAX, before = UINT64_MAX, r1 = 0u; /* r1: 1-bits before position `before` */
-        size_t nz = 0u, no = 0u, zeros = 0u, ones = 0u;          /* points and runs that go on, by their bit */
+        size_t nz = 0u, no = 0u, zeros = 0u, ones = 0u; /* points and runs that go on, by their bit: those with 1 are put at the end of then[] and next[] */
         struct chunk_reader r;
         reader_open(&r, c, d);
         for (size_t i = 0u; i < n; i++) {
             const uint64_t end = run[i].pos + run[i].n;
             const size_t z0 = nz, o0 = no;
+            if (i == turn) {
+                from = who + m - 1u;
+                way = -1;
+            }
             for (uint64_t p = run[i].pos; p < end;) {
                 const uint64_t ln = p / WM_LINE_BITS;
                 unsigned off = (unsigned)(p - ln * WM_LINE_BITS);
@@ -4621,7 +4622,8 @@ int wm_extract_many(struct wm_cursor *c, const struct wm_interval *iv, size_t k,
                     off += in_word;
                     todo -= in_word;
                     for (; in_word > 0u; in_word--, w >>= 1) { /* without a branch: the bits are as good as random */
-                        zero[nz] = one[no] = *from++;
+                        then[nz] = then[m - 1u - no] = *from;
+                        from += way;
                         no += w & 1u;
                         nz += ~w & 1u;
                     }
@@ -4634,9 +4636,9 @@ int wm_extract_many(struct wm_cursor *c, const struct wm_interval *iv, size_t k,
                 goto level_done;
             }
             const uint32_t prefix = run[i].prefix << 1;
-            if (!extract_child(&x, prefix, left, run[i].pos - r1, zero + z0, n0, next, &zeros))
+            if (!extract_child(&x, prefix, left, run[i].pos - r1, then + z0, n0, next, 1, &zeros))
                 nz = z0;
-            if (!extract_child(&x, prefix | 1u, left, z + r1, one + o0, n1, next1, &ones))
+            if (!extract_child(&x, prefix | 1u, left, z + r1, then + m - no, n1, next + most - 1u, -1, &ones))
                 no = o0;
             before = end;
             r1 += n1;
@@ -4644,12 +4646,16 @@ int wm_extract_many(struct wm_cursor *c, const struct wm_interval *iv, size_t k,
 level_done:
         reader_close(&r);
         /* The next level has all left children first, in the order of their parents, and then all right ones. */
-        memcpy(zero + nz, one, no * sizeof *one);
-        memcpy(next + zeros, next1, ones * sizeof *next1);
+        turn = zeros;
         n = zeros + ones;
+        for (size_t i = zeros, j = most - 1u; i < n && i < j; i++, j--) {
+            const struct wm_run last = next[j];
+            next[j] = next[i];
+            next[i] = last;
+        }
         uint32_t *swap_who = who;
-        who = zero;
-        zero = swap_who;
+        who = then;
+        then = swap_who;
         struct wm_run *swap_run = run;
         run = next;
         next = swap_run;
@@ -4661,7 +4667,7 @@ level_done:
             if (lost < d && nz + no < 2u * n) {
                 for (size_t i = 0u, at = 0u; i < n; i++)
                     for (uint32_t j = 0u; j < run[i].n; j++, at++)
-                        out[who[at]] = (uint16_t)((run[i].prefix << left) + ((at * 40503u >> 4) & ((UINT32_C(1) << left) - 1u)));
+                        out[who[at < nz ? at : m - 1u - (at - nz)]] = (uint16_t)((run[i].prefix << left) + ((at * 40503u >> 4) & ((UINT32_C(1) << left) - 1u)));
                 break;
             }
         }

@@ -28,6 +28,8 @@
 #endif
 
 #define FI_MAX_POISON 256u
+#define FI_LARGE 32768u /* bytes */
+#define FI_MAX_LARGE 1024u
 
 struct fi_rule {
     _Atomic uint64_t calls;
@@ -48,6 +50,11 @@ static _Atomic size_t g_most_bytes;
 static _Atomic int g_watch;
 static _Atomic int64_t g_held; /* what was taken since the watch began, less what was given back */
 static _Atomic int64_t g_most_held;
+static pthread_mutex_t g_large_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct {
+    void *ptr;
+    int64_t bytes;
+} g_large[FI_MAX_LARGE]; /* blocks taken since the watch began */
 static int g_fi_dump_counts;
 static void (*g_pread_hook)(uint64_t call_n, void *ctx);
 static void *g_pread_hook_ctx;
@@ -202,27 +209,65 @@ size_t fi_most_bytes(void)
     return atomic_load(&g_most_bytes);
 }
 
-/* The size of a block, as the allocator rounds it. What an allocator itself says of all blocks isn't what the program holds: macOS 15 now and
- * then counts some that were given back. */
-static int64_t size_of(void *ptr)
+/* What the program holds, by its own requests. An allocator's numbers say something else: macOS 15 now and then counts blocks that were given back,
+ * and hands out a freed block of 20 MB whole for one of 12. Small blocks are counted as the allocator rounds them. */
+static size_t find_large(const void *ptr)
 {
-    return atomic_load(&g_watch) != 0 && ptr != NULL ? (int64_t)malloc_usable_size(ptr) : 0;
+    size_t i = 0u;
+    while (i < FI_MAX_LARGE && g_large[i].ptr != ptr)
+        i++;
+    return i;
 }
 
-static void *took(void *ptr)
+static void *took(void *ptr, size_t size)
 {
-    atomic_fetch_add(&g_held, size_of(ptr));
+    if (atomic_load(&g_watch) == 0 || ptr == NULL)
+        return ptr;
+    if (size >= FI_LARGE) {
+        pthread_mutex_lock(&g_large_mu);
+        const size_t i = find_large(NULL);
+        if (i == FI_MAX_LARGE) {
+            fprintf(stderr, "fault_inject: more than %u large blocks at a time\n", FI_MAX_LARGE);
+            abort();
+        }
+        g_large[i].ptr = ptr;
+        g_large[i].bytes = (int64_t)size;
+        pthread_mutex_unlock(&g_large_mu);
+    }
+    const int64_t bytes = (int64_t)(size >= FI_LARGE ? size : malloc_usable_size(ptr)), held = atomic_fetch_add(&g_held, bytes) + bytes;
+    for (int64_t most = atomic_load(&g_most_held); held > most && !atomic_compare_exchange_weak(&g_most_held, &most, held);) {
+    }
     return ptr;
+}
+
+/* `ptr` is given back. Returns what it was counted as. */
+static size_t gave(void *ptr)
+{
+    if (atomic_load(&g_watch) == 0 || ptr == NULL)
+        return 0u;
+    int64_t bytes = (int64_t)malloc_usable_size(ptr);
+    if (bytes >= (int64_t)FI_LARGE) {
+        pthread_mutex_lock(&g_large_mu);
+        const size_t i = find_large(ptr);
+        if (i < FI_MAX_LARGE) {
+            bytes = g_large[i].bytes;
+            g_large[i].ptr = NULL;
+        }
+        pthread_mutex_unlock(&g_large_mu);
+    }
+    atomic_fetch_sub(&g_held, bytes);
+    return (size_t)bytes;
 }
 
 void fi_free(void *ptr)
 {
-    atomic_fetch_sub(&g_held, size_of(ptr));
+    (void)gave(ptr);
     free(ptr);
 }
 
 void fi_watch_memory(void)
 {
+    memset(g_large, 0, sizeof g_large);
     atomic_store(&g_most_held, 0);
     atomic_store(&g_held, 0);
     atomic_store(&g_watch, 1);
@@ -252,10 +297,6 @@ static enum fi_action fi_alloc_step(size_t bytes)
 {
     size_t most = atomic_load(&g_most_bytes);
     while (bytes > most && !atomic_compare_exchange_weak(&g_most_bytes, &most, bytes)) {
-    }
-    const int64_t held = atomic_load(&g_watch) != 0 ? atomic_load(&g_held) + (int64_t)bytes : 0;
-    int64_t most_held = atomic_load(&g_most_held);
-    while (held > most_held && !atomic_compare_exchange_weak(&g_most_held, &most_held, held)) {
     }
     return fi_step(FI_ALLOC);
 }
@@ -291,10 +332,10 @@ static void fi_dump_atexit(void)
     fprintf(stderr,
             "FI_COUNTS alloc=%" PRIu64 " pread=%" PRIu64 " write=%" PRIu64 " fwrite=%" PRIu64 " fflush=%" PRIu64
             " fsync_file=%" PRIu64 " fsync_dir=%" PRIu64 " rename=%" PRIu64 " thread=%" PRIu64 " tmpfile=%" PRIu64
-            " pread_bytes=%" PRIu64 "\n",
+            " pread_bytes=%" PRIu64 " most_held=%zu\n",
             fi_calls(FI_ALLOC), fi_calls(FI_PREAD), fi_calls(FI_WRITE), atomic_load(&g_fwrite_calls),
             atomic_load(&g_fflush_calls), fi_calls(FI_FSYNC_FILE), fi_calls(FI_FSYNC_DIR), fi_calls(FI_RENAME),
-            fi_calls(FI_THREAD), fi_calls(FI_TMPFILE), atomic_load(&g_pread_bytes));
+            fi_calls(FI_THREAD), fi_calls(FI_TMPFILE), atomic_load(&g_pread_bytes), fi_most_held());
 }
 
 static int action_valid_for_class(enum fi_class cls, enum fi_action act)
@@ -340,6 +381,7 @@ __attribute__((constructor)) static void fi_init_from_env(void)
         return;
     if (strcmp(spec, "count") == 0) {
         g_fi_dump_counts = 1;
+        fi_watch_memory();
         atexit(fi_dump_atexit);
         return;
     }
@@ -437,7 +479,7 @@ void *sys_malloc(size_t size)
         errno = ENOMEM;
         return NULL;
     }
-    return took(malloc(size));
+    return took(malloc(size), size);
 }
 
 void *sys_calloc(size_t nmemb, size_t size)
@@ -446,7 +488,7 @@ void *sys_calloc(size_t nmemb, size_t size)
         errno = ENOMEM;
         return NULL;
     }
-    return took(calloc(nmemb, size));
+    return took(calloc(nmemb, size), nmemb * size);
 }
 
 void *sys_realloc(void *ptr, size_t size)
@@ -456,10 +498,16 @@ void *sys_realloc(void *ptr, size_t size)
         errno = ENOMEM;
         return NULL;
     }
-    const int64_t before = size_of(ptr);
+    const size_t before = gave(ptr);
     void *now = realloc(ptr, size);
+    if (now == NULL)
+        (void)took(ptr, before);
+    else if (atomic_load(&g_watch) != 0) /* for a moment there may have been both */
+        atomic_fetch_add(&g_held, (int64_t)before);
     if (now != NULL)
-        atomic_fetch_add(&g_held, size_of(now) - before);
+        (void)took(now, size);
+    if (now != NULL && atomic_load(&g_watch) != 0)
+        atomic_fetch_sub(&g_held, (int64_t)before);
     return now;
 }
 
@@ -469,7 +517,7 @@ char *sys_strdup(const char *s)
         errno = ENOMEM;
         return NULL;
     }
-    return took(strdup(s));
+    return took(strdup(s), strlen(s) + 1u);
 }
 
 int sys_posix_memalign(void **memptr, size_t alignment, size_t size)
@@ -478,7 +526,7 @@ int sys_posix_memalign(void **memptr, size_t alignment, size_t size)
         return ENOMEM; /* POSIX: positive error code, *memptr untouched */
     const int rc = posix_memalign(memptr, alignment, size);
     if (rc == 0)
-        (void)took(*memptr);
+        (void)took(*memptr, size);
     return rc;
 }
 
@@ -712,6 +760,16 @@ int sys_renameat(int olddirfd, const char *oldpath, int newdirfd, const char *ne
     if (act == FI_ACT_KILL_AFTER || act == FI_ACT_TERM_AFTER)
         raise(act == FI_ACT_KILL_AFTER ? SIGKILL : SIGTERM);
     return rc;
+}
+
+int sys_linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath, int flags)
+{
+    const enum fi_action act = fi_step(FI_LINK);
+    if (act != FI_ACT_NONE) {
+        errno = action_errno(act, EIO);
+        return -1;
+    }
+    return linkat(olddirfd, oldpath, newdirfd, newpath, flags);
 }
 
 FILE *sys_fdopen(int fd, const char *mode)

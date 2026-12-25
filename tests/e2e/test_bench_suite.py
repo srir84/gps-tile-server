@@ -6,6 +6,7 @@ import json
 import os
 import pathlib
 import random
+import shutil
 import struct
 import subprocess
 import sys
@@ -485,6 +486,30 @@ def test_strict_schema_validation_malformed_report_and_markdown_formatting():
         bad = json.loads(json.dumps(doc))
         mut_fn(bad)
         _raises(ValueError, cfg.validate_summary_json, bad)
+
+
+def test_an_image_gets_every_file_that_the_program_is_built_from():
+    """catches: a file that the build needs and a Dockerfile doesn't copy (step 48's tools/pack.c: `docker build .` was broken, and only step 23's validator noticed)"""
+    for name in ("Dockerfile", "bench/Dockerfile.gpstiles"):
+        with tempfile.TemporaryDirectory(prefix="gpstiles-image-") as folder:
+            there = pathlib.Path(folder)
+            for line in (ROOT / name).read_text(encoding="utf-8").splitlines():
+                word = line.split()
+                if word[:1] != ["COPY"] or word[1].startswith("--from=") or word[-1].startswith("/"):
+                    continue
+                for pattern in word[1:-1]:
+                    for source in ROOT.glob(pattern.rstrip("/")):
+                        if source.is_dir():
+                            shutil.copytree(source, there / word[-1], dirs_exist_ok=True)
+                        else:
+                            (there / word[-1]).mkdir(exist_ok=True)
+                            shutil.copy(source, there / word[-1])
+            # An image is built from nothing: `make sanitize` gives its own B= and MODE_FLAGS= on to the tests, also as variables.
+            env = {k: v for k, v in os.environ.items() if k not in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL", "B", "MODE_FLAGS")}
+            for goal in (["build/gen/www.c"], ["-n", "build/gpstiles"]):  # the packed page for real, the rest only as a list of commands
+                r = subprocess.run(["make", "GPSTILES_VERSION=1.0.0", *goal], cwd=there, env=env, capture_output=True, text=True, timeout=60)
+                assert r.returncode == 0, f"{name}: {r.stderr[-300:]}"
+            assert "-o build/gpstiles" in r.stdout, f"{name}: {r.stdout[-300:]}"
 
 
 def test_evict_check_c_strict_flags_and_linux_execution():

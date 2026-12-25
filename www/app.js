@@ -2,8 +2,8 @@
 // human dataset cards, auto-discovered Hotspots & map rings, wide bottom Timeline Dock with Peak Finder,
 // exact C diverging Time Diff (Compare A vs B), Area A vs Area B comparison, opacity & cursor tooltip,
 // 60 fps tile scrubbing, and collapsible Engine Inspector (/metrics + /healthz + Prove it).
-// The map is painted here, from the exact number of points of each pixel: hovering, the points on the screen, other colors and the
-// difference of two times need no request.
+// The map is painted here, from the exact number of points of each pixel or each zone: hovering, the points on the screen, other colors
+// and the difference of two times need no request.
 "use strict";
 if (performance && typeof performance.setResourceTimingBufferSize === "function") {
   try { performance.setResourceTimingBufferSize(2000); } catch {}
@@ -128,6 +128,7 @@ function recordServerTiming(st) {
 const map = L.map("map", { zoomControl: false, minZoom: 0, maxZoom: 24 });
 L.control.zoom({ position: "bottomleft" }).addTo(map);
 L.control.scale({ imperial: false, position: "bottomleft" }).addTo(map);
+map.createPane("zones");
 let base = null; // the base map: none until /api/datasets names it
 const ringLayer = L.layerGroup().addTo(map);
 
@@ -149,7 +150,8 @@ function tileQueries(win = timeFilter(), cmp = state.compare, ds = state.current
   };
   return cmp && state.time ? [one(win), one(compareWindowA(cmp))] : [one(win)];
 }
-const tilePath = (ds, key, query) => `/tiles/${ds.id}/${key}.counts${query}`;
+const tilePath = (ds, key, query) => (key === "zones" // see "Zones" below
+  ? `/api/datasets/${ds.id}/zonal?${zones.query}&${query.slice(1).replace("v=", "snapshot=")}` : `/tiles/${ds.id}/${key}.counts${query}`);
 
 // ---- Painting: numbers of points become colors. What the page's address says of it: &palette=NAME&top=PERCENT&least=POINTS ----
 const PALETTES = { // from few points to many, evenly spaced on a log scale; the first one is the server's own (src/render.c)
@@ -158,37 +160,42 @@ const PALETTES = { // from few points to many, evenly spaced on a log scale; the
 };
 const FEWER = [0x1d4ed8, 0x38bdf8, 0xe0f2fe], MORE = [0xb91c1c, 0xf97316, 0xfef08a];
 const paint = { palette: "heat", top: 1, least: 1 };
-// From how many points per pixel on the color is the brightest: the most there are at this zoom. With "Scale", and to compare,
-// the share of that for the length of the window. The slider under the legend lowers it.
-function topFor(z, win, contrastOn, cmp) {
+// Up to and from how many points the color is the darkest and the brightest. For a pixel 1, and the most there are at this zoom. With
+// "Scale", and to compare, the share of that for the length of the window. The slider under the legend lowers the upper one.
+function scaleFor(z, win, contrastOn, cmp) {
   const t = state.time, w = win || { fromIdx: 0, toIdx: t && t.maxBucket };
-  let top = state.current.max_pixel[Math.min(z, 24)] || 1;
+  let most = zonesFilled() ? zones.top : state.current.max_pixel[Math.min(z, 24)] || 1;
   if (t && t.maxBucket && (cmp || (contrastOn && win))) {
     const width = Math.max(w.toIdx - w.fromIdx, cmp ? cmp.aTo - cmp.aFrom : 0) + 1;
-    if (width <= t.maxBucket) top = Math.max(1, Math.round((top * width) / (t.maxBucket + 1)));
+    if (width <= t.maxBucket) most = (most * width) / (t.maxBucket + 1);
   }
-  return Math.round(top ** paint.top);
+  if (zonesFilled()) return [most / zones.span, (most / zones.span) * zones.span ** paint.top];
+  return [1, Math.round(Math.max(1, Math.round(most)) ** paint.top)];
 }
-const committedTop = () => topFor(map.getZoom(), state.committedWin, state.committedContrast, state.committedCompare);
+const topFor = (...of) => scaleFor(...of)[1];
+const committedScale = () => scaleFor(map.getZoom(), state.committedWin, state.committedContrast, state.committedCompare);
+const committedTop = () => committedScale()[1];
+const shareOf = (n, top, low = 1) => (top > low ? Math.min(Math.log(n / low) / Math.log(top / low), 1) : 1); // where between the two a number is
 function updateLegend() {
   if (!state.current) return;
-  const top = committedTop(), diffOn = !!state.committedCompare, least = Math.min(paint.least, top);
-  const from = least < top ? Math.min(Math.log(least) / Math.log(top), 0.9999) : 0.9999; // where on the palette the bar begins
+  const [low, top] = committedScale(), diffOn = !!state.committedCompare, least = Math.min(Math.max(paint.least, low), top);
+  const from = least < top ? Math.min(shareOf(least, top, low), 0.9999) : 0.9999; // where on the palette the bar begins
+  const filled = zonesFilled(), per = filled ? (zones.perKm2 ? "KM²" : "ZONE") : "PIXEL", show = filled ? fmtDensity : format;
   document.body.classList.toggle("compare-map", diffOn);
   $("legend-bar").classList.toggle("diff-bar", diffOn);
   $("palette").disabled = diffOn;
   $("legend-bar").style.background = diffOn ? ""
     : `linear-gradient(90deg, ${PALETTES[paint.palette].map((c, i) => `#${c.toString(16).padStart(6, "0")} ${(100 * (i / 4 - from)) / (1 - from)}%`).join(", ")})`;
-  $("legend-title").textContent = diffOn ? "CHANGE (B − A PER PIXEL)" : "POINTS PER PIXEL";
+  $("legend-title").textContent = diffOn ? `CHANGE (B − A PER ${per})` : `POINTS PER ${per}`;
   $("legend-note").textContent = (paint.least > 1 ? `Hidden: ${diffOn ? "changes under" : "fewer than"} ${format(paint.least)}. ` : "") + (diffOn
     ? `Blue = fewer · transparent = unchanged${paint.least > 1 ? " or hidden" : ""} · Red/Yellow = surge.`
-    : "Log scale · identical across all tiles at this zoom.");
-  $("legend-min").textContent = diffOn ? `-${fmtCompact(top)}` : format(least);
-  $("legend-mid").textContent = diffOn ? "0" : top >= 100 * least ? format(Math.round(Math.sqrt(top * least))) : "";
-  $("legend-max").textContent = diffOn ? `+${fmtCompact(top)}` : format(top);
+    : filled ? "Log scale · the same at every zoom." : "Log scale · identical across all tiles at this zoom.");
+  $("legend-min").textContent = diffOn ? `-${fmtCompact(top)}` : (low < least || !filled ? "" : "≤ ") + show(least);
+  $("legend-mid").textContent = diffOn ? "0" : top >= 100 * least ? show(filled ? Math.sqrt(top * least) : Math.round(Math.sqrt(top * least))) : "";
+  $("legend-max").textContent = diffOn ? `+${fmtCompact(top)}` : show(top);
   for (const [id, n] of [["paint-least", paint.least], ["paint-top", top]]) {
     $(`${id}-val`).textContent = fmtCompact(n);
-    $(id).setAttribute("aria-valuetext", `${format(n)} points`);
+    $(id).setAttribute("aria-valuetext", `${show(n)} points`);
   }
 }
 
@@ -209,8 +216,8 @@ function colorOf(stops, t) { // as in src/render.c; a pixel's bytes are red, gre
   return color;
 }
 function mixColors(top, diff) {
-  const share = (n) => (top > 1 ? Math.min(Math.log(n) / Math.log(top), 1) : 1), shade = (n) => nearest(share(n) * 31);
-  colorFor = (n, less) => (diff ? colorOf(less ? FEWER : MORE, shade(n) / 31) : colorOf(PALETTES[paint.palette], share(n)));
+  const shade = (n) => nearest(shareOf(n, top) * 31);
+  colorFor = (n, less) => (diff ? colorOf(less ? FEWER : MORE, shade(n) / 31) : colorOf(PALETTES[paint.palette], shareOf(n, top)));
   for (let i = 1; i < (gl ? SLOTS : FINE); i++) {
     asBits[0] = ((i + SKIP) << 15) + 16384; // the middle of the numbers with this place
     const n = i < FINE ? i : diff ? top ** ((i - FINE) / 31) : asFloat[0];
@@ -323,17 +330,21 @@ function draw(tiles, top, diff) {
   }
 }
 const heatOn = () => !!heat && map.hasLayer(heat);
+const heatTiles = () => (heatOn() ? heat._tiles : {});
 // The tiles with the numbers that the map shows, also those a little outside of the screen.
-const shownTiles = () => Object.values(heatOn() ? heat._tiles : {}).filter((t) => t.current && t.el.parts && t.el.dataset.q === state.committedQ)
-  .map((t) => t.el);
+const shownTiles = () => Object.values(heatTiles()).filter((t) => t.current && t.el.parts && t.el.dataset.q === state.committedQ).map((t) => t.el);
 let repainting = 0;
 function repaint() { // in other colors
   repainting = repainting || requestAnimationFrame(() => {
     repainting = 0;
     if (!state.current) return;
-    draw(shownTiles(), committedTop(), !!state.committedCompare);
+    paintMap();
     updateLegend();
   });
+}
+function paintMap() {
+  draw(shownTiles(), committedTop(), !!state.committedCompare);
+  if (zones) { zones._redraw(); listZones(); }
 }
 const leastAt = (i) => [1, 2, 3, 5][i % 4] * 10 ** (i >> 2); // 1, 2, 3, 5, 10, 20 ...
 function readPaint() {
@@ -406,6 +417,8 @@ function showVersion(fresh) {
   titleButtons();
   updateStorageMeta(fresh);
   initTime(fresh, curHash);
+  const wanted = wantedZones();
+  if (wanted.name) void findZones(fresh, wanted);
   updateView(true);
   if (box && boxBounds) countBox(boxBounds, true);
   if (state.areaA) refreshAreaA();
@@ -445,9 +458,11 @@ async function fetchNumbers(ds, path, signal, told) {
   const response = await fetchOf(ds, path, signal);
   if (!response.ok) {
     if (told) logRequest(response.status, path, "");
+    if (response.status === 409) await sameVersion(ds, true); // only zones are asked for by version
     throw new Error(`HTTP ${response.status}`);
   }
-  const tile = await unpack(await response.arrayBuffer(), path, signal), { headers } = response;
+  const tile = path.startsWith("/api/") ? numbersOfZones(await response.json()) : await unpack(await response.arrayBuffer(), path, signal);
+  const { headers } = response;
   Object.assign(tile, { path, headers });
   if (told) told(tile, path, performance.now() - asked, wasServedFromBrowserCache(url, asked, seen));
   if (ds.v && !kept.has(path)) {
@@ -579,6 +594,303 @@ const showTileError = (error) =>
   showError(error instanceof TypeError ? "Tile requests fail: is the server running?" : `Tile error: ${error.message}`);
 let heat = null;
 
+// ---- Zones: areas out of a .gpzone file, such as a city's districts, whose points `gpstiles zones` has counted for each step of time. For
+// the timeline's frames they are one more tile, that has a number for each zone instead of each pixel. Under the heat map only their
+// borders are drawn. ----
+let zones = null, zoneSets = [], zonesAsked = 0; // the set that is shown, those there are, and how often one was asked for
+let zonesComing = null; // what openZones() is to open, until it has
+const wantedZones = () => zonesComing || (zones ? zones.wanted() : {});
+const zonesFilled = () => !!zones && !heatOn();
+const numbersOfZones = ({ points, counts }) => ({ points: points[0], counts: Float64Array.from(counts, (zone) => zone.points[0]) });
+function readZones(file) { // docs/FORMAT.md §8: names, then corners in units of a 2^32nd of the world, each as the way from the one before
+  const bytes = new Uint8Array(file), text = new TextDecoder();
+  let at = 64, x = 0, y = 0;
+  const next = () => {
+    let n = 0, scale = 1, byte;
+    do { byte = bytes[at++]; n += (byte % 128) * scale; scale *= 128; } while (byte > 127);
+    return n;
+  };
+  const way = () => { const n = next(); return n % 2 ? -(n + 1) / 2 : n / 2; };
+  const word = () => { const size = next(); at += size; return text.decode(bytes.subarray(at - size, at)); };
+  const many = (make) => Array.from({ length: next() }, make);
+  const list = Array.from({ length: new DataView(file).getUint32(12, true) }, (_, i) => ({
+    i, id: word(), name: word(),
+    size: 0, // twice what its rings enclose on the map
+    get km2() { return (this.measured ??= areaKm2(this.polygons)); }, // seldom needed, and takes a while for many corners
+  }));
+  for (const zone of list) {
+    const box = (zone.box = [WORLD, WORLD, 0, 0]);
+    zone.name = zone.name || zone.id;
+    zone.polygons = many(() => many(() => {
+      const ring = new Float64Array(2 * next());
+      let size = 0;
+      for (let i = 0; i < ring.length; i += 2) {
+        ring[i] = x += way();
+        ring[i + 1] = y += way();
+        if (i) size += (ring[i - 2] - ring[0]) * (y - ring[1]) - (x - ring[0]) * (ring[i - 1] - ring[1]);
+        box[0] = Math.min(box[0], x);
+        box[1] = Math.min(box[1], y);
+        box[2] = Math.max(box[2], x);
+        box[3] = Math.max(box[3], y);
+      }
+      zone.size += Math.abs(size);
+      return ring;
+    }));
+  }
+  return list;
+}
+function within(rings, x, y) {
+  let odd = false;
+  for (const ring of rings) {
+    for (let i = 0, j = ring.length - 2; i < ring.length; j = i, i += 2) {
+      const y0 = ring[i + 1], y1 = ring[j + 1];
+      if (y0 > y !== y1 > y && x < ((ring[j] - ring[i]) * (y - y0)) / (y1 - y0) + ring[i]) odd = !odd;
+    }
+  }
+  return odd;
+}
+const Zones = L.Canvas.extend({ // one picture a little larger than the map; L.Canvas keeps it in its place
+  options: { pane: "zones" },
+  getEvents() {
+    return { ...L.Canvas.prototype.getEvents.call(this), move: () => { // before the picture ends
+      const min = map.containerPointToLayerPoint([0, 0]), view = L.bounds(min, min.add(map.getSize()));
+      if (!map._animatingZoom && !this._bounds.contains(view)) this._update();
+    } };
+  },
+  _update() {
+    if (map._animatingZoom && this._bounds) return; // as in L.Canvas: meanwhile it is the picture before that gets larger or smaller
+    this.scale = 2 ** (map.getZoom() - 24);
+    this.origin = map.getPixelOrigin();
+    this.seen = null;
+    L.Canvas.prototype._update.call(this);
+  },
+  see() { // the polygons in the picture, large zones first; in each copy of the world that is there
+    const { scale, origin } = this, { min, max } = this._bounds, across = WORLD * scale, seen = [];
+    for (const zone of this.order) {
+      const [x0, y0, x1, y1] = zone.box.map((v) => v * scale);
+      if (y1 < origin.y + min.y || y0 > origin.y + max.y) continue;
+      const last = Math.floor((origin.x + max.x - x0) / across);
+      for (let turn = Math.ceil((origin.x + min.x - x1) / across); turn <= last; turn++) {
+        // Canvases count in 32-bit floats: what reaches far beyond the picture is cut.
+        const near = Math.max(x1 - x0, y1 - y0) > 2 ** 20 && L.bounds(min.subtract([99, 99]), max.add([99, 99]));
+        for (const rings of zone.polygons) seen.push({ zone, path: this.path(rings, origin.x - turn * across, origin.y, near) });
+      }
+    }
+    return seen;
+  },
+  path(rings, left, top, near) {
+    const path = new Path2D();
+    for (const ring of rings) {
+      let points = [], p = { x: Infinity, y: 0 };
+      for (let i = 0; i < ring.length; i += 2) { // without the corners that lie on the same spot
+        const x = ring[i] * this.scale - left, y = ring[i + 1] * this.scale - top;
+        if (Math.abs(x - p.x) >= 0.5 || Math.abs(y - p.y) >= 0.5) points.push((p = { x, y }));
+      }
+      if (near) points = L.PolyUtil.clipPolygon(points, near);
+      points.forEach(({ x, y }, i) => (i ? path.lineTo(x, y) : path.moveTo(x, y)));
+      if (points.length) path.closePath();
+    }
+    return path;
+  },
+  _draw() {
+    const ctx = this._ctx, colors = this.colors();
+    this.seen = this.seen || this.see();
+    ctx.lineJoin = "round";
+    ctx.strokeStyle = "#94a3b8"; // zones without a color
+    for (const { zone, path } of this.seen) {
+      ctx.fillStyle = colors[zone.i];
+      if (colors[zone.i]) ctx.fill(path, "evenodd"); else ctx.stroke(path);
+    }
+    ctx.strokeStyle = "#0e1117b0";
+    for (const { zone, path } of this.seen) if (colors[zone.i]) ctx.stroke(path);
+    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = "#fff";
+    for (const { zone, path } of this.seen) if (zone === this.hot) ctx.stroke(path);
+    ctx.lineWidth = 1;
+  },
+  point(zone) { // its border stands out
+    if (zone === this.hot) return;
+    this.hot = zone;
+    this._redraw();
+  },
+  numbers() { return this.el.dataset.q === state.committedQ ? this.el.parts.map((part) => part.counts) : null; },
+  value(zone, n) { return this.perKm2 ? n / (zone.km2 || Infinity) : n; },
+  colors() {
+    const numbers = this.numbers(), [low, top] = committedScale();
+    if (heatOn() || !numbers) return [];
+    const [now, before] = numbers;
+    return this.list.map((zone, i) => {
+      const n = this.value(zone, before ? now[i] - before[i] : now[i]), share = Math.max(shareOf(Math.abs(n), top, low), 0);
+      if (!n || Math.abs(n) < paint.least) return "";
+      const color = before ? colorOf(n < 0 ? FEWER : MORE, nearest(share * 31) / 31) : colorOf(PALETTES[paint.palette], share);
+      return `rgb(${color & 255} ${(color >> 8) & 255} ${(color >> 16) & 255})`;
+    });
+  },
+  // The brightest is the zone with the most points of all times; the darkest are the tenth with the fewest, or a 10,000th of the most.
+  measure() {
+    const values = this.list.map((zone, i) => this.value(zone, this.all[i])).filter((v) => v > 0).sort((a, b) => a - b);
+    this.top = values.length ? values[values.length - 1] : 1;
+    this.span = values.length ? Math.min(Math.max(this.top / values[Math.floor(values.length / 10)], 10), 1e4) : 10;
+  },
+  at(point) { // the zone at this point of the map; the smallest one, if there are several
+    const p = map.getPixelOrigin().add(map.containerPointToLayerPoint(point)), size = 2 ** (24 - map.getZoom());
+    const x = (((p.x * size) % WORLD) + WORLD) % WORLD, y = p.y * size;
+    return this.order.findLast(({ box, polygons }) => x >= box[0] && y >= box[1] && x <= box[2] && y <= box[3] &&
+      polygons.some((rings) => within(rings, x, y)));
+  },
+  wanted() {
+    const [zone, areaA] = [boxBounds, state.areaA && state.areaA.bounds].map((bounds) => bounds && bounds.zone && bounds.zone.id);
+    return { name: this.name, zone, areaA, heat: heatOn(), perKm2: this.perKm2 };
+  },
+});
+function closeZones() {
+  if (!zones) return;
+  invalidateScrub();
+  if (state.areaA && state.areaA.bounds.zone) clearAreaA();
+  if (boxBounds && boxBounds.zone) clearBox();
+  map.removeLayer(zones);
+  zones.el.remove();
+  zones = null;
+  hideMapTip();
+  titleHotspots();
+}
+// Looks which sets of zones there are, and opens the one that is wanted, if any: {name, zone, areaA, heat, perKm2}.
+async function findZones(ds, wanted) {
+  const ask = ++zonesAsked;
+  closeZones();
+  zonesComing = wanted;
+  zoneSets = [];
+  $("zones-row").hidden = true;
+  try {
+    const answer = ds.v && await fetch(`/api/datasets/${ds.id}/zonal`, { signal: AbortSignal.timeout(patience) });
+    if (answer && answer.ok) ({ zones: zoneSets } = await answer.json());
+  } catch {} // the map does without
+  if (ask !== zonesAsked) return;
+  $("zones").replaceChildren(new Option("None", ""), ...zoneSets.map(({ name, count }) => new Option(`${name} (${format(count)})`, name)));
+  $("zones-row").hidden = !zoneSets.length;
+  if (wanted.name) return openZones(ds, wanted);
+  zonesComing = null;
+}
+async function openZones(ds, wanted) {
+  const ask = ++zonesAsked, set = zoneSets.find(({ name }) => name === wanted.name), signal = AbortSignal.timeout(patience);
+  zonesComing = wanted;
+  $("zones").value = set ? set.name : "";
+  let next = null;
+  try {
+    if (set) {
+      const query = `zones=${set.name}&zv=${set.zv}`, version = `${ds.v} ${set.zv}`;
+      if (wanted.refused === version) throw new Error(TWO_VERSIONS);
+      const answer = await fetchOf(ds, `/api/datasets/${ds.id}/zonal?${query}&format=gpzone${pinned(ds)}`, signal);
+      if (answer.status === 409) { // the data or the zones are others since the list was made: showVersion() asks for a new one
+        wanted.refused = version;
+        await sameVersion(ds, true);
+      }
+      if (!answer.ok) throw new Error(`HTTP ${answer.status}`);
+      const list = readZones(await answer.arrayBuffer());
+      const all = await numbersOf(ds, `/api/datasets/${ds.id}/zonal?${query}&snapshot=${ds.v}`, signal);
+      next = Object.assign(new Zones(), { name: set.name, query, list, all: all.counts, perKm2: !!wanted.perKm2 });
+    }
+  } catch (error) {
+    if (ask === zonesAsked) showError(`Can't load the zones: ${signal.aborted ? "no answer for too long" : error.message}`);
+  }
+  if (ask !== zonesAsked) return;
+  zonesComing = null;
+  closeZones();
+  invalidateHotspots(true); // the list is for one or the other
+  if (next) {
+    const el = document.createElement("div");
+    map.getPane("zones").append(el);
+    for (const zone of next.list) zone.area = `${next.query}&zone=${encodeURIComponent(zone.id)}`;
+    Object.assign(el, { abort: new AbortController(), ready() {} });
+    Object.assign(next, { el, order: [...next.list].sort((a, b) => b.size - a.size) });
+    next.measure();
+    zones = next;
+    zones.addTo(map);
+    $("zones-km2").checked = zones.perKm2;
+  } else $("zones").value = "";
+  setHeat(!zones || !!wanted.heat);
+  titleHotspots();
+  const [areaA, zone] = [wanted.areaA, wanted.zone].map((id) => zones && zones.list.find((one) => one.id === id && one.polygons.length)); // one without an area is nowhere
+  if (areaA) {
+    pinAreaA(...drawZone(areaA));
+    refreshAreaA();
+  }
+  if (zone) selectZone(zone); else writeAddress(true);
+  if (!zones) loadHotspots();
+}
+function drawZone(zone, at) { // [its bounds, its shape on the map]; at: the longitude on the map at which it was clicked
+  const places = zone.polygons.map((rings) => rings.map((ring) => Array.from({ length: ring.length / 2 }, (_, i) => [latOfY(ring[2 * i + 1]), lonOfX(ring[2 * i])])));
+  if (at === undefined) at = places[0][0][0][1] + turnTo(places[0][0][0][1]);
+  // Each part in the copy of the world where it is nearest: a zone across the 180° line stays in one piece.
+  for (const [ring, ...holes] of places) {
+    const turn = 360 * Math.round((at - ring[0][1]) / 360);
+    for (const place of [ring, ...holes].flat()) place[1] += turn;
+  }
+  const shape = L.polygon(places, { color: "#4fd1b5", weight: 2.5, fill: false, interactive: false }).addTo(map);
+  return [Object.assign(shape.getBounds(), { zone }), shape];
+}
+function selectZone(zone, at) {
+  clearBox();
+  [boxBounds, box] = drawZone(zone, at);
+  countBox(boxBounds, true);
+  writeAddress(true);
+}
+const changeText = (now, before) => `${format(before)} → ${format(now)} (${now >= before ? "+" : ""}${format(now - before)})`;
+function zoneText(zone) { // "Midtown Center: 25,012,332 points", or null if its numbers aren't here
+  const numbers = zones.numbers();
+  if (!numbers) return null;
+  const [now, before] = numbers.map((counts) => counts[zone.i]);
+  return `${zone.name}: ${before === undefined ? `${format(now)} point${now === 1 ? "" : "s"}` : changeText(now, before)}` +
+    (zones.perKm2 && before === undefined ? ` · ${fmtDensity(zones.value(zone, now))}/km²` : "");
+}
+function titleHotspots() {
+  document.body.classList.toggle("zones-on", !!zones);
+  $("hotspots-title").textContent = state.compare && state.time ? "BIGGEST CHANGES" : zones ? "BUSIEST ZONES" : "WHERE TO LOOK";
+}
+// The zones with the most points, or with the biggest changes, instead of the hotspots. The rows stay, so that one can click them while it plays.
+function listZones() {
+  const list = $("hotspots-list"), numbers = zones.numbers();
+  if (!numbers) return;
+  const [now, before] = numbers, value = (zone) => zones.value(zone, now[zone.i] - (before ? before[zone.i] : 0));
+  const first = zones.list.filter((zone) => value(zone)).sort((a, b) => Math.abs(value(b)) - Math.abs(value(a)) || a.i - b.i).slice(0, 20);
+  list.classList.remove("old");
+  while (list.children.length > first.length || (list.firstChild && !list.firstChild.children.length)) list.lastChild.remove();
+  while (list.children.length < first.length) {
+    const row = document.createElement("button");
+    row.type = "button";
+    row.append(...["hs-badge", "hs-name", "hs-val"].map((name) => Object.assign(document.createElement("span"), { className: name })));
+    row.addEventListener("click", () => {
+      map._onZoomTransitionEnd(); // see goTo()
+      selectZone(row.zone);
+      if (!map.getBounds().contains(boxBounds)) map.fitBounds(boxBounds, { animate: false });
+    });
+    row.addEventListener("mouseenter", () => zones && zones.point(row.zone));
+    row.addEventListener("mouseleave", () => zones && zones.point(null));
+    list.append(row);
+  }
+  first.forEach((zone, i) => {
+    const row = list.children[i], v = value(zone), [badge, name, val] = row.children;
+    row.zone = zone;
+    row.className = `hs-item${!before ? "" : v > 0 ? " hs-surge" : " hs-drop"}`;
+    row.title = zoneText(zone);
+    badge.textContent = i + 1;
+    name.textContent = zone.name;
+    val.textContent = `${before && v > 0 ? "+" : ""}${zones.perKm2 ? (v < 0 ? "-" : "") + fmtDensity(Math.abs(v)) : fmtCompact(v)}`;
+  });
+  $("zones-csv").href = `${tilePath(state.current, "zones", state.committedQ.split(" ")[0])}&format=csv`;
+  $("zones-csv").title = `All zones with the points of ${before ? "Window B" : "the time that is shown"}`;
+}
+$("zones").addEventListener("input", () => void openZones(state.current, { name: $("zones").value, perKm2: $("zones-km2").checked }));
+$("zones-km2").addEventListener("input", (e) => {
+  if (zonesComing) zonesComing.perKm2 = e.target.checked;
+  if (!zones) return;
+  zones.perKm2 = e.target.checked;
+  zones.measure();
+  repaint();
+  askHover();
+  writeAddress(true);
+});
+
 function updateLatency(ms, label = "Last tile", src = "") {
   const el = $("latency"), lbl = $("latency-label"), srcEl = $("latency-src");
   if (!el || !Number.isFinite(ms)) return;
@@ -636,8 +948,10 @@ function buildAddress() {
   if (state.time && contrastOn) q.push("contrast=1");
   if (boxBounds) {
     const bb = boxesOf(boxBounds);
-    if (bb.length === 1) q.push(bb[0].replace("bbox", "box"));
+    if (boxBounds.zone) q.push(`zone=${encodeURIComponent(boxBounds.zone.id)}`);
+    else if (bb.length === 1) q.push(bb[0].replace("bbox", "box"));
   }
+  if (zones) q.push(`zones=${zones.name}${heatOn() ? "&heat=1" : ""}${zones.perKm2 ? "&km2=1" : ""}`);
   if (paint.palette !== "heat") q.push(`palette=${paint.palette}`);
   if (paint.top < 1) q.push(`top=${Math.round(paint.top * 100)}`);
   if (paint.least > 1) q.push(`least=${paint.least}`);
@@ -682,21 +996,57 @@ function hideError() { // not as long as a tile is missing on the map
 const WORLD = 2 ** 32;
 const lonOfX = (x) => (x / WORLD) * 360 - 180;
 const latOfY = (y) => (Math.atan(Math.sinh(Math.PI * (1 - (2 * y) / WORLD))) * 180) / Math.PI;
-// An area as the server reads it: "bbox=w,s,e,n", or "poly=lon,lat,..." for a drawn polygon.
+// An area as the server reads it: "bbox=w,s,e,n", "poly=lon,lat,..." for a drawn polygon, or "zones=set&zv=version&zone=id".
 const bboxText = (w, s, e, n) => `bbox=${[w, s, e, n].map((v) => v.toFixed(9)).join(",")}`;
 const unitBox = (x0, y0, x1, y1) => bboxText(lonOfX(x0 + 0.5), latOfY(y1 + 0.5), lonOfX(x1 + 0.5), latOfY(y0 + 0.5));
-// The selected area is its Leaflet bounds; a polygon's also carry .poly, its corners as "lon,lat,...".
-function boxAreaKm2(bounds) {
-  const R = 6371.0088;
-  if (bounds.poly) {
-    // The map's straight edges on the sphere: R² ∮ sin(lat) dlon, with the exact mean of sin(lat) along each edge.
-    const v = bounds.poly.split(",").map((t) => (t * Math.PI) / 180);
-    let sum = 0;
-    for (let i = 0; i < v.length; i += 2) {
-      const j = (i + 2) % v.length, a = v[i + 1], b = v[j + 1], m = (a + b) / 2, h = Math.sin((b - a) / 2);
-      sum += (v[j] - v[i]) * (h ? Math.log1p((2 * Math.sin(m) * h) / Math.cos(b)) / (2 * Math.atanh(h / Math.cos(m))) : Math.sin(a));
+const pathOf = (ds, area, what, tq = "") => `/api/datasets/${ds.id}/${area.startsWith("zones=") ? "zonal" : what}?${area}${tq}`;
+// The selected area is its Leaflet bounds; a polygon's also carry .poly, its corners as "lon,lat,...", and a zone's .zone.
+const R = 6371.0088; // the earth's mean radius in km
+// How many km² of the earth these polygons cover together. Each is a list of rings [x, y, x, y, ...], and inside is what an odd number of its
+// edges encloses. Rows from north to south are added up, each as wide as the polygons are in its middle. A row ends at each corner (at 4,096 of
+// them, if there are more) and at 256 lines besides, or more the farther north and south it goes: because the earth is round, and because edges
+// may cross. Even with many crossings the sum is off by less than a thousandth, and without any by a few millionths.
+function areaKm2(polygons) {
+  const n = polygons.flat().reduce((sum, ring) => sum + ring.length / 2, 0), order = Uint32Array.from({ length: n }, (_, i) => i);
+  const [top, bottom, left, slope, owner, heights, at] = Array.from({ length: 7 }, () => new Float64Array(n)), odd = new Uint8Array(polygons.length);
+  let e = 0; // the edges
+  polygons.forEach((rings, polygon) => rings.forEach((ring) => {
+    for (let i = 0, j = ring.length - 2; i < ring.length; j = i, i += 2, e++) {
+      const a = ring[i + 1] < ring[j + 1] ? i : j, b = i + j - a;
+      top[e] = ring[a + 1];
+      bottom[e] = ring[b + 1];
+      left[e] = ring[a];
+      slope[e] = (ring[b] - ring[a]) / (ring[b + 1] - ring[a + 1] || 1);
+      owner[e] = polygon;
+      heights[e] = ring[i + 1];
     }
-    return R * R * Math.abs(sum);
+  }));
+  order.sort((a, b) => top[a] - top[b]);
+  heights.sort();
+  const tall = heights[n - 1] - heights[0], some = Math.ceil(n / 4096), more = 256 * Math.ceil(1 + (tall * 2 * Math.PI) / WORLD);
+  const rows = Float64Array.from([...heights.filter((_, i) => i % some === 0), ...Array.from({ length: n && more }, (_, i) => heights[0] + (tall * (i + 1)) / more)]).sort();
+  let open = [], next = 0, sum = 0; // open: the edges that go through the middle of the row
+  for (let i = 1; i < rows.length; i++) {
+    const middle = (rows[i - 1] + rows[i]) / 2, up = Math.PI * (1 - (2 * middle) / WORLD), half = (Math.PI * (rows[i] - rows[i - 1])) / WORLD;
+    if (!half) continue;
+    open = open.filter((edge) => bottom[edge] > middle);
+    for (; next < n && top[order[next]] <= middle; next++) if (bottom[order[next]] > middle) open.push(order[next]);
+    for (const edge of open) at[edge] = left[edge] + slope[edge] * (middle - top[edge]);
+    open.sort((a, b) => at[a] - at[b]);
+    let covered = 0, inside = 0, before = 0; // inside: in how many polygons
+    for (const edge of open) {
+      if (inside) covered += at[edge] - before;
+      before = at[edge];
+      inside += (odd[owner[edge]] ^= 1) ? 1 : -1;
+    }
+    sum += (covered * Math.sinh(2 * half)) / Math.cosh(up + half) / Math.cosh(up - half); // the last three: how much the sine of the latitude changes
+  }
+  return (sum * R * R * 2 * Math.PI) / WORLD;
+}
+function boxAreaKm2(bounds) {
+  if (bounds.zone) return bounds.zone.km2;
+  if (bounds.poly) {
+    return areaKm2([[bounds.poly.split(",").map((t, i) => (i % 2 ? (1 - Math.asinh(Math.tan((t * Math.PI) / 180)) / Math.PI) / 2 : t / 360 + 0.5) * WORLD)]]);
   }
   const clampLat = (v) => Math.min(Math.max(v, -MAX_LAT), MAX_LAT);
   const s = (clampLat(bounds.getSouth()) * Math.PI) / 180;
@@ -708,6 +1058,7 @@ function fmtArea(km2) {
   if (km2 >= 1e6) return `${(km2 / 1e6).toFixed(2)}M km²`;
   if (km2 >= 100) return `${format(Math.round(km2))} km²`;
   if (km2 >= 1) return `${km2.toFixed(1)} km²`;
+  if (km2 >= 0.1) return `${km2.toFixed(2)} km²`;
   return `${(km2 * 1e6).toFixed(0)} m²`;
 }
 function pixelsOnScreen() { // whole ones: after a drag the map may lie between two
@@ -725,6 +1076,7 @@ function viewBoxes() {
   return [unitBox(left * size, y0, WORLD - 1, y1), unitBox(0, y0, (right - across + 1) * size - 1, y1)];
 }
 function boxesOf(bounds) {
+  if (bounds.zone) return [bounds.zone.area];
   if (bounds.poly) return [`poly=${bounds.poly}`];
   if (bounds.getSouth() > MAX_LAT || bounds.getNorth() < -MAX_LAT) return [];
   const clampLat = (v) => Math.min(Math.max(v, -85.051128779), 85.051128779);
@@ -832,11 +1184,17 @@ function collectCurrentTiles(z) {
   }
   return out;
 }
+function whatIsShown(z) {
+  const all = collectCurrentTiles(z);
+  if (zones) all.push({ el: zones.el, tileKey: "zones" });
+  return all;
+}
 function scheduleScrubFrame() {
   if (!state.current) return;
-  if (!heatOn()) commitWindow(timeFilter(), state.contrast, state.compare && { ...state.compare });
+  const nothing = !heatOn() && !zones;
+  if (nothing) commitWindow(timeFilter(), state.contrast, state.compare && { ...state.compare });
   watchBehind();
-  if (!heatOn()) {
+  if (nothing) {
     if (playing) noViewCount("…"); // the server isn't asked for each step
     updateLegend();
     onPlayFrameCommitted(false);
@@ -864,7 +1222,7 @@ async function runScrubFrame() {
   scrub.pending = false;
   const ds = state.current, z = map.getZoom(), win = timeFilter(), contrastOn = state.contrast;
   const cmp = state.compare && { ...state.compare }, queries = tileQueries(win, cmp), q = queries.join(" ");
-  const tiles = collectCurrentTiles(z), missing = ({ el }) => !el.parts || el.dataset.q !== q, need = tiles.filter(missing);
+  const tiles = whatIsShown(z), missing = ({ el }) => !el.parts || el.dataset.q !== q, need = tiles.filter(missing);
   const run = new AbortController(), { signal } = run, start = performance.now();
   Object.assign(scrub, { run, q, since: start });
   let committed = false, fetched = 0, asked = 0, readyMs = 0, lastSt = null;
@@ -884,13 +1242,13 @@ async function runScrubFrame() {
     committed = true;
     commitWindow(win, contrastOn, cmp);
     // Tiles beside the screen that are of another time go: moving the map would show them.
-    for (const [key, { el }] of Object.entries(heat._tiles)) if (el.dataset.q !== q && el.dataset.pendingQ !== q) heat._removeTile(key);
-    draw(shownTiles(), committedTop(), !!cmp);
+    for (const [key, { el }] of Object.entries(heatTiles())) if (el.dataset.q !== q && el.dataset.pendingQ !== q) heat._removeTile(key);
+    paintMap();
     for (const { el } of need) el.ready(undefined, true);
     updateLegend();
     hideError();
     watchBehind(true);
-    addUpView();
+    if (!addUpView() && playing && !heatOn()) noViewCount("…"); // the server isn't asked for each step
     askHover();
     if (playing) writeAddress(false);
     window.dispatchEvent(new CustomEvent("gpstiles:frame", { detail: { q, tiles: tiles.length, fetched, readyMs,
@@ -903,7 +1261,9 @@ async function runScrubFrame() {
     if ((!playing && !brushDrag) || now - scrub.lastLogAt >= 200) {
       scrub.lastLogAt = now;
       const points = new Map(need.map(({ el, tileKey }) => [tileKey, el.parts[0].points])); // the world may be on the screen more than once
-      logRequest(200, `/tiles/${ds.id}/${z}/* (${fetched})${q}`, `${format([...points.values()].reduce((a, b) => a + b))} pts`);
+      if (points.has("zones")) logRequest(200, tilePath(ds, "zones", queries[0]), `${format(points.get("zones"))} pts`);
+      if (points.delete("zones")) fetched--;
+      if (fetched) logRequest(200, `/tiles/${ds.id}/${z}/* (${fetched})${q}`, `${format([...points.values()].reduce((a, b) => a + b, 0))} pts`);
     }
   } catch (error) {
     if (signal.aborted) return;
@@ -911,7 +1271,7 @@ async function runScrubFrame() {
     stopPlay();
     setBehind(upToDate() ? "" : "Tiles failed to load. Move the pale map, which is still the one before, to try again.");
     // A tile that waits for the frame isn't painted, and must not look like a place without points.
-    for (const { el } of collectCurrentTiles(z)) if (el.dataset.q !== state.committedQ) el.classList.add("failed");
+    for (const { el } of whatIsShown(z)) if (el.dataset.q !== state.committedQ) el.classList.add("failed");
     showTileError(error);
     countView();
     askHover();
@@ -993,7 +1353,7 @@ function syncTimeScope() {
   if (!el) return;
   const hasBox = !!state.boxHist;
   const all = !!(state.current && state.current.remote), seen = all ? "all points" : "viewport"; // see loadHistogram()
-  el.textContent = (hasBox ? "BOX + " : "") + (all ? "ALL" : "VIEW");
+  el.textContent = (!hasBox ? "" : boxBounds && boxBounds.zone ? "ZONE + " : "BOX + ") + (all ? "ALL" : "VIEW");
   el.classList.toggle("box-scope", hasBox);
   el.title = hasBox
     ? (state.histMode === "shape" ? `Amber: box shape; Teal: ${seen} shape (each scaled to its own peak)`
@@ -1143,14 +1503,21 @@ function drawSparkline() {
 function fetchMergedHistogram(boxes, signal) {
   const ds = state.current;
   const bins = window.innerWidth > 700 ? 256 : 128;
-  return Promise.all(boxes.map((bbox) =>
-    fetch(`/api/datasets/${ds.id}/histogram?${bbox}&bins=${bins}${pinned(ds)}`, { signal }).then(async (r) => {
-      if (r.status === 409) recount(ds);
-      if (!r.ok) throw r.status;
-      const st = parseServerTiming(r.headers.get("Server-Timing"));
-      return { part: await r.json(), st };
-    })
-  )).then((items) => {
+  const ask = async (path) => {
+    const r = await fetch(path + pinned(ds), { signal });
+    if (r.status === 409) recount(ds);
+    if (!r.ok) throw r.status;
+    return { part: await r.json(), st: parseServerTiming(r.headers.get("Server-Timing")) };
+  };
+  return Promise.all(boxes.map(async (area) => {
+    const histogram = (of) => ask(pathOf(ds, of, "histogram", `&bins=${bins}`));
+    if (!area.startsWith("zones=")) return histogram(area);
+    // A zone's bins are to be those of the other histograms, which are the same for every area.
+    const shape = state.hist || (await histogram(unitBox(0, 0, 0, 0))).part, { t_epoch: t0, bin_seconds: every } = shape;
+    const { part, st } = await ask(pathOf(ds, area, "", `&t0=${t0}&t1=${t0 + shape.counts.length * every - 1}&every=${every}`));
+    const counts = part.counts[0].points;
+    return { part: { ...shape, counts, total: counts.reduce((a, b) => a + b, 0) }, st };
+  })).then((items) => {
     const merged = { ...items[0].part, counts: items[0].part.counts.slice() };
     for (let p = 1; p < items.length; p++) {
       merged.total += items[p].part.total;
@@ -1260,7 +1627,7 @@ function syncCompareUI() {
       : t.fromIdx < w + 1 ? "Set Window A to preceding available period (shorter than B)"
       : "Set Window A to previous equal period";
   }
-  $("hotspots-title").textContent = on ? "BIGGEST CHANGES" : "WHERE TO LOOK";
+  titleHotspots();
   updateInsightLine();
 }
 function enterCompareMode() {
@@ -1762,14 +2129,16 @@ function invalidateHotspots(clearList = false) {
   if (hsCtrl) { hsCtrl.abort(); hsCtrl = null; }
   hsAsked++;
   hotspotsDirty = true;
-  $("hotspots-list").classList.add("old");
   clearHotspotRings();
+  if (zones && !clearList) return;
+  $("hotspots-list").classList.add("old");
   if (clearList) {
     state.hotspots = [];
     $("hotspots-list").replaceChildren();
   }
 }
 function scheduleHotspots(immediate = false) {
+  if (zones) return; // see listZones()
   hotspotsDirty = true;
   $("hotspots-list").classList.add("old");
   clearTimeout(hsTimer);
@@ -1856,7 +2225,7 @@ function loadHotspots() {
   clearTimeout(hsTimer);
   hsTimer = null;
   if (hsCtrl) { hsCtrl.abort(); hsCtrl = null; }
-  if (!state.current || playing || brushDrag) { hotspotsDirty = true; return; }
+  if (!state.current || zones || playing || brushDrag) { hotspotsDirty = !zones; return; }
   const boxes = viewBoxes();
   if (boxes.length === 0) { hotspotsDirty = false; renderHotspots(null); return; }
   const ds = state.current, ask = ++hsAsked, ctrl = new AbortController();
@@ -1878,7 +2247,7 @@ function loadHotspots() {
       return r.json();
     })
   )).then((docs) => {
-    if (ask !== hsAsked || state.current !== ds || playing || brushDrag) return;
+    if (ask !== hsAsked || state.current !== ds || playing || brushDrag) return; // (opening zones asks anew, too)
     if (docs.length === 1) { renderHotspots(docs[0]); return; }
     const merged = {
       id: ds.id, mode: docs[0].mode, eval_zoom: docs[0].eval_zoom,
@@ -1922,14 +2291,14 @@ $("jump-form").addEventListener("submit", (e) => {
 // ---- Count helpers, View count, Hover & Floating Cursor Tooltip ----
 function countBoxes(boxes, tq = timeQuery("&"), signal = undefined) {
   const ds = state.current;
-  return Promise.all(boxes.map((bbox) => fetch(`/api/datasets/${ds.id}/count?${bbox}${tq}${pinned(ds)}`, { signal })
+  return Promise.all(boxes.map((area) => fetch(pathOf(ds, area, "count", tq) + pinned(ds), { signal })
     .then(async (r) => {
       if (r.status === 409) recount(ds);
       if (!r.ok) throw { status: r.status, why: (await r.text()).trim() };
       const st = parseServerTiming(r.headers.get("Server-Timing"));
       const answer = await r.json();
       refusals = 0;
-      return { count: answer.count, st };
+      return { count: "count" in answer ? answer.count : answer.counts[0].points[0], st };
     }))).then((items) => {
       let count = 0;
       for (const it of items) count += it.count;
@@ -2024,7 +2393,7 @@ function hideMapTip() { $("map-tip").hidden = true; }
 function positionMapTip(clientX, clientY) {
   const tip = $("map-tip");
   if (tip.hidden) return;
-  tip.style.left = `${Math.min(window.innerWidth - 130, clientX + 14)}px`;
+  tip.style.left = `${Math.max(Math.min(window.innerWidth - tip.offsetWidth - 8, clientX + 14), 0)}px`;
   tip.style.top = `${Math.max(8, clientY - 28)}px`;
 }
 function forgetHover() {
@@ -2038,30 +2407,34 @@ function stopHover() {
   if (hoverCtrl) { hoverCtrl.abort(); hoverCtrl = null; }
   hoverAsked++;
 }
-// The numbers of the pixel under the mouse in the tile that is shown there, [now] or [now, before]; null if there is none.
+// The numbers of the pixel under the mouse in the tile that is shown there, or those of the zone, [now] or [now, before]; null if there is none.
 function numbersUnder(point) {
+  const zone = zonesFilled() && !state.behind && zones.numbers() && zones.at(point);
+  if (zone) return zones.numbers().map((counts) => counts[zone.i]);
   if (!heatOn() || state.behind) return null;
   const p = map.getPixelOrigin().add(map.containerPointToLayerPoint(point)).floor(), x = Math.floor(p.x / 256), y = Math.floor(p.y / 256);
   const tile = heat._tiles[`${x}:${y}:${map.getZoom()}`];
   return tile && tile.el.parts && tile.el.dataset.q === state.committedQ ? tile.el.parts.map((part) => part.counts[(p.y - y * 256) * 256 + p.x - x * 256]) : null;
 }
 function showHover([now, before], ms) {
-  const txt = before === undefined ? `${format(now)} point${now === 1 ? "" : "s"}`
-    : `${format(before)} → ${format(now)} (${now >= before ? "+" : ""}${format(now - before)})`;
+  const txt = before === undefined ? `${format(now)} point${now === 1 ? "" : "s"}` : changeText(now, before);
+  const zone = zones && mouseAt && zones.at(mouseAt), named = zone && !state.behind && zoneText(zone);
   $("hover").textContent = txt;
   $("hover-ms").textContent = ms;
-  if ((!now && !before) || !mouseClient || drawing) { hideMapTip(); return; }
-  $("map-tip").textContent = txt;
+  if ((!now && !before && !zone) || !mouseClient || drawing) { hideMapTip(); return; }
+  $("map-tip").textContent = !zone ? txt : zonesFilled() ? named || `${zone.name}: ${txt}` : `${txt}\n${named || zone.name}`;
   $("map-tip").hidden = false;
   positionMapTip(mouseClient.x, mouseClient.y);
 }
 function askHover() {
   const known = mouseAt && !drawing && !moving && state.current && numbersUnder(mouseAt);
+  if (zones) zones.point(mouseAt && !drawing && !moving ? zones.at(mouseAt) : null);
   if (known) { stopHover(); showHover(known, ""); return; }
   forgetHover();
   if (!mouseAt || drawing || moving || !state.current) return;
   hoverTimer = setTimeout(() => {
-    const ask = ++hoverAsked, bbox = pixelBox(map.containerPointToLayerPoint(mouseAt));
+    const ask = ++hoverAsked, zone = zonesFilled() && zones.at(mouseAt);
+    const bbox = zonesFilled() ? zone && zone.area : pixelBox(map.containerPointToLayerPoint(mouseAt));
     if (!bbox) return;
     const ctrl = new AbortController(), wa = compareWindowA();
     hoverCtrl = ctrl;
@@ -2165,6 +2538,13 @@ function clearAreaA() {
   $("ab-card").hidden = true;
   $("ab-body").textContent = "";
 }
+function pinAreaA(bounds, shape, count = null, winKey = "") {
+  clearAreaA();
+  const rect = shape.setStyle({ color: "#fbbf24", weight: 2, dashArray: "5 4", fillOpacity: 0.08 });
+  state.areaA = { bounds, boxes: boxesOf(bounds), rect, count, km2: boxAreaKm2(bounds), status: "ok", winKey };
+}
+const areaLine = (label, { zone }, count, km2) =>
+  `${label}: ${zone ? `${zone.name} · ` : ""}${format(count)} pts · ${fmtArea(km2)} · ${fmtDensity(km2 > 0 ? count / km2 : 0)}/km²\n`;
 function renderAreaComparison() {
   const a = state.areaA;
   if (!a) { $("ab-card").hidden = true; return; }
@@ -2180,11 +2560,11 @@ function renderAreaComparison() {
   }
   const aDens = a.km2 > 0 ? a.count / a.km2 : 0;
   if (!boxBounds) {
-    $("ab-body").textContent = `Area A: ${format(a.count)} pts · ${fmtArea(a.km2)} · ${fmtDensity(aDens)}/km²\nDraw a second box to compare as Area B.`;
+    $("ab-body").textContent = `${areaLine("Area A", a.bounds, a.count, a.km2)}${a.bounds.zone ? "Click another zone" : "Draw a second box"} to compare as Area B.`;
     return;
   }
   if (lastBoxCount === null || lastBoxWinKey !== curKey) {
-    $("ab-body").textContent = `A: ${format(a.count)} pts · ${fmtArea(a.km2)} · ${fmtDensity(aDens)}/km²\nB: ${lastBoxWinKey === null ? "no count" : "updating…"}`;
+    $("ab-body").textContent = `${areaLine("A", a.bounds, a.count, a.km2)}B: ${lastBoxWinKey === null ? "no count" : "updating…"}`;
     return;
   }
   const bKm2 = boxAreaKm2(boxBounds), bCount = lastBoxCount, bDens = bKm2 > 0 ? bCount / bKm2 : 0;
@@ -2197,10 +2577,7 @@ function renderAreaComparison() {
   } else if (a.count !== bCount) {
     summary = a.count > bCount ? "Only Area A has points in this window." : "Only Area B has points in this window.";
   }
-  $("ab-body").textContent =
-    `A: ${format(a.count)} pts · ${fmtArea(a.km2)} · ${fmtDensity(aDens)}/km²\n` +
-    `B: ${format(bCount)} pts · ${fmtArea(bKm2)} · ${fmtDensity(bDens)}/km²\n` +
-    summary;
+  $("ab-body").textContent = areaLine("A", a.bounds, a.count, a.km2) + areaLine("B", boxBounds, bCount, bKm2) + summary;
 }
 function refreshAreaA() {
   const a = state.areaA;
@@ -2273,12 +2650,7 @@ $("box-clear").addEventListener("click", () => clearBox(true));
 $("ab-clear").addEventListener("click", clearAreaA);
 $("box-pin-a").addEventListener("click", () => {
   if (!boxBounds || lastBoxCount === null || lastBoxWinKey !== areaWindowKey()) return;
-  clearAreaA();
-  // The drawn shape itself becomes Area A, whatever its shape.
-  state.areaA = {
-    bounds: boxBounds, boxes: boxesOf(boxBounds), rect: box.setStyle({ color: "#fbbf24", weight: 2, dashArray: "5 4", fillOpacity: 0.08 }),
-    count: lastBoxCount, km2: boxAreaKm2(boxBounds), status: "ok", winKey: lastBoxWinKey,
-  };
+  pinAreaA(boxBounds, box, lastBoxCount, lastBoxWinKey); // the drawn shape itself becomes Area A, whatever its shape
   box = null;
   clearBox(true);
 });
@@ -2441,6 +2813,7 @@ function countBox(bounds, refreshHist = true) {
   $("export-time-wrap").hidden = true;
   syncBoxActions();
   $("box-text").textContent = boxes.length === 0 ? "The box is outside the map."
+    : bounds.zone ? `${bounds.zone.name} · zone ${bounds.zone.id}`
     : bounds.poly ? `Polygon of ${bounds.poly.split(",").length / 2} corners`
     : boxes.map((b) => `Box ${b.slice(5).split(",").map((v) => Number(v).toFixed(4)).join(", ")}`).join(" + ");
   $("box-count").textContent = "…";
@@ -2504,14 +2877,13 @@ function exportHref(id, boxes, tq) {
 function exportLink(id, boxes, n, tq) {
   const link = $("export"), copyBtn = $("box-copy"), rows = Math.min(n, maxRows(boxes));
   lastExport = { id, boxes, n, tq };
-  link.hidden = n === 0 || boxes.length !== 1;
+  link.hidden = n === 0 || boxes.length !== 1 || boxes[0].startsWith("zones=");
   copyBtn.hidden = boxes.length !== 1 || !!window.pageAddress; // in the browser reader no one else can ask at such an address
   $("export-time-wrap").hidden = link.hidden || !state.time;
   syncBoxActions();
   if (boxes.length === 2) $("box-text").textContent += " · across the 180° line: draw one box on each side to export";
   if (boxes.length === 1) {
-    const apiPath = n > 0 ? exportHref(id, boxes, tq) : `/api/datasets/${id}/count?${boxes[0]}${tq}`;
-    copyBtn.dataset.url = apiPath;
+    copyBtn.dataset.url = link.hidden ? pathOf({ id }, boxes[0].replace(/&zv=\w+/, ""), "count", tq) : exportHref(id, boxes, tq);
   }
   if (link.hidden) return;
   link.href = exportHref(id, boxes, tq);
@@ -2844,7 +3216,11 @@ map.on("click", (e) => {
       if (pt.distanceTo(e.containerPoint) <= 15) { item.fly(); return; }
     }
   }
-  if (!$("show-borders").checked) return;
+  if (!$("show-borders").checked) {
+    const zone = zones && zones.at(e.containerPoint);
+    if (zone) selectZone(zone, e.latlng.lng); else if (boxBounds && boxBounds.zone) clearBox(true);
+    return;
+  }
   const z = map.getZoom(), n = 2 ** z;
   const pt = map.project(e.latlng, z).divideBy(256).floor();
   const tx = ((pt.x % n) + n) % n, ty = Math.min(Math.max(pt.y, 0), n - 1);
@@ -2866,8 +3242,10 @@ function updateStorageMeta(d) {
 }
 
 // Show a dataset: restore optional hash time/diff/contrast/box BEFORE emitting URL/counts so first fetches match.
-function show(dataset, view, hashTime = null, hashBox = null) { // hashBox: [w, s, e, n], or a polygon's "lon,lat,..."
+function show(dataset, view, hashTime = null, hashBox = null, wanted = wantedZones()) { // hashBox: [w, s, e, n], or a polygon's "lon,lat,..."
   invalidateScrub();
+  if (wanted.name || wantedZones().name) $("show-heat").checked = !wanted.name || !!wanted.heat;
+  void findZones(dataset, { ...wanted, areaA: null });
   cancelBench();
   clearTimeout(hashTimer);
   hashTimer = null;
@@ -2967,7 +3345,7 @@ function parseHash() {
       hashBox = ps[0];
     }
   }
-  return { id, view, hashTime, hashBox, query: p };
+  return { id, view, hashTime, hashBox, query: p, zones: { name: p.get("zones"), zone: p.get("zone"), heat: p.has("heat"), perKm2: p.has("km2") } };
 }
 
 function syncBase() {
@@ -2976,11 +3354,13 @@ function syncBase() {
   const el = base.getContainer();
   if (el) el.classList.toggle("base-light", $("light-base").checked);
 }
-$("show-heat").addEventListener("change", (e) => {
+function setHeat(on) {
+  $("show-heat").checked = on;
   if (!heat) return;
-  if (e.target.checked) { heat.addTo(map); heat.setOpacity(state.heatOpacity); scheduleScrubFrame(); }
-  else { invalidateScrub(); map.removeLayer(heat); scheduleScrubFrame(); }
-});
+  if (on) { heat.addTo(map); heat.setOpacity(state.heatOpacity); } else { invalidateScrub(); map.removeLayer(heat); }
+  scheduleScrubFrame();
+}
+$("show-heat").addEventListener("change", (e) => { setHeat(e.target.checked); if (zones) writeAddress(true); });
 $("show-base").addEventListener("change", syncBase);
 $("light-base").addEventListener("change", syncBase);
 function syncOpacity() {
@@ -2988,6 +3368,7 @@ function syncOpacity() {
   state.heatOpacity = pct / 100;
   $("heat-opacity-val").textContent = `${pct}%`;
   if (heat) heat.setOpacity(state.heatOpacity);
+  map.getPane("zones").style.opacity = state.heatOpacity;
 }
 $("heat-opacity").addEventListener("input", syncOpacity);
 $("show-borders").addEventListener("change", (e) => {
@@ -3021,7 +3402,7 @@ window.addEventListener("hashchange", () => {
   const wanted = parseHash(), dataset = state.datasets.find((d) => d.id === wanted.id);
   setPaint(wanted.query);
   repaint();
-  if (dataset) show(dataset, wanted.view, wanted.hashTime, wanted.hashBox);
+  if (dataset) show(dataset, wanted.view, wanted.hashTime, wanted.hashBox, wanted.zones);
 });
 
 function titleButtons() {
@@ -3049,7 +3430,7 @@ function start(datasets) {
   if (!first) { showError("No datasets loaded."); return; }
   const same = first.id === wanted.id;
   setPaint(wanted.query);
-  show(first, same ? wanted.view : null, same ? wanted.hashTime : null, same ? wanted.hashBox : null);
+  show(first, same ? wanted.view : null, same ? wanted.hashTime : null, same ? wanted.hashBox : null, same ? wanted.zones : {});
   refreshEngine();
 }
 if (!window.DecompressionStream) showError("This browser is too old for this map. Chrome 103, Firefox 113 and Safari 16.4 can show it.");

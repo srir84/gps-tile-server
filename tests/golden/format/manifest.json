@@ -1636,8 +1636,8 @@
       "parent": "gpt2_timed_wm.gpt2"
     },
     {
-      "name": "sidecar_n08_five_sections",
-      "file": "sidecar_n08_five_sections.gpri",
+      "name": "sidecar_n08_six_sections",
+      "file": "sidecar_n08_six_sections.gpri",
       "kind": "sidecar",
       "expect": "err",
       "error_match": "sections",
@@ -2372,6 +2372,1544 @@
       "error_match": "aren't the file's",
       "reader": "use",
       "parent": "gpt2_pyr_131072.gpt2"
+    },
+    {
+      "name": "gpt2_zone_points",
+      "file": "gpt2_zone_points.gpt2",
+      "kind": "gpt2",
+      "expect": "ok",
+      "format": "gpt2",
+      "count": 126,
+      "pidx_count": 0
+    },
+    {
+      "name": "zones_ok_town",
+      "file": "zones_ok_town.gpzone",
+      "kind": "zones",
+      "expect": "ok",
+      "format": "zones",
+      "count": 6,
+      "polygons": 7,
+      "rings": 8,
+      "corners": 29,
+      "zone_ids": [
+        "west",
+        "east",
+        "3",
+        "world",
+        "no polygons",
+        "no points"
+      ],
+      "zone_names": [
+        "Old \"Town\" \\ Harbor",
+        "Z\u00fcrich, \u6771\u4eac \ud83d\ude95",
+        ".......................................................................",
+        ".......................................................................",
+        ".......................................................................",
+        "nothing, at all"
+      ]
+    },
+    {
+      "name": "zones_ok_longest_names",
+      "file": "zones_ok_longest_names.gpzone",
+      "kind": "zones",
+      "expect": "ok",
+      "format": "zones",
+      "count": 1,
+      "polygons": 0,
+      "rings": 0,
+      "corners": 0,
+      "zone_ids": [
+        "\u6771\u6771\u6771\u6771\u6771\u6771\u6771\u6771\u6771\u6771\u6771\u6771\u6771\u6771\u6771\u6771\u6771\u6771\u6771\u6771\u6771x"
+      ],
+      "zone_names": [
+        "\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95\ud83d\ude95"
+      ]
+    },
+    {
+      "name": "zones_ok_most",
+      "file": "zones_ok_most.gpzone",
+      "kind": "zones",
+      "expect": "ok",
+      "format": "zones",
+      "count": 4096
+    },
+    {
+      "name": "zones_bad_short",
+      "file": "zones_bad_short.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "shorter than 64"
+    },
+    {
+      "name": "zones_bad_magic",
+      "file": "zones_bad_magic.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "magic"
+    },
+    {
+      "name": "zones_bad_header_crc",
+      "file": "zones_bad_header_crc.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "header CRC-32"
+    },
+    {
+      "name": "zones_bad_version",
+      "file": "zones_bad_version.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "version 2"
+    },
+    {
+      "name": "zones_bad_reserved",
+      "file": "zones_bad_reserved.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "reserved"
+    },
+    {
+      "name": "zones_bad_reserved_last",
+      "file": "zones_bad_reserved_last.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "reserved"
+    },
+    {
+      "name": "zones_bad_none",
+      "file": "zones_bad_none.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "0 zones"
+    },
+    {
+      "name": "zones_bad_one_too_many",
+      "file": "zones_bad_one_too_many.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "4097 zones"
+    },
+    {
+      "name": "zones_bad_longer",
+      "file": "zones_bad_longer.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "size mismatch"
+    },
+    {
+      "name": "zones_bad_cut",
+      "file": "zones_bad_cut.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "size mismatch"
+    },
+    {
+      "name": "zones_bad_sizes_around_32_bits",
+      "file": "zones_bad_sizes_around_32_bits.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "size mismatch"
+    },
+    {
+      "name": "zones_bad_names_crc",
+      "file": "zones_bad_names_crc.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "names CRC-32"
+    },
+    {
+      "name": "zones_bad_shapes_crc",
+      "file": "zones_bad_shapes_crc.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "shapes CRC-32"
+    },
+    {
+      "name": "zones_bad_id_empty",
+      "file": "zones_bad_id_empty.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "id has 0 bytes"
+    },
+    {
+      "name": "zones_bad_id_too_long",
+      "file": "zones_bad_id_too_long.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "id has 65 bytes"
+    },
+    {
+      "name": "zones_bad_name_too_long",
+      "file": "zones_bad_name_too_long.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "name has 201 bytes"
+    },
+    {
+      "name": "zones_bad_name_goes_on",
+      "file": "zones_bad_name_goes_on.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "end within name"
+    },
+    {
+      "name": "zones_bad_names_end_early",
+      "file": "zones_bad_names_end_early.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "end within a number"
+    },
+    {
+      "name": "zones_bad_names_go_on",
+      "file": "zones_bad_names_go_on.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "go on after"
+    },
+    {
+      "name": "zones_bad_names_size_not_canonical",
+      "file": "zones_bad_names_size_not_canonical.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "canonical"
+    },
+    {
+      "name": "zones_bad_utf8_overlong_2",
+      "file": "zones_bad_utf8_overlong_2.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "name isn't UTF-8"
+    },
+    {
+      "name": "zones_bad_utf8_overlong_2_last",
+      "file": "zones_bad_utf8_overlong_2_last.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "name isn't UTF-8"
+    },
+    {
+      "name": "zones_bad_utf8_overlong_3",
+      "file": "zones_bad_utf8_overlong_3.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "name isn't UTF-8"
+    },
+    {
+      "name": "zones_bad_utf8_overlong_4",
+      "file": "zones_bad_utf8_overlong_4.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "name isn't UTF-8"
+    },
+    {
+      "name": "zones_bad_utf8_surrogate",
+      "file": "zones_bad_utf8_surrogate.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "name isn't UTF-8"
+    },
+    {
+      "name": "zones_bad_utf8_beyond",
+      "file": "zones_bad_utf8_beyond.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "name isn't UTF-8"
+    },
+    {
+      "name": "zones_bad_utf8_five",
+      "file": "zones_bad_utf8_five.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "name isn't UTF-8"
+    },
+    {
+      "name": "zones_bad_utf8_stray",
+      "file": "zones_bad_utf8_stray.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "name isn't UTF-8"
+    },
+    {
+      "name": "zones_bad_utf8_cut",
+      "file": "zones_bad_utf8_cut.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "name isn't UTF-8"
+    },
+    {
+      "name": "zones_bad_utf8_no_continuation",
+      "file": "zones_bad_utf8_no_continuation.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "name isn't UTF-8"
+    },
+    {
+      "name": "zones_bad_utf8_second_continuation",
+      "file": "zones_bad_utf8_second_continuation.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "name isn't UTF-8"
+    },
+    {
+      "name": "zones_bad_utf8_in_id",
+      "file": "zones_bad_utf8_in_id.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "id isn't UTF-8"
+    },
+    {
+      "name": "zones_bad_control_0",
+      "file": "zones_bad_control_0.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "control character"
+    },
+    {
+      "name": "zones_bad_control_1f",
+      "file": "zones_bad_control_1f.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "control character"
+    },
+    {
+      "name": "zones_bad_control_7f",
+      "file": "zones_bad_control_7f.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "control character"
+    },
+    {
+      "name": "zones_bad_control_80",
+      "file": "zones_bad_control_80.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "control character"
+    },
+    {
+      "name": "zones_bad_control_9f",
+      "file": "zones_bad_control_9f.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "control character"
+    },
+    {
+      "name": "zones_bad_two_corners",
+      "file": "zones_bad_two_corners.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "a ring with 2"
+    },
+    {
+      "name": "zones_bad_west_of_the_world",
+      "file": "zones_bad_west_of_the_world.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "outside the world"
+    },
+    {
+      "name": "zones_bad_north_of_the_world",
+      "file": "zones_bad_north_of_the_world.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "outside the world"
+    },
+    {
+      "name": "zones_bad_east_of_the_world",
+      "file": "zones_bad_east_of_the_world.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "outside the world"
+    },
+    {
+      "name": "zones_bad_south_of_the_world",
+      "file": "zones_bad_south_of_the_world.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "outside the world"
+    },
+    {
+      "name": "zones_bad_a_step_around_64_bits",
+      "file": "zones_bad_a_step_around_64_bits.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "outside the world"
+    },
+    {
+      "name": "zones_bad_a_number_of_65_bits",
+      "file": "zones_bad_a_number_of_65_bits.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "canonical"
+    },
+    {
+      "name": "zones_bad_a_number_not_canonical",
+      "file": "zones_bad_a_number_not_canonical.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "canonical"
+    },
+    {
+      "name": "zones_bad_shapes_end_early",
+      "file": "zones_bad_shapes_end_early.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "end within a number"
+    },
+    {
+      "name": "zones_bad_shapes_go_on",
+      "file": "zones_bad_shapes_go_on.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "go on after"
+    },
+    {
+      "name": "zones_bad_one_polygon_missing",
+      "file": "zones_bad_one_polygon_missing.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "not what the header says"
+    },
+    {
+      "name": "zones_bad_one_polygon_more",
+      "file": "zones_bad_one_polygon_more.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "not what the header says"
+    },
+    {
+      "name": "zones_bad_billions_of_polygons",
+      "file": "zones_bad_billions_of_polygons.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "not what the header says"
+    },
+    {
+      "name": "zones_bad_claims_billions_of_polygons",
+      "file": "zones_bad_claims_billions_of_polygons.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "end within a number"
+    },
+    {
+      "name": "zones_bad_one_ring_missing",
+      "file": "zones_bad_one_ring_missing.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "not what the header says"
+    },
+    {
+      "name": "zones_bad_one_ring_more",
+      "file": "zones_bad_one_ring_more.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "not what the header says"
+    },
+    {
+      "name": "zones_bad_billions_of_rings",
+      "file": "zones_bad_billions_of_rings.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "not what the header says"
+    },
+    {
+      "name": "zones_bad_claims_billions_of_rings",
+      "file": "zones_bad_claims_billions_of_rings.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "end within a number"
+    },
+    {
+      "name": "zones_bad_one_corner_missing",
+      "file": "zones_bad_one_corner_missing.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "not what the header says"
+    },
+    {
+      "name": "zones_bad_one_corner_more",
+      "file": "zones_bad_one_corner_more.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "not what the header says"
+    },
+    {
+      "name": "zones_bad_billions_of_corners",
+      "file": "zones_bad_billions_of_corners.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "not what the header says"
+    },
+    {
+      "name": "zones_bad_claims_billions_of_corners",
+      "file": "zones_bad_claims_billions_of_corners.gpzone",
+      "kind": "zones",
+      "expect": "err",
+      "error_match": "end within a number"
+    },
+    {
+      "name": "table_of_gpt2_zone_points",
+      "file": "table_of_gpt2_zone_points.gpzt",
+      "kind": "zone_table",
+      "expect": "ok",
+      "format": "zone_table",
+      "count": 126,
+      "zones": 6,
+      "blocks": 4,
+      "step": 60,
+      "first": 60,
+      "last": 200,
+      "answer_crc32": 2983978417,
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_of_gpt2_untimed_65pts",
+      "file": "table_of_gpt2_untimed_65pts.gpzt",
+      "kind": "zone_table",
+      "expect": "ok",
+      "format": "zone_table",
+      "count": 65,
+      "zones": 6,
+      "blocks": 0,
+      "step": 0,
+      "first": 0,
+      "last": 0,
+      "answer_crc32": 2858188727,
+      "parent": "gpt2_untimed_65pts.gpt2"
+    },
+    {
+      "name": "table_of_gpt2_empty",
+      "file": "table_of_gpt2_empty.gpzt",
+      "kind": "zone_table",
+      "expect": "ok",
+      "format": "zone_table",
+      "count": 0,
+      "zones": 6,
+      "blocks": 0,
+      "step": 0,
+      "first": 0,
+      "last": 0,
+      "answer_crc32": 3837918480,
+      "parent": "gpt2_empty.gpt2"
+    },
+    {
+      "name": "table_of_gpt2_timed_wm",
+      "file": "table_of_gpt2_timed_wm.gpzt",
+      "kind": "zone_table",
+      "expect": "ok",
+      "format": "zone_table",
+      "count": 10,
+      "zones": 6,
+      "blocks": 1,
+      "step": 60,
+      "first": 0,
+      "last": 8,
+      "answer_crc32": 3781718043,
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "table_of_gpt2_local_base_ok",
+      "file": "table_of_gpt2_local_base_ok.gpzt",
+      "kind": "zone_table",
+      "expect": "ok",
+      "format": "zone_table",
+      "count": 10,
+      "zones": 6,
+      "blocks": 1,
+      "step": 60,
+      "first": 1001,
+      "last": 1007,
+      "answer_crc32": 3961518832,
+      "parent": "gpt2_local_base_ok.gpt2"
+    },
+    {
+      "name": "table_of_gpt2_by_time_segment_ok",
+      "file": "table_of_gpt2_by_time_segment_ok.gpzt",
+      "kind": "zone_table",
+      "expect": "ok",
+      "format": "zone_table",
+      "count": 4206,
+      "zones": 6,
+      "blocks": 1,
+      "step": 60,
+      "first": 1000,
+      "last": 1009,
+      "answer_crc32": 2569924830,
+      "parent": "gpt2_by_time_segment_ok.gpt2"
+    },
+    {
+      "name": "table_of_gpt2_pyr_131072",
+      "file": "table_of_gpt2_pyr_131072.gpzt",
+      "kind": "zone_table",
+      "expect": "ok",
+      "format": "zone_table",
+      "count": 131072,
+      "zones": 6,
+      "blocks": 0,
+      "step": 0,
+      "first": 0,
+      "last": 0,
+      "answer_crc32": 1590982301,
+      "parent": "gpt2_pyr_131072.gpt2"
+    },
+    {
+      "name": "table_open_short",
+      "file": "table_open_short.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "shorter than 512",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_only_its_header",
+      "file": "table_open_only_its_header.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "size mismatch",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_magic",
+      "file": "table_open_magic.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "magic",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_header_crc",
+      "file": "table_open_header_crc.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "header CRC-32",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_version",
+      "file": "table_open_version.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "version 2",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_kind",
+      "file": "table_open_kind.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "kind b'GPZU'",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_longer",
+      "file": "table_open_longer.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "size mismatch",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_size",
+      "file": "table_open_size.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "size mismatch",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_bytes_behind_the_rows",
+      "file": "table_open_bytes_behind_the_rows.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "don't fill the file",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_sections",
+      "file": "table_open_sections.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "size mismatch",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_reserved_60",
+      "file": "table_open_reserved_60.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "reserved",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_reserved_63",
+      "file": "table_open_reserved_63.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "reserved",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_reserved_136",
+      "file": "table_open_reserved_136.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "reserved",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_reserved_159",
+      "file": "table_open_reserved_159.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "reserved",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_reserved_188",
+      "file": "table_open_reserved_188.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "reserved",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_reserved_507",
+      "file": "table_open_reserved_507.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "reserved",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_numbers",
+      "file": "table_open_numbers.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "numbers of kind 1",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_zone_name",
+      "file": "table_open_zone_name.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "isn't where it must be",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_zone_later",
+      "file": "table_open_zone_later.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "isn't where it must be",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_zone_shorter",
+      "file": "table_open_zone_shorter.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "section ZONE CRC-32",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_data_name",
+      "file": "table_open_data_name.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "isn't where it must be",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_data_later",
+      "file": "table_open_data_later.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "isn't where it must be",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_data_shorter",
+      "file": "table_open_data_shorter.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "section DATA CRC-32",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_rows_name",
+      "file": "table_open_rows_name.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "isn't where it must be",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_rows_later",
+      "file": "table_open_rows_later.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "isn't where it must be",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_rows_shorter",
+      "file": "table_open_rows_shorter.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "section ROWS CRC-32",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_first_after_last",
+      "file": "table_open_first_after_last.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "impossible times",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_first_after_last_in_one_block",
+      "file": "table_open_first_after_last_in_one_block.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "impossible times",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "table_open_last_too_large",
+      "file": "table_open_last_too_large.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "impossible times",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_before_the_year_1",
+      "file": "table_open_before_the_year_1.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "impossible times",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_after_the_year_9999",
+      "file": "table_open_after_the_year_9999.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "impossible times",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_untimed_epoch",
+      "file": "table_open_untimed_epoch.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "impossible times",
+      "parent": "gpt2_untimed_65pts.gpt2"
+    },
+    {
+      "name": "table_open_untimed_last",
+      "file": "table_open_untimed_last.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "impossible times",
+      "parent": "gpt2_untimed_65pts.gpt2"
+    },
+    {
+      "name": "table_open_a_block_less",
+      "file": "table_open_a_block_less.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "rows have",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_more_zones",
+      "file": "table_open_more_zones.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "says 6 zones and has 7",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_zones_header",
+      "file": "table_open_zones_header.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "header CRC-32",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_zones_version",
+      "file": "table_open_zones_version.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "version 2",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_zones_names_crc",
+      "file": "table_open_zones_names_crc.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "names CRC-32",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_zones_name",
+      "file": "table_open_zones_name.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "id has 0 bytes",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_a_byte_behind_the_zones",
+      "file": "table_open_a_byte_behind_the_zones.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "size mismatch",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_verify_shapes_crc",
+      "file": "table_verify_shapes_crc.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "shapes CRC-32",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_shapes_damaged",
+      "file": "table_shapes_damaged.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "section ZONE CRC-32",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_use_row_0_crc",
+      "file": "table_use_row_0_crc.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "row 0 CRC-32",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_use_row_1_crc",
+      "file": "table_use_row_1_crc.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "row 1 CRC-32",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_use_row_4_crc",
+      "file": "table_use_row_4_crc.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "row 4 CRC-32",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_use_row_of_other_data",
+      "file": "table_use_row_of_other_data.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "row 1 CRC-32",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_use_row_of_other_data_2",
+      "file": "table_use_row_of_other_data_2.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "row 1 CRC-32",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_use_row_of_other_zones",
+      "file": "table_use_row_of_other_zones.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "row 1 CRC-32",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_use_row_number",
+      "file": "table_use_row_number.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "row 1 has another number",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_use_block_crc",
+      "file": "table_use_block_crc.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "block 1 CRC-32",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_verify_a_byte_behind_the_blocks",
+      "file": "table_verify_a_byte_behind_the_blocks.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "don't fill DATA",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_use_block_begins_in_the_zones",
+      "file": "table_use_block_begins_in_the_zones.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "block 0 isn't where",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_use_block_ends_in_the_rows",
+      "file": "table_use_block_ends_in_the_rows.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "block 3 isn't where",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_use_block_behind_the_rows",
+      "file": "table_use_block_behind_the_rows.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "block 2 isn't where",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_use_token_0",
+      "file": "table_use_token_0.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "for nothing",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_use_token_1",
+      "file": "table_use_token_1.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "for nothing",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_use_two_runs",
+      "file": "table_use_two_runs.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "two runs",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_use_too_few_numbers",
+      "file": "table_use_too_few_numbers.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "numbers, not",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_use_a_run_too_long",
+      "file": "table_use_a_run_too_long.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "numbers, not",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_use_a_number_too_many",
+      "file": "table_use_a_number_too_many.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "numbers, not",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_use_a_token_cut",
+      "file": "table_use_a_token_cut.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "end within a number",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_use_a_token_not_canonical",
+      "file": "table_use_a_token_not_canonical.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "canonical",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_use_an_empty_block",
+      "file": "table_use_an_empty_block.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "numbers, not",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_fingerprint",
+      "file": "table_open_fingerprint.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "other data",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_fingerprint_2",
+      "file": "table_open_fingerprint_2.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "other data",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_count",
+      "file": "table_open_count.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "all points",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_data_bytes",
+      "file": "table_open_data_bytes.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "other data",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_epoch",
+      "file": "table_open_epoch.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "other data",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_step",
+      "file": "table_open_step.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "other data",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_first",
+      "file": "table_open_first.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "none at its first",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_open_last",
+      "file": "table_open_last.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "none at its first",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_verify_data_crc",
+      "file": "table_verify_data_crc.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "section DATA CRC-32",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_verify_rows_crc",
+      "file": "table_verify_rows_crc.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "section ROWS CRC-32",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_use_totals",
+      "file": "table_use_totals.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "row 1 has other totals",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_use_totals_that_fall",
+      "file": "table_use_totals_that_fall.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "row 2 has other totals",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_use_last_totals",
+      "file": "table_use_last_totals.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "row 4 has other totals",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_verify_last_row_with_a_block",
+      "file": "table_verify_last_row_with_a_block.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "last row has a block",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_verify_blocks_in_another_order",
+      "file": "table_verify_blocks_in_another_order.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "block 0 isn't where",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_verify_other_shapes",
+      "file": "table_verify_other_shapes.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "other numbers",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_use_a_point_later_in_points",
+      "file": "table_use_a_point_later_in_points.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "impossible numbers",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_use_a_point_later_in_zones",
+      "file": "table_use_a_point_later_in_zones.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "impossible numbers",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_use_a_point_later_in_any_zone",
+      "file": "table_use_a_point_later_in_any_zone.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "impossible numbers",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_use_a_point_later_in_several_zones",
+      "file": "table_use_a_point_later_in_several_zones.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "impossible numbers",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_verify_a_point_later",
+      "file": "table_verify_a_point_later.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "other numbers",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_use_too_few_points_in_several_zones",
+      "file": "table_use_too_few_points_in_several_zones.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "impossible numbers",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_use_sums_beyond_64_bits",
+      "file": "table_use_sums_beyond_64_bits.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "other totals",
+      "parent": "gpt2_zone_points.gpt2"
+    },
+    {
+      "name": "table_use_a_point_less_than_there_are",
+      "file": "table_use_a_point_less_than_there_are.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "all points",
+      "parent": "gpt2_untimed_65pts.gpt2"
+    },
+    {
+      "name": "table_open_of_a_gpt",
+      "file": "table_open_of_a_gpt.gpzt",
+      "kind": "zone_table",
+      "expect": "err",
+      "error_match": "only a .gpt2",
+      "parent": "gpt_v1_4pts.gpt"
+    },
+    {
+      "name": "sidecar_zones",
+      "file": "sidecar_zones.gpri",
+      "kind": "sidecar",
+      "expect": "ok",
+      "format": "sidecar",
+      "count": 126,
+      "files": 1,
+      "pages": 9,
+      "parent": "gpt2_zone_points.gpt2",
+      "tables": {
+        "0_a-z": "table_of_gpt2_zone_points.gpzt",
+        "town": "table_of_gpt2_zone_points.gpzt"
+      },
+      "zones": [
+        [
+          "0_a-z",
+          "7ea2feb216f89217065c32422586b5df",
+          6,
+          514
+        ],
+        [
+          "town",
+          "7ea2feb216f89217065c32422586b5df",
+          6,
+          514
+        ]
+      ]
+    },
+    {
+      "name": "sidecar_n86_zones_without_a_set",
+      "file": "sidecar_n86_zones_without_a_set.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "have 0 bytes",
+      "reader": "open",
+      "parent": "gpt2_zone_points.gpt2",
+      "tables": {
+        "0_a-z": "table_of_gpt2_zone_points.gpzt",
+        "town": "table_of_gpt2_zone_points.gpzt"
+      }
+    },
+    {
+      "name": "sidecar_n87_zones_with_half_a_set",
+      "file": "sidecar_n87_zones_with_half_a_set.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "have 96 bytes",
+      "reader": "open",
+      "parent": "gpt2_zone_points.gpt2",
+      "tables": {
+        "0_a-z": "table_of_gpt2_zone_points.gpzt",
+        "town": "table_of_gpt2_zone_points.gpzt"
+      }
+    },
+    {
+      "name": "sidecar_n88_zones_65_sets",
+      "file": "sidecar_n88_zones_65_sets.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "have 4160 bytes",
+      "reader": "open",
+      "parent": "gpt2_zone_points.gpt2",
+      "tables": {
+        "0_a-z": "table_of_gpt2_zone_points.gpzt",
+        "town": "table_of_gpt2_zone_points.gpzt"
+      }
+    },
+    {
+      "name": "sidecar_n89_zones_without_a_name",
+      "file": "sidecar_n89_zones_without_a_name.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "can't have the name",
+      "reader": "open",
+      "parent": "gpt2_zone_points.gpt2",
+      "tables": {
+        "0_a-z": "table_of_gpt2_zone_points.gpzt",
+        "town": "table_of_gpt2_zone_points.gpzt"
+      }
+    },
+    {
+      "name": "sidecar_n90_zones_with_a_capital_letter",
+      "file": "sidecar_n90_zones_with_a_capital_letter.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "can't have the name",
+      "reader": "open",
+      "parent": "gpt2_zone_points.gpt2",
+      "tables": {
+        "0_a-z": "table_of_gpt2_zone_points.gpzt",
+        "town": "table_of_gpt2_zone_points.gpzt"
+      }
+    },
+    {
+      "name": "sidecar_n91_zones_whose_name_goes_on",
+      "file": "sidecar_n91_zones_whose_name_goes_on.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "can't have the name",
+      "reader": "open",
+      "parent": "gpt2_zone_points.gpt2",
+      "tables": {
+        "0_a-z": "table_of_gpt2_zone_points.gpzt",
+        "town": "table_of_gpt2_zone_points.gpzt"
+      }
+    },
+    {
+      "name": "sidecar_n92_zones_of_the_same_name",
+      "file": "sidecar_n92_zones_of_the_same_name.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "in the order of their names",
+      "reader": "open",
+      "parent": "gpt2_zone_points.gpt2",
+      "tables": {
+        "0_a-z": "table_of_gpt2_zone_points.gpzt",
+        "town": "table_of_gpt2_zone_points.gpzt"
+      }
+    },
+    {
+      "name": "sidecar_n93_zones_in_another_order",
+      "file": "sidecar_n93_zones_in_another_order.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "in the order of their names",
+      "reader": "open",
+      "parent": "gpt2_zone_points.gpt2",
+      "tables": {
+        "0_a-z": "table_of_gpt2_zone_points.gpzt",
+        "town": "table_of_gpt2_zone_points.gpzt"
+      }
+    },
+    {
+      "name": "sidecar_n94_zones_none",
+      "file": "sidecar_n94_zones_none.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "with 0 zones",
+      "reader": "open",
+      "parent": "gpt2_zone_points.gpt2",
+      "tables": {
+        "0_a-z": "table_of_gpt2_zone_points.gpzt",
+        "town": "table_of_gpt2_zone_points.gpzt"
+      }
+    },
+    {
+      "name": "sidecar_n95_zones_4097",
+      "file": "sidecar_n95_zones_4097.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "with 4097 zones",
+      "reader": "open",
+      "parent": "gpt2_zone_points.gpt2",
+      "tables": {
+        "0_a-z": "table_of_gpt2_zone_points.gpzt",
+        "town": "table_of_gpt2_zone_points.gpzt"
+      }
+    },
+    {
+      "name": "sidecar_n96_zones_in_64_bytes",
+      "file": "sidecar_n96_zones_in_64_bytes.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "in 64 bytes",
+      "reader": "open",
+      "parent": "gpt2_zone_points.gpt2",
+      "tables": {
+        "0_a-z": "table_of_gpt2_zone_points.gpzt",
+        "town": "table_of_gpt2_zone_points.gpzt"
+      }
+    },
+    {
+      "name": "sidecar_n97_zones_in_more_than_16_mib",
+      "file": "sidecar_n97_zones_in_more_than_16_mib.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "in 16777217 bytes",
+      "reader": "open",
+      "parent": "gpt2_zone_points.gpt2",
+      "tables": {
+        "0_a-z": "table_of_gpt2_zone_points.gpzt",
+        "town": "table_of_gpt2_zone_points.gpzt"
+      }
+    },
+    {
+      "name": "sidecar_n98_zones_reserved",
+      "file": "sidecar_n98_zones_reserved.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "reserved bytes in sidecar zones",
+      "reader": "open",
+      "parent": "gpt2_zone_points.gpt2",
+      "tables": {
+        "0_a-z": "table_of_gpt2_zone_points.gpzt",
+        "town": "table_of_gpt2_zone_points.gpzt"
+      }
+    },
+    {
+      "name": "sidecar_n99_zones_crc",
+      "file": "sidecar_n99_zones_crc.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "ZSET CRC-32",
+      "reader": "open",
+      "parent": "gpt2_zone_points.gpt2",
+      "tables": {
+        "0_a-z": "table_of_gpt2_zone_points.gpzt",
+        "town": "table_of_gpt2_zone_points.gpzt"
+      }
+    },
+    {
+      "name": "sidecar_n100_a_fifth_section_that_isnt_there",
+      "file": "sidecar_n100_a_fifth_section_that_isnt_there.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "isn't where",
+      "reader": "open",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n101_zones_named_as_pages",
+      "file": "sidecar_n101_zones_named_as_pages.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "isn't where",
+      "reader": "open",
+      "parent": "gpt2_zone_points.gpt2",
+      "tables": {
+        "0_a-z": "table_of_gpt2_zone_points.gpzt",
+        "town": "table_of_gpt2_zone_points.gpzt"
+      }
+    },
+    {
+      "name": "sidecar_n102_reserved_behind_four_sections",
+      "file": "sidecar_n102_reserved_behind_four_sections.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "reserved",
+      "reader": "open",
+      "parent": "gpt2_timed_wm.gpt2"
+    },
+    {
+      "name": "sidecar_n103_reserved_behind_five_sections",
+      "file": "sidecar_n103_reserved_behind_five_sections.gpri",
+      "kind": "sidecar",
+      "expect": "err",
+      "error_match": "reserved",
+      "reader": "open",
+      "parent": "gpt2_zone_points.gpt2",
+      "tables": {
+        "0_a-z": "table_of_gpt2_zone_points.gpzt",
+        "town": "table_of_gpt2_zone_points.gpzt"
+      }
     }
   ]
 }

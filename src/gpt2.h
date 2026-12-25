@@ -221,5 +221,10 @@ void gpt2_set_way_for_test(int way);
 /* Encodes an unsigned 64-bit integer as canonical LEB128 (1..10 bytes). Shared by pyramid blobs
  * and GPSCNT1 .counts tiles (step 33). */
 size_t gpt2_encode_leb128(uint64_t v, unsigned char out[10]);
+/* Reads one at *pp, which moves behind it, and refuses any other way of writing the same number. 0 or -1. */
+int gpt2_decode_leb128(const unsigned char **pp, const unsigned char *end, uint64_t *out);
+
+/* Two numbers that tell versions of something apart whose every change shows in these bytes, a multiple of 8 (docs/FORMAT.md 4.7). */
+void gpt2_fingerprint(const unsigned char *data, size_t size, uint64_t *fp1, uint64_t *fp2);
 
 #endif

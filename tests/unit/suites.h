@@ -32,6 +32,8 @@ extern const struct check_case wm_cases[];
 extern const size_t wm_cases_count;
 extern const struct check_case timeorder_cases[];
 extern const size_t timeorder_cases_count;
+extern const struct check_case zones_cases[];
+extern const size_t zones_cases_count;
 extern const struct check_case ahead_cases[];
 extern const size_t ahead_cases_count;
 extern const struct check_case server_cases[];

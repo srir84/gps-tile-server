@@ -2,7 +2,7 @@
 # step-28.sh: validates step 28 (DESIGN §12.9, TESTING §9):
 #   - Stripped binary <= 512 KiB and exact zlib-only runtime dependency allowlist (macOS + Linux)
 #   - Step 13 cross-build compatibility against Step 12's src/render.c
-#   - Uncompressed tools/embed.sh fallback (no python3) builds cleanly under C11 -Wpedantic -Werror
+#   - tools/embed.sh without python3 builds cleanly under C11 -Wpedantic -Werror
 #   - Tiny-cap slice & batch-flush unit builds (-DWM_HIST_NODE_CAP=1,7 -DTIME_COUNT_BATCH_CAP=128)
 #   - Real T-Drive 10.1M (8,911 raw CSVs in data/raw/tdrive_txt/ + data/build/tdrive-timed.gpt2):
 #     3-way exact per-bin parity across 6 boxes x bins={64,128,256}:
@@ -63,11 +63,11 @@ git show "${step12}:src/render.c" > "$cross_dir/src/render.c" || fail "can't rea
 env -u MAKEFLAGS -u MFLAGS make -C "$cross_dir" -s all B="$cross_dir/build" > /dev/null 2>&1 || fail "step 13 cross-build against step 12 render.c failed"
 ok "working tree links cleanly against step 12's src/render.c"
 
-# 3. Uncompressed tools/embed.sh fallback (no python3) + empty-asset C11 check.
+# 3. tools/embed.sh without python3, and an empty file.
 touch "$tmp_dir/empty.css"
-PYTHON=/nonexistent-py sh tools/embed.sh src/help.txt www/index.html www/app.css www/app.js "$tmp_dir/empty.css" > "$tmp_dir/www_uncomp.c" || fail "embed.sh od fallback failed"
-cc -std=c11 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror -Isrc -c "$tmp_dir/www_uncomp.c" -o "$tmp_dir/www_uncomp.o" || fail "uncompressed embed.sh output failed C11 compile"
-ok "tools/embed.sh uncompressed od fallback (incl. 0-byte asset) compiles cleanly under C11 -Werror"
+PYTHON=/nonexistent-py sh tools/embed.sh src/help.txt www/index.html www/app.css www/app.js "$tmp_dir/empty.css" > "$tmp_dir/www_uncomp.c" || fail "embed.sh without python3 failed"
+cc -std=c11 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror -Isrc -c "$tmp_dir/www_uncomp.c" -o "$tmp_dir/www_uncomp.o" || fail "embed.sh's output without python3 failed C11 compile"
+ok "tools/embed.sh without python3 (and with an empty file) compiles cleanly under C11 -Werror"
 
 # 4. Tiny-cap WM_HIST_NODE_CAP={1,7} and TIME_COUNT_BATCH_CAP=128 unit builds (proves slice & batch flush boundaries).
 for cap in 1 7; do
@@ -469,7 +469,42 @@ try:
             assert doc["total"] == sum(doc["counts"]) == cnt_http
     print(f"OK  /histogram 2-way exact per-bin parity ({len(boxes)} boxes x bins={{64,128,256}} vs independent raw CSVs & /count)")
 
-    # 2. Pinned ClickHouse 3-way SQL GROUP BY directly over raw CSVs at ALL 3 resolutions (64, 128, 256)!
+    # 2. Warm /histogram latency gates (20 warmups + 200 keep-alive samples). Before ClickHouse: ending its container takes
+    # several processors, which a timing needs.
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+    try:
+        for name, bbox, gate_ms in [
+            ("world", "-180,-85,180,85", 1.0),
+            ("z12_view", z12_bbox, 1.0),
+            ("downtown_city", "116.25,39.85,116.50,40.00", 5.0),
+            ("beijing_ring", "116.10,39.70,116.70,40.15", 5.0),
+            ("central_grid", "116.28,39.84,116.48,39.98", 5.0),
+        ]:
+            parts = []
+            for req_bins in (64, 128, 256):
+                path = f"/api/datasets/{ds_id}/histogram?bbox={bbox}&bins={req_bins}"
+                for _ in range(20):
+                    conn.request("GET", path)
+                    r = conn.getresponse()
+                    assert r.status == 200
+                    r.read()
+                samples = []
+                for _ in range(200):
+                    t0 = time.perf_counter()
+                    conn.request("GET", path)
+                    r = conn.getresponse()
+                    assert r.status == 200
+                    r.read()
+                    samples.append((time.perf_counter() - t0) * 1000.0)
+                samples.sort()
+                p50, p95, p99 = samples[100], samples[190], samples[198]
+                parts.append(f"b={req_bins}: p50={p50:.2f}ms p95={p95:.2f}ms p99={p99:.2f}ms")
+                assert p95 <= gate_ms, f"{name} bins={req_bins} p95={p95:.2f}ms > {gate_ms}ms"
+            print(f"OK  /histogram warm latency {name:12s} (gate p95<={gate_ms:.1f}ms): " + " | ".join(parts))
+    finally:
+        conn.close()
+
+    # 3. Pinned ClickHouse 3-way SQL GROUP BY directly over raw CSVs at ALL 3 resolutions (64, 128, 256)!
     if have_ch:
         raw_abs = str(pathlib.Path(raw_dir).resolve())
         ch_checked = 0
@@ -520,40 +555,6 @@ try:
                 assert ch_res[(name, rb)] == oracle[name][str(rb)], (name, rb)
                 ch_checked += 1
         print(f"OK  ClickHouse pinned SQL 3-way raw-CSV GROUP BY parity ({ch_checked} queries: {len(boxes)} boxes x bins={{64,128,256}})")
-
-    # 3. Warm /histogram latency gates (20 warmups + 200 keep-alive samples).
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
-    try:
-        for name, bbox, gate_ms in [
-            ("world", "-180,-85,180,85", 1.0),
-            ("z12_view", z12_bbox, 1.0),
-            ("downtown_city", "116.25,39.85,116.50,40.00", 5.0),
-            ("beijing_ring", "116.10,39.70,116.70,40.15", 5.0),
-            ("central_grid", "116.28,39.84,116.48,39.98", 5.0),
-        ]:
-            parts = []
-            for req_bins in (64, 128, 256):
-                path = f"/api/datasets/{ds_id}/histogram?bbox={bbox}&bins={req_bins}"
-                for _ in range(20):
-                    conn.request("GET", path)
-                    r = conn.getresponse()
-                    assert r.status == 200
-                    r.read()
-                samples = []
-                for _ in range(200):
-                    t0 = time.perf_counter()
-                    conn.request("GET", path)
-                    r = conn.getresponse()
-                    assert r.status == 200
-                    r.read()
-                    samples.append((time.perf_counter() - t0) * 1000.0)
-                samples.sort()
-                p50, p95, p99 = samples[100], samples[190], samples[198]
-                parts.append(f"b={req_bins}: p50={p50:.2f}ms p95={p95:.2f}ms p99={p99:.2f}ms")
-                assert p95 <= gate_ms, f"{name} bins={req_bins} p95={p95:.2f}ms > {gate_ms}ms"
-            print(f"OK  /histogram warm latency {name:12s} (gate p95<={gate_ms:.1f}ms): " + " | ".join(parts))
-    finally:
-        conn.close()
 
     # 4. Real-data ?max=N pixel contrast change + ?v=<fp> private immutable 200 / HEAD / reactor-inline 304.
     immut = "private, max-age=31536000, immutable"

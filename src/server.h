@@ -10,6 +10,7 @@
 #include "area.h"
 #include "tilefile.h"
 #include "www.h"
+#include "ztable.h"
 
 #define SERVER_MAX_DATASETS 32
 #define SERVER_MAX_ID 32
@@ -38,6 +39,7 @@ struct dataset {
     struct tilefile file;
     struct manifest *manifest; /* NULL for single-file .gpt/.gpt2; non-NULL for handle-backed .gpsm */
     const char *manifest_path; /* optional .gpsm path for server-owned open + atomic hot-reload */
+    const char *path;          /* where `file` is, if it has a name: beside it lie its tables of zones */
 };
 
 /* 1 if `id` is a valid dataset id: 1 to 32 of a-z 0-9 - _. */
@@ -119,6 +121,7 @@ enum route_kind {
     ROUTE_COUNT,     /* GET /api/datasets/{id}/count?(bbox=w,s,e,n|poly=lon0,lat0,...)[&t0=&t1=] */
     ROUTE_HISTOGRAM, /* GET /api/datasets/{id}/histogram?(bbox=w,s,e,n|poly=lon0,lat0,...)&bins=64|128|256 */
     ROUTE_HOTSPOTS,  /* GET /api/datasets/{id}/hotspots[?bbox=w,s,e,n][&t0=&t1=][&t0b=&t1b=][&k=1..8][&v=] */
+    ROUTE_ZONAL,     /* GET /api/datasets/{id}/zonal[?zones=SET[&t0=&t1=][&every=SECONDS][&zone=ID][&format=json|csv|gpzone][&zv=]] */
     ROUTE_EXPORT,    /* GET /api/datasets/{id}/export.csv?(bbox=...|poly=...)[&limit=N][&t0=&t1=][&include_time=1] */
     ROUTE_METRICS,   /* GET /metrics (Prometheus text exposition, reactor-inline) */
     ROUTE_HEALTHZ,   /* GET /healthz (JSON readiness/health probe, reactor-inline) */
@@ -151,6 +154,11 @@ struct route {
     int include_time;            /* 1 when opt-in &include_time=1 is set on ROUTE_EXPORT */
     int has_poly;                /* 1 when ?poly= replaces ?bbox= on COUNT, HISTOGRAM, or EXPORT */
     const char *poly_text;       /* decoded ?poly=, in the caller's buffer; checked on workers */
+    char zones[SERVER_MAX_ID + 1]; /* ROUTE_ZONAL: the name of a set of zones, or "" to list them */
+    char zone[ZONES_MOST_ID + 1];  /* only this one, or "" */
+    char zv[SERVER_VTAG_LEN + 1];  /* the version that the zones must have, or "" */
+    uint64_t every;                /* seconds, or 0 */
+    enum { ZONAL_JSON, ZONAL_CSV, ZONAL_SHAPES } format;
 };
 
 /* The decoded ?poly= text goes to poly_text (SERVER_POLY_BUF bytes), which must live as long as the route. Of a text that is
@@ -218,11 +226,6 @@ struct server_opts {
 
 /* 1 if `s` is a safe http(s)://host[:port] origin for CSP frame-ancestors (no path/query/whitespace/semicolons). */
 int server_valid_frame_origin(const char *s);
-
-/* Prepares one compiled-in www/ asset for serving: inflates zlib payloads (zsize > 0), returns
- * uncompressed payloads directly (zsize == 0, *owned_out = NULL), and verifies that the root map
- * page ("/") contains src="/app.js". Caller frees *owned_out when non-NULL. Returns 0 or -1. */
-int server_www_prepare_file(const struct www_file *f, const unsigned char **body_out, unsigned char **owned_out);
 
 /* Listens on host:port (port 0: any free port) and serves until killed. A client has `timeout` seconds
  * to send its whole request, min(timeout, 2) seconds idle between keep-alive requests, and 6 × timeout to

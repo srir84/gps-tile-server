@@ -1,4 +1,4 @@
-/* www.h: the map page and Leaflet (www/), compiled in by tools/embed.sh and served by server.c. */
+/* www.h: the command line's help, the map page and Leaflet (www/), as tools/embed.sh packs them into the program (unpack.h). */
 #ifndef WWW_H
 #define WWW_H
 
@@ -7,13 +7,15 @@
 struct www_file {
     const char *path; /* URL path: "/" for www/index.html, "/leaflet/leaflet.js", ... */
     const char *type; /* Content-Type */
-    const unsigned char *data; /* zlib-compressed payload when zsize > 0, else raw bytes */
-    size_t size;               /* exact uncompressed length in bytes */
-    size_t zsize;              /* compressed byte length in data[] (0 if uncompressed) */
+    const char *etag; /* of its bytes */
+    size_t at, size;  /* where it lies among the unpacked bytes */
 };
 
 extern const struct www_file www_files[];
 extern const size_t www_file_count;
-extern const struct www_file www_help; /* src/help.txt, what `gpstiles help` prints: not a page */
+extern const size_t www_help_size; /* src/help.txt, the first of the unpacked bytes: what `gpstiles help` prints */
+extern const size_t www_size;      /* of all of them */
+extern const unsigned char www_packed[];
+extern const size_t www_packed_size;
 
 #endif

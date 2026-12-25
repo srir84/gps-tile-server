@@ -230,8 +230,8 @@ def minify(path, text):
 def main():
     if len(sys.argv) != 2:
         raise SystemExit("usage: tools/minify.py FILE.js|FILE.css|FILE.html > OUT")
-    with open(sys.argv[1], encoding="utf-8") as f:
-        sys.stdout.write(minify(sys.argv[1], f.read()))
+    with open(sys.argv[1], encoding="utf-8", newline="") as f:
+        sys.stdout.buffer.write(minify(sys.argv[1], f.read()).encode("utf-8"))
 
 
 if __name__ == "__main__":

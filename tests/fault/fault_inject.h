@@ -16,6 +16,7 @@ enum fi_class {
     FI_THREAD,
     FI_TMPFILE,
     FI_STAT, /* fstat() */
+    FI_LINK, /* linkat(): not every file system has links */
     FI_CLASS_N
 };
 

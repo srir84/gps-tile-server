@@ -52,6 +52,7 @@ class Browser:
         args = [CHROME, "--headless=new", "--remote-debugging-pipe", "--no-first-run", "--no-default-browser-check",
                 *WEBGL[webgl], "--disable-extensions", "--disable-background-networking", "--disable-sync",
                 "--hide-scrollbars", "--mute-audio", "--js-flags=--max-old-space-size=512",  # a runaway page stops at 512 MB
+                "--disable-renderer-backgrounding",  # on a full machine macOS hardly lets the tab behind another one run at all
                 f"--user-data-dir={self.profile}",
                 f"--window-size={width},{height}", "about:blank"]
         if not internet:

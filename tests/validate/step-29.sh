@@ -508,7 +508,7 @@ assert s["failures"] == 0, s
 assert s["total_cpu_sec"] >= 86400.0 and s["total_cpu_hours"] >= 24.0, s
 crashes = glob.glob("build/fuzz/soak_logs/crash_*")
 assert not crashes, f"crash artifacts present in soak_logs: {crashes}"
-for req in ("gpt2", "gpt2_small", "wm", "for64", "http", "import", "counts", "manifest", "sidecar"):
+for req in ("gpt2", "gpt2_small", "wm", "for64", "http", "import", "counts", "manifest", "zones", "sidecar"):
     assert req in s["targets"] and s["targets"][req]["execs"] > 0, (req, s)
 print(
     f"  ok  libFuzzer soak verified on exact frozen evidence {cur_ehash[:12]} (src {cur_rhash[:12]}): "

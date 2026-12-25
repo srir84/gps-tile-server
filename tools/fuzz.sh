@@ -1,6 +1,6 @@
 #!/bin/bash
 # tools/fuzz.sh: build, smoke-test, soak (>= 24.0 real measured CPU-hours), and coverage-preserving
-# merge-minimize the 8 Clang libFuzzer targets with CRC-repairing custom mutators (DESIGN §12.9, TESTING §9).
+# merge-minimize the 9 Clang libFuzzer targets with CRC-repairing custom mutators (DESIGN §12.9, TESTING §9).
 # Usage:
 #   bash tools/fuzz.sh build [extra_cflags...]
 #   bash tools/fuzz.sh smoke [seconds_per_target]
@@ -60,7 +60,7 @@ PY
 
 FUZZ_CC="$(pick_fuzz_cc)" || { echo "fuzz.sh: no Clang with libFuzzer found" >&2; exit 2; }
 OUT_DIR="${FUZZ_OUT_DIR:-build/fuzz}"
-ALL_TARGETS=(for64 gpt2 wm http import counts manifest sidecar)
+ALL_TARGETS=(for64 gpt2 wm http import counts manifest zones sidecar)
 WASM_SRC="$(sed -n 's/^WASM_SRC *:= *//p' Makefile)" # the sidecar's target reads files with the browser reader
 
 build_targets_into() {
@@ -172,7 +172,7 @@ run_soak_impl() {
     mkdir -p "$work" "$logs"
     cp -R tests/fuzz/corpus/* "$work/"
 
-    # Launch 14 independent libFuzzer workers (up to 1 per core: ~98% CPU efficiency on Apple Silicon with 14 or more)
+    # Launch 15 independent libFuzzer workers (up to 1 per core: ~98% CPU efficiency on Apple Silicon with 14 or more)
     # and run rounds until measured process CPU-time (ru_utime + ru_stime via os.wait4) meets target!
     python3 -I -B - "$OUT_DIR" "${OUT_DIR}_small" "$work" "$logs" "$mode" "$val" "$rhash" "$ehash" "$git_head" <<'PY'
 import glob, json, math, os, re, signal, subprocess, sys, time, zlib
@@ -185,10 +185,11 @@ plan = [
     ("gpt2_small", small_dir, 2, 65536),
     ("wm",         out_dir,   2, 65536),
     ("for64",      out_dir,   1, 65536),
-    ("http",       out_dir,   2, 16384),
+    ("http",       out_dir,   1, 16384),
     ("import",     out_dir,   1, 16384),
     ("counts",     out_dir,   1, 65536),
     ("manifest",   out_dir,   1, 65536),
+    ("zones",      out_dir,   2, 65536),
     ("sidecar",    out_dir,   2, 65536),
 ]
 total_workers = sum(w for _, _, w, _ in plan)

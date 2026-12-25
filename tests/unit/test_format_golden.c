@@ -1,11 +1,13 @@
 /* Unit tests verifying all golden conformance vectors in tests/golden/format/ against the
  * production C decoders (build_add_mode, tilefile_check, tilefile_verify_buf, tilefile_code,
- * gpt2_read_code, wm_access, counts_wire_decode; steps 32–33). */
+ * gpt2_read_code, wm_access, counts_wire_decode; steps 32–33; ztable_open and zonal_answer, step 48). */
 #include "suites.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <zlib.h>
+#include <unistd.h>
 
 #include "build.h"
 #include "countswire.h"
@@ -15,6 +17,8 @@
 #include "tilefile.h"
 #include "verify.h"
 #include "wm.h"
+#include "zones.h"
+#include "ztable.h"
 
 static unsigned char *read_golden(const char *name, size_t *len_out)
 {
@@ -45,25 +49,30 @@ static unsigned char *read_golden(const char *name, size_t *len_out)
     return buf;
 }
 
-static size_t count_manifest_cases(void)
+/* manifest.json, with a 0 at its end, or NULL. */
+static char *read_list(void)
 {
     size_t len = 0u;
     unsigned char *raw = read_golden("manifest.json", &len);
-    if (raw == NULL)
-        return 0u;
-    char *s = malloc(len + 1u);
-    if (s == NULL) {
+    char *s = raw != NULL ? realloc(raw, len + 1u) : NULL;
+    if (s == NULL)
         free(raw);
+    else
+        s[len] = '\0';
+    return s;
+}
+
+static size_t count_manifest_cases(void)
+{
+    char *s = read_list();
+    if (s == NULL)
         return 0u;
-    }
-    memcpy(s, raw, len);
-    s[len] = '\0';
-    free(raw);
     size_t n = 0u;
     const char *p = s;
     while ((p = strstr(p, "\"kind\": \"")) != NULL) {
         p += 9;
-        n += strncmp(p, "sidecar\"", 8) != 0; /* read by the browser reader only: tests/e2e/test_remote.py */
+        /* The browser reader alone reads the first (tests/e2e/test_remote.py). golden_zones_and_tables_... finds the others itself. */
+        n += strncmp(p, "sidecar\"", 8) != 0 && strncmp(p, "zone", 4) != 0;
     }
     free(s);
     return n;
@@ -303,13 +312,14 @@ static void golden_gpt2_vectors_match_format_spec(void)
         {"gpt2_by_time_other_points.gpt2", 0, 0u, 0u, 0, "time_order"},
         {"gpt2_by_time_other_hour.gpt2", 0, 0u, 0u, 0, "time_order"},
         {"gpt2_two_chunks.gpt2", 1, 30000u, 0u, 1, NULL},
+        {"gpt2_zone_points.gpt2", 1, 126u, 0u, 1, NULL},
         {"gpt2_segment_1.gpt2", 1, 10u, 0u, 1, NULL},
         {"gpt2_segment_2.gpt2", 1, 8u, 0u, 1, NULL},
         {"gpt2_segment_3.gpt2", 1, 5u, 0u, 1, NULL},
         {"gpt2_rollup_of_1_and_3.gpt2", 1, 15u, 0u, 0, NULL},
     };
-    /* Total vectors across all 5 suites (12 + 6 + 78 + 17 + 56 = 169) MUST match manifest.json exactly. */
-    CHECK_EQ_U64(169u, (uint64_t)count_manifest_cases());
+    /* Total vectors across all 5 suites (12 + 6 + 79 + 17 + 56 = 170) MUST match manifest.json exactly. */
+    CHECK_EQ_U64(170u, (uint64_t)count_manifest_cases());
 
     for (size_t i = 0u; i < sizeof cases / sizeof cases[0]; i++) {
         size_t len = 0u;
@@ -604,6 +614,97 @@ static void golden_manifest_vectors_match_format_spec(void)
     }
 }
 
+/* 1 if the table is what counting the points of `file` in the zones in it gives. */
+static int table_is_right(const struct ztable *t, const struct zones_file *file)
+{
+    char err[256];
+    struct text shapes = {0};
+    const char *why = NULL;
+    struct zones *z = ztable_zones(t, &shapes) == ZONAL_OK ? zones_read((const unsigned char *)shapes.data, shapes.length, UINT64_MAX, &why) : NULL;
+    const int right = z != NULL && zones_count(z, file, ZONES_OR_MORE, NULL, t->fd, NULL, err, sizeof err) == 0;
+    zones_free(z);
+    free(shapes.data);
+    return right;
+}
+
+/* What the program has to do with each file is in its name (tools/gen_golden_format.py). */
+static void golden_zones_and_tables_match_format_spec(void)
+{
+    char *list = read_list();
+    unsigned zones = 0u, refused = 0u, right = 0u, broken = 0u, unfit = 0u, damaged = 0u, wrong = 0u;
+    CHECK(list != NULL);
+    for (const char *p = list; (p = strstr(p, "\"file\": \"")) != NULL;) {
+        char name[128], parent[160];
+        size_t len = 0u;
+        p += 9;
+        snprintf(name, sizeof name, "%.*s", (int)strcspn(p, "\""), p);
+        if (strncmp(name, "zones_", 6) == 0) {
+            unsigned char *data = read_golden(name, &len);
+            const char *why = NULL;
+            struct zones *z = data != NULL ? zones_read(data, len, UINT64_C(1) << 30, &why) : NULL;
+            const int ok = strncmp(name, "zones_ok_", 9) == 0;
+            CHECK(data != NULL && (z != NULL) == ok && (ok || strstr(why, "memory") == NULL)); /* a wrong file isn't one that needs more memory */
+            zones += ok != 0;
+            refused += ok == 0;
+            zones_free(z);
+            free(data);
+        }
+        if (strncmp(name, "table_", 6) != 0)
+            continue;
+        const char *kind = name + 6, *q = strstr(p, "\"parent\": \""), *answer = strstr(p, "\"answer_crc32\": "), *end = strchr(p, '}');
+        CHECK(q != NULL && q < end);
+        snprintf(parent, sizeof parent, "tests/golden/format/%.*s", (int)strcspn(q + 11, "\""), q + 11);
+        struct tilefile tf;
+        struct zones_file file = {.name = parent, .tf = &tf};
+        CHECK(tilefile_open(parent, &tf) == TILEFILE_OK);
+        CHECK((tilefile_header_fingerprint(&tf, &file.fp1, &file.fp2) == 0) == (tf.format == TILEFILE_FORMAT_V2));
+        unsigned char *data = read_golden(name, &len);
+        FILE *f = tmpfile();
+        CHECK(data != NULL && f != NULL && fwrite(data, 1u, len, f) == len && fflush(f) == 0);
+        struct ztable *t = NULL;
+        const enum ztable_status status = ztable_open(dup(fileno(f)), len, 1, &t);
+        const int open = strncmp(kind, "open_", 5) != 0;
+        CHECK(status == ZTABLE_OK || (status == ZTABLE_NOT_ONE && !open));
+        CHECK(status == ZTABLE_NOT_ONE || (ztable_unfit(t, &file, t) == NULL) == open);
+        broken += status == ZTABLE_NOT_ONE;
+        unfit += status == ZTABLE_OK && !open;
+        if (!open) {
+            ztable_close(t);
+        } else {
+            const struct ztable *const tables[1] = {t};
+            const struct zonal_ask ask = {.every = t->step};
+            struct text out = {0}, shapes = {0};
+            CHECK(zonal_answer(tables, 1u, "d", "s", &ask, &out) == (strncmp(kind, "use_", 4) == 0 ? ZONAL_CORRUPT : ZONAL_OK));
+            CHECK(ztable_zones(t, &shapes) == (strncmp(kind, "shapes_", 7) == 0 ? ZONAL_CORRUPT : ZONAL_OK));
+            if (strncmp(kind, "of_", 3) == 0) { /* the answer is the one that tools/format_ref.py gives */
+                CHECK(answer != NULL && answer < end);
+                CHECK_EQ_U64(strtoull(answer + 16, NULL, 10), crc32(0u, (const unsigned char *)out.data, (uInt)out.length));
+                CHECK(table_is_right(t, &file));
+                right++;
+            } else if (strncmp(kind, "verify_", 7) == 0) {
+                CHECK(!table_is_right(t, &file));
+                wrong++;
+            } else {
+                damaged++;
+            }
+            free(out.data);
+            free(shapes.data);
+            ztable_close(t);
+        }
+        tilefile_close(&tf);
+        fclose(f);
+        free(data);
+    }
+    free(list);
+    CHECK_EQ_U64(3u, zones);
+    CHECK_EQ_U64(7u, right);
+    CHECK_EQ_U64(59u, refused);
+    CHECK_EQ_U64(40u, broken);
+    CHECK_EQ_U64(9u, unfit);
+    CHECK_EQ_U64(31u, damaged);
+    CHECK_EQ_U64(8u, wrong);
+}
+
 const struct check_case format_golden_cases[] = {
     {"golden_pts_vectors_match_format_spec",
      "production C .pts reader (build_add_mode) disagreeing with docs/FORMAT.md golden vectors on untimed/timed auto-detect, bad magic/version/CRC/reserved/ts, or decoded codes (step 32)",
@@ -620,5 +721,8 @@ const struct check_case format_golden_cases[] = {
     {"golden_manifest_vectors_match_format_spec",
      "C GPSMAN1 .gpsm wire parser/encoder disagreeing with docs/FORMAT.md golden vectors or accepting any of the 44 negative manifest corruptions (steps 38, 41)",
      golden_manifest_vectors_match_format_spec},
+    {"golden_zones_and_tables_match_format_spec",
+     "the program accepting a .gpzone or .gpzt that breaks one rule of docs/FORMAT.md 8 or 9, answering from a damaged part of a table, or `verify` missing a number that the points don't give (step 48)",
+     golden_zones_and_tables_match_format_spec},
 };
 const size_t format_golden_cases_count = sizeof format_golden_cases / sizeof format_golden_cases[0];

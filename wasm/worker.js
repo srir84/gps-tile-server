@@ -22,7 +22,7 @@ let swPort = null;
 let opChain = Promise.resolve();
 let nextHandle = 1;
 const handles = new Map(); // handle -> { kind: "file"|"opfs"|"remote", file?, sync?, opfsName?, size, lastModified?, mutated }
-const datasets = new Map(); // id -> { id, filename, handle, dsPtr, persisted, opfsName, infoObj, vTag }
+const datasets = new Map(); // id -> { id, filename, handle, dsPtr, persisted, opfsName, infoObj, vTag, tables }
 const promised = new Set(); // ids of datasets that are being opened: nothing else gets these names
 const stats = { requests: 0, pngEncodes: 0, countsEncodes: 0, chunkReads: 0, bytesRead: 0, inline304: 0 };
 
@@ -35,13 +35,11 @@ function runExclusive(fn) {
   return next;
 }
 
-// Strict native server_valid_id() match: lowercase [a-z0-9_-]{1,32}
+// A name as the native server takes it: [a-z0-9_-], at most `most` of them, or "" if nothing is left.
+const plainName = (name, most) => name.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, most);
+
 function sanitizeDatasetId(filename, taken = datasets) {
-  let base = String(filename || "dataset").replace(/^.*[\\/]/, "");
-  base = base.replace(/\.(gpt2|gpsm|gpt)$/i, "").toLowerCase();
-  base = base.replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
-  if (!base) base = "dataset";
-  if (base.length > 26) base = base.slice(0, 26);
+  const base = plainName(String(filename || "").replace(/^.*[\\/]/, "").replace(/\.(gpt2|gpsm|gpt)$/i, ""), 26) || "dataset";
   let id = base;
   let n = 2;
   while (datasets.has(id) || taken.has(id) || promised.has(id)) {
@@ -192,7 +190,7 @@ function releaseHandle(handle) {
 
 function closeEntry(ds) {
   if (mod && ds.dsPtr) mod._gpsw_close(ds.dsPtr);
-  for (const h of [ds.handle, ...(ds.segHandles || [])]) releaseHandle(h);
+  for (const h of [ds.handle, ...(ds.segHandles || []), ...[...ds.tables.values()].flat()]) releaseHandle(h);
 }
 
 function closeDatasetInternal(id) {
@@ -296,6 +294,7 @@ async function openManifestFiles(manifestFile, companionFiles) {
         opfsName: null,
         infoObj,
         vTag: infoObj.v || "",
+        tables: new Map(),
       };
       datasets.set(id, entry);
       return entry;
@@ -333,6 +332,7 @@ function openHandleAsDataset(handle, size, id, filename, persisted, opfsName, pu
       opfsName: opfsName || null,
       infoObj,
       vTag: infoObj.v || "",
+      tables: new Map(), // of zones: the name of a set -> the handles of its tables
     };
     if (publish) datasets.set(id, entry);
     return entry;
@@ -343,6 +343,55 @@ function openHandleAsDataset(handle, size, id, filename, persisted, opfsName, pu
     releaseHandle(handle);
     throw err;
   }
+}
+
+/* ---- Zones (step 48): gpstiles zones writes a table for each file of the data, X.gpt2.SET.gpzt ---- */
+
+// Opens a set of zones: a table for each file with points, in their order. sizes: null if they lie on a server. -> 0, or an HTTP status
+function openTables(ds, name, tables, sizes) {
+  const numbers = new Uint8Array(new Int32Array(tables).buffer);
+  return withCString(name, (n) => withBytes(numbers, (t) => (sizes
+    ? withBytes(new Uint8Array(new BigUint64Array(sizes.map(BigInt)).buffer), (s) => mod._gpsw_zone_open(ds.dsPtr, n, t, s))
+    : mod._gpsw_zone_open(ds.dsPtr, n, t, 0))));
+}
+
+// Opens tables of zones that somebody picked. Each belongs to the open files that it was made from, whatever its name is by now: only the set's
+// name comes from there. -> what went wrong, a line for each
+async function openZoneFiles(files) {
+  await ensureWasm();
+  const errors = [], idle = new Set(files.map((f) => f.name));
+  const local = (file) => {
+    handles.set(nextHandle, { kind: "file", file, size: file.size, lastModified: file.lastModified, mutated: false });
+    return nextHandle++;
+  };
+  for (const ds of datasets.values()) {
+    const sets = new Map(), n = ds.remote ? 0 : mod._gpsw_zone_files(ds.dsPtr); // set -> its tables, in the order of the data's files
+    for (const file of n ? files : []) {
+      const table = local(file), at = mod._gpsw_zone_file(ds.dsPtr, table, BigInt(file.size));
+      const name = plainName(file.name.replace(/\.gpzt$/i, "").replace(/^.*\./, ""), 32) || "zones";
+      if (at < 0) {
+        releaseHandle(table);
+        continue;
+      }
+      idle.delete(file.name);
+      if (!sets.has(name)) sets.set(name, new Array(n).fill(0));
+      releaseHandle(sets.get(name)[at]);
+      sets.get(name)[at] = table;
+    }
+    for (const [name, tables] of sets) {
+      const have = tables.filter(Boolean);
+      if (have.length < n) errors.push(`zones ${name}: only ${have.length} of the ${n} files of ${ds.id} have a table here`);
+      else if (openTables(ds, name, tables, tables.map((t) => handles.get(t).size)) !== 0) errors.push(`zones ${name}: ${lastError()}`);
+      else {
+        for (const old of ds.tables.get(name) || []) releaseHandle(old);
+        ds.tables.set(name, tables);
+        continue;
+      }
+      for (const t of have) releaseHandle(t);
+    }
+  }
+  for (const name of idle) errors.push(`${name}: isn't a table of zones for a file that is open (gpstiles zones makes them)`);
+  return errors;
 }
 
 async function openFile(file, keep, progressCb) {
@@ -681,8 +730,8 @@ function probeHandleAlive(ds) {
   return true;
 }
 
-// Keep bad escapes and duplicates until their parameter's turn. A bad snapshot comes last.
-function areaParams(search, allowed) {
+// Keep bad escapes and duplicates until their parameter's turn. A bad snapshot comes last. any: the one that is a text, whose bytes can be any.
+function areaParams(search, allowed, any = "") {
   const q = new Map(), twice = new Set();
   const raw = search.startsWith("?") ? search.slice(1) : search;
   for (const part of raw ? raw.split("&") : []) {
@@ -693,13 +742,30 @@ function areaParams(search, allowed) {
       twice.add(name);
       continue;
     }
-    // Native query_value decodes bytes, leaves '+' alone and rejects NUL.
+    // As query_text() in src/server.c: bytes are decoded, NUL is refused, and a + is a space in a text, else itself.
     // Non-ASCII bytes each count as one invalid character in these ASCII grammars.
-    const value = part.slice(eq + 1).replace(/%([0-9a-f]{2})?/gi, (_, hex) =>
+    const value = part.slice(eq + 1).replace(/\+/g, name === any ? " " : "+").replace(/%([0-9a-f]{2})?/gi, (_, hex) =>
       hex ? String.fromCharCode(parseInt(hex, 16)) : "\0");
-    q.set(name, value.includes("\0") ? null : value.replace(/[\x80-\xff]/g, "!"));
+    q.set(name, value.includes("\0") ? null : name === any ? value : value.replace(/[\x80-\xff]/g, "!"));
   }
   return { q, twice };
+}
+
+// The window of time: {has, t0, t1}, or {error}, an answer.
+function windowOf(ds, { q, twice }) {
+  const no = (why) => ({ error: textResp(400, why) });
+  if (!q.has("t0") && !q.has("t1")) return { has: false, t0: 0n, t1: 0n };
+  if (twice.has("t0") || twice.has("t1")) return no("t0 or t1 is given more than once");
+  const a = q.get("t0"), b = q.get("t1");
+  if (a === undefined || b === undefined) return no("t0 and t1 must both be set");
+  if (a === null || b === null) return no("t0 or t1 has a bad %-escape");
+  const signed = (s) => s.length <= 31 && /^-?\d+$/.test(s) ? BigInt(s) : null;
+  const t0 = signed(a), t1 = signed(b);
+  if (t0 === null || t1 === null || BigInt.asIntN(64, t0) !== t0 || BigInt.asIntN(64, t1) !== t1)
+    return no("t0 and t1 must be whole signed integers");
+  if (t0 > t1) return no("t0 must be <= t1");
+  if (!ds.infoObj.time) return no("dataset has no time index");
+  return { has: true, t0, t1 };
 }
 
 function areaError(rc) {
@@ -721,8 +787,6 @@ function areaResponse(ds, sub, search, method, ifNoneMatch, start) {
   }
   const { q, twice } = params;
   let bins = 0, limit = 0, includeTime = 0;
-  const hasTime = q.has("t0") || q.has("t1");
-  let t0 = 0n, t1 = 0n;
   if (hist) {
     const b = q.get("bins");
     if (b === null) return textResp(400, "bins has a bad %-escape");
@@ -738,19 +802,9 @@ function areaResponse(ds, sub, search, method, ifNoneMatch, start) {
     if (!/^\d{1,9}$/.test(value) || limit < 1 || limit > 1000000)
       return textResp(400, "limit must be a whole number from 1 to 1000000");
   }
-  if (hasTime) {
-    if (twice.has("t0") || twice.has("t1")) return textResp(400, "t0 or t1 is given more than once");
-    const a = q.get("t0"), b = q.get("t1");
-    if (a === undefined || b === undefined) return textResp(400, "t0 and t1 must both be set");
-    if (a === null || b === null) return textResp(400, "t0 or t1 has a bad %-escape");
-    const signed = (s) => s.length <= 31 && /^-?\d+$/.test(s) ? BigInt(s) : null;
-    t0 = signed(a);
-    t1 = signed(b);
-    if (t0 === null || t1 === null || BigInt.asIntN(64, t0) !== t0 || BigInt.asIntN(64, t1) !== t1)
-      return textResp(400, "t0 and t1 must be whole signed integers");
-    if (t0 > t1) return textResp(400, "t0 must be <= t1");
-  }
-  if ((hist || hasTime) && !ds.infoObj.time) return textResp(400, "dataset has no time index");
+  const { has: hasTime, t0, t1, error } = windowOf(ds, params);
+  if (error) return error;
+  if (hist && !ds.infoObj.time) return textResp(400, "dataset has no time index");
   if (q.has("include_time")) {
     const v = q.get("include_time");
     if (v === null) return textResp(400, "include_time has a bad %-escape");
@@ -781,6 +835,53 @@ function areaResponse(ds, sub, search, method, ifNoneMatch, start) {
   if (poly && shape.length > 3199) return textResp(422, "poly exceeds 3199 decoded bytes");
 
   return runArea(ds, shape, { poly, bins, limit, includeTime, hasTime, t0, t1 }, method, ifNoneMatch, start);
+}
+
+// GET /api/datasets/ID/zonal, as zonal_route() and answer_zonal() in src/server.c: how many points are in each zone.
+function zonalResponse(ds, sub, search, method, ifNoneMatch, start) {
+  const params = areaParams(search, ["zones", "t0", "t1", "every", "zone", "format", "snapshot", "zv"], "zone");
+  if (!params) return textResp(400, "unknown parameter: zonal takes zones, t0, t1, every, zone, format, snapshot, zv");
+  const { q, twice } = params;
+  const get = (name, most) => (twice.has(name) || (q.get(name) || "").length > most ? null : q.get(name)); // null: it is wrong
+  const zones = get("zones", 32), zone = get("zone", 64), zv = get("zv", 32), format = get("format", 23), every = get("every", 23);
+  if (zones === undefined ? search.length > 1 : !/^[a-z0-9_-]+$/.test(zones || "")) return textResp(400, "zones must be one set's name, 1 to 32 of a-z 0-9 - _");
+  if (zone === null) return textResp(400, "zone must be one zone's id, at most 64 bytes");
+  if (zv === null) return textResp(400, "zv must be the zones' version from zonal");
+  const kind = format === undefined ? 0 : ["json", "csv", "gpzone"].indexOf(format);
+  if (kind < 0) return textResp(400, "format must be json, csv or gpzone");
+  if (every !== undefined && (!/^[1-9]\d*$/.test(every || "") || BigInt(every) >> 64n)) return textResp(400, "every must be a whole number of seconds");
+  const { has, t0, t1, error } = windowOf(ds, params), moved = error || snapshotError(ds, q, twice);
+  if (moved && moved.status === 400) return moved;
+  if (!probeHandleAlive(ds)) return textResp(500, mod._gpsw_is_bad(ds.dsPtr) === 1 ? "corrupt dataset" : "mutated dataset");
+  if (moved) return moved;
+
+  if (mod._gpsw_zone_sets(ds.dsPtr) !== 0) return textResp(500, lastError());
+  let bytes = readOutBytes(), last = false; // last: this answer stays right for ever
+  if (zones !== undefined) {
+    const set = JSON.parse(dec.decode(bytes)).zones.find((z) => z.name === zones);
+    if (mod._gpsw_zone_files(ds.dsPtr) === 0) return textResp(404, "this dataset can't have zones");
+    if (!set) return textResp(404, `${partsOf(ds)[0]}.${zones}.gpzt isn't there${ds.remote ? ", or the data's sidecar doesn't say so: gpstiles zones makes it, then tools/site.py the sidecar" : ": gpstiles zones makes it"}`);
+    if (ds.remote) openRemoteZones(ds, set);
+    if (zv && zv !== set.zv) return textResp(409, `the zones' version is now ${set.zv}`);
+    const id = Uint8Array.from(`${zone || ""}\0`, (c) => c.charCodeAt(0));
+    const rc = withCString(zones, (n) => withBytes(id, (p) => mod._gpsw_zonal(ds.dsPtr, n, zone ? p : 0, Number(has), t0, t1, BigInt(every || 0), kind)));
+    if (rc !== 0) return textResp(rc, lastError());
+    bytes = readOutBytes();
+    last = Boolean(zv) && q.has("snapshot");
+  }
+  const headers = {
+    "Cache-Control": last ? "private, max-age=31536000, immutable" : "no-cache",
+    "Server-Timing": formatServerTiming(performance.now() - start), ...snapshotOf(ds),
+  };
+  if (etagMatches(ifNoneMatch, null)) return { status: 304, headers, body: new ArrayBuffer(0) };
+  headers["Content-Type"] = ["application/json", "text/csv; charset=utf-8", "application/octet-stream"][kind];
+  return { status: 200, headers, body: method === "HEAD" ? new ArrayBuffer(0) : bytes.buffer };
+}
+
+// The names of a dataset's files with points.
+function partsOf(ds) {
+  if (ds.remote) return ds.remote.parts.map((f) => f.name);
+  return (ds.consumedSegNames || [ds.filename.replace(/^.*[\\/]/, "")]).slice(0, mod._gpsw_zone_files(ds.dsPtr));
 }
 
 // The header that says of which version an answer is.
@@ -903,11 +1004,11 @@ function handleHttp(req) {
     };
   }
 
-  const area = /^\/api\/datasets\/([^/]+)(\/(?:count|histogram|export\.csv))$/.exec(pathname);
+  const area = /^\/api\/datasets\/([^/]+)(\/(?:count|histogram|export\.csv|zonal))$/.exec(pathname);
   if (area) {
     const ds = datasets.get(area[1]);
     if (!ds) return textResp(404, "unknown dataset");
-    return areaResponse(ds, area[2], search || "", method, ifNoneMatch, t0);
+    return (area[2] === "/zonal" ? zonalResponse : areaResponse)(ds, area[2], search || "", method, ifNoneMatch, t0);
   }
 
   const parsedQ = parseQuery(search || "");
@@ -1127,8 +1228,9 @@ function gpsWrong(handle, offBig, lenBig) {
 const ABSENT = -2147483647;
 
 function remoteRead(file, ptr, len, off) {
-  if (off > file.size) return -EIO;
-  const to = Math.min(off + len, file.size);
+  const end = file.size || Infinity; // a table's size isn't known before its start is here
+  if (off > end) return -EIO;
+  const to = Math.min(off + len, end);
   if (to === off) return 0;
   if (!file.has(off, to, run)) {
     run.add(file, off, to);
@@ -1152,25 +1254,29 @@ async function askRemote(question, { signal, repair, large }) {
     for (let round = 0; ; round++) {
       stillAsked();
       const now = new Run(left), counted = { ...stats };
-      let result;
+      let result, failed = null;
       run = now;
       mod._gpsw_remote_begin();
       try {
         result = question();
+      } catch (e) {
+        failed = e;
       } finally {
         run = null;
       }
       const missing = mod._gpsw_remote_missing(), damaged = mod._gpsw_remote_damaged();
-      if (!missing && !damaged) return result;
+      if (!missing && !damaged && !failed) return result;
       Object.assign(stats, counted); // as if this run hadn't been
       if (now.over)
         throw new RemoteError(422, large || `the answer lies in more than ${REMOTE_BUDGET >> 20} MB of the file on the server: ask about a smaller place or a shorter time`);
       if (round === REMOTE_ROUNDS) throw new RemoteError(500, "the question needs too many steps");
       Object.assign(me, { uses: now.uses, wants: now.wants });
       try {
+        const reason = !missing && !damaged && failed;
+        if (reason && now.wrong.size === 0) throw reason;
         for (const [piece, [file, from, to]] of now.wrong) {
           wrong.set(piece, (wrong.get(piece) || 0) + 1);
-          if (wrong.get(piece) > REMOTE_REPAIRS) throw new RemoteError(500, "changed or damaged on the server", "changed", file);
+          if (wrong.get(piece) > REMOTE_REPAIRS) throw reason || new RemoteError(500, "changed or damaged on the server", "changed", file);
           net.doubt(file, from, to);
         }
         if (damaged && now.wrong.size === 0) throw new RemoteError(500, `changed or damaged on the server (${lastError()})`, "changed");
@@ -1214,24 +1320,64 @@ function roomFor(me) {
 }
 
 async function answerRemote(req, id, signal) {
-  const since = performance.now(), { url } = datasets.get(id).remote;
-  let asked = datasets.get(id);
+  const since = performance.now(), { url } = datasets.get(id).remote, zonal = req.pathname.endsWith("/zonal");
+  let asked = datasets.get(id), bare = null; // bare: open without its sidecar, which can't be had
+  const lacks = (ds) => zonal && !ds.remote.side && ds !== bare; // only the sidecar knows the names of the zones
   const repair = async (e) => {
     const ds = datasets.get(id);
-    if (ds && ds === asked) await reopenRemote(id, ds, e); // else it was, for another question
+    if (ds && ds.remote && lacks(ds)) {
+      await findSidecar(id, ds);
+      bare = ds;
+    } else if (ds && ds === asked) await reopenRemote(id, ds, e); // else it was, for another question
     asked = datasets.get(id);
   };
   const question = () => {
     const ds = datasets.get(id); // meanwhile somebody may have opened another file of this name
     if (!ds || !ds.remote || ds.remote.url !== url) throw new RemoteError(404, "this dataset was closed");
+    if (lacks(ds)) throw new RemoteError(500, "open without its sidecar", "none");
     return handleHttp({ ...req, since });
   };
   try {
     return await askRemote(question, { signal, repair });
   } catch (e) {
-    if (e instanceof RemoteError) return textResp(e.status, e.message);
-    throw e;
+    if (!(e instanceof RemoteError)) throw e;
+    const table = e.file && e.file.name.endsWith(".gpzt"); // about these it says what the server says
+    if (table && e.kind === "none") return textResp(404, `${e.file.name} isn't there: gpstiles zones makes it`);
+    return textResp(e.status, table && e.status === 404 ? `${e.file.name} ${e.reason}` : e.message);
   }
+}
+
+// Opens the tables of a set of zones, which lie beside the data's files, unless they are open. They are read like these: piece by piece, and in a
+// run in which something is missing whoever asks goes on. Until a table is open, anything may have come in its place, such as a page to log in: then
+// all of that is fetched again.
+function openRemoteZones(ds, { name, zv }) {
+  const { tables, remote } = ds;
+  if (remote.open.has(name)) return;
+  if (!tables.has(name)) {
+    tables.set(name, remote.parts.map((part) => {
+      const url = new URL(part.url);
+      url.pathname += `.${name}.gpzt`;
+      const file = net.open(url.href, remote.files);
+      file.sure = false;
+      file.tag = `${encodeURIComponent(file.url)}/${zv}-${ds.vTag}`;
+      handles.set(nextHandle, { kind: "remote", file, size: 0, mutated: false });
+      return nextHandle++;
+    }));
+  }
+  const own = tables.get(name), rc = openTables(ds, name, own, null);
+  if (mod._gpsw_remote_missing() || mod._gpsw_remote_damaged()) return;
+  if (rc !== 0) {
+    const handle = own[Number(mod._gpsw_out_u64(0))];
+    gpsWrong(handle, 0n, 1n);
+    throw new RemoteError(rc, lastError(), "changed", handles.get(handle).file);
+  }
+  for (const { file } of own.map((handle) => handles.get(handle))) {
+    const size = new Uint8Array(8);
+    file.copy(48, 56, size); // it says so itself
+    file.size = Number(new DataView(size.buffer).getBigUint64(0, true));
+    file.sure = true;
+  }
+  remote.open.add(name);
 }
 
 function withBytes(bytes, fn) {
@@ -1253,13 +1399,13 @@ function about(file, bytes, call) {
   });
 }
 
-// The part of a sidecar that the reader needs at once, or null if there is none.
-async function sidecarRoot(side) {
+// The part of a sidecar that the reader needs at once, or null if there is none. must: an error if it can't be had.
+async function sidecarRoot(side, must) {
   let start;
   try {
     start = await net.first(side, REMOTE_START, REMOTE_HEAD);
   } catch (e) {
-    if (e instanceof RemoteError) return null;
+    if (e instanceof RemoteError && !must) return null;
     throw e;
   }
   await ensureWasm();
@@ -1283,7 +1429,8 @@ function filesOf(manifest, head) {
   });
 }
 
-// Opens the data at `url`: with the sidecar beside it, if there is one and it fits, or else without.
+// Opens the data at `url`. sidecar: "" without, "all" with the one beside it, if it can be read, "must" only with it, "start" with what it says at its
+// start: the histograms and the zones. Its pages are the index of the data, which the data have, too.
 async function openRemoteOnce(url, id, sidecar) {
   const files = [], own = []; // of the dataset, and the reader's numbers for those that it reads
   const numberOf = (file) => {
@@ -1296,13 +1443,13 @@ async function openRemoteOnce(url, id, sidecar) {
     net.batch++; // it isn't answered later because of what others ask
     const several = /\.gpsm$/i.test(new URL(url).pathname), data = net.open(url, files);
     const side = sidecar ? net.open(Object.assign(new URL(url), { pathname: `${new URL(url).pathname}.gpri` }).href, files) : null;
-    const [head, root] = await Promise.all([net.first(data, several ? REMOTE_MANIFEST : REMOTE_HEAD, REMOTE_HEAD), side && sidecarRoot(side)]);
+    const [head, root] = await Promise.all([net.first(data, several ? REMOTE_MANIFEST : REMOTE_HEAD, REMOTE_HEAD), side && sidecarRoot(side, sidecar === "must")]);
     await ensureWasm();
     if (!several && dec.decode(head.subarray(0, 8)) !== "GPSTILE2") throw new RemoteError(500, "isn't a .gpt2 file", "changed", data);
     if (head.length < REMOTE_HEAD) throw new RemoteError(500, "is too short to be a .gpt2 or .gpsm file", "changed", data);
     if (!several && !data.size) data.size = Number(new DataView(head.buffer).getBigUint64(328, true)); // the server hasn't told it
-    const numbers = new Int32Array((several ? filesOf(data, head) : [data]).map(numberOf)), sideNumber = root ? numberOf(side) : -1;
-    // With a sidecar this needs nothing more. Without one the reader goes through all of the files' indexes.
+    const numbers = new Int32Array((several ? filesOf(data, head) : [data]).map(numberOf)), sideNumber = root && sidecar !== "start" ? numberOf(side) : -1;
+    // With a sidecar this needs nothing more. Without its pages the reader goes through all of the files' indexes.
     const question = () => withCString(id, (idPtr) => withBytes(root || new Uint8Array(0), (p) => withBytes(head, (q) => withBytes(new Uint8Array(numbers.buffer), (n) =>
       mod._gpsw_open_remote(p, root ? root.length : 0, sideNumber, q, head.length, n, numbers.length, BigInt(data.size), idPtr)))));
     dsPtr = await askRemote(() => {
@@ -1312,14 +1459,18 @@ async function openRemoteOnce(url, id, sidecar) {
       return p;
     }, { large: `${data.name}: its index has more than ${REMOTE_BUDGET >> 20} MB. That takes a sidecar beside it (tools/site.py makes one)` });
     if (mod._gpsw_info_json(dsPtr) !== 0) throw new Error(lastError());
-    const infoObj = JSON.parse(dec.decode(readOutBytes()));
+    const infoObj = JSON.parse(dec.decode(readOutBytes())), parts = own.slice(0, mod._gpsw_zone_files(dsPtr)).map((h) => handles.get(h).file);
     if (!several) data.tag = `${encodeURIComponent(url)}/${infoObj.v}`;
     if (root) side.tag = `${encodeURIComponent(side.url)}/${new DataView(root.buffer).getUint32(508, true).toString(16)}`; // its header's CRC-32
     if (several) net.close(data);
     if (side && !root) net.close(side);
     return {
-      id, filename: data.name, handle: own[0], segHandles: own.slice(1), dsPtr, persisted: false, opfsName: null, infoObj, vTag: infoObj.v || "",
-      remote: { url, side: root ? side : null, reopening: null, bytes: files.reduce((n, f) => n + f.size, 0) },
+      id, filename: data.name, handle: own[0], segHandles: own.slice(1), dsPtr, persisted: false, opfsName: null, infoObj, vTag: infoObj.v || "", tables: new Map(),
+      // index: where it is from. parts: the files with points. open: the names of the sets of zones whose tables are open. running: see once()
+      remote: {
+        url, side: root ? side : null, index: root ? `${sidecar === "start" ? "the data, " : ""}${side.tag}` : "", bytes: files.reduce((n, f) => n + f.size, 0),
+        files, parts, open: new Set(), running: new Map(),
+      },
     };
   } catch (e) {
     if (dsPtr) mod._gpsw_close(dsPtr);
@@ -1329,15 +1480,15 @@ async function openRemoteOnce(url, id, sidecar) {
   }
 }
 
-// What comes may not fit together, because it is just being replaced: tries again. The third time it is done without the sidecar:
-// that only says where to look, and all it says is in the data as well.
-async function openRemoteEntry(url, id, sidecar = true) {
+// What comes may not fit together, because it is just being replaced, or be damaged on its way: tries again. The fifth time it is done without the
+// sidecar: that only says where to look, and all it says is in the data as well, but for the names of the zones.
+async function openRemoteEntry(url, id, sidecar = "all") {
   for (let n = 1; ; n++) {
     try {
-      return await openRemoteOnce(url, id, sidecar && n < 3);
+      return await openRemoteOnce(url, id, n < 5 ? sidecar : "");
     } catch (e) {
       const again = e instanceof RemoteError && (e.kind === "changed" || (e.kind === "none" && e.file.url !== url));
-      if (!again || n === 5) throw e;
+      if (!again || n === 7) throw e;
     }
   }
 }
@@ -1405,24 +1556,55 @@ async function openUrls(addresses, atStart, tell) {
   return errors;
 }
 
-// The data were replaced, it seems, or something is damaged: opens dataset `ds` again, once for all questions that find that out.
-// Without its sidecar, if that is what is wrong, or if nobody knows what is.
-function reopenRemote(id, ds, reason) {
-  const { url, side } = ds.remote;
-  if (!ds.remote.reopening) {
-    ds.remote.reopening = openRemoteEntry(url, id, Boolean(reason.file) && reason.file !== side).then((entry) => {
-      const open = datasets.get(id) === ds, same = entry.vTag === ds.vTag && !entry.remote.side === !side;
-      if (open && !same) datasets.set(id, entry); // in its place
-      closeEntry(open && !same ? ds : entry);
-      if (open && same) throw reason; // what is wrong stays wrong: the other questions can go on
-    }, (e) => {
-      throw new RemoteError(500, `${reason.message}, and it can't be opened again: ${e.message}`);
-    }).catch((e) => {
-      setTimeout(() => { ds.remote.reopening = null; }, 1000); // the next question may try again, but not at once
-      throw e;
-    });
-  }
-  return ds.remote.reopening;
+// Does `work` for all questions that need `what` of a dataset at the same time, and again a second later at the earliest. -> what it returns, or its error
+function once(ds, what, work) {
+  const { running } = ds.remote;
+  if (!running.has(what)) running.set(what, work().catch((e) => e).finally(() => setTimeout(() => running.delete(what), 1000)));
+  return running.get(what);
+}
+
+// Puts an entry in the place of `ds`, or closes it if that isn't wanted, or something else is there by now.
+function replace(id, ds, entry, wanted = true) {
+  const take = wanted && datasets.get(id) === ds;
+  if (take) datasets.set(id, entry);
+  closeEntry(take ? ds : entry);
+}
+
+// The data or the sidecar were replaced, it seems, or something is damaged: opens dataset `ds` again, once for all questions that find that
+// out. If it is the sidecar, or nobody knows what is wrong, and that is still the same one, then without its pages. Each question fails for its
+// own `reason`, if that stays.
+async function reopenRemote(id, ds, reason) {
+  const { url, side, index } = ds.remote, elsewhere = side && reason.file && reason.file !== side; // what is wrong is in another file
+  const where = !elsewhere ? "the sidecar" : reason.file.name.endsWith(".gpzt") ? "the zones" : "the data";
+  const done = await once(ds, where, async () => {
+    let entry = await openRemoteEntry(url, id);
+    if (side && !elsewhere && entry.remote.index === side.tag) {
+      closeEntry(entry);
+      entry = await openRemoteEntry(url, id, "start");
+    }
+    const data = entry.vTag === ds.vTag, lost = data && elsewhere && !entry.remote.side; // lost: just now the sidecar can't be read either
+    replace(id, ds, entry, !lost && !(data && entry.remote.index === index));
+    return lost || datasets.get(id) !== ds; // lost: the question goes on with what it has
+  });
+  if (done instanceof Error) throw new RemoteError(500, `${reason.message}, and it can't be opened again: ${done.message}`);
+  if (!done) throw reason; // what is wrong stays wrong: the other questions can go on
+}
+
+// `ds` was opened without its sidecar, because that wasn't there yet, belonged to other data or couldn't be read: looks for it again. An error only if
+// the server doesn't say whether it is there.
+async function findSidecar(id, ds) {
+  const failed = await once(ds, "to find the sidecar", async () => {
+    for (let n = 1; ; n++) {
+      try {
+        replace(id, ds, await openRemoteOnce(ds.remote.url, id, "must"));
+        return null;
+      } catch (e) {
+        if (!(e instanceof RemoteError)) return e;
+        if (e.kind !== "changed" || n === 4) return ["again", "silent"].includes(e.kind) ? e : null;
+      }
+    }
+  });
+  if (failed) throw failed;
 }
 
 function remoteIdOf(pathname) {
@@ -1549,6 +1731,11 @@ self.onmessage = async (ev) => {
         return { dataset: summarizeDataset(entry), datasets: listSummaries() };
       });
       self.postMessage(Object.assign({ id: msg.id, ok: true }, out));
+      return;
+    }
+    if (msg.type === "open-zones") {
+      const errors = await runExclusive(() => openZoneFiles(msg.files));
+      self.postMessage({ id: msg.id, ok: true, errors, datasets: listSummaries() });
       return;
     }
     if (msg.type === "open-urls") {

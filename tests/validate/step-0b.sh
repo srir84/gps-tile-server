@@ -22,6 +22,12 @@ sys.exit(0 if any(h["command"].endswith("/tools/stop-gate.sh") for g in hooks fo
     fail ".claude/settings.json has no Stop hook running tools/stop-gate.sh"
 ok ".claude/settings.json runs tools/stop-gate.sh on Stop"
 
+# What a refused commit says: which tests failed, and how it ended.
+why() {
+    grep -A 3 '^FAIL ' "$SCRATCH/log"
+    tail -n 5 "$SCRATCH/log"
+}
+
 stop_gate() {
     echo '{"hook_event_name":"Stop","stop_hook_active":false}' | tools/stop-gate.sh 2> "$SCRATCH/gate.err"
 }
@@ -49,7 +55,7 @@ echo '/* harmless change */' >> tests/unit/test_runner.c
 stop_gate || fail "Stop hook blocked after the fix: $(cat "$SCRATCH/gate.err")"
 ok "after the fix the Stop hook lets the agent stop"
 git add -A
-git commit -q -m fixed > "$SCRATCH/log" 2>&1 || fail "a good commit was refused: $(tail -n 5 "$SCRATCH/log")"
+git commit -q -m fixed > "$SCRATCH/log" 2>&1 || fail "a good commit was refused: $(why)"
 ok "after the fix the commit goes through"
 
 # 3. The hook tests what is staged, not the working tree.
@@ -58,5 +64,5 @@ break_unit_test
 echo '# notes' >> docs/TESTING.md
 git add docs/TESTING.md
 git commit -q -m staged-only > "$SCRATCH/log" 2>&1 ||
-    fail "a good staged change was refused because of an unstaged break: $(tail -n 5 "$SCRATCH/log")"
+    fail "a good staged change was refused because of an unstaged break: $(why)"
 ok "pre-commit tests the staged files, not unstaged edits"

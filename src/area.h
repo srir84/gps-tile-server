@@ -184,6 +184,8 @@ void area_v1_tile_counts(const struct tilefile *tf, unsigned z, uint32_t tx, uin
 struct area_xy {
     uint32_t x, y;
 };
+/* On which side of the line from a to b is p? The exact sign of (b.x - a.x)*(p.y - a.y) - (b.y - a.y)*(p.x - a.x). */
+int area_orient(struct area_xy a, struct area_xy b, struct area_xy p);
 
 struct area_polygon {
     struct area_box bounds;

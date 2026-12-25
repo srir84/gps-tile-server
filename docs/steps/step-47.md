@@ -4,7 +4,7 @@
 
 | | |
 |---|---|
-| **Built** | `gpstiles build --by-time` stores the points a second time, sorted by time. A count of a city within one hour then reads that hour, and not the whole edge of the city: half a millisecond instead of 20 on New York's 668 million taxi rides. For each question the program picks the order that it expects to be faster. If a file isn't in memory, a question now waits 2 to 18 times for the disk instead of up to 2,000 times. And a better ClickHouse table than step 30's to race against |
+| **Built** | `gpstiles build --by-time` stores the points a second time, sorted by time. A count of a city within one hour then reads that hour, and not the whole edge of the city: half a millisecond instead of 20 on New York's 668 million taxi pickups and dropoffs. For each question the program picks the order that it expects to be faster. If a file isn't in memory, a question now waits 2 to 18 times for the disk instead of up to 2,000 times. And a better ClickHouse table than step 30's to race against |
 | **Status** | done and committed, as part of the roadmap the developer asked for on 2026-12-22 |
 | **Blocked on** | nothing |
 | **Date** | 2026-12-24 |

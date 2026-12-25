@@ -45,6 +45,7 @@ class RemoteFile {
     this.host = new URL(url).host;
     this.name = decoded(new URL(url).pathname.split("/").pop()) || url;
     this.size = 0; // not known yet
+    this.sure = true; // false: nobody has checked yet whether what comes is this file at all
     this.dataset = dataset;
     this.whole = false; // the server has sent all of it when it was asked for a part
     this.all = null; // while that is on its way, for the other requests to the file: {come, stop}, a promise and what ends it
@@ -257,8 +258,13 @@ class RemoteNet {
     file.parts = [];
   }
 
-  // from..to came, and is wrong: forgets it.
+  // from..to came, and is wrong: forgets it. While a file isn't sure, that goes for all of it, and for its size.
   doubt(file, from, to) {
+    if (!file.sure) {
+      [from, to] = [0, Infinity];
+      file.size = 0;
+      file.whole = false;
+    }
     file.cut(from, to);
     this.store.drop(this.store.of(file.tag, from, to));
   }
@@ -480,16 +486,20 @@ class RemoteNet {
 
   async read(file, from, to, r, hear) {
     const no = (status, why, kind) => new RemoteError(status, why, kind, file);
+    const other = () => { // than before. Which of the two is wrong?
+      if (!file.sure) this.doubt(file);
+      return no(500, "changed on the server", "changed");
+    };
     if (r.status === 429 || r.status >= 500) throw no(503, `the server answered ${r.status}`, "again");
     if (r.status === 416 && from === 0) throw no(500, "there is nothing in it", "changed");
-    if (r.status === 412 || r.status === 416) throw no(500, "changed on the server", "changed");
+    if (r.status === 412 || r.status === 416) throw other();
     if (r.status !== 200 && r.status !== 206) throw no(502, `the server answered ${r.status}`, [403, 404, 410].includes(r.status) ? "none" : "");
     const whole = r.status === 200, noParts = "this web server can't send parts of a file (HTTP Range requests)";
     const others = () => file.dataset.reduce((n, f) => n + (f === file ? 0 : f.size), 0);
     if (whole && others() + Math.max(file.size, Number(r.headers.get("Content-Length") || 0)) > REMOTE_WHOLE) throw no(502, noParts, "unable");
     // Of another server a page doesn't always get to see this header, and it doesn't always say the file's size.
     const said = /^bytes (\d+)-\d+\/(\d+|\*)$/.exec(r.headers.get("Content-Range") || ""), size = said ? Number(said[2]) || 0 : 0;
-    if (!whole && size && file.size && size !== file.size) throw no(500, "changed on the server", "changed");
+    if (!whole && size && file.size && size !== file.size) throw other();
     if (!whole && said && Number(said[1]) !== from) throw no(502, "the server sent another part than it was asked for", "again");
     const { bytes, broken } = await upTo(whole ? REMOTE_WHOLE - others() : to - from, r.body, hear);
     if (broken && (whole || bytes.length === 0)) throw broken; // else what came is a beginning
@@ -497,7 +507,7 @@ class RemoteNet {
     if (whole && others() + bytes.length > REMOTE_WHOLE) throw no(502, noParts, "unable"); // another file came meanwhile
     this.bytes += bytes.length;
     this.onTraffic(this.bytes, this.requests);
-    if (whole && file.size && bytes.length !== file.size) throw no(500, "changed on the server", "changed");
+    if (whole && file.size && bytes.length !== file.size) throw other();
     if (bytes.length === 0) throw no(503, "the server sent nothing", "again");
     file.whole = whole;
     if (whole) file.size = bytes.length;

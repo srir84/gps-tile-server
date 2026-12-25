@@ -42,7 +42,7 @@ def soak(does, again="pass", cpu_hours=None, where='"_wm_w0_" in prefix', begins
     """Runs one: what the first wm worker does, or others, and what happens when an input that it saved runs again."""
     with tempfile.TemporaryDirectory() as tmp:
         tmp = pathlib.Path(tmp)
-        for folder, targets in (("out", ("gpt2", "wm", "for64", "http", "import", "counts", "manifest", "sidecar")), ("small", ("gpt2",))):
+        for folder, targets in (("out", ("gpt2", "wm", "for64", "http", "import", "counts", "manifest", "sidecar", "zones")), ("small", ("gpt2",))):
             (tmp / folder).mkdir()
             for t in targets:
                 f = tmp / folder / f"fuzz_{t}"

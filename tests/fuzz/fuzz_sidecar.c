@@ -4,7 +4,8 @@
  * nothing is asked for, and another answer than the files themselves give, whenever the sidecar really belongs to them.
  *
  * Input: 32 bytes of control, the sidecar, and up to three files. Control: 4 x u32 their sizes, u64 the seed of the questions and
- * of what is delivered when, and a byte whose bit 0 means: without the sidecar. The manifest is the one in the sidecar. */
+ * of what is delivered when, and a byte whose bit 0 means: without the sidecar, bit 1: without its pages. The manifest is the one in the sidecar. Files that begin
+ * like a table of zones (step 48) are the tables of the sidecar's first set: one for each file with points, in this order. */
 #define _POSIX_C_SOURCE 200809L
 
 #include "fuzz_targets.h"
@@ -99,6 +100,22 @@ static void close_all(struct data *d, unsigned char *const *copies)
     file_count = 0;
 }
 
+/* The tables among the files, if there is one for each file with points. */
+static void take_tables(struct data *d, const uint32_t *tables, uint32_t n, unsigned char *const *copies, const uint64_t *sizes, const unsigned char *side)
+{
+    struct zones *z = &d->zones[0];
+    const uint64_t zset = side != NULL && get32(side + 56) == 5u ? get64(side + 64 + 72 + 8) : 0u;
+    if (n == 0u || n != gpsw_zone_files(d->there))
+        return;
+    snprintf(z->name, sizeof z->name, "%.32s", zset != 0u ? (const char *)side + zset : "z"); /* the reader has checked where it lies */
+    for (uint32_t i = 0u; i < n; i++) {
+        z->here[i] = add_bytes(copies[tables[i]], sizes[tables[i]], 0);
+        z->there[i] = add_bytes(copies[tables[i]], sizes[tables[i]], 1);
+        z->sizes[i] = sizes[tables[i]];
+    }
+    d->sets = 1;
+}
+
 int fuzz_sidecar_one(const uint8_t *data, size_t size)
 {
     if (size < CONTROL)
@@ -106,7 +123,8 @@ int fuzz_sidecar_one(const uint8_t *data, size_t size)
     static struct data d; /* its table of places is large */
     memset(&d, 0, sizeof d);
     unsigned char *copies[1u + PARTS] = {NULL}; /* each exactly as large as it is, so that ASan sees a read past its end */
-    uint64_t side_size = 0u, sizes[PARTS];
+    uint64_t side_size = 0u, sizes[PARTS], all_sizes[1u + PARTS];
+    uint32_t tables[PARTS], table_count = 0u;
     size_t left = size - CONTROL;
     const uint8_t *at = data + CONTROL;
     int local[PARTS];
@@ -121,9 +139,12 @@ int fuzz_sidecar_one(const uint8_t *data, size_t size)
         memcpy(copies[i], at, n);
         at += n;
         left -= n;
+        all_sizes[i] = n;
         if (i == 0u) {
             d.side = add_bytes(copies[i], n, 1);
             side_size = n;
+        } else if (memcmp(copies[i], "GPSSIDE1\1\0\0\0GPZT", 16u) == 0) {
+            tables[table_count++] = i;
         } else {
             local[d.parts] = add_bytes(copies[i], n, 0);
             sizes[d.parts] = n;
@@ -149,6 +170,7 @@ int fuzz_sidecar_one(const uint8_t *data, size_t size)
     d.head = man != NULL ? man : files[local[0]].data;
     d.head_len = man != NULL ? (uint32_t)man_len : GPT2_HEADER_SIZE;
     d.size = man != NULL ? man_len : files[local[0]].size;
+    d.no_pages = !plain && (data[24] & 2u) != 0u;
     if (plain) {
         d.side = -1;
         d.parts = man != NULL ? d.parts : 1u;
@@ -160,16 +182,21 @@ int fuzz_sidecar_one(const uint8_t *data, size_t size)
         return 0;
     }
     int honest = 1;
-    for (uint32_t i = 0u; honest && !plain && i < d.parts; i++)
+    for (uint32_t i = 0u; honest && !plain && !d.no_pages && i < d.parts; i++)
         honest = belongs(&files[d.side], d.handles[i], local[i]);
     if (honest) {
         d.here = man != NULL ? gpsw_open_manifest(man, (uint32_t)man_len, local, sizes, d.parts, "x") : gpsw_open(local[0], sizes[0], "x", 0);
         honest = d.here != NULL;
-        for (uint32_t i = 0u; honest && plain && i < d.parts; i++)
+        for (uint32_t i = 0u; honest && (plain || d.no_pages) && i < d.parts; i++)
             honest = gpsw_verify_handle(local[i], sizes[i]) == 0;
         /* else a file isn't valid itself: what it answers depends on which of its parts are looked at first */
     }
     lying = !honest;
+    take_tables(&d, tables, table_count, copies, all_sizes, plain ? NULL : side);
+    if (gpsw_zone_sets(d.there) != 0)
+        die("%s", gpsw_last_error());
+    if (honest)
+        (void)open_zones(&d, d.here); /* or they aren't there for either */
     describe(&d, d.there);
     if (honest) {
         char box[200];
@@ -185,9 +212,9 @@ int fuzz_sidecar_one(const uint8_t *data, size_t size)
         else
             do
                 next_question(&d, &q);
-            while (q.kind < 9 && below(4u) != 0u); /* tiles take the longest: 65,536 pixels */
+            while ((q.kind < 9 && below(4u) != 0u) || (d.sets > 0 && i == 1 && q.kind != 20)); /* tiles take the longest: 65,536 pixels */
         if (honest)
-            take_answer(&want, ask(d.here, &q));
+            take_answer(&want, ask(&d, d.here, &q));
         const enum outcome how = ask_there(&d, &q, &got, &rounds);
         if (honest && how == ANSWERED) {
             if (!same_answer(&want, &got))
@@ -223,6 +250,12 @@ static void add64(uint8_t *p, int64_t v)
     put32(p + 4, (uint32_t)(sum >> 32));
 }
 
+/* How many sections the sidecar has, the last of them PAGE. */
+static uint32_t sections_of(const uint8_t *side)
+{
+    return get32(side + 56) == 5u ? 5u : 4u;
+}
+
 /* The record of table k (0 to 2) of file i in the root, or NULL if the sidecar isn't one. */
 static uint8_t *table_of(uint8_t *side, size_t size, uint32_t i, uint32_t k)
 {
@@ -250,7 +283,7 @@ static size_t resize(uint8_t *in, size_t size, size_t cap, uint32_t s, uint64_t 
         }
     }
     add64(section + 16, by);
-    for (uint32_t i = s + 1u; i < 4u; i++)
+    for (uint32_t i = s + 1u; i < sections_of(side); i++)
         add64(side + 64u + 24u * i + 8u, by);
     add64(side + 48, by);
     put32(in, get32(in) + (uint32_t)by);
@@ -292,7 +325,7 @@ static size_t another_page(uint8_t *in, size_t size, size_t cap, uint32_t i, uin
         memcpy(kept + bytes, side + rec, 12u);
     }
     put32(t + 4, get32(t + 4) + (grow ? 1u : UINT32_MAX));
-    size_t now = resize(in, size, cap, 3u, grow ? last + bytes : last, bytes, grow); /* PAGE first: ROOT lies before it */
+    size_t now = resize(in, size, cap, sections_of(side) - 1u, grow ? last + bytes : last, bytes, grow); /* PAGE first: ROOT lies before it */
     if (grow && now != size)
         memcpy(side + last + bytes, kept, bytes);
     const size_t then = resize(in, now, cap, 1u, grow ? rec + 12u : rec, 12u, grow);
@@ -321,7 +354,7 @@ static void repair(uint8_t *side, size_t size, int pages_too)
                     put32(side + rec, (uint32_t)crc32(0u, side + off + p * bytes, (uInt)bytes));
         }
     }
-    for (uint32_t i = 0u; i < 4u; i++) {
+    for (uint32_t i = 0u; i < sections_of(side); i++) {
         const uint64_t off = get64(side + 64u + 24u * i + 8u), bytes = get64(side + 64u + 24u * i + 16u);
         if (off <= size && bytes <= size - off)
             put32(side + 64u + 24u * i + 4u, (uint32_t)crc32(0u, side + off, (uInt)bytes));
@@ -344,7 +377,7 @@ size_t LLVMFuzzerCustomMutator(uint8_t *Data, size_t Size, size_t MaxSize, unsig
         do {
             r = r * UINT64_C(6364136223846793005) + UINT64_C(1442695040888963407);
             what = (uint32_t)(r >> 32);
-            const uint32_t s = what >> 4 & 3u, grow = what >> 6 & 1u;
+            const uint32_t s = (what >> 20) % sections_of(Data + CONTROL), grow = what >> 6 & 1u;
             const uint8_t *section = Data + CONTROL + 64u + 24u * s;
             const uint64_t bytes = get64(section + 16) <= get32(Data) ? get64(section + 16) : 0u;
             const uint64_t n = (what & 1u) != 0u ? bytes : 1u + (what >> 12) % ((what & 2u) != 0u ? 16u : bytes + 1u); /* all, little, or some */

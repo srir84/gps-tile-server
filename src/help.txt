@@ -1,3 +1,4 @@
+
 @ help
 usage: gpstiles <command> [arguments]
 
@@ -17,10 +18,12 @@ commands:
                            merge .gpt2/.gpsm inputs into one .gpt2 or compact a .gpsm manifest by slot
   info FILE.gpt|.gpt2|.gpsm
                            print point count, file size, bounds, start view and densest pixel per zoom
-  verify FILE.gpt|.gpt2|.gpsm
+  verify FILE.gpt|.gpt2|.gpsm|.gpzt
                            verify every checksum, block, pyramid tile, time index, and manifest
   count FILE.gpt|.gpt2|.gpsm (Z X Y | --bbox W,S,E,N | --poly LON,LAT,...) [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain]
                            print the number of points in a tile, bounding box or polygon
+  zones FILE.gpt2|.gpsm (ZONES.gpzone [--mem SIZE] | ZONES [--t0 SEC --t1 SEC] [--every SEC] [--zone ID] [--csv])
+                           count the points in areas into a table beside the data, or ask that table
   render FILE.gpt|.gpt2|.gpsm Z X Y [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain] -o OUT.png
                            draw map tile Z/X/Y as a 256 x 256 heat-map PNG
   bench FILE.gpt|.gpt2 [--t0 SEC --t1 SEC] [--cache-mib 64]
@@ -86,10 +89,11 @@ usage: gpstiles manifest (add MANIFEST.gpsm SEG.gpt2... | drop MANIFEST.gpsm (--
 
 Manage opt-in disjoint time-epoch segment manifests (.gpsm).
 Subcommands:
-  add MANIFEST.gpsm SEG.gpt2...              copy/validate segments and commit new manifest atomically
+  add MANIFEST.gpsm SEG.gpt2...              copy/validate segments and commit new manifest atomically;
+                                             for zones that all segments have, it counts the new ones, too
   drop MANIFEST.gpsm --before SEC|--slot K|--file NAME  drop matching segments (keeping >= 1), or the
                                              rollup by its file name; a rollup with dropped points goes too
-  gc MANIFEST.gpsm [--dry-run]               remove unreferenced segment and rollup files
+  gc MANIFEST.gpsm [--dry-run]               remove unreferenced segment and rollup files, and tables of zones
 @ merge
 usage: gpstiles merge [--mem SIZE] [--tmp DIR] [--compact | --rollup] [--grid A:S] [--by-time] [-o OUT.gpt2|.gpsm] INPUT...
 
@@ -110,13 +114,26 @@ usage: gpstiles info FILE.gpt|.gpt2|.gpsm
 
 Print point count, byte size, geographic bounds, default start view, max pixel counts, and v2/time/manifest metadata.
 @ verify
-usage: gpstiles verify FILE.gpt|.gpt2|.gpsm
+usage: gpstiles verify FILE.gpt|.gpt2|.gpsm|.gpzt
 
 Stream-verify sort order, header stats, CRC-32 checksums, pyramid tiles, wavelet time index, and manifests.
+For a table of zones (.gpzt) all its points are counted again and compared.
 @ count
 usage: gpstiles count FILE.gpt|.gpt2|.gpsm (Z X Y | --bbox W,S,E,N | --poly LON,LAT,...) [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain]
 
 Count points in a tile, bounding box or polygon (edges included), optionally filtered by --t0/--t1.
+@ zones
+usage: gpstiles zones FILE.gpt2|.gpsm (ZONES.gpzone [--mem SIZE] | ZONES [--t0 SEC --t1 SEC] [--every SEC] [--zone ID] [--csv])
+
+Count the points in areas, like districts or harbors. With ZONES.gpzone: once, for every time, into a table
+FILE.ZONES.gpzt beside the data. With ZONES alone: ask that table, which takes milliseconds.
+python3 -m gpstiles.zones AREAS.geojson ZONES.gpzone makes the file of the areas.
+Options:
+  --mem SIZE       the most memory for counting, 1M..64G (default 1024M)
+  --t0, --t1 SEC   only points of these times, both included (Unix sec)
+  --every SEC      a number for each SEC seconds, a multiple of the data's time step (default: one for all)
+  --zone ID        only this zone
+  --csv            rows of zone,name,start,points instead of JSON
 @ render
 usage: gpstiles render FILE.gpt|.gpt2|.gpsm Z X Y [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain] -o OUT.png
 

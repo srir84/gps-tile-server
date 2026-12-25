@@ -366,7 +366,7 @@ def test_the_reference_reader_takes_a_large_file_with_repeated_places():
         path = build_epoch_seg(pathlib.Path(td), "large", [(x, y, 1700000000 + rng.randrange(5000)) for x, y in places for _ in range(2)])
         run_cli(["verify", path])
         got = format_ref.decode_gpt2(path.read_bytes())
-        assert got["count"] == 100200 and got["codes"] is None and got["wm"]["buckets"] is None, got["count"]
+        assert got["count"] == len(got["codes"]) == 100200 and not got["times_read"] and got["wm"]["buckets"] is None, got["count"]
 
 
 def test_no_command_overwrites_a_file_of_a_manifest():

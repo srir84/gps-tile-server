@@ -45,6 +45,22 @@ gpstiles serve trips.gpt2    # → http://127.0.0.1:8080  (add --cors, --allow-h
 
 Use `--delim tab` for TSV, `--gpx` for GPX tracks, or pipe straight from archives (`unzip -p big.zip | gpstiles import … /dev/stdin`). Run `gpstiles <command> --help` for full options.
 
+### Count the points in your own areas
+
+Districts, sales regions, delivery zones: give their borders as GeoJSON, and the map, the command line and HTTP know the exact number of points in each of them, for any window of time.
+
+![668 million taxi pickups and dropoffs in New York's official taxi zones: each zone has the color of its number, a list names the busiest, and the chosen zone, Times Square, shows its 24,279,212 over time](docs/images/readme-zones.jpg)
+
+```bash
+curl -fL -o zones.geojson "https://data.cityofnewyork.us/api/geospatial/8meu-9t5y?method=export&format=GeoJSON"
+python3 python/src/gpstiles/zones.py zones.geojson taxi.gpzone --id locationid --name zone    # with the Python package: python -m gpstiles.zones
+gpstiles zones nyc.gpt2 taxi.gpzone                      # counts once, into nyc.gpt2.taxi.gpzt
+gpstiles zones nyc.gpt2 taxi --every 86400 --csv         # each zone, day by day
+gpstiles serve nyc.gpt2                                  # the map has a list "Zones" now
+```
+
+That count takes 7 seconds for 668 million points and 260 zones, and the table 11 MB. (DuckDB's spatial join gives the same numbers in 5 minutes.) From then on no question reads a point: 64 bins of time for all zones take 4.3 ms. Zones can have holes and islands, lie on top of each other and cross the 180th meridian; a point on a border belongs to the zones on both sides, as for PostGIS' `ST_Covers`. On the same corners, PostGIS and DuckDB count the same ([how it was checked](docs/steps/step-48.md)).
+
 ### Ask in SQL or Python
 
 DuckDB reads the file where it is, and joins it with everything else you have:
@@ -219,7 +235,7 @@ All three datasets also built and passed `gpstiles verify` inside the same `4 Gi
 | Tool | Best when you need | How `gpstiles` differs |
 |---|---|---|
 | [ClickHouse / adsb.exposed](https://github.com/ClickHouse/adsb.exposed) | Arbitrary SQL (`WHERE fare > 20`), joins, streaming inserts | No database: one program of `≤ 512 KiB`, one file per dataset, about a fifth of the memory. Boxes in a window of time are faster if the file has its points by time, too, which takes more disk ([the race](#benchmarks)). Map tiles of all time come from a pyramid, without a scan |
-| PostGIS | Transactional CRUD, polygons/lines, spatial joins, CRS reprojection | Strictly read-only Web Mercator points + optional bucketed time; `29×–38×` smaller disk (`4.88` vs `186.43 GiB` on AIS) and `42×–94×` lower warm median latency |
+| PostGIS | Transactional CRUD, polygons/lines, spatial joins, CRS reprojection | The one join that it does, points in your zones, is counted once and then answered in milliseconds. Strictly read-only Web Mercator points + optional bucketed time; `29×–38×` smaller disk (`4.88` vs `186.43 GiB` on AIS) and `42×–94×` lower warm median latency |
 | [datamaps](https://github.com/e-n-f/datamaps) (Erica Fischer) | Minimalist CLI dot-density PNGs over an `mmap`-ed Z-order file | Builds on the same sorted Z-order idea; adds compressed `pread()` `.gpt2` with per-block CRC-32, exact box/hover counts, Wavelet-Matrix time filtering & histograms, streamed CSV export, GPX/quoted-CSV import, and an embedded Leaflet UI |
 | tippecanoe | Pre-built vector tiles with per-feature attributes (often dropping points at low zooms) | Draws every point on demand from sorted Z-order slices + sparse dense-tile pyramids with no point dropping |
 | [PMTiles](https://github.com/protomaps/PMTiles) | Ready-made tiles of any kind, straight from object storage | The [same way of hosting](#put-the-map-on-any-web-server), but the file holds the points, not pictures or shapes made of them: every time window, count, histogram and export is computed from them in the browser, exactly |
@@ -243,11 +259,11 @@ Number map squares in a "Z" pattern: two bits per zoom pick a quarter, so **ever
 
 **Start reading the C code at:**
 - [`geo_code()` in `src/geo.c`](src/geo.c#L74) — 64-bit Morton Z-order bit interleaving
-- [`gpt2_tile_counts()` in `src/gpt2.c`](src/gpt2.c#L3891) — `.gpt2` sparse-pyramid + superblock tile renderer
+- [`gpt2_tile_counts()` in `src/gpt2.c`](src/gpt2.c#L3913) — `.gpt2` sparse-pyramid + superblock tile renderer
 - [`count_cell()` in `src/render.c`](src/render.c#L26) — 30-line implicit quadtree subdivision (v1 `.gpt` engine)
 - [`for64_encode_super()` in `src/for64.c`](src/for64.c#L116) — superblocked Frame-of-Reference delta compression
-- [`wm_range_count_many()` in `src/wm.c`](src/wm.c#L3312) — level-synchronous empty-dropping Wavelet-Matrix time engine
-- [`server_run()` in `src/server.c`](src/server.c#L5597) — non-blocking HTTP/1.1 keep-alive `poll()` reactor + isolated worker pools
+- [`wm_range_count_many()` in `src/wm.c`](src/wm.c#L3305) — level-synchronous empty-dropping Wavelet-Matrix time engine
+- [`server_run()` in `src/server.c`](src/server.c#L5652) — non-blocking HTTP/1.1 keep-alive `poll()` reactor + isolated worker pools
 
 ## Real-world gallery
 
@@ -281,6 +297,8 @@ Number map squares in a "Z" pattern: two bits per zoom pick a quarter, so **ever
 | `gpstiles build [--mem 1G] [--tmp DIR] [--format v1\|v2] [--time-step S \| --grid A:S [--slot K]] [--by-time] -o OUT.gpt2 IN.pts...` | External merge sort + `FOR-64` + dense pyramid + optional Wavelet-Matrix time index (or epoch-slot segment with `--grid`). `--by-time` stores the points in the order of time, too: counts in boxes and tiles within a few hours get 3 to 40 times as fast, the file about twice as large |
 | `gpstiles manifest (add\|drop\|gc) MANIFEST.gpsm ...` | A dataset in up to 64 segments, one per piece of time: add new data and drop old data without building again. Each change is atomic and mostly reads only the files that come or go; a single `.gpt2` remains the default |
 | `gpstiles merge [--mem 1G] [--compact \| --rollup] [--grid A:S] [--by-time] [-o OUT.gpt2\|.gpsm] INPUT...` | Streaming merge of `.gpt2`/`.gpsm` inputs into one `.gpt2`; `--compact` joins a manifest's segments that share a slot; `--rollup` adds one file without times that makes maps and counts of all time as fast as with a single file; `--by-time` as for `build` |
+| `gpstiles zones FILE.gpt2\|.gpsm ZONES.gpzone [--mem 1G]` | Counts the points in each of your zones at each time step, once, into a table beside the data ([above](#count-the-points-in-your-own-areas)), with at most `--mem` of memory. `manifest add` keeps the tables of a `.gpsm` complete |
+| `gpstiles zones FILE.gpt2\|.gpsm ZONES [--t0 S --t1 S] [--every S] [--zone ID] [--csv]` | Answers from these tables, as JSON or CSV |
 | `gpstiles verify FILE.gpt\|.gpt2\|.gpsm` | Streaming check of sort order, header stats, every CRC-32 block, pyramid tile, WM chunk, and manifest segments |
 | `gpstiles serve [--host 127.0.0.1] [--port 8080] [--cache-mib 64] [--access-log] [--cors ORIGIN] [--allow-host HOST] [--allow-frame-origin ORIGIN] [--public-cache] [--basemap URL\|none] [--basemap-credit TEXT] FILE...` | Serve up to 32 `.gpt`/`.gpt2`/`.gpsm` datasets over HTTP/1.1 with atomic `.gpsm` hot-reload (`--port 0` picks a free port). `--basemap` takes the map's background from your own tile server, or none: then the page asks no other host for anything |
 | `gpstiles info / count / render / bench / where / --version` | Inspect metadata, count points in a tile, `--bbox W,S,E,N` or `--poly LON,LAT,...`, render PNGs, benchmark pure rendering, map `(lon, lat)` → `Z/X/Y` |
@@ -298,9 +316,10 @@ Number map squares in a "Z" pattern: two bits per zoom pick a quarter, so **ever
 | `GET /api/datasets/{id}/count?(bbox=w,s,e,n\|poly=lon0,lat0,...)[&t0=&t1=][&snapshot=V]` | Exact JSON point count inside `bbox` or a simple non-self-intersecting polygon (`3..64` vertices, implicit closure, `ST_Covers` boundary inclusion, `<= 3,199` decoded bytes, HTTP `422` work budgets) and optional closed time interval (`Server-Timing`) |
 | `GET /api/datasets/{id}/histogram?(bbox=w,s,e,n\|poly=lon0,lat0,...)&bins=64\|128\|256[&snapshot=V]` | Wavelet-Matrix time distribution (`Σ counts == /count`, `Server-Timing`) |
 | `GET /api/datasets/{id}/hotspots[?bbox=w,s,e,n][&t0=&t1=][&t0b=&t1b=][&k=1..8][&v=]` | Spatially separated top-K clusters (or surges & drops in diff mode) with exact boundary clipping inside `bbox` (`Server-Timing`, `ETag`, `?v=` immutable) |
+| `GET /api/datasets/{id}/zonal?zones=SET[&t0=&t1=][&every=SECONDS][&zone=ID][&format=json\|csv\|gpzone][&snapshot=V][&zv=ZV]` | Points in each zone of a set, for one window or for each `every` seconds of it, with the points in any zone and in several. `format=gpzone` gives the shapes. Without `zones=`: the sets there are |
 | `GET /api/datasets/{id}/export.csv?(bbox=w,s,e,n\|poly=lon0,lat0,...)[&limit=N][&t0=&t1=][&include_time=1][&snapshot=V]` | Streamed CSV (`lon,lat`, or `lon,lat,time_utc` with `&include_time=1`; headers `X-Total-Points`, `X-Rows`; polygon exports stage up to `65,536` rows pre-header) |
 
-**Several questions about the same data:** a `.gpsm` can get new data between two requests. Pass the version you saw (`v` in `/api/datasets`) as `&snapshot=V`: every answer is then about exactly that version, or `409` with the new one. Tiles, counts, histograms and hotspots also say theirs in the header `X-Snapshot`.
+**Several questions about the same data:** a `.gpsm` can get new data between two requests. Pass the version you saw (`v` in `/api/datasets`) as `&snapshot=V`: every answer is then about exactly that version, or `409` with the new one. Tiles, counts, histograms, hotspots and zones also say theirs in the header `X-Snapshot`.
 
 </details>
 
@@ -328,7 +347,7 @@ gpstiles serve data/build/uber.gpt2
 | [USGS earthquakes](https://earthquake.usgs.gov/fdsnws/event/1/) (1900–2026) | 4.8 M | 874 MB | `tools/fetch-usgs.py` → `gpstiles import --lon-col longitude --lat-col latitude --time-col time -o usgs.pts usgs-*.csv` |
 | [Porto taxis](https://archive.ics.uci.edu/dataset/339/taxi+service+trajectory+prediction+challenge+ecml+pkdd+2015) | 83 M | 534 MB | `gpstiles import --polyline 9 --skip 1 -o porto.pts train.csv` |
 | [OpenSky aircraft](https://opensky-network.org/data/scientific) (1 day) | 57 M | 3.9 GB | `tools/fetch-opensky.py` → `tar -xOf ... \| gunzip \| gpstiles import --lat-col 3 --lon-col 4 --skip 1 -o HH.pts /dev/stdin` |
-| [NYC yellow taxis](https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page) (2009–2010) | 668 M | 11 GB | `tools/nyc-taxi.py --with-time *.parquet \| gpstiles import --lon-col 1 --lat-col 2 --time-col 3 --skip 1 -o nyc.pts /dev/stdin` |
+| [NYC yellow taxis](https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page) (2009–2010) | 668 M | 11 GB | `tools/nyc-taxi.py --with-time *.parquet \| gpstiles import --lon-col 1 --lat-col 2 --time-col 3 --skip 1 -o nyc.pts /dev/stdin`, then `gpstiles build --time-step 1800 -o nyc.gpt2 nyc.pts` |
 | [NOAA AIS ships](https://hub.marinecadastre.gov/pages/vesseltraffic) (Jan–May 2023) | 1.22 B | 47.6 GB | `tools/fetch-ais.sh` → `unzip -p AIS_*.zip \| gpstiles import --time-col 2 --lat-col 3 --lon-col 4 --skip 1 -o day.pts /dev/stdin` |
 | [OpenStreetMap GPS traces](https://planet.openstreetmap.org/gps/) (2013) | 2.68 B | 22 GB | `xz -dc gpx-planet-2013-04-09.tar.xz \| tar -xOf - \| gpstiles import --gpx -o osm.pts /dev/stdin` |
 | [GBIF](https://www.gbif.org/) species sightings (2024, free account) | 287 M | 35 GB | `tools/fetch-gbif.py` → `unzip -p KEY.zip \| gpstiles import --delim tab --lon-col decimalLongitude --lat-col decimalLatitude -o gbif.pts /dev/stdin` |
@@ -341,7 +360,7 @@ gpstiles serve data/build/uber.gpt2
 - **Docker:** [`Dockerfile`](Dockerfile) builds a multi-stage minimal image (`debian:bookworm-slim` + `tini` + `zlib1g`, non-root user, `/healthz` ready).
 - **Linux systemd:** hardened unit in [`packaging/gpstiles.service`](packaging/gpstiles.service).
 - **macOS launchd:** `make deploy` / `make status` / `make rollback` / `make undeploy` (reads `.gpt`/`.gpt2` paths from `~/.local/gpstiles/datasets.conf`).
-- **Verification suite:** `make check` (unit tests, the fuzz corpus of 8 targets, every read, write and allocation failing in turn, end-to-end tests, headless Chrome), `make sanitize` (ASan + UBSan), `make tsan` (ThreadSanitizer), `make release-test` (reproducible archive `<= 512 KiB` stripped), `make check-data` (real datasets vs `awk`/Python/DuckDB).
+- **Verification suite:** `make check` (unit tests, the fuzz corpus of 9 targets, every read, write and allocation failing in turn, end-to-end tests, headless Chrome), `make sanitize` (ASan + UBSan), `make tsan` (ThreadSanitizer), `make release-test` (reproducible archive `<= 512 KiB` stripped), `make check-data` (real datasets vs `awk`/Python/DuckDB).
 - **Docs & history:** architecture in [`docs/DESIGN.md`](docs/DESIGN.md), test strategy in [`docs/TESTING.md`](docs/TESTING.md), benchmarks in [`bench/README.md`](bench/README.md), build log in [`docs/steps/`](docs/steps/README.md).
 
 </details>

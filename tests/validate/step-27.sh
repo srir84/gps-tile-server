@@ -578,9 +578,8 @@ corrupt_src = s27_e2e.make_timed_gpt2(TMP, "corrupt_copy", count=6000)
 
 p, port, err_f = start_server(ds_path, corrupt_src, timeout=5)
 try:
-    # A. Initial /metrics lint + promtool.
+    # A. Initial /metrics lint. (promtool comes last: ending its container takes several processors, which the timings need.)
     m_init, txt_init, _ = scrape(port)
-    prom_mode = run_promtool(txt_init)
 
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
     try:
@@ -689,13 +688,6 @@ try:
         assert s27_e2e.mget(m_cor, "gpstiles_dataset_corrupt", dataset="corrupt_copy") == 1.0
         assert s27_e2e.mget(m_cor, "gpstiles_dataset_corrupt", dataset=ds_id) == 0.0
         print("  ok  post-warm-hit corruption -> 500 + Cache-Control: no-store (If-None-Match & GET), dataset_corrupt=1")
-
-        if prom_mode is not None:
-            run_promtool(txt_cor)
-            print(f"  ok  Prometheus /metrics passed strict 0.0.4 linter + real `promtool check metrics` ({prom_mode})")
-        else:
-            print("  ok  Prometheus /metrics passed strict 0.0.4 linter")
-            print("  SKIPPED: external `promtool check metrics` (no host promtool or cached prom/prometheus:v2.55.1)")
 
         # E. Workload isolation: idle tile p95 vs loaded tile p95 under 8 native C /count flooders + 4 active slow exports!
         idle_lats = []
@@ -815,6 +807,14 @@ try:
         print(f"  ok  isolation ({ncpu} cores, 8 C /count={cnt_done:,} reqs + 4 exports, {both_sat}/30 scrapes 4+4 simultaneous): "
               f"tile p95 {idle_p95:.2f}->{loaded_p95:.2f} ms ({ratio:.2f}x <= 2.0x) · "
               f"304 p99={inline304_p99:.3f} ms (<= 0.5) · /metrics ({len(pinned_metrics_lats)} pinned 8/8 scrapes) p99={metrics_p99:.2f} ms (<= 5.0)")
+
+        prom_mode = run_promtool(txt_init)
+        if prom_mode is not None:
+            run_promtool(txt_cor)
+            print(f"  ok  Prometheus /metrics passed strict 0.0.4 linter + real `promtool check metrics` ({prom_mode})")
+        else:
+            print("  ok  Prometheus /metrics passed strict 0.0.4 linter")
+            print("  SKIPPED: external `promtool check metrics` (no host promtool or cached prom/prometheus:v2.55.1)")
     finally:
         c.close()
 finally:

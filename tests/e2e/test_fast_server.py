@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import socket
 import struct
 import subprocess
@@ -425,7 +426,8 @@ def test_etag_cache_control_if_none_match_304_and_corrupt_no_spoof():
                     st, hdr, body, buf = recv_http_response(s, buf)
                     assert st == 200 and len(body) > 0, (path, st)
                     etag = hdr.get("etag", "")
-                    assert etag.startswith('"') and etag.endswith('"') and len(etag) == 35, (path, etag)
+                    # A file of the page is named by its checksum and size, everything else by 128 bits
+                    assert re.fullmatch(r'"\d+-\d+"' if path in ("/", "/app.js") else r'"[0-9a-f]{16}-[0-9a-f]{16}"', etag), (path, etag)
                     assert hdr.get("cache-control") == "private, no-cache", (path, hdr)
                     assert hdr.get("date", "").endswith(" GMT"), (path, hdr)
 

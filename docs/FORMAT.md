@@ -1,6 +1,6 @@
 # `gpstiles` Binary File Formats (Frozen Specification)
 
-This document is the authoritative byte-level specification for all `gpstiles` binary formats: `.pts`, `.gpt` (v1), `.gpt2` (v2, including `FOR-64`, sparse Morton pyramid, and the `GPSTWM1\0` Wavelet Matrix), `.counts`, `.gpsm`, the sidecar `.gpri`, and the headerless `import --raw 16|24` stream.
+This document is the authoritative byte-level specification for all `gpstiles` binary formats: `.pts`, `.gpt` (v1), `.gpt2` (v2, including `FOR-64`, sparse Morton pyramid, and the `GPSTWM1\0` Wavelet Matrix), `.counts`, `.gpsm`, the sidecar `.gpri`, zones (`.gpzone`) with their tables (`.gpzt`), and the headerless `import --raw 16|24` stream.
 
 Independent reference decoder: [`tools/format_ref.py`](../tools/format_ref.py) (stdlib-only Python 3).  
 Golden conformance vectors: [`tests/golden/format/`](../tests/golden/format/).
@@ -235,6 +235,7 @@ end:      fp1 = mix(a ^ (b >> 13));  fp2 = mix(b ^ (a << 7))
 | a `.gpt2` | `0xcbf29ce484222325`, `0x243f6a8885a308d3` | The header as 64 words. `B`. For each superblock: `first_keys[i]`, then `block_crcs[i] << 32 \| (block_offs[i+1] - block_offs[i])`. `P`. For each dense tile: `tile_key`, then `blob_crc32 << 32 \| comp_len`. Without a time index: `0`. With one: `1`, then the `a` and the `b` of its own state (the next row), which has no end step |
 | its time index | `0x517cc1b727220a95`, `0x9e3779b97f4a7c15` | `N`, `t_epoch`, `t_step`, `wm_bits`, `max_bucket`, `zeros[0 .. wm_bits)`. For each chunk of each level: `chunk_crc << 32 \| chunk_ones` |
 | a `.gpsm` | `0x736f6d6570736575`, `0x646f72616e646f6d` | The header as 64 words. `K`. For each entry, a rollup's last: its first 64 bytes as 8 words, without the second one (`t_epoch`) |
+| a `.gpzone` | as a `.gpt2` | The header as 8 words |
 
 ### 4.8 Further Sections (`flags & 8`)
 
@@ -251,7 +252,7 @@ A file can carry more than §4.1 to §4.6 describe: up to four sections between 
 
 - `flags & 8` is set exactly when the first record is used. Unused records are all `0x00` and come last.
 - The `0..63` bytes before each section are `0x00`. In a file without times the last section ends the file.
-- A reader MUST check all of this for every record, also for names that it doesn't know. (One that has only parts of the file, §7.5, can't check the bytes between them.) `gpstiles verify` checks the rest of such a file and then says that it can't be checked: it can't vouch for bytes that it doesn't understand.
+- A reader MUST check all of this for every record, also for names that it doesn't know. (One that has only parts of the file, §7.6, can't check the bytes between them.) `gpstiles verify` checks the rest of such a file and then says that it can't be checked: it can't vouch for bytes that it doesn't understand.
 - A file without further sections is what it was before this flag existed, byte for byte. Readers from before refuse a file with them (an unknown flag).
 
 **`TORD`: the points once more, in the order of their times** (REQUIRES bit 0). §4.2 has the points in the order of their places. One hour of a large city is spread over all superblocks of the city there, and in `TORD` it lies in one piece. A writer MUST store the same points in both, so a reader may answer a question from either.
@@ -404,13 +405,14 @@ A manifest has a fingerprint of its own (§4.7): it changes with every commit th
 
 A `.gpt2` or a `.gpsm` can lie on any web server or in object storage: a reader fetches parts of it with HTTP `Range` requests (`tools/site.py`, DESIGN §9.7). For that it has to know where the answer to a question lies, which is what the files' indexes say: the directory (§4.3), the pyramid index (§4.4), and the checksums and 1-bits of the time index's chunks (§4.5). For 1,216,355,854 points in 23 files they have 17 MB, and one CRC-32 covers each of them as a whole.
 
-A sidecar is a copy of these indexes, cut into pages with a CRC-32 each. A reader fetches its start, and then only the pages that a question needs. It only repeats what the data says, so a reader that finds anything wrong with it goes on without it (§7.5). By convention it lies next to the data: `ais.gpsm.gpri` for `ais.gpsm`. All its numbers are little-endian.
+A sidecar is a copy of these indexes, cut into pages with a CRC-32 each. A reader fetches its start, and then only the pages that a question needs. It only repeats what the data says, so a reader that finds anything wrong with it goes on without it (§7.6). By convention it lies next to the data: `ais.gpsm.gpri` for `ais.gpsm`. All its numbers are little-endian.
 
 ```text
 [0 .. 512)      512-byte header
 MANI            a copy of the .gpsm; empty for a single .gpt2
 ROOT            what each file is, and where in the sidecar the pages of its indexes are
 HIST            histograms of all points over time; empty without times
+ZSET            only if there are any: the sets of zones that lie beside the data
 PAGE            the pages
 ```
 
@@ -425,10 +427,10 @@ PAGE            the pages
 | 32 | 8 | `u64` | `count` | The dataset's number of points. A rollup repeats some of them: they count once |
 | 40 | 8 | `u64` | `data_bytes` | The size of the `.gpt2`. For a `.gpsm`: of all files that it names, a rollup's included |
 | 48 | 8 | `u64` | `sidecar_bytes` | The size of the sidecar |
-| 56 | 4 | `u32` | `sections` | `4` |
+| 56 | 4 | `u32` | `sections` | `4`, or `5` with `ZSET` |
 | 60 | 4 | bytes | `reserved` | All `0x00` |
-| 64 | 96 | `4 × 24` | `section` | For `MANI`, `ROOT`, `HIST` and `PAGE`, in this order: its name (4 bytes), its CRC-32 (`u32`), its offset (`u64`) and its size (`u64`). The first one begins at 512, each other one where the one before it ends, and the last one ends with the file. `PAGE` MUST begin at `4194304` or before |
-| 160 | 348 | bytes | `reserved` | All `0x00` |
+| 64 | `sections × 24` | | `section` | For `MANI`, `ROOT`, `HIST`, `ZSET` if there are zones, and `PAGE`, in this order: its name (4 bytes), its CRC-32 (`u32`), its offset (`u64`) and its size (`u64`). The first one begins at 512, each other one where the one before it ends, and the last one ends with the file. `PAGE` MUST begin at `4194304` or before |
+| `64 + sections × 24` | up to 508 | bytes | `reserved` | All `0x00` |
 | 508 | 4 | `u32` | `header_crc32` | `crc32(0, sidecar[0 .. 508))` |
 
 ### 7.2 `ROOT`
@@ -468,15 +470,30 @@ Which times a bin has follows from the headers. Let `lo` and `hi` be the first a
 
 For `n` bins let `s` be the smallest number with `(hi >> s) - (lo >> s) < n`. Then bin `i` has the points of the buckets from `((lo >> s) + i) << s` to the start of the next bin. Every bin after `(hi >> s) - (lo >> s)` is `0`; that one and the first aren't. Each histogram has all `count` points, and what lies in a bin of a coarser one lies in the bins of the finer one that have the same times.
 
-### 7.5 What a Reader Checks
+### 7.5 `ZSET`
+
+Which sets of zones (§9) the data has: one record of 64 bytes for each, at most 64 of them, in the order of their names. Without it a reader would have to try names, because a web server lists no folders. A set is only in here if each file with points has its table: the `.gpt2`, or every segment of the `.gpsm`. (A rollup only repeats points, and has none.)
+
+| Offset | Size | Type | Field | Rule |
+|---:|---:|---|---|---|
+| 0 | 32 | bytes | `name` | 1 to 32 of `a-z 0-9 - _`, then `0x00` up to the end. The table of a file is at the file's own address with `.<name>.gpzt` after it. No name comes twice; compared as bytes, each is greater than the one before it |
+| 32 | 16 | `2 × u64` | `zv` | The version of the zones: the fingerprint of the `.gpzone`'s header (§8.1) |
+| 48 | 4 | `u32` | `zones` | How many zones it has, `1..4096` |
+| 52 | 4 | `u32` | `zone_bytes` | The size of the `.gpzone`, `65..16777216` |
+| 56 | 8 | bytes | `reserved` | All `0x00` |
+
+A section without records isn't written: then `sections` is `4`.
+
+### 7.6 What a Reader Checks
 
 Nobody needs a sidecar to answer. Whenever one of its rules is broken, its `version` or `kind` is unknown, or it belongs to other data, a reader SHOULD do what it does where there is none: read the indexes in the data. It MUST NOT answer from a mixture. A reader checks:
 
-1. The header by the rules of §7.1, and the CRC-32 of `MANI`, `ROOT` and `HIST`.
+1. The header by the rules of §7.1, the CRC-32 of `MANI`, `ROOT`, `HIST` and `ZSET`, and the records of `ZSET` by the rules of §7.5.
 2. Whether it belongs to the data. For that it fetches the first 512 bytes of the `.gpt2` or `.gpsm` itself, which MUST be those in `ROOT` or `MANI`. They have the checksums of all indexes or entries in them, so then these are the same, too.
 3. The files' headers and the `.gpsm` by the rules of §4 and §6. The number of points, the size and the fingerprints MUST agree with them.
 4. Each page that it fetches: its CRC-32 in `ROOT`, and that its first entry is the one that `starts` says. `first_keys` MUST NOT descend (they repeat where more than 4,096 points lie at one place), `tile_key` and `block_offs` MUST ascend, from page to page as well, and everything MUST lie where §4 puts it: superblocks between 512 and `pyr_off`, each with a length that is possible, the pyramid's blobs of each zoom one after the other.
 5. The data itself, as ever: each superblock, pyramid blob and chunk that it uses, against the CRC-32 in the index. So data that was replaced in the meantime is refused, not mixed.
+6. A table of zones by the rules of §9.4, and that its zones are those in `ZSET`: `zv`, their number and their size. If they aren't, one of both is of another time.
 
 What it can't see without reading much more. For all of this it trusts whoever made the sidecar and the file:
 
@@ -491,14 +508,136 @@ What it can't see without reading much more. For all of this it trusts whoever m
 
 `gpstiles verify` finds the last ones, because it reads the whole file.
 
-### 7.6 Changing Data that Others Read
+### 7.7 Changing Data that Others Read
 
-A sidecar belongs to one version of its data, so it has to be made again after every commit to a `.gpsm` (`tools/site.py` does). For whoever copies them to a server: first the new `.gpt2` files, which have names that nobody uses yet, then the `.gpsm`, and last its `.gpri`. Old files can go when no page is open that still reads them; a reader that misses one opens the dataset again.
+A sidecar belongs to one version of its data, so it has to be made again after every commit to a `.gpsm`, and when zones are added, changed or taken away (`tools/site.py` does). For whoever copies them to a server: first the new `.gpt2` files, which have names that nobody uses yet, and the tables of zones, then the `.gpsm`, and last its `.gpri`. Old files can go when no page is open that still reads them; a reader that misses one opens the dataset again.
 
 ---
 
-## 8. Golden Conformance Vectors
+## 8. Zones `.gpzone` (`GPSZONE1`)
+
+Up to 4,096 areas, the zones: a city's taxi zones, districts, harbors. Each has an id, a name, and any number of polygons, which can have holes. Their corners lie on the same grid of whole numbers as the points (§1), so whether a point is in a zone is decided without rounding (§8.4). `python -m gpstiles.zones` makes such a file from GeoJSON. All its numbers are little-endian; "LEB128" is the canonical unsigned one of §5.2.
+
+```text
+[0 .. 64)       header
+names           for each zone its id and its name
+shapes          for each zone its polygons
+```
+
+### 8.1 64-Byte Header
+
+| Offset | Size | Type | Field | Rule |
+|---:|---:|---|---|---|
+| 0 | 8 | bytes | `magic` | `"GPSZONE1"` (`47 50 53 5a 4f 4e 45 31`) |
+| 8 | 4 | `u32` | `version` | `1` |
+| 12 | 4 | `u32` | `zones` | `1 .. 4096` |
+| 16 | 4 | `u32` | `polygons` | Of all zones |
+| 20 | 4 | `u32` | `rings` | Of all polygons |
+| 24 | 4 | `u32` | `corners` | Of all rings |
+| 28 | 4 | `u32` | `names_bytes` | The size of the names |
+| 32 | 4 | `u32` | `shapes_bytes` | The size of the shapes. `64 + names_bytes + shapes_bytes` is the file's size, at most 16 MiB |
+| 36 | 4 | `u32` | `names_crc32` | |
+| 40 | 4 | `u32` | `shapes_crc32` | |
+| 44 | 16 | bytes | `reserved` | All `0x00` |
+| 60 | 4 | `u32` | `header_crc32` | `crc32(0, file[0 .. 60))` |
+
+The header's fingerprint (§4.7) is the zones' version, `zv` in the server's answers.
+
+### 8.2 Names
+
+For each zone the size of its id in bytes (LEB128, `1 .. 64`), the id, the size of its name (LEB128, `0 .. 200`) and the name. Both are UTF-8 in its shortest form, without surrogates and without control characters (U+0000 to U+001F, U+007F to U+009F). They fill `names_bytes`. A writer gives each zone another id; a reader needn't look whether it did.
+
+### 8.3 Shapes
+
+For each zone the number of its polygons (LEB128, `0` is allowed), for each of these the number of its rings (LEB128), and for each of these the number of its corners (LEB128, at least 3) and the corners, first `x`, then `y`. Each of the two is written as its difference `d` from the same number of the corner before it in the file, also across rings, polygons and zones, and from `0` for the first one: as LEB128 of `2d` if `d >= 0`, or of `-2d - 1`. Every `x` and `y` is in `0 .. 2^32 - 1`. The shapes fill `shapes_bytes`, and have as many polygons, rings and corners as the header says.
+
+From each corner of a ring an edge goes to the next one, and from the last one to the first.
+
+### 8.4 What Is in a Zone
+
+- A point `p` is in a polygon if it is on one of its edges or corners, or if a ray from there to the east crosses its edges an odd number of times. The ray crosses an edge if exactly one of the edge's two ends has a `y` above `p.y`, and `p` is west of it. This counts the edges of all its rings together: so a ring inside another one is a hole.
+- A point is in a zone if it is in at least one of its polygons.
+- An edge is straight on the map, in the coordinates of §1. The world doesn't go around: an area across 180° of longitude has to be cut there (`--dateline` does).
+- All of it can be computed exactly: which side of an edge from `a` to `b` a point `p` is on, is the sign of `(b.x - a.x)(p.y - a.y) - (b.y - a.y)(p.x - a.x)`, which has at most 66 bits.
+
+---
+
+## 9. Tables of Zones `.gpzt` (`GPSSIDE1`)
+
+How many points of a `.gpt2` are in each zone of a `.gpzone` at each step of time. `gpstiles zones` counts them and writes the table beside the data, as `<name of the .gpt2>.<set>.gpzt`; the `<set>` has 1 to 32 of the characters `a-z 0-9 - _`. A question about a window of time needs two rows and two blocks of the table, however many points the window has. A `.gpsm` has a table for each of its segments and none for its rollup. A v1 `.gpt` has no fingerprint, and so can't have a table. All numbers are little-endian; "LEB128" is the canonical unsigned one of §5.2.
+
+```text
+[0 .. 512)      512-byte header
+ZONE            the .gpzone
+DATA            blocks: the numbers of 64 steps each
+ROWS            for each block: where it is, and the totals before it
+```
+
+### 9.1 512-Byte Header
+
+The first 64 bytes are those of §7.1 with another `kind` and number of sections.
+
+| Offset | Size | Type | Field | Rule |
+|---:|---:|---|---|---|
+| 0 | 12 | | `magic`, `version` | `"GPSSIDE1"`, `1` |
+| 12 | 4 | bytes | `kind` | `"GPZT"` (`47 50 5a 54`) |
+| 16 | 16 | `2 × u64` | `fp1`, `fp2` | The fingerprint of the `.gpt2` (§4.7) |
+| 32 | 8 | `u64` | `count` | Its number of points |
+| 40 | 8 | `u64` | `data_bytes` | Its size |
+| 48 | 8 | `u64` | `sidecar_bytes` | The size of the table |
+| 56 | 4 | `u32` | `sections` | `3` |
+| 60 | 4 | bytes | `reserved` | All `0x00` |
+| 64 | 72 | `3 × 24` | `section` | For `ZONE`, `DATA` and `ROWS`, in this order: its name (4 bytes), its CRC-32 (`u32`), its offset (`u64`) and its size (`u64`). The first one begins at 512, each other one where the one before it ends, and the last one ends with the file |
+| 136 | 24 | bytes | `reserved` | All `0x00` |
+| 160 | 8 | `i64` | `epoch` | When step 0 begins, as §7.4 counts a file's buckets: `t_epoch`, or with a slot the slot's start. In the range of §1. `0` without times |
+| 168 | 4 | `u32` | `step` | Seconds: the file's `t_step`. `0`: the points have no times |
+| 172 | 4 | `u32` | `first` | The step with the first point, `0` without times |
+| 176 | 4 | `u32` | `last` | The step with the last point, `first .. 65535`, `0` without times |
+| 180 | 4 | `u32` | `zones` | As in `ZONE` |
+| 184 | 4 | `u32` | `numbers` | What is counted. `0`: points. A reader MUST refuse anything else |
+| 188 | 320 | bytes | `reserved` | All `0x00` |
+| 508 | 4 | `u32` | `header_crc32` | `crc32(0, table[0 .. 508))` |
+
+### 9.2 Columns and Blocks
+
+There are `zones + 3` columns: all points, those in at least one zone, those in more than one, and then each zone in the order of `ZONE`. So `sum of the zones = column 1` exactly if column 2 is `0`, and whoever adds zones up can see what is counted twice.
+
+Block 0 begins with step `first - first mod 64`, and there are `floor(last / 64) - floor(first / 64) + 1` blocks of 64 steps, none without times. A block has the 64 numbers of column 0, then those of column 1, and so on, as LEB128 tokens: `2n` for a number `n > 0`, and `2r + 1` for `r >= 1` numbers in a row that are `0`, also from one column to the next. After a token for zeros comes none for more of them. The tokens give exactly `64 * (zones + 3)` numbers. The blocks lie one after the other and fill `DATA`.
+
+### 9.3 Rows
+
+One for each block and one more, each with `24 + 8 * (zones + 3)` bytes:
+
+| Bytes | Type | Field |
+|---:|---|---|
+| 8 | `u64` | Where the block begins, from the start of the table |
+| 4 | `u32` | Its size |
+| 4 | `u32` | Its CRC-32 |
+| `8 * (zones + 3)` | `u64` | For each column: the points before the block's first step |
+| 4 | `u32` | The row's number, from `0` on |
+| 4 | `u32` | `crc32(0, table[16 .. 32) \|\| table[572 .. 576) \|\| the row before this field)` |
+
+The last row has the end of `DATA`, the size `0` and the CRC-32 `0`, and the totals of all points. Without times it is the only one.
+
+A row's CRC-32 begins with the data's fingerprint and the CRC-32 of the zones' header, so that a row belongs to one table only. Whoever fetches a table in parts, while it is being replaced, may get a row of the new one: it has the same size and lies in the same place, and nothing else in it says that it isn't the old one's. (The CRC-32 of the zones' whole header with its own CRC-32 at the end would be no use here: that is the same number for every header.)
+
+### 9.4 Reading
+
+- `before(k)`, how many points a column has before step `k`: none, if `k` isn't after block 0's first step; the last row's total, if `k > last`; else the total in the row of the block that `k` is in, and to it the block's numbers before `k`. From step `i` to step `j`, both included, there are `before(j + 1) - before(i)`. A table without times has only its one row: those are the numbers of all points.
+- A point has the time at which its step begins, as everywhere (DESIGN §9.2).
+- When it opens a table, a reader checks the header, and `ZONE`'s header and names (§8.1, §8.2). It MUST compare all that the header says about the data with the data: `fp1`, `fp2`, `count`, `data_bytes`, `epoch`, `step`, `first` and `last`. The checksums only say that the header is as it was written: with another `epoch`, right numbers would be given for wrong times.
+- Of each row that it uses it checks the number and the CRC-32; and of each block that it uses that it lies in `DATA`, its CRC-32, and that its tokens are as §9.2 says.
+- No total is above `count`, neither in a row nor within a block, and the last row's total of column 0 is `count`.
+- It MUST NOT hand out numbers that no points can have. In whatever stretch of time it adds up, no column has fewer points before the end than before the start, column 1 has at most those of column 0, and column 2 and each zone at most those of column 1. If it adds up all zones, they have at least column 1 + column 2 together, because each of column 2's points is in two of them. And a zone shares at most column 2's points with others: those that it has beyond that number are in no other zone, and all zones together have at most column 1 - column 2 of such points. Whatever passes these checks could be the numbers of some points.
+- If a check fails there is no answer, because nothing else has the numbers. Before it hands out `ZONE` it checks the section's CRC-32.
+- What it can't see: whether possible numbers are the right ones, and what is wrong in parts that it doesn't use. `gpstiles verify TABLE.gpzt` counts the points again and compares every byte.
+
+---
+
+## 10. Golden Conformance Vectors
 
 Committed under [`tests/golden/format/`](../tests/golden/format/) with JSON expectations (`manifest.json`), verified independently by both:
 - `python3 -I -B tools/format_ref.py test tests/golden/format`
 - C unit suite `tests/unit/test_format_golden.c` (part of `make check` / `make sanitize` / `make tsan`).
+
+Of the wrong files with zones, the name says who has to notice it: `zones_bad_…` can't be read, `table_open_…` can't be opened with its data (`parent`), `table_use_…` can be opened but gives no answer, `table_shapes_…` answers but doesn't hand out its zones, and `table_verify_…` is found only by whoever counts the points again. `answer_crc32` of a right table is the CRC-32 of the text that `/zonal` answers for each of its steps (DESIGN §9.2), if the dataset has the name `d` and the set of zones the name `s`.

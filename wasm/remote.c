@@ -11,6 +11,7 @@
 #include "remote_set.h"
 #include "sys.h"
 #include "wm.h"
+#include "ztable.h"
 
 uint64_t remote_run = 1u;
 uint32_t remote_missing;
@@ -159,28 +160,55 @@ static int all_zero(const unsigned char *p, size_t n)
     return 1;
 }
 
+struct remote_zones remote_zones_of(const struct remote_set *s, uint32_t i)
+{
+    const unsigned char *p = s->zones + (size_t)i * REMOTE_ZONES_BYTES;
+    struct remote_zones z = {.fp1 = le64(p + 32), .fp2 = le64(p + 40), .count = le32(p + 48), .bytes = le32(p + 52)};
+    memcpy(z.name, p, 32);
+    return z;
+}
+
+/* Each of them once, in the order of their names. */
+static int zones_make_sense(const struct remote_set *s)
+{
+    for (uint32_t i = 0u; i < s->zone_sets; i++) {
+        const unsigned char *p = s->zones + (size_t)i * REMOTE_ZONES_BYTES;
+        const struct remote_zones z = remote_zones_of(s, i);
+        const size_t n = strspn(z.name, "abcdefghijklmnopqrstuvwxyz0123456789-_");
+        if (n == 0u || !all_zero(p + n, 32u - n) || (i > 0u && memcmp(p - REMOTE_ZONES_BYTES, p, 32) >= 0) || z.count == 0u || z.count > ZONES_MOST ||
+            z.bytes <= ZONES_HEADER || z.bytes > ZONES_MOST_BYTES || !all_zero(p + 56, 8u))
+            return 0;
+    }
+    return 1;
+}
+
 int remote_parse_header(const unsigned char *buf, size_t len, struct remote_header *h, char *err, size_t cap)
 {
     if (len < REMOTE_HEADER_BYTES || memcmp(buf, REMOTE_MAGIC, 8) != 0)
         return refuse(err, cap, "not a gpstiles sidecar");
     if (crc32(0u, buf, REMOTE_HEADER_BYTES - 4u) != le32(buf + REMOTE_HEADER_BYTES - 4u))
         return refuse(err, cap, "the sidecar's header is damaged");
+    const uint32_t zones = le32(buf + 56) == 5u, records = 64u + 24u * (4u + zones);
     if (le32(buf + 8) != REMOTE_VERSION || memcmp(buf + 12, "GPRI", 4) != 0 || !all_zero(buf + 60, 4u) ||
-        !all_zero(buf + 160, REMOTE_HEADER_BYTES - 4u - 160u))
+        !all_zero(buf + records, REMOTE_HEADER_BYTES - 4u - records))
         return refuse(err, cap, "the sidecar is of a newer version");
     *h = (struct remote_header){.fp1 = le64(buf + 16), .fp2 = le64(buf + 24), .count = le64(buf + 32), .parent_size = le64(buf + 40),
                                 .size = le64(buf + 48)};
-    struct remote_section *const to[4] = {&h->mani, &h->root, &h->hist, &h->page};
+    struct remote_section *const to[5] = {&h->mani, &h->root, &h->hist, &h->zset, &h->page};
     uint64_t at = REMOTE_HEADER_BYTES;
-    for (uint32_t i = 0u; i < 4u; i++) { /* one after the other, without gaps */
-        const unsigned char *s = buf + 64u + 24u * i;
+    const unsigned char *s = buf + 64;
+    for (uint32_t i = 0u; i < 5u; i++) { /* one after the other, without gaps */
+        if (i == 3u && !zones)
+            continue;
         *to[i] = (struct remote_section){.off = le64(s + 8), .bytes = le64(s + 16), .crc = le32(s + 4)};
-        if (memcmp(s, &"MANIROOTHISTPAGE"[4u * i], 4) != 0 || to[i]->off != at || at > h->size || to[i]->bytes > h->size - at)
+        if (memcmp(s, &"MANIROOTHISTZSETPAGE"[4u * i], 4) != 0 || to[i]->off != at || at > h->size || to[i]->bytes > h->size - at)
             return refuse(err, cap, "the sidecar's sections make no sense");
         at += to[i]->bytes;
+        s += 24;
     }
     h->is_manifest = h->mani.bytes != 0u;
-    if (le32(buf + 56) != 4u || at != h->size || h->page.off > REMOTE_MAX_ROOT)
+    if (le32(buf + 56) != 4u + zones || at != h->size || h->page.off > REMOTE_MAX_ROOT || (zones && h->zset.bytes == 0u) ||
+        h->zset.bytes % REMOTE_ZONES_BYTES != 0u || h->zset.bytes > REMOTE_MAX_ZONES * REMOTE_ZONES_BYTES)
         return refuse(err, cap, "the sidecar's sections make no sense");
     return 0;
 }
@@ -227,7 +255,8 @@ struct remote_set *remote_set_new(const unsigned char *buf, size_t len, int side
         return NULL;
     if (h.page.off > len || crc32(0u, buf + h.mani.off, (uInt)h.mani.bytes) != h.mani.crc ||
         crc32(0u, buf + h.root.off, (uInt)h.root.bytes) != h.root.crc ||
-        crc32(0u, buf + h.hist.off, (uInt)h.hist.bytes) != h.hist.crc) {
+        crc32(0u, buf + h.hist.off, (uInt)h.hist.bytes) != h.hist.crc ||
+        crc32(0u, buf + h.zset.off, (uInt)h.zset.bytes) != h.zset.crc) {
         refuse(err, cap, "the sidecar's root is damaged");
         return NULL;
     }
@@ -240,7 +269,7 @@ struct remote_set *remote_set_new(const unsigned char *buf, size_t len, int side
         return NULL;
     }
     struct remote_set *s = calloc(1, sizeof *s);
-    unsigned char *root = malloc((size_t)(h.root.bytes + h.hist.bytes) + 1u); /* less than REMOTE_MAX_ROOT */
+    unsigned char *root = malloc((size_t)(h.root.bytes + h.hist.bytes + h.zset.bytes) + 1u); /* less than REMOTE_MAX_ROOT */
     if (s == NULL || root == NULL) {
         free(s);
         free(root);
@@ -249,8 +278,11 @@ struct remote_set *remote_set_new(const unsigned char *buf, size_t len, int side
     }
     memcpy(root, buf + h.root.off, (size_t)h.root.bytes);
     memcpy(root + h.root.bytes, buf + h.hist.off, (size_t)h.hist.bytes);
+    memcpy(root + h.root.bytes + h.hist.bytes, buf + h.zset.off, (size_t)h.zset.bytes);
     s->root = root;
     s->hist = h.hist.bytes != 0u ? root + h.root.bytes : NULL;
+    s->zones = root + h.root.bytes + h.hist.bytes;
+    s->zone_sets = (uint32_t)(h.zset.bytes / REMOTE_ZONES_BYTES);
 
     uint64_t at = 8u + (uint64_t)files * REMOTE_FILE_BYTES, pages = 0u, bytes = 0u;
     size_t largest = 0u;
@@ -285,6 +317,11 @@ struct remote_set *remote_set_new(const unsigned char *buf, size_t len, int side
         refuse(err, cap, "the sidecar's histograms don't have all points");
         return NULL;
     }
+    if (!zones_make_sense(s)) {
+        remote_set_free(s);
+        refuse(err, cap, "the sidecar's zones make no sense");
+        return NULL;
+    }
     s->files = files;
     s->here = calloc((size_t)pages + 1u, 1u);
     if (largest > page_cap) {
@@ -308,6 +345,8 @@ struct remote_set *remote_set_new(const unsigned char *buf, size_t len, int side
             here += t[k]->pages;
         }
     }
+    if (side < 0)
+        memset(s->index, 0, sizeof s->index); /* as in remote_set_plain() */
     s->next = sets;
     sets = s;
     return s;

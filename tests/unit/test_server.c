@@ -5,13 +5,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <zlib.h>
 
 #include "build.h"
 #include "geo.h"
 #include "gpt2.h"
 #include "import.h"
 #include "server.h"
+#include "unpack.h"
 #include "wm.h"
 
 static char g_poly_text[SERVER_POLY_BUF]; /* where server_route() puts a decoded ?poly= */
@@ -550,69 +550,40 @@ static void tile_etag_ex_and_dataset_vtag_fold_max_and_rotate_deterministically(
     CHECK_EQ_U64(0u, server_tile_downgrade_headers(200, date, conn, 1u, 1u, etag, hdr, 16u));
 }
 
-static void www_prepare_file_handles_compressed_uncompressed_and_root_check(void)
+static void the_page_and_the_help_come_out_of_the_program(void)
 {
-    /* 1. Every compiled-in www_files[] asset prepares cleanly (whether built compressed with Python
-     *    or uncompressed via tools/embed.sh's od fallback); "/" must have > 100 bytes and src="/app.js". */
-    int saw_root = 0;
+    char *all = unpack(www_packed, www_packed_size, www_size);
+    CHECK(all != NULL && strlen(all) == www_size); /* only text */
+    size_t at = www_help_size, seen = 0u;
     for (size_t i = 0u; i < www_file_count; i++) {
-        const unsigned char *body = NULL;
-        unsigned char *owned = NULL;
-        CHECK(server_www_prepare_file(&www_files[i], &body, &owned) == 0);
-        CHECK(body != NULL);
-        if (www_files[i].zsize > 0u) {
-            CHECK(owned != NULL);
-        } else {
-            CHECK(owned == NULL && body == www_files[i].data);
+        const struct www_file *f = &www_files[i];
+        CHECK(f->at == at && f->size > 1000u && f->etag[0] == '"' && f->etag[strlen(f->etag) - 1u] == '"');
+        at += f->size;
+        if (strcmp(f->path, "/") == 0) {
+            const char *script = strstr(all + f->at, "src=\"/app.js\"");
+            CHECK(strncmp(all + f->at, "<!doctype html>", 15) == 0 && script != NULL && script < all + at);
+            seen++;
         }
-        if (strcmp(www_files[i].path, "/") == 0) {
-            saw_root = 1;
-            CHECK(www_files[i].size > 100u);
-        }
-        free(owned);
     }
-    CHECK(saw_root == 1);
+    CHECK(at == www_size && seen == 1u && www_help_size > 5000u);
 
-    /* 2. Synthetic zlib-compressed root page (zsize > 0) inflates byte-identically and passes root check. */
-    const unsigned char raw_root[] = "<!doctype html><script src=\"/app.js\"></script>";
-    unsigned char zbuf[128];
-    uLongf zlen = (uLongf)sizeof zbuf;
-    CHECK(compress2(zbuf, &zlen, raw_root, (uLong)(sizeof raw_root - 1u), 9) == Z_OK);
-    struct www_file comp_root = {"/", "text/html; charset=utf-8", zbuf, sizeof raw_root - 1u, (size_t)zlen};
-    const unsigned char *body = NULL;
-    unsigned char *owned = NULL;
-    CHECK(server_www_prepare_file(&comp_root, &body, &owned) == 0);
-    CHECK(body != NULL && owned != NULL && memcmp(body, raw_root, sizeof raw_root - 1u) == 0);
-    free(owned);
-    owned = NULL;
+    /* The help alone, which `gpstiles help` takes out: the same beginning, and it ends there. */
+    char *help = unpack(www_packed, www_packed_size, www_help_size);
+    CHECK(help != NULL && strlen(help) == www_help_size && memcmp(help, all, www_help_size) == 0);
+    free(help);
 
-    /* 3. Uncompressed fallback (zsize == 0) returns the input pointer directly without allocation. */
-    struct www_file uncomp_root = {"/", "text/html; charset=utf-8", raw_root, sizeof raw_root - 1u, 0u};
-    CHECK(server_www_prepare_file(&uncomp_root, &body, &owned) == 0);
-    CHECK(body == raw_root && owned == NULL);
-
-    const unsigned char raw_css[] = "body{margin:0}";
-    struct www_file uncomp_css = {"/app.css", "text/css; charset=utf-8", raw_css, sizeof raw_css - 1u, 0u};
-    CHECK(server_www_prepare_file(&uncomp_css, &body, &owned) == 0);
-    CHECK(body == raw_css && owned == NULL);
-
-    /* 4. Root HTML missing src="/app.js" (both uncompressed and compressed) is rejected without leaking. */
-    const unsigned char bad_root[] = "<!doctype html><p>missing script</p>";
-    struct www_file uncomp_bad_root = {"/", "text/html; charset=utf-8", bad_root, sizeof bad_root - 1u, 0u};
-    CHECK(server_www_prepare_file(&uncomp_bad_root, &body, &owned) == -1);
-    CHECK(body == NULL && owned == NULL);
-    uLongf bad_zlen = (uLongf)sizeof zbuf;
-    CHECK(compress2(zbuf, &bad_zlen, bad_root, (uLong)(sizeof bad_root - 1u), 9) == Z_OK);
-    struct www_file comp_bad_root = {"/", "text/html; charset=utf-8", zbuf, sizeof bad_root - 1u, (size_t)bad_zlen};
-    CHECK(server_www_prepare_file(&comp_bad_root, &body, &owned) == -1);
-    CHECK(body == NULL && owned == NULL);
-
-    /* 5. Corrupted zlib payload (zsize > 0) and NULL args fail closed without leaking. */
-    const unsigned char junk[] = {0x78, 0x9c, 0xff, 0xff, 0x00};
-    struct www_file bad_zlib = {"/app.js", "text/javascript; charset=utf-8", junk, 64u, sizeof junk};
-    CHECK(server_www_prepare_file(&bad_zlib, &body, &owned) == -1);
-    CHECK(body == NULL && owned == NULL);
-    CHECK(server_www_prepare_file(NULL, &body, &owned) == -1);
+    /* Damaged or cut, it gives other bytes, but reads and writes nothing else. */
+    unsigned char *wrong = malloc(www_packed_size);
+    CHECK(wrong != NULL);
+    memcpy(wrong, www_packed, www_packed_size);
+    wrong[10] ^= 1u;
+    for (size_t size = 0u; size <= www_packed_size; size = size * 40u + 3u) {
+        char *text = unpack(wrong, size, 20000u);
+        CHECK(text != NULL && text[20000] == '\0' && memcmp(text, all, 20000u) != 0);
+        free(text);
+    }
+    free(wrong);
+    free(all);
 }
 
 static void server_route_poly_selection_and_422_size_cap(void)
@@ -749,9 +720,9 @@ const struct check_case server_cases[] = {
     {"tile_etag_ex_and_dataset_vtag_fold_max_and_rotate_deterministically",
      "server_tile_etag_ex drifting from Step 27 when has_max=0, omitting ?max=N from ETag, or server_dataset_vtag failing format/rotation checks (step 28)",
      tile_etag_ex_and_dataset_vtag_fold_max_and_rotate_deterministically},
-    {"www_prepare_file_handles_compressed_uncompressed_and_root_check",
-     "compressed www/index.html failing to inflate, uncompressed zsize==0 fallback breaking, corrupt zlib payload crashing/leaking, or root page missing src=\"/app.js\" passing startup check (step 31)",
-     www_prepare_file_handles_compressed_uncompressed_and_root_check},
+    {"the_page_and_the_help_come_out_of_the_program",
+     "a page or a help that comes out of the program's packed bytes cut, shifted or mixed up, or an unpacker that reads or writes outside when they are damaged (step 48)",
+     the_page_and_the_help_come_out_of_the_program},
     {"server_route_poly_selection_and_422_size_cap",
      "?poly= accepted with bbox, duplicate poly, encoded NUL, >3199B returning 400 instead of 422, poly accepted on hotspots/tiles, or POST bypassing 405 (step 37)",
      server_route_poly_selection_and_422_size_cap},

@@ -7,7 +7,8 @@ a line, and answers each with one line of JSON: "asked" since the last command: 
 (0 and -1 if it isn't a file's; status 0: none was sent), the "times" from a question to the end of its answer, in milliseconds, and the
 "most" questions that were there at the same time.
   {"faults": 0.1, "seed": 1}   every tenth answer is a wrong one (see FAULTS), {"kinds": ["cut"]}: in these ways only
-  {"files": {"/a.gpt2": "/some/where/b.gpt2"}}   sends another file at that address from now on
+  {"files": {"/a.gpt2": "/some/where/b.gpt2"}}   sends another file at that address from now on; a list of files: one with each answer, and the last one
+                               from then on
   {"line": [40, 50]}           40 ms from question to answer, 50 Mbit/s for all together
   {"late": {"/a.gpt2": 300}}   the answers about this file come so many milliseconds later than others
   {"crowd": 100}               until so many questions are there at the same time, it answers only when no new one has come for a second: then all
@@ -105,7 +106,9 @@ class Handler(BaseHTTPRequestHandler):
     def answer(self, s, path):
         self.began = time.monotonic()
         time.sleep(s.line.rtt + s.late.get(path, 0) / 1000)
-        name = pathlib.Path(s.other[path]) if path in s.other else s.folder / path.lstrip("/")
+        with s.lock:
+            other = s.other.get(path, s.folder / path.lstrip("/"))
+            name = pathlib.Path(other if not isinstance(other, list) else other.pop(0) if len(other) > 1 else other[0])
         wanted = re.fullmatch(r"bytes=(\d+)-(\d+)", self.headers.get("Range", "") if s.parts else "")
         with s.lock:
             fault = s.rng.choice(s.kinds) if s.rng.random() < s.faults else ""

@@ -37,23 +37,34 @@ probe() {
     esac
     printf '%s\nint main(void) { return 0; }\n' "$body" > "$work/probe.c"
     # shellcheck disable=SC2086
-    cc -O2 $pie -o "$work/probe-$1-$2" "$work/probe.c" && strip "$work/probe-$1-$2" || fail "can't build the probe ($1 $2)" >&2
+    "${RELEASE_CC:-cc}" -O2 $pie $layout -o "$work/probe-$1-$2" "$work/probe.c" && strip "$work/probe-$1-$2" || fail "can't build the probe ($1 $2)" >&2
     wc -c < "$work/probe-$1-$2" | tr -d ' '
 }
 # Page steps show only where the last page is nearly full and the free bytes aren't whole pages: so sizes half a page apart,
 # and 0.6 of a page more than whole ones free. One of the two sizes then crosses a boundary too many if the gate forgets them.
+# With the linker script tools/release.sh made for a package (`layout`) there are no page steps, and only alignment is held back.
+layout=""
+ask_gate() { # the room that the gate reports for the probe `kind` `at` if `spare` bytes are free
+    size=$(probe $kind $at) || exit 1
+    limit=$((size + spare))
+    room=$(gate --candidate "$work/probe-$kind-$at" --max-bytes $limit 2> /dev/null | room_of)
+}
 check_gate() {
-    local kind at size limit room grown page note=""
+    local kind at size limit room grown page spare least note=""
     case $(uname -sm) in Darwin*) page=16384 ;; *aarch64 | *arm64) page=65536 ;; *) page=4096 ;; esac
     for kind in code tables pointers; do
         for at in "50000 65536" "$((50000 + page / 2)) 65536" "50000 262144"; do
             spare=$((${at#* } + page * 6 / 10))
             at=${at% *}
-            size=$(probe $kind $at) || exit 1
-            limit=$((size + spare))
-            room=$(gate --candidate "$work/probe-$kind-$at" --max-bytes $limit 2> /dev/null | room_of)
+            ask_gate
+            least=$(((spare - 3 * page) * 64 / 65))
+            if [ -n "$layout" ]; then
+                # A part that fills its last page exactly looks like one that is padded, and costs a page: not so with 64 bytes more.
+                least=$((spare - 1024))
+                [ "${room:-0}" -ge $least ] || { at=$((at + 64)); ask_gate; }
+            fi
             [ -n "$room" ] && [ "$room" -gt 0 ] || fail "no room reported for the $kind probe with $spare B free"
-            [ "$room" -ge $(((spare - 3 * page) * 64 / 65)) ] || fail "only $room B of $spare reported: three page steps cost less"
+            [ "$room" -ge $least ] || fail "only $room B of $spare reported: less than ${layout:+a packed file or }three page steps cost"
             grown=$(probe $kind $((at + room))) || exit 1
             [ "$grown" -le $limit ] || fail "$room B more $kind made $grown B: over the limit of $limit B the gate promised"
             gate --candidate "$work/probe-$kind-$at" --max-bytes $limit --min-gap "$room" > /dev/null 2>&1 ||
@@ -65,28 +76,47 @@ check_gate() {
     done
     printf 'not a program' > "$work/text"
     gate --candidate "$work/text" --min-gap 1 > /dev/null 2>&1 && fail "the gate accepted a text file as a program"
-    ok "the gate's promise holds on real programs (room of free bytes:${note%;})"
+    ok "the gate's promise holds on real programs${layout:+ without padding} (room of free bytes:${note%;})"
 }
-# Linux arm64: linked with the script tools/release.sh made for its package, a program has no padding in its file and can be
-# loaded and protected, however much code and read-only-after-start data it has. (The first version of that script padded up
-# to 62 KB for half of all sizes, and today's program happened to be in the other half.)
+# Linux: linked with the script tools/release.sh made for its package, a program has no padding in its file, runs, and can be
+# loaded and protected, however much code and read-only-after-start data it has, and wherever alignment leaves gaps in that data.
+# (The first version of that script padded up to 62 KB for half of all sizes. The second one lost the protection, GNU_RELRO,
+# for each program with such a gap. Both times the program of the day happened to have another size.)
+script=$(ls build/release-test-linux-*/packed.ld 2> /dev/null | head -1)
+padding() { # the largest gap between two parts of a program's file
+    LC_ALL=C readelf -lW "$1" | python3 -I -B -c '
+import sys
+parts = [[int(x, 16) for x in line.split()[1:5]] for line in sys.stdin if line.split()[:1] == ["LOAD"]]
+print(max(b[0] - a[0] - a[3] for a, b in zip(parts, parts[1:])))'
+}
 check_packed() {
-    local script=build/release-test-linux-arm64/packed.ld pointers kib line
-    for pointers in 10 700 1500; do
-        for kib in $(seq 0 4 64); do
-            printf '__asm__(".text\\n.space %d\\n");\nextern int main(void);\n__attribute__((used)) static int (*const p[])(void) = {[0 ... %d] = main};\nint x;\nint main(void) { return x; }\n' \
-                $((kib * 1021)) $pointers > "$work/packed.c"
-            "${RELEASE_CC:-cc}" -O2 -fPIE -pie -Wl,-z,relro,-z,now,-z,noseparate-code -Wl,-T,$script -o "$work/packed" "$work/packed.c" &&
-                strip "$work/packed" || fail "can't link with $script"
-            line=$(gate --candidate "$work/packed" 2>&1) || fail "$kib KiB of code, $pointers pointers: $line"
-            echo "$line" | grep -q 'no padding in the file' || fail "$kib KiB of code, $pointers pointers: $line"
+    local start pointers kib line i n=0 seen=0
+    layout="-Wl,-z,relro,-z,now,-z,separate-code -Wl,-T,$script"
+    for start in 1 2 3 4 5 8; do # functions to run at start: 8 bytes each in front of data that is aligned to 32 or 64
+        for pointers in 10 11 700 1500; do
+            for kib in 0 4 12 30 61; do
+                n=$((n + 1))
+                {
+                    printf '__asm__(".text\\n.space %d\\n");\nextern int main(void);\n__attribute__((aligned(%d), used)) static int (*const p[])(void) = {[0 ... %d] = main};\nint x;\nint main(void) { return x - %d; }\n' \
+                        $((kib * 1021 + 4)) $((32 << n % 2)) $pointers $start
+                    for i in $(seq $start); do echo "__attribute__((constructor)) static void f$i(void) { x++; }"; done
+                } > "$work/packed.c"
+                # shellcheck disable=SC2086
+                "${RELEASE_CC:-cc}" -O2 -fPIE -pie $layout -o "$work/packed" "$work/packed.c" && strip "$work/packed" || fail "can't link with $script"
+                line=$(gate --candidate "$work/packed" 2>&1) && "$work/packed" || fail "$kib KiB of code, $pointers pointers, $start functions: $line"
+                [ "$(padding "$work/packed")" -lt 128 ] || fail "$kib KiB of code, $pointers pointers, $start functions: padding of $(padding "$work/packed") B"
+                echo "$line" | grep -q 'no padding in the file' && seen=$((seen + 1))
+            done
         done
     done
-    ok "Linux arm64: no padding in the file for 51 sizes of code and data, each loadable and protected with 64 KiB pages"
+    # The gate can't tell a part that fills its last page exactly, one in 512 on x86-64, from one that is padded up to it.
+    [ $seen -ge $((n - 4)) ] || fail "the gate saw only $seen of $n programs without padding as such"
+    ok "$(uname -sm): no padding in the file for $n sizes of code and data, each runs and is protected"
+    check_gate
 }
 if [ "${1:-}" = gate-only ]; then
     check_gate
-    [ ! -f build/release-test-linux-arm64/packed.ld ] || check_packed
+    [ -z "$script" ] || check_packed
     exit 0
 fi
 
@@ -104,7 +134,8 @@ PY
 [ "$(cat src/*.c | grep -c 'pthread_key_create(')" = 1 ] || fail "more than one pthread key"
 ok "one pthread key for all per-thread state; no pthread_once_t, _Thread_local or atexit() in src/"
 
-# 2. The page's own files, shrunk.
+# 2. The page's own files, shrunk. One of the tests asks the program for them.
+make --no-print-directory -s build/gpstiles > "$work/make.log" 2>&1 || fail "can't build this tree: $(tail -3 "$work/make.log")"
 out=$(python3 -I -B - 2>&1 <<'PY'
 import importlib.util, sys
 spec = importlib.util.spec_from_file_location("t", "tests/e2e/test_minify.py")
@@ -142,7 +173,11 @@ if [ "$(uname -s)" = Darwin ]; then need=plan; else need=8192; fi
 line=$(gate --candidate "$(ls build/release-test/gpstiles-test-*.tar.gz)" --min-gap $need --label "$(uname -sm)" 2>&1) || fail "$line"
 echo "$line" | grep -q WARNING && fail "$line"
 ok "$(echo "$line" | grep 'size-gate \[PASS\]')"
-case $(uname -sm) in "Linux aarch64" | "Linux arm64") check_packed ;; esac
+script=$(ls build/release-test-linux-*/packed.ld 2> /dev/null | head -1)
+if [ "$(uname -s)" = Linux ]; then
+    [ -n "$script" ] || fail "tools/release.sh made no linker script"
+    check_packed
+fi
 
 # 4. Linux, in the pinned images.
 if [ "${STEP40_SKIP_DOCKER:-0}" = 1 ] || ! docker info > /dev/null 2>&1; then
@@ -165,11 +200,10 @@ else
     for arch in arm64 amd64; do
         [ -f "$work/$arch.log" ] || continue
         line=$(grep 'size-gate \[PASS\]' "$work/$arch.log") || fail "Linux $arch: $(tail -5 "$work/$arch.log")"
-        if [ $arch = arm64 ]; then
-            echo "$line" | grep -q 'no padding in the file' || fail "Linux arm64 pads its file: $line"
-            grep 'no padding in the file for 51 sizes' "$work/$arch.log" || fail "the linker script for Linux arm64 wasn't checked"
-        fi
-        ok "Linux $arch: $(grep "the gate's promise" "$work/$arch.log" | sed 's/^ *ok *//')"
+        echo "$line" | grep -q 'no padding in the file' || fail "Linux $arch pads its file: $line"
+        grep 'no padding in the file for 120 sizes' "$work/$arch.log" || fail "the linker script for Linux $arch wasn't checked"
+        [ "$(grep -c "the gate's promise" "$work/$arch.log")" = 2 ] || fail "the gate's promise wasn't checked for both layouts on Linux $arch"
+        ok "Linux $arch: $(grep "the gate's promise" "$work/$arch.log" | tail -1 | sed 's/^ *ok *//')"
         ok "$line"
     done
 fi

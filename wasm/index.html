@@ -53,7 +53,7 @@
     <strong>gpstiles</strong>
     <span id="badge" class="badge">WASM · 100% Local</span>
     <button id="pick" class="local" type="button">Open .gpt / .gpt2 / .gpsm…</button>
-    <input id="file-input" type="file" accept=".gpt,.gpt2,.gpsm" multiple>
+    <input id="file-input" type="file" accept=".gpt,.gpt2,.gpsm,.gpzt" multiple>
     <label class="ctrl local" title="Copy into Origin Private File System so datasets survive page reloads">
       <input id="keep-opfs" type="checkbox"> Keep in browser (OPFS)
     </label>
@@ -65,7 +65,7 @@
     <div id="dropzone">
       <div class="card">
         <h1>Drop a <code>.gpt2</code>, <code>.gpt</code>, or <code>.gpsm</code> manifest bundle here</h1>
-        <p>Tiles, timelines, histograms, hotspots &amp; CSV exports of billions of points are computed in this page by WebAssembly: no server, no upload. Files are read in place; toggle <b>Keep in browser (OPFS)</b> to persist them across reloads. Of a file on a web server, only the parts that the map needs are fetched.</p>
+        <p>Tiles, timelines, histograms, hotspots &amp; CSV exports of billions of points are computed in this page by WebAssembly: no server, no upload. Files are read in place; toggle <b>Keep in browser (OPFS)</b> to persist them across reloads. Of a file on a web server, only the parts that the map needs are fetched. Tables of zones (<code>.gpzt</code>) can come along with the file that they were made from.</p>
         <div class="actions">
           <label class="btn" for="file-input">Choose files…</label>
           <button id="pick-close" type="button">Back to the map</button>
@@ -323,7 +323,8 @@
     if (keep && navigator.storage && typeof navigator.storage.persist === "function") {
       try { await navigator.storage.persist(); } catch {}
     }
-    const list = Array.from(files || []);
+    const all = Array.from(files || []), isTable = (f) => /\.gpzt$/i.test(f.name || "");
+    const list = all.filter((f) => !isTable(f)), tables = all.filter(isTable); // tables of zones, for data that are open or opened now
     const manifests = list.filter((f) => String(f.name || "").toLowerCase().endsWith(".gpsm"));
     const consumedFiles = new Set();
     const errs = [];
@@ -366,12 +367,15 @@
         errs.push(`${file.name}: ${err && err.message ? err.message : String(err)}`);
       }
     }
+    if (tables.length > 0) errs.push(...(await callWorker({ type: "open-zones", files: tables })).errors);
     syncUi();
     if (errs.length > 0) {
       setStatus(errs.join("; "), true);
       if (manifests.length === 0 && standalone.length === 1) throw new Error(errs[0]);
     } else if (manifests.length > 0 && keep) {
       setStatus("Opened manifest session-only (OPFS persistence applies to single .gpt/.gpt2 files).", false);
+    } else if (tables.length > 0 && keep) {
+      setStatus("The zones are open for this visit only: pick their tables again the next time.", false);
     }
     return currentDatasets;
   }

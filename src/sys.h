@@ -64,6 +64,7 @@ int sys_fsync(int fd);
 int sys_fseeko(FILE *stream, off_t offset, int whence);
 int sys_ftruncate(int fd, off_t length);
 int sys_renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath);
+int sys_linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath, int flags);
 FILE *sys_fdopen(int fd, const char *mode);
 int sys_pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start_routine)(void *), void *arg);
 #endif
@@ -164,6 +165,10 @@ static inline int sys_ftruncate(int fd, off_t length)
 static inline int sys_renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath)
 {
     return renameat(olddirfd, oldpath, newdirfd, newpath);
+}
+static inline int sys_linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath, int flags)
+{
+    return linkat(olddirfd, oldpath, newdirfd, newpath, flags);
 }
 
 static inline FILE *sys_fdopen(int fd, const char *mode)

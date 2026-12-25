@@ -50,7 +50,7 @@ uint64_t remote_noted(void);
 #define remote_missing 0u
 #define remote_noted() 0u
 #define remote_index_of(handle) ((struct remote_index *)NULL)
-#define remote_wrong(handle, off, len) ((void)0)
+#define remote_wrong(handle, off, len) ((void)(handle), (void)(off), (void)(len))
 #endif
 
 #endif

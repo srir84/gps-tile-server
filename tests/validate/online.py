@@ -1,9 +1,20 @@
 """For step-45.sh: a web server that sends files (tests/wasm/range_server.py), the browser reader without a browser (tests/wasm/ask.mjs)
 that reads from it, gpstiles' own server to compare with, and random questions about the places and times that a dataset has."""
-import atexit, http.client, json, math, os, pathlib, random, struct, subprocess, threading, zlib
+import atexit, http.client, json, math, os, pathlib, random, re, struct, subprocess, threading, urllib.parse, zlib
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 WORLD = "-180,-85.05112877980659,180,85.05112877980659"
+
+
+def own_version(program, path):
+    """"{v}" in a question is the version (v) that the program that is asked gives this dataset: gpstiles' own and the reader's differ, since how they
+    draw is part of it."""
+    if "{v}" not in path:
+        return path
+    name = path.split("/")[3]
+    if name not in program.versions:
+        program.versions.update({d["id"]: d.get("v", "") for d in program.json("/api/datasets")["datasets"]})
+    return path.replace("{v}", program.versions[name])
 
 
 class Program:
@@ -50,6 +61,7 @@ class Reader(Program):
         visits: a file that keeps the store for the next reader; see ask.mjs"""
         super().__init__("node", ROOT / "tests/wasm/ask.mjs", *names, GPSTILES_STORE=str(visits),
                          GPSTILES_LIMITS=json.dumps({f"REMOTE_{k}": v for k, v in {"SILENCE": 500, "LOOK": 200, **limits}.items()}))
+        self.versions = {}
 
     def open(self, url):
         return self.ask("+" + url)
@@ -58,11 +70,14 @@ class Reader(Program):
         return self.ask("-" + name)
 
     def get(self, path):
-        return self.ask(path)
+        return self.ask(own_version(self, path))
+
+    def json(self, path):
+        return json.loads(self.ask(path)["body"])
 
     def view(self, paths):
         """Asks for all of them at once, as a map does."""
-        return self.ask(" ".join(paths)) if len(paths) > 1 else [self.ask(paths[0])]
+        return self.ask(" ".join(own_version(self, path) for path in paths)) if len(paths) > 1 else [self.get(paths[0])]
 
 
 class Native:
@@ -71,8 +86,10 @@ class Native:
         atexit.register(self.process.kill)
         self.port = int(self.process.stdout.readline().split("127.0.0.1:")[1].split("/")[0])
         self.c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=120)
+        self.versions = {}
 
     def get(self, path):
+        path = own_version(self, path)
         for again in (False, True):
             try:
                 self.c.request("GET", path)
@@ -95,7 +112,10 @@ class Native:
 
 
 def plain(body):
-    """What an answer says, without the way it was compressed: two versions of zlib may write the same in other bytes."""
+    """What an answer says, without the way it was compressed: two versions of zlib may write the same in other bytes. And without the version of a
+    dataset, see own_version()."""
+    if body.startswith(b"409 "):
+        return re.sub(rb"(?<=the dataset's version is now )\w+", b"", body)
     if body[:8] == b"\x89PNG\r\n\x1a\n":
         at, parts, pixels = 8, [], b""
         while at < len(body):
@@ -129,6 +149,8 @@ def same(native, reader):
     if status != reader["status"]:
         return False
     if any(headers.get(k) != reader["headers"].get(k) for k in ("X-Total-Points", "X-Rows", "X-Points", "X-Points-A", "X-Points-B")):
+        return False
+    if ("immutable" in headers.get("Cache-Control", "")) != ("immutable" in reader["headers"].get("Cache-Control", "")):  # it may be kept for ever
         return False
     got = reader["body"].encode("latin-1")
     return same_rows(body, got) if body.startswith(b"lon,lat") else plain(body) == plain(got)
@@ -226,3 +248,37 @@ class Questions:
         what = rng.choice(["count", "count", "export.csv"] + (["histogram"] if self.first is not None else []))
         tail = {"count": times, "export.csv": f"&limit=200{times}", "histogram": "&bins=64"}[what]
         return f"{api}/{what}?poly={self.polygon()}{tail}"
+
+
+class Zonal:
+    """Random questions about a dataset's zones, most of them about times that have points."""
+
+    def __init__(self, native, name, seed):
+        self.rng, self.name, self.sets = random.Random(seed), name, []
+        self.time = next(d for d in native.json("/api/datasets")["datasets"] if d["id"] == name).get("time")
+        for z in native.json(f"/api/datasets/{name}/zonal")["zones"]:
+            self.sets.append((z["name"], z["zv"], [c["id"] for c in native.json(f"/api/datasets/{name}/zonal?zones={z['name']}")["counts"]]))
+
+    def one(self):
+        rng, t = self.rng, self.time
+        name, zv, ids = rng.choice(self.sets)
+        q = f"/api/datasets/{self.name}/zonal"
+        if rng.random() < 0.03:
+            return q
+        q += f"?zones={name}"
+        if t and rng.random() < 0.75:
+            length = int((t["max"] - t["min"]) * 10 ** rng.uniform(-4, 0.1))
+            a = rng.randrange(t["min"] - length // 2, t["max"])
+            q += f"&t0={a}&t1={a + length}"
+            if rng.random() < 0.6:
+                q += f"&every={max(1, -(-(length + 1) // t['step'] // rng.randrange(1, 300))) * t['step']}"
+        if rng.random() < 0.2:
+            q += "&zone=" + urllib.parse.quote(rng.choice(ids))
+        if rng.random() < 0.4:
+            q += "&format=" + rng.choice(["json", "csv", "gpzone"])
+        # The versions of the data and of the zones, or older ones
+        for name, right, share in (("snapshot", "{v}", 0.5), ("zv", zv, 0.4)):
+            chance = rng.random()
+            if chance < share:
+                q += f"&{name}={right if chance > 0.05 else '0123456789abcdef' * 2}"
+        return q

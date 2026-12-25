@@ -1,0 +1,21 @@
+{
+ "zones": 200,
+ "polygons": 295,
+ "corners": 15846,
+ "zv": "4ba7745e278049a94785ac6e1830b2da",
+ "points": 10064891,
+ "in_a_zone": 7688123,
+ "steps": 53332,
+ "table_bytes": 7911597,
+ "computer": "arm64, 16 processors, Darwin 27.2.0",
+ "on_a_corner": 309,
+ "on_a_straight_edge": 3319,
+ "program": "PostgreSQL 16.16, PostGIS 3.7.0, GEOS 3.15.1-CAPI-1.21.2",
+ "every": 1,
+ "load_s": 60.9,
+ "join_s": 84.27,
+ "numbers_compared": 10835328,
+ "different": 0,
+ "counted_twice": 12597633,
+ "invalid_shapes": 0
+}

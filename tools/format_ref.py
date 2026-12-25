@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """format_ref.py: independent stdlib-only reference decoder and verifier for docs/FORMAT.md
-(.pts untimed/timed, .gpt v1, .gpt2 v2 including FOR-64, sparse pyramid, and GPSTWM1 WM, .counts, .gpsm, and .gpri sidecars).
+(.pts untimed/timed, .gpt v1, .gpt2 v2 including FOR-64, sparse pyramid, and GPSTWM1 WM, .counts, .gpsm, .gpri sidecars, .gpzone and .gpzt).
 Compatible with Python 3.9+ (including macOS /usr/bin/python3).
 Usage:
-  python3 -I -B tools/format_ref.py verify FILE [--kind pts|pts_timed|pts_untimed|gpt|gpt2|counts|manifest|sidecar]
+  python3 -I -B tools/format_ref.py verify FILE [--kind pts|pts_timed|pts_untimed|gpt|gpt2|counts|manifest|sidecar|zones|zone_table]
   python3 -I -B tools/format_ref.py test tests/golden/format
 """
 import collections
@@ -23,8 +23,9 @@ WM_MAGIC = b"GPSTWM1\x00"
 COUNTS_MAGIC = b"GPSCNT1\x00"
 MANIFEST_MAGIC = b"GPSMAN1\x00"
 SIDECAR_MAGIC = b"GPSSIDE1"
+ZONES_MAGIC = b"GPSZONE1"
 
-VALID_KINDS = ("auto", "pts", "pts_timed", "pts_untimed", "gpt", "gpt2", "counts", "manifest", "sidecar")
+VALID_KINDS = ("auto", "pts", "pts_timed", "pts_untimed", "gpt", "gpt2", "counts", "manifest", "sidecar", "zones", "zone_table")
 
 
 class FormatError(ValueError):
@@ -909,7 +910,7 @@ def decode_gpt2(data: bytes) -> dict:
         "max_pixel_count": list(max_px),
         "block_count": block_count,
         "pidx_count": pidx_count,
-        "codes": codes if count <= 100000 else None,
+        "codes": codes,
         "wm": wm_info,
         "epoch_slot": h.epoch_slot,
         "sections": sorted(name.decode() for name in h.sections),
@@ -1342,6 +1343,26 @@ def _sidecar_histograms(data: bytes, count: int, first: int, last: int) -> None:
         before = counts, shift
 
 
+def _sidecar_zones(data: bytes) -> list:
+    """The sets of zones that the data has: [name, version, how many zones, the size of their .gpzone]."""
+    if not data or len(data) % 64 or len(data) > 64 * 64:
+        raise FormatError(f"sidecar zones have {len(data)} bytes")
+    out = []
+    for at in range(0, len(data), 64):
+        raw, fp1, fp2, count, size = struct.unpack_from("<32sQQII", data, at)
+        name = raw.rstrip(b"\0")
+        if not name or any(c not in b"abcdefghijklmnopqrstuvwxyz0123456789-_" for c in name):
+            raise FormatError(f"sidecar zones can't have the name {name!r}")
+        if out and out[-1][0].encode() >= name:
+            raise FormatError("sidecar zones aren't in the order of their names")
+        if not 1 <= count <= 4096 or not 64 < size <= 16 << 20:
+            raise FormatError(f"sidecar zones with {count} zones in {size} bytes")
+        if any(data[at + 56 : at + 64]):
+            raise FormatError("non-zero reserved bytes in sidecar zones")
+        out.append([name.decode(), f"{fp1:016x}{fp2:016x}", count, size])
+    return out
+
+
 def _first_and_last_bucket(head: bytes, time_head: bytes):
     """Of a file's points, on its time grid: that begins with the file's slot, or without one with its first point."""
     epoch, step = struct.unpack_from("<qI", head, 360)
@@ -1364,12 +1385,12 @@ def decode_sidecar(data: bytes) -> dict:
     version, kind, fp1, fp2, count, data_bytes, size, sections, reserved = struct.unpack_from("<I4sQQQQQII", data, 8)
     if version != 1 or kind != b"GPRI":
         raise FormatError(f"unsupported sidecar version {version} or kind {kind!r}")
-    if reserved or any(data[160:508]):
-        raise FormatError("non-zero reserved bytes in sidecar header")
-    if sections != 4 or size != len(data):
+    if sections not in (4, 5) or size != len(data):
         raise FormatError("sidecar sections or size mismatch")
+    if reserved or any(data[64 + 24 * sections : 508]):
+        raise FormatError("non-zero reserved bytes in sidecar header")
     parts, at = {}, 512
-    for i, want in enumerate((b"MANI", b"ROOT", b"HIST", b"PAGE")):
+    for i, want in enumerate((b"MANI", b"ROOT", b"HIST", b"ZSET", b"PAGE") if sections == 5 else (b"MANI", b"ROOT", b"HIST", b"PAGE")):
         name, crc, off, length = struct.unpack_from("<4sIQQ", data, 64 + 24 * i)
         if name != want or off != at or off + length > size:
             raise FormatError(f"sidecar section {want.decode()} isn't where it must be")
@@ -1379,6 +1400,7 @@ def decode_sidecar(data: bytes) -> dict:
         at += length
     if at != size or size - len(parts[b"PAGE"]) > 4 << 20:
         raise FormatError("sidecar sections don't fill the file, or its pages begin too late")
+    zones = _sidecar_zones(parts[b"ZSET"]) if sections == 5 else []
 
     manifest, root, page_off = parts[b"MANI"], parts[b"ROOT"], size - len(parts[b"PAGE"])
     named = None
@@ -1468,7 +1490,241 @@ def decode_sidecar(data: bytes) -> dict:
     elif parts[b"HIST"]:
         raise FormatError("sidecar has histograms of points without times")
     return {"format": "sidecar", "count": count, "files": files, "pages": page_count, "data_bytes": data_bytes, "fp1": fp1, "fp2": fp2,
-            "manifest": man if named else None}
+            "manifest": man if named else None, "zones": zones}
+
+
+def _leb128(data: bytes, at: int, what: str) -> tuple:
+    """A canonical LEB128 number, and where the next thing begins."""
+    value = 0
+    for i in range(10):
+        if at + i >= len(data):
+            raise FormatError(f"{what} end within a number")
+        byte = data[at + i]
+        value |= (byte & 127) << 7 * i
+        if byte < 128:
+            if value >> 64 or (i and not byte):
+                break
+            return value, at + i + 1
+    raise FormatError(f"{what} have a LEB128 number that isn't canonical")
+
+
+def decode_zones(data: bytes) -> dict:
+    """A .gpzone: shapes[zone][polygon][ring] is a list of corners (x, y)."""
+    if len(data) < 64:
+        raise FormatError("zones shorter than 64-byte header")
+    if data[:8] != ZONES_MAGIC:
+        raise FormatError("bad zones magic")
+    if u32_crc(data[:60]) != struct.unpack_from("<I", data, 60)[0]:
+        raise FormatError("zones header CRC-32 mismatch")
+    version, zones, polygons, rings, corners, names_bytes, shapes_bytes, names_crc, shapes_crc = struct.unpack_from("<9I", data, 8)
+    if version != 1:
+        raise FormatError(f"unsupported zones version {version}")
+    if any(data[44:60]):
+        raise FormatError("non-zero reserved bytes in zones header")
+    if not 1 <= zones <= 4096:
+        raise FormatError(f"{zones} zones in one file")
+    if 64 + names_bytes + shapes_bytes != len(data) or len(data) > 16 << 20:
+        raise FormatError("zones size mismatch")
+    names, coded = data[64 : 64 + names_bytes], data[64 + names_bytes :]
+    if u32_crc(names) != names_crc:
+        raise FormatError("zones names CRC-32 mismatch")
+    if u32_crc(coded) != shapes_crc:
+        raise FormatError("zones shapes CRC-32 mismatch")
+
+    at, texts = 0, []
+    for i in range(2 * zones):
+        what, least, most = (("id", 1, 64), ("name", 0, 200))[i % 2]
+        size, at = _leb128(names, at, "zones names")
+        raw = names[at : at + size]
+        at += size
+        if not least <= size <= most:
+            raise FormatError(f"a zone's {what} has {size} bytes")
+        if len(raw) < size:
+            raise FormatError(f"zones names end within {what}")
+        try:
+            texts.append(raw.decode("utf-8"))
+        except UnicodeDecodeError as exc:
+            raise FormatError(f"a zone's {what} isn't UTF-8") from exc
+        if any(ord(c) < 32 or 127 <= ord(c) < 160 for c in texts[-1]):
+            raise FormatError(f"a zone's {what} has a control character")
+    if at != len(names):
+        raise FormatError("zones names go on after the last zone")
+
+    at, last, found, shapes = 0, (0, 0), [0, 0, 0], []
+
+    def number() -> int:
+        nonlocal at
+        value, at = _leb128(coded, at, "zones shapes")
+        return value
+
+    for _ in range(zones):
+        shapes.append([])
+        for _ in range(number()):
+            shapes[-1].append([])
+            for _ in range(number()):
+                ring = []
+                want = number()
+                if want < 3:
+                    raise FormatError(f"a ring with {want} corners")
+                for _ in range(want):
+                    last = tuple(before + (-(d >> 1) - 1 if d & 1 else d >> 1) for before, d in ((last[0], number()), (last[1], number())))
+                    if not all(0 <= v < 2**32 for v in last):
+                        raise FormatError("a corner outside the world")
+                    ring.append(last)
+                found[2] += want
+                found[1] += 1
+                shapes[-1][-1].append(ring)
+            found[0] += 1
+    if at != len(coded):
+        raise FormatError("zones shapes go on after the last zone")
+    if found != [polygons, rings, corners]:
+        raise FormatError(f"zones have {found} polygons, rings and corners, not what the header says")
+    zv = "%016x%016x" % _end_hash(*_hash_words(struct.unpack_from("<8Q", data), 0xCBF29CE484222325, 0x243F6A8885A308D3))
+    return {"format": "zones", "count": zones, "polygons": polygons, "rings": rings, "corners": corners, "zv": zv,
+            "zone_ids": texts[::2], "zone_names": texts[1::2], "shapes": shapes}
+
+
+def in_polygon(rings, x: int, y: int) -> bool:
+    """FORMAT.md 8.4, with a ray along the column of x."""
+    inside = False
+    for ring in rings:
+        for (ax, ay), (bx, by) in zip(ring, ring[1:] + ring[:1]):
+            side = (bx - ax) * (y - ay) - (by - ay) * (x - ax)
+            if side == 0 and min(ax, bx) <= x <= max(ax, bx) and min(ay, by) <= y <= max(ay, by):
+                return True
+            if (ax <= x) != (bx <= x) and (side < 0) == (bx > ax):
+                inside = not inside
+    return inside
+
+
+def decode_zone_table(data: bytes) -> dict:
+    """A .gpzt alone: numbers[column] has {step: points}. check_zone_table() compares them with the points."""
+    if len(data) < 512:
+        raise FormatError("zone table shorter than 512-byte header")
+    if data[:8] != SIDECAR_MAGIC:
+        raise FormatError("bad sidecar magic")
+    if u32_crc(data[:508]) != struct.unpack_from("<I", data, 508)[0]:
+        raise FormatError("zone table header CRC-32 mismatch")
+    version, kind, fp1, fp2, count, data_bytes, size, sections, reserved = struct.unpack_from("<I4sQQQQQII", data, 8)
+    epoch, step, first, last, zones, what = struct.unpack_from("<q5I", data, 160)
+    if version != 1 or kind != b"GPZT":
+        raise FormatError(f"unsupported sidecar version {version} or kind {kind!r}")
+    if reserved or any(data[136:160]) or any(data[188:508]):
+        raise FormatError("non-zero reserved bytes in zone table header")
+    if what:
+        raise FormatError(f"zone table with numbers of kind {what}")
+    if sections != 3 or size != len(data):
+        raise FormatError("zone table sections or size mismatch")
+    if not (IMPORT_TIME_MIN <= epoch <= IMPORT_TIME_MAX and first <= last < 65536 if step else epoch == first == last == 0):
+        raise FormatError("zone table with impossible times")
+    at, parts = 512, []
+    for i, want in enumerate((b"ZONE", b"DATA", b"ROWS")):
+        name, crc, off, length = struct.unpack_from("<4sIQQ", data, 64 + 24 * i)
+        if name != want or off != at or off + length > size:
+            raise FormatError(f"zone table section {want.decode()} isn't where it must be")
+        if u32_crc(data[off : off + length]) != crc:
+            raise FormatError(f"zone table section {want.decode()} CRC-32 mismatch")
+        parts.append((off, off + length))
+        at += length
+    if at != size:
+        raise FormatError("zone table sections don't fill the file")
+    zone = decode_zones(data[slice(*parts[0])])
+    if zone["count"] != zones:
+        raise FormatError(f"zone table says {zones} zones and has {zone['count']}")
+
+    columns, begin = zones + 3, first - first % 64
+    blocks = last // 64 - first // 64 + 1 if step else 0
+    row_bytes, rows = 24 + 8 * columns, data[slice(*parts[2])]
+    if len(rows) != (blocks + 1) * row_bytes:
+        raise FormatError(f"zone table rows have {len(rows)} bytes, not {blocks + 1} times {row_bytes}")
+    numbers, total, end = [{} for _ in range(columns)], [0] * columns, parts[1][0]
+    for b in range(blocks + 1):
+        row = rows[b * row_bytes : (b + 1) * row_bytes]
+        at, length, crc, *before = struct.unpack_from(f"<QII{columns}Q", row)
+        if u32_crc(data[16:32] + data[572:576] + row[:-4]) != struct.unpack_from("<I", row, row_bytes - 4)[0]:  # of this data and these zones
+            raise FormatError(f"zone table row {b} CRC-32 mismatch")
+        if struct.unpack_from("<I", row, row_bytes - 8)[0] != b:
+            raise FormatError(f"zone table row {b} has another number")
+        if before != total and blocks:
+            raise FormatError(f"zone table row {b} has other totals than the blocks before it")
+        if at != end or at + length > parts[1][1]:
+            raise FormatError(f"zone table block {b} isn't where it must be")
+        if b == blocks:
+            total = before
+            if length or crc:
+                raise FormatError("zone table's last row has a block")
+            break
+        block = data[at : at + length]
+        end = at + length
+        if u32_crc(block) != crc:
+            raise FormatError(f"zone table block {b} CRC-32 mismatch")
+        pos = cell = run = 0
+        while pos < length:
+            token, pos = _leb128(block, pos, f"zone table block {b}: its tokens")
+            if token < 2 or token & run:
+                raise FormatError(f"zone table block {b} has a token for nothing, or two runs of zeros in a row")
+            run = token & 1
+            if not run and cell < 64 * columns:
+                numbers[cell // 64][begin + 64 * b + cell % 64] = token >> 1
+                total[cell // 64] += token >> 1
+            cell += token >> 1 if run else 1
+        if cell != 64 * columns:
+            raise FormatError(f"zone table block {b} has {cell} numbers, not {64 * columns}")
+    if end != parts[1][1]:
+        raise FormatError("zone table blocks don't fill DATA")
+    if not blocks:
+        numbers = [{0: n} if n else {} for n in total]
+    for k in sorted(set().union(*numbers)):
+        every, inside, several, *each = (column.get(k, 0) for column in numbers)
+        alone = sum(max(n - several, 0) for n in each)  # points that can't be in a second zone
+        if not several <= inside <= every or sum(each) < inside + several or alone > inside - several:
+            raise FormatError(f"zone table has impossible numbers at step {k}")
+    if total[0] != count or (count and (min(numbers[0]), max(numbers[0])) != (first, last)):
+        raise FormatError("zone table hasn't all points, or none at its first or last step")
+    return {"format": "zone_table", "count": count, "data_bytes": data_bytes, "fp1": fp1, "fp2": fp2, "epoch": epoch, "step": step, "first": first,
+            "last": last, "zones": zones, "blocks": blocks, "numbers": numbers, "zone": zone}
+
+
+def check_zone_table(table: dict, data: bytes) -> None:
+    """Counts the points of the .gpt2 again: each against each edge."""
+    if data[:8] != b"GPSTILE2":
+        raise FormatError("only a .gpt2 has a fingerprint, and so a zone table")
+    g, h = decode_gpt2(data), decode_gpt2_header(data, len(data))
+    if not g["times_read"]:
+        raise ValueError(f"the times of more than {TIMES_MOST:,} points aren't read here: ask `gpstiles verify`")
+    b, directory = h.block_count, data[h.dir_off : h.pidx_off]
+    time_head, chunks, times = b"", [(), ()], [0] * g["count"]
+    epoch, step = 0, 0
+    if g["wm"]:
+        time_head, n = data[h.wm_off : h.wm_off + 192], h.wm_bits * -(-(h.count // 448 + 1) // 64)
+        chunks = struct.unpack(f"<{n}I", data[len(data) - 6 * n : len(data) - 2 * n]), struct.unpack(f"<{n}H", data[len(data) - 2 * n :])
+        step, epoch = h.t_step, h.epoch_slot["start"] if h.epoch_slot else h.t_epoch
+        times = [(h.t_epoch - epoch) // step + bucket for bucket in g["wm"]["buckets"]]
+    fp = gpt2_fingerprint(data[:512], struct.unpack_from(f"<{b}Q", directory), struct.unpack_from(f"<{b + 1}Q", directory, 8 * b),
+                          struct.unpack_from(f"<{b}I", directory, 16 * b + 8), data[h.pidx_off : h.pidx_off + 32 * h.pidx_count], time_head, *chunks)
+    if (table["fp1"], table["fp2"], table["count"], table["data_bytes"], table["epoch"], table["step"]) != (*fp, h.count, len(data), epoch, step):
+        raise FormatError("zone table belongs to other data")
+    want, known = [collections.Counter() for _ in table["numbers"]], {}
+    for code, k in zip(g["codes"], times):
+        if code not in known:
+            x, y = split_xy(code)
+            known[code] = [i for i, polygons in enumerate(table["zone"]["shapes"]) if any(in_polygon(rings, x, y) for rings in polygons)]
+        inside = known[code]
+        for column in (0, *([1] if inside else []), *([2] if len(inside) > 1 else []), *(3 + i for i in inside)):
+            want[column][k] += 1
+    if [dict(w) for w in want] != table["numbers"]:
+        raise FormatError("zone table has other numbers than its points and zones give")
+
+
+def zonal_text(table: dict, dataset: str, name: str) -> str:
+    """What `/api/datasets/DATASET/zonal?zones=NAME&every=STEP` answers from this table (DESIGN 9.2): each step's numbers."""
+    first, last, step = table["first"], table["last"], table["step"]
+    quoted = lambda text: json.dumps(text, ensure_ascii=False)
+    points = [",".join(str(column.get(k, 0)) for k in range(first, last + 1)) for column in table["numbers"]]
+    zones = ",".join(f'{{"id":{quoted(i)},"name":{quoted(label)},"points":[{n}]}}' for i, label, n in zip(table["zone"]["zone_ids"], table["zone"]["zone_names"], points[3:]))
+    times = f',"start":{table["epoch"] + first * step},"every":{step}' if step else ""
+    return (f'{{"id":"{dataset}","zones":"{name}","zv":"{table["zone"]["zv"]}","bins":{last - first + 1}{times},"points":[{points[0]}],"in_any_zone":[{points[1]}],'
+            f'"in_several_zones":[{points[2]}],"counts":[{zones}]}}\n')
 
 
 def decode_auto(data: bytes, kind: str = "auto", filename: str = "") -> dict:
@@ -1486,6 +1742,10 @@ def decode_auto(data: bytes, kind: str = "auto", filename: str = "") -> dict:
         return decode_manifest(data)
     if kind == "sidecar":
         return decode_sidecar(data)
+    if kind == "zones":
+        return decode_zones(data)
+    if kind == "zone_table":
+        return decode_zone_table(data)
     # Fail-closed auto-dispatch: honor filename suffix if present, else require recognized magic.
     low = filename.lower()
     if low.endswith(".gpt2"):
@@ -1500,6 +1760,10 @@ def decode_auto(data: bytes, kind: str = "auto", filename: str = "") -> dict:
         return decode_manifest(data)
     if low.endswith(".gpri"):
         return decode_sidecar(data)
+    if low.endswith(".gpzone"):
+        return decode_zones(data)
+    if low.endswith(".gpzt"):
+        return decode_zone_table(data)
     if data[:8] == GPT2_MAGIC:
         return decode_gpt2(data)
     if data[:8] == GPT_V1_MAGIC:
@@ -1511,7 +1775,9 @@ def decode_auto(data: bytes, kind: str = "auto", filename: str = "") -> dict:
     if data[:8] == MANIFEST_MAGIC:
         return decode_manifest(data)
     if data[:8] == SIDECAR_MAGIC:
-        return decode_sidecar(data)
+        return decode_zone_table(data) if data[12:16] == b"GPZT" else decode_sidecar(data)
+    if data[:8] == ZONES_MAGIC:
+        return decode_zones(data)
     raise FormatError("unrecognized file magic/extension (pass explicit --kind)")
 
 
@@ -1522,15 +1788,19 @@ def run_golden_suite(golden_dir: pathlib.Path) -> int:
     if not cases:
         raise AssertionError("empty golden manifest")
     passed, usual = 0, TIMES_MOST
+
+    def decode(case) -> dict:
+        res = decode_auto((golden_dir / case["file"]).read_bytes(), case["kind"], case["file"])
+        if case["kind"] == "zone_table":
+            check_zone_table(res, (golden_dir / case["parent"]).read_bytes())
+        return res
+
     runs = [(case, usual) for case in cases]
     # Some a second time, as if they had too many points for their times to be read here.
     runs += [(case, 0) for case in cases if case.get("without_times")]
     for case, TIMES_MOST in runs:
-        fp = golden_dir / case["file"]
-        raw = fp.read_bytes()
-        kind = case["kind"]
         if case["expect"] == "ok":
-            res = decode_auto(raw, kind, fp.name)
+            res = decode(case)
             assert res["format"] == case["format"], (case["name"], res["format"], case["format"])
             assert res["count"] == case["count"], (case["name"], res["count"], case["count"])
             if "pidx_count" in case:
@@ -1545,9 +1815,12 @@ def run_golden_suite(golden_dir: pathlib.Path) -> int:
                 assert res["max_cell"] == case["max_cell"], (case["name"], res["max_cell"], case["max_cell"])
             if "codec" in case:
                 assert res["codec"] == case["codec"], (case["name"], res["codec"], case["codec"])
-            for fk in ("z", "x", "y", "t0", "t1", "generation", "seg_count", "grid_anchor", "grid_step", "rollup_covers", "has_notes", "files", "pages", "sections"):
+            for fk in ("z", "x", "y", "t0", "t1", "generation", "seg_count", "grid_anchor", "grid_step", "rollup_covers", "has_notes", "files", "pages", "sections",
+                       "polygons", "rings", "corners", "zv", "zone_ids", "zone_names", "zones", "blocks", "step", "first", "last"):
                 if fk in case:
                     assert res[fk] == case[fk], (case["name"], fk, res[fk], case[fk])
+            if "answer_crc32" in case:
+                assert u32_crc(zonal_text(res, "d", "s").encode()) == case["answer_crc32"], (case["name"], "answer")
             if "nz_sample" in case:
                 for k_str, v in case["nz_sample"].items():
                     assert res["nz_morton"].get(int(k_str), 0) == v, (case["name"], k_str, v)
@@ -1556,7 +1829,7 @@ def run_golden_suite(golden_dir: pathlib.Path) -> int:
             want_sub = case.get("error_match", "")
             assert want_sub, f"negative golden case {case['name']} missing error_match"
             try:
-                decode_auto(raw, kind, fp.name)
+                decode(case)
             except FormatError as err:
                 if want_sub.lower() not in str(err).lower():
                     raise AssertionError(
@@ -1576,7 +1849,7 @@ def main(argv) -> int:
         kind = "auto"
         if len(argv) == 5:
             if argv[3] != "--kind" or argv[4] not in VALID_KINDS or argv[4] == "auto":
-                sys.stderr.write("usage: format_ref.py verify FILE [--kind pts|pts_timed|pts_untimed|gpt|gpt2|counts|manifest|sidecar]\n")
+                sys.stderr.write("usage: format_ref.py verify FILE [--kind pts|pts_timed|pts_untimed|gpt|gpt2|counts|manifest|sidecar|zones|zone_table]\n")
                 return 2
             kind = argv[4]
         fp = pathlib.Path(argv[2])
@@ -1585,14 +1858,15 @@ def main(argv) -> int:
         except FormatError as err:
             sys.stderr.write(f"format_ref: error: {err}\n")
             return 1
-        note = " (this file alone: its segments weren't read)" if res["format"] == "manifest" else ""
+        note = {"manifest": " (this file alone: its segments weren't read)",
+                "zone_table": " (this file alone: the points weren't counted again)"}.get(res["format"], "")
         if not res.get("times_read", True):
             note = f" (the times of more than {TIMES_MOST:,} points aren't read here, nor compared with a second order: ask `gpstiles verify`)"
         print(f"ok format={res['format']} count={res['count']}{note}")
         return 0
     if len(argv) == 3 and argv[1] == "test":
         return run_golden_suite(pathlib.Path(argv[2]))
-    sys.stderr.write("usage: format_ref.py verify FILE [--kind pts|pts_timed|pts_untimed|gpt|gpt2|counts|manifest|sidecar] | test GOLDEN_DIR\n")
+    sys.stderr.write("usage: format_ref.py verify FILE [--kind pts|pts_timed|pts_untimed|gpt|gpt2|counts|manifest|sidecar|zones|zone_table] | test GOLDEN_DIR\n")
     return 2
 
 

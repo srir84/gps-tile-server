@@ -200,6 +200,8 @@ write_service() {
         echo "exec \"\$home/current/gpstiles\" serve --host 127.0.0.1 --port $PORT \"\${files[@]}\""
     } > "$HOME_DIR/serve.sh.new" && chmod +x "$HOME_DIR/serve.sh.new" && mv -f "$HOME_DIR/serve.sh.new" "$HOME_DIR/serve.sh" ||
         return 1
+    # Interactive: somebody waits in the browser for what this service answers. Without it macOS gives the time to all other programs first: while they
+    # kept every processor busy, the map's scripts came after 7 s instead of 0.14 s.
     cat > "$PLIST.new" <<EOF || return 1
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -209,6 +211,7 @@ write_service() {
     <key>ProgramArguments</key><array><string>$HOME_DIR/serve.sh</string></array>
     <key>RunAtLoad</key><true/>
     <key>KeepAlive</key><true/>
+    <key>ProcessType</key><string>Interactive</string>
     <key>ThrottleInterval</key><integer>$THROTTLE</integer>
     <key>StandardOutPath</key><string>$LOG</string>
     <key>StandardErrorPath</key><string>$LOG</string>

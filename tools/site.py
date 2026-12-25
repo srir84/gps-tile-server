@@ -5,11 +5,13 @@
 
 It holds the page with the browser reader (`make wasm`), the data, and next to each dataset its sidecar (.gpri, docs/FORMAT.md 7), which
 says where in the data the answer to a question lies. The page reads only those places, with HTTP Range requests; no program of
-ours runs on the server. --index-only writes just the sidecars, next to the data. --serve 8000 shows the folder on this computer."""
+ours runs on the server. Tables of zones (gpstiles zones) that lie beside the data come along, and the sidecar lists them.
+--index-only writes just the sidecars, next to the data. --serve 8000 shows the folder on this computer."""
 import argparse
 import array
 import contextlib
 import functools
+import glob
 import http.client
 import http.server
 import json
@@ -30,6 +32,7 @@ WM_HEADER_BYTES = 192
 ROOT_GOAL = 96 << 10  # the page fetches the first 128 KiB of a sidecar at once: the root, and the first pages of the pyramid's index
 ROOT_LISTS = 32 << 10  # but with many files there may be this much about their pages, whatever else has to be there
 ROOT_MOST = 4 << 20  # the format's limit
+ZONES_MOST = 64  # sets of zones; also the format's limit
 ENTRIES = (204, 128, 640)  # in a page of about 4 KiB: blocks of the directory, tiles of the pyramid, chunks of the time index
 
 
@@ -117,9 +120,9 @@ class File:
         return directory, tiles, Table(k, pages, starts)
 
 
-def sidecar(files, fingerprint, count, size, manifest=b"", histograms=b"", entries=None):
+def sidecar(files, fingerprint, count, size, manifest=b"", histograms=b"", entries=None, zones=b""):
     """The sidecar's bytes. files: in the manifest's order, a rollup last. entries: how many of them make a page."""
-    shift, fixed = 0, HEADER_BYTES + len(manifest) + 8 + sum(64 + HEADER_BYTES + len(f.time_head) for f in files) + len(histograms)
+    shift, fixed = 0, HEADER_BYTES + len(manifest) + 8 + sum(64 + HEADER_BYTES + len(f.time_head) for f in files) + len(histograms) + len(zones)
     while True:
         tables = [f.tables(entries or [e << shift for e in ENTRIES]) for f in files]
         at = fixed + 12 * sum(len(t.pages) for ts in tables for t in ts)
@@ -139,13 +142,14 @@ def sidecar(files, fingerprint, count, size, manifest=b"", histograms=b"", entri
     root += b"".join(struct.pack("<QQ", *f.fingerprint) + b"".join(t.record() for t in ts) for f, ts in zip(files, tables))
     root += b"".join(f.head + f.time_head for f in files) + b"".join(t.root() for ts in tables for t in ts)
     body, off = b"".join(pages), HEADER_BYTES
-    head = struct.pack("<8sI4sQQQQQII", b"GPSSIDE1", 1, b"GPRI", *fingerprint, count, size, at, 4, 0)
-    for name, section in ((b"MANI", manifest), (b"ROOT", root), (b"HIST", histograms), (b"PAGE", body)):
+    sections = [(b"MANI", manifest), (b"ROOT", root), (b"HIST", histograms), *([(b"ZSET", zones)] if zones else []), (b"PAGE", body)]
+    head = struct.pack("<8sI4sQQQQQII", b"GPSSIDE1", 1, b"GPRI", *fingerprint, count, size, at, len(sections), 0)
+    for name, section in sections:
         head += struct.pack("<4sIQQ", name, zlib.crc32(section), off, len(section))
         off += len(section)
     assert off == at
     head = head.ljust(HEADER_BYTES - 4, b"\0")
-    return head + struct.pack("<I", zlib.crc32(head)) + manifest + root + histograms + body
+    return head + struct.pack("<I", zlib.crc32(head)) + b"".join(section for _, section in sections)
 
 
 def verified_fingerprint(program, path):
@@ -192,12 +196,45 @@ def histograms_of(program, path):
 
 
 def files_of(manifest):
-    """[(name, fingerprint)] of a .gpsm's segments and its rollup, whose last comes last."""
+    """[(name, fingerprint)] of a .gpsm's segments and its rollup, which comes last; how many segments it has, and points."""
     flags, segments, points = struct.unpack_from("<I8xI20xQ", manifest, 20)
     out = []
     for at in range(512, 512 + 128 * (segments + (flags & 1)), 128):
         out.append((manifest[at + 64 : at + 128].split(b"\0")[0].decode("ascii"), struct.unpack_from("<QQ", manifest, at + 48)))
-    return out, points
+    return out, segments, points
+
+
+def tables_beside(files):
+    """{name of a set of zones: its tables, one for each file with points}. A set that lacks one is of no use, and left out."""
+    found, out = {}, {}
+    for f in files:
+        for table in f.parent.glob(glob.escape(f.name) + ".*.gpzt"):
+            name = table.name[len(f.name) + 1 : -5]
+            if re.fullmatch("[a-z0-9_-]{1,32}", name):
+                found.setdefault(name, {})[f] = table
+    for name, tables in sorted(found.items()):
+        lacking = [f.name for f in files if f not in tables]
+        if lacking:
+            print(f"zones {name} are left out: {len(lacking)} of {len(files)} files have no table, like {lacking[0]} (gpstiles zones makes them)")
+        else:
+            out[name] = [tables[f] for f in files]
+    return out
+
+
+def zones_record(program, name, tables):
+    """What the sidecar says about a set of zones. Its tables are checked first: each has to say what counting the points again gives."""
+    zones = set()
+    for table in tables:
+        r = subprocess.run([program, "verify", os.path.abspath(table)], capture_output=True, text=True, check=False)
+        found = re.search(r" zones=(\d+) .* zv=([0-9a-f]{16})([0-9a-f]{16}) checksums=verified", r.stdout)
+        if r.returncode != 0 or not found:
+            raise SiteError((r.stderr or r.stdout).strip() or f"{program} verify {table} failed")
+        with open(table, "rb") as f:
+            size = struct.unpack("<Q", read_at(f, 80, 8))[0]
+        zones.add(struct.pack("<32sQQII8x", name.encode(), int(found[2], 16), int(found[3], 16), int(found[1]), size))
+    if len(zones) > 1:
+        raise SiteError(f"{tables[0]}: the other files' tables of this name are of other zones (gpstiles zones makes them again)")
+    return zones.pop()
 
 
 def state_of(paths):
@@ -206,7 +243,7 @@ def state_of(paths):
 
 
 class Dataset:
-    """A .gpt2 or .gpsm, its sidecar, and all files that belong to it, itself first."""
+    """A .gpt2 or .gpsm, its sidecar, and all files that belong to it: itself first, tables of zones last."""
 
     def __init__(self, program, path):
         self.path, self.files, self.state = path, [path], state_of([path])
@@ -214,11 +251,11 @@ class Dataset:
             magic = f.read(8)
         if magic == b"GPSTILE\0":
             raise SiteError(f"{path}: is of the older format, which can't be read in parts (gpstiles build -o X.gpt2 X.pts)")
-        manifest, names, points = b"", [], 0
+        manifest, names, segments, points = b"", [], 0, 0
         if path.suffix == ".gpsm":
             manifest = path.read_bytes()
             try:
-                names, points = files_of(manifest)
+                names, segments, points = files_of(manifest)
             except (struct.error, UnicodeDecodeError):
                 raise SiteError(f"{path}: not a .gpsm file") from None
             self.files += [path.parent / name for name, _ in names]
@@ -229,7 +266,13 @@ class Dataset:
         else:
             parts = [File(path, fingerprint)]
             points = parts[0].count
-        self.sidecar = sidecar(parts, fingerprint, points, sum(f.size for f in parts), manifest, histograms)
+        self.zones = tables_beside(self.files[1 : 1 + segments] or [path])
+        if len(self.zones) > ZONES_MOST:
+            raise SiteError(f"{path}: has more than {ZONES_MOST} sets of zones")
+        tables = [t for ts in self.zones.values() for t in ts]
+        self.files, self.state = self.files + tables, self.state + state_of(tables)
+        zones = b"".join(zones_record(program, name, ts) for name, ts in self.zones.items())
+        self.sidecar = sidecar(parts, fingerprint, points, sum(f.size for f in parts), manifest, histograms, zones=zones)
         self.rights = functools.reduce(lambda a, b: a & b, (os.stat(f).st_mode for f in self.files)) & 0o666  # who may read all of it
         self.check()
 
@@ -379,7 +422,8 @@ def main(argv=None):
                 for f in d.files[::-1]:  # the .gpsm last: it names the others
                     place(f, to / f.name)
             d.check()
-        print(f"{to / d.path.name}: {sum(f.stat().st_size for f in d.files):,} bytes, its sidecar {len(d.sidecar):,}")
+        zones = f", with zones: {', '.join(d.zones)}" if d.zones else ""
+        print(f"{to / d.path.name}: {sum(f.stat().st_size for f in d.files):,} bytes, its sidecar {len(d.sidecar):,}{zones}")
         private = [f.name for f in d.files if (to / f.name).stat().st_mode & 0o044 != 0o044]
         if private:
             print(f"  only you may read {', '.join(private)}: a web server on this computer may not be able to")

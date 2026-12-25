@@ -29,20 +29,21 @@
 struct target_entry {
     const char *name;
     int (*fn)(const uint8_t *, size_t);
-    const char *golden; /* how the names of the golden files end that it takes as they are; NULL: none */
+    const char *golden[2]; /* how the names of the golden files end that it takes as they are */
 };
 
 static const struct target_entry TARGETS[] = {
 #ifdef GPSTILES_WASM
-    {"sidecar", fuzz_sidecar_one, NULL},
+    {"sidecar", fuzz_sidecar_one, {NULL, NULL}},
 #else
-    {"for64", fuzz_for64_one, NULL},
-    {"gpt2", fuzz_gpt2_one, ".gpt2"},
-    {"wm", fuzz_wm_one, NULL},
-    {"http", fuzz_http_one, NULL},
-    {"import", fuzz_import_one, NULL},
-    {"counts", fuzz_counts_one, ".counts"},
-    {"manifest", fuzz_manifest_one, ".gpsm"},
+    {"for64", fuzz_for64_one, {NULL, NULL}},
+    {"gpt2", fuzz_gpt2_one, {".gpt2", NULL}},
+    {"wm", fuzz_wm_one, {NULL, NULL}},
+    {"http", fuzz_http_one, {NULL, NULL}},
+    {"import", fuzz_import_one, {NULL, NULL}},
+    {"counts", fuzz_counts_one, {".counts", NULL}},
+    {"manifest", fuzz_manifest_one, {".gpsm", NULL}},
+    {"zones", fuzz_zones_one, {".gpzone", ".gpzt"}},
 #endif
 };
 
@@ -381,6 +382,17 @@ static int gen_seeds(const char *root)
         if (write_file_all(p, th, sizeof th) != 0)
             return 1;
     }
+
+    /* 6. zones: bytes that choose corners, the zones that these give, and tables with and without times */
+    uint8_t *seed = NULL;
+    size_t size = 0u;
+    for (unsigned k = 0u; (size = fuzz_zones_seed(k, &seed)) != 0u; k++) {
+        snprintf(p, sizeof p, "%s/zones/seed_%02u.%s", root, k, k < 6u ? "bin" : k < 12u ? "gpzone" : "gpzt");
+        const int failed = write_file_all(p, seed, size);
+        free(seed);
+        if (failed)
+            return 1;
+    }
     return 0;
 }
 
@@ -478,23 +490,24 @@ int main(int argc, char **argv)
     printf("fuzz-replay %zu sidecars passed (%" PRIu64 " answers the same as the files' own)", total, fuzz_sidecar_answers());
 #else
     if (fuzz_gpt2_verified_hits() < 3u || fuzz_gpt2_by_time_hits() < 3u || fuzz_gpt2_said() < 100u || fuzz_wm_open_hits() < 3u || fuzz_http_ok_hits() < 3u ||
-        fuzz_counts_ok_hits() < 3u || fuzz_manifest_ok_hits() < 3u) {
+        fuzz_counts_ok_hits() < 3u || fuzz_manifest_ok_hits() < 3u || fuzz_zones_counted_hits() < 3u || fuzz_zones_answer_hits() < 3u) {
         fprintf(stderr,
                 "fuzz-replay: vacuous corpus (gpt2_verified=%" PRIu64 " wm_open=%" PRIu64 " http_ok=%" PRIu64
-                " counts_ok=%" PRIu64 " manifest_ok=%" PRIu64 ", need >= 3 each)\n",
+                " counts_ok=%" PRIu64 " manifest_ok=%" PRIu64 " zones_counted=%" PRIu64 " zonal_answers=%" PRIu64 ", need >= 3 each)\n",
                 fuzz_gpt2_verified_hits(), fuzz_wm_open_hits(), fuzz_http_ok_hits(), fuzz_counts_ok_hits(),
-                fuzz_manifest_ok_hits());
+                fuzz_manifest_ok_hits(), fuzz_zones_counted_hits(), fuzz_zones_answer_hits());
         return 1;
     }
-    printf("fuzz-replay %zu inputs across 7 targets passed (gpt2_verified=%" PRIu64 " wm_open=%" PRIu64
-           " http_ok=%" PRIu64 " counts_ok=%" PRIu64 " manifest_ok=%" PRIu64 ")",
+    printf("fuzz-replay %zu inputs across 8 targets passed (gpt2_verified=%" PRIu64 " wm_open=%" PRIu64
+           " http_ok=%" PRIu64 " counts_ok=%" PRIu64 " manifest_ok=%" PRIu64 " zones_counted=%" PRIu64 " zonal_answers=%" PRIu64 ")",
            total, fuzz_gpt2_verified_hits(), fuzz_wm_open_hits(), fuzz_http_ok_hits(), fuzz_counts_ok_hits(),
-           fuzz_manifest_ok_hits());
+           fuzz_manifest_ok_hits(), fuzz_zones_counted_hits(), fuzz_zones_answer_hits());
 #endif
     fflush(stdout); /* a target that finds something ends the program */
     size_t golden = 0u;
-    for (size_t i = 0u; argc >= 3 && i < sizeof TARGETS / sizeof TARGETS[0]; i++) {
-        if (TARGETS[i].golden != NULL && replay_dir(&TARGETS[i], argv[2], TARGETS[i].golden, &golden) != 0)
+    for (size_t i = 0u; argc >= 3 && i < 2u * (sizeof TARGETS / sizeof TARGETS[0]); i++) {
+        const struct target_entry *t = &TARGETS[i / 2u];
+        if (t->golden[i % 2u] != NULL && replay_dir(t, argv[2], t->golden[i % 2u], &golden) != 0)
             return 1;
     }
     if (golden != 0u)

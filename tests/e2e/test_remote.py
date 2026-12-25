@@ -18,8 +18,9 @@ import tempfile
 import zlib
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / "tools")]
+sys.path[:0] = [str(ROOT / "tools"), str(ROOT / "tests" / "e2e")]
 import format_ref  # noqa: E402  (the independent reader of docs/FORMAT.md)
+import test_zones as zoning  # noqa: E402  (its helpers that make zones)
 BIN = pathlib.Path(os.environ.get("GPSTILES_BIN", ROOT / "build/gpstiles")).resolve()
 READER = pathlib.Path(os.environ.get("GPSTILES_REMOTE_BIN") or BIN.parent / "tests/remote").resolve()
 SITE = ROOT / "tools/site.py"
@@ -66,10 +67,21 @@ def make_data(folder):
     run(BIN, "build", "-o", folder / "plain.gpt2", folder / "day.pts")
 
 
+def make_zones(folder):
+    """areas.gpzone: 60 zones all over the world, which overlap. few.gpzone: two of them."""
+    rng = random.Random(4545)
+    stars = [[[zoning.star(rng, rng.uniform(-140, 140), rng.uniform(-55, 60), rng.randrange(3, 30), 1, 10 ** rng.uniform(0.5, 1.5))] for _ in range(1 + i % 3)]
+             for i in range(60)]
+    zones = [zoning.feature(star, nr=f"{i}é" if i % 5 else i, title=f'the "{i}"') for i, star in enumerate(stars)]
+    return [zoning.zones_file(folder, name, those, "--id", "nr", "--name", "title")[0] for name, those in (("areas", zones), ("few", zones[:2]))]
+
+
 def read(data, questions, *options):
     """-> what the reader says, and its numbers by name"""
     says = run(READER, "--questions", questions, *options, *(data if isinstance(data, list) else [data]))
-    numbers = {name: float(n) for n, name in re.findall(r"([\d.]+) (questions(?=:)|empty|refused|given up|waves|for opening|KB|wrong pieces|of them in the data|questions without)", says)}
+    names = "questions(?=:)|empty|refused|given up|waves|for opening|KB|wrong pieces|of them in the data|questions without|answers about zones"
+    numbers = {name: float(n) for n, name in re.findall(rf"([\d.]+) ({names})", says)}
+    numbers["waves for zones"] = float((re.search(r"about zones after (\d+)", says) or [0, 0])[1])
     assert numbers["questions"] == questions, says
     return says, numbers
 
@@ -77,7 +89,7 @@ def read(data, questions, *options):
 def with_sums(side):
     """The sidecar with the checksums that its sections and its header have now."""
     b = bytearray(side)
-    for i in range(4):
+    for i in range(struct.unpack_from("<I", b, 56)[0]):
         off, size = struct.unpack_from("<QQ", b, 72 + 24 * i)
         struct.pack_into("<I", b, 68 + 24 * i, zlib.crc32(b[off : off + size]))
     struct.pack_into("<I", b, 508, zlib.crc32(b[:508]))
@@ -87,7 +99,8 @@ def with_sums(side):
 def test_a_server_gives_the_same_answers_as_the_disk():
     """catches: an answer from made-up data, or with a piece missing; a page or piece whose damage isn't noticed, or a right one that
     is called wrong; one more round trip for every level of an index, or for each file of a dataset without a sidecar; what a given up
-    question left behind, in the next answer; a sidecar that the independent reader of docs/FORMAT.md refuses"""
+    question left behind, in the next answer; a sidecar that the independent reader of docs/FORMAT.md refuses; numbers of zones that are
+    in no table, or a round trip for each part of a table; zones that are gone when only the sidecar's pages are of no use (step 48)"""
     n = 60 if SANITIZED else 400
     with tempfile.TemporaryDirectory(prefix="gpstiles_remote_") as t:
         work = pathlib.Path(t)
@@ -97,6 +110,10 @@ def test_a_server_gives_the_same_answers_as_the_disk():
         (work / "flights.csv").write_bytes(csv)
         run(BIN, "import", "--lon-col", 1, "--lat-col", 2, "--time-col", 3, "-o", work / "flights.pts", work / "flights.csv")
         run(BIN, "build", "--time-step", "60", "-o", work / "flights.gpt2", work / "flights.pts")
+        areas, few = make_zones(work)
+        for name in ("flights.gpt2", "days.gpsm", "plain.gpt2"):
+            run(BIN, "zones", work / name, areas)
+        run(BIN, "zones", work / "days.gpsm", few)
         site, jobs = make_site(), []
         for name in ("flights.gpt2", "days.gpsm", "plain.gpt2"):
             for pages, entries in (("large", None), ("small", (3, 1, 64))):
@@ -113,9 +130,12 @@ def test_a_server_gives_the_same_answers_as_the_disk():
                         os.link(f, side.parent / f.name)
                 found = format_ref.decode_sidecar(data.sidecar)
                 assert found["files"] == (5 if name == "days.gpsm" else 1) and found["count"] == (2_000_000 if name == "flights.gpt2" else 180_000), found
+                wanted = [(p.stem, format_ref.decode_zones(p.read_bytes())["zv"], n, p.stat().st_size) for p, n in ((areas, 60), (few, 2))]
+                assert [tuple(z) for z in found["zones"]] == wanted[: 2 if name == "days.gpsm" else 1], (name, found["zones"])
                 assert pages == "large" or found["pages"] > (200 if name == "flights.gpt2" else 15), found
                 jobs += [(side.parent / name, mode) for mode in ((), ("--damage",), ("--steady",))]
             jobs += [(work / name, ("--plain", mode)) for mode in ("--damage", "--steady")]
+            jobs += [(work / "small" / name, ("--start", mode)) for mode in ("--damage", "--steady")]
         # Datasets that are open side by side share the reader's memory of tiles, and its one page.
         jobs += [([work / "small" / "flights.gpt2", work / "large" / "days.gpsm", work / "small" / "days.gpsm"], mode) for mode in ((), ("--damage",))]
         with concurrent.futures.ThreadPoolExecutor(6) as pool:
@@ -124,12 +144,15 @@ def test_a_server_gives_the_same_answers_as_the_disk():
             path = path[0].parent / "several" if isinstance(path, list) else path
             what = f"{path.parent.name} {path.name} {mode}: {says}"
             assert got["empty"] < n * 0.5 and got["refused"] < n * 0.3, what
+            assert ("answers about zones" in got) == ("--plain" not in mode) and got.get("answers about zones", n) > n * 0.06, what
             if "--damage" in mode:
                 assert got["wrong pieces"] > n / 40, what
             if "--steady" in mode:  # all that a run asks for comes at once
-                if "--plain" in mode:  # the headers of all files, their indexes, and a look into their time indexes with a rest
-                    assert got["for opening"] <= (2 if path.name == "plain.gpt2" else 3), what
-                elif not SANITIZED:  # the average of 60 questions says little
+                if len(mode) > 1:  # without the sidecar's pages: the headers of all files, their indexes, and a look into their time indexes with a rest
+                    assert 0 < got["for opening"] <= (2 if path.name == "plain.gpt2" else 3), what
+                if "--plain" not in mode:  # the headers of all tables, then their rows and names, then the blocks; without times there are none
+                    assert got["waves for zones"] == (2 if path.name == "plain.gpt2" else 3), what
+                if len(mode) == 1 and not SANITIZED:  # the average of 60 questions says little
                     assert got["waves"] < (3.0 if path.parent.name == "large" else 4.0), what
         # Before the second page of a level come more 1-bits than there are bits. (An example of the format for that would need two million points.)
         side = work / "small" / "flights.gpt2.gpri"
@@ -143,8 +166,9 @@ def test_a_server_gives_the_same_answers_as_the_disk():
 
 
 REFUSED = {  # what the browser reader says of the golden sidecars that it doesn't open: their numbers
-    "not a gpstiles sidecar": (1, 2), "the sidecar's header is damaged": (3,), "the sidecar is of a newer version": (4, 5, 6, 7),
-    "the sidecar's sections make no sense": (8, 10, 11, 48, 49, 50), "the sidecar's root is damaged": (12, 13, 31),
+    "not a gpstiles sidecar": (1, 2), "the sidecar's header is damaged": (3,), "the sidecar is of a newer version": (4, 5, 6, 7, 102, 103),
+    "the sidecar's sections make no sense": (8, 10, 11, 48, 49, 50, 86, 87, 88, 100, 101), "the sidecar's root is damaged": (12, 13, 31, 99),
+    "the sidecar's zones make no sense": range(89, 99),
     "the sidecar's root makes no sense": (14, 15, 19, 20, 27, 34, 38, 39, 51, 52, 53, 55, 56, 57, 58, 59),
     "the sidecar belongs to another file": (16, 45, 83, 84), "it belongs to another version of the data": (17, 42, 54),
     "the sidecar's histograms don't have all points": (18, 25, 26, 32, 46, 60, 61, 62, 63),
@@ -157,25 +181,33 @@ def test_golden_sidecars():
     and spoils every answer; a failed question that changes the next answer; the data called wrong, which are right, so that the page
     fetches them again and doesn't go on without the sidecar"""
     cases = [c for c in json.loads((GOLDEN / "manifest.json").read_text())["cases"] if c["kind"] == "sidecar" and "parent" in c]
-    assert len(cases) == 93 and {c.get("reader") for c in cases} == {None, "open", "use", "trusts", "repeats"}, len(cases)
-    assert sum(c["parent"].endswith(".gpsm") for c in cases) == 7
+    assert len(cases) == 112 and {c.get("reader") for c in cases} == {None, "open", "use", "trusts", "repeats"}, len(cases)
+    assert sum(c["parent"].endswith(".gpsm") for c in cases) == 7 and sum("tables" in c for c in cases) == 17
     n, reasons = 60 if SANITIZED else 200, {number: why for why, numbers in REFUSED.items() for number in numbers}
     for c in cases:
+        number = int(c["name"].split("_")[1][1:]) if c["expect"] == "err" else 0
         with tempfile.TemporaryDirectory(prefix="gpstiles_remote_") as t:
             data = pathlib.Path(t) / f"x{pathlib.Path(c['parent']).suffix}"
             shutil.copyfile(GOLDEN / c["parent"], data)
             shutil.copyfile(GOLDEN / c["file"], f"{data}.gpri")
             for name, golden in c.get("names", {}).items():
                 shutil.copyfile(GOLDEN / golden, pathlib.Path(t) / name)
+            for name, golden in c.get("tables", {}).items():
+                shutil.copyfile(GOLDEN / golden, f"{data}.{name}.gpzt")
             if c.get("reader") == "open":
                 says = run(READER, "--lasting", data, ok=False)
-                assert f"doesn't open: {'' if '.gpsm' in c['parent'] else reasons[int(c['name'][9:11])]}" in says and reasons[int(c["name"][9:11])] in says, (c["name"], says)
+                assert f"doesn't open: {'' if '.gpsm' in c['parent'] else reasons[number]}" in says and reasons[number] in says, (c["name"], says)
                 continue
             says, got = read(data, 0 if c.get("reader") == "repeats" else n, "--lasting")
             assert 0 < got["questions without"] < n if c.get("reader") == "use" else got["questions without"] == 0, (c["name"], says)
+            assert ("tables" in c) == (got.get("answers about zones", 0) > n / 20), (c["name"], says)
             # 24: only the data's checksum shows it. 30, 40: two pages disagree, and as long as the reader knows one of them, it is the same.
-            number, wrong, data = int(c["name"][9:11]) if c["expect"] == "err" else 0, got["wrong pieces"], got["of them in the data"]
+            wrong, data = got["wrong pieces"], got["of them in the data"]
             assert data == wrong > 0 if number == 24 else 0 < data < wrong if number in (30, 40) else data == 0, (c["name"], says)
+            if c.get("reader") == "use" and number != 24:  # its pages are wrong: the reader goes on with its start, and then every question has an answer
+                data = pathlib.Path(t) / f"x{pathlib.Path(c['parent']).suffix}"
+                says, got = read(data, n, "--start", "--lasting")
+                assert got["questions without"] == got["wrong pieces"] == 0 and ("tables" in c) == (got.get("answers about zones", 0) > n / 20), (c["name"], says)
 
 
 def test_sidecar_sizes():
@@ -213,7 +245,8 @@ def test_sidecar_sizes():
 
 def test_a_sidecar_of_other_data():
     """catches: a sidecar that was left lying when its data was replaced, or that lies beside the wrong file, and is believed: it says
-    where to look, and what isn't there is never asked for"""
+    where to look, and what isn't there is never asked for; zones that were made again and are shown under the names, and with the
+    version, that the sidecar still has of the old ones (step 48)"""
     with tempfile.TemporaryDirectory(prefix="gpstiles_remote_") as t:
         work = pathlib.Path(t)
         make_data(work)
@@ -235,15 +268,36 @@ def test_a_sidecar_of_other_data():
                            (work / "day0.gpt2", old), (work / "days.gpsm", timed)):
             says = run(READER, "--side", side, data, ok=False)
             assert "doesn't open: it belongs to another version of the data" in says, (data, side, says)
+        areas, few = make_zones(work)
+        (work / "new").mkdir()
+        shutil.copyfile(few, work / "new" / areas.name)
+        for data in (work / "plain.gpt2", work / "days.gpsm"):
+            run(BIN, "zones", data, areas)
+            side = sidecar_of(data, "zones.gpri")
+            got = read(data, 200, "--side", side)[1]
+            assert got["answers about zones"] > 10, got
+            run(BIN, "zones", data, work / "new" / areas.name)  # another set of zones takes the name of the first
+            says = run(READER, "--side", side, data, ok=False)
+            assert "the dataset has other zones" in says and "was made from other zones than the data's sidecar says" in says, (data, says)
 
 
 def test_site_folder():
     """catches: a folder that lacks a file, or lists data under an address that isn't there; another sidecar each time; half a folder
     or a sidecar for data that is damaged, or that changed while it was read; files left over, or of which nothing is said; somebody
-    else's page written over; a sidecar that more people may read than its data"""
+    else's page written over; a sidecar that more people may read than its data; zones that the page offers and can't show, because a
+    table is missing, wrong or of other zones than the next one (step 48)"""
     with tempfile.TemporaryDirectory(prefix="gpstiles_remote_") as t:
         work = pathlib.Path(t)
         make_data(work)
+        areas, few = make_zones(work)
+        run(BIN, "zones", work / "days.gpsm", areas)
+        run(BIN, "zones", work / "days.gpsm", few)
+        run(BIN, "zones", work / "plain.gpt2", few)
+        tables = sorted(p.name for p in work.glob("days.s*.gpzt"))
+        assert len(tables) == 8, tables
+        (work / next(name for name in tables if name.startswith("days.s2.") and ".few." in name)).unlink()  # that set isn't whole any more
+        (work / "plain.gpt2.UPPER.gpzt").write_text("not a name for zones")
+        (work / "plain.gpt2.note.txt").write_text("not a table")
         page, out = work / "page", work / "site"
         (page / "leaflet").mkdir(parents=True)
         for name in ("index.html", "gpstiles.wasm", "site.json", "leaflet/leaflet.js"):
@@ -257,12 +311,15 @@ def test_site_folder():
         files = sorted(p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file())
         segments = sorted(f"data/days/{e['filename']}" for m in [format_ref.decode_manifest((work / "days.gpsm").read_bytes())]
                           for e in [*m["entries"], m["rollup"]])
-        assert files == sorted(["data/days/days.gpsm", "data/days/days.gpsm.gpri", "data/plain.gpt2", "data/plain.gpt2.gpri", "gpstiles.wasm",
-                                "index.html", "leaflet/leaflet.js", "site.json", *segments]), files
+        segments += [f"data/days/{name}" for name in tables if ".areas." in name]
+        assert files == sorted(["data/days/days.gpsm", "data/days/days.gpsm.gpri", "data/plain.gpt2", "data/plain.gpt2.gpri", "data/plain.gpt2.few.gpzt",
+                                "gpstiles.wasm", "index.html", "leaflet/leaflet.js", "site.json", *segments]), files
+        assert re.search(r"zones few are left out: 1 of 4 files have no table, like days\.s2\.[0-9a-f]{16}\.gpt2 ", says), says
+        assert re.search(r"days\.gpsm: .* its sidecar [\d,]+, with zones: areas\n", says) and re.search(r"plain\.gpt2: .*, with zones: few\n", says), says
         assert json.loads((out / "site.json").read_text()) == {"datasets": [{"url": "data/days/days.gpsm"}, {"url": "data/plain.gpt2"}]}, says
         assert "earlier runs" not in says, says
         assert (out / "index.html").read_text() == "index.html of the page"
-        for name in ("data/days/days.gpsm", "data/plain.gpt2", *segments):
+        for name in ("data/days/days.gpsm", "data/plain.gpt2", "data/plain.gpt2.few.gpzt", *segments):
             assert (out / name).read_bytes() == (work / pathlib.Path(name).name).read_bytes(), name
         path = os.environ["PATH"]
         os.environ["PATH"] = f"{BIN.parent}{os.pathsep}{path}"
@@ -272,7 +329,9 @@ def test_site_folder():
             os.environ["PATH"] = path
         for name in ("data/days/days.gpsm.gpri", "data/plain.gpt2.gpri"):
             assert (out / name).read_bytes() == (work / pathlib.Path(name).name).read_bytes(), name
-        read(out / "data/days/days.gpsm", 40)
+        for name in ("days/days.gpsm", "plain.gpt2"):
+            says, got = read(out / "data" / name, 100)
+            assert got["answers about zones"] > 5, says
 
         # New data: the folder keeps what an open page may still read, and says so. A name that isn't an address as it is.
         run(BIN, "manifest", "drop", work / "days.gpsm", "--slot", 0)
@@ -281,9 +340,11 @@ def test_site_folder():
         odd.chmod(0o600)
         (work / "link.gpt2").symlink_to(odd.name)
         says = run(sys.executable, "-I", "-B", SITE, out, work / "days.gpsm", odd, work / "link.gpt2", "--page", page, "--gpstiles", BIN)
-        gone = set(segments) - {f"data/days/{e['filename']}" for e in format_ref.decode_manifest((work / "days.gpsm").read_bytes())["entries"]}
+        still = [f"data/days/{e['filename']}" for e in format_ref.decode_manifest((work / "days.gpsm").read_bytes())["entries"]]
+        gone = {name for name in segments if not name.startswith(tuple(still))}
         left = says.split("earlier runs")[1].split("): ")[1].strip().split(", ")
-        assert len(gone) == 2 and sorted(left) == sorted([*gone, "data/plain.gpt2", "data/plain.gpt2.gpri"]) and all((out / g).exists() for g in left), says
+        assert len(gone) == 3 and sorted(left) == sorted([*gone, "data/plain.gpt2", "data/plain.gpt2.gpri", "data/plain.gpt2.few.gpzt"]), says
+        assert all((out / g).exists() for g in left), left
         assert re.search(r"only you may read .*50% of #1\?\.gpt2", says), says
         assert (out / "data/50% of #1?.gpt2.gpri").stat().st_mode & 0o777 == 0o600, "it says a lot about the data"
         assert (out / "data/link.gpt2").samefile(odd) and not (out / "data/link.gpt2").is_symlink()
@@ -349,7 +410,7 @@ def test_site_folder():
         with contextlib.redirect_stdout(io.StringIO()):
             site.main([str(work / "order"), str(work / "days.gpsm"), "--page", str(page), *args])
         site.place = place
-        assert placed[-1] == "days.gpsm" and len(placed) == 4, placed
+        assert placed[-1] == "days.gpsm" and len(placed) == 7, placed
 
         # What it refuses, and what it leaves behind then: nothing.
         bad = work / "bad"
@@ -364,13 +425,34 @@ def test_site_folder():
         for e in [f for f in work.glob("days.*.gpt2")]:
             os.link(e, bad / e.name)
         (bad / "short.gpsm").write_bytes(b"GPSMAN1\0" + bytes(9))
+        for how in ("another", "damaged", "two_versions", "sixty_five"):  # tables that don't fit, beside data that are right
+            (bad / how).mkdir()
+            run(BIN, "manifest", "add", bad / how / "both.gpsm", *(next(work.glob(f"days.s{slot}.*.gpt2")) for slot in (1, 2)))
+            run(BIN, "zones", bad / how / "both.gpsm", few)
+            first, second = sorted((bad / how).glob("both.s*.few.gpzt"))
+            if how == "another":  # of the other segment
+                shutil.copyfile(first, second)
+            elif how == "damaged":
+                table = bytearray(second.read_bytes())
+                table[600] ^= 1
+                second.write_bytes(table)
+            elif how == "two_versions":  # each table is right, but they have different zones
+                shutil.copyfile(areas, bad / how / "few.gpzone")
+                run(BIN, "zones", bad / how / second.name.removesuffix(".few.gpzt"), bad / how / "few.gpzone")
+            else:
+                for k in range(65):
+                    for table in (first, second):
+                        os.link(table, table.with_name(table.name.replace(".few.", f".z{k}.")))
         noise = random.Random(5).randbytes(5000)
         (bad / "noise.gpsm").write_bytes(b"GPSMAN1\0" + noise[8:24] + struct.pack("<I", 1) + noise[28:])
         before = sorted(p.name for p in bad.iterdir())
         for args, why in (([bad / "damaged.gpt2"], "CRC-32"), ([bad / "older.gpt"], "a .gpt2 or .gpsm file is needed"),
                           ([bad / "older.gpt2"], "older format"), ([bad / "none.gpt2"], "none.gpt2"),
                           ([work / "plain.gpt2", bad / "damaged.gpt2"], "CRC-32"), ([work / "plain.gpt2", bad / "PLAIN.gpt2"], "same name"), ([], "no data"),
-                          ([bad / "Bad name.gpsm"], "Bad name.gpsm"), *(([bad / f"{n}.gpsm"], "not a .gpsm file") for n in ("short", "noise"))):
+                          ([bad / "Bad name.gpsm"], "Bad name.gpsm"), *(([bad / f"{n}.gpsm"], "not a .gpsm file") for n in ("short", "noise")),
+                          ([bad / "another/both.gpsm"], "was made from other data"), ([bad / "damaged/both.gpsm"], "gpzt"),
+                          ([bad / "two_versions/both.gpsm"], "the other files' tables of this name are of other zones"),
+                          ([bad / "sixty_five/both.gpsm"], "has more than 64 sets of zones")):
             for how in (["--index-only"], [work / "refused", "--page", page]):
                 if why == "same name" and how == ["--index-only"]:
                     continue  # it matters only in a page

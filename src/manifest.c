@@ -38,6 +38,8 @@
 #include "sys.h"
 #include "tempfile.h"
 #include "wm.h"
+#include "zones.h"
+#include "ztable.h"
 
 #define MAN_ITER_BUF 256u
 #define MAN_SCAN_LIMIT 64u
@@ -959,7 +961,7 @@ int manifest_open_at(int dir_fd, const char *base_name, struct blkcache *cache, 
     return manifest_open_at_stat(dir_fd, base_name, cache, out, NULL, NULL, err, err_cap);
 }
 
-static int split_dir_base(const char *path, int *dir_fd_out, const char **base_out, char *err, size_t err_cap)
+int manifest_open_folder(const char *path, int *dir_fd_out, const char **base_out, char *err, size_t err_cap)
 {
     *dir_fd_out = -1;
     *base_out = NULL;
@@ -1009,7 +1011,7 @@ int manifest_open(const char *path, struct blkcache *cache, struct manifest **ou
 {
     int dfd = -1, reason = 0;
     const char *base = NULL;
-    if (split_dir_base(path, &dfd, &base, err, err_cap) != 0)
+    if (manifest_open_folder(path, &dfd, &base, err, err_cap) != 0)
         return -1;
     int rc = manifest_open_at_stat(dfd, base, cache, out, NULL, &reason, err, err_cap);
     close(dfd);
@@ -2198,7 +2200,7 @@ static int man_create_tmp_at(int dir_fd, const char *base, char *tmp_name, size_
 
 /* Acquires an exclusive POSIX fcntl lock on .gpstiles-manifest.lock inside dir_fd so concurrent
  * manifest writers (add/drop/merge --compact) and manifest gc never race. */
-static int man_dir_lock(int dir_fd, char *err, size_t err_cap)
+int manifest_lock_folder(int dir_fd, char *err, size_t err_cap)
 {
     int lfd;
     do {
@@ -2530,7 +2532,7 @@ enum verify_status manifest_verify_path(const char *path, struct manifest_verify
     int dfd = -1;
     const char *base = NULL;
     errno = 0;
-    if (split_dir_base(path, &dfd, &base, err, sizeof err) != 0) {
+    if (manifest_open_folder(path, &dfd, &base, err, sizeof err) != 0) {
         out->status = errno == ENOMEM ? VERIFY_NO_MEMORY : VERIFY_IO_ERROR;
         snprintf(out->section, sizeof out->section, "manifest");
         snprintf(out->message, sizeof out->message, "%s", err);
@@ -2652,11 +2654,66 @@ static int cmp_cand_seg(const void *a, const void *b)
     return 0;
 }
 
+size_t manifest_zones_files(const struct manifest *m, struct zones_file *files)
+{
+    for (uint32_t i = 0u; i < m->seg_count; i++)
+        files[i] = (struct zones_file){m->segs[i].filename, m->segs[i].fp1, m->segs[i].fp2, &m->segs[i].tf};
+    return m->seg_count;
+}
+
+#define ZONES_MEM (UINT64_C(1) << 30 | ZONES_OR_MORE) /* for counting the points in zones, if the command has no --mem */
+
+/* Makes the tables of zones that are missing: a set of zones for which all segments of the manifest `from`, in the folder from_dfd, have one, stays
+ * complete. They don't have their names yet: zones_place(). */
+static int man_make_zones(int from_dfd, const struct manifest *from, int dir_fd, const struct cand_seg *cands, uint32_t segments, uint64_t mem,
+                          struct text *made, char *err, size_t err_cap)
+{
+    struct zones_file files[MANIFEST_MAX_SEGMENTS];
+    const size_t n = manifest_zones_files(from, files);
+    struct text sets = {0};
+    char why[256];
+    int rc = zones_sets(from_dfd, files[0].name, &sets), http;
+    if (rc != 0)
+        man_set_err(err, err_cap, "cannot list the folder (%s)", strerror(errno));
+    for (size_t at = 0u; rc == 0 && at < sets.length; at += ZONES_MOST_SET + 1u) {
+        const char *set = sets.data + at, *broken = NULL;
+        struct zones_set *s = zones_open_set(from_dfd, set, 0, files, n, &http, err, err_cap);
+        if (s == NULL) {
+            rc = http == 404 ? 0 : -1; /* 404: this set is of no use anyway */
+            continue;
+        }
+        struct text shapes = {0};
+        const enum zonal_status read = ztable_zones(s->table[0], &shapes);
+        struct zones *z = read == ZONAL_OK ? zones_read((const unsigned char *)shapes.data, shapes.length, mem, &broken) : NULL;
+        if (z == NULL) {
+            man_set_err(err, err_cap, "zones %s: %s", set, read == ZONAL_OK ? broken : zonal_reason(read, NULL));
+            rc = -1;
+        }
+        for (uint32_t i = 0u; rc == 0 && i < segments; i++) {
+            const struct manifest_wire_entry *e = &cands[i].entry;
+            const struct zones_file file = {e->filename, e->fp1, e->fp2, &cands[i].tf};
+            struct zones_result r;
+            struct zones_set *has = zones_open_set(dir_fd, set, 0, &file, 1u, &http, why, sizeof why);
+            if ((has == NULL || has->table[0]->zones.fp1 != s->table[0]->zones.fp1 || has->table[0]->zones.fp2 != s->table[0]->zones.fp2) &&
+                zones_make(z, set, dir_fd, &file, 1u, mem, made, &r, why, sizeof why) != 1u) {
+                man_set_err(err, err_cap, "zones %s of %s: %s", set, e->filename, why);
+                rc = -1;
+            }
+            zones_close_set(has);
+        }
+        zones_free(z);
+        free(shapes.data);
+        zones_close_set(s);
+    }
+    free(sets.data);
+    return rc;
+}
+
 /* Commits a manifest of `file_count` candidates: segments, and a rollup at most. */
 static NOINLINE int commit_manifest_from_cands(int dir_fd, const char *base_name, uint64_t next_gen,
                                                    int64_t grid_anchor, uint32_t grid_step, struct cand_seg *cands,
-                                                   uint32_t file_count, const struct manifest *from,
-                                                   const struct tilefile *const *gone, uint32_t gone_n,
+                                                   uint32_t file_count, const struct manifest *from, int from_dfd,
+                                                   const struct tilefile *const *gone, uint32_t gone_n, uint64_t mem,
                                                    struct manifest_commit_info *info_out, char *err, size_t err_cap)
 {
     if (file_count > 0u)
@@ -2713,8 +2770,13 @@ static NOINLINE int commit_manifest_from_cands(int dir_fd, const char *base_name
     }
 
     for (uint32_t i = 0u; i < file_count; i++) {
-        if (man_prepare_file(dir_fd, &cands[i], err, err_cap) != 0)
+        struct cand_seg *c = &cands[i];
+        if (man_prepare_file(dir_fd, c, err, err_cap) != 0)
             return -1;
+        if (c->staged[0] != '\0' && fchmodat(dir_fd, c->staged, c->mode | S_IRUSR, 0) != 0) { /* S_IRUSR: or the next command couldn't read it */
+            man_set_err(err, err_cap, "cannot put %s in place (%s)", c->entry.filename, strerror(errno));
+            return -1;
+        }
     }
 
     struct manifest_wire w;
@@ -2739,6 +2801,9 @@ static NOINLINE int commit_manifest_from_cands(int dir_fd, const char *base_name
     int wrc = manifest_parse_buf(wire_buf, wire_len, &w, err, err_cap);
     for (uint32_t i = 0u; i < file_count && wrc == 0; i++)
         wrc = validate_open_segment(&w, i, &cands[i].tf, err, err_cap);
+    struct text tables = {0};
+    if (wrc == 0 && from != NULL)
+        wrc = man_make_zones(from_dfd, from, dir_fd, cands, nc, mem, &tables, err, err_cap);
 
     /* From here on all or nothing, even if the program is told to stop: the new files get their names, and these reach the
      * disk before the manifest does (also those that a commit cut short by a crash has left here). */
@@ -2748,8 +2813,7 @@ static NOINLINE int commit_manifest_from_cands(int dir_fd, const char *base_name
         struct cand_seg *c = &cands[i];
         if (c->staged[0] == '\0')
             continue;
-        if (fchmodat(dir_fd, c->staged, c->mode | S_IRUSR, 0) != 0 || /* S_IRUSR: or the next command couldn't read it */
-            sys_renameat(dir_fd, c->staged, dir_fd, c->entry.filename) != 0) {
+        if (sys_renameat(dir_fd, c->staged, dir_fd, c->entry.filename) != 0) {
             man_set_err(err, err_cap, "cannot put %s in place (%s)", c->entry.filename, strerror(errno));
             wrc = -1;
             break;
@@ -2758,6 +2822,8 @@ static NOINLINE int commit_manifest_from_cands(int dir_fd, const char *base_name
         c->created = !c->replaces;
     }
     if (wrc == 0)
+        wrc = zones_place(dir_fd, &tables, err, err_cap);
+    if (wrc == 0)
         wrc = man_sync_dir_checked(dir_fd, base_name, err, err_cap);
     if (wrc == 0)
         wrc = man_write_atomic_at(dir_fd, base_name, wire_buf, wire_len, err, err_cap);
@@ -2765,6 +2831,7 @@ static NOINLINE int commit_manifest_from_cands(int dir_fd, const char *base_name
         if (cands[i].created)
             (void)unlinkat(dir_fd, cands[i].entry.filename, 0);
     }
+    zones_end(dir_fd, &tables, wrc != -1); /* the manifest before this one may need tables that new ones have replaced */
     pthread_sigmask(SIG_SETMASK, &before, NULL);
     if (wrc != 0)
         return -1;
@@ -2902,13 +2969,13 @@ static int man_open_dir_lock(const char *path, char ds_id_out[33], int *dfd_out,
 {
     int dfd = -1;
     const char *base = NULL;
-    if (split_dir_base(path, &dfd, &base, err, err_cap) != 0)
+    if (manifest_open_folder(path, &dfd, &base, err, err_cap) != 0)
         return -1;
     if (ds_id_out != NULL && extract_manifest_id(base, ds_id_out, err, err_cap) != 0) {
         close(dfd);
         return -1;
     }
-    int lock_fd = man_dir_lock(dfd, err, err_cap);
+    int lock_fd = manifest_lock_folder(dfd, err, err_cap);
     if (lock_fd < 0) {
         close(dfd);
         return -1;
@@ -3019,8 +3086,8 @@ int manifest_cmd_add(const char *manifest_path, const char *const *seg_paths, si
         nc++;
     }
 
-    rc = commit_manifest_from_cands(dfd, base, next_gen, grid_anchor, grid_step, cands, nc, existing, NULL, 0u, info_out,
-                                    err, err_cap);
+    rc = commit_manifest_from_cands(dfd, base, next_gen, grid_anchor, grid_step, cands, nc, existing, dfd, NULL, 0u, ZONES_MEM,
+                                    info_out, err, err_cap);
 
 done:
     for (; taken < nstaged; taken++) {
@@ -3082,8 +3149,8 @@ int manifest_cmd_drop(const char *manifest_path, enum manifest_drop_kind kind, i
     } else if (kept == 0u || cands[0].is_rollup) {
         man_set_err(err, err_cap, "cannot drop all segments (manifest requires at least 1 segment)");
     } else {
-        rc = commit_manifest_from_cands(dfd, base, m->generation + 1u, m->grid_anchor, m->grid_step, cands, kept, m, gone,
-                                        gone_n, info_out, err, err_cap);
+        rc = commit_manifest_from_cands(dfd, base, m->generation + 1u, m->grid_anchor, m->grid_step, cands, kept, m, dfd,
+                                        gone, gone_n, ZONES_MEM, info_out, err, err_cap);
         if (rc == 0 && dropped_out != NULL)
             *dropped_out = dropped;
         if (rc == 0 && info_out != NULL) /* also if it was the file to drop */
@@ -3163,6 +3230,20 @@ static int is_owned_tmp_file(const char *ds_id, const char *name)
         }
     }
     return 0;
+}
+
+/* Is `name` a table of zones that belongs to a segment, or one that was never finished? Puts the segment's name into `segment`. */
+static int is_owned_table(const char *ds_id, const char *name, char segment[MANIFEST_NAME_MAX], int *finished)
+{
+    const char *end = strstr(name, ".gpt2.");
+    if (end == NULL || end + 5 - name >= MANIFEST_NAME_MAX)
+        return 0;
+    snprintf(segment, MANIFEST_NAME_MAX, "%.*s", (int)(end + 5 - name), name);
+    const size_t set = strspn(end + 6, "abcdefghijklmnopqrstuvwxyz0123456789-_");
+    const char *rest = end + 6 + set;
+    *finished = strcmp(rest, ".gpzt") == 0;
+    return is_owned_segment_file(ds_id, segment) && set > 0u && set <= ZONES_MOST_SET &&
+           (*finished || ((strncmp(rest, ".gpzt.tmp-", 10u) == 0 || strncmp(rest, ".gpzt.old-", 10u) == 0) && is_six_alnum(rest + 10)));
 }
 
 struct gc_ref {
@@ -3300,7 +3381,7 @@ int manifest_cmd_gc(const char *manifest_path, int dry_run, uint32_t *removed_ou
     const char *base = NULL;
     char ds_id[33];
     if (dry_run) {
-        if (split_dir_base(manifest_path, &dfd, &base, err, err_cap) != 0)
+        if (manifest_open_folder(manifest_path, &dfd, &base, err, err_cap) != 0)
             return -1;
         if (extract_manifest_id(base, ds_id, err, err_cap) != 0) {
             close(dfd);
@@ -3333,14 +3414,16 @@ int manifest_cmd_gc(const char *manifest_path, int dry_run, uint32_t *removed_ou
             }
             break;
         }
-        int is_seg = is_owned_segment_file(ds_id, de->d_name);
-        int is_tmp = !is_seg && is_owned_tmp_file(ds_id, de->d_name);
-        if (!is_seg && !is_tmp)
+        char segment[MANIFEST_NAME_MAX];
+        int finished = 0;
+        const int is_table = is_owned_table(ds_id, de->d_name, segment, &finished);
+        if (!is_table && !is_owned_segment_file(ds_id, de->d_name) && !is_owned_tmp_file(ds_id, de->d_name))
             continue;
         struct stat st;
         if (fstatat(dfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(st.st_mode))
             continue;
-        if (gc_ref_matches(refs, nrefs, de->d_name, 1, &st))
+        const int there = !finished || fstatat(dfd, segment, &st, AT_SYMLINK_NOFOLLOW) == 0; /* a table is needed as long as its segment is */
+        if (gc_ref_matches(refs, nrefs, finished ? segment : de->d_name, there, &st))
             continue;
         if (!dry_run && unlinkat(dfd, de->d_name, 0) != 0) {
             man_set_err(err, err_cap, "unlink %s failed (%s)", de->d_name, strerror(errno));
@@ -3366,18 +3449,24 @@ done:
     return rc;
 }
 
+int manifest_is_segment(const char *name)
+{
+    const size_t id = strcspn(name, ".");
+    char ds_id[33];
+    snprintf(ds_id, sizeof ds_id, "%.*s", (int)(id < sizeof ds_id ? id : 0u), name);
+    return is_owned_segment_file(ds_id, name);
+}
+
 int manifest_refuses_output(int dir_fd, const char *name, char *err, size_t err_cap)
 {
-    const size_t length = strlen(name), id = strcspn(name, ".");
-    char ds_id[33];
+    const size_t length = strlen(name);
     if (length >= 5u && strcmp(name + length - 5u, ".gpsm") == 0) {
         man_set_err(err, err_cap, "refusing to overwrite a manifest (`manifest add` and `merge --compact` write .gpsm files)");
         return 1;
     }
     /* Whoever adds to a manifest gives its files only such names. So another name can't become one that a manifest needs
      * while this file is being written, and nobody has to wait for a lock. */
-    snprintf(ds_id, sizeof ds_id, "%.*s", (int)(id < sizeof ds_id ? id : 0u), name);
-    if (is_owned_segment_file(ds_id, name)) {
+    if (manifest_is_segment(name)) {
         man_set_err(err, err_cap, "refusing to write a file with a name like those that manifests give to their segments");
         return 1;
     }
@@ -3883,7 +3972,7 @@ int manifest_cmd_rollup(const char *manifest_path, const struct manifest_merge_o
         man_set_err(err, err_cap, "the segments' points don't match the manifest: run gpstiles verify");
         goto done;
     }
-    rc = commit_manifest_from_cands(dfd, base, m->generation + 1u, m->grid_anchor, m->grid_step, cands, nc, m, NULL, 0u,
+    rc = commit_manifest_from_cands(dfd, base, m->generation + 1u, m->grid_anchor, m->grid_step, cands, nc, m, dfd, NULL, 0u, ZONES_MEM,
                                     info_out, err, err_cap);
 done:
     cands_free(cands, nc, dfd);
@@ -3903,16 +3992,16 @@ int manifest_cmd_merge_compact(const char *in_manifest, const char *out_manifest
     int same_dir = 0;
     if (strcmp(in_manifest, dst_path) == 0) {
         /* In-place compaction: open parent directory ONCE so replacement cannot split in/dst. */
-        if (split_dir_base(dst_path, &dst_dfd, &dst_base, err, err_cap) != 0)
+        if (manifest_open_folder(dst_path, &dst_dfd, &dst_base, err, err_cap) != 0)
             return -1;
         in_dfd = dst_dfd;
         in_base = dst_base;
         same_dir = 1;
     } else {
-        if (split_dir_base(in_manifest, &in_dfd, &in_base, err, err_cap) != 0)
+        if (manifest_open_folder(in_manifest, &in_dfd, &in_base, err, err_cap) != 0)
             return -1;
         own_in_dfd = 1;
-        if (split_dir_base(dst_path, &dst_dfd, &dst_base, err, err_cap) != 0) {
+        if (manifest_open_folder(dst_path, &dst_dfd, &dst_base, err, err_cap) != 0) {
             close(in_dfd);
             return -1;
         }
@@ -3940,7 +4029,7 @@ int manifest_cmd_merge_compact(const char *in_manifest, const char *out_manifest
     int rc = -1;
     uint32_t nc = 0u;
 
-    lock1 = man_dir_lock(dst_dfd, err, err_cap);
+    lock1 = manifest_lock_folder(dst_dfd, err, err_cap);
     if (lock1 < 0)
         goto done;
 
@@ -4009,8 +4098,8 @@ int manifest_cmd_merge_compact(const char *in_manifest, const char *out_manifest
 
     for (uint32_t k = 0u; k < nc; k++)
         cands[k].fresh = 0; /* joining segments changes no point */
-    rc = commit_manifest_from_cands(dst_dfd, dst_base, next_gen, m->grid_anchor, m->grid_step, cands, nc, m, NULL, 0u,
-                                    info_out, err, err_cap);
+    rc = commit_manifest_from_cands(dst_dfd, dst_base, next_gen, m->grid_anchor, m->grid_step, cands, nc, m, same_dir ? dst_dfd : in_dfd,
+                                    NULL, 0u, opts != NULL && opts->mem_given ? opts->mem_bytes : ZONES_MEM, info_out, err, err_cap);
 
 done:
     cands_free(cands, nc, dst_dfd);
@@ -4057,7 +4146,7 @@ int manifest_cmd_merge_to_gpt2(const char *const *inputs, size_t input_n, const 
     }
     int out_dfd = -1;
     const char *out_base = NULL;
-    if (split_dir_base(out_gpt2, &out_dfd, &out_base, err, err_cap) != 0)
+    if (manifest_open_folder(out_gpt2, &out_dfd, &out_base, err, err_cap) != 0)
         return -1;
 
     struct manifest *opened_mans[MANIFEST_MAX_SEGMENTS];

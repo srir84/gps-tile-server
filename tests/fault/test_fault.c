@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 #include "../../include/gpstiles.h"
+#include "../zone_bytes.h"
 #include "ahead.h"
 #include "area.h"
 #include "arrow_abi.h"
@@ -38,8 +39,12 @@
 #include "sys.h"
 #include "threadctx.h"
 #include "tilefile.h"
+#include "unpack.h"
 #include "verify.h"
 #include "wm.h"
+#include "www.h"
+#include "zones.h"
+#include "ztable.h"
 
 static uint64_t g_total_sweeps;
 static uint64_t g_total_faults_injected;
@@ -1714,7 +1719,7 @@ static void fi_assert_no_tmp(const char *dir, const char *label, uint64_t n)
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
         if (strstr(de->d_name, ".mtmp-") != NULL || strstr(de->d_name, ".tmp-") != NULL ||
-            strstr(de->d_name, ".tmp.") != NULL) {
+            strstr(de->d_name, ".tmp.") != NULL || strstr(de->d_name, ".old-") != NULL) {
             closedir(d);
             failf(label, n, 0, "leaked temp file in manifest directory after fault");
         }
@@ -1835,6 +1840,122 @@ static int fi_has_by_time(const char *path)
     const int has = gpt2_time_order_bytes(m->segs[0].tf.v2) != 0u;
     manifest_close(m);
     return has;
+}
+
+static const char *fi_zone_id(uint32_t z)
+{
+    static const char *const id[] = {"square", "corner", "none"};
+    return id[z];
+}
+
+static const char *fi_zone_name(uint32_t z)
+{
+    return z == 0u ? "With a hole" : "";
+}
+
+/* Zones where fi_build_steps() puts its points: a square with a hole, a corner that lies over it, and one without an area. */
+static size_t fi_zones(unsigned char out[1024])
+{
+    enum { AT = 0x10000000 };
+    static const struct corner c[] = {
+        {0u, 0u, 0u, AT + 0x10000, AT + 0x10000}, {0u, 0u, 0u, AT + 0xD0000, AT + 0x10000}, {0u, 0u, 0u, AT + 0xD0000, AT + 0xD0000},
+        {0u, 0u, 0u, AT + 0x10000, AT + 0xD0000}, {0u, 0u, 1u, AT + 0x40000, AT + 0x40000}, {0u, 0u, 1u, AT + 0x90000, AT + 0x40000},
+        {0u, 0u, 1u, AT + 0x90000, AT + 0x90000}, {0u, 0u, 1u, AT + 0x40000, AT + 0x90000}, {1u, 0u, 0u, AT, AT},
+        {1u, 0u, 0u, AT + 0x90000, AT},           {1u, 0u, 0u, AT, AT + 0x90000},
+    };
+    return zone_bytes(c, sizeof c / sizeof c[0], 3u, fi_zone_id, fi_zone_name, out);
+}
+
+/* Counts the points of the manifest's segments in these zones. */
+static void fi_make_tables(const char *dir, const char *man)
+{
+    unsigned char bytes[1024];
+    char err[256] = "";
+    const char *why = "";
+    struct manifest *m = NULL;
+    struct zones_file files[MANIFEST_MAX_SEGMENTS];
+    struct zones_result sum;
+    struct text made = {0};
+    struct zones *z = zones_read(bytes, fi_zones(bytes), UINT64_MAX, &why);
+    const int dir_fd = open(dir, O_RDONLY | O_DIRECTORY);
+    if (z == NULL || dir_fd < 0 || manifest_open(man, NULL, &m, err, sizeof err) != 0)
+        failf("man_zones", 0, 0, err);
+    const size_t n = manifest_zones_files(m, files);
+    if (zones_make(z, "areas", dir_fd, files, n, UINT64_C(1) << 30, &made, &sum, err, sizeof err) != n ||
+        zones_place(dir_fd, &made, err, sizeof err) != 0)
+        failf("man_zones", n, 0, err);
+    zones_end(dir_fd, &made, 1);
+    manifest_close(m);
+    zones_free(z);
+    close(dir_fd);
+}
+
+/* 1 if each of the manifest's segments has its table of zones, and these have as many points. */
+static int fi_has_tables(const char *dir, const char *man)
+{
+    char err[256] = "";
+    int http;
+    uint64_t points = 0u;
+    struct manifest *m = NULL;
+    struct zones_file files[MANIFEST_MAX_SEGMENTS];
+    const int dir_fd = open(dir, O_RDONLY | O_DIRECTORY);
+    if (dir_fd < 0 || manifest_open(man, NULL, &m, err, sizeof err) != 0)
+        failf("man_zones", 0, 0, err);
+    struct zones_set *s = zones_open_set(dir_fd, "areas", 1, files, manifest_zones_files(m, files), &http, err, sizeof err);
+    for (size_t i = 0u; s != NULL && i < s->n; i++)
+        points += s->table[i]->count;
+    const int all = s != NULL && points == m->header.count;
+    zones_close_set(s);
+    manifest_close(m);
+    close(dir_fd);
+    return all;
+}
+
+/* The tables of zones in the folder whose names aren't in `but`, each with a byte 0 behind it. */
+static struct text fi_tables(const char *dir, const struct text *but)
+{
+    struct text names = {0};
+    DIR *d = opendir(dir);
+    for (const struct dirent *e; d != NULL && (e = readdir(d)) != NULL;) {
+        int has = strstr(e->d_name, ".gpzt") == NULL;
+        for (size_t at = 0u; !has && but != NULL && at < but->length; at += strlen(but->data + at) + 1u)
+            has = strcmp(but->data + at, e->d_name) == 0;
+        if (!has)
+            text_put(&names, e->d_name, strlen(e->d_name) + 1u);
+    }
+    if (d == NULL || names.failed)
+        failf("man_tables", 0, 0, "can't list the folder");
+    closedir(d);
+    return names;
+}
+
+static const unsigned char SOMEONES[] = "someone's table";
+
+static size_t fi_someones_in(const struct text *names)
+{
+    size_t n = 0u;
+    for (size_t at = 0u; at < names->length; at++)
+        n += names->data[at] == '\0';
+    return n;
+}
+
+/* Puts files with these names there; or, if `look`, counts those that still are as they were put there. */
+static size_t fi_someones(const char *dir, const struct text *names, int look)
+{
+    size_t same = 0u;
+    for (size_t at = 0u; at < names->length; at += strlen(names->data + at) + 1u) {
+        char path[512];
+        snprintf(path, sizeof path, "%s/%s", dir, names->data + at);
+        if (!look) {
+            fi_write_file_bytes(path, SOMEONES, sizeof SOMEONES);
+            continue;
+        }
+        size_t size = 0u;
+        unsigned char *is = fi_read_file_bytes(path, &size);
+        same += is != NULL && size == sizeof SOMEONES && memcmp(is, SOMEONES, size) == 0;
+        free(is);
+    }
+    return same;
 }
 
 /* How many files there are in the folder. */
@@ -1999,20 +2120,25 @@ static void sweep_manifest_atomic_commit(void)
         enum man_op op;
         int rolled;            /* starts with a rollup */
         int threads;           /* the files are verified at the same time, so any of them can meet the fault */
+        int zones;             /* 1: its segments have tables of zones, which the new ones get too; 2: files with these tables' names are there */
         uint32_t segs, days;   /* afterwards: segments, and points in npts */
         uint32_t rollup_segs;  /* afterwards: segments in the rollup */
     } ops[] = {
-        {"man_add", OP_ADD, 0, 0, 3u, 3u, 0u},
-        {"man_add_two", OP_ADD, 0, 0, 4u, 4u, 0u}, /* one of them fails: nothing of the other stays */
-        {"man_add_threads", OP_ADD, 0, 1, 4u, 4u, 0u},
-        {"man_drop", OP_DROP, 0, 0, 1u, 1u, 0u},
-        {"man_compact", OP_COMPACT, 0, 0, 1u, 2u, 0u},
-        {"man_compact_by_time", OP_COMPACT_BY_TIME, 0, 0, 1u, 2u, 0u},
-        {"man_compact_oop", OP_COMPACT_ELSEWHERE, 0, 0, 1u, 2u, 0u}, /* over the existing dst.gpsm */
-        {"man_rollup", OP_ROLLUP, 0, 0, 2u, 2u, 2u},
-        {"man_add_rolled", OP_ADD, 1, 0, 3u, 3u, 2u},
-        {"man_drop_rolled", OP_DROP, 1, 0, 1u, 1u, 0u},
-        {"man_compact_rolled", OP_COMPACT, 1, 0, 1u, 2u, 0u},
+        {"man_add", OP_ADD, 0, 0, 0, 3u, 3u, 0u},
+        {"man_add_two", OP_ADD, 0, 0, 0, 4u, 4u, 0u}, /* one of them fails: nothing of the other stays */
+        {"man_add_threads", OP_ADD, 0, 1, 0, 4u, 4u, 0u},
+        {"man_drop", OP_DROP, 0, 0, 0, 1u, 1u, 0u},
+        {"man_compact", OP_COMPACT, 0, 0, 0, 1u, 2u, 0u},
+        {"man_compact_by_time", OP_COMPACT_BY_TIME, 0, 0, 0, 1u, 2u, 0u},
+        {"man_compact_oop", OP_COMPACT_ELSEWHERE, 0, 0, 0, 1u, 2u, 0u}, /* over the existing dst.gpsm */
+        {"man_rollup", OP_ROLLUP, 0, 0, 0, 2u, 2u, 2u},
+        {"man_add_rolled", OP_ADD, 1, 0, 0, 3u, 3u, 2u},
+        {"man_drop_rolled", OP_DROP, 1, 0, 0, 1u, 1u, 0u},
+        {"man_compact_rolled", OP_COMPACT, 1, 0, 0, 1u, 2u, 0u},
+        {"man_add_two_zones", OP_ADD, 0, 0, 1, 4u, 4u, 0u},
+        {"man_compact_zones", OP_COMPACT, 0, 0, 1, 1u, 2u, 0u},
+        {"man_add_two_zones_there", OP_ADD, 0, 0, 2, 4u, 4u, 0u},
+        {"man_compact_zones_there", OP_COMPACT, 0, 0, 2, 1u, 2u, 0u},
     };
     for (size_t oi = 0u; oi < sizeof ops / sizeof ops[0]; oi++) {
         const enum man_op op = ops[oi].op;
@@ -2022,18 +2148,29 @@ static void sweep_manifest_atomic_commit(void)
         const uint64_t prev_gen = ops[oi].rolled ? 2u : 1u, prev_pts = 2u * npts;
         const uint32_t new_segs = ops[oi].segs, new_rollup = ops[oi].rollup_segs;
         const uint64_t new_pts = ops[oi].days * npts;
+        struct text old_tables = {0}, new_tables = {0};
+        if (ops[oi].zones) {
+            fi_disarm();
+            fi_write_file_bytes(p_man, base_man, base_len);
+            fi_make_tables(dir, p_man);
+            old_tables = fi_tables(dir, NULL);
+        }
         for (size_t c = 0u; c < sizeof cfgs / sizeof cfgs[0]; c++) {
-            for (uint64_t n = 1u;; n++) {
+            for (uint64_t n = ops[oi].zones == 2 && c == 0u ? 0u : 1u;; n++) { /* 0: nothing fails, to learn the names */
                 fi_disarm();
                 fi_write_file_bytes(p_man, ops[oi].rolled ? rolled_man : base_man, ops[oi].rolled ? rolled_len : base_len);
                 fi_write_file_bytes(p_dst, dst_base_man, dst_base_len);
+                if (ops[oi].zones)
+                    (void)unlink(p_dst); /* it names the merged file, which must be new to get its table */
                 uint32_t gcr = 0u, gck = 0u;
                 (void)manifest_cmd_gc(p_man, 0, &gcr, &gck, err, sizeof err);
                 (void)manifest_cmd_gc(p_dst, 0, &gcr, &gck, err, sizeof err);
+                (void)fi_someones(dir, &new_tables, 0);
 
                 fi_reset_all();
                 fi_set_force_single_thread(!ops[oi].threads);
-                fi_arm(cfgs[c].cls, n, cfgs[c].sticky, cfgs[c].act);
+                if (n > 0u)
+                    fi_arm(cfgs[c].cls, n, cfgs[c].sticky, cfgs[c].act);
 
                 int rc = -1;
                 uint32_t changed = 0u;
@@ -2069,6 +2206,9 @@ static void sweep_manifest_atomic_commit(void)
                 if (fi_unsafe_commits() != 0u)
                     failf(label, n, cfgs[c].sticky, "manifest in place before the names of its files were synced");
 
+                if (ops[oi].zones && !fi_has_tables(dir, p_man))
+                    failf(label, n, cfgs[c].sticky, "a manifest that is in place lacks a table of zones");
+
                 /* Invariant 2: On-disk target manifest ALWAYS passes full cryptographic/structural verification! */
                 struct manifest_verify_result mvr;
                 if (manifest_verify_path(target_man, &mvr) != VERIFY_OK)
@@ -2092,11 +2232,14 @@ static void sweep_manifest_atomic_commit(void)
                         failf(label, n, cfgs[c].sticky, "retryable pread EINTR/SHORT failed atomic commit");
                     int is_prev = (mvr.generation == prev_gen && mvr.seg_count == prev_segs && mvr.total_points == prev_pts &&
                                    mvr.rollup_segments == prev_rollup);
+                    /* With the new manifest in place, the folder can't be synced. */
                     int is_post_rename_dirsync =
                         (cfgs[c].cls == FI_FSYNC_DIR && mvr.generation == prev_gen + 1u && mvr.seg_count == new_segs &&
                          mvr.total_points == new_pts && mvr.rollup_segments == new_rollup);
                     if (!is_prev && !is_post_rename_dirsync)
                         failf(label, n, cfgs[c].sticky, "failed commit mutated manifest to invalid state");
+                    if (is_prev && fi_someones(dir, &new_tables, 1) != fi_someones_in(&new_tables))
+                        failf(label, n, cfgs[c].sticky, "failed commit replaced a table that isn't its own");
                     if (is_prev && fi_files_in(dir) != files)
                         failf(label, n, cfgs[c].sticky, "failed commit left a file behind");
                 }
@@ -2104,7 +2247,12 @@ static void sweep_manifest_atomic_commit(void)
                 if (inj == 0u) {
                     if (rc != 0)
                         failf(label, n, cfgs[c].sticky, "unfaulted manifest commit failed");
-                    break;
+                    if (n > 0u)
+                        break;
+                    new_tables = fi_tables(dir, &old_tables);
+                    if (new_tables.length == 0u)
+                        failf(label, n, 0, "vacuous: no new table");
+                    continue;
                 }
                 /* Cap FI_PREAD per op/action at 64 (full tilefile_verify_fd pread is already swept exhaustively in §1)
                  * while keeping FI_ALLOC, FI_WRITE, FI_FSYNC_FILE, FI_FSYNC_DIR, and FI_RENAME 100% exhaustive. */
@@ -2112,6 +2260,19 @@ static void sweep_manifest_atomic_commit(void)
                     break;
             }
         }
+        if (ops[oi].zones) { /* without segments there are no tables */
+            const int dir_fd = open(dir, O_RDONLY | O_DIRECTORY);
+            struct dirent *e;
+            DIR *d = dir_fd < 0 ? NULL : fdopendir(dir_fd);
+            unsigned tables = 0u;
+            while (d != NULL && (e = readdir(d)) != NULL)
+                tables += strstr(e->d_name, ".gpzt") != NULL && unlinkat(dir_fd, e->d_name, 0) == 0;
+            if (d == NULL || tables < 2u)
+                failf(label, tables, 0, "the segments had no tables");
+            closedir(d);
+        }
+        free(old_tables.data);
+        free(new_tables.data);
     }
 
     /* A merged file replaces others that gc then deletes. So a wrong bit in anything that a merge writes, in the merged file,
@@ -2446,10 +2607,10 @@ static int lib_ask_arrow(gpstiles_dataset *ds, const gpstiles_where *where, uint
         if (done[at])
             continue;
         for (int64_t c = 0; c < batch.n_children; c++) {
-            const int wide = c != 3 && c != 4;
+            const size_t bytes = c != 3 && c != 4 ? 8u : 4u;
             for (int64_t i = 0; i < batch.length; i++) {
                 uint64_t v = 0u;
-                memcpy(&v, (const char *)batch.children[c]->buffers[1] + (wide ? 8 : 4) * i, wide ? 8u : 4u);
+                memcpy(&v, (const char *)batch.children[c]->buffers[1] + bytes * (size_t)i, bytes);
                 *sum += v * (uint64_t)(2 * c + 1);
             }
         }
@@ -2958,6 +3119,447 @@ static void sweep_order_many(void)
     fi_rm_tree_shallow(dir);
 }
 
+static const char *fi_any_id(uint32_t z)
+{
+    static char id[16];
+    snprintf(id, sizeof id, "%" PRIu32, z);
+    return id;
+}
+
+/* `zones` zones with `polygons` triangles together over the points, and one ring with `corners` corners more in the first. */
+static unsigned char *fi_many_zones(uint32_t zones, uint32_t polygons, uint32_t side, uint32_t corners, size_t *size)
+{
+    enum { AT = 0x10000000 };
+    const size_t n = 3u * (size_t)polygons + corners;
+    struct corner *c = calloc(n + 1u, sizeof *c);
+    unsigned char *file = calloc(64u + 16u * (size_t)zones + 12u * n, 1u);
+    if (c == NULL || file == NULL)
+        failf("zones_memory", 0, 0, "out of memory");
+    for (uint32_t i = 0u; i < corners; i++) { /* a zigzag beside the points, or four corners: the whole world */
+        c[i] = (struct corner){0u, 0u, 0u, AT + (1u + i % 2u) * 0x100000u, AT + 0x60000u + (i * 7919u) % 0x40000u};
+        if (corners == 4u)
+            c[i] = (struct corner){0u, 0u, 0u, i % 3u != 0u ? UINT32_MAX : 0u, i > 1u ? UINT32_MAX : 0u};
+    }
+    for (uint32_t i = 0u; i < polygons; i++) {
+        const uint32_t each = (polygons + zones - 1u) / zones, zone = i / each, here = i % each + (zone == 0u && corners > 0u);
+        const uint32_t x = AT + (i * 6271u) % 0xC0000u, y = AT + (i * 7919u) % 0xC0000u;
+        for (uint32_t k = 0u; k < 3u; k++)
+            c[corners + 3u * i + k] = (struct corner){zone, here, 0u, x + (k == 1u ? side : 0u), y + (k == 2u ? side : 0u)};
+    }
+    *size = zone_bytes(c, n, zones, fi_any_id, fi_zone_name, file);
+    free(c);
+    return file;
+}
+
+/* catches: `gpstiles zones --mem` that takes more than it was given, for many polygons, long borders, many numbers or many points at once, or that says
+ * a size with which it refuses again (step 48) */
+static void test_zones_keep_to_their_memory(void)
+{
+    static const struct {
+        const char *what;
+        uint32_t zones, polygons, side, corners, points, steps;
+        unsigned least; /* it must need so many MB, or the case shows nothing */
+    } cases[] = {{"polygons", 3u, 150000u, 0x30000u, 0u, 20000u, 600u, 80u},
+                 {"borders", 1u, 1u, 0x30000u, 1100000u, 20000u, 600u, 35u},
+                 {"numbers", 4096u, 4096u, 0x30000u, 0u, 20000u, 5000u, 180u},
+                 /* Points of one place at any time, in a few pieces: each of them is soon alone, and that takes the most room. */
+                 {"points", 24u, 24u, 0x4000u, 4u, 1600000u, 65536u, 25u}};
+    char path[] = "/tmp/gpstiles_fi_zonesmem_XXXXXX", err[256] = "";
+    unsigned read_large = 0u;
+    const int fd = mkstemp(path);
+    if (fd < 0 || close(fd) != 0)
+        failf("zones_memory", 0, 0, "no file");
+    for (size_t k = 0u; k < sizeof cases / sizeof cases[0]; k++) {
+        struct tilefile tf;
+        if (fi_build_steps(path, 1700000000, 60u, 0, 1700000000, cases[k].points, cases[k].steps, 0) != 0 || tilefile_open(path, &tf) != TILEFILE_OK)
+            failf("zones_memory", k, 0, "can't build the file");
+        const struct zones_file file = {.name = "a.gpt2", .fp1 = 1u, .fp2 = 2u, .tf = &tf};
+        size_t size;
+        unsigned char *bytes = fi_many_zones(cases[k].zones, cases[k].polygons, cases[k].side, cases[k].corners, &size);
+        /* Reading alone: refused with a MiB less than it takes, and not with a MiB more. */
+        const char *read_why = "";
+        fi_reset_all();
+        fi_watch_memory();
+        zones_free(zones_read(bytes, size, UINT64_MAX, &read_why));
+        const size_t takes = size + fi_most_held(), mib = (size_t)1 << 20;
+        struct zones *enough = zones_read(bytes, size, takes + mib, &read_why);
+        if (enough == NULL)
+            failf("zones_memory", takes, (int)k, read_why);
+        zones_free(enough);
+        if (takes > 2u * mib) {
+            struct zones *little = zones_read(bytes, size, takes - mib, &read_why);
+            if (little != NULL || strcmp(read_why, "these zones need more memory: a larger --mem") != 0)
+                failf("zones_memory", takes, (int)k, "reading the zones takes more memory than --mem");
+        }
+        read_large += takes > 2u * mib;
+        unsigned least = 1u;
+        for (unsigned turn = 0u; turn < 4u; turn++) { /* 1M: too little; what it says it needs; 1M less; and twice of it */
+            const char *why = "";
+            const unsigned mem = turn == 0u ? 1u : turn == 1u ? least : turn == 2u ? least - 1u : 2u * least;
+            FILE *out = tmpfile();
+            fi_reset_all();
+            fi_set_force_single_thread(0);
+            fi_watch_memory();
+            struct zones *z = zones_read(bytes, size, UINT64_MAX, &why);
+            if (z == NULL || out == NULL)
+                failf("zones_memory", k, 0, why);
+            const int rc = zones_count(z, &file, (uint64_t)mem << 20, out, -1, NULL, err, sizeof err);
+            const size_t held = size + fi_most_held(); /* the file of the zones, too, is in memory */
+            zones_free(z);
+            fclose(out);
+            g_total_sweeps++;
+            if (held > (size_t)mem << 20 && turn != 0u)
+                failf("zones_memory", held >> 20, (int)mem, "counting takes more memory than --mem");
+            if (turn % 2u == 0u ? rc == 0 || strncmp(err, "that needs more memory: --mem ", 30u) != 0 : rc != 0)
+                failf("zones_memory", mem, (int)turn, turn % 2u == 0u ? "so little memory can't be enough" : err);
+            if (turn == 0u)
+                least = (unsigned)strtoul(err + 30, NULL, 10);
+            if (least < cases[k].least)
+                failf("zones_memory", least, (int)k, "vacuous: this case needs more");
+        }
+        free(bytes);
+        tilefile_close(&tf);
+    }
+    if (read_large < 2u)
+        failf("zones_memory", read_large, 0, "vacuous: too few zones to need memory");
+    (void)unlink(path);
+}
+
+/* catches: a table that ends too early, or that can't be read, passes for right where the part before looks the same: zones without points make long
+ * runs of zeros (step 48) */
+static void test_a_table_that_ends_is_no_right_one(void)
+{
+    char path[] = "/tmp/gpstiles_fi_zonesend_XXXXXX", err[256] = "";
+    const char *why = "";
+    const int fd = mkstemp(path);
+    struct tilefile tf;
+    if (fd < 0 || close(fd) != 0 || fi_build_seg(path, 1700000000, 60u, 0, 1700000000, 1000u) != 0 || tilefile_open(path, &tf) != TILEFILE_OK)
+        failf("zones_end", 0, 0, "can't build the file");
+    size_t size;
+    unsigned char *bytes = fi_many_zones(4000u, 1u, 0x30000u, 0u, &size);
+    const struct zones_file file = {.name = "a.gpt2", .fp1 = 1u, .fp2 = 2u, .tf = &tf};
+    struct zones *z = zones_read(bytes, size, UINT64_MAX, &why);
+    FILE *out = tmpfile();
+    fi_reset_all();
+    if (z == NULL || out == NULL || zones_count(z, &file, ZONES_OR_MORE, out, -1, NULL, err, sizeof err) != 0 || fflush(out) != 0)
+        failf("zones_end", 0, 0, why);
+    static const enum fi_action act[] = {FI_ACT_EOF, FI_ACT_EIO};
+    for (size_t a = 0u; a < 2u; a++) {
+        for (uint64_t n = 0u;; n++) {
+            fi_reset_all();
+            fi_set_force_single_thread(1);
+            if (n > 0u)
+                fi_arm(FI_PREAD, n, 0, act[a]);
+            const int rc = zones_count(z, &file, ZONES_OR_MORE, NULL, fileno(out), NULL, err, sizeof err);
+            const uint64_t inj = fi_injected(FI_PREAD);
+            fi_disarm();
+            g_total_sweeps++;
+            g_total_faults_injected += inj;
+            if ((rc == 0) != (inj == 0u))
+                failf("zones_end", n, (int)a, rc == 0 ? "a table that wasn't read passes for right" : err);
+            if (n > 0u && inj == 0u) {
+                if (n < 20u)
+                    failf("zones_end", n, 0, "vacuous: too few reads");
+                break;
+            }
+        }
+    }
+    fclose(out);
+    zones_free(z);
+    free(bytes);
+    tilefile_close(&tf);
+    (void)unlink(path);
+}
+
+/* catches: a table of zones with wrong numbers, cut short or gone after a full disk, a read error or too little memory; two files' tables of which
+ * only one is new, though nothing was wrong with the other's; an answer from such a table; a thread or a file that is left behind (step 48) */
+/* A table's first block says that it has a megabyte, under right checksums, though its numbers can't take more than 3,840 bytes: it is refused, and
+ * nobody makes room for it. */
+static void test_a_block_is_no_longer_than_its_numbers(void)
+{
+    enum { LONG = 1 << 20, ROW = 24 + 8 * (ZTABLE_EXTRA + 3) };
+    char path[] = "/tmp/gpstiles_fi_zonesblock_XXXXXX", err[256] = "";
+    const char *why = "";
+    unsigned char zone_file[1024];
+    struct zones *z = zones_read(zone_file, fi_zones(zone_file), UINT64_MAX, &why);
+    struct tilefile tf;
+    int fd = mkstemp(path);
+    FILE *made = tmpfile();
+    if (z == NULL || fd < 0 || close(fd) != 0 || made == NULL || fi_build_steps(path, 1700000000, 60u, 0, 1700000000, 3000u, 600u, 0) != 0 ||
+        tilefile_open(path, &tf) != TILEFILE_OK)
+        failf("zones_block", 0, 0, "can't build the file");
+    const struct zones_file file = {.name = "a.gpt2", .fp1 = 1u, .fp2 = 2u, .tf = &tf};
+    if (zones_count(z, &file, UINT64_C(1) << 30, made, -1, NULL, err, sizeof err) != 0 || fseek(made, 0, SEEK_END) != 0)
+        failf("zones_block", 0, 0, err);
+    zones_free(z);
+    tilefile_close(&tf);
+    size_t size = (size_t)ftell(made);
+    unsigned char *f = calloc(size + LONG, 1u);
+    if (f == NULL || pread(fileno(made), f, size, 0) != (ssize_t)size)
+        failf("zones_block", size, 0, "can't read the table");
+    fclose(made);
+    for (int is_long = 0; is_long < 2; is_long++) {
+        if (is_long) { /* what the first row says is behind all other blocks */
+            const size_t data = get32(f + 96), rows = get32(f + 120);
+            unsigned char *row = f + rows + LONG;
+            memmove(row, f + rows, size - rows);
+            memset(f + rows, 0, LONG);
+            put_le(row, rows, 8u);
+            put_le(row + 8, LONG, 4u);
+            put_le(row + 12, crc32(0u, f + rows, LONG), 4u);
+            put_le(row + ROW - 4, crc32(crc32(crc32(0u, f + 16, 16u), f + 572, 4u), row, ROW - 4u), 4u);
+            put_le(f + 48, size + LONG, 8u);
+            put_le(f + 92, crc32(0u, f + data, (uInt)(rows + LONG - data)), 4u);
+            put_le(f + 104, rows + LONG - data, 8u);
+            put_le(f + 116, crc32(0u, row, (uInt)(size - rows)), 4u);
+            put_le(f + 120, rows + LONG, 8u);
+            put_le(f + 508, crc32(0u, f, 508u), 4u);
+            size += LONG;
+        }
+        struct ztable *t = NULL;
+        struct text out = {0};
+        const struct zonal_ask ask = {.has_time = 1, .t0 = 1700000060, .t1 = 1700000239}; /* three steps of the first block */
+        fd = open(path, O_RDWR | O_TRUNC);
+        if (fd < 0 || pwrite(fd, f, size, 0) != (ssize_t)size || ztable_open(fd, size, 1, &t) != ZTABLE_OK)
+            failf("zones_block", (uint64_t)is_long, 0, "can't open the table");
+        fi_reset_all();
+        fi_watch_memory();
+        const enum zonal_status said = zonal_answer((const struct ztable *const *)&t, 1u, "data", "areas", &ask, &out);
+        g_total_sweeps++;
+        if (said != (is_long ? ZONAL_CORRUPT : ZONAL_OK) || fi_most_bytes() >= LONG)
+            failf("zones_block", fi_most_bytes(), (int)said, "a block that is longer than its numbers");
+        free(out.data);
+        ztable_close(t);
+    }
+    free(f);
+    (void)unlink(path);
+}
+
+static void sweep_zones(void)
+{
+    enum { FILES = 3 }; /* two small ones, and one for several threads */
+    static const size_t POINTS[FILES] = {5000u, 3000u, 200000u};
+    const uint64_t threads = radix_default_threads(), mem = UINT64_C(1) << 30;
+    char dir[] = "/tmp/gpstiles_fi_zones_XXXXXX", table[FILES][128], err[256] = "";
+    unsigned char zone_file[1024];
+    const size_t zone_size = fi_zones(zone_file);
+    struct tilefile tf[FILES];
+    struct zones_file file[FILES] = {{.name = "a.gpt2", .tf = &tf[0]}, {.name = "b.gpt2", .tf = &tf[1]}, {.name = "c.gpt2", .tf = &tf[2]}};
+    if (mkdtemp(dir) == NULL)
+        failf("zones_setup", 0, 0, "mkdtemp failed");
+    const int dir_fd = open(dir, O_RDONLY | O_DIRECTORY);
+    for (int i = 0; i < FILES; i++) {
+        char path[96];
+        snprintf(path, sizeof path, "%s/%s", dir, file[i].name);
+        snprintf(table[i], sizeof table[i], "%s.areas.gpzt", path);
+        if (dir_fd < 0 || fi_build_seg(path, 1700000000, 60u, 0, 1700000000, POINTS[i]) != 0 || tilefile_open(path, &tf[i]) != TILEFILE_OK ||
+            tilefile_header_fingerprint(&tf[i], &file[i].fp1, &file[i].fp2) != 0)
+            failf("zones_setup", 0, 0, "can't build the file");
+    }
+
+    /* Making tables: good ones take the place of those before, or these stay. */
+    static const struct {
+        enum fi_class cls;
+        enum fi_action act;
+        int sticky;
+        enum { NO, YES, PERHAPS } copes; /* perhaps: a thread can do without its counters */
+        int threads;                     /* the large file */
+        const char *reason;
+    } mode[] = {
+        {FI_ALLOC, FI_ACT_ENOMEM, 0, NO, 0, "out of memory"},
+        {FI_ALLOC, FI_ACT_ENOMEM, 1, NO, 0, "out of memory"},
+        {FI_ALLOC, FI_ACT_ENOMEM, 0, PERHAPS, 1, "out of memory"},
+        {FI_PREAD, FI_ACT_EIO, 0, NO, 0, "read"},
+        {FI_PREAD, FI_ACT_EIO, 0, NO, 1, "read"},
+        {FI_PREAD, FI_ACT_SHORT, 0, YES, 0, NULL},
+        {FI_PREAD, FI_ACT_EINTR, 0, YES, 0, NULL},
+        {FI_WRITE, FI_ACT_ENOSPC, 0, NO, 0, "No space left on device"},
+        {FI_WRITE, FI_ACT_EIO, 0, NO, 0, "Input/output error"},
+        {FI_WRITE, FI_ACT_SHORT, 0, NO, 0, "No space left on device"},
+        {FI_WRITE, FI_ACT_ONCE, 0, NO, 0, "No space left on device"},
+        {FI_FSYNC_FILE, FI_ACT_ENOSPC, 0, NO, 0, "No space left on device"},
+        {FI_RENAME, FI_ACT_EIO, 0, NO, 0, "Input/output error"},
+        {FI_RENAME, FI_ACT_EIO, 1, NO, 0, "Input/output error"},
+        {FI_LINK, FI_ACT_EIO, 0, YES, 0, NULL},
+        {FI_LINK, FI_ACT_EIO, 1, YES, 0, NULL},
+        {FI_FSYNC_DIR, FI_ACT_EIO, 0, YES, 0, NULL},
+        {FI_THREAD, FI_ACT_EIO, 1, YES, 1, NULL},
+    };
+    static const unsigned char old[] = "the table before";
+    size_t right_size[FILES] = {0u};
+    unsigned char *right[FILES] = {NULL};
+    for (size_t m = 0u; m < sizeof mode / sizeof mode[0]; m++) {
+        const int first = mode[m].threads ? 2 : 0, end = mode[m].threads ? FILES : 2;
+        for (uint64_t n = 0u;; n++) { /* 0: nothing fails */
+            const char *why = "";
+            for (int t = first; t < end; t++)
+                fi_write_file_bytes(table[t], old, sizeof old);
+            const int open_fds = fi_open_fds();
+            struct zones_result sum = {0};
+            struct text made = {0};
+            fi_reset_all();
+            fi_set_force_single_thread(!mode[m].threads);
+            if (n > 0u)
+                fi_arm(mode[m].cls, n, mode[m].sticky, mode[m].act);
+            struct zones *z = zones_read(zone_file, zone_size, UINT64_MAX, &why);
+            int rc = -1;
+            if (z != NULL) {
+                why = err;
+                rc = zones_make(z, "areas", dir_fd, file + first, (size_t)(end - first), mem, &made, &sum, err, sizeof err) ==
+                             (size_t)(end - first) && zones_place(dir_fd, &made, err, sizeof err) == 0 ? 0 : -1;
+                zones_end(dir_fd, &made, rc == 0);
+            }
+            const uint64_t inj = fi_injected(mode[m].cls);
+            fi_disarm();
+            zones_free(z);
+            g_total_sweeps++;
+            g_total_faults_injected += inj;
+            fi_assert_no_tmp(dir, "zones_make", n);
+            if (fi_open_fds() != open_fds || made.data != NULL)
+                failf("zones_make", n, (int)m, "a file stays open, or a list is left behind");
+            int stayed = 0;
+            for (int t = first; t < end; t++) {
+                size_t size = 0u;
+                unsigned char *now = fi_read_file_bytes(table[t], &size);
+                if (right[t] == NULL) {
+                    right[t] = now;
+                    right_size[t] = size;
+                    if (rc != 0 || now == NULL || size < 2000u)
+                        failf("zones_make", 0, 0, err);
+                    continue;
+                }
+                const int is_old = now != NULL && size == sizeof old && memcmp(now, old, size) == 0;
+                if (!is_old && (now == NULL || size != right_size[t] || memcmp(now, right[t], size) != 0))
+                    failf("zones_make", n, (int)m, "a wrong table, or none");
+                stayed += is_old;
+                free(now);
+            }
+            if (rc == 0 ? stayed != 0 : stayed != end - first) /* also when only the second one can't get its name */
+                failf("zones_make", n, (int)m, rc == 0 ? "an old table" : "the tables before are gone");
+            if (rc == 0 ? inj > 0u && mode[m].copes == NO : inj == 0u || mode[m].copes == YES)
+                failf("zones_make", n, (int)m, rc == 0 ? "a failure that nobody was told" : why);
+            if (rc != 0 && strstr(why, mode[m].reason) == NULL && (mode[m].act != FI_ACT_ENOMEM || strstr(why, strerror(ENOMEM)) == NULL))
+                failf("zones_make", n, (int)m, why);
+            if (n > 0u && inj == 0u) {
+                if (n == 1u && (mode[m].cls != FI_THREAD || threads > 1u))
+                    failf("zones_make", m, 0, "vacuous: that never happens");
+                break;
+            }
+        }
+    }
+
+    /* Reading it: comparing it with the points, and answers. */
+    static const struct {
+        enum fi_class cls;
+        enum fi_action act;
+        int http;                 /* if it can't be opened */
+        enum zonal_status status; /* of an answer; ZONAL_OK: the reader copes */
+        const char *reason;       /* when comparing */
+    } way[] = {{FI_ALLOC, FI_ACT_ENOMEM, 500, ZONAL_NO_MEMORY, "out of memory"},
+               {FI_PREAD, FI_ACT_EIO, 500, ZONAL_IO_ERROR, "read"},
+               {FI_PREAD, FI_ACT_EOF, 500, ZONAL_CORRUPT, "the "}, /* data is damaged, or table isn't what ... */
+               {FI_PREAD, FI_ACT_SHORT, 0, ZONAL_OK, NULL},
+               {FI_PREAD, FI_ACT_EINTR, 0, ZONAL_OK, NULL},
+               {FI_STAT, FI_ACT_ESTALE, 500, ZONAL_OK, NULL}};
+    const struct zonal_ask ask[] = {{0}, {.every = 3600u}, {.has_time = 1, .t0 = 1700000100, .t1 = 1700020000, .zone = "corner", .csv = 1}};
+    enum { ASKS = sizeof ask / sizeof ask[0] };
+    struct text want[ASKS + 1] = {{0}};
+    fi_write_file_bytes(table[0], right[0], right_size[0]);
+    for (size_t w = 0u; w < sizeof way / sizeof way[0]; w++) {
+        for (int again = 0; again < 2; again++) { /* 0: answers, 1: counts the points and compares */
+            for (uint64_t n = 0u;; n++) {
+                const int open_fds = fi_open_fds();
+                const char *why = "";
+                struct zones *z = again ? zones_read(zone_file, zone_size, UINT64_MAX, &why) : NULL;
+                const int fd = again ? open(table[0], O_RDONLY) : -1;
+                int http = 0, bad = 0, stopped = 0;
+                fi_reset_all();
+                fi_set_force_single_thread(1);
+                if (n > 0u)
+                    fi_arm(way[w].cls, n, 0, way[w].act);
+                if (again && zones_count(z, &file[0], mem, NULL, fd, NULL, err, sizeof err) != 0) {
+                    stopped = 1;
+                    bad = way[w].reason == NULL || strstr(err, way[w].reason) == NULL;
+                }
+                struct zones_set *s = again ? NULL : zones_open_set(dir_fd, "areas", 1, &file[0], 1u, &http, err, sizeof err);
+                if (!again && s == NULL) {
+                    stopped = 1;
+                    bad = http != way[w].http;
+                }
+                for (size_t q = 0u; s != NULL && !stopped && q < ASKS + 1u; q++) { /* the last question is for the zones themselves */
+                    const struct ztable *const *t = (const struct ztable *const *)s->table;
+                    struct text got = {0};
+                    const enum zonal_status st = q == ASKS ? ztable_zones(t[0], &got) : zonal_answer(t, 1u, "data", "areas", &ask[q], &got);
+                    if (n == 0u && w == 0u && st == ZONAL_OK && got.length > 0u) {
+                        want[q] = got;
+                        continue;
+                    }
+                    stopped = st != ZONAL_OK;
+                    bad = stopped ? st != way[w].status : got.length != want[q].length || memcmp(got.data, want[q].data, got.length) != 0;
+                    free(got.data);
+                    if (stopped && !bad) { /* the next one gets its answer */
+                        fi_disarm();
+                        got = (struct text){0};
+                        bad = (q == ASKS ? ztable_zones(t[0], &got) : zonal_answer(t, 1u, "data", "areas", &ask[q], &got)) != ZONAL_OK ||
+                              got.length != want[q].length || memcmp(got.data, want[q].data, got.length) != 0;
+                        free(got.data);
+                    }
+                }
+                const uint64_t inj = fi_injected(way[w].cls);
+                fi_disarm();
+                zones_close_set(s);
+                zones_free(z);
+                if (fd >= 0)
+                    close(fd);
+                g_total_sweeps++;
+                g_total_faults_injected += inj;
+                if (bad || (n == 0u && stopped) || (stopped ? inj == 0u || way[w].http == 0 : inj > 0u && way[w].http != 0))
+                    failf(again ? "zones_compare" : "zonal", n, (int)w, stopped ? err : "a failure that nobody was told, or a wrong answer");
+                if (fi_open_fds() != open_fds)
+                    failf("zonal", n, (int)w, "a file stays open");
+                if (n > 0u && inj == 0u)
+                    break;
+            }
+        }
+    }
+    if (want[ASKS].length != zone_size || memcmp(want[ASKS].data, zone_file, zone_size) != 0)
+        failf("zonal", 0, 0, "the zones in the table aren't those that went in");
+    for (size_t q = 0u; q < ASKS + 1u; q++)
+        free(want[q].data);
+    for (int i = 0; i < FILES; i++) {
+        free(right[i]);
+        tilefile_close(&tf[i]);
+    }
+    close(dir_fd);
+    fi_rm_tree_shallow(dir);
+}
+
+/* catches: a page that is sent cut, or not at all but as if it were, when there was no memory to unpack it; and a program in which the page
+ * doesn't lie in front of its scripts, so that a look at "/" takes ten times as long */
+static void sweep_page(void)
+{
+    const size_t page = www_files[0].at + www_files[0].size;
+    fi_reset_all();
+    char *whole = unpack(www_packed, www_packed_size, www_size);
+    if (whole == NULL || strlen(whole) != www_size || strcmp(www_files[0].path, "/") != 0 || www_files[0].at != www_help_size)
+        failf("page", 0, 0, "the page isn't there, or isn't the first file");
+    for (uint64_t n = 1u; n <= 3u; n++) {
+        fi_reset_all();
+        fi_arm(FI_ALLOC, n, 0, FI_ACT_ENOMEM);
+        char *text = unpack(www_packed, www_packed_size, page);
+        const uint64_t hit = fi_injected(FI_ALLOC);
+        fi_disarm();
+        g_total_sweeps++;
+        g_total_faults_injected += hit;
+        if (hit != (n <= 2u ? 1u : 0u) || (text == NULL) != (hit != 0u))
+            failf("page", n, 0, "without memory there is a page, or with memory none");
+        if (text != NULL && (strlen(text) != page || memcmp(text, whole, page) != 0))
+            failf("page", n, 0, "the page alone isn't what the whole text begins with");
+        free(text);
+    }
+    free(whole);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--leak-canary") == 0) {
@@ -3057,6 +3659,13 @@ int main(int argc, char **argv)
     /* 12. Step 43: the library */
     sweep_library();
     sweep_order_many();
+
+    /* 13. Step 48: tables of zones */
+    test_zones_keep_to_their_memory();
+    test_a_table_that_ends_is_no_right_one();
+    sweep_zones();
+    sweep_page();
+    test_a_block_is_no_longer_than_its_numbers();
 
     free(v2_by_time);
     free(sm_by_time);

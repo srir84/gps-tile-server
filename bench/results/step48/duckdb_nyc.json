@@ -1,0 +1,28 @@
+{
+ "zones": 260,
+ "polygons": 354,
+ "corners": 97811,
+ "zv": "6ecac1a27a356102e37d0dc53e498e31",
+ "points": 668475278,
+ "in_a_zone": 663751912,
+ "steps": 41232,
+ "table_bytes": 10943481,
+ "computer": "arm64, 16 processors, Darwin 27.2.0",
+ "table_sha256": "8028dafbbf3e21b294e0b852d5701dd42233ea76dcdc033071b1c7bd77c26f07",
+ "program": "DuckDB 2.0.1, spatial 37bff11aea",
+ "load_s": 13.3,
+ "join_s": [
+  301.21,
+  300.85
+ ],
+ "numbers_compared": 10815360,
+ "different": 0,
+ "counted_twice": 159,
+ "from_its_own_table": {
+  "p50_ms": 10.249,
+  "p95_ms": 22.231,
+  "max_ms": 26.559,
+  "questions": 100
+ },
+ "query": "SELECT zone, step, count(*) AS n FROM points LEFT JOIN shapes ON ST_Covers(shape, ST_Point(x, y)) GROUP BY ALL"
+}

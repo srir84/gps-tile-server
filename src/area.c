@@ -1794,8 +1794,8 @@ static uint64_t poly_mag(int64_t d)
     return (uint64_t)(d < 0 ? -d : d); /* only differences of uint32_t: |d| <= 2^32 - 1 */
 }
 
-/* Exact sign of (b.x - a.x)*(p.y - a.y) - (b.y - a.y)*(p.x - a.x) in C11 without float or __int128. */
-static NOINLINE int poly_orient(struct area_xy a, struct area_xy b, struct area_xy p)
+/* In C11 without float or __int128. */
+NOINLINE int area_orient(struct area_xy a, struct area_xy b, struct area_xy p)
 {
     int64_t dx = (int64_t)b.x - (int64_t)a.x;
     int64_t dy = (int64_t)b.y - (int64_t)a.y;
@@ -1834,10 +1834,10 @@ static int poly_segs_intersect(struct area_xy a, struct area_xy b, struct area_x
     uint32_t cd_y0 = c.y < d.y ? c.y : d.y, cd_y1 = c.y < d.y ? d.y : c.y;
     if (ab_y1 < cd_y0 || cd_y1 < ab_y0)
         return 0;
-    int o1 = poly_orient(a, b, c);
-    int o2 = poly_orient(a, b, d);
-    int o3 = poly_orient(c, d, a);
-    int o4 = poly_orient(c, d, b);
+    int o1 = area_orient(a, b, c);
+    int o2 = area_orient(a, b, d);
+    int o3 = area_orient(c, d, a);
+    int o4 = area_orient(c, d, b);
     if (o1 == 0 && poly_on_seg_box(a, b, c))
         return 1;
     if (o2 == 0 && poly_on_seg_box(a, b, d))
@@ -1970,7 +1970,7 @@ enum area_status area_make_poly(const double *lonlat, uint32_t n, struct area_po
         struct area_xy prev = poly.v[i == 0u ? n - 1u : i - 1u];
         struct area_xy curr = poly.v[i];
         struct area_xy next = poly.v[i + 1u == n ? 0u : i + 1u];
-        if (poly_orient(prev, curr, next) == 0)
+        if (area_orient(prev, curr, next) == 0)
             return bad_poly(why_out, "three corners in a row are on one line");
     }
     for (uint32_t i = 0u; i < n; i++) {
@@ -2023,7 +2023,7 @@ static NOINLINE int poly_covers_budget(const struct area_polygon *poly, struct a
                 return 1;
             continue;
         }
-        int o = poly_orient(a, b, p);
+        int o = area_orient(a, b, p);
         if (o == 0) {
             if (p.x >= ex0)
                 return 1;
@@ -2056,7 +2056,7 @@ static NOINLINE int poly_classify_cell(const struct area_polygon *poly, uint32_t
             continue;
         int mn = 1, mx = -1;
         for (unsigned k = 0u; k < 4u; k++) {
-            int s = poly_orient(a, b, cs[k]);
+            int s = area_orient(a, b, cs[k]);
             if (s < mn)
                 mn = s;
             if (s > mx)

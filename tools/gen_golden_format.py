@@ -166,7 +166,9 @@ class Pieces:
 
     def __init__(self, side: bytes) -> None:
         self.start = bytearray(side[:64])
-        self.mani, root, self.hist, _ = (bytearray(side[off : off + size]) for off, size in (struct.unpack_from("<QQ", side, 72 + 24 * i) for i in range(4)))
+        places = (struct.unpack_from("<QQ", side, 72 + 24 * i) for i in range(struct.unpack_from("<I", side, 56)[0]))
+        self.mani, root, self.hist, *zones, _ = (bytearray(side[off : off + size]) for off, size in places)
+        self.zones = zones[0] if zones else None
         self.first, self.files, self.cut = root[:8], [], lambda root: root
         n = struct.unpack_from("<I", root)[0]
         at = 8 + 64 * n
@@ -190,16 +192,18 @@ class Pieces:
             records = (struct.pack("<IQ", crc32(bytes(page)), start) for t in tables for page, start in zip(t.pages, t.starts))
             return bytes(self.cut(bytes(self.first) + b"".join(places) + b"".join(f.heads for f in self.files) + b"".join(records)))
 
-        begin, pages = 512 + len(self.mani) + len(root()) + len(self.hist), b""
+        zones = [] if self.zones is None else [(b"ZSET", self.zones)]
+        begin, pages = 512 + len(self.mani) + len(root()) + len(self.hist) + sum(len(z) for _, z in zones), b""
         for t in sorted((t for t in tables if t.pages and not t.like), key=lambda t: t.off):
             t.off = begin + len(pages)
             pages += b"".join(t.pages)
         out, at = self.start.ljust(512, b"\0"), 512
-        for i, (name, part) in enumerate(zip((b"MANI", b"ROOT", b"HIST", b"PAGE"), (self.mani, root(), self.hist, pages))):
+        for i, (name, part) in enumerate([(b"MANI", self.mani), (b"ROOT", root()), (b"HIST", self.hist), *zones, (b"PAGE", pages)]):
             struct.pack_into("<4sIQQ", out, 64 + 24 * i, name, 0, at, len(part))
             out += part
             at += len(part)
         struct.pack_into("<Q", out, 48, len(out))
+        struct.pack_into("<I", out, 56, 4 + len(zones))
         return repair_sidecar_sections(out)
 
 
@@ -211,7 +215,7 @@ def repair_sidecar(buf: bytearray) -> bytes:
 
 
 def repair_sidecar_sections(buf: bytearray) -> bytes:
-    for i in range(4):
+    for i in range(min(struct.unpack_from("<I", buf, 56)[0], 5)):
         off, size = struct.unpack_from("<QQ", buf, 64 + 24 * i + 8)
         struct.pack_into("<I", buf, 64 + 24 * i + 4, crc32(bytes(buf[off : off + size])))
     struct.pack_into("<I", buf, 508, crc32(bytes(buf[:508])))
@@ -228,6 +232,74 @@ def encode_leb128(v: int) -> bytes:
         else:
             out.append(b)
             return bytes(out)
+
+
+def names_of(*texts) -> bytes:
+    """The names in a .gpzone: an id and a name for each zone."""
+    return b"".join(encode_leb128(len(t)) + t for t in (t if isinstance(t, bytes) else t.encode() for t in texts))
+
+
+def shapes_of(*zones):
+    """The shapes in a .gpzone, and how many polygons, rings and corners they have. zones[zone][polygon][ring] is a list of corners."""
+    out, last, counts = b"", (0, 0), [0, 0, 0]
+    for polygons in zones:
+        out += encode_leb128(len(polygons))
+        counts[0] += len(polygons)
+        for rings in polygons:
+            out += encode_leb128(len(rings))
+            counts[1] += len(rings)
+            for ring in rings:
+                out += encode_leb128(len(ring))
+                counts[2] += len(ring)
+                for corner in ring:
+                    for v, before in zip(corner, last):
+                        out += encode_leb128(2 * (v - before) if v >= before else 2 * (before - v) - 1)
+                    last = corner
+    return out, counts
+
+
+def seal_zones(head: bytes) -> bytes:
+    return head[:60] + struct.pack("<I", crc32(head[:60]))
+
+
+def zones_file(names: bytes, shapes, zones: int, change=lambda head: None) -> bytes:
+    """A .gpzone. `change` gets the header as a list: version, zones, polygons, rings, corners, two sizes, two checksums."""
+    coded, counts = shapes
+    head = [1, zones, *counts, len(names), len(coded), crc32(names), crc32(coded)]
+    change(head)
+    return seal_zones(b"GPSZONE1" + struct.pack("<9I", *head) + bytes(20)) + names + coded
+
+
+class ZoneTable:
+    """A .gpzt taken apart: head, zone, blocks, rows ([place, size, checksum, a total for each column.., number]). bytes() puts it together with the places,
+    sizes and checksums that belong to what is in it. `late(rows)` can change the rows after that, but before they get their own checksums."""
+
+    def __init__(self, data: bytes) -> None:
+        self.head, zones, self.late = bytearray(data[:512]), struct.unpack_from("<I", data, 180)[0], lambda rows: None
+        _, zone_size, data_at, _, rows_at, _ = struct.unpack_from("<QQ8xQQ8xQQ", data, 72)
+        self.zone, size = data[512 : 512 + zone_size], 24 + 8 * (zones + 3)
+        self.rows = [list(struct.unpack_from(f"<QII{zones + 3}QI", data, at)) for at in range(rows_at, len(data), size)]
+        self.blocks = [data[at : at + n] for at, n, *_ in self.rows[:-1]]
+
+    def __bytes__(self) -> bytes:
+        at, coded = 512 + len(self.zone), b""
+        for row, block in zip(self.rows, [*self.blocks, b""]):
+            row[:3] = at, len(block), crc32(block)
+            at += len(block)
+        self.late(self.rows)
+        for row in self.rows:
+            one = struct.pack(f"<QII{len(row) - 4}QI", *row)
+            coded += one + struct.pack("<I", crc32(bytes(self.head[16:32]) + self.zone[60:64] + one))
+        at = 512
+        for i, part in enumerate((self.zone, b"".join(self.blocks), coded)):
+            struct.pack_into("<IQQ", self.head, 68 + 24 * i, crc32(part), at, len(part))
+            at += len(part)
+        struct.pack_into("<Q", self.head, 48, at)
+        return seal_table(bytes(self.head) + self.zone + b"".join(self.blocks) + coded)
+
+
+def seal_table(data: bytes) -> bytes:
+    return data[:508] + struct.pack("<I", crc32(data[:508])) + data[512:]
 
 
 def rewrite_pyramid_blob(raw: bytes, target_z: int, new_blob: bytes) -> bytes:
@@ -1156,10 +1228,10 @@ def main() -> int:
         # ---- 8. Sidecars .gpri (step 45) ----
         # reader: what the browser reader does with a wrong one. "open": it refuses it. "use": it opens it, and refuses what it
         # reads from the wrong page. "trusts": it can't see it from the pages that a question needs, and answers all the same.
-        # "repeats": it can't see it, either, and a histogram of all points is wrong then (docs/FORMAT.md 7.5).
+        # "repeats": it can't see it, either, and a histogram of all points is wrong then (docs/FORMAT.md 7.6).
         def sidecar_of(path: pathlib.Path, *entries: int, histograms=lambda h: h) -> bytes:
             plain = make_site.sidecar
-            make_site.sidecar = lambda parts, fp, count, size, manifest, hist: plain(parts, fp, count, size, manifest, histograms(hist), entries)
+            make_site.sidecar = lambda parts, fp, count, size, manifest, hist, zones: plain(parts, fp, count, size, manifest, histograms(hist), entries, zones)
             try:  # small pages: small vectors with many of them
                 return make_site.Dataset(str(BIN), path).sidecar
             finally:
@@ -1170,7 +1242,7 @@ def main() -> int:
         def add_sidecar(name: str, path: pathlib.Path, *entries: int, **extra) -> bytes:
             side = sidecar_of(path, *entries)
             if "parent" in extra:
-                parents[side] = {k: extra[k] for k in ("parent", "names") if k in extra}
+                parents[side] = {k: extra[k] for k in ("parent", "names", "tables") if k in extra}
             add(name, f"{name}.gpri", "sidecar", "ok", side, format="sidecar", **extra)
             return side
 
@@ -1236,7 +1308,7 @@ def main() -> int:
         bad_sidecar("n05_kind", "kind", "open", timed, (12, b"GPRJ"))
         bad_sidecar("n06_reserved", "reserved", "open", timed, (400, b"\1"))
         bad_sidecar("n07_reserved_count", "reserved", "open", timed, (60, b"\1"))
-        bad_sidecar("n08_five_sections", "sections", "open", timed, (56, struct.pack("<I", 5)))
+        bad_sidecar("n08_six_sections", "sections", "open", timed, (56, struct.pack("<I", 6)))
         bad_sidecar("n09_cut_off", "size", "use", timed, repair=None, cut=1)
         bad_sidecar("n10_section_name", "isn't where", "open", timed, (64 + 24, b"ROOF"))
         bad_sidecar("n11_section_gap", "isn't where", "open", timed, (64 + 48 + 8, struct.pack("<Q", hist + 1)))
@@ -1449,24 +1521,394 @@ def main() -> int:
         third = struct.unpack_from("<Q", dense, tiles[0][2] + 2 * 32 + 8)[0]  # where the pixels of zoom 2 begin; behind them come those of zoom 1
         wrong_sidecar("n85_blobs_overlap", "aren't the file's", "use", dense, lambda p, d, tiles, _: put(tiles.pages[0], "<Q", 2 * 32 + 8, third + 1))
 
+        # ---- 9. Zones .gpzone and their tables .gpzt (step 48) ----
+        # What the program has to do with a file is in its name. zones_ok, zones_bad: it reads them or not. table_of_X: the table of X.gpt2.
+        # table_open: it doesn't open it for its data. table_use: it doesn't answer from it. table_shapes: it doesn't give the zones in it.
+        # table_verify: only counting the points again finds it.
+        a, m = 2**31, 2**32 - 1
+        spots = [(a + dx, a + dy) for dx in (-9, -4, 0, 1, 4, 9) for dy in (-9, -4, 0, 1, 4, 9)] + [(0, 0), (m, 0), (0, m), (m, m), (a, 0), (5, 5)]
+        raw = [(sum((x >> i & 1) << 2 * i | (y >> i & 1) << 2 * i + 1 for i in range(32)), 1_700_000_000 + 60 * (60 + (37 * i) % 141) + i % 60)
+               for i, (x, y) in enumerate(spots * 3)]
+        records = b"".join(struct.pack("<Qq", *r) for r in raw)
+        pts = tmp / "zone_points.pts"
+        head = struct.pack("<8sIIQ", b"GPSTPTT\0", 1, 16, len(raw))
+        pts.write_bytes(head + struct.pack("<I8x", crc32(head)) + records)
+        subprocess.run([str(BIN), "build", "--grid", "1700000000:60", "-o", str(tmp / "points.gpt2"), str(pts)], check=True, stdout=subprocess.DEVNULL)
+        add("gpt2_zone_points", "gpt2_zone_points.gpt2", "gpt2", "ok", (tmp / "points.gpt2").read_bytes(), format="gpt2", count=len(raw), pidx_count=0)
+
+        def square(x0, y0, x1, y1):
+            return [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+
+        town = [  # around the points: two squares with one edge in common, one of them with a hole; a second part and an area over both; nothing
+            [[square(a - 9, a - 9, a, a + 4)]],
+            [[square(a, a - 9, a + 9, a + 9), square(a + 1, a - 4, a + 4, a + 1)]],
+            [[[(a - 4, a), (a + 4, a - 4), (a + 9, a + 9)]], [square(0, 0, 5, 5)], [[(m, 0), (m, m), (a, a - 9)]]],
+            [[square(0, 0, m, m)]],
+            [],
+            [[[(100, 200), (200, 200), (200, 139)]]],
+        ]
+        labels = ["west", 'Old "Town" \\ Harbor', "east", "Zürich, 東京 \U0001f695", "3", "", "world", "", "no polygons", "", "no points", "nothing, at all"]
+        dots = 0
+        while (512 + len(zones_file(names_of(*labels), shapes_of(*town), 6))) % 256 != 2:
+            labels[5 + 2 * (dots % 3)] += "."  # so that a table's rows begin with the byte that its last block ends with (see below)
+            dots += 1
+        good = zones_file(names_of(*labels), shapes_of(*town), 6)
+        add("zones_ok_town", "zones_ok_town.gpzone", "zones", "ok", good, format="zones", count=6, polygons=7, rings=8, corners=29, zone_ids=labels[::2],
+            zone_names=labels[1::2])
+        longest = "\u6771" * 21 + "x", "\U0001f695" * 50  # 64 and 200 bytes
+        add("zones_ok_longest_names", "zones_ok_longest_names.gpzone", "zones", "ok", zones_file(names_of(*longest), shapes_of([]), 1), format="zones", count=1,
+            polygons=0, rings=0, corners=0, zone_ids=[longest[0]], zone_names=[longest[1]])
+        most = zones_file(names_of(*("a", "") * 4096), shapes_of(*[[]] * 4096), 4096)
+        add("zones_ok_most", "zones_ok_most.gpzone", "zones", "ok", most, format="zones", count=4096)
+
+        def bad_zones(vector: str, match: str, data: bytes) -> None:
+            add(f"zones_bad_{vector}", f"zones_bad_{vector}.gpzone", "zones", "err", data, error_match=match)
+
+        def changed(field: int, value: int) -> bytes:
+            return zones_file(names_of(*labels), shapes_of(*town), 6, lambda head: head.__setitem__(field, value if value >= 0 else head[field] ^ 1))
+
+        bad_zones("short", "shorter than 64", good[:63])
+        bad_zones("magic", "magic", seal_zones(b"GPSZONE2" + good[8:]) + good[64:])
+        bad_zones("header_crc", "header CRC-32", good[:60] + bytes([good[60] ^ 1]) + good[61:])
+        bad_zones("version", "version 2", changed(0, 2))
+        bad_zones("reserved", "reserved", seal_zones(good[:44] + b"\1" + good[45:]) + good[64:])
+        bad_zones("reserved_last", "reserved", seal_zones(good[:59] + b"\1" + good[60:]) + good[64:])
+        bad_zones("none", "0 zones", zones_file(b"", (b"", (0, 0, 0)), 0))
+        bad_zones("one_too_many", "4097 zones", zones_file(names_of(*("a", "") * 4097), shapes_of(*[[]] * 4097), 4097))
+        bad_zones("longer", "size mismatch", good + b"\0")
+        bad_zones("cut", "size mismatch", good[:-1])
+        both = lambda head: (head.__setitem__(5, head[5] + 2**31), head.__setitem__(6, head[6] + 2**31))
+        bad_zones("sizes_around_32_bits", "size mismatch", zones_file(names_of(*labels), shapes_of(*town), 6, both))
+        bad_zones("names_crc", "names CRC-32", changed(7, -1))
+        bad_zones("shapes_crc", "shapes CRC-32", changed(8, -1))
+
+        def with_names(names: bytes) -> bytes:
+            return zones_file(names, shapes_of([]), 1)
+
+        bad_zones("id_empty", "id has 0 bytes", with_names(names_of("", "name")))
+        bad_zones("id_too_long", "id has 65 bytes", with_names(names_of("i" * 65, "name")))
+        bad_zones("name_too_long", "name has 201 bytes", with_names(names_of("id", "n" * 201)))
+        bad_zones("name_goes_on", "end within name", with_names(b"\2id\xc8\1name"))
+        bad_zones("names_end_early", "end within a number", with_names(names_of("id")))
+        bad_zones("names_go_on", "go on after", with_names(names_of("id", "name") + b"\0"))
+        bad_zones("names_size_not_canonical", "canonical", with_names(b"\2id\x84\0name"))
+        for vector, text in (("overlong_2", b"\xc0\xaf"), ("overlong_2_last", b"\xc1\xbf"), ("overlong_3", b"\xe0\x9f\xbf"), ("overlong_4", b"\xf0\x8f\xbf\xbf"),
+                             ("surrogate", b"\xed\xa0\x80"), ("beyond", b"\xf4\x90\x80\x80"), ("five", b"\xf8\x88\x80\x80\x80"), ("stray", b"a\x80"),
+                             ("cut", b"\xe6\x9d"), ("no_continuation", b"\xc3a"), ("second_continuation", b"\xe6\x9da")):
+            bad_zones(f"utf8_{vector}", "name isn't UTF-8", with_names(names_of("id", text)))
+        bad_zones("utf8_in_id", "id isn't UTF-8", with_names(names_of(b"\xff", "name")))
+        for vector, text in (("0", "\0"), ("1f", "a\x1f"), ("7f", "\x7f"), ("80", "\x80"), ("9f", "\x9f")):
+            bad_zones(f"control_{vector}", "control character", with_names(names_of("id", text)))
+
+        def with_shapes(coded: bytes, *counts: int) -> bytes:
+            return zones_file(names_of("id", ""), (coded, counts), 1)
+
+        ring = [(5, 5), (9, 5), (9, 9)]
+        coded = shapes_of([[ring]])[0]  # 1 polygon, 1 ring, 3 corners, 10 10  8 0  0 8
+        bad_zones("two_corners", "a ring with 2", with_shapes(*(lambda c, n: (c, *n))(*shapes_of([[ring[:2]]]))))
+        bad_zones("west_of_the_world", "outside the world", with_shapes(b"\1\1\3\1" + coded[4:], 1, 1, 3))
+        bad_zones("north_of_the_world", "outside the world", with_shapes(b"\1\1\3\x0a\1" + coded[5:], 1, 1, 3))
+        bad_zones("east_of_the_world", "outside the world", with_shapes(b"\1\1\3" + encode_leb128(2**33) + coded[4:], 1, 1, 3))
+        bad_zones("south_of_the_world", "outside the world", with_shapes(b"\1\1\3\x0a" + encode_leb128(2**33) + coded[5:], 1, 1, 3))
+        bad_zones("a_step_around_64_bits", "outside the world", with_shapes(coded[:-1] + encode_leb128(2**64 - 2), 1, 1, 3))
+        bad_zones("a_number_of_65_bits", "canonical", with_shapes(coded[:-1] + b"\x88" + b"\x80" * 8 + b"\2", 1, 1, 3))
+        bad_zones("a_number_not_canonical", "canonical", with_shapes(coded[:-1] + b"\x88\0", 1, 1, 3))
+        bad_zones("shapes_end_early", "end within a number", with_shapes(coded[:-1], 1, 1, 3))
+        bad_zones("shapes_go_on", "go on after", with_shapes(coded + b"\0", 1, 1, 3))
+        for i, what in enumerate(("polygon", "ring", "corner")):
+            counts = [1, 1, 3]
+            counts[i] += 1
+            bad_zones(f"one_{what}_missing", "not what the header says", with_shapes(coded, *counts))
+            counts[i] -= 2
+            bad_zones(f"one_{what}_more", "not what the header says", with_shapes(coded, *counts))
+            counts[i] = m
+            bad_zones(f"billions_of_{what}s", "not what the header says", with_shapes(coded, *counts))
+            claims = [1, 1, 3]
+            claims[i] = m
+            bad_zones(f"claims_billions_of_{what}s", "end within a number", with_shapes(b"".join(encode_leb128(n) for n in claims) + coded[3:], 1, 1, 3))
+
+        zone_dir = tmp / "zones"
+        zone_dir.mkdir()
+        (zone_dir / "town.gpzone").write_bytes(good)
+
+        def table_of(name: str) -> bytes:
+            (zone_dir / f"{name}.gpt2").write_bytes((OUT / f"{name}.gpt2").read_bytes())
+            subprocess.run([str(BIN), "zones", f"{name}.gpt2", "town.gpzone"], check=True, stdout=subprocess.DEVNULL, cwd=zone_dir)
+            return (zone_dir / f"{name}.gpt2.town.gpzt").read_bytes()
+
+        for name, count, blocks, step, first, last in (("gpt2_zone_points", 126, 4, 60, 60, 200), ("gpt2_untimed_65pts", 65, 0, 0, 0, 0),
+                                                       ("gpt2_empty", 0, 0, 0, 0, 0), ("gpt2_timed_wm", 10, 1, 60, 0, 8),
+                                                       ("gpt2_local_base_ok", 10, 1, 60, 1001, 1007), ("gpt2_by_time_segment_ok", 4206, 1, 60, 1000, 1009),
+                                                       ("gpt2_pyr_131072", 131072, 0, 0, 0, 0)):
+            made = table_of(name)
+            add(f"table_of_{name}", f"table_of_{name}.gpzt", "zone_table", "ok", made, format="zone_table", count=count, zones=6, blocks=blocks,
+                step=step, first=first, last=last, answer_crc32=crc32(format_ref.zonal_text(format_ref.decode_zone_table(made), "d", "s").encode()),
+                parent=f"{name}.gpt2")
+        timed, untimed = ((OUT / f"table_of_{name}.gpzt").read_bytes() for name in ("gpt2_zone_points", "gpt2_untimed_65pts"))
+
+        def bad_table(vector: str, match: str, data: bytes, parent: str = "gpt2_zone_points") -> None:
+            add(f"table_{vector}", f"table_{vector}.gpzt", "zone_table", "err", bytes(data), error_match=match, parent=f"{parent}.gpt" + "2" * (parent != "gpt_v1_4pts"))
+
+        def in_head(at: int, new: bytes, data: bytes = timed) -> bytes:
+            return seal_table(data[:at] + new + data[at + len(new) :])
+
+        bad_table("open_short", "shorter than 512", timed[:511])
+        bad_table("open_only_its_header", "size mismatch", timed[:512])
+        bad_table("open_magic", "magic", in_head(7, b"2"))
+        bad_table("open_header_crc", "header CRC-32", timed[:508] + bytes([timed[508] ^ 1]) + timed[509:])
+        bad_table("open_version", "version 2", in_head(8, b"\2"))
+        bad_table("open_kind", "kind b'GPZU'", in_head(15, b"U"))
+        bad_table("open_longer", "size mismatch", timed + b"\0")
+        bad_table("open_size", "size mismatch", in_head(48, struct.pack("<Q", len(timed) + 1)))
+        bad_table("open_bytes_behind_the_rows", "don't fill the file", in_head(48, struct.pack("<Q", len(timed) + 1), timed + b"\0"))
+        bad_table("open_sections", "size mismatch", in_head(56, b"\4"))
+        for at in (60, 63, 136, 159, 188, 507):
+            bad_table(f"open_reserved_{at}", "reserved", in_head(at, b"\1"))
+        bad_table("open_numbers", "numbers of kind 1", in_head(184, b"\1"))
+        for i, name in enumerate(("zone", "data", "rows")):
+            off, length = struct.unpack_from("<QQ", timed, 72 + 24 * i)
+            bad_table(f"open_{name}_name", "isn't where it must be", in_head(64 + 24 * i, b"ELSE"))
+            bad_table(f"open_{name}_later", "isn't where it must be", in_head(72 + 24 * i, struct.pack("<Q", off + 1)))
+            bad_table(f"open_{name}_shorter", "", in_head(80 + 24 * i, struct.pack("<Q", length - 1)))
+            cases[-1]["error_match"] = ("section ZONE CRC-32", "section DATA CRC-32", "section ROWS CRC-32")[i]
+        bad_table("open_first_after_last", "impossible times", in_head(172, struct.pack("<2I", 200, 199)))
+        small, small_first = (OUT / "table_of_gpt2_timed_wm.gpzt").read_bytes(), struct.pack("<2I", 9, 8)
+        bad_table("open_first_after_last_in_one_block", "impossible times", in_head(172, small_first, small), "gpt2_timed_wm")
+        bad_table("open_last_too_large", "impossible times", in_head(172, struct.pack("<2I", 65536 + 60, 65536 + 200)))
+        bad_table("open_before_the_year_1", "impossible times", in_head(160, struct.pack("<q", -62135596801)))
+        bad_table("open_after_the_year_9999", "impossible times", in_head(160, struct.pack("<q", 253402300800)))
+        bad_table("open_untimed_epoch", "impossible times", in_head(160, b"\1", untimed), "gpt2_untimed_65pts")
+        bad_table("open_untimed_last", "impossible times", in_head(176, b"\1", untimed), "gpt2_untimed_65pts")
+        bad_table("open_a_block_less", "rows have", in_head(176, struct.pack("<I", 191)))
+        t = ZoneTable(timed)
+        t.zone = zones_file(names_of(*labels, "7", ""), shapes_of(*town, []), 7)
+        bad_table("open_more_zones", "says 6 zones and has 7", bytes(t))
+        for vector, match, zone in (("header", "header CRC-32", good[:60] + bytes([good[60] ^ 1]) + good[61:]), ("version", "version 2", changed(0, 2)),
+                                    ("names_crc", "names CRC-32", changed(7, -1)), ("name", "id has 0 bytes", zones_file(names_of("", *labels[1:]), shapes_of(*town), 6))):
+            t = ZoneTable(timed)
+            t.zone = zone
+            bad_table(f"open_zones_{vector}", match, bytes(t))
+        t = ZoneTable(timed)
+        t.zone = good + b"\0"
+        bad_table("open_a_byte_behind_the_zones", "size mismatch", bytes(t))
+        t = ZoneTable(timed)
+        t.zone = changed(8, -1)
+        bad_table("verify_shapes_crc", "shapes CRC-32", bytes(t))
+        at = 512 + len(good) - 1
+        bad_table("shapes_damaged", "section ZONE CRC-32", timed[:at] + bytes([timed[at] ^ 1]) + timed[at + 1 :])
+
+        def table_with(change, late=lambda rows: None) -> bytes:
+            t = ZoneTable(timed)
+            t.late = late
+            change(t)
+            return bytes(t)
+
+        columns, rows_at = 3 + len(town), struct.unpack_from("<Q", timed, 120)[0]
+        row = 24 + 8 * columns
+        for i in (0, 1, 4):
+            at = rows_at + i * row + 40
+            b = bytearray(timed)
+            b[at] ^= 1  # with the right checksum of the section, which nobody looks at who needs only one row
+            struct.pack_into("<I", b, 116, crc32(bytes(b[rows_at:])))
+            bad_table(f"use_row_{i}_crc", f"row {i} CRC-32", seal_table(bytes(b)))
+
+        def of_other_data(at) -> bytes:
+            """A table that is right in itself, but another file's."""
+            t = ZoneTable(timed)
+            t.head[at] ^= 1
+            return bytes(t)
+
+        def of_other_zones() -> bytes:
+            t = ZoneTable(timed)
+            moved = [[list(ring) for ring in polygons] for polygons in town]
+            moved[0][0][0] = [(x - (x == a), y) for x, y in moved[0][0][0]]  # the square's east edge one unit further west: the points on it aren't in it any more
+            t.zone = zones_file(names_of(*labels), shapes_of(*moved), 6)
+            return bytes(t)
+
+        def with_row_of(other) -> bytes:
+            """Row 1 of another table: the same but for its checksum, which is right there."""
+            b, at = bytearray(timed), rows_at + row
+            assert other[at : at + row - 4] == timed[at : at + row - 4] and other[at : at + row] != timed[at : at + row]
+            b[at : at + row] = other[at : at + row]
+            struct.pack_into("<I", b, 116, crc32(bytes(b[rows_at:])))
+            return seal_table(bytes(b))
+
+        bad_table("use_row_of_other_data", "row 1 CRC-32", with_row_of(of_other_data(16)))
+        bad_table("use_row_of_other_data_2", "row 1 CRC-32", with_row_of(of_other_data(31)))
+        bad_table("use_row_of_other_zones", "row 1 CRC-32", with_row_of(of_other_zones()))
+        bad_table("use_row_number", "row 1 has another number", table_with(lambda t: None, lambda rows: rows[1].__setitem__(-1, 2)))
+        bad_table("use_block_crc", "block 1 CRC-32", table_with(lambda t: None, lambda rows: rows[1].__setitem__(2, rows[1][2] ^ 1)))
+        first, last_block = ZoneTable(timed).blocks[0], ZoneTable(timed).blocks[3]
+        assert first[0] == good[-1] and last_block[-1] == timed[rows_at] and last_block[-2] & 128
+
+        def begins_in_the_zones(rows) -> None:
+            rows[0][:3] = 512 + len(good) - 1, len(first), crc32(first)
+
+        def ends_in_the_rows(rows) -> None:
+            rows[3][1:3] = len(last_block), crc32(last_block)
+
+        def one_byte_less(rows) -> None:
+            rows[3][1:3] = len(last_block), crc32(last_block)
+            rows[4][0] -= 1
+
+        bad_table("verify_a_byte_behind_the_blocks", "don't fill DATA", table_with(lambda t: t.blocks.__setitem__(3, last_block + b"\0"), one_byte_less))
+        # Each is a right block, but its first or last byte belongs to another section.
+        bad_table("use_block_begins_in_the_zones", "block 0 isn't where", table_with(lambda t: t.blocks.__setitem__(0, first[1:]), begins_in_the_zones))
+        bad_table("use_block_ends_in_the_rows", "block 3 isn't where", table_with(lambda t: t.blocks.__setitem__(3, last_block[:-1]), ends_in_the_rows))
+        bad_table("use_block_behind_the_rows", "block 2 isn't where", table_with(lambda t: None, lambda rows: rows[2].__setitem__(0, 2**63)))
+
+        def tokens(change) -> bytes:
+            """The table with another block 1: change(its bytes) gives the new ones."""
+            return table_with(lambda t: t.blocks.__setitem__(1, change(t.blocks[1])))
+
+        last_run = len(ZoneTable(timed).blocks[1]) - 1  # where the last token begins
+        while ZoneTable(timed).blocks[1][last_run - 1] & 128:
+            last_run -= 1
+        run = format_ref._leb128(ZoneTable(timed).blocks[1], last_run, "")[0]
+        assert run % 2 == 1 and run > 128 and ZoneTable(timed).blocks[1][0] % 2 == 0
+        bad_table("use_token_0", "for nothing", tokens(lambda b: b[:last_run] + encode_leb128(run - 2) + b"\0"))
+        bad_table("use_token_1", "for nothing", tokens(lambda b: b"\1" + b))
+        bad_table("use_two_runs", "two runs", tokens(lambda b: b[:last_run] + encode_leb128(run - 2) + b"\3"))
+        bad_table("use_too_few_numbers", "numbers, not", tokens(lambda b: b[:last_run]))
+        bad_table("use_a_run_too_long", "numbers, not", tokens(lambda b: b[:last_run] + encode_leb128(run + 2)))
+        bad_table("use_a_number_too_many", "numbers, not", tokens(lambda b: b + b"\2"))
+        bad_table("use_a_token_cut", "end within a number", tokens(lambda b: b[:-1] + bytes([b[-1] | 128])))
+        bad_table("use_a_token_not_canonical", "canonical", tokens(lambda b: b[:-1] + bytes([b[-1] | 128, 0])))
+        bad_table("use_an_empty_block", "numbers, not", tokens(lambda b: b""))
+
+        bad_table("open_fingerprint", "other data", of_other_data(16))
+        bad_table("open_fingerprint_2", "other data", of_other_data(24))
+        bad_table("open_count", "all points", in_head(32, struct.pack("<Q", 127)))
+        bad_table("open_data_bytes", "other data", in_head(40, bytes([timed[40] ^ 1])))
+        bad_table("open_epoch", "other data", in_head(160, struct.pack("<q", 1_700_000_060)))
+        bad_table("open_step", "other data", in_head(168, struct.pack("<I", 61)))
+        bad_table("open_first", "none at its first", in_head(172, struct.pack("<I", 59)))
+        bad_table("open_last", "none at its first", in_head(176, struct.pack("<I", 201)))
+        for i, name in ((1, "data"), (2, "rows")):
+            bad_table(f"verify_{name}_crc", f"section {name.upper()} CRC-32", in_head(68 + 24 * i, bytes([timed[68 + 24 * i] ^ 1])))
+        bad_table("use_totals", "row 1 has other totals", table_with(lambda t: t.rows[1].__setitem__(5, t.rows[1][5] + 1)))
+        bad_table("use_totals_that_fall", "row 2 has other totals", table_with(lambda t: t.rows[2].__setitem__(3, t.rows[1][3])))
+        bad_table("use_last_totals", "row 4 has other totals", table_with(lambda t: t.rows[4].__setitem__(7, t.rows[4][7] - 1)))
+        bad_table("verify_last_row_with_a_block", "last row has a block", table_with(lambda t: None, lambda rows: rows[4].__setitem__(2, 1)))
+
+        def moved_blocks() -> bytes:
+            t = ZoneTable(timed)
+            first, second = t.blocks[0], t.blocks[1]
+            start = t.rows[0][0]
+            t.blocks[:2] = second, first
+
+            def late(rows) -> None:
+                rows[0][:3] = start + len(second), len(first), crc32(first)
+                rows[1][:3] = start, len(second), crc32(second)
+
+            t.late = late
+            return bytes(t)
+
+        bad_table("verify_blocks_in_another_order", "block 0 isn't where", moved_blocks())
+        bad_table("verify_other_shapes", "other numbers", of_other_zones())
+        cells = format_ref.decode_zone_table(timed)["numbers"]
+        world = 3 + labels[::2].index("world")
+
+        def with_more(*more: tuple[int, int, int]) -> bytes:
+            """The table with so many more points (column, step, how many) in block 1, and in the totals behind it."""
+            t, numbers, block, zeros = ZoneTable(timed), [dict(n) for n in cells], b"", 0
+            for c, k, n in more:
+                numbers[c][k] = numbers[c].get(k, 0) + n
+                for r in t.rows[2:]:
+                    r[3 + c] = (r[3 + c] + n) % 2**64
+            for n in (numbers[c].get(s, 0) for c in range(columns) for s in range(64, 128)):
+                if n:
+                    block += (encode_leb128(2 * zeros + 1) if zeros else b"") + encode_leb128(2 * n)
+                zeros = 0 if n else zeros + 1
+            t.blocks[1] = block + (encode_leb128(2 * zeros + 1) if zeros else b"")
+            return bytes(t)
+
+        def one_later(k: int, *changed: int) -> bytes:
+            """The table with one point of step k, which is in block 1 like the next one, a step later: in these columns."""
+            return with_more(*((c, k + later, 2 * later - 1) for c in changed for later in (0, 1)))
+
+        alone = next(k for k in range(64, 127) if cells[world].get(k) and k not in cells[2])  # its points are in no other zone
+        bad_table("use_a_point_later_in_points", "impossible numbers", one_later(alone, 0))
+        bad_table("use_a_point_later_in_zones", "impossible numbers", one_later(next(k for k in range(64, 127) if cells[3].get(k)), 3))
+        bad_table("use_a_point_later_in_any_zone", "impossible numbers", one_later(alone, 1))
+        twice = next(k for k in range(64, 127) if cells[2].get(k) and cells[0].get(k + 1, 0) > cells[2].get(k + 1, 0))
+        bad_table("use_a_point_later_in_several_zones", "impossible numbers", one_later(twice, 2))
+        bad_table("verify_a_point_later", "other numbers", one_later(alone, 0, 1, world))
+        # Two points at one step, each of them in the same two zones: but only one in several.
+        assert [c.get(64) for c in cells] == [c.get(65) for c in cells] and cells[2].get(64) == 1
+        together = [(c, 64 + later, 1 - 2 * later) for c in range(columns) if cells[c].get(64) for later in (0, 1)]
+        bad_table("use_too_few_points_in_several_zones", "impossible numbers", with_more(*together, (2, 64, -1)))
+        # Sums that go once around 64 bits and are right behind the block.
+        k = next(k for k in range(64, 125) if cells[0].get(k + 2))
+        block = with_more((0, k, 2**63 - 1 - cells[0].get(k, 0)), (0, k + 1, 2**63 - 1 - cells[0].get(k + 1, 0)), (0, k + 2, 2 + cells[0].get(k, 0) + cells[0].get(k + 1, 0)))
+        bad_table("use_sums_beyond_64_bits", "other totals", block)
+        t = ZoneTable(untimed)  # one row, and no block to compare it with
+        for c in (0, 1, world):
+            t.rows[0][3 + c] -= 1
+        bad_table("use_a_point_less_than_there_are", "all points", bytes(t), "gpt2_untimed_65pts")
+        # Of a file that has no fingerprint: 4 points in 288 bytes.
+        t = ZoneTable(untimed)
+        t.head[16:48] = struct.pack("<4Q", 0, 0, 4, 288)
+        t.rows[0][3:-1] = 4, 4, 0, *(4 * (c == world) for c in range(3, columns))
+        bad_table("open_of_a_gpt", "only a .gpt2", bytes(t), "gpt_v1_4pts")
+
+        # Sidecars that list sets of zones. tables: those that belong into the folder, too, by the name of their set.
+        (zone_dir / "gpt2_zone_points.gpt2.0_a-z.gpzt").write_bytes(table_of("gpt2_zone_points"))
+        tables = {name: "table_of_gpt2_zone_points.gpzt" for name in ("0_a-z", "town")}
+        listed = add_sidecar("sidecar_zones", zone_dir / "gpt2_zone_points.gpt2", 2, 3, 64, count=126, files=1, pages=1 + 8, parent="gpt2_zone_points.gpt2",
+                             tables=tables, zones=[[name, format_ref.decode_zones(good)["zv"], 6, len(good)] for name in tables])
+
+        def wrong_zones(vector: str, match: str, change) -> None:
+            """change(the records) gives others."""
+            wrong_sidecar(vector, match, "open", listed, lambda p, *_: setattr(p, "zones", bytearray(change(bytes(p.zones)))))
+
+        def with_record(at: int, new: bytes):
+            """The second record with other bytes."""
+            return lambda zones: zones[: 64 + at] + new + zones[64 + at + len(new) :]
+
+        wrong_zones("n86_zones_without_a_set", "have 0 bytes", lambda zones: b"")
+        wrong_zones("n87_zones_with_half_a_set", "have 96 bytes", lambda zones: zones[:96])
+        wrong_zones("n88_zones_65_sets", "have 4160 bytes", lambda zones: b"".join(b"%032d" % i + zones[32:64] for i in range(65)))
+        wrong_zones("n89_zones_without_a_name", "can't have the name", lambda zones: bytes(32) + zones[32:])
+        wrong_zones("n90_zones_with_a_capital_letter", "can't have the name", with_record(3, b"N"))
+        wrong_zones("n91_zones_whose_name_goes_on", "can't have the name", with_record(5, b"a"))
+        wrong_zones("n92_zones_of_the_same_name", "in the order of their names", lambda zones: zones[64:] * 2)
+        wrong_zones("n93_zones_in_another_order", "in the order of their names", lambda zones: zones[64:] + zones[:64])
+        wrong_zones("n94_zones_none", "with 0 zones", with_record(48, struct.pack("<I", 0)))
+        wrong_zones("n95_zones_4097", "with 4097 zones", with_record(48, struct.pack("<I", 4097)))
+        wrong_zones("n96_zones_in_64_bytes", "in 64 bytes", with_record(52, struct.pack("<I", 64)))
+        wrong_zones("n97_zones_in_more_than_16_mib", "in 16777217 bytes", with_record(52, struct.pack("<I", (16 << 20) + 1)))
+        wrong_zones("n98_zones_reserved", "reserved bytes in sidecar zones", with_record(63, b"\1"))
+        at = struct.unpack_from("<Q", listed, 72 + 72)[0]
+        bad_sidecar("n99_zones_crc", "ZSET CRC-32", "open", listed, flip(listed, at + 40), repair=None)
+        without = (OUT / "sidecar_timed.gpri").read_bytes()  # zones
+        bad_sidecar("n100_a_fifth_section_that_isnt_there", "isn't where", "open", without, (56, struct.pack("<I", 5)))
+        bad_sidecar("n101_zones_named_as_pages", "isn't where", "open", listed, (64 + 72, b"PAGE"), (64 + 96, b"ZSET"))
+        bad_sidecar("n102_reserved_behind_four_sections", "reserved", "open", without, (160, b"\1"))
+        bad_sidecar("n103_reserved_behind_five_sections", "reserved", "open", listed, (184, b"\1"))
+
         # The same as seeds for tests/fuzz/fuzz_sidecar.c, each with its files.
         seeds = ROOT / "tests" / "fuzz" / "corpus" / "sidecar"
         seeds.mkdir(parents=True, exist_ok=True)
 
-        def seed(name: str, side: bytes, *files: pathlib.Path, plain: int = 0) -> None:
+        def seed(name: str, side: bytes, *files: pathlib.Path, how: int = 0) -> None:
             data = [side, *(f.read_bytes() for f in files)]
             sizes = [len(d) for d in data] + [0] * (4 - len(data))
-            (seeds / f"seed_{name}.bin").write_bytes(struct.pack("<4IQB7x", *sizes, len(name), plain) + b"".join(data))
+            (seeds / f"seed_{name}.bin").write_bytes(struct.pack("<4IQB7x", *sizes, len(name), how) + b"".join(data))
 
+        seed("zones", listed, OUT / "gpt2_zone_points.gpt2", OUT / "table_of_gpt2_zone_points.gpzt")
+        seed("zones_damaged", listed, OUT / "gpt2_zone_points.gpt2", OUT / "table_use_block_crc.gpzt")
+        seed("zones_start", listed, OUT / "gpt2_zone_points.gpt2", OUT / "table_of_gpt2_zone_points.gpzt", how=2)
         for c in cases:
-            if c["kind"] == "sidecar" and "parent" in c and "names" not in c and c.get("reader") in (None, "use"):
+            if c["kind"] == "sidecar" and "parent" in c and "names" not in c and "tables" not in c and c.get("reader") in (None, "use"):
                 seed(c["name"].removeprefix("sidecar_"), (OUT / c["file"]).read_bytes(), OUT / c["parent"])
                 if c["name"] in ("sidecar_timed", "sidecar_dense"):
-                    seed(c["name"].removeprefix("sidecar_") + "_plain", b"", OUT / c["parent"], plain=1)
+                    seed(c["name"].removeprefix("sidecar_") + "_plain", b"", OUT / c["parent"], how=1)
         two = man_dir / "two.gpsm"  # two segments and their rollup
         two.write_bytes(roll_bytes)
         named = format_ref.decode_manifest(roll_bytes)
-        seed("manifest", sidecar_of(two, 1, 1, 64), *(man_dir / e["filename"] for e in [*named["entries"], named["rollup"]]))
+        for name, how in ("manifest", 0), ("manifest_start", 2):
+            seed(name, sidecar_of(two, 1, 1, 64), *(man_dir / e["filename"] for e in [*named["entries"], named["rollup"]]), how=how)
 
     (OUT / "manifest.json").write_text(json.dumps({"cases": cases}, indent=2) + "\n", encoding="utf-8")
     print(f"gen_golden_format: wrote {len(cases)} vectors to {OUT}")

@@ -90,7 +90,7 @@ Round 1: GPT 6.2 Astra (the C code, twice with different questions), GPT 6.3 Ast
 | 1 · Fable | Medium: a stored piece that can't be read made its place fail for good; a full store never made room | fetched instead, and forgotten; the older half goes |
 | 1 · Fable | Medium: opening without a sidecar could fetch 1 GB, four times | 64 MB, like every question, then a message that names `site.py` |
 | 1 · Fable | Low: an error that the next tile wiped off the page, `%` in addresses, requests lost when a new service worker takes over, and eight more | corrected, but for two: a clicked export can't be stopped (at most 64 MB), and several tabs together may keep more than 256 MB for a while |
-| 1 · Opus 5.5 | Medium: fingerprint and histogram were not specified, some rules were unclear, and nothing said what to do with a newer version | FORMAT §4.7, §7.3 to §7.5 |
+| 1 · Opus 5.5 | Medium: fingerprint and histogram were not specified, some rules were unclear, and nothing said what to do with a newer version | FORMAT §4.7, §7.3 to §7.6 |
 | 1 · Opus 5.5 | Medium: files called `week #1.gpt2`; a folder that is made again, or half | escaped; what is left from earlier runs is named, and nothing half-made stays |
 | 1 · Opus 5.5 | Medium: no example had two pages in one level of the time index | 15 more examples |
 | 1 · Opus 5.5 | Medium: the README promised more than web hosts give | the table "The host needs" |

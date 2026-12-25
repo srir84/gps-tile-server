@@ -125,14 +125,16 @@ function tell(message) {
   }).finally(() => answers.delete(id));
 }
 
-function open(name) {
-  const folder = path.dirname(name);
-  return tell(onServer(name)
+// The tables of zones that lie beside a file on the disk are opened, too.
+async function open(name) {
+  const folder = path.dirname(name), beside = (end) => fs.readdirSync(folder).filter((n) => n.endsWith(end)).map((n) => new DiskFile(path.join(folder, n)));
+  const said = await tell(onServer(name)
     ? { type: "open-urls", urls: [name] }
     : name.endsWith(".gpsm")
-    ? { type: "open-manifest", manifestFile: new DiskFile(name),
-        segmentFiles: fs.readdirSync(folder).filter((n) => n.endsWith(".gpt2")).map((n) => new DiskFile(path.join(folder, n))) }
+    ? { type: "open-manifest", manifestFile: new DiskFile(name), segmentFiles: beside(".gpt2") }
     : { type: "open-file", file: new DiskFile(name) });
+  if (!onServer(name) && said.ok) await tell({ type: "open-zones", files: beside(".gpzt") });
+  return said;
 }
 
 for (const name of process.argv.slice(2)) {

@@ -159,9 +159,7 @@ if [ "$os_tag" = macos ]; then
     gc_ldflags="-Wl,-dead_strip"
     build_cc=cc
 else
-    # Hardened Linux release flags: PIE + full RELRO, no unused C++ unwind tables in stripped C11
-    # binary, and 2-LOAD 64 KiB alignment on arm64 (matching Ubuntu 24.04 arm64's layout so
-    # binutils 2.41 separate-code does not add ~110 KiB of zero-page padding).
+    # Hardened Linux release flags: PIE + full RELRO, no unused C++ unwind tables in stripped C11 binary.
     mode_flags="-O2 -fPIE -fno-asynchronous-unwind-tables -fno-unwind-tables"
     gc_ldflags="-Wl,--gc-sections -pie -Wl,-z,relro,-z,now"
     build_cc="${RELEASE_CC:-cc}"
@@ -169,26 +167,31 @@ else
         cc|gcc|clang) ;;
         *) die "RELEASE_CC must be cc, gcc, or clang (got '$build_cc')" ;;
     esac
-    if [ "$arch_tag" = arm64 ]; then
-        gc_ldflags="$gc_ldflags -Wl,-z,noseparate-code"
-        # The data made read-only at start (RELRO) must end on a 64 KiB page. GNU ld gets there by padding the FILE, up
-        # to 64 KiB of nothing. Its own link script with two edits pads in memory instead (what LLVM's lld does): same
-        # protection on every page size, no wasted bytes. A linker that prints another script keeps its own layout.
-        # ld lays the file out twice, so both edits must give the same address the second time.
-        printf 'int main(void) { return 0; }\n' > "$work/probe.c"
-        "$build_cc" $mode_flags $gc_ldflags -Wl,--verbose -o "$work/probe" "$work/probe.c" 2> /dev/null |
-            awk '/^=====/ { n++; next } n == 1' > "$work/default.ld"
-        page='CONSTANT (MAXPAGESIZE)'
-        sed -e "s/^  \\. = DATA_SEGMENT_ALIGN ($page, CONSTANT (COMMONPAGESIZE));\$/  __code_end = .;\\
+    # Code, constants and the data made read-only at start (RELRO) each need pages of their own. GNU ld gets there by padding
+    # the FILE, up to 4 KiB of nothing each time on x86-64 and 64 KiB on arm64. Its own link script with a few edits moves
+    # them apart in memory only (what LLVM's lld does): same protection on every page size, no wasted bytes.
+    # ld lays the file out twice, so every edit must give the same address the second time. And where alignment leaves a gap
+    # between the sections of RELRO, ld would take its beginning for later than it is and leave the protection out: the first
+    # of these sections (.init_array) is aligned to 128, more than all the gaps behind it together.
+    printf 'int main(void) { return 0; }\n' > "$work/probe.c"
+    "$build_cc" $mode_flags $gc_ldflags -Wl,-z,separate-code -Wl,--verbose -o "$work/probe" "$work/probe.c" 2> /dev/null |
+        awk '/^=====/ { n++; next } n == 1' > "$work/default.ld"
+    page='CONSTANT (MAXPAGESIZE)'
+    sed -e "s/^  \\. = ALIGN($page);\$/  . = . + $page;/" -e '/^  \. = SEGMENT_START("rodata-segment", /d' \
+        -e "s/^  \\. = DATA_SEGMENT_ALIGN ($page, CONSTANT (COMMONPAGESIZE));\$/  . = ALIGN (128);\\
+  __code_end = .;\\
 &\\
   . = ALIGN (__code_end, $page) + (__code_end \\& ($page - 1));/" \
-            -e "s/^  \\. = DATA_SEGMENT_RELRO_END (.*, \\.);\$/  __relro_end = .;\\
+        -e 's/^  \.init_array  *:$/& ALIGN (128)/' \
+        -e "s/^  \\. = DATA_SEGMENT_RELRO_END (.*, \\.);\$/  __relro_end = .;\\
   .relro_padding (NOLOAD) : { . = ALIGN ($page); }\\
   . = DATA_SEGMENT_RELRO_END (0, .);\\
   . = . + (__relro_end \\& ($page - 1));/" "$work/default.ld" > "$work/packed.ld"
-        if [ "$(grep -c '__code_end = \.;\|__relro_end = \.;' "$work/packed.ld")" = 2 ]; then
-            gc_ldflags="$gc_ldflags -Wl,-T,$work/packed.ld"
-        fi
+    if [ "$(grep -c '^  \. = \. + CONSTANT (MAXPAGESIZE);$\|__code_end = \.;\|: ALIGN (128)$\|__relro_end = \.;' "$work/packed.ld")" = 5 ]; then
+        gc_ldflags="$gc_ldflags -Wl,-z,separate-code -Wl,-T,$work/packed.ld"
+    else # a linker with another script keeps its own layout
+        rm "$work/packed.ld"
+        [ "$arch_tag" = x86_64 ] || gc_ldflags="$gc_ldflags -Wl,-z,noseparate-code"
     fi
 fi
 

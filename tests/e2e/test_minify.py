@@ -1,19 +1,22 @@
 """The map page's own files are shrunk by tools/minify.py before they go into the program (step 40). Shrinking must
 never change what the page does, so the results are compared by parsers written by others: acorn (the JavaScript
 parser inside Node) for the script, Chrome's own CSS and HTML parsers for the rest."""
+import concurrent.futures
 import importlib.util
 import json
+import os
 import pathlib
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
-import zlib
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import browser  # noqa: E402
+import test_poly as http  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location("minify", ROOT / "tools/minify.py")
 minify = importlib.util.module_from_spec(_spec)
@@ -173,13 +176,41 @@ def test_chrome_reads_the_same_styles_and_page_from_the_shrunk_files():
     assert len(small) < len(html) and len(minify.minify("x.css", css)) < 0.85 * len(css)
 
 
-def test_the_program_embeds_the_shrunk_page_and_untouched_leaflet():
-    """catches: a build that embeds the readable files (6 KB of the program wasted), or that shrinks Leaflet too (its pinned hash would no longer match)"""
-    files = ["src/help.txt", "www/index.html", "www/app.css", "www/app.js", "www/unpack.js", "www/leaflet/leaflet.css", "www/leaflet/leaflet.js"]
-    text = subprocess.run(["sh", "tools/embed.sh", *files], cwd=ROOT, capture_output=True, text=True, check=True).stdout
-    arrays = [bytes(int(x, 16) for x in re.findall(r"0x([0-9a-f]{2})", body)) for body in re.findall(r"file\d+\[\d*\] = \{(.*?)\};", text, re.S)]
-    assert len(arrays) == len(files)
-    for name, packed in zip(files, arrays):
-        source = (ROOT / name).read_bytes().decode("utf-8")  # as it is: Leaflet's styles have \\r\\n line ends
-        want = source if "leaflet" in name or name.endswith(".txt") else minify.minify(name, source)
-        assert zlib.decompress(packed).decode("utf-8") == want, name
+def test_the_program_serves_the_shrunk_page_and_untouched_leaflet():
+    """catches: a program with the readable files in it (6 KB wasted), with Leaflet shrunk too (its pinned hash would no longer match) or an old page, or that mixes up the packed files when several are asked for at once"""
+    paths = {"/": "www/index.html", **{f"/{name}": f"www/{name}" for name in ("app.css", "app.js", "unpack.js", "leaflet/leaflet.css", "leaflet/leaflet.js")}}
+    with tempfile.TemporaryDirectory() as work:
+        data = http.build_raw_dataset(pathlib.Path(work), "one", [(1.0, 2.0)], timed=False)
+        proc, port = http.start_server([data])
+        try:
+            with concurrent.futures.ThreadPoolExecutor(12) as pool:  # nothing is unpacked yet
+                answers = list(pool.map(lambda path: (path, *http.http_req(port, path)), [*paths] * 3))
+            for path, status, headers, body in answers:
+                source = (ROOT / paths[path]).read_bytes().decode("utf-8")  # as it is: Leaflet's styles have \\r\\n line ends
+                want = source if "leaflet" in path else minify.minify(paths[path], source)
+                assert status == 200 and body.decode("utf-8") == want, path
+                assert http.http_req(port, path, headers={"If-None-Match": headers["ETag"]})[0] == 304
+            assert len({headers["ETag"] for _, _, headers, _ in answers}) == len(paths)
+        finally:
+            http.stop_server(proc)
+
+
+def test_a_look_at_the_page_costs_little():
+    """catches: a health check on "/" that waits until the page's scripts are unpacked, too: on a busy Mac a deploy's smoke test gave up after its 10 seconds"""
+    def cost(data, path):
+        """How many seconds of a processor a new server needs until it has given its first answer."""
+        proc, port = http.start_server([data])
+        try:
+            status, _, body = http.http_req(port, path)
+            assert status == 200 and len(body) > 1000, (path, status, len(body))
+            proc.send_signal(signal.SIGTERM)
+            _, how, used = os.wait4(proc.pid, 0)
+            proc.returncode = os.waitstatus_to_exitcode(how)
+        finally:
+            http.stop_server(proc)
+        return used.ru_utime + used.ru_stime
+
+    with tempfile.TemporaryDirectory() as work:
+        data = http.build_raw_dataset(pathlib.Path(work), "one", [(1.0, 2.0)], timed=False)
+        page, script = (min(cost(data, path) for _ in range(3)) for path in ("/", "/app.js"))
+    assert page < script / 3, f"{1000 * page:.1f} ms for the page, {1000 * script:.1f} ms for a script"
