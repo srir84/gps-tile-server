@@ -169,7 +169,7 @@ def test_the_option_and_what_it_refuses():
         pts, untimed = pts_file(work, "timed", rows), pts_file(work, "untimed", rows, timed=False)
         told = refused(2, "build", "--by-time", "--format", "v1", "-o", work / "no.gpt", pts)
         assert "--by-time requires v2 .gpt2 format" in told, told
-        assert "--by-time requires timed .pts input" in (told := run("build", "--by-time", "-o", work / "no.gpt2", untimed).stderr), told
+        assert "--by-time / --seconds requires timed .pts input" in (told := run("build", "--by-time", "-o", work / "no.gpt2", untimed).stderr), told
         assert not list(work.glob("no.*")), list(work.iterdir())
 
         for name, options, pieces in (("twice", (), 1), ("little", ("--mem", "1M"), 2)):

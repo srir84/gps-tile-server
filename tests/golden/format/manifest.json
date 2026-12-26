@@ -418,6 +418,13 @@
       "error_match": "0 points in max_bucket"
     },
     {
+      "name": "gpt2_bad_wm_last_step",
+      "file": "gpt2_bad_wm_last_step.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "0 points in max_bucket"
+    },
+    {
       "name": "gpt2_bad_wm_prefix",
       "file": "gpt2_bad_wm_prefix.gpt2",
       "kind": "gpt2",
@@ -665,8 +672,8 @@
       "pidx_count": 0
     },
     {
-      "name": "gpt2_local_base_unknown_flag_bit4",
-      "file": "gpt2_local_base_unknown_flag_bit4.gpt2",
+      "name": "gpt2_local_base_unknown_flag_bit5",
+      "file": "gpt2_local_base_unknown_flag_bit5.gpt2",
       "kind": "gpt2",
       "expect": "err",
       "error_match": "unknown .gpt2 flag bits"
@@ -895,6 +902,24 @@
       "error_match": "padding"
     },
     {
+      "name": "gpt2_section_of_no_points_ok",
+      "file": "gpt2_section_of_no_points_ok.gpt2",
+      "kind": "gpt2",
+      "expect": "ok",
+      "format": "gpt2",
+      "count": 0,
+      "sections": [
+        "NOTE"
+      ]
+    },
+    {
+      "name": "gpt2_section_bad_pad_of_no_points",
+      "file": "gpt2_section_bad_pad_of_no_points.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "padding"
+    },
+    {
       "name": "gpt2_by_time_no_room_for_buckets",
       "file": "gpt2_by_time_no_room_for_buckets.gpt2",
       "kind": "gpt2",
@@ -994,6 +1019,178 @@
       "expect": "err",
       "error_match": "not the points of each bucket",
       "without_times": true
+    },
+    {
+      "name": "gpt2_seconds_ok",
+      "file": "gpt2_seconds_ok.gpt2",
+      "kind": "gpt2",
+      "expect": "ok",
+      "format": "gpt2",
+      "count": 4206,
+      "times_crc32": 4142800240,
+      "sections": [
+        "SECS"
+      ],
+      "without_times": true
+    },
+    {
+      "name": "gpt2_seconds_segment_ok",
+      "file": "gpt2_seconds_segment_ok.gpt2",
+      "kind": "gpt2",
+      "expect": "ok",
+      "format": "gpt2",
+      "count": 4206,
+      "times_crc32": 4142800240,
+      "sections": [
+        "SECS",
+        "TORD"
+      ]
+    },
+    {
+      "name": "gpt2_seconds_step_of_one_ok",
+      "file": "gpt2_seconds_step_of_one_ok.gpt2",
+      "kind": "gpt2",
+      "expect": "ok",
+      "format": "gpt2",
+      "count": 4206,
+      "times_crc32": 4142800240,
+      "sections": []
+    },
+    {
+      "name": "gpt2_seconds_few_ok",
+      "file": "gpt2_seconds_few_ok.gpt2",
+      "kind": "gpt2",
+      "expect": "ok",
+      "format": "gpt2",
+      "count": 10,
+      "times_crc32": 3703559447,
+      "sections": [
+        "SECS"
+      ],
+      "times": [
+        1700000121,
+        1700000068,
+        1700000255,
+        1700000322,
+        1700000480,
+        1700000456,
+        1700000000,
+        1700000230,
+        1700000417,
+        1700000004
+      ]
+    },
+    {
+      "name": "gpt2_seconds_no_section",
+      "file": "gpt2_seconds_no_section.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "against the flags"
+    },
+    {
+      "name": "gpt2_seconds_not_marked",
+      "file": "gpt2_seconds_not_marked.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "against the flags"
+    },
+    {
+      "name": "gpt2_seconds_without_times",
+      "file": "gpt2_seconds_without_times.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "SECONDS requires WM_TIME"
+    },
+    {
+      "name": "gpt2_seconds_section_without_times",
+      "file": "gpt2_seconds_section_without_times.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "without times"
+    },
+    {
+      "name": "gpt2_seconds_section_of_a_step_of_one",
+      "file": "gpt2_seconds_section_of_a_step_of_one.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "wrong size"
+    },
+    {
+      "name": "gpt2_seconds_step_too_long",
+      "file": "gpt2_seconds_step_too_long.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "more than 65536"
+    },
+    {
+      "name": "gpt2_seconds_a_chunk_more",
+      "file": "gpt2_seconds_a_chunk_more.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "wrong size"
+    },
+    {
+      "name": "gpt2_seconds_chunk_of_another_place",
+      "file": "gpt2_seconds_chunk_of_another_place.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "chunk 0 CRC-32"
+    },
+    {
+      "name": "gpt2_seconds_bad_crc_of_all",
+      "file": "gpt2_seconds_bad_crc_of_all.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "CRC-32 of all chunks"
+    },
+    {
+      "name": "gpt2_seconds_behind_the_last_point",
+      "file": "gpt2_seconds_behind_the_last_point.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "behind the last point's"
+    },
+    {
+      "name": "gpt2_seconds_behind_the_numbers",
+      "file": "gpt2_seconds_behind_the_numbers.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "behind its last number"
+    },
+    {
+      "name": "gpt2_seconds_as_large_as_a_step",
+      "file": "gpt2_seconds_as_large_as_a_step.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "as large as the time step"
+    },
+    {
+      "name": "gpt2_seconds_not_at_the_first",
+      "file": "gpt2_seconds_not_at_the_first.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "first or last time"
+    },
+    {
+      "name": "gpt2_seconds_not_at_the_last",
+      "file": "gpt2_seconds_not_at_the_last.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "first or last time"
+    },
+    {
+      "name": "gpt2_seconds_not_at_the_first_of_a_slot",
+      "file": "gpt2_seconds_not_at_the_first_of_a_slot.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "first or last time"
+    },
+    {
+      "name": "gpt2_seconds_out_of_order",
+      "file": "gpt2_seconds_out_of_order.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "out of time order"
     },
     {
       "name": "manifest_1seg_notes",

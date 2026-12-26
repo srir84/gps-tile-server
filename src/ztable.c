@@ -493,6 +493,7 @@ const char *zonal_reason(enum zonal_status status, int *http)
                [ZONAL_NO_ZONE] = {404, "there is no zone with this id"},
                [ZONAL_NO_TIME] = {400, "the points have no times"},
                [ZONAL_BAD_EVERY] = {400, "every must be a multiple of the data's time step"},
+               [ZONAL_CUTS_STEP] = {422, "zones are counted by the data's time steps: begin with the first second of one, and end with the last"},
                [ZONAL_TOO_MANY] = {422, "more than 262144 numbers: ask for less time, a longer every, or one zone"},
                [ZONAL_CORRUPT] = {500, "the zones' table is damaged: gpstiles zones makes it again"},
                [ZONAL_IO_ERROR] = {500, "the zones' table can't be read"},
@@ -549,14 +550,21 @@ enum zonal_status zonal_answer(const struct ztable *const *tables, size_t n, con
         return ZONAL_BAD_EVERY;
 
     /* The window's first and last step. Step k begins at late + k * step, so that every time has its step, however far away it is; the tables' epochs
-     * are all as `late`. A point has the time at which its step begins. */
+     * are all as `late`. A step is in the window if it begins there. */
     int64_t late, rest;
-    int64_t lo = divide(t->epoch, step, &late) + t->first, hi = divide(end->epoch, step, &rest) + end->last;
+    const int64_t first = divide(t->epoch, step, &late) + t->first; /* the first point's */
+    int64_t lo = first, hi = divide(end->epoch, step, &rest) + end->last;
     if (ask->has_time) {
         lo = divide(ask->t0, step, &rest);
         lo += rest > late;
+        const int cut = ask->seconds && rest != late && (ask->t0 <= ask->last || ask->every != 0u); /* the step before lo has points from t0 on, */
         hi = divide(ask->t1, step, &rest);
         hi -= rest < late;
+        const int past = ask->seconds && (rest + 1 - late) % step != 0 && ask->t1 < ask->last; /* and hi has some after t1 */
+        if ((cut && (ask->t0 > ask->first || ask->every != 0u)) || (past && ask->t1 >= ask->first))
+            return ZONAL_CUTS_STEP;
+        lo = cut && lo > first ? first : lo; /* of the first step all points count, */
+        hi = past && hi >= first ? first - 1 : hi; /* or none */
     }
     const uint64_t length = ask->every / (uint64_t)step, steps = hi < lo ? 0u : (uint64_t)hi - (uint64_t)lo; /* after the first one */
     const uint64_t more = length != 0u ? steps / length : 0u, bins = more + 1u;

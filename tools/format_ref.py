@@ -680,7 +680,7 @@ def decode_gpt2_header(data: bytes, size: int) -> types.SimpleNamespace:
     hdr_zero[16:20] = b"\x00\x00\x00\x00"
     if hdr_crc != u32_crc(bytes(hdr_zero)):
         raise FormatError(".gpt2 header CRC-32 mismatch")
-    if (flags & ~15) != 0:
+    if (flags & ~31) != 0:
         raise FormatError(f"unknown .gpt2 flag bits {flags:#x}")
     has_wm = (flags & 1) != 0
     has_slot = (flags & 2) != 0
@@ -689,6 +689,9 @@ def decode_gpt2_header(data: bytes, size: int) -> types.SimpleNamespace:
         raise FormatError("unknown .gpt2 flag combination: EPOCH_SLOT requires WM_TIME")
     if has_local_base and not has_slot:
         raise FormatError("unknown .gpt2 flag combination: LOCAL_WM_BASE requires EPOCH_SLOT")
+    knows_seconds = (flags & 16) != 0
+    if knows_seconds and not has_wm:
+        raise FormatError("unknown .gpt2 flag combination: SECONDS requires WM_TIME")
     has_sections = (flags & 8) != 0
     if any(data[404 if has_slot else 380 : 408]) or any(data[504 if has_sections else 408 : 512]):
         raise FormatError("non-zero reserved bytes in .gpt2 header")
@@ -757,8 +760,8 @@ def decode_gpt2_header(data: bytes, size: int) -> types.SimpleNamespace:
             gaps.append((before_wm, off, name.decode()))
             before_wm = off + length
             sections[name] = types.SimpleNamespace(crc=crc, off=off, end=before_wm)
-        if b"TORD" in sections and not has_wm:
-            raise FormatError("points by time in a file without times")
+        if (b"TORD" in sections or b"SECS" in sections) and not has_wm:
+            raise FormatError("points by time, or their seconds, in a file without times")
 
     if not has_wm:
         if any(v != 0 for v in (wm_off, wm_bytes, t_epoch, t_step, wm_crc, wm_bits)):
@@ -768,6 +771,11 @@ def decode_gpt2_header(data: bytes, size: int) -> types.SimpleNamespace:
     else:
         if count == 0 or not (1 <= wm_bits <= 16) or t_step == 0:
             raise FormatError("invalid WM header parameters")
+        if knows_seconds and t_step > 65536:
+            raise FormatError("a time step of more than 65536 seconds, and the points' seconds")
+        secs = sections.get(b"SECS")
+        if (secs.end - secs.off if secs else 0) != (seconds_size(count, t_step) if knows_seconds else 0):
+            raise FormatError("the section with the points' seconds has a wrong size, or is or isn't there against the flags")
         exp_wm_off = (before_wm + 63) & ~63
         gaps.append((before_wm, exp_wm_off, "WM"))
         if wm_off != exp_wm_off or wm_off + wm_bytes != file_size:
@@ -805,7 +813,7 @@ def decode_gpt2_header(data: bytes, size: int) -> types.SimpleNamespace:
         flags=flags, count=count, bounds=bounds, view_box=view_box, max_px=max_px, pyr_thresh=pyr_thresh, block_count=block_count,
         pidx_count=pidx_count, pyr_off=pyr_off, dir_off=dir_off, pidx_off=pidx_off, pidx_end=pidx_end, file_size=file_size, dir_crc=dir_crc,
         pidx_crc=pidx_crc, wm_off=wm_off, t_epoch=t_epoch, t_step=t_step, wm_crc=wm_crc, wm_bits=wm_bits, has_wm=has_wm,
-        has_local_base=has_local_base, min_bucket=min_bucket, epoch_slot=epoch_slot, sections=sections, gaps=gaps)
+        has_local_base=has_local_base, min_bucket=min_bucket, epoch_slot=epoch_slot, sections=sections, gaps=gaps, knows_seconds=knows_seconds)
 
 
 def check_slot_times(h, t_max: int) -> None:
@@ -894,8 +902,13 @@ def decode_gpt2(data: bytes) -> dict:
     if h.has_wm:
         wm_info = decode_wm(data[h.wm_off :], count, h.t_epoch, h.t_step, h.wm_bits, h.wm_crc, min_bucket=h.min_bucket)
         times = wm_info["buckets"]  # None for more than 100,000 points: `gpstiles verify` checks their order too
+        if b"SECS" in h.sections:
+            wm_info["seconds"] = decode_seconds(data, h, times, wm_info["t_max"])
+        elif times is not None:
+            wm_info["seconds"] = [0] * count  # or it doesn't know them: wm_info["knows_seconds"]
+        wm_info["knows_seconds"] = h.knows_seconds
         for i in range(1, count if times is not None else 1):
-            if codes[i] == codes[i - 1] and times[i] < times[i - 1]:
+            if codes[i] == codes[i - 1] and (times[i], wm_info["seconds"][i]) < (times[i - 1], wm_info["seconds"][i - 1]):
                 raise FormatError(f"points {i - 1} and {i} at one place are out of time order")
         check_slot_times(h, wm_info["t_max"])
         if b"TORD" in h.sections:
@@ -915,7 +928,49 @@ def decode_gpt2(data: bytes) -> dict:
         "epoch_slot": h.epoch_slot,
         "sections": sorted(name.decode() for name in h.sections),
         "times_read": wm_info is None or wm_info["buckets"] is not None,
+        "times": [h.t_epoch + b * h.t_step + s for b, s in zip(wm_info["buckets"], wm_info["seconds"])] if wm_info and wm_info["buckets"] else None,
     }
+
+
+def seconds_size(count: int, step: int) -> int:
+    """The bytes of the section SECS."""
+    chunks = 0 if step == 1 else -(-count // (4092 * 8 // (step - 1).bit_length()))
+    if chunks > 1 << 32:
+        raise FormatError("seconds: more than 2^32 chunks")
+    return chunks * 4096
+
+
+def decode_seconds(data: bytes, h, times, t_max: int):
+    """The points' seconds within their time steps, by place; or None if `times` is (then only the chunks are checked here)."""
+    section, width = h.sections[b"SECS"], (h.t_step - 1).bit_length()
+    per_chunk = 4092 * 8 // width
+    payload_crcs, lowest_first = b"", []
+    for number, at in enumerate(range(section.off, section.end, 4096)):
+        payload, (stored,) = data[at : at + 4092], struct.unpack_from("<I", data, at + 4092)
+        if u32_crc(payload + struct.pack("<II", section.crc, number)) != stored:
+            raise FormatError(f"seconds: chunk {number} CRC-32 mismatch")
+        payload_crcs += struct.pack("<I", u32_crc(payload))
+        bits = int.from_bytes(payload, "little")
+        lowest_first += [bits >> (width * k) & ((1 << width) - 1) for k in range(per_chunk)]
+        if bits >> (width * per_chunk):
+            raise FormatError(f"seconds: chunk {number} has bits behind its last number")
+    if u32_crc(payload_crcs) != section.crc:
+        raise FormatError("seconds: the CRC-32 of all chunks isn't the record's")
+    if any(lowest_first[h.count :]):
+        raise FormatError("seconds: a number behind the last point's")
+    if max(lowest_first) >= h.t_step:
+        raise FormatError("seconds: one as large as the time step")
+    if times is None:
+        return None
+    # The order of the time index's last level: the buckets by their numbers with the bits reversed, a bucket's points by place
+    reverse = [int(format(b, f"0{h.wm_bits}b")[::-1], 2) for b in range(max(times) + 1)]
+    seconds = [0] * h.count
+    for i, second in zip(sorted(range(h.count), key=lambda i: reverse[times[i]]), lowest_first):
+        seconds[i] = second
+    all_times = [h.t_epoch + b * h.t_step + s for b, s in zip(times, seconds)]
+    if min(all_times) != (h.epoch_slot["t_data_min"] if h.epoch_slot else h.t_epoch) or max(all_times) != t_max:
+        raise FormatError("seconds: the first or last time isn't the header's")
+    return seconds
 
 
 def decode_by_time(data: bytes, section, codes, times, max_bucket: int) -> None:
@@ -1809,6 +1864,8 @@ def run_golden_suite(golden_dir: pathlib.Path) -> int:
                 assert res["codes"] == case["codes"], (case["name"], "codes mismatch")
             if "times" in case:
                 assert res["times"] == case["times"], (case["name"], "times mismatch")
+            if "times_crc32" in case and res["times"] is not None:
+                assert zlib.crc32(struct.pack(f"<{res['count']}q", *res["times"])) == case["times_crc32"], (case["name"], "times mismatch")
             if "buckets" in case:
                 assert res["wm"] is not None and res["wm"]["buckets"] == case["buckets"], (case["name"], "wm buckets mismatch")
             if "max_cell" in case:

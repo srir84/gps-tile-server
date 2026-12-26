@@ -455,8 +455,6 @@ static int put_degrees(char *out, size_t size, double v, double low, double high
 struct csv_ctx {
     struct text *out;
     const struct area_box *box;
-    int64_t t_epoch;
-    uint32_t t_step;
 };
 
 static int csv_append_bytes(struct text *t, const char *s, size_t len)
@@ -534,14 +532,7 @@ static int csv_emit_ts(uint32_t x, uint32_t y, int64_t ts, void *context)
     return csv_append_bytes(c->out, row, (size_t)n);
 }
 
-static int csv_emit_timed(uint32_t x, uint32_t y, uint16_t bkt, void *context)
-{
-    struct csv_ctx *c = context;
-    int64_t ts = c->t_epoch + (int64_t)bkt * (int64_t)c->t_step;
-    return csv_emit_ts(x, y, ts, context);
-}
-
-static int csv_emit_man_plain(uint32_t x, uint32_t y, int64_t ts, void *context)
+static int csv_emit_notime(uint32_t x, uint32_t y, int64_t ts, void *context)
 {
     (void)ts;
     return csv_emit_plain(x, y, context);
@@ -970,6 +961,18 @@ int gpsw_verify_counts_wire(const unsigned char *buf, uint32_t len, int return_c
     return commit_text(&t);
 }
 
+/* `grid` is only there if the times are known to the second: then the first one isn't where its step begins. */
+static void add_times(struct text *t, const struct manifest *man, const struct tilefile *tf)
+{
+    struct shown_times w;
+    if (manifest_shown_times(man, tf, &w) != 0)
+        return;
+    text_add(t, ",\"time\":{\"min\":%" PRId64 ",\"max\":%" PRId64 ",\"step\":%" PRIu32 ",\"bits\":%" PRIu32, w.min, w.max, w.step, w.bits);
+    if (w.seconds)
+        text_add(t, ",\"grid\":%" PRId64, w.grid);
+    text_add(t, "}");
+}
+
 int gpsw_info_json(const struct gpsw_ds *ds)
 {
     start(ds);
@@ -990,19 +993,7 @@ int gpsw_info_json(const struct gpsw_ds *ds)
     text_add(&t, ",\"format\":%d", is_v2 ? 2 : 1);
     if (ds->v_tag[0] != '\0')
         text_add(&t, ",\"v\":\"%s\"", ds->v_tag);
-    int64_t tmin = 0, tmax = 0;
-    uint32_t tstep = 0u, tbits = 0u;
-    int has_t = ds->man != NULL ? (manifest_time_info(ds->man, &tmin, &tmax, &tstep, &tbits) == 0)
-                                : (tilefile_time_info(&ds->tf, &tmin, &tmax, &tstep, &tbits) == 0);
-    if (has_t && ds->man == NULL) {
-        struct gpt2_epoch_slot es;
-        if (tilefile_epoch_slot_info(&ds->tf, &es))
-            tmin = es.t_data_min_q;
-    }
-    if (has_t) {
-        text_add(&t, ",\"time\":{\"min\":%" PRId64 ",\"max\":%" PRId64 ",\"step\":%" PRIu32 ",\"bits\":%" PRIu32 "}",
-                 tmin, tmax, tstep, tbits);
-    }
+    add_times(&t, ds->man, &ds->tf);
     uint64_t by_time = 0u;
     if (ds->man != NULL) {
         uint64_t sbs = 0u, pyrs = 0u;
@@ -1085,19 +1076,7 @@ int gpsw_tilejson(const struct gpsw_ds *ds, const char *scheme, const char *host
     text_add(&t, "\",\"max_pixel_count\":[");
     for (unsigned z = 0u; z <= GEO_MAX_ZOOM; z++)
         text_add(&t, "%" PRIu64 "%s", h->max_pixel_count[z], z < GEO_MAX_ZOOM ? "," : "]");
-    int64_t tmin = 0, tmax = 0;
-    uint32_t tstep = 0u, tbits = 0u;
-    int has_t = ds->man != NULL ? (manifest_time_info(ds->man, &tmin, &tmax, &tstep, &tbits) == 0)
-                                : (tilefile_time_info(&ds->tf, &tmin, &tmax, &tstep, &tbits) == 0);
-    if (has_t && ds->man == NULL) {
-        struct gpt2_epoch_slot es;
-        if (tilefile_epoch_slot_info(&ds->tf, &es))
-            tmin = es.t_data_min_q;
-    }
-    if (has_t) {
-        text_add(&t, ",\"time\":{\"min\":%" PRId64 ",\"max\":%" PRId64 ",\"step\":%" PRIu32 ",\"bits\":%" PRIu32 "}",
-                 tmin, tmax, tstep, tbits);
-    }
+    add_times(&t, ds->man, &ds->tf);
     text_add(&t, "}}\n");
     return commit_text(&t);
 }
@@ -1536,12 +1515,10 @@ int gpsw_validate_bbox(const char *s)
     return GPSW_OK;
 }
 
-static int poly_csv(struct gpsw_ds *ds, const struct area_poly_result *res, const struct manifest_poly_result *man,
-                    int include_time, int headers_only)
+static int poly_csv(const struct area_poly_result *res, int include_time, int headers_only)
 {
-    g_out_u64[0] = ds->man != NULL ? man->total : res->total;
-    uint32_t rows = ds->man != NULL ? man->nrows : res->nrows;
-    g_out_u64[1] = rows;
+    g_out_u64[0] = res->total;
+    g_out_u64[1] = res->nrows;
     if (headers_only)
         return GPSW_OK;
 
@@ -1549,20 +1526,10 @@ static int poly_csv(struct gpsw_ds *ds, const struct area_poly_result *res, cons
     const struct area_box world = {.west = -180, .east = 180, .south = -GEO_MAX_LAT, .north = GEO_MAX_LAT};
     struct text t = {0};
     struct csv_ctx ctx = {.out = &t, .box = &world};
-    if (include_time && ds->man == NULL &&
-        tilefile_time_info(&ds->tf, &ctx.t_epoch, NULL, &ctx.t_step, NULL) != 0)
-        return latch_area_rc(ds, AREA_DATA_ERROR);
     text_add(&t, "%s", include_time ? "lon,lat,time_utc\n" : "lon,lat\n");
-    for (uint32_t i = 0; i < rows && !t.failed; i++) {
-        int rc;
-        if (ds->man != NULL) {
-            const struct manifest_poly_row *p = &man->rows[i];
-            rc = include_time ? csv_emit_ts(p->x, p->y, p->ts_sec, &ctx) : csv_emit_plain(p->x, p->y, &ctx);
-        } else {
-            const struct area_poly_row *p = &res->rows[i];
-            rc = include_time ? csv_emit_timed(p->x, p->y, p->bucket, &ctx) : csv_emit_plain(p->x, p->y, &ctx);
-        }
-        if (rc != 0)
+    for (uint32_t i = 0; i < res->nrows && !t.failed; i++) {
+        const struct area_poly_row *p = &res->rows[i];
+        if ((include_time ? csv_emit_ts : csv_emit_notime)(p->x, p->y, p->time, &ctx) != 0)
             t.failed = 1;
     }
     return commit_text(&t);
@@ -1586,18 +1553,16 @@ int gpsw_poly(struct gpsw_ds *ds, const char *s, int has_time, int64_t t0, int64
     struct area_poly_request req = {.has_time = has_time, .t0 = t0, .t1 = t1, .bins = bins,
                                     .export_rows = limit != 0u, .limit = limit, .include_time = include_time};
     struct area_poly_result res = {0};
-    struct manifest_poly_result man = {0};
-    st = ds->man != NULL ? manifest_poly_query_limits(ds->man, &poly, &req, NULL, &man, &why)
+    st = ds->man != NULL ? manifest_poly_query_limits(ds->man, &poly, &req, NULL, &res, &why)
                          : area_poly_query_limits(&ds->tf, &poly, &req, NULL, &res, &why);
     if (st != AREA_OK)
         rc = st == AREA_BAD_POLY || st == AREA_LIMIT ? bad_poly(st, why) : latch_area_rc(ds, st);
     else if (limit != 0u)
-        rc = poly_csv(ds, &res, &man, include_time, headers_only);
+        rc = poly_csv(&res, include_time, headers_only);
     else if (bins != 0u)
-        rc = histogram_json(ds, ds->man != NULL ? &man.hist : &res.hist);
+        rc = histogram_json(ds, &res.hist);
     else
-        rc = count_json(ds, ds->man != NULL ? man.total : res.total);
-    free(man.rows);
+        rc = count_json(ds, res.total);
     free(res.rows);
     return rc;
 }
@@ -1639,36 +1604,14 @@ int gpsw_export_csv(struct gpsw_ds *ds, const char *bbox_str, int has_time, int6
         return GPSW_E_IO; /* how many rows to look for isn't known yet */
     uint64_t rows = total < (uint64_t)limit ? total : (uint64_t)limit;
 
-    int64_t t_epoch = 0;
-    uint32_t t_step = 0u;
-    if (include_time && ds->man == NULL && tilefile_time_info(&ds->tf, &t_epoch, NULL, &t_step, NULL) != 0) {
-        ds->corrupt = 1;
-        set_err("missing time metadata");
-        return GPSW_E_CORRUPT;
-    }
     struct text t = {0};
-    struct csv_ctx ctx = {.out = &t, .box = &box, .t_epoch = t_epoch, .t_step = t_step};
-    enum area_points_status st;
-    if (include_time) {
-        if (csv_append_bytes(&t, "lon,lat,time_utc\n", 17u) != 0) {
-            free(t.data);
-            set_err("out of memory");
-            return GPSW_E_NOMEM;
-        }
-        st = ds->man != NULL
-                 ? manifest_area_points_export(ds->man, &box, has_time, t0, t1, 1, rows, csv_emit_ts, &ctx, NULL)
-                 : area_points_checked_time_bkt(&ds->tf, &box, has_time, t0, t1, rows, csv_emit_timed, &ctx, NULL);
-    } else {
-        if (csv_append_bytes(&t, "lon,lat\n", 8u) != 0) {
-            free(t.data);
-            set_err("out of memory");
-            return GPSW_E_NOMEM;
-        }
-        st = ds->man != NULL
-                 ? manifest_area_points_export(ds->man, &box, has_time, t0, t1, 0, rows, csv_emit_man_plain, &ctx, NULL)
-             : has_time ? area_points_checked_time(&ds->tf, &box, t0, t1, rows, csv_emit_plain, &ctx, NULL)
-                        : area_points_checked(&ds->tf, &box, rows, csv_emit_plain, &ctx, NULL);
-    }
+    struct csv_ctx ctx = {.out = &t, .box = &box};
+    int (*const emit)(uint32_t, uint32_t, int64_t, void *) = include_time ? csv_emit_ts : csv_emit_notime;
+    text_add(&t, "%s", include_time ? "lon,lat,time_utc\n" : "lon,lat\n");
+    const enum area_points_status st =
+        ds->man != NULL            ? manifest_area_points_export(ds->man, &box, has_time, t0, t1, include_time, rows, emit, &ctx, NULL)
+        : has_time || include_time ? area_points_checked_time(&ds->tf, &box, has_time, t0, t1, include_time, rows, emit, &ctx, NULL)
+                                   : area_points_checked(&ds->tf, &box, rows, csv_emit_plain, &ctx, NULL);
     if (st < 0) {
         free(t.data);
         int code = st == AREA_POINTS_NO_MEMORY ? AREA_NO_MEMORY
@@ -1834,7 +1777,9 @@ int gpsw_zonal(struct gpsw_ds *ds, const char *name, const char *zone, int has_t
         return 404;
     }
     struct text t = {0};
-    const struct zonal_ask ask = {has_time, t0, t1, every, zone, format == 1};
+    struct shown_times times;
+    (void)manifest_shown_times(ds->man, &ds->tf, &times);
+    const struct zonal_ask ask = {has_time, t0, t1, every, zone, format == 1, times.seconds, times.min, times.max};
     const enum zonal_status said = format == 2 ? ztable_zones(z->table[0], &t)
                                                : zonal_answer((const struct ztable *const *)z->table, z->files, ds->id, name, &ask, &t);
     int status = 200;

@@ -854,12 +854,12 @@ static void render_tile_max_and_time_max_override_log_scale_on_v1_and_v2(void)
     /* (c) timed .gpt2 */
     FILE *ft = tmpfile();
     CHECK(ft != NULL);
-    struct wm_params wp = {1700000000, 1700000010, 1700000000, 10u, 1u, 1u};
+    struct wm_params wp = {1700000000, 1700000010, 1700000000, 10u, 1u, 1u, 0};
     struct wm_tmp_factory tmpf = {render_open_tmp_cb, NULL};
     struct gpt2_writer *wt = NULL;
     CHECK(gpt2_writer_start_timed(ft, n, 0u, &wp, &tmpf, 4u << 20, &wt) == BUILD_OK);
     for (size_t i = 0u; i < n; i++)
-        CHECK(gpt2_writer_push_timed(wt, codes[i], bkts[i]) == BUILD_OK);
+        CHECK(gpt2_writer_push_timed(wt, codes[i], wp.t_epoch + (int64_t)bkts[i] * wp.t_step) == BUILD_OK);
     CHECK(gpt2_writer_finish(wt, &vh) == BUILD_OK);
     gpt2_writer_free(wt);
     size_t t_sz = 0u;

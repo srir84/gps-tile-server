@@ -284,7 +284,7 @@ async function main() {
       try {
         const vrc = mod._gpsw_verify_handle(handle, BigInt(size));
         if (c.expect === "ok") {
-          if ((c.sections || []).every((name) => name === "TORD")) {
+          if ((c.sections || []).every((name) => ["TORD", "SECS"].includes(name))) {
             assert.equal(vrc, 0, `golden ${c.name} failed verify: ${lastErr()}`);
             const info = JSON.parse(takeOut().buf.toString("utf8"));
             assert.equal(info.points, c.count, `golden ${c.name} count`);
@@ -395,7 +395,7 @@ async function main() {
       if (opened !== 0) closeFsHandle(table.handle);
     }
   }
-  assert.equal(goldenGpt, 85, "expected 85 gpt/gpt2 golden vectors");
+  assert.equal(goldenGpt, 108, "expected 108 gpt/gpt2 golden vectors");
   assert.equal(goldenSidecars, 113, "expected 113 sidecar golden vectors");
   assert.equal(goldenTables, 95, "expected 95 golden tables of zones");
   assert.equal(goldenCounts, 17, "expected 17 counts golden vectors");
@@ -438,6 +438,13 @@ async function main() {
     execFileSync(BIN, ["build", "--time-step", String(tStep), "-o", fGpt2Timed, fPtsTimed]);
     const fGpt2Both = path.join(tmp, "dense-both.gpt2"); // the same points, in the order of time, too (step 47)
     execFileSync(BIN, ["build", "--time-step", String(tStep), "--by-time", "-o", fGpt2Both, fPtsTimed]);
+
+    // The same places with times at any second, and a file that keeps these, by place and by time (step 49)
+    const fGpt2Exact = path.join(tmp, "dense-exact.gpt2");
+    for (let i = 0; i < N_TIMED; i++) bufTimed.writeBigInt64LE(bufTimed.readBigInt64LE(i * 24 + 16) + BigInt(rng.int(0, tStep - 1)), i * 24 + 16);
+    fs.writeFileSync(path.join(tmp, "dense_exact.bin"), bufTimed);
+    execFileSync(BIN, ["import", "--raw", "24", "--strict", "-o", path.join(tmp, "dense_exact.pts"), path.join(tmp, "dense_exact.bin")]);
+    execFileSync(BIN, ["build", "--time-step", String(tStep), "--seconds", "--by-time", "-o", fGpt2Exact, path.join(tmp, "dense_exact.pts")]);
 
     // 8,000 untimed points for v1 .gpt & untimed v2 .gpt2
     const N_PLAIN = 8000;
@@ -496,6 +503,7 @@ async function main() {
       { id: "untimed-v2", path: fGpt2Untimed, timed: false, bounds: [-122.6, 37.5, -122.0, 38.1] },
       { id: "dense-timed", path: fGpt2Timed, timed: true, tMin: tBase, tStep, tBuckets: 100, bounds: [-74.05, 40.68, -73.90, 40.82] },
       { id: "dense-both", path: fGpt2Both, timed: true, tMin: tBase, tStep, tBuckets: 100, bounds: [-74.05, 40.68, -73.90, 40.82] },
+      { id: "dense-exact", path: fGpt2Exact, timed: true, bounds: [-74.05, 40.68, -73.90, 40.82] },
       { id: "multi-seg", path: fManGpsm, timed: true, isManifest: true, manDir, files: 2, bounds: [-74.05, 40.68, -73.90, 40.82] },
       { id: "multi-rolled", path: fRolledGpsm, timed: true, isManifest: true, manDir: rolledDir, files: 3, bounds: [-74.05, 40.68, -73.90, 40.82] },
     ];
@@ -1222,20 +1230,25 @@ async function main() {
           assert.deepEqual(await openZones(tablesOf(d)), []);
           const list = JSON.parse(dec.decode((await compareZonal(d.id, "", 200)).body));
           assert.deepEqual(list.zones.map((z) => [z.name, z.count]), [["a-0_z", 2], ["areas", 13]]);
-          const { min, max, step } = d.timed ? JSON.parse(dec.decode(httpCall({ pathname: "/api/datasets" }).body)).datasets.find((x) => x.id === d.id).time : {};
+          const { min, max, step, grid } = d.timed ? JSON.parse(dec.decode(httpCall({ pathname: "/api/datasets" }).body)).datasets.find((x) => x.id === d.id).time : {};
+          assert.equal(grid !== undefined, d.id === "dense-exact"); // then a part of a step can't be counted: that is refused (422)
+          const answers = { 200: 0, 422: 0 };
           for (let i = 0; i < 60; i++) {
             let query = `?zones=${rng.int(0, 3) ? "areas" : "a-0_z"}`;
             if (rng.int(0, 2) === 0) query += `&zone=${["0", "1%C3%A9", "2", "12", "7+%2B", "7%20%2b", "7++", "nobody", ""][rng.int(0, 8)]}`;
             if (d.timed && rng.int(0, 2)) {
-              const span = d.isManifest && rng.int(0, 1) ? 50 * step : max - min, at = min + rng.int(-2 * step, span), end = at + rng.int(0, span);
+              const span = d.isManifest && rng.int(0, 1) ? 50 * step : max - min;
+              let at = min + rng.int(-2 * step, span), end = at + rng.int(0, span);
+              if (grid !== undefined && rng.int(0, 2)) [at, end] = [Math.floor((at - grid) / step) * step + grid, Math.floor((end - grid) / step + 1) * step + grid - 1];
               query += `&t0=${at}&t1=${end}`;
               if (rng.int(0, 2)) query += `&every=${step * Math.max(1, Math.ceil((end - at) / step / rng.int(1, 200)))}`;
             } else if (d.timed && rng.int(0, 2) === 0) query += `&every=${step * (d.isManifest ? 500 : 1) * rng.int(1, 40)}`;
             if (rng.int(0, 1)) query += `&format=${["json", "csv", "gpzone"][rng.int(0, 2)]}`;
             if (rng.int(0, 2) === 0) query += "&snapshot=V";
             if (rng.int(0, 2) === 0) query += query.includes("areas") ? "&zv=Z" : "&zv=x";
-            await compareZonal(d.id, query);
+            answers[(await compareZonal(d.id, query)).status]++;
           }
+          assert.ok(answers[200] >= 15 && (grid === undefined || answers[422] >= 5), JSON.stringify(answers));
           for (const [query, status] of [
             ["?zones=areas&other=1", 400], ["?zones=areas&zones=areas", 400], ["?zones=%XX", 400], ["?zones=", 400], ["?zones=UP", 400], ["?t0=1&t1=2", 400], [`?zones=${"a".repeat(33)}`, 400], ["?zones=a%62", 404],
             ["?zones=areas&zone=1&zone=2", 400], ["?zones=areas&zone=%", 400], [`?zones=areas&zone=${"1".repeat(65)}`, 400], [`?zones=areas&zone=${"1".repeat(64)}`, 404], ["?zones=areas&zone=3+%2B", 200], ["?zones=areas&zone=3%20%2B", 200], ["?zones=areas&zone=3++", 404], ["?zones=areas&zone=3%2B%2B", 404],

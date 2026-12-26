@@ -116,6 +116,8 @@ int tilefile_time_info(const struct tilefile *tf, int64_t *time_min, int64_t *ti
                        uint32_t *time_step, uint32_t *time_bits);
 struct gpt2_epoch_slot;
 int tilefile_epoch_slot_info(const struct tilefile *tf, struct gpt2_epoch_slot *out);
+/* The first and the last of a timed file's times, as it knows them: to the second, or the starts of two steps. */
+void tilefile_time_limits(const struct tilefile *tf, int64_t *first, int64_t *last);
 /* Counts points of tile zoom/x/y within inclusive quantized [t0, t1] into *count_out.
  * Returns 0 on success, -1 on invalid tile/no-time/t0>t1, -2 on OOM, -3 on corrupt data, or -4 on I/O error. */
 int tilefile_count_tile_time(const struct tilefile *tf, unsigned zoom, uint32_t x, uint32_t y,

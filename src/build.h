@@ -45,7 +45,8 @@ enum build_status {
     BUILD_BAD_TIME,            /* corrupt timed .pts header, wrong count, or out-of-range timestamp */
     BUILD_TIME_NEEDS_V2,       /* timed input given with --format v1 */
     BUILD_TIME_STEP_TOO_SMALL, /* explicit --time-step cannot fit [t_min, t_max] in 16 bits */
-    BUILD_BAD_GRID_SLOT        /* --grid A:S input empty, spans multiple slots, or mismatches --slot K */
+    BUILD_BAD_GRID_SLOT,       /* --grid A:S input empty, spans multiple slots, or mismatches --slot K */
+    BUILD_STEP_TOO_LONG        /* the points' seconds don't fit into 16 bits: the time step has more than WM_SECONDS_MOST_STEP */
 };
 
 struct build_finish_opts {
@@ -60,6 +61,7 @@ struct build_finish_opts {
     int has_slot;                  /* 1 when --slot K pins the expected epoch slot index */
     int64_t want_slot;             /* expected slot index K when has_slot == 1 */
     int by_time;                   /* 1: the points once more, in the order of their times (gpt2_writer_set_time_order) */
+    int seconds;                   /* 1: their seconds, too (gpt2_writer_set_seconds) */
 };
 
 struct build;

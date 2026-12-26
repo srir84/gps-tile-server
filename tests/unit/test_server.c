@@ -268,15 +268,15 @@ static unsigned char *srv_make_timed_ds(size_t *sz_out)
     FILE *f = tmpfile();
     if (f == NULL)
         return NULL;
-    struct wm_params wp = {1700000000, 1700000060, 1700000000, 60u, 1u, 1u};
+    struct wm_params wp = {1700000000, 1700000060, 1700000000, 60u, 1u, 1u, 0};
     struct wm_tmp_factory tf = {srv_open_tmp, NULL};
     struct gpt2_writer *w = NULL;
     if (gpt2_writer_start_timed(f, 2u, 0u, &wp, &tf, 1u << 20, &w) != BUILD_OK) {
         fclose(f);
         return NULL;
     }
-    if (gpt2_writer_push_timed(w, geo_code(100u, 100u), 0u) != BUILD_OK ||
-        gpt2_writer_push_timed(w, geo_code(200u, 200u), 1u) != BUILD_OK) {
+    if (gpt2_writer_push_timed(w, geo_code(100u, 100u), wp.t_min) != BUILD_OK ||
+        gpt2_writer_push_timed(w, geo_code(200u, 200u), wp.t_max) != BUILD_OK) {
         gpt2_writer_free(w);
         fclose(f);
         return NULL;

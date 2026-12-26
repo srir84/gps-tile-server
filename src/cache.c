@@ -129,7 +129,7 @@ void blkcache_release(struct blkcache_entry *e)
         free(e);
 }
 
-static void shard_destroy(struct cache_shard *s)
+static SELDOM void shard_destroy(struct cache_shard *s)
 {
     if (s->ring != NULL) {
         for (size_t i = 0; i < s->ring_cnt; i++)
@@ -149,7 +149,7 @@ static void shard_destroy(struct cache_shard *s)
     }
 }
 
-struct blkcache *blkcache_new_bytes(size_t max_bytes)
+SELDOM struct blkcache *blkcache_new_bytes(size_t max_bytes)
 {
     if (max_bytes == 0u)
         return NULL;
@@ -231,9 +231,7 @@ static void shard_unlink_locked(struct cache_shard *s, struct blkcache_entry *e)
         moved->ring_idx = idx;
     }
     s->ring_cnt = last;
-    if (s->ring_cnt == 0u)
-        s->clock_hand = 0u;
-    else if (s->clock_hand >= s->ring_cnt)
+    if (s->clock_hand >= s->ring_cnt)
         s->clock_hand = 0u;
 
     s->used_bytes -= e->alloc_bytes;
@@ -295,156 +293,90 @@ struct blkcache_entry *blkcache_get(struct blkcache *c, struct blkcache_key key)
     return e;
 }
 
-struct blkcache_entry *blkcache_put(struct blkcache *c, struct blkcache_key key,
-                                    struct blkcache_entry *e, int keep_pin, int *admitted_out)
+/* Gives back a list of entries that were taken out of a shard, after its lock. */
+static void release_all(struct blkcache_entry *e)
 {
-    if (admitted_out != NULL)
-        *admitted_out = 0;
-    if (e == NULL)
-        return NULL;
-    if (c == NULL) {
-        if (keep_pin)
-            return e;
+    while (e != NULL) {
+        struct blkcache_entry *const next = e->hash_next;
+        e->hash_next = NULL;
         blkcache_release(e);
-        return NULL;
+        e = next;
     }
-    uint64_t h = hash_key(key);
-    struct cache_shard *s = &c->shards[shard_of(h)];
-    if (e->alloc_bytes > s->cap_bytes) {
-        if (keep_pin)
-            return e;
-        blkcache_release(e);
-        return NULL;
-    }
-
-    struct blkcache_entry *deferred_head = NULL;
-    struct blkcache_entry *ret = NULL;
-
-    pthread_mutex_lock(&s->lock);
-    struct blkcache_entry *existing = shard_find_locked(s, key, h);
-    if (existing != NULL) {
-        if (keep_pin) {
-            atomic_fetch_add_explicit(&existing->refcnt, 1u, memory_order_relaxed);
-            ret = existing;
-        }
-        existing->referenced = 1u;
-        if (admitted_out != NULL)
-            *admitted_out = 1;
-        /* Discard the duplicate `e` after unlocking. */
-        e->hash_next = deferred_head;
-        deferred_head = e;
-        pthread_mutex_unlock(&s->lock);
-        while (deferred_head != NULL) {
-            struct blkcache_entry *next = deferred_head->hash_next;
-            deferred_head->hash_next = NULL;
-            blkcache_release(deferred_head);
-            deferred_head = next;
-        }
-        return ret;
-    }
-
-    /* Pre-check evictable unpinned space BEFORE unlinking anything, so a shard saturated by
-     * pinned entries never discards innocent unpinned entries only to fail admission anyway.
-     * Because blkcache_get() requires s->lock to increment refcnt, any entry with refcnt == 1
-     * here remains unpinned for the entire lock hold. */
-    if (s->used_bytes + e->alloc_bytes > s->cap_bytes) {
-        size_t need = (s->used_bytes + e->alloc_bytes) - s->cap_bytes;
-        size_t evictable = 0u;
-        for (size_t i = 0; i < s->ring_cnt && evictable < need; i++) {
-            if (atomic_load_explicit(&s->ring[i]->refcnt, memory_order_relaxed) == 1u)
-                evictable += s->ring[i]->alloc_bytes;
-        }
-        if (evictable < need) {
-            pthread_mutex_unlock(&s->lock);
-            if (keep_pin)
-                return e;
-            blkcache_release(e);
-            return NULL;
-        }
-    }
-
-    /* Ensure metadata capacity BEFORE evicting anything, so an OOM during ring/bucket growth
-     * never discards innocent resident entries only to fail admission anyway. */
-    if (shard_ensure_capacity_locked(s) != 0) {
-        pthread_mutex_unlock(&s->lock);
-        if (keep_pin)
-            return e;
-        blkcache_release(e);
-        return NULL;
-    }
-
-    /* CLOCK eviction: skip pinned entries (refcnt > 1) and give referenced entries one second chance.
-     * Reset `no_evict_steps` on every eviction so swap-with-last moving pinned entries under the
-     * hand can never cause premature loop termination: between any two evictions at most 2*ring_cnt
-     * non-evicting steps can occur (one pass to clear ref bits, one pass to hit an unpinned ref==0). */
-    size_t no_evict_steps = 0u;
-    while (s->used_bytes + e->alloc_bytes > s->cap_bytes && s->ring_cnt > 0u &&
-           no_evict_steps < s->ring_cnt * 2u + 1u) {
-        if (s->clock_hand >= s->ring_cnt)
-            s->clock_hand = 0u;
-        struct blkcache_entry *cand = s->ring[s->clock_hand];
-        /* Acquire load synchronizes with reader's acq_rel fetch_sub before deferred free. */
-        if (atomic_load_explicit(&cand->refcnt, memory_order_acquire) > 1u) {
-            no_evict_steps++;
-            s->clock_hand = (s->clock_hand + 1u) % s->ring_cnt;
-            continue;
-        }
-        if (cand->referenced) {
-            cand->referenced = 0u;
-            no_evict_steps++;
-            s->clock_hand = (s->clock_hand + 1u) % s->ring_cnt;
-            continue;
-        }
-        shard_unlink_locked(s, cand);
-        cand->hash_next = deferred_head;
-        deferred_head = cand;
-        no_evict_steps = 0u;
-    }
-
-    if (s->used_bytes + e->alloc_bytes > s->cap_bytes) {
-        /* Defensive fallback (unreachable given pre-check under s->lock): keep uncached. */
-        pthread_mutex_unlock(&s->lock);
-        while (deferred_head != NULL) {
-            struct blkcache_entry *next = deferred_head->hash_next;
-            deferred_head->hash_next = NULL;
-            blkcache_release(deferred_head);
-            deferred_head = next;
-        }
-        if (keep_pin)
-            return e;
-        blkcache_release(e);
-        return NULL;
-    }
-
-    e->key = key;
-    e->hash = h;
-    e->referenced = 1u;
-    e->ring_idx = s->ring_cnt;
-    s->ring[s->ring_cnt++] = e;
-    size_t bi = (size_t)(h & (uint64_t)(s->bucket_cnt - 1u));
-    e->hash_next = s->buckets[bi];
-    s->buckets[bi] = e;
-    s->used_bytes += e->alloc_bytes;
-    atomic_store_explicit(&s->used_bytes_pub, (uint64_t)s->used_bytes, memory_order_relaxed);
-    atomic_store_explicit(&s->entries_pub, (uint64_t)s->ring_cnt, memory_order_relaxed);
-    if (keep_pin) {
-        atomic_fetch_add_explicit(&e->refcnt, 1u, memory_order_relaxed);
-        ret = e;
-    }
-    if (admitted_out != NULL)
-        *admitted_out = 1;
-    pthread_mutex_unlock(&s->lock);
-
-    while (deferred_head != NULL) {
-        struct blkcache_entry *next = deferred_head->hash_next;
-        deferred_head->hash_next = NULL;
-        blkcache_release(deferred_head);
-        deferred_head = next;
-    }
-    return ret;
 }
 
-static void blkcache_purge_impl(struct blkcache *c, uint64_t dataset_id, int clear_all)
+/* Makes room for one entry more; what has to go for it is put in front of *out. Returns 0 if that can't be done, and then nothing goes. */
+static int make_room_locked(struct cache_shard *s, size_t bytes, struct blkcache_entry **out)
+{
+    /* Nobody holds an entry with a single reference, and as blkcache_get() needs the lock, too, it stays so. */
+    size_t room = s->cap_bytes - s->used_bytes;
+    for (size_t i = 0u; i < s->ring_cnt && room < bytes; i++) {
+        if (atomic_load_explicit(&s->ring[i]->refcnt, memory_order_relaxed) == 1u)
+            room += s->ring[i]->alloc_bytes;
+    }
+    if (room < bytes || shard_ensure_capacity_locked(s) != 0)
+        return 0;
+    /* CLOCK: the hand goes around, past those that somebody holds, and those that were asked for since it came by get a second chance. As enough of
+     * them can go, it takes at most two rounds from one that goes to the next. */
+    while (s->cap_bytes - s->used_bytes < bytes) {
+        if (s->clock_hand == s->ring_cnt)
+            s->clock_hand = 0u;
+        struct blkcache_entry *const e = s->ring[s->clock_hand];
+        if (atomic_load_explicit(&e->refcnt, memory_order_acquire) > 1u) { /* goes with the release of the last one who read it */
+            s->clock_hand++;
+        } else if (e->referenced) {
+            e->referenced = 0u;
+            s->clock_hand++;
+        } else {
+            shard_unlink_locked(s, e);
+            e->hash_next = *out;
+            *out = e;
+        }
+    }
+    return 1;
+}
+
+SMALL struct blkcache_entry *blkcache_put(struct blkcache *c, struct blkcache_key key,
+                                    struct blkcache_entry *e, int keep_pin, int *admitted_out)
+{
+    const uint64_t h = hash_key(key);
+    struct cache_shard *const s = c != NULL ? &c->shards[shard_of(h)] : NULL;
+    struct blkcache_entry *in = NULL, *out = NULL; /* what the cache has for the key now, and what goes */
+    if (s != NULL) {
+        pthread_mutex_lock(&s->lock);
+        in = shard_find_locked(s, key, h);
+        if (in != NULL) { /* another thread was faster */
+            in->referenced = 1u;
+            e->hash_next = NULL;
+            out = e;
+        } else if (make_room_locked(s, e->alloc_bytes, &out)) {
+            in = e;
+            e->key = key;
+            e->hash = h;
+            e->referenced = 1u;
+            e->ring_idx = s->ring_cnt;
+            s->ring[s->ring_cnt++] = e;
+            struct blkcache_entry **const bucket = &s->buckets[(size_t)(h & (uint64_t)(s->bucket_cnt - 1u))];
+            e->hash_next = *bucket;
+            *bucket = e;
+            s->used_bytes += e->alloc_bytes;
+            atomic_store_explicit(&s->used_bytes_pub, (uint64_t)s->used_bytes, memory_order_relaxed);
+            atomic_store_explicit(&s->entries_pub, (uint64_t)s->ring_cnt, memory_order_relaxed);
+        }
+        if (in != NULL && keep_pin)
+            atomic_fetch_add_explicit(&in->refcnt, 1u, memory_order_relaxed);
+        pthread_mutex_unlock(&s->lock);
+        release_all(out);
+    }
+    if (admitted_out != NULL)
+        *admitted_out = in != NULL;
+    if (keep_pin)
+        return in != NULL ? in : e;
+    if (in == NULL)
+        blkcache_release(e);
+    return NULL;
+}
+
+static SELDOM void blkcache_purge_impl(struct blkcache *c, uint64_t dataset_id, int clear_all)
 {
     if (c == NULL || (!clear_all && dataset_id == 0u))
         return;
@@ -464,12 +396,7 @@ static void blkcache_purge_impl(struct blkcache *c, uint64_t dataset_id, int cle
             }
         }
         pthread_mutex_unlock(&s->lock);
-        while (deferred_head != NULL) {
-            struct blkcache_entry *next = deferred_head->hash_next;
-            deferred_head->hash_next = NULL;
-            blkcache_release(deferred_head);
-            deferred_head = next;
-        }
+        release_all(deferred_head);
     }
 }
 

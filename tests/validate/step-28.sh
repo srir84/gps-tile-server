@@ -690,7 +690,7 @@ try:
                 toEl.value = String({win_b});
                 toEl.dispatchEvent(new Event('change', {{bubbles: true}}));
                 let primed = await waitFrame(); // maybe one for the first of the two changes comes before it
-                while (primed.t1 - primed.t0 !== {win_b * t_step}) primed = await waitFrame();
+                while (primed.t1 - primed.t0 !== {(win_b + 1) * t_step - 1}) primed = await waitFrame();
                 const primedSpan = primed.t1 - primed.t0;
                 const playCommits = [];
                 let lastPlay = performance.now();
@@ -744,7 +744,7 @@ try:
             assert stats["tileRemovals"] == 0, stats
             assert stats["blobCreated"] == stats["blobRevoked"] == 0, stats  # tiles are painted from numbers
             assert stats["freshTileFetches"] >= 60 * 12, stats
-            assert stats["primedSpan"] == win_b * t_step and stats["playWindowSpan"] == win_b * t_step, stats
+            assert stats["primedSpan"] == stats["playWindowSpan"] == (win_b + 1) * t_step - 1, stats
             assert stats["readyP95"] <= 16.7, f"Chrome scrub ready p95 {stats['readyP95']:.2f}ms > 16.7ms ({stats})"
             assert stats["commitP50"] <= 18.0 and stats["commitP95"] <= 22.0 and stats["avgCommitMs"] <= 19.0, stats
             assert stats["playP50"] <= 18.5 and stats["playP95"] <= 22.0, stats

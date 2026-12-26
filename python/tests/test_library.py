@@ -675,6 +675,37 @@ def test_effort_lets_a_polygon_do_more(tmp_path: pathlib.Path) -> None:
         assert n // 4 < want < n * 3 // 4
 
 
+def test_a_file_can_keep_the_seconds(tmp_path: pathlib.Path) -> None:
+    """catches: `seconds` that doesn't reach the program from one of the functions that make files, so that times are rounded, or a window that ends
+    in the middle of a time step takes all of it (step 49)"""
+    pa = pytest.importorskip("pyarrow")
+    r = np.random.default_rng(49)
+    n = 20_000
+    x, y = r.integers(0, 2 ** 32, n), r.integers(2 ** 30, 3 * 2 ** 30, n)
+    lon, lat = _middle(x, y)
+    t = FIRST + r.integers(0, 5 * 86400, n)
+    table = pa.table({"lon": lon, "lat": lat, "time": t})
+    pts = tmp_path / "given.pts"
+    raw = np.rec.fromarrays([lon, lat, t], dtype=[("lon", "<f8"), ("lat", "<f8"), ("t", "<i8")])
+    (tmp_path / "given.bin").write_bytes(raw.tobytes())
+    _cli("import", "--raw", 24, "-o", pts, tmp_path / "given.bin")
+    made = [lambda **k: gt.from_numpy(lon, lat, time=t, **k), lambda **k: gt.from_arrow(table, time="time", **k), lambda **k: gt.build(pts, **k)]
+    for i, make in enumerate(made):
+        with make(time_step=3600, seconds=True, out=tmp_path / f"exact-{i}.gpt2") as ds:
+            about = ds.info()
+            assert (about.time_min, about.time_max, about.time_step) == (t.min(), t.max(), 1)
+            rows = ds.rows(columns=["x", "y", "time"]).to_numpy()
+            assert sorted(zip(rows["x"].tolist(), rows["y"].tolist(), rows["time"].astype("datetime64[s]").astype(np.int64).tolist())) == sorted(
+                zip(x.tolist(), y.tolist(), t.tolist()))
+            for t0, t1 in np.sort(r.integers(t.min(), t.max(), (20, 2))).tolist():
+                assert ds.count(t0=t0, t1=t1) == ((t >= t0) & (t <= t1)).sum()
+            assert int(ds.quantiles(0.5).astype("datetime64[s]").astype(np.int64)) == np.sort(t)[n // 2 - 1]
+    with gt.from_numpy(lon, lat, time=t, time_step=3600, out=tmp_path / "steps.gpt2") as ds:
+        assert ds.info().time_step == 3600
+    with pytest.raises(ValueError, match="needs the points' times"):
+        gt.from_numpy(lon, lat, seconds=True)
+
+
 def test_refusals_say_why(points: Points, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """catches: a wrong question that gets an answer, or an error that doesn't tell what to do (step 44)"""
     ring = [(0, 0), (1, 0), (1, 1)]

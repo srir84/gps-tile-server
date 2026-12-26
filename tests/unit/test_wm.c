@@ -188,6 +188,15 @@ static void wm_params_and_filter_respect_quantized_interval_and_partition_additi
     CHECK_EQ_U64(16u, p.wm_bits);
     CHECK_EQ_U64(60480u, p.max_bucket);
 
+    /* Without a step of its own data gets the shortest of these in which its span fits, or beyond a year just what it needs. */
+    static const uint32_t usual[] = {1u,    2u,    5u,    10u,    15u,    30u,    60u,    120u,    300u,    600u,     900u,
+                                     1800u, 3600u, 7200u, 10800u, 21600u, 43200u, 86400u, 172800u, 604800u, 2592000u, 31536000u, 31536001u};
+    for (size_t i = 0u; i + 1u < sizeof usual / sizeof usual[0]; i++) {
+        const int64_t fits = 65536 * (int64_t)usual[i];
+        CHECK(wm_choose_params(-7, -7 + fits - 1, 0u, &p, NULL) == 0 && p.t_step == usual[i] && p.max_bucket == 65535u && p.wm_bits == 16u);
+        CHECK(wm_choose_params(-7, -7 + fits, 0u, &p, NULL) == 0 && p.t_step == usual[i + 1u]);
+    }
+
     /* Too-small explicit step rejected with exact minimum required step. */
     CHECK(wm_choose_params(0, 65536, 1u, &p, &min_step) != 0);
     CHECK_EQ_U64(2u, min_step);
@@ -546,7 +555,7 @@ static void wm_roundtrip_boundaries_and_random_queries_match_linear_scan(void)
                 last3 = i;
             }
         }
-        struct wm_params p = {0, 3, 0, 1u, 2u, 3u};
+        struct wm_params p = {0, 3, 0, 1u, 2u, 3u, 0};
         FILE *sp = tmpfile(), *out = tmpfile();
         CHECK(sp != NULL && out != NULL);
         unsigned char *tmpbuf = malloc(65536u);
@@ -594,22 +603,27 @@ static void wm_roundtrip_boundaries_and_random_queries_match_linear_scan(void)
 static void wm_in_ram_and_streaming_builders_are_byte_identical(void)
 {
     static const uint32_t bits_cases[] = {1u, 2u, 5u, 16u};
-    const uint64_t n = 10000u;
-    for (size_t c = 0; c < sizeof bits_cases / sizeof bits_cases[0]; c++) {
-        uint32_t wb = bits_cases[c];
+    const int unused = dup(1);
+    CHECK(unused >= 0 && close(unused) == 0);
+    for (size_t c = 0; c < 240u; c++) {
+        /* With few points the halves of a level, which lie in two files, meet anywhere in a word, and both can be in it. */
+        const uint64_t n = c < 4u ? (c == 1u ? 600000u : 10000u) : 1u + check_rand() % 200u;
+        uint32_t wb = bits_cases[c % 4u];
         uint32_t mask = (1u << wb) - 1u;
         FILE *spool = tmpfile();
         CHECK(spool != NULL);
         uint32_t max_b = 0;
+        uint64_t sum = 0;
         for (uint64_t i = 0; i < n; i++) {
             uint16_t v = (uint16_t)(check_rand() & mask);
             if (v > max_b)
                 max_b = v;
+            sum += v;
             unsigned char b[2];
             store_le16(b, v);
             CHECK(fwrite(b, 1, 2, spool) == 2);
         }
-        struct wm_params p = {0, (int64_t)max_b, 0, 1u, wb, max_b};
+        struct wm_params p = {0, (int64_t)max_b, 0, 1u, wb, max_b, 0};
         struct wm_tmp_factory tf = {open_tmp_cb, NULL};
 
         FILE *out_ram = tmpfile();
@@ -617,8 +631,16 @@ static void wm_in_ram_and_streaming_builders_are_byte_identical(void)
         CHECK(out_ram != NULL && out_stream != NULL);
         uint64_t b_ram = 0, b_str = 0;
         uint32_t crc_ram = 0, crc_str = 0;
-        CHECK(wm_write_section(out_ram, spool, n, &p, &tf, 64u << 20, NULL, &b_ram, &crc_ram) == BUILD_OK);
-        CHECK(wm_write_section(out_stream, spool, n, &p, &tf, 0u, NULL, &b_str, &crc_str) == BUILD_OK);
+        /* The one with files first: it leaves the caller's file as it is, and the index's behind the index. */
+        CHECK(wm_write_section(out_stream, spool, n, &p, &tf, 0u, &sum, &b_str, &crc_str) == BUILD_OK);
+        CHECK(ftello(out_stream) == (off_t)b_str);
+        CHECK(wm_write_section(out_ram, spool, n, &p, &tf, 64u << 20, &sum, &b_ram, &crc_ram) == BUILD_OK);
+        CHECK(ftello(out_ram) == (off_t)b_ram);
+        /* Buckets that don't add up to what the caller has counted have changed in the file. */
+        const uint64_t wrong = c % 3u == 0u ? sum - 1u : sum + 1u;
+        FILE *out_wrong = tmpfile();
+        CHECK(out_wrong != NULL && wm_write_section(out_wrong, spool, n, &p, &tf, c / 4u % 2u == 0u ? 0u : 64u << 20, &wrong, NULL, NULL) == BUILD_TEMP_ERROR);
+        fclose(out_wrong);
         CHECK_EQ_U64(b_ram, b_str);
         CHECK_EQ_U64(crc_ram, crc_str);
         size_t sz_ram = 0, sz_str = 0;
@@ -632,6 +654,8 @@ static void wm_in_ram_and_streaming_builders_are_byte_identical(void)
         fclose(out_stream);
         fclose(spool);
     }
+    const int now = dup(1);
+    CHECK(now == unused && close(now) == 0); /* the number is free again: all temporary files are closed */
 }
 
 static int cmp_radix_pair(const void *a, const void *b)
@@ -945,7 +969,7 @@ static void corrupt_wm_sections_and_bad_headers_are_rejected(void)
     fclose(disk_f);
 
     /* 12. Failing temp-file factory in wm_write_section returns BUILD_TEMP_ERROR with preserved errno,
-     *     and gpt2_writer_push_timed rejects out-of-range bucket > max_bucket with BUILD_BAD_TIME. */
+     *     and gpt2_writer_push_timed rejects a time outside of the file's with BUILD_BAD_TIME. */
     {
         FILE *sp = tmpfile(), *outf = tmpfile();
         CHECK(sp != NULL && outf != NULL);
@@ -954,7 +978,7 @@ static void corrupt_wm_sections_and_bad_headers_are_rejected(void)
             store_le16(b2, (uint16_t)i);
             CHECK(fwrite(b2, 1, 2, sp) == 2);
         }
-        struct wm_params wp = {0, 3, 0, 1u, 2u, 3u};
+        struct wm_params wp = {0, 3, 0, 1u, 2u, 3u, 0};
         struct wm_tmp_factory bad_tf = {fail_tmp_cb, NULL};
         uint64_t wb = 0;
         uint32_t wcrc = 0;
@@ -968,8 +992,50 @@ static void corrupt_wm_sections_and_bad_headers_are_rejected(void)
 
         struct gpt2_writer *gw = NULL;
         CHECK(gpt2_writer_start_timed(outf, 2u, 0u, &wp, &good_tf, 64u << 20, &gw) == BUILD_OK);
-        CHECK(gpt2_writer_push_timed(gw, 10u, 4u) == BUILD_BAD_TIME); /* > max_bucket (3) */
+        CHECK(gpt2_writer_push_timed(gw, 10u, 4) == BUILD_BAD_TIME); /* the last bucket is 3 */
+        CHECK(gpt2_writer_push_timed(gw, 10u, -1) == BUILD_BAD_TIME);
         gpt2_writer_free(gw);
+
+        /* No point in the first step or in the last one, though both have a bucket's number of two bits: a reader wouldn't see it. In steps of ten
+         * seconds, one second beside the first or the last matters only to a file that knows its points' seconds. */
+        const struct wm_params ten = {0, 39, 0, 10u, 2u, 3u, 0};
+        for (int way = 0; way < 9; way++) {
+            const struct build_header two = {.count = 2u, .max_x = 1u, .max_y = 3u};
+            const struct wm_params *const p = way < 3 ? &wp : &ten;
+            CHECK(ftruncate(fileno(outf), 0) == 0 && fseeko(outf, 0, SEEK_SET) == 0);
+            CHECK(gpt2_writer_start_timed(outf, 2u, 0u, p, &good_tf, 64u << 20, &gw) == BUILD_OK);
+            CHECK(way < 6 || gpt2_writer_set_seconds(gw) == BUILD_OK);
+            CHECK(gpt2_writer_push_timed(gw, 10u, way % 3 == 1 ? 1 : 0) == BUILD_OK);
+            CHECK(gpt2_writer_push_timed(gw, 11u, way % 3 == 2 ? p->t_max - 1 : p->t_max) == BUILD_OK);
+            CHECK(gpt2_writer_finish(gw, &two) == (way % 3 == 0 || way / 3 == 1 ? BUILD_OK : BUILD_BAD_TIME));
+            gpt2_writer_free(gw);
+        }
+
+        /* Points of one place come in the order of their times, also within a step. */
+        CHECK(ftruncate(fileno(outf), 0) == 0 && fseeko(outf, 0, SEEK_SET) == 0);
+        CHECK(gpt2_writer_start_timed(outf, 4u, 0u, &ten, &good_tf, 64u << 20, &gw) == BUILD_OK);
+        CHECK(gpt2_writer_push_timed(gw, 10u, 25) == BUILD_OK);
+        CHECK(gpt2_writer_push_timed(gw, 10u, 24) == BUILD_WRITE_ERROR);
+        CHECK(gpt2_writer_push_timed(gw, 10u, 25) == BUILD_OK);
+        CHECK(gpt2_writer_push_timed(gw, 11u, 0) == BUILD_OK);
+        gpt2_writer_free(gw);
+
+        /* A file can know its points' seconds if a time step has at most 65,536 of them, and says so also if each step is one second. */
+        static const uint32_t steps[] = {1u, 2u, 65536u, 65537u};
+        for (unsigned i = 0u; i < 4u; i++) {
+            const struct wm_params time = {.t_max = 4 * (int64_t)steps[i] - 1, .t_step = steps[i], .wm_bits = 2u, .max_bucket = 3u};
+            const struct build_header two = {.count = 2u, .max_x = 1u, .max_y = 3u};
+            CHECK(ftruncate(fileno(outf), 0) == 0 && fseeko(outf, 0, SEEK_SET) == 0);
+            CHECK(gpt2_writer_start_timed(outf, 2u, 0u, &time, &good_tf, 64u << 20, &gw) == BUILD_OK);
+            CHECK(gpt2_writer_set_seconds(gw) == (i < 3u ? BUILD_OK : BUILD_STEP_TOO_LONG));
+            if (i < 3u) {
+                CHECK(gpt2_writer_push_timed(gw, 10u, 0) == BUILD_OK && gpt2_writer_push_timed(gw, 11u, time.t_max) == BUILD_OK);
+                CHECK(gpt2_writer_finish(gw, &two) == BUILD_OK && fseeko(outf, 20, SEEK_SET) == 0);
+                const int flags = fgetc(outf);
+                CHECK(flags != EOF && ((unsigned)flags & GPT2_FLAG_SECONDS) != 0u);
+            }
+            gpt2_writer_free(gw);
+        }
         fclose(sp);
         fclose(outf);
     }
@@ -1111,30 +1177,18 @@ static void *quad_par_caller(void *arg)
 
 struct export_check_ctx {
     const uint64_t *want_codes;
-    const uint16_t *want_bkts;
+    const int64_t *want_times; /* NULL: not asked for */
     size_t want_n;
     size_t got_n;
     size_t stop_after;
     int mismatch;
 };
 
-static int export_check_cb(uint32_t x, uint32_t y, void *ctx)
+static int export_check_cb(uint32_t x, uint32_t y, int64_t time, void *ctx)
 {
     struct export_check_ctx *c = ctx;
     uint64_t code = geo_code(x, y);
-    if (c->got_n >= c->want_n || c->want_codes[c->got_n] != code) {
-        c->mismatch = 1;
-        return 1;
-    }
-    c->got_n++;
-    return (c->stop_after > 0 && c->got_n >= c->stop_after) ? 1 : 0;
-}
-
-static int export_check_bkt_cb(uint32_t x, uint32_t y, uint16_t bkt, void *ctx)
-{
-    struct export_check_ctx *c = ctx;
-    uint64_t code = geo_code(x, y);
-    if (c->got_n >= c->want_n || c->want_codes[c->got_n] != code || c->want_bkts[c->got_n] != bkt) {
+    if (c->got_n >= c->want_n || c->want_codes[c->got_n] != code || (c->want_times != NULL && c->want_times[c->got_n] != time)) {
         c->mismatch = 1;
         return 1;
     }
@@ -1267,10 +1321,10 @@ static void timed_gpt2_render_area_and_export_match_brute_force_oracle(void)
         {.x0 = UINT32_MAX - 1000u, .y0 = UINT32_MAX - 1000u, .x1 = UINT32_MAX, .y1 = UINT32_MAX},
     };
     uint64_t *want_exp = malloc(n * sizeof *want_exp);
-    uint16_t *want_bkts = malloc(n * sizeof *want_bkts);
-    CHECK(want_exp != NULL && want_bkts != NULL);
+    int64_t *want_times = malloc(n * sizeof *want_times);
+    CHECK(want_exp != NULL && want_times != NULL);
     for (size_t bi = 0; bi < sizeof boxes / sizeof boxes[0]; bi++) {
-        /* Full-span bucket extraction (has_time = 0) must still emit exact WM buckets! */
+        /* Without a window, too, each point has its time. */
         size_t full_n = 0;
         for (size_t i = 0; i < n; i++) {
             uint32_t wx, wy;
@@ -1279,21 +1333,20 @@ static void timed_gpt2_render_area_and_export_match_brute_force_oracle(void)
                 continue;
             int64_t raw_ts = (int64_t)(sorted[i].tkey ^ (UINT64_C(1) << 63));
             want_exp[full_n] = sorted[i].code;
-            want_bkts[full_n] = wm_bucket_of(wp, raw_ts);
+            want_times[full_n] = wp->t_epoch + (int64_t)wm_bucket_of(wp, raw_ts) * wp->t_step;
             full_n++;
         }
-        struct export_check_ctx fctx = {want_exp, want_bkts, full_n, 0, 0, 0};
+        struct export_check_ctx fctx = {want_exp, want_times, full_n, 0, 0, 0};
         uint64_t f_emitted = 0;
-        CHECK(area_points_checked_time_bkt(&tf, &boxes[bi], 0, 0, 0, UINT64_MAX, export_check_bkt_cb, &fctx,
-                                           &f_emitted) == AREA_POINTS_OK);
+        CHECK(area_points_checked_time(&tf, &boxes[bi], 0, 0, 0, 1, UINT64_MAX, export_check_cb, &fctx, &f_emitted) == AREA_POINTS_OK);
         CHECK(fctx.mismatch == 0);
         CHECK_EQ_U64(full_n, fctx.got_n);
         CHECK_EQ_U64(full_n, f_emitted);
 
         /* limit == 0 must emit 0 points. */
-        struct export_check_ctx zctx = {want_exp, want_bkts, full_n, 0, 0, 0};
+        struct export_check_ctx zctx = {want_exp, want_times, full_n, 0, 0, 0};
         uint64_t z_emitted = 99u;
-        CHECK(area_points_checked_time_bkt(&tf, &boxes[bi], 0, 0, 0, 0u, export_check_bkt_cb, &zctx, &z_emitted) ==
+        CHECK(area_points_checked_time(&tf, &boxes[bi], 0, 0, 0, 1, 0u, export_check_cb, &zctx, &z_emitted) ==
               AREA_POINTS_OK);
         CHECK(zctx.got_n == 0u && z_emitted == 0u);
 
@@ -1311,7 +1364,7 @@ static void timed_gpt2_render_area_and_export_match_brute_force_oracle(void)
                 uint16_t b = wm_bucket_of(wp, raw_ts);
                 if (!flt.empty && b >= flt.lo && b <= flt.hi) {
                     want_exp[wn] = sorted[i].code;
-                    want_bkts[wn] = b;
+                    want_times[wn] = wp->t_epoch + (int64_t)b * wp->t_step;
                     wn++;
                 }
             }
@@ -1319,48 +1372,40 @@ static void timed_gpt2_render_area_and_export_match_brute_force_oracle(void)
             CHECK(area_count_checked_time(&tf, &boxes[bi], t0, t1, &got_ac, NULL) == 0);
             CHECK_EQ_U64(wn, got_ac);
 
-            /* Count-only area_points_checked_time(..., emit == NULL) must match area_count_checked_time. */
-            uint64_t count_only = UINT64_MAX;
-            CHECK(area_points_checked_time(&tf, &boxes[bi], t0, t1, UINT64_MAX, NULL, NULL, &count_only) ==
-                  AREA_POINTS_OK);
-            CHECK_EQ_U64(wn, count_only);
-
-            struct export_check_ctx ectx = {want_exp, want_bkts, wn, 0, 0, 0};
+            struct export_check_ctx ectx = {want_exp, NULL, wn, 0, 0, 0};
             uint64_t emitted = 0;
-            CHECK(area_points_checked_time(&tf, &boxes[bi], t0, t1, UINT64_MAX, export_check_cb, &ectx, &emitted) ==
+            CHECK(area_points_checked_time(&tf, &boxes[bi], 1, t0, t1, 0, UINT64_MAX, export_check_cb, &ectx, &emitted) ==
                   AREA_POINTS_OK);
             CHECK(ectx.mismatch == 0);
             CHECK_EQ_U64(wn, ectx.got_n);
             CHECK_EQ_U64(wn, emitted);
 
-            struct export_check_ctx bctx = {want_exp, want_bkts, wn, 0, 0, 0};
+            struct export_check_ctx bctx = {want_exp, want_times, wn, 0, 0, 0};
             uint64_t b_emitted = 0;
-            CHECK(area_points_checked_time_bkt(&tf, &boxes[bi], 1, t0, t1, UINT64_MAX, export_check_bkt_cb, &bctx,
-                                               &b_emitted) == AREA_POINTS_OK);
+            CHECK(area_points_checked_time(&tf, &boxes[bi], 1, t0, t1, 1, UINT64_MAX, export_check_cb, &bctx, &b_emitted) == AREA_POINTS_OK);
             CHECK(bctx.mismatch == 0);
             CHECK_EQ_U64(wn, bctx.got_n);
             CHECK_EQ_U64(wn, b_emitted);
 
             if (wn >= 5u) {
-                struct export_check_ctx lim = {want_exp, want_bkts, wn, 0, 0, 0};
+                struct export_check_ctx lim = {want_exp, NULL, wn, 0, 0, 0};
                 uint64_t lim_emitted = 0;
-                CHECK(area_points_checked_time(&tf, &boxes[bi], t0, t1, 5u, export_check_cb, &lim, &lim_emitted) ==
+                CHECK(area_points_checked_time(&tf, &boxes[bi], 1, t0, t1, 0, 5u, export_check_cb, &lim, &lim_emitted) ==
                       AREA_POINTS_OK);
                 CHECK(lim.mismatch == 0);
                 CHECK_EQ_U64(5u, lim.got_n);
                 CHECK_EQ_U64(5u, lim_emitted);
 
-                struct export_check_ctx blim = {want_exp, want_bkts, wn, 0, 0, 0};
+                struct export_check_ctx blim = {want_exp, want_times, wn, 0, 0, 0};
                 uint64_t blim_emitted = 0;
-                CHECK(area_points_checked_time_bkt(&tf, &boxes[bi], 1, t0, t1, 5u, export_check_bkt_cb, &blim,
-                                                   &blim_emitted) == AREA_POINTS_OK);
+                CHECK(area_points_checked_time(&tf, &boxes[bi], 1, t0, t1, 1, 5u, export_check_cb, &blim, &blim_emitted) == AREA_POINTS_OK);
                 CHECK(blim.mismatch == 0);
                 CHECK_EQ_U64(5u, blim.got_n);
                 CHECK_EQ_U64(5u, blim_emitted);
             }
         }
     }
-    free(want_bkts);
+    free(want_times);
     free(want_exp);
     free(sorted);
     tilefile_close(&tf);
@@ -2210,8 +2255,7 @@ static unsigned char *build_timed_gpt2_pyr_buf(const uint64_t *sorted_codes, con
         return NULL;
     }
     for (size_t i = 0u; i < n; i++) {
-        uint16_t b = wm_bucket_of(&wp, sorted_ts[i]);
-        if (gpt2_writer_push_timed(gw, sorted_codes[i], b) != BUILD_OK) {
+        if (gpt2_writer_push_timed(gw, sorted_codes[i], sorted_ts[i]) != BUILD_OK) {
             gpt2_writer_free(gw);
             fclose(out);
             return NULL;
@@ -2347,6 +2391,7 @@ static void wm_batch_total_and_partition_edge_cases_match_oracle(void)
             {0u, UINT32_MAX},
             {max_b + 1u, max_b + 5u},
             {half, half > 0u ? half - 1u : 0u}, /* empty lo > hi when half > 0 */
+            {max_b, 0u},
             {0u, 0u},
             {max_b, max_b},
             {0u, half > 0u ? half - 1u : 0u},   /* hi_excl == 2^(b-1) -> last_hi == 0 */
@@ -2436,7 +2481,7 @@ static void wm_batch_total_and_partition_edge_cases_match_oracle(void)
             tilefile_explain_get(&ex_c);
             CHECK_EQ_U64(want_psum, su);
             CHECK_EQ_U64(want_psum, sc);
-            /* Cached partition must deduplicate touching branch boundaries just like uncached mode! */
+            /* An end that two neighbors share is looked up once, with a cache as well as without one. */
             CHECK_EQ_U64(ex_u.ranks, ex_c.ranks);
             for (size_t k = 0u; k < npart; k++) {
                 CHECK_EQ_U64(want_p[k], pu[k]);
@@ -3086,7 +3131,7 @@ static unsigned char *build_raw_wm_index(const uint16_t *buckets, uint64_t n, ui
             return NULL;
         }
     }
-    struct wm_params wp;
+    struct wm_params wp = {0};
     wp.t_min = t_epoch;
     wp.t_max = (int64_t)((uint64_t)t_epoch + (uint64_t)max_bucket * (uint64_t)t_step);
     wp.t_epoch = t_epoch;
@@ -3135,7 +3180,7 @@ static void wm_order_many_matches_sorting(void)
         const int large = round >= 160u, short_ones = round % 2u == 0u; /* large: more points than one walk has room for */
         const size_t N = large ? LARGE : SMALL, most = large ? PIECES : 300u;
         const uint32_t bits = large ? 16u - round % 3u : 1u + round % 16u, all = UINT32_C(1) << bits;
-        const uint32_t lo = (uint32_t)(check_rand() % all), span = 1u + (uint32_t)(check_rand() % (all - lo));
+        const uint32_t lo = round == 162u ? 0u : (uint32_t)(check_rand() % all), span = 1u + (uint32_t)(check_rand() % (all - lo)); /* 162: many points at the first time */
         const uint32_t kinds = round % 3u == 0u ? 1u + (uint32_t)(check_rand() % 5u) : span; /* few times, or all of them */
         for (size_t i = 0u; i < N; i++)
             b[i] = (uint16_t)(lo + check_rand() % kinds * (span / kinds));
@@ -3157,6 +3202,7 @@ static void wm_order_many_matches_sorting(void)
                 sorted[n++] = b[p];
         }
         qsort(sorted, n, sizeof sorted[0], by_u16);
+        CHECK(round != 162u || sorted[n / 6u] == 0u);
 
         const size_t m = large && !short_ones ? 100u : large || round % 4u == 0u ? ASK : 1u + check_rand() % 40u;
         one_walk += n <= 65536u && m * k > 65536u;
@@ -4153,6 +4199,28 @@ static void wm_read_batch_spans_carry_hit_fence_generation_and_corrupt(void)
     CHECK(wm_cursor_error(c) == WM_E_CORRUPT);
     CHECK(wm_cursor_io_reads(c) == 5u);
     wm_cursor_free(c);
+    wm_close(wm_buf);
+
+    /* 2h. The header's tables say of chunk 0 that it has a 1-bit less than it has, and of chunk 1 that it has one more; chunk 1's own running counts
+     *     fit that, and all checksums are right. Whoever reads chunk 0 alone must notice: a rank there and one in chunk 1 wouldn't fit each other. */
+    memcpy(corrupt_raw, wm_raw, wm_sz);
+    unsigned char *const ones = corrupt_raw + crc_off + (uint64_t)params.wm_bits * cpl * 4u, *const chk1 = corrupt_raw + WM_HEADER_SIZE + WM_CHUNK_LINES * WM_LINE_BYTES;
+    store_le16(ones, (uint16_t)((ones[0] | ones[1] << 8) - 1));
+    store_le16(ones + 2, (uint16_t)((ones[2] | ones[3] << 8) + 1));
+    for (size_t ln = 0u; ln < WM_CHUNK_LINES; ln++)
+        store_le64(chk1 + ln * WM_LINE_BYTES, load_le64(chk1 + ln * WM_LINE_BYTES) - 1u);
+    store_le32(corrupt_raw + crc_off + 4u, crc32_all(chk1, WM_CHUNK_LINES * WM_LINE_BYTES));
+    new_sec_crc = crc32_all(corrupt_raw, WM_HEADER_SIZE);
+    new_sec_crc = (uint32_t)crc32(new_sec_crc, corrupt_raw + crc_off, (uInt)((uint64_t)params.wm_bits * cpl * 6u));
+    CHECK(wm_open(-1, corrupt_raw, wm_bytes, n, 0u, wm_bytes, params.t_epoch, params.t_step, params.wm_bits, new_sec_crc, &wm_buf) == TILEFILE_OK);
+    for (uint64_t chk = 0u; chk < 6u; chk++) { /* with the cache and without; the third pair: a count that reads both chunks at once */
+        wm_set_cache(wm_buf, chk % 2u == 0u ? cache : NULL, 106u + chk);
+        c = wm_cursor_new(wm_buf);
+        CHECK(c != NULL);
+        const uint64_t a = chk / 2u == 1u ? chk_span + 100u : 100u, b = chk / 2u == 0u ? 600u : chk_span + 600u;
+        CHECK(wm_range_count(c, a, b, 0u, 7u, &single_cnt) != 0 && wm_cursor_error(c) == WM_E_CORRUPT);
+        wm_cursor_free(c);
+    }
     wm_close(wm_buf);
     free(corrupt_raw);
     free(wm_raw);

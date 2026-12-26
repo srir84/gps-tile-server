@@ -269,6 +269,9 @@ class Zonal:
         if t and rng.random() < 0.75:
             length = int((t["max"] - t["min"]) * 10 ** rng.uniform(-4, 0.1))
             a = rng.randrange(t["min"] - length // 2, t["max"])
+            if "grid" in t and rng.random() < 0.8:  # it knows the points' seconds: then a table refuses windows that cut a time step
+                a -= (a - t["grid"]) % t["step"]
+                length += -(length + 1) % t["step"]
             q += f"&t0={a}&t1={a + length}"
             if rng.random() < 0.6:
                 q += f"&every={max(1, -(-(length + 1) // t['step'] // rng.randrange(1, 300))) * t['step']}"

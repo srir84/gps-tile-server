@@ -909,7 +909,7 @@ static void polygon_10000_seeded_differential_v1_and_v2(void)
                     continue;
                 CHECK(res.rows[ri].x == recs[i].x && res.rows[ri].y == recs[i].y);
                 if (req.include_time)
-                    CHECK(res.rows[ri].bucket == recs[i].bkt);
+                    CHECK(res.rows[ri].time == q);
                 ri++;
             }
             CHECK_EQ_U64(want_n, ri);

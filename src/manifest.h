@@ -67,6 +67,7 @@ struct manifest_seg {
     uint64_t fp2;
     char filename[MANIFEST_NAME_MAX];
     struct tilefile tf;
+    int64_t t_first, t_last; /* tilefile_time_limits(); not of a rollup */
 };
 
 struct manifest {
@@ -88,19 +89,6 @@ struct manifest {
     int has_notes; /* no: written by step 38 */
     struct mapstats_notes notes;
     struct manifest_seg *segs; /* [file_count]; a rollup has no slot and no times */
-};
-
-/* Staged polygon export row with exact signed Unix-second quantized timestamp (cross-slot safe). */
-struct manifest_poly_row {
-    uint32_t x, y;
-    int64_t ts_sec;
-};
-
-struct manifest_poly_result {
-    uint64_t total;
-    struct area_histogram hist;
-    struct manifest_poly_row *rows;
-    uint32_t nrows;
 };
 
 /* ---- Pure Wire Parsing & Validation (fuzzed directly by fuzz_manifest) ---- */
@@ -168,6 +156,19 @@ const struct manifest_seg *manifest_rollup(const struct manifest *m, uint32_t *s
  * for whoever wants to know each point's time: only segments, in the order of their times. Returns how many. */
 uint32_t manifest_files_to_ask(const struct manifest *m, int by_time, int has_time, int64_t t0, int64_t t1,
                                uint32_t files[MANIFEST_MAX_FILES]);
+/* The first and the last of its points' times, as tilefile_time_limits() of a file. A manifest knows the seconds if all its segments do. */
+void manifest_time_limits(const struct manifest *m, int64_t *first, int64_t *last);
+
+/* What the interfaces say of the times of a file, or of a manifest (if m isn't NULL). */
+struct shown_times {
+    int64_t min, max;      /* the first and the last time, as the points have them: seconds, or starts of time steps */
+    int64_t grid;          /* where the first one's step begins */
+    uint32_t step, bits;
+    int seconds;           /* 1: they are known to the second */
+    uint64_t seconds_bytes; /* so much of the files is for that */
+};
+/* -1: the points have no times. */
+int manifest_shown_times(const struct manifest *m, const struct tilefile *tf, struct shown_times *out);
 int manifest_time_info(const struct manifest *m, int64_t *time_min, int64_t *time_max, uint32_t *time_step,
                        uint32_t *time_bits);
 
@@ -195,7 +196,7 @@ enum area_points_status manifest_area_points_export(const struct manifest *m, co
                                                     void *ctx, uint64_t *emitted_out);
 enum area_status manifest_poly_query_limits(const struct manifest *m, const struct area_polygon *poly,
                                             const struct area_poly_request *req, const struct area_poly_limits *limits,
-                                            struct manifest_poly_result *out, const char **why_out);
+                                            struct area_poly_result *out, const char **why_out);
 
 /* ---- CLI Operations: Verify, Add, Drop, GC, Compaction & Merge ---- */
 

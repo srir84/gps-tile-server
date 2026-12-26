@@ -1360,6 +1360,18 @@ static void add_box(struct text *t, const char *name, uint64_t count, uint32_t m
         add(t, "\"%s\":[%.6f,%.6f,%.6f,%.6f]", name, geo_lon(min_x), geo_lat(max_y), geo_lon(max_x), geo_lat(min_y));
 }
 
+/* `grid` is only there if the times are known to the second: then the first one isn't where its step begins. */
+static void add_times(struct text *t, const struct manifest *man, const struct tilefile *tf)
+{
+    struct shown_times w;
+    if (manifest_shown_times(man, tf, &w) != 0)
+        return;
+    add(t, ",\"time\":{\"min\":%" PRId64 ",\"max\":%" PRId64 ",\"step\":%" PRIu32 ",\"bits\":%" PRIu32, w.min, w.max, w.step, w.bits);
+    if (w.seconds)
+        add(t, ",\"grid\":%" PRId64, w.grid);
+    add(t, "}");
+}
+
 static void add_dataset_view(struct text *t, const char *id, const struct tilefile *tf, const struct manifest *man,
                              const char *v_tag)
 {
@@ -1375,19 +1387,7 @@ static void add_dataset_view(struct text *t, const char *id, const struct tilefi
     add(t, ",\"format\":%d", is_v2 ? 2 : 1);
     if (v_tag != NULL && v_tag[0] != '\0')
         add(t, ",\"v\":\"%s\"", v_tag);
-    int64_t tmin = 0, tmax = 0;
-    uint32_t tstep = 0, tbits = 0;
-    int has_t = man != NULL ? (manifest_time_info(man, &tmin, &tmax, &tstep, &tbits) == 0)
-                            : (tilefile_time_info(tf, &tmin, &tmax, &tstep, &tbits) == 0);
-    if (has_t && man == NULL) {
-        struct gpt2_epoch_slot es;
-        if (tilefile_epoch_slot_info(tf, &es))
-            tmin = es.t_data_min_q;
-    }
-    if (has_t) {
-        add(t, ",\"time\":{\"min\":%" PRId64 ",\"max\":%" PRId64 ",\"step\":%" PRIu32 ",\"bits\":%" PRIu32 "}",
-            tmin, tmax, tstep, tbits);
-    }
+    add_times(t, man, tf);
     uint64_t by_time = 0u;
     if (man != NULL) {
         uint64_t sbs = 0u, pyrs = 0u;
@@ -1461,19 +1461,7 @@ static void add_tilejson_view(struct text *t, const char *id, const struct tilef
     add(t, "\",\"max_pixel_count\":[");
     for (unsigned z = 0u; z <= GEO_MAX_ZOOM; z++)
         add(t, "%" PRIu64 "%s", h->max_pixel_count[z], z < GEO_MAX_ZOOM ? "," : "]");
-    int64_t tmin = 0, tmax = 0;
-    uint32_t tstep = 0u, tbits = 0u;
-    int has_t = man != NULL ? (manifest_time_info(man, &tmin, &tmax, &tstep, &tbits) == 0)
-                            : (tilefile_time_info(tf, &tmin, &tmax, &tstep, &tbits) == 0);
-    if (has_t && man == NULL) {
-        struct gpt2_epoch_slot es;
-        if (tilefile_epoch_slot_info(tf, &es))
-            tmin = es.t_data_min_q;
-    }
-    if (has_t) {
-        add(t, ",\"time\":{\"min\":%" PRId64 ",\"max\":%" PRId64 ",\"step\":%" PRIu32 ",\"bits\":%" PRIu32 "}", tmin,
-            tmax, tstep, tbits);
-    }
+    add_times(t, man, tf);
     add(t, "}}\n");
 }
 
@@ -1563,8 +1551,6 @@ static int headers_is_https_proto(const char *headers, size_t headers_len)
 struct csv {
     struct client *client;
     const struct area_box *box;
-    int64_t t_epoch;
-    uint32_t t_step;
     int chunked;
     int failed;
     size_t used;
@@ -1637,14 +1623,7 @@ static int add_row_ts(uint32_t x, uint32_t y, int64_t ts, void *context)
     return 0;
 }
 
-static int add_row_timed(uint32_t x, uint32_t y, uint16_t bkt, void *context)
-{
-    struct csv *c = context;
-    int64_t ts = c->t_epoch + (int64_t)bkt * (int64_t)c->t_step;
-    return add_row_ts(x, y, ts, context);
-}
-
-static int add_row_man_notime(uint32_t x, uint32_t y, int64_t ts, void *context)
+static int add_row_notime(uint32_t x, uint32_t y, int64_t ts, void *context)
 {
     (void)ts;
     return add_row(x, y, context);
@@ -2255,20 +2234,10 @@ static int export_csv(struct log_queue *log_q, struct client *client, const stru
         (void)export_send_error(client, 500, "out of memory", cors_hdr, allow_options);
         return -1;
     }
-    int64_t t_epoch = 0;
-    uint32_t t_step = 0;
-    if (r->include_time && man == NULL && tilefile_time_info(&r->dataset->file, &t_epoch, NULL, &t_step, NULL) != 0) {
-        log_http_event(log_q, 500, r, "corrupt dataset", "missing time metadata");
-        free(c);
-        (void)export_send_error(client, 500, "corrupt dataset", cors_hdr, allow_options);
-        return -1;
-    }
 
     int is_wildcard = headers_match_etag(headers, headers_len, NULL);
     struct area_poly_result pres;
-    struct manifest_poly_result mpres;
     memset(&pres, 0, sizeof pres);
-    memset(&mpres, 0, sizeof mpres);
     uint64_t total = 0u, rows = 0u;
     const char *bad_reason = ds_latch_reason(ds_corrupt, ds_mutated);
 
@@ -2292,7 +2261,7 @@ static int export_csv(struct log_queue *log_q, struct client *client, const stru
                 .bins = 0u,
                 .limit = r->limit > UINT32_MAX ? UINT32_MAX : (uint32_t)r->limit,
             };
-            pst = man != NULL ? manifest_poly_query_limits(man, &poly, &preq, NULL, &mpres, &why)
+            pst = man != NULL ? manifest_poly_query_limits(man, &poly, &preq, NULL, &pres, &why)
                               : area_poly_query_limits(&r->dataset->file, &poly, &preq, NULL, &pres, &why);
         }
         /* Direct open-fd + latch recheck BEFORE emitting 400/422/304/200 (keeps forensic 500 on AREA_DATA_ERROR). */
@@ -2300,14 +2269,12 @@ static int export_csv(struct log_queue *log_q, struct client *client, const stru
         if (pst != AREA_DATA_ERROR && bad_reason != NULL) {
             log_http_event(log_q, 500, r, bad_reason, NULL);
             free(pres.rows);
-            free(mpres.rows);
             free(c);
             (void)export_send_error(client, 500, bad_reason, cors_hdr, allow_options);
             return -1;
         }
         if (pst != AREA_OK) {
             free(pres.rows);
-            free(mpres.rows);
             free(c);
             if (pst == AREA_LIMIT || pst == AREA_BAD_POLY) {
                 int scode = pst == AREA_LIMIT ? 422 : 400;
@@ -2324,8 +2291,8 @@ static int export_csv(struct log_queue *log_q, struct client *client, const stru
             (void)export_send_error(client, 500, reason, cors_hdr, allow_options);
             return -1;
         }
-        total = man != NULL ? mpres.total : pres.total;
-        rows = man != NULL ? mpres.nrows : pres.nrows;
+        total = pres.total;
+        rows = pres.nrows;
     } else {
         /* Guard v1 mmap against SIGBUS if the backing file was truncated/mutated before export starts. */
         if (man == NULL && r->dataset->file.format != TILEFILE_FORMAT_V2 && bad_reason != NULL) {
@@ -2365,7 +2332,6 @@ static int export_csv(struct log_queue *log_q, struct client *client, const stru
     /* RFC 9110 §13.1.2: If-None-Match: * matches any existing representation even without an ETag. */
     if (is_wildcard) {
         free(pres.rows);
-        free(mpres.rows);
         free(c);
         *status_out = 304;
         char head304[1024];
@@ -2399,8 +2365,6 @@ static int export_csv(struct log_queue *log_q, struct client *client, const stru
     *c = (struct csv){
         .client = client,
         .box = r->has_poly ? &POLY_CSV_BOUNDS : &r->box,
-        .t_epoch = t_epoch,
-        .t_step = t_step,
         .chunked = client->http11,
     };
     int ok = 0;
@@ -2424,40 +2388,22 @@ static int export_csv(struct log_queue *log_q, struct client *client, const stru
             }
             enum area_points_status st = AREA_POINTS_OK;
             int ds_bad = 0;
-            if (r->has_poly && man != NULL) {
-                for (uint32_t i = 0u; i < mpres.nrows; i++) {
-                    if ((i & 1023u) == 0u && ds_latch_reason(ds_corrupt, ds_mutated) != NULL) {
-                        ds_bad = 1;
-                        break;
-                    }
-                    int rc_row = r->include_time
-                                     ? add_row_ts(mpres.rows[i].x, mpres.rows[i].y, mpres.rows[i].ts_sec, c)
-                                     : add_row(mpres.rows[i].x, mpres.rows[i].y, c);
-                    if (rc_row != 0)
-                        break;
-                }
-            } else if (r->has_poly) {
+            int (*const row)(uint32_t, uint32_t, int64_t, void *) = r->include_time ? add_row_ts : add_row_notime;
+            if (r->has_poly) {
                 for (uint32_t i = 0u; i < pres.nrows; i++) {
                     if ((i & 1023u) == 0u && ds_latch_reason(ds_corrupt, ds_mutated) != NULL) {
                         ds_bad = 1;
                         break;
                     }
-                    int rc_row = r->include_time
-                                     ? add_row_timed(pres.rows[i].x, pres.rows[i].y, pres.rows[i].bucket, c)
-                                     : add_row(pres.rows[i].x, pres.rows[i].y, c);
-                    if (rc_row != 0)
+                    if (row(pres.rows[i].x, pres.rows[i].y, pres.rows[i].time, c) != 0)
                         break;
                 }
             } else if (man != NULL) {
-                st = manifest_area_points_export(man, &r->box, r->has_time, r->t0, r->t1, r->include_time, rows,
-                                                 r->include_time ? add_row_ts : add_row_man_notime, c, NULL);
-            } else if (r->include_time) {
-                st = area_points_checked_time_bkt(&r->dataset->file, &r->box, r->has_time, r->t0, r->t1, rows,
-                                                  add_row_timed, c, NULL);
+                st = manifest_area_points_export(man, &r->box, r->has_time, r->t0, r->t1, r->include_time, rows, row, c, NULL);
+            } else if (r->has_time || r->include_time) {
+                st = area_points_checked_time(&r->dataset->file, &r->box, r->has_time, r->t0, r->t1, r->include_time, rows, row, c, NULL);
             } else {
-                st = r->has_time ? area_points_checked_time(&r->dataset->file, &r->box, r->t0, r->t1, rows, add_row, c,
-                                                            NULL)
-                                 : area_points_checked(&r->dataset->file, &r->box, rows, add_row, c, NULL);
+                st = area_points_checked(&r->dataset->file, &r->box, rows, add_row, c, NULL);
             }
             if (!ds_bad && ds_latch_reason(ds_corrupt, ds_mutated) != NULL)
                 ds_bad = 1;
@@ -2496,7 +2442,6 @@ static int export_csv(struct log_queue *log_q, struct client *client, const stru
         *abort_out = EXPORT_ABORT_ERR;
     }
     free(pres.rows);
-    free(mpres.rows);
     free(c);
     return ok ? 0 : -1;
 }
@@ -3469,19 +3414,8 @@ static int run_poly_api(struct conn *c, struct server_ctx *s, const struct route
     const char *why = NULL;
     enum area_status pst = area_parse_poly_msg(r->poly_text, &poly, &why);
     if (pst == AREA_OK) {
-        if (man != NULL) {
-            struct manifest_poly_result mpres;
-            memset(&mpres, 0, sizeof mpres);
-            pst = manifest_poly_query_limits(man, &poly, preq, NULL, &mpres, &why);
-            if (pst == AREA_OK) {
-                memset(pres, 0, sizeof *pres);
-                pres->total = mpres.total;
-                pres->hist = mpres.hist;
-            }
-            free(mpres.rows);
-        } else {
-            pst = area_poly_query_limits(&r->dataset->file, &poly, preq, NULL, pres, &why);
-        }
+        pst = man != NULL ? manifest_poly_query_limits(man, &poly, preq, NULL, pres, &why)
+                          : area_poly_query_limits(&r->dataset->file, &poly, preq, NULL, pres, &why);
     }
     if (pst != AREA_OK) {
         set_area_error(c, s, pst, why);
@@ -3548,7 +3482,10 @@ static void answer_zonal(struct server_ctx *s, struct conn *c, const char *hdrs,
         zones_version(z, zv);
         const int moved = r->zv[0] != '\0' && strcmp(r->zv, zv) != 0;
         c->v_match = r->has_snapshot && r->zv[0] != '\0'; /* both versions are the ones asked for: this answer stays right for ever */
-        const struct zonal_ask ask = {r->has_time, r->t0, r->t1, r->every, r->zone[0] != '\0' ? r->zone : NULL, r->format == ZONAL_CSV};
+        struct shown_times times;
+        (void)manifest_shown_times(man, &r->dataset->file, &times);
+        const struct zonal_ask ask = {r->has_time, r->t0, r->t1, r->every, r->zone[0] != '\0' ? r->zone : NULL, r->format == ZONAL_CSV,
+                                      times.seconds, times.min, times.max};
         const enum zonal_status said =
             moved                         ? ZONAL_OK
             : r->format == ZONAL_SHAPES ? ztable_zones(z->table[0], &t)

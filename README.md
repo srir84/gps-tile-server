@@ -43,11 +43,13 @@ gpstiles verify trips.gpt2
 gpstiles serve trips.gpt2    # → http://127.0.0.1:8080  (add --cors, --allow-host, --public-cache for proxies/CDNs)
 ```
 
+Windows of time go by the file's time steps, of which it has up to 65,536 (`gpstiles info` shows how long one is). With `build --seconds` each point keeps its exact second, and a window from 12:10:17 to 13:44:03 is exactly that. A point's second takes as many bits as a time step needs: 11 for half an hour, 16 at most.
+
 Use `--delim tab` for TSV, `--gpx` for GPX tracks, or pipe straight from archives (`unzip -p big.zip | gpstiles import … /dev/stdin`). Run `gpstiles <command> --help` for full options.
 
 ### Count the points in your own areas
 
-Districts, sales regions, delivery zones: give their borders as GeoJSON, and the map, the command line and HTTP know the exact number of points in each of them, for any window of time.
+Districts, sales regions, delivery zones: give their borders as GeoJSON, and the map, the command line and HTTP know the exact number of points in each of them, for all time or any window of whole time steps.
 
 ![668 million taxi pickups and dropoffs in New York's official taxi zones: each zone has the color of its number, a list names the busiest, and the chosen zone, Times Square, shows its 24,279,212 over time](docs/images/readme-zones.jpg)
 
@@ -235,7 +237,7 @@ All three datasets also built and passed `gpstiles verify` inside the same `4 Gi
 | Tool | Best when you need | How `gpstiles` differs |
 |---|---|---|
 | [ClickHouse / adsb.exposed](https://github.com/ClickHouse/adsb.exposed) | Arbitrary SQL (`WHERE fare > 20`), joins, streaming inserts | No database: one program of `≤ 512 KiB`, one file per dataset, about a fifth of the memory. Boxes in a window of time are faster if the file has its points by time, too, which takes more disk ([the race](#benchmarks)). Map tiles of all time come from a pyramid, without a scan |
-| PostGIS | Transactional CRUD, polygons/lines, spatial joins, CRS reprojection | The one join that it does, points in your zones, is counted once and then answered in milliseconds. Strictly read-only Web Mercator points + optional bucketed time; `29×–38×` smaller disk (`4.88` vs `186.43 GiB` on AIS) and `42×–94×` lower warm median latency |
+| PostGIS | Transactional CRUD, polygons/lines, spatial joins, CRS reprojection | The one join that it does, points in your zones, is counted once and then answered in milliseconds. Strictly read-only Web Mercator points + optional time; `29×–38×` smaller disk (`4.88` vs `186.43 GiB` on AIS) and `42×–94×` lower warm median latency |
 | [datamaps](https://github.com/e-n-f/datamaps) (Erica Fischer) | Minimalist CLI dot-density PNGs over an `mmap`-ed Z-order file | Builds on the same sorted Z-order idea; adds compressed `pread()` `.gpt2` with per-block CRC-32, exact box/hover counts, Wavelet-Matrix time filtering & histograms, streamed CSV export, GPX/quoted-CSV import, and an embedded Leaflet UI |
 | tippecanoe | Pre-built vector tiles with per-feature attributes (often dropping points at low zooms) | Draws every point on demand from sorted Z-order slices + sparse dense-tile pyramids with no point dropping |
 | [PMTiles](https://github.com/protomaps/PMTiles) | Ready-made tiles of any kind, straight from object storage | The [same way of hosting](#put-the-map-on-any-web-server), but the file holds the points, not pictures or shapes made of them: every time window, count, histogram and export is computed from them in the browser, exactly |
@@ -259,11 +261,11 @@ Number map squares in a "Z" pattern: two bits per zoom pick a quarter, so **ever
 
 **Start reading the C code at:**
 - [`geo_code()` in `src/geo.c`](src/geo.c#L74) — 64-bit Morton Z-order bit interleaving
-- [`gpt2_tile_counts()` in `src/gpt2.c`](src/gpt2.c#L3913) — `.gpt2` sparse-pyramid + superblock tile renderer
+- [`gpt2_tile_counts()` in `src/gpt2.c`](src/gpt2.c#L4043) — `.gpt2` sparse-pyramid + superblock tile renderer
 - [`count_cell()` in `src/render.c`](src/render.c#L26) — 30-line implicit quadtree subdivision (v1 `.gpt` engine)
 - [`for64_encode_super()` in `src/for64.c`](src/for64.c#L116) — superblocked Frame-of-Reference delta compression
-- [`wm_range_count_many()` in `src/wm.c`](src/wm.c#L3305) — level-synchronous empty-dropping Wavelet-Matrix time engine
-- [`server_run()` in `src/server.c`](src/server.c#L5652) — non-blocking HTTP/1.1 keep-alive `poll()` reactor + isolated worker pools
+- [`wm_range_count_many()` in `src/wm.c`](src/wm.c#L2784) — level-synchronous empty-dropping Wavelet-Matrix time engine
+- [`server_run()` in `src/server.c`](src/server.c#L5589) — non-blocking HTTP/1.1 keep-alive `poll()` reactor + isolated worker pools
 
 ## Real-world gallery
 
@@ -294,9 +296,9 @@ Number map squares in a "Z" pattern: two bits per zoom pick a quarter, so **ever
 |---|---|
 | `gpstiles demo [--count N] [--port 8080] [-o OUT.gpt2] [--no-serve]` | Generate 2M synthetic timed global flights (`.gpt2`) and serve locally (auto-picks a free port if 8080 is busy) |
 | `gpstiles import (--lon-col C --lat-col C \| --polyline C \| --gpx) [--time-col C] [--delim D] [--skip N] [--strict] -o OUT.pts FILE...` | CSV/TSV (column index or header name, quoted fields, ISO-8601 UTC/offsets), polylines, or GPX → `.pts` |
-| `gpstiles build [--mem 1G] [--tmp DIR] [--format v1\|v2] [--time-step S \| --grid A:S [--slot K]] [--by-time] -o OUT.gpt2 IN.pts...` | External merge sort + `FOR-64` + dense pyramid + optional Wavelet-Matrix time index (or epoch-slot segment with `--grid`). `--by-time` stores the points in the order of time, too: counts in boxes and tiles within a few hours get 3 to 40 times as fast, the file about twice as large |
+| `gpstiles build [--mem 1G] [--tmp DIR] [--format v1\|v2] [--time-step S \| --grid A:S [--slot K]] [--by-time] [--seconds] -o OUT.gpt2 IN.pts...` | External merge sort + `FOR-64` + dense pyramid + optional Wavelet-Matrix time index (or epoch-slot segment with `--grid`). `--by-time` stores the points in the order of time, too: counts in boxes and tiles within a few hours get 3 to 40 times as fast, the file about twice as large. `--seconds` keeps each point's exact second |
 | `gpstiles manifest (add\|drop\|gc) MANIFEST.gpsm ...` | A dataset in up to 64 segments, one per piece of time: add new data and drop old data without building again. Each change is atomic and mostly reads only the files that come or go; a single `.gpt2` remains the default |
-| `gpstiles merge [--mem 1G] [--compact \| --rollup] [--grid A:S] [--by-time] [-o OUT.gpt2\|.gpsm] INPUT...` | Streaming merge of `.gpt2`/`.gpsm` inputs into one `.gpt2`; `--compact` joins a manifest's segments that share a slot; `--rollup` adds one file without times that makes maps and counts of all time as fast as with a single file; `--by-time` as for `build` |
+| `gpstiles merge [--mem 1G] [--compact \| --rollup] [--grid A:S] [--by-time] [-o OUT.gpt2\|.gpsm] INPUT...` | Streaming merge of `.gpt2`/`.gpsm` inputs into one `.gpt2`; `--compact` joins a manifest's segments that share a slot; `--rollup` adds one file without times that makes maps and counts of all time as fast as with a single file; `--by-time` as for `build`; the points' seconds stay if all inputs have them, and a mixture is refused |
 | `gpstiles zones FILE.gpt2\|.gpsm ZONES.gpzone [--mem 1G]` | Counts the points in each of your zones at each time step, once, into a table beside the data ([above](#count-the-points-in-your-own-areas)), with at most `--mem` of memory. `manifest add` keeps the tables of a `.gpsm` complete |
 | `gpstiles zones FILE.gpt2\|.gpsm ZONES [--t0 S --t1 S] [--every S] [--zone ID] [--csv]` | Answers from these tables, as JSON or CSV |
 | `gpstiles verify FILE.gpt\|.gpt2\|.gpsm` | Streaming check of sort order, header stats, every CRC-32 block, pyramid tile, WM chunk, and manifest segments |
@@ -368,7 +370,7 @@ gpstiles serve data/build/uber.gpt2
 <details>
 <summary><b>Known limits</b></summary>
 
-- **Quantized time buckets (`.gpt2`):** the Wavelet Matrix stores ≤ 65,536 time buckets (`--time-step`, e.g. 1 s for spans ≤ 18.2 h, 300 s for 5-month AIS, 1,800 s for 2-year NYC).
+- **Time steps (`.gpt2`):** the time index has ≤ 65,536 steps (`--time-step`, e.g. 1 s for spans ≤ 18.2 h, 300 s for 5-month AIS, 1,800 s for 2-year NYC). Unless the file was built with `--seconds`, a point counts as if it were at the beginning of its step. The bins of the page's histogram, points in zones and the handles of the page's time line always go by steps.
 - **Single-line CSV only:** embedded commas and escaped `""` inside quoted fields are parsed, and text after a quoted word belongs to the field (`"LANDON" LOBSTAH`; with `--polyline` such a row is malformed); multiline fields spanning a raw `\n` inside quotes, and rows where it isn't clear which comma ends a field, are counted as malformed.
 - **Read-only, IPv4, no TLS:** listens on `127.0.0.1` by default; terminate TLS at a reverse proxy (`--allow-host`, `--cors`, `--public-cache`).
 - **VM-cold caveat:** Docker benchmarks on macOS evict Linux-VM page cache (`0.0%` resident via `mincore()`), but macOS may still cache `Docker.raw` on the host; bare-metal Linux NVMe cold benchmarks are separate.

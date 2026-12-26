@@ -112,6 +112,9 @@ static int write_temp_fd(const unsigned char *buf, size_t len)
     return fd;
 }
 
+/* Added to `timed`: the file knows each point's second. */
+enum { SECONDS = 4 };
+
 /* Builds a clean reference .pts + .gpt/.gpt2 buffer with fault injection disarmed. `timed`: 2 for the points also in the order of
  * their times, 3 for that with most points at one time. */
 static unsigned char *build_ref(size_t n, int timed, enum build_format fmt, uint64_t pyr_thresh, size_t *len_out,
@@ -137,7 +140,8 @@ static unsigned char *build_ref(size_t n, int timed, enum build_format fmt, uint
         uint32_t y = corner + (uint32_t)((place * 6271u) & 0x00FFFFFFu);
         unsigned char rec[16];
         put64(rec, geo_code(x, y));
-        put64(rec + 8, (uint64_t)(INT64_C(1700000000) + (int64_t)((timed == 3 && i % 8u != 0u ? 30u : i % 64u) * 60u)));
+        put64(rec + 8, (uint64_t)(INT64_C(1700000000) + (int64_t)(((timed & 3) == 3 && i % 8u != 0u ? 30u : i % 64u) * 60u) +
+                                  (timed & SECONDS ? (int64_t)(i * 7u % 60u) : 0)));
         if (fwrite(rec, 1, timed ? 16u : 8u, in) != (timed ? 16u : 8u))
             exit(2);
     }
@@ -153,7 +157,8 @@ static unsigned char *build_ref(size_t n, int timed, enum build_format fmt, uint
     struct build_finish_opts opts = {.format = fmt,
                                      .pyr_thresh = pyr_thresh,
                                      .time_step = 60u,
-                                     .by_time = timed >= 2,
+                                     .by_time = (timed & 3) >= 2,
+                                     .seconds = (timed & SECONDS) != 0,
                                      .min_time_step_out = NULL,
                                      .open_tmp = NULL};
     struct build_header hdr;
@@ -358,11 +363,11 @@ struct emit_seq {
     uint64_t hash; /* FNV-1a over exact emitted (x, y) sequence in file order */
 };
 
-static int seq_emit_cb(uint32_t x, uint32_t y, void *ctx)
+static int seq_emit_cb(uint32_t x, uint32_t y, int64_t time, void *ctx)
 {
     struct emit_seq *s = ctx;
     uint64_t v = ((uint64_t)x << 32) | (uint64_t)y;
-    s->hash ^= v;
+    s->hash ^= v ^ (uint64_t)time;
     s->hash *= UINT64_C(1099511628211);
     s->count++;
     return 0;
@@ -475,6 +480,53 @@ static void *fresh_render_worker(void *arg)
     return NULL;
 }
 
+/* A shard's list has room for 64 entries. If there is no memory for a longer one, no more is taken in; but nothing goes for it, and whoever has
+ * read it can use it all the same. If there is none for a larger table to find them in, that is no reason to refuse one: without memory each shard
+ * says no only with 64 and with 128 entries, when its list is full, and not with 96, when its table gets too small. */
+static void test_shards_that_cannot_grow(void)
+{
+    enum { ENTRIES = 3000 }; /* far more than 64 for each of the 16 shards, and far less than 4 MiB */
+    unsigned char in[ENTRIES] = {0};
+    struct blkcache *const c = blkcache_new(4u);
+    if (c == NULL)
+        failf("shards", 0, 0, "blkcache_new failed");
+    for (int round = 0; round < 2; round++) { /* 0: without memory. 1: those that aren't in, without it, and if that is no use, with it */
+        unsigned refused = 0u;
+        for (unsigned i = 0u; i < ENTRIES; i++) {
+            for (int memory = 0; memory <= round && !in[i]; memory++) {
+                struct blkcache_entry *const e = blkcache_alloc(64u);
+                int taken = -1;
+                if (e == NULL)
+                    failf("shards", i, round, "blkcache_alloc failed");
+                memset(blkcache_data_mut(e), (int)(i % 251u), 64u);
+                if (!memory)
+                    fi_arm(FI_ALLOC, 1u, 1, FI_ACT_ENOMEM);
+                struct blkcache_entry *const held = blkcache_put(c, (struct blkcache_key){77u, i, BLKCACHE_WM_CHUNK, 0u}, e, 1, &taken);
+                const uint64_t failed = fi_injected(FI_ALLOC);
+                fi_disarm();
+                g_total_sweeps++;
+                g_total_faults_injected += failed;
+                if (held != e || (taken != 1 && (taken != 0 || memory || failed == 0u)) || *(const unsigned char *)blkcache_data(held) != i % 251u)
+                    failf("shards", i, round, "an entry is refused for no reason, or can't be used");
+                blkcache_release(held);
+                in[i] = taken == 1;
+                refused += taken != 1 ? 1u : 0u;
+            }
+        }
+        if (refused != (round == 0 ? ENTRIES - 16u * 64u : 16u * 2u))
+            failf("shards", refused, round, "so many entries were refused");
+        if (blkcache_entry_count(c) != (round == 0 ? 16u * 64u : ENTRIES))
+            failf("shards", blkcache_entry_count(c), round, "so many entries are in");
+        for (unsigned i = 0u; i < ENTRIES; i++) {
+            struct blkcache_entry *const e = blkcache_get(c, (struct blkcache_key){77u, i, BLKCACHE_WM_CHUNK, 0u});
+            if ((e != NULL) != in[i] || (e != NULL && *(const unsigned char *)blkcache_data(e) != i % 251u))
+                failf("shards", i, round, "an entry is gone, or another one's bytes are there");
+            blkcache_release(e);
+        }
+    }
+    blkcache_free(c);
+}
+
 static void sweep_queries_render_cache(const unsigned char *v2_buf, size_t v2_len)
 {
     int v2_fd = write_temp_fd(v2_buf, v2_len);
@@ -503,6 +555,8 @@ static void sweep_queries_render_cache(const unsigned char *v2_buf, size_t v2_le
     uint32_t tstep = 0u, tbits = 0u;
     if (tilefile_time_info(&tf, &tmin, &tmax, &tstep, &tbits) != 0)
         failf("query_setup", 0, 0, "tilefile_time_info failed");
+    if (wm_get_params(tilefile_wm(&tf))->seconds)
+        tmin += tstep / 3u; /* a window that begins and ends in the middle of a step */
     int64_t tmid = tmin + (int64_t)(20u * tstep);
 
     /* Capture clean oracle answers before fault sweeps. */
@@ -515,7 +569,7 @@ static void sweep_queries_render_cache(const unsigned char *v2_buf, size_t v2_le
     if (area_count_checked(&tf, &box, &want_cnt, NULL) != AREA_OK ||
         area_count_checked_time(&tf, &box, tmin, tmid, &want_tcnt, NULL) != AREA_OK ||
         area_histogram_checked(&tf, &box, 64u, &want_hist, NULL) != AREA_OK ||
-        area_points_checked_time(&tf, &box, tmin, tmid, 100000u, seq_emit_cb, &want_seq, NULL) != AREA_POINTS_OK ||
+        area_points_checked_time(&tf, &box, 1, tmin, tmid, 1, 100000u, seq_emit_cb, &want_seq, NULL) != AREA_POINTS_OK ||
         want_seq.count != want_tcnt || render_tile(&tf, 0u, 0u, 0u, &want_png, &want_png_len, &want_tpts) != RENDER_OK ||
         render_tile_time(&tf, 0u, 0u, 0u, tmin, tmid, &want_tpng, &want_tpng_len, &want_ttpts) != RENDER_OK)
         failf("query_setup", 0, 0, "oracle queries failed");
@@ -695,7 +749,7 @@ static void sweep_queries_render_cache(const unsigned char *v2_buf, size_t v2_le
                 } else if (op == 3) {
                     struct emit_seq got_s = {0u, UINT64_C(14695981039346656037)};
                     enum area_points_status pst =
-                        area_points_checked_time(&tf, &box, tmin, tmid, 100000u, seq_emit_cb, &got_s, NULL);
+                        area_points_checked_time(&tf, &box, 1, tmin, tmid, 1, 100000u, seq_emit_cb, &got_s, NULL);
                     if (pst == AREA_POINTS_OK) {
                         if (got_s.count != want_seq.count || got_s.hash != want_seq.hash)
                             failf("area_points_time", n, sticky, "returned wrong emitted coordinates on fault");
@@ -769,7 +823,7 @@ static void sweep_queries_render_cache(const unsigned char *v2_buf, size_t v2_le
                     area_count_checked_time(&tf, &box, tmin, tmid, &rc_tcnt, NULL) != AREA_OK || rc_tcnt != want_tcnt ||
                     area_histogram_checked(&tf, &box, 64u, &rc_h, NULL) != AREA_OK || rc_h.total != want_hist.total ||
                     memcmp(rc_h.counts, want_hist.counts, 64u * sizeof(uint64_t)) != 0 ||
-                    area_points_checked_time(&tf, &box, tmin, tmid, 100000u, seq_emit_cb, &rc_seq, NULL) !=
+                    area_points_checked_time(&tf, &box, 1, tmin, tmid, 1, 100000u, seq_emit_cb, &rc_seq, NULL) !=
                         AREA_POINTS_OK ||
                     rc_seq.count != want_seq.count || rc_seq.hash != want_seq.hash ||
                     render_tile(&tf, 0u, 0u, 0u, &rp1, &rpl1, &rpt1) != RENDER_OK || rpt1 != want_tpts ||
@@ -810,6 +864,7 @@ static void sweep_build_case(const char *label, const unsigned char *pts, size_t
                              const unsigned char *ref_out, size_t ref_len, int expect_streaming_wm,
                              int expect_pyramid)
 {
+    const unsigned spools = timed & SECONDS ? 2u : 1u;
     /* Prove unfaulted baseline matches byte-for-byte AND exercises the intended WM + pyramid build paths! */
     {
         fi_reset_all();
@@ -824,7 +879,8 @@ static void sweep_build_case(const char *label, const unsigned char *pts, size_t
         struct build_finish_opts opts = {.format = fmt,
                                          .pyr_thresh = pyr_thresh,
                                          .time_step = 60u,
-                                         .by_time = timed >= 2,
+                                         .by_time = (timed & 3) >= 2,
+                                         .seconds = (timed & SECONDS) != 0,
                                          .min_time_step_out = NULL,
                                          .open_tmp = counted_open_tmp,
                                          .tmp_ctx = &tc};
@@ -852,10 +908,10 @@ static void sweep_build_case(const char *label, const unsigned char *pts, size_t
                 failf(label, 0, 0, "pyramid build fixture produced pyramid_tiles == 0!");
         }
         free(got);
-        /* Anti-vacuity: verify in-RAM WM opens 1 spool tmp, while streaming WM opens >= 3 tmps! */
-        if (timed && expect_streaming_wm && tc.opened < 3u)
+        /* Anti-vacuity: verify in-RAM WM opens 1 spool tmp, while streaming WM opens >= 3 tmps! The seconds have one of their own. */
+        if (timed && expect_streaming_wm && tc.opened < spools + 2u)
             failf(label, 0, 0, "streaming WM path was NOT actually exercised (tc.opened < 3)");
-        if (timed && !expect_streaming_wm && tc.opened != 1u)
+        if (timed && !expect_streaming_wm && tc.opened != spools)
             failf(label, 0, 0, "in-RAM WM path unexpectedly spilled to streaming");
     }
 
@@ -885,7 +941,8 @@ static void sweep_build_case(const char *label, const unsigned char *pts, size_t
                     struct build_finish_opts opts = {.format = fmt,
                                                      .pyr_thresh = pyr_thresh,
                                                      .time_step = 60u,
-                                                     .by_time = timed >= 2,
+                                                     .by_time = (timed & 3) >= 2,
+                                                     .seconds = (timed & SECONDS) != 0,
                                                      .min_time_step_out = NULL,
                                                      .open_tmp = NULL};
                     st = build_finish_opts(b, out, &opts, &hdr, &runs_used);
@@ -933,7 +990,7 @@ static void sweep_build_case(const char *label, const unsigned char *pts, size_t
                 if (class_inj == 0u)
                     failf(label, 0, (int)ci, "vacuous: zero faults injected for build class");
             } else if (classes[ci] == FI_TMPFILE && timed) {
-                uint64_t want_min = expect_streaming_wm ? 3u : 1u;
+                uint64_t want_min = expect_streaming_wm ? spools + 2u : spools;
                 if (class_inj < want_min)
                     failf(label, class_inj, sticky, "vacuous: FI_TMPFILE fired fewer times than expected");
             }
@@ -1132,14 +1189,15 @@ static void test_verify_concurrent_mutation(const unsigned char *v2_buf, size_t 
  * second batch of this file is a little larger than the first one. */
 static void test_verify_memory(void)
 {
-    for (int by_time = 0; by_time < 2; by_time++) {
+    for (int kind = 0; kind < 4; kind++) {
+        const int by_time = kind & 1, seconds = kind & 2;
         const size_t mib = by_time ? 7u : 5u; /* with the points in the order of times, too, it compares two orders */
         size_t len = 0u;
-        unsigned char *file = build_ref(540000u, 1 + by_time, BUILD_FORMAT_V2, 131072u, &len, NULL, NULL);
+        unsigned char *file = build_ref(540000u, 1 + by_time + (seconds ? SECONDS : 0), BUILD_FORMAT_V2, 131072u, &len, NULL, NULL);
         int fd = write_temp_fd(file, len);
         free(file);
         if (fd < 0)
-            failf("verify_memory", 0u, by_time, "no temporary file");
+            failf("verify_memory", 0u, kind, "no temporary file");
         fi_reset_all();
         fi_watch_memory();
         struct verify_result r;
@@ -1147,10 +1205,10 @@ static void test_verify_memory(void)
         const size_t most = fi_most_held();
         fi_reset_all();
         close(fd);
-        if (st != VERIFY_OK || r.count != 540000u || (r.time_blocks != 0u) != by_time)
-            failf("verify_memory", r.count, by_time, "a right file isn't right");
+        if (st != VERIFY_OK || r.count != 540000u || (r.time_blocks != 0u) != by_time || !r.has_seconds != !seconds)
+            failf("verify_memory", r.count, kind, "a right file isn't right");
         if (most < 1048576u || most > mib * 1048576u)
-            failf("verify_memory", most, by_time, "verify holds more than 5 MiB (7 with the points by time), or nothing was measured");
+            failf("verify_memory", most, kind, "verify holds more than 5 MiB (7 with the points by time), or nothing was measured");
         g_total_sweeps++;
     }
 }
@@ -1545,7 +1603,7 @@ static int poly_res_equal(const struct area_poly_request *req, const struct area
     if (req->export_rows) {
         for (uint32_t i = 0u; i < b->nrows; i++) {
             if (a->rows[i].x != b->rows[i].x || a->rows[i].y != b->rows[i].y ||
-                a->rows[i].bucket != b->rows[i].bucket)
+                a->rows[i].time != b->rows[i].time)
                 return 0;
         }
     }
@@ -1727,8 +1785,8 @@ static void fi_assert_no_tmp(const char *dir, const char *label, uint64_t n)
     closedir(d);
 }
 
-/* A segment whose points have the first `steps` times from `day_base` on, by turns. */
-static int fi_build_steps(const char *path, int64_t anchor, uint32_t step, int64_t slot, int64_t day_base, size_t npts, uint32_t steps, int by_time)
+/* A segment whose points have the first `steps` times from `day_base` on, by turns. `timed`: as for build_ref(). */
+static int fi_build_steps(const char *path, int64_t anchor, uint32_t step, int64_t slot, int64_t day_base, size_t npts, uint32_t steps, int timed)
 {
     fi_disarm();
     FILE *in = tmpfile();
@@ -1750,7 +1808,7 @@ static int fi_build_steps(const char *path, int64_t anchor, uint32_t step, int64
     for (size_t i = 0u; i < npts; i++) {
         uint32_t x = UINT32_C(0x10000000) + (uint32_t)((i * 7919u) & 0x000FFFFFu);
         uint32_t y = UINT32_C(0x10000000) + (uint32_t)((i * 6271u) & 0x000FFFFFu);
-        int64_t ts = day_base + (int64_t)(i % steps) * (int64_t)step;
+        int64_t ts = day_base + (int64_t)(i % steps) * (int64_t)step + (timed & SECONDS ? (int64_t)(i * 7u % step) : 0);
         unsigned char rec[16];
         put64(rec, geo_code(x, y));
         put64(rec + 8, (uint64_t)ts);
@@ -1773,7 +1831,8 @@ static int fi_build_steps(const char *path, int64_t anchor, uint32_t step, int64
         .grid_anchor = anchor,
         .has_slot = 1,
         .want_slot = slot,
-        .by_time = by_time,
+        .by_time = (timed & 3) >= 2,
+        .seconds = (timed & SECONDS) != 0,
     };
     struct build_header hdr;
     size_t runs_used = 0u;
@@ -1796,7 +1855,7 @@ fail:
 
 static int fi_build_seg(const char *path, int64_t anchor, uint32_t step, int64_t slot, int64_t day_base, size_t npts)
 {
-    return fi_build_steps(path, anchor, step, slot, day_base, npts, 600u, 0);
+    return fi_build_steps(path, anchor, step, slot, day_base, npts, 600u, 1);
 }
 
 static int fi_build_slot_seg(const char *path, int64_t anchor, uint32_t step, int64_t day_base, size_t npts)
@@ -1830,14 +1889,15 @@ static int fi_open_fds(void)
     return open_fds;
 }
 
-/* 1 if the manifest's first segment has its points in the order of their times, too. */
-static int fi_has_by_time(const char *path)
+/* What the manifest's first segment has: `timed` as for build_ref(). */
+static int fi_first_segment(const char *path)
 {
     char err[192];
     struct manifest *m = NULL;
     if (manifest_open(path, NULL, &m, err, sizeof err) != 0)
-        failf("man_by_time", 0, 0, err);
-    const int has = gpt2_time_order_bytes(m->segs[0].tf.v2) != 0u;
+        failf("man_first_segment", 0, 0, err);
+    const struct tilefile *tf = &m->segs[0].tf;
+    const int has = (gpt2_time_order_bytes(tf->v2) != 0u ? 2 : 1) + (wm_get_params(tilefile_wm(tf))->seconds ? SECONDS : 0);
     manifest_close(m);
     return has;
 }
@@ -1987,7 +2047,7 @@ static void test_manifest_commands_hold_no_lists_of_times(void)
     for (unsigned i = 0u; i < FILES; i++) { /* two files a slot */
         snprintf(seg[i], sizeof seg[i], "%s/s%u.gpt2", dir, i);
         add[i] = seg[i];
-        if (fi_build_steps(seg[i], anchor, 60u, i / 2u, anchor + (int64_t)i * STEPS * 60, STEPS, STEPS, 1) != 0)
+        if (fi_build_steps(seg[i], anchor, 60u, i / 2u, anchor + (int64_t)i * STEPS * 60, STEPS, STEPS, 2) != 0)
             failf("man_memory", i, 0, "can't build the files");
     }
     const struct manifest_merge_opts opts = {.mem_bytes = 1u << 20};
@@ -2036,7 +2096,7 @@ static void sweep_manifest_atomic_commit(void)
     const int64_t anchor = 1700000000;
     const uint32_t step = 60u;
     const size_t npts = 240u;
-    char p_s0[320], p_s1[320], p_s2[320], p_s3[320], p_man[320], p_dst[320], p_rolled[320], p_keep[320];
+    char p_s0[320], p_s1[320], p_s2[320], p_s3[320], p_man[320], p_dst[320], p_rolled[320], p_keep[320], p_exact[320], p_e0[320], p_e1[320];
     snprintf(p_s0, sizeof p_s0, "%s/src0.gpt2", dir);
     snprintf(p_s1, sizeof p_s1, "%s/src1.gpt2", dir);
     snprintf(p_s2, sizeof p_s2, "%s/src2.gpt2", dir);
@@ -2045,6 +2105,9 @@ static void sweep_manifest_atomic_commit(void)
     snprintf(p_dst, sizeof p_dst, "%s/dst.gpsm", dir);
     snprintf(p_rolled, sizeof p_rolled, "%s/rolled.gpsm", dir);
     snprintf(p_keep, sizeof p_keep, "%s/keep.gpsm", dir);
+    snprintf(p_exact, sizeof p_exact, "%s/exact.gpsm", dir);
+    snprintf(p_e0, sizeof p_e0, "%s/exact0.gpt2", dir);
+    snprintf(p_e1, sizeof p_e1, "%s/exact1.gpt2", dir);
 
     if (fi_build_slot_seg(p_s0, anchor, step, anchor + 100 * (int64_t)step, npts) != 0 ||
         fi_build_slot_seg(p_s1, anchor, step, anchor + 1500 * (int64_t)step, npts) != 0 ||
@@ -2088,6 +2151,22 @@ static void sweep_manifest_atomic_commit(void)
     unsigned char *rolled_man = fi_read_file_bytes(p_rolled, &rolled_len);
     if (rolled_man == NULL)
         failf("man_fi_setup", 0, 0, "failed reading manifest with a rollup");
+    /* And two segments that know their points' seconds. */
+    const char *exact_segs[2] = {p_e0, p_e1};
+    size_t exact_len = 0u;
+    if (fi_build_steps(p_e0, anchor, step, 0, anchor + 100 * (int64_t)step, npts, 600u, 1 + SECONDS) != 0 ||
+        fi_build_steps(p_e1, anchor, step, 0, anchor + 1500 * (int64_t)step, npts, 600u, 1 + SECONDS) != 0 ||
+        manifest_cmd_add(p_exact, exact_segs, 2u, &ci, err, sizeof err) != 0)
+        failf("man_fi_setup", 0, 0, "a manifest of files with seconds failed");
+    unsigned char *exact_man = fi_read_file_bytes(p_exact, &exact_len);
+    if (exact_man == NULL)
+        failf("man_fi_setup", 0, 0, "failed reading the manifest of files with seconds");
+    const struct {
+        const unsigned char *bytes;
+        size_t len;
+        uint64_t generation;
+        uint32_t rollup_segs;
+    } begin[] = {{base_man, base_len, 1u, 0u}, {rolled_man, rolled_len, 2u, 2u}, {exact_man, exact_len, 1u, 0u}};
 
     struct {
         enum fi_class cls;
@@ -2118,7 +2197,7 @@ static void sweep_manifest_atomic_commit(void)
     static const struct {
         const char *label;
         enum man_op op;
-        int rolled;            /* starts with a rollup */
+        int begin;             /* with the manifest begin[]: 1 has a rollup, 2 knows its points' seconds */
         int threads;           /* the files are verified at the same time, so any of them can meet the fault */
         int zones;             /* 1: its segments have tables of zones, which the new ones get too; 2: files with these tables' names are there */
         uint32_t segs, days;   /* afterwards: segments, and points in npts */
@@ -2130,6 +2209,8 @@ static void sweep_manifest_atomic_commit(void)
         {"man_drop", OP_DROP, 0, 0, 0, 1u, 1u, 0u},
         {"man_compact", OP_COMPACT, 0, 0, 0, 1u, 2u, 0u},
         {"man_compact_by_time", OP_COMPACT_BY_TIME, 0, 0, 0, 1u, 2u, 0u},
+        {"man_compact_seconds", OP_COMPACT, 2, 0, 0, 1u, 2u, 0u},
+        {"man_compact_seconds_by_time", OP_COMPACT_BY_TIME, 2, 0, 0, 1u, 2u, 0u},
         {"man_compact_oop", OP_COMPACT_ELSEWHERE, 0, 0, 0, 1u, 2u, 0u}, /* over the existing dst.gpsm */
         {"man_rollup", OP_ROLLUP, 0, 0, 0, 2u, 2u, 2u},
         {"man_add_rolled", OP_ADD, 1, 0, 0, 3u, 3u, 2u},
@@ -2144,8 +2225,9 @@ static void sweep_manifest_atomic_commit(void)
         const enum man_op op = ops[oi].op;
         const char *label = ops[oi].label;
         const char *target_man = op == OP_COMPACT_ELSEWHERE ? p_dst : p_man;
-        const uint32_t prev_segs = op == OP_COMPACT_ELSEWHERE ? 1u : 2u, prev_rollup = ops[oi].rolled ? 2u : 0u;
-        const uint64_t prev_gen = ops[oi].rolled ? 2u : 1u, prev_pts = 2u * npts;
+        const uint32_t prev_segs = op == OP_COMPACT_ELSEWHERE ? 1u : 2u, prev_rollup = begin[ops[oi].begin].rollup_segs;
+        const uint64_t prev_gen = begin[ops[oi].begin].generation, prev_pts = 2u * npts;
+        const int merged = (op == OP_COMPACT_BY_TIME ? 2 : 1) + (ops[oi].begin == 2 ? SECONDS : 0);
         const uint32_t new_segs = ops[oi].segs, new_rollup = ops[oi].rollup_segs;
         const uint64_t new_pts = ops[oi].days * npts;
         struct text old_tables = {0}, new_tables = {0};
@@ -2158,7 +2240,7 @@ static void sweep_manifest_atomic_commit(void)
         for (size_t c = 0u; c < sizeof cfgs / sizeof cfgs[0]; c++) {
             for (uint64_t n = ops[oi].zones == 2 && c == 0u ? 0u : 1u;; n++) { /* 0: nothing fails, to learn the names */
                 fi_disarm();
-                fi_write_file_bytes(p_man, ops[oi].rolled ? rolled_man : base_man, ops[oi].rolled ? rolled_len : base_len);
+                fi_write_file_bytes(p_man, begin[ops[oi].begin].bytes, begin[ops[oi].begin].len);
                 fi_write_file_bytes(p_dst, dst_base_man, dst_base_len);
                 if (ops[oi].zones)
                     (void)unlink(p_dst); /* it names the merged file, which must be new to get its table */
@@ -2224,8 +2306,8 @@ static void sweep_manifest_atomic_commit(void)
                     if (mvr.generation != prev_gen + 1u || mvr.seg_count != new_segs || mvr.total_points != new_pts ||
                         mvr.rollup_segments != new_rollup)
                         failf(label, n, cfgs[c].sticky, "rc==0 produced wrong manifest state");
-                    if (op == OP_COMPACT_BY_TIME && !fi_has_by_time(p_man))
-                        failf(label, n, cfgs[c].sticky, "a merge left out the points by time, and nobody was told");
+                    if ((op == OP_COMPACT || op == OP_COMPACT_BY_TIME) && fi_first_segment(p_man) != merged)
+                        failf(label, n, cfgs[c].sticky, "a merge left out the points by time or their seconds, and nobody was told");
                 } else {
                     if (cfgs[c].cls == FI_PREAD &&
                         (cfgs[c].act == FI_ACT_EINTR || cfgs[c].act == FI_ACT_SHORT))
@@ -2278,17 +2360,21 @@ static void sweep_manifest_atomic_commit(void)
     /* A merged file replaces others that gc then deletes. So a wrong bit in anything that a merge writes, in the merged file,
      * in the times that wait in temporary files or in the manifest, is either noticed, and the manifest stays as it was, or
      * leaves no trace (in a header that is written again at the end). `streamed`: with too little memory for the times.
-     * `by_time`: the points also in the order of their times. */
-    for (unsigned v = 0u; v < 6u; v++) {
-        const int by_time = v >= 4u, rolled = !by_time && (v & 1u) != 0u, streamed = by_time ? v == 5u : (v & 2u) != 0u;
-        const char *label = by_time ? "man_compact_flip_by_time" : rolled ? "man_rollup_flip" : streamed ? "man_compact_flip_streamed" : "man_compact_flip";
+     * `by_time`: the points also in the order of their times. `exact`: with their seconds. */
+    for (unsigned v = 0u; v < 8u; v++) {
+        const int exact = v >= 6u, by_time = v == 4u || v == 5u, rolled = v < 4u && (v & 1u) != 0u, streamed = v < 4u ? (v & 2u) != 0u : (v & 1u) != 0u;
+        const char *label = exact     ? "man_compact_flip_seconds"
+                            : by_time ? "man_compact_flip_by_time"
+                            : rolled  ? "man_rollup_flip"
+                            : streamed ? "man_compact_flip_streamed"
+                                       : "man_compact_flip";
         const struct manifest_merge_opts fopts = {.mem_bytes = streamed ? 1u : 8u * 1024u * 1024u, .by_time = by_time};
         uint64_t refused = 0u, flipped = 0u;
         unsigned char *right = NULL; /* the manifest without a wrong bit: it has the fingerprints of its files */
         size_t right_len = 0u;
         for (uint64_t n = 1u, last = UINT64_MAX; n <= last; n++) {
             fi_disarm();
-            fi_write_file_bytes(p_man, base_man, base_len);
+            fi_write_file_bytes(p_man, begin[exact ? 2 : 0].bytes, begin[exact ? 2 : 0].len);
             uint32_t gcr = 0u, gck = 0u;
             (void)manifest_cmd_gc(p_man, 0, &gcr, &gck, err, sizeof err);
             (void)unlink(p_dst); /* it names the same merged file, which must be made anew */
@@ -2452,7 +2538,7 @@ static void sweep_manifest_atomic_commit(void)
                                      .t0 = anchor + 200 * (int64_t)step,
                                      .t1 = anchor + 1800 * (int64_t)step,
                                      .limit = 100u};
-    struct manifest_poly_result want_pr;
+    struct area_poly_result want_pr;
     const char *why = NULL;
     if (manifest_poly_query_limits(man, &poly, &preq, NULL, &want_pr, &why) != AREA_OK || want_pr.total == 0u)
         failf("man_q_setup", 0, 0, "baseline manifest_poly_query_limits failed");
@@ -2462,7 +2548,7 @@ static void sweep_manifest_atomic_commit(void)
         for (uint64_t n = 1u; n <= 40u; n++) {
             fi_reset_all();
             fi_arm(qcls[qi], n, 0, qact[qi]);
-            struct manifest_poly_result got;
+            struct area_poly_result got;
             enum area_status st = manifest_poly_query_limits(man, &poly, &preq, NULL, &got, &why);
             uint64_t inj = fi_injected(qcls[qi]);
             fi_disarm();
@@ -2478,7 +2564,7 @@ static void sweep_manifest_atomic_commit(void)
                 free(got.rows);
                 failf("man_q_poly", n, (int)qi, "leaked rows on manifest poly fault");
             }
-            struct manifest_poly_result retry;
+            struct area_poly_result retry;
             if (manifest_poly_query_limits(man, &poly, &preq, NULL, &retry, &why) != AREA_OK ||
                 retry.total != want_pr.total || retry.nrows != want_pr.nrows) {
                 free(retry.rows);
@@ -2492,6 +2578,7 @@ static void sweep_manifest_atomic_commit(void)
     free(want_pr.rows);
     manifest_close(man);
     free(rolled_man);
+    free(exact_man);
     free(dst_base_man);
     free(base_man);
     fi_rm_tree_shallow(dir);
@@ -2655,7 +2742,7 @@ static int lib_ask(gpstiles_dataset *ds, int verify, struct lib_answers *a, gpst
     const int64_t anchor = 1700000000, step = 60;
     int64_t edge[9];
     for (int i = 0; i < 8; i++)
-        edge[i] = anchor + 80 * i * step;
+        edge[i] = anchor + 80 * i * step + 7 * i;
     edge[8] = anchor + (65536 + 600) * step;
     const gpstiles_where box = {.struct_size = sizeof box,
                                 .use = GPSTILES_WHERE_BBOX | GPSTILES_WHERE_TIME,
@@ -2663,8 +2750,8 @@ static int lib_ask(gpstiles_dataset *ds, int verify, struct lib_answers *a, gpst
                                 .south = 82.667,
                                 .east = -157.43,
                                 .north = 82.675,
-                                .t0 = anchor + 100 * step,
-                                .t1 = anchor + (65536 + 300) * step};
+                                .t0 = anchor + 100 * step + 23,
+                                .t1 = anchor + (65536 + 300) * step + 35};
     const gpstiles_where star = {.struct_size = sizeof star,
                                  .use = GPSTILES_WHERE_POLYGON | GPSTILES_WHERE_TIME,
                                  .corners = corner,
@@ -2971,19 +3058,22 @@ static void sweep_library(void)
     if (mkdtemp(dir) == NULL)
         failf("lib_setup", 0, 0, "mkdtemp failed");
     const int64_t anchor = 1700000000, step = 60, slot = step * 65536;
-    char seg[2][96], man[96], err[256] = "";
+    char seg[3][96], man[96], err[256] = "";
     snprintf(seg[0], sizeof seg[0], "%s/a.gpt2", dir);
     snprintf(seg[1], sizeof seg[1], "%s/b.gpt2", dir);
+    snprintf(seg[2], sizeof seg[2], "%s/seconds.gpt2", dir);
     snprintf(man, sizeof man, "%s/m.gpsm", dir);
     const char *const add[] = {seg[0], seg[1]};
     struct manifest_commit_info ci;
     const struct manifest_merge_opts opts = {.mem_bytes = 1u << 20};
     if (fi_build_slot_seg(seg[0], anchor, (uint32_t)step, anchor, 4500u) != 0 ||
         fi_build_seg(seg[1], anchor, (uint32_t)step, 1, anchor + slot, 900u) != 0 ||
+        fi_build_steps(seg[2], anchor, (uint32_t)step, 0, anchor, 4500u, 600u, 1 + SECONDS) != 0 ||
         manifest_cmd_add(man, add, 2u, &ci, err, sizeof err) != 0 || manifest_cmd_rollup(man, &opts, &ci, err, sizeof err) != 0)
         failf("lib_setup", 0, 0, err[0] != '\0' ? err : "can't build the segments");
     threadctx_end(); /* what building left in this thread */
-    const char *const path[] = {seg[0], man};
+    const char *const path[] = {seg[0], man, seg[2]};
+    static const char *const LABEL[] = {"lib_gpt2", "lib_gpsm", "lib_seconds"};
     struct lib_answers *want = malloc(sizeof *want), *got = malloc(sizeof *got);
     if (want == NULL || got == NULL)
         failf("lib_setup", 0, 0, "out of memory");
@@ -2996,14 +3086,14 @@ static void sweep_library(void)
                 {FI_PREAD, FI_ACT_EIO, 0, GPSTILES_ERR_IO, EIO},           {FI_PREAD, FI_ACT_ESTALE, 1, GPSTILES_ERR_IO, ESTALE},
                 {FI_PREAD, FI_ACT_EOF, 1, GPSTILES_ERR_CORRUPT, 0},        {FI_PREAD, FI_ACT_SHORT, 0, 0, 0},
                 {FI_PREAD, FI_ACT_EINTR, 0, 0, 0},                         {FI_STAT, FI_ACT_ESTALE, 0, GPSTILES_ERR_IO, ESTALE}};
-    for (int p = 0; p < 2; p++) {
+    for (int p = 0; p < 3; p++) {
         gpstiles_dataset *ds;
         gpstiles_error e;
         fi_reset_all();
         if (lib_open(path[p], &ds, &e) != 0 || lib_ask(ds, 1, want, &e) != 0)
             failf("lib_setup", 0, p, e.message);
         gpstiles_close(ds);
-        if (want->points != (p == 0 ? 4500u : 5400u) || want->boxed == 0u || want->starred == 0u ||
+        if (want->points != (p == 1 ? 5400u : 4500u) || want->boxed == 0u || want->starred == 0u ||
             want->rows != want->starred || want->asked != want->boxed || want->most != want->rows || want->streamed != want->boxed ||
             want->arrow == 0u)
             failf("lib_setup", 0, p, "the questions find nothing, or contradict each other");
@@ -3025,7 +3115,7 @@ static void sweep_library(void)
                     : mode[m].code == 0 ? !fine
                                         : !(rc == mode[m].code || (fine && mode[m].cls == FI_ALLOC) ||
                                             (mode[m].act == FI_ACT_EOF && rc == GPSTILES_ERR_IO)))
-                    failf(p == 0 ? "lib_gpt2" : "lib_gpsm", n, (int)m,
+                    failf(LABEL[p], n, (int)m,
                           rc != 0 ? e.message
                           : fine  ? "a failure without an error"
                                   : "a wrong answer");
@@ -3041,7 +3131,7 @@ static void sweep_library(void)
             }
         }
     }
-    lib_scan_fails_in_the_first_batch(man, want->points); /* its two segments are two pieces of the scan */
+    lib_scan_fails_in_the_first_batch(man, 5400u); /* its two segments are two pieces of the scan */
     lib_streams_ask_for_little(dir);
     /* The manifest has copies of its segments. */
     struct manifest *m = NULL;
@@ -3059,32 +3149,116 @@ static void sweep_library(void)
     fi_rm_tree_shallow(dir);
 }
 
+/* A point of the files that fi_build_steps() makes with steps of 60 seconds. */
+struct one_point {
+    uint64_t code;
+    uint32_t bucket, second;
+};
+
+static int by_place(const void *a, const void *b)
+{
+    const uint64_t x = ((const struct one_point *)a)->code, y = ((const struct one_point *)b)->code;
+    return x < y ? -1 : x > y;
+}
+
+/* The points of such a file as they lie in it. */
+static struct one_point *points_of(size_t n, uint32_t steps)
+{
+    struct one_point *p = malloc(n * sizeof *p);
+    if (p == NULL)
+        failf("points_of", 0, 0, "no memory");
+    for (size_t i = 0u; i < n; i++)
+        p[i] = (struct one_point){geo_code(UINT32_C(0x10000000) + (uint32_t)((i * 7919u) & 0x000FFFFFu), UINT32_C(0x10000000) + (uint32_t)((i * 6271u) & 0x000FFFFFu)),
+                                  (uint32_t)(i % steps), (uint32_t)(i * 7u % 60u)};
+    qsort(p, n, sizeof *p, by_place);
+    return p;
+}
+
+/* 40,000 points in each of two minutes: a run of a minute's seconds is read in parts of LONGEST_RUN points, here 100. The files that the program is made for
+ * would need more than two billion points in one time step for that. */
+static void long_runs(void)
+{
+    enum { POINTS = 80000, FROM = 13, END = 44 };
+    char dir[] = "/tmp/gpstiles_fi_runs_XXXXXX", path[96];
+    struct tilefile tf;
+    if (mkdtemp(dir) == NULL)
+        failf("long_runs", 0, 0, "no folder");
+    snprintf(path, sizeof path, "%s/a.gpt2", dir);
+    if (fi_build_steps(path, 1700000000, 60u, 0, 1700000000, POINTS, 2u, 1 + SECONDS) != 0 || tilefile_open(path, &tf) != TILEFILE_OK)
+        failf("long_runs", 0, 0, "can't build the file");
+    struct one_point *const p = points_of(POINTS, 2u);
+    const struct wm_time_filter in = {.active = 1, .hi = 1u, .from = FROM, .end = END};
+    const struct wm_interval iv[2] = {{0u, 30001u}, {30002u, POINTS}};
+    uint64_t want[2] = {0u, 0u}, second[60] = {0u}, got[2], each[60] = {0u}, total = 0u;
+    for (size_t k = 0u; k < 2u; k++) {
+        for (uint64_t i = iv[k].a; i < iv[k].b; i++) {
+            want[k] += p[i].bucket == 0u ? p[i].second >= FROM : p[i].second < END;
+            second[p[i].second] += p[i].bucket == 1u;
+        }
+    }
+    for (int k = 1; k <= 2; k++) { /* a new cursor has no room from an earlier question */
+        struct wm_cursor *c = wm_cursor_new(tilefile_wm(&tf));
+        if (c == NULL || wm_window_count_many(c, iv, (size_t)k, &in, got) != 0 || memcmp(got, want, (size_t)k * sizeof *got) != 0)
+            failf("long_runs", 0, 0, "wrong counts of a window that cuts both steps");
+        wm_cursor_free(c);
+        c = wm_cursor_new(tilefile_wm(&tf));
+        if (c == NULL || wm_window_count_total(c, iv, (size_t)k, &in, &total) != 0 || total != want[0] + (k > 1 ? want[1] : 0u))
+            failf("long_runs", 0, 0, "a wrong count of both intervals");
+        wm_cursor_free(c);
+    }
+    struct wm_cursor *c = wm_cursor_new(tilefile_wm(&tf));
+    if (c == NULL || wm_seconds_count(c, iv, 2u, 1u, each) != 0 || memcmp(each, second, sizeof each) != 0)
+        failf("long_runs", 0, 0, "wrong counts of a step's seconds");
+    wm_cursor_free(c);
+    g_total_sweeps += 5u;
+    tilefile_close(&tf);
+    free(p);
+    fi_rm_tree_shallow(dir);
+}
+
 /* Many questions about the times of many short intervals. wm_order_many() answers those about ranks by looking at every point,
- * and those about buckets in two walks: they need tables and reads that the small files above don't make it ask for. */
+ * and those about buckets, or moments within them, in two walks: they need tables and reads that the small files above don't make it ask for. */
 static void sweep_order_many(void)
 {
-    enum { POINTS = 80000, PIECES = POINTS / 4, ASK = 100 };
+    enum { POINTS = 80000, STEPS = 600, PIECES = POINTS / 4, ASK = 100 };
     char dir[] = "/tmp/gpstiles_fi_order_XXXXXX", path[96];
     struct tilefile tf;
     struct wm_interval *iv = malloc(PIECES * sizeof *iv);
     if (iv == NULL || mkdtemp(dir) == NULL)
         failf("order_setup", 0, 0, "no memory or folder");
     snprintf(path, sizeof path, "%s/a.gpt2", dir);
-    if (fi_build_seg(path, 1700000000, 60u, 0, 1700000000, POINTS) != 0 || tilefile_open(path, &tf) != TILEFILE_OK)
+    if (fi_build_steps(path, 1700000000, 60u, 0, 1700000000, POINTS, STEPS, 1 + SECONDS) != 0 || tilefile_open(path, &tf) != TILEFILE_OK)
         failf("order_setup", 0, 0, "can't build the file");
-    for (uint64_t i = 0u; i < PIECES; i++) /* half of them end where the next one begins */
+    struct one_point *const p = points_of(POINTS, STEPS);
+    static uint64_t earlier[STEPS * 60 + 1]; /* than each second: how many points in the intervals */
+    for (uint64_t i = 0u; i < PIECES; i++) { /* half of them end where the next one begins */
         iv[i] = (struct wm_interval){4u * i, 4u * i + 3u + i % 2u};
-    struct wm_order want[2][ASK], got[ASK];
+        for (uint64_t k = iv[i].a; k < iv[i].b; k++)
+            earlier[p[k].bucket * 60u + p[k].second + 1u]++;
+    }
+    for (size_t i = 0u; i < STEPS * 60u; i++)
+        earlier[i + 1u] += earlier[i];
+    free(p);
+    struct wm_order want[3][ASK], got[ASK];
+    for (uint32_t i = 0u; i < ASK; i++) {
+        uint32_t bucket = 0u;
+        while (earlier[(bucket + 1u) * 60u] <= 600u * i)
+            bucket++;
+        want[0][i] = (struct wm_order){.rank = earlier[6u * i * 60u], .bucket = 6u * i};
+        want[1][i] = (struct wm_order){.rank = 600u * i, .bucket = bucket};
+        want[2][i] = (struct wm_order){.rank = earlier[6u * i * 60u + 1u + i % 59u], .bucket = 6u * i, .second = 1u + i % 59u};
+    }
     const struct {
         enum fi_class cls;
         enum fi_action act;
         enum wm_err err; /* WM_OK: the reader copes */
     } mode[] = {{FI_ALLOC, FI_ACT_ENOMEM, WM_E_NOMEM}, {FI_PREAD, FI_ACT_EIO, WM_E_IO}, {FI_PREAD, FI_ACT_SHORT, WM_OK}};
-    for (int by_rank = 0; by_rank < 2; by_rank++) {
+    for (int what = 0; what < 3; what++) { /* buckets, ranks, moments */
+        const int by_rank = what == 1;
         for (size_t m = 0u; m < sizeof mode / sizeof mode[0]; m++) {
             for (uint64_t n = 0u;; n++) { /* 0: nothing fails */
                 for (uint32_t i = 0u; i < ASK; i++)
-                    got[i] = (struct wm_order){.rank = by_rank ? 600u * i : 0u, .bucket = by_rank ? 0u : 6u * i};
+                    got[i] = (struct wm_order){.rank = by_rank ? 600u * i : 0u, .bucket = by_rank ? 0u : 6u * i, .second = what == 2 ? 1u + i % 59u : 0u};
                 fi_reset_all();
                 if (n > 0u)
                     fi_arm(mode[m].cls, n, 0, mode[m].act);
@@ -3099,11 +3273,10 @@ static void sweep_order_many(void)
                 g_total_sweeps++;
                 g_total_faults_injected += inj;
                 if (n == 0u && m == 0u) {
-                    memcpy(want[by_rank], got, sizeof got);
                     if (by_rank && UINT64_MAX - left.wm_positions_left != POINTS / 8u * 7u * (uint64_t)wm_get_params(tilefile_wm(&tf))->wm_bits)
                         failf("order_setup", 0, by_rank, "that wasn't answered by looking at every point");
                 }
-                const int fine = rc == 0 && memcmp(want[by_rank], got, sizeof got) == 0;
+                const int fine = rc == 0 && memcmp(want[what], got, sizeof got) == 0;
                 if (inj == 0u || mode[m].err == WM_OK ? !fine : rc != -1 || e != mode[m].err)
                     failf("order_many", n, (int)m, rc == 0 ? "a wrong answer, or a failure without an error" : "a wrong error");
                 if (n > 0u && inj == 0u)
@@ -3112,11 +3285,85 @@ static void sweep_order_many(void)
         }
     }
     /* Times come round every 600 points, so each of the 100 questions has the same share of the points before it. */
-    if (want[0][99].rank < POINTS / 4u * 3u || want[0][99].rank > POINTS || want[1][99].bucket < 500u)
+    if (want[0][99].rank < POINTS / 4u * 3u || want[0][99].rank > POINTS || want[1][99].bucket < 500u || want[2][50].rank <= want[0][50].rank)
         failf("order_setup", 0, 0, "the questions find too little");
     tilefile_close(&tf);
     free(iv);
     fi_rm_tree_shallow(dir);
+}
+
+/* The writer of the time index by itself, with more lines in a level than it keeps before it writes (WM_STAGE_SIZE is one chunk here). Whatever fails: the index is right,
+ * or it says so; it closes the files it has opened, and leaves the caller's as it was. A bit that changes on the way through a file is noticed. */
+static void sweep_index_writer(void)
+{
+    enum { POINTS = 60000, BITS = 3, WAYS = 6 };
+    static unsigned char buckets[2 * POINTS];
+    static const enum fi_class classes[WAYS] = {FI_ALLOC, FI_WRITE, FI_WRITE, FI_TMPFILE, FI_PREAD, FI_WRITE};
+    static const enum fi_action acts[WAYS] = {FI_ACT_ENOMEM, FI_ACT_ENOSPC, FI_ACT_ONCE, FI_ACT_ENOSPC, FI_ACT_EIO, FI_ACT_FLIP};
+    uint64_t sum = 0u, state = 49u;
+    for (size_t i = 0u; i < POINTS; i++) {
+        state = state * UINT64_C(6364136223846793005) + 1442695040888963407u;
+        buckets[2u * i] = (unsigned char)(state >> 61);
+        sum += buckets[2u * i];
+    }
+    const struct wm_params params = {.t_max = 7, .t_step = 1u, .wm_bits = BITS, .max_bucket = 7u};
+    const struct wm_tmp_factory tmp = {.open = counted_open_tmp};
+    unsigned char *right = NULL;
+    size_t right_size = 0u;
+    uint64_t noticed = 0u;
+    for (unsigned way = 0u; way < 2u * WAYS; way++) {
+        const char *const what = way < WAYS ? "index_writer_in_memory" : "index_writer_with_files";
+        const enum fi_class class = classes[way % WAYS];
+        for (uint64_t n = 0u;; n++) { /* first without a fault */
+            FILE *const in = tmpfile(), *const out = tmpfile();
+            if (in == NULL || out == NULL || fwrite(buckets, 1u, sizeof buckets, in) != sizeof buckets)
+                failf(what, n, 0, "host tmpfile failed");
+            const int files = fi_open_fds();
+            uint64_t size = 0u;
+            uint32_t crc = 0u;
+            fi_reset_all();
+            if (n > 0u)
+                fi_arm(class, n, 0, acts[way % WAYS]);
+            const enum build_status st = wm_write_section(out, in, POINTS, &params, &tmp, way < WAYS ? 1u << 20 : 0u, &sum, &size, &crc);
+            const uint64_t injected = fi_injected(class);
+            fi_disarm();
+            g_total_sweeps++;
+            g_total_faults_injected += injected;
+            if (fi_open_fds() != files)
+                failf(what, n, 0, "a temporary file is still open");
+            size_t got_size = 0u, in_size = 0u, differ = 0u;
+            unsigned char *const left = read_stream_all(in, &in_size), *const got = read_stream_all(out, &got_size);
+            if (left == NULL || in_size != sizeof buckets || memcmp(left, buckets, sizeof buckets) != 0)
+                failf(what, n, 0, "the caller's file has changed");
+            if (st != BUILD_OK) {
+                if (injected == 0u || (st == BUILD_NO_MEMORY) != (class == FI_ALLOC) || (st != BUILD_TEMP_ERROR && st != BUILD_WRITE_ERROR && st != BUILD_NO_MEMORY))
+                    failf(what, n, 0, "another error than what failed");
+                noticed += acts[way % WAYS] == FI_ACT_FLIP;
+            } else if (right == NULL) {
+                right = got;
+                right_size = got_size;
+            } else {
+                for (size_t i = 0u; got != NULL && i < got_size && i < right_size; i++)
+                    differ += got[i] != right[i];
+                /* A bit that has changed in the index itself is for its checksums. */
+                if (got == NULL || got_size != right_size || size != right_size || differ > (acts[way % WAYS] == FI_ACT_FLIP))
+                    failf(what, n, 0, "a wrong index");
+            }
+            free(left);
+            if (got != right)
+                free(got);
+            fclose(in);
+            fclose(out);
+            if (n > 0u && injected == 0u) {
+                if (n < (class == FI_TMPFILE && way < WAYS ? 1u : 2u))
+                    failf(what, n, 0, "nothing was there that could fail");
+                break;
+            }
+        }
+    }
+    if (noticed < 100u)
+        failf("index_writer_with_files", 0, 0, "too few changed bits were noticed");
+    free(right);
 }
 
 static const char *fi_any_id(uint32_t z)
@@ -3593,6 +3840,14 @@ int main(int argc, char **argv)
     if (bt_len < v2_len + 4500u || sm_bt_len < sm_v2_len + 600u)
         failf("setup", bt_len, 0, "the points aren't in the file twice");
 
+    /* Points whose seconds the file keeps (step 49). */
+    size_t sec_pts_len = 0u, sec_len = 0u, sm_sec_pts_len = 0u, sm_sec_len = 0u;
+    unsigned char *sec_pts = NULL, *sm_sec_pts = NULL;
+    unsigned char *v2_seconds = build_ref(4500u, 1 + SECONDS, BUILD_FORMAT_V2, 4096u, &sec_len, &sec_pts, &sec_pts_len);
+    size_t both_len = 0u;
+    unsigned char *v2_both = build_ref(4500u, 2 + SECONDS, BUILD_FORMAT_V2, 4096u, &both_len, NULL, NULL);
+    unsigned char *sm_seconds = build_ref(600u, 2 + SECONDS, BUILD_FORMAT_V2, 4096u, &sm_sec_len, &sm_sec_pts, &sm_sec_pts_len);
+
     /* 0. A thread that can't get its context */
     test_thread_without_context();
     test_slow_reads_are_noticed();
@@ -3600,12 +3855,16 @@ int main(int argc, char **argv)
     /* 1. Open & Verify sweeps */
     sweep_open_and_verify(v2_timed, v2_len, v1_untimed, v1_len);
     sweep_open_and_verify(v2_by_time, bt_len, v1_untimed, v1_len);
+    sweep_open_and_verify(v2_seconds, sec_len, v1_untimed, v1_len);
 
     /* 2. Queries + Fresh-Thread Render TLS + Cache sweeps + post-fault retry invariant */
+    test_shards_that_cannot_grow();
     sweep_queries_render_cache(v2_timed, v2_len);
     gpt2_set_way_for_test(2);
     sweep_queries_render_cache(v2_by_time, bt_len);
+    sweep_queries_render_cache(v2_both, both_len); /* parts of steps, in the order of times */
     gpt2_set_way_for_test(0);
+    sweep_queries_render_cache(v2_seconds, sec_len);
 
     /* 3. Build sweeps: v1 multi-run, untimed v2 multi-run, timed v2 in-RAM WM, streaming WM, AND pyramid! */
     sweep_build_case("build_v1_multirun", pts_untimed, pts_u_len, 0, BUILD_FORMAT_V1, 500u, 0u, v1_untimed, v1_len, 0,
@@ -3630,6 +3889,11 @@ int main(int argc, char **argv)
     free(large);
     free(large_pts);
 
+    /* With little memory (SECONDS_AT_ONCE is small here) the seconds are read several times, too. */
+    sweep_build_case("build_v2_seconds", sec_pts, sec_pts_len, 1 + SECONDS, BUILD_FORMAT_V2, 65536u, 4096u, v2_seconds, sec_len, 0, 1);
+    sweep_build_case("build_v2_seconds_by_time", sm_sec_pts, sm_sec_pts_len, 2 + SECONDS, BUILD_FORMAT_V2, 100u, 4096u, sm_seconds, sm_sec_len, 1, 0);
+    sweep_index_writer();
+
     /* 4. One-record FI_ACT_SHORT regression */
     test_one_record_short_write();
 
@@ -3652,6 +3916,7 @@ int main(int argc, char **argv)
 
     /* 10. Step 37 Polygon query Nth-alloc & Nth-pread sweeps (cache ON & OFF + immediate retry) */
     sweep_poly_queries(v2_timed, v2_len);
+    sweep_poly_queries(v2_seconds, sec_len); /* its windows end in the middle of a step */
 
     /* 11. Step 38 Manifest atomic commit (>= 1,000 sweeps) + manifest query fault sweeps */
     sweep_manifest_atomic_commit();
@@ -3659,6 +3924,7 @@ int main(int argc, char **argv)
     /* 12. Step 43: the library */
     sweep_library();
     sweep_order_many();
+    long_runs();
 
     /* 13. Step 48: tables of zones */
     test_zones_keep_to_their_memory();
@@ -3667,6 +3933,11 @@ int main(int argc, char **argv)
     sweep_page();
     test_a_block_is_no_longer_than_its_numbers();
 
+    free(v2_seconds);
+    free(v2_both);
+    free(sm_seconds);
+    free(sec_pts);
+    free(sm_sec_pts);
     free(v2_by_time);
     free(sm_by_time);
     free(v2_timed);

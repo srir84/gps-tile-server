@@ -1228,10 +1228,8 @@ function gpsWrong(handle, offBig, lenBig) {
 const ABSENT = -2147483647;
 
 function remoteRead(file, ptr, len, off) {
-  const end = file.size || Infinity; // a table's size isn't known before its start is here
-  if (off > end) return -EIO;
-  const to = Math.min(off + len, end);
-  if (to === off) return 0;
+  const to = Math.min(off + len, file.size || Infinity); // a table's size isn't known before its start is here
+  if (to <= off) return 0; // behind its end there is nothing, as on a disk
   if (!file.has(off, to, run)) {
     run.add(file, off, to);
     return ABSENT;

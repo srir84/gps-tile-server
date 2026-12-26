@@ -388,6 +388,35 @@ static void cache_pinned_never_evicted(void)
     }
 }
 
+/* A shard that is full to its last byte keeps all it has, and one entry more takes the place of one. */
+static void cache_full_to_the_last_byte(void)
+{
+    struct blkcache_key ks[5];
+    CHECK(find_same_shard_keys(blkcache_next_dataset_id(), ks, 5u) == 0);
+    const size_t each = blkcache_entry_bytes(1024u);
+    struct blkcache *const c = blkcache_new_bytes(BLKCACHE_SHARDS * 3u * each);
+    CHECK(c != NULL);
+    for (unsigned i = 0u; i < 5u; i++) {
+        struct blkcache_entry *const e = blkcache_alloc(1024u);
+        CHECK(e != NULL);
+        fill_pattern((unsigned char *)blkcache_data_mut(e), 1024u, 700u + i);
+        int adm = 0;
+        CHECK(blkcache_put(c, ks[i], e, 0, &adm) == NULL && adm == 1);
+        CHECK_EQ_U64(i < 3u ? i + 1u : 3u, blkcache_entry_count(c));
+        CHECK_EQ_U64((i < 3u ? i + 1u : 3u) * each, blkcache_used_bytes(c));
+        struct blkcache_entry *const g = blkcache_get(c, ks[i]);
+        CHECK(g != NULL && verify_pattern((const unsigned char *)blkcache_data(g), 1024u, 700u + i));
+        blkcache_release(g);
+    }
+    /* An entry that is larger than the shard never gets in, and nothing goes for it. */
+    struct blkcache_entry *const large = blkcache_alloc(3u * 1024u + 512u);
+    CHECK(large != NULL && blkcache_entry_bytes(3u * 1024u + 512u) > 3u * each);
+    int adm = 1;
+    CHECK(blkcache_put(c, ks[0], large, 0, &adm) == NULL && adm == 0);
+    CHECK_EQ_U64(3u, blkcache_entry_count(c));
+    blkcache_free(c);
+}
+
 static void cache_ring_growth_and_rehash_stress(void)
 {
     /* 4 MiB cache (256 KiB/shard) holds > 5,000 64-byte entries (blkcache_entry_bytes(64) == 192 B,
@@ -553,6 +582,56 @@ static void cache_8worker_1mib_stress(void)
     run_8worker_cache_stress(1u, 1500u, 2000u, 1);
 }
 
+/* Eight threads in one shard with room for two entries, so that nearly every one that comes in is thrown out by the next at once: whoever put it there
+ * and holds it must still find its bytes. */
+struct crowd {
+    struct blkcache *cache;
+    const struct blkcache_key *keys;
+    unsigned who;
+    _Atomic int *wrong;
+};
+
+enum { CROWD = 8, CROWD_KEYS = 24 };
+
+static void *crowd_member(void *arg)
+{
+    const struct crowd *const a = arg;
+    for (unsigned i = 0u; i < 20000u; i++) {
+        const unsigned k = (i * 7u + a->who * 3u) % CROWD_KEYS;
+        struct blkcache_entry *e = blkcache_alloc(1024u);
+        if (e == NULL)
+            break;
+        fill_pattern((unsigned char *)blkcache_data_mut(e), 1024u, 900u + k);
+        e = blkcache_put(a->cache, a->keys[k], e, 1, NULL);
+        if (!verify_pattern((const unsigned char *)blkcache_data(e), 1024u, 900u + k))
+            atomic_store(a->wrong, 1);
+        blkcache_release(e);
+    }
+    return NULL;
+}
+
+static void cache_what_comes_in_is_held(void)
+{
+    struct blkcache_key keys[CROWD_KEYS];
+    CHECK(find_same_shard_keys(blkcache_next_dataset_id(), keys, CROWD_KEYS) == 0);
+    struct blkcache *const c = blkcache_new_bytes(BLKCACHE_SHARDS * 2u * blkcache_entry_bytes(1024u));
+    CHECK(c != NULL);
+    _Atomic int wrong = 0;
+    pthread_t thread[CROWD];
+    struct crowd member[CROWD];
+    unsigned n = 0u;
+    for (; n < CROWD; n++) {
+        member[n] = (struct crowd){c, keys, n, &wrong};
+        if (pthread_create(&thread[n], NULL, crowd_member, &member[n]) != 0)
+            break;
+    }
+    for (unsigned i = 0u; i < n; i++)
+        (void)pthread_join(thread[i], NULL);
+    CHECK(n == CROWD && atomic_load(&wrong) == 0);
+    CHECK(blkcache_used_bytes(c) <= blkcache_capacity_bytes(c));
+    blkcache_free(c);
+}
+
 static void cache_lockfree_stats_snapshot_tracks_hits_misses_and_usage(void)
 {
     struct blkcache_stats st;
@@ -618,12 +697,14 @@ const struct check_case cache_cases[] = {
     {"cache_pinned_never_evicted",
      "CLOCK evictor unlinking a pinned entry (refcnt > 1) or stopping early on mixed-pin multi-evictions",
      cache_pinned_never_evicted},
+    {"cache_full_to_the_last_byte", "an entry refused, or two thrown out, though the one that comes in just fits", cache_full_to_the_last_byte},
     {"cache_ring_growth_and_rehash_stress",
      "ring buffer growth or hash table rehash losing/corrupting entries past 64/96 entries per shard",
      cache_ring_growth_and_rehash_stress},
     {"cache_8worker_1mib_stress",
      "data races on refcnt/CLOCK/rehash state, premature eviction of pinned entries, or budget overflow under 8-worker 1 MiB cache thrashing",
      cache_8worker_1mib_stress},
+    {"cache_what_comes_in_is_held", "an entry counted as held only after the shard's lock is given back: another thread throws it out before", cache_what_comes_in_is_held},
     {"cache_lockfree_stats_snapshot_tracks_hits_misses_and_usage",
      "lock-free /metrics cache telemetry drifting from actual shard bytes/entries or failing to increment hits/misses monotonically (step 27)",
      cache_lockfree_stats_snapshot_tracks_hits_misses_and_usage},

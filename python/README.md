@@ -20,7 +20,7 @@ duckdb.sql("SELECT date_trunc('hour', time AT TIME ZONE 'UTC') AS hour, count(*)
 geopandas.GeoDataFrame.from_arrow(ships.rows(harbor, columns=["time", "geometry"]))
 ```
 
-Rows come in batches, so an area with more points than your memory holds can still be read: `for batch in rows`. Times are in UTC, also those that you give without a zone and the days of `every="day"`, and rounded down to the file's time step (`ships.info().time_step`). An area that needs more work than is reasonable raises `gt.LimitError`, never a wrong or partial answer; for a polygon, `effort=10` allows ten times more.
+Rows come in batches, so an area with more points than your memory holds can still be read: `for batch in rows`. Times are in UTC, also those that you give without a zone and the days of `every="day"`, and rounded down to the file's time step (`ships.info().time_step`), unless the file was made with `seconds=True`: then they are as they were given. An area that needs more work than is reasonable raises `gt.LimitError`, never a wrong or partial answer; for a polygon, `effort=10` allows ten times more.
 
 ## Make a file
 
@@ -29,7 +29,7 @@ ds = gt.from_parquet("trips/*.parquet", lon="lon", lat="lat", time="ts", out="tr
 ds.verify()
 ```
 
-Points are read in batches, about 24 MB for a million rows of numbers.
+Points are read in batches, about 24 MB for a million rows of numbers. With `seconds=True` the file keeps each time to the second, for half a byte to two bytes more a point, depending on the time step: windows may then begin and end at any second.
 
 ## Points in your own areas
 

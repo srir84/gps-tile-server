@@ -644,6 +644,13 @@ int tilefile_epoch_slot_info(const struct tilefile *tf, struct gpt2_epoch_slot *
     return gpt2_epoch_slot_info(tf->v2, out);
 }
 
+void tilefile_time_limits(const struct tilefile *tf, int64_t *first, int64_t *last)
+{
+    const struct wm_params *p = wm_get_params(tilefile_wm(tf));
+    *first = wm_first_time(p);
+    *last = wm_last_time(p);
+}
+
 int tilefile_count_tile_time(const struct tilefile *tf, unsigned zoom, uint32_t x, uint32_t y,
                              int64_t t0, int64_t t1, uint64_t *count_out)
 {
@@ -680,7 +687,7 @@ int tilefile_count_tile_time(const struct tilefile *tf, unsigned zoom, uint32_t 
     struct wm_cursor *wc = wm_cursor_acquire(wm);
     if (wc == NULL)
         return -2;
-    int rc = wm_range_count(wc, first, end, flt.lo, flt.hi, count_out);
+    int rc = wm_window_count(wc, first, end, &flt, count_out);
     enum wm_err we = wm_cursor_error(wc);
     wm_cursor_release(wc);
     if (rc != 0)

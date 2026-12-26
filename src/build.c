@@ -481,7 +481,7 @@ static enum build_status merge_timed(struct build *b, struct gpt2_writer *v2, ui
         struct radix_pair rec = r->buf[r->next];
         int64_t ts = (int64_t)(rec.tkey ^ (UINT64_C(1) << 63));
         mapstats_count_point(s, h, rec.code);
-        status = gpt2_writer_push_timed(v2, rec.code, wm_bucket_of(wm_p, ts));
+        status = gpt2_writer_push_timed(v2, rec.code, ts);
         if (status != BUILD_OK)
             goto done;
         if (++r->next == r->have) {
@@ -559,6 +559,8 @@ enum build_status build_finish_opts(struct build *b, FILE *out, const struct bui
                 if (wm_choose_params(b->t_min, b->t_max, user_step, &wm_p,
                                      opts != NULL ? opts->min_time_step_out : NULL) != 0)
                     return BUILD_TIME_STEP_TOO_SMALL;
+                if (opts != NULL && opts->seconds && user_step == 0u && wm_p.t_step > WM_SECONDS_MOST_STEP) /* the longest one may be enough */
+                    (void)wm_choose_params(b->t_min, b->t_max, WM_SECONDS_MOST_STEP, &wm_p, NULL);
                 wm_ptr = &wm_p;
             }
         }
@@ -571,6 +573,8 @@ enum build_status build_finish_opts(struct build *b, FILE *out, const struct bui
             gpt2_writer_set_epoch_slot(v2, opts->grid_anchor, slot_k, b->t_min);
         if (opts != NULL && opts->by_time)
             status = gpt2_writer_set_time_order(v2);
+        if (status == BUILD_OK && opts != NULL && opts->seconds)
+            status = gpt2_writer_set_seconds(v2);
         if (status == BUILD_OK && b->run_count > 0) {
             struct mapstats_count s;
             if (mapstats_count_start(&s) != 0)

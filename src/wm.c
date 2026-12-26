@@ -6,12 +6,9 @@
 
 #include "wm.h"
 
-/* Not every processor of this kind has the instruction that counts bits (POPCNT), so the program asks the one that it runs on. */
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__POPCNT__)
-#define ASKS_FOR_POPCNT 1
+#include "bits.h"
+#if ASKS_FOR_POPCNT
 #include <cpuid.h>
-#else
-#define ASKS_FOR_POPCNT 0
 #endif
 
 #include <errno.h>
@@ -36,7 +33,9 @@
 
 #define WM_CHUNK_BYTES ((size_t)WM_CHUNK_LINES * WM_LINE_BYTES)
 #define WM_CRC_CHUNK (16u * 1024u * 1024u)
-#define WM_STAGE_SIZE 65536u
+#ifndef WM_STAGE_SIZE
+#define WM_STAGE_SIZE 65536u /* whole chunks */
+#endif
 #ifndef WM_OPEN_STAGE_SIZE
 #define WM_OPEN_STAGE_SIZE (256u * 1024u)
 #endif
@@ -93,15 +92,6 @@ uint32_t wm_popcount64_sw(uint64_t x)
     return (uint32_t)((x * UINT64_C(0x0101010101010101)) >> 56);
 }
 
-/* The loops below are written once, for both ways to count bits. `hw`: with the instruction. */
-#if ASKS_FOR_POPCNT || defined(__aarch64__) || defined(__POPCNT__) || defined(__wasm__)
-#define HAS_POPCNT 1 /* what a loop is compiled for, unless the program asks */
-#define COUNT_BITS(x, hw) ((hw) ? (uint32_t)__builtin_popcountll(x) : wm_popcount64_sw(x))
-#else
-#define HAS_POPCNT 0
-#define COUNT_BITS(x, hw) ((void)(hw), wm_popcount64_sw(x))
-#endif
-
 #if ASKS_FOR_POPCNT
 static _Atomic int g_wm_popcnt_state; /* 0=not asked yet, 1=software, 2=hardware */
 
@@ -128,7 +118,7 @@ void wm_set_sw_popcnt_for_test(int enable)
     atomic_store_explicit(&g_wm_popcnt_state, enable ? 1 : 0, memory_order_relaxed); /* 0: ask the CPU again */
 }
 
-__attribute__((target("popcnt"))) static uint32_t popcount64_hw(uint64_t x)
+WITH_POPCNT static uint32_t popcount64_hw(uint64_t x)
 {
     return COUNT_BITS(x, 1);
 }
@@ -230,36 +220,27 @@ SELDOM int wm_choose_params(int64_t t_min, int64_t t_max, uint32_t user_step, st
     return 0;
 }
 
-int wm_make_filter(const struct wm_params *p, int64_t t0, int64_t t1, struct wm_time_filter *out)
+SMALL int wm_make_filter(const struct wm_params *p, int64_t t0, int64_t t1, struct wm_time_filter *out)
 {
     if (p == NULL || out == NULL || p->t_step == 0u || t0 > t1)
         return -1;
-    if (t1 < p->t_epoch) {
-        *out = (struct wm_time_filter){.active = 1, .empty = 1, .lo = 1u, .hi = 0u};
+    const int64_t first = wm_first_time(p), last = wm_last_time(p);
+    *out = (struct wm_time_filter){.active = 1, .empty = 1, .lo = 1u, .hi = 0u};
+    if (t1 < first || t0 > last)
         return 0;
+    const uint64_t begin = (uint64_t)(t0 > first ? t0 : first) - (uint64_t)p->t_epoch;
+    struct wm_time_filter f = {.active = t0 > first || t1 < last, .lo = (uint32_t)(begin / p->t_step), .hi = p->max_bucket};
+    if (t0 > first && begin % p->t_step != 0u) {
+        f.from = p->seconds ? (uint32_t)(begin % p->t_step) : 0u;
+        f.lo += !p->seconds;
     }
-    uint64_t lo64 = 0u;
-    if (t0 > p->t_epoch) {
-        uint64_t d0 = (uint64_t)t0 - (uint64_t)p->t_epoch;
-        lo64 = d0 / p->t_step + (d0 % p->t_step != 0u ? 1u : 0u);
-        if (lo64 > p->max_bucket) {
-            *out = (struct wm_time_filter){.active = 1, .empty = 1, .lo = 1u, .hi = 0u};
-            return 0;
-        }
+    if (t1 < last) {
+        const uint64_t end = (uint64_t)t1 - (uint64_t)p->t_epoch, past = end % p->t_step + 1u;
+        f.hi = (uint32_t)(end / p->t_step);
+        f.end = p->seconds && past < p->t_step ? (uint32_t)past : 0u;
     }
-    uint64_t d1 = (uint64_t)t1 - (uint64_t)p->t_epoch;
-    uint64_t hi64 = d1 / p->t_step;
-    uint32_t lo = (uint32_t)lo64;
-    uint32_t hi = hi64 > p->max_bucket ? p->max_bucket : (uint32_t)hi64;
-    if (lo > hi) {
-        *out = (struct wm_time_filter){.active = 1, .empty = 1, .lo = 1u, .hi = 0u};
-        return 0;
-    }
-    if (lo == 0u && hi == p->max_bucket) {
-        *out = (struct wm_time_filter){.active = 0, .empty = 0, .lo = 0u, .hi = p->max_bucket};
-        return 0;
-    }
-    *out = (struct wm_time_filter){.active = 1, .empty = 0, .lo = lo, .hi = hi};
+    if (f.lo <= f.hi)
+        *out = f;
     return 0;
 }
 
@@ -324,6 +305,22 @@ uint64_t wm_meta_bytes(uint64_t n, uint32_t wm_bits)
 
 /* ---- Exact Positioned pread() Helper ---- */
 
+/* So many seconds of `bits` bits each has a chunk, in front of its CRC-32. */
+#define SECONDS_BYTES (WM_CHUNK_BYTES - 4u)
+static uint32_t seconds_per_chunk(uint32_t bits)
+{
+    return SECONDS_BYTES * 8u / bits;
+}
+
+uint64_t wm_seconds_bytes(uint64_t n, uint32_t step)
+{
+    if (step <= 1u)
+        return 0u;
+    const uint32_t each = seconds_per_chunk(bit_width_u32(step - 1u));
+    const uint64_t chunks = n / each + (n % each != 0u);
+    return chunks > UINT64_C(1) << 32 ? UINT64_MAX : chunks * WM_CHUNK_BYTES; /* a chunk's number has 32 bits */
+}
+
 static int pread_exact_fd(int fd, unsigned char *dst, size_t len, uint64_t off, uint64_t file_size,
                           int *eof_out, int *errno_out)
 {
@@ -383,139 +380,191 @@ static SELDOM void encode_wm_header(unsigned char hdr[WM_HEADER_SIZE], uint64_t 
         store_le64(hdr + 64u + 8u * d, zeros[d]);
 }
 
-/* Buffered writer for emitting 64-byte LE wm_lines while computing per-64-line chunk CRC-32s and
- * per-chunk 1-bit popcount anchors (chunk_ones, <= 64 * 448 = 28,672). */
+/* Writes the lines of a level, and notes each chunk's CRC-32 and how many 1-bits it has. */
 struct level_emitter {
     FILE *out;
-    unsigned char *stage;
-    size_t stage_used;
-    uint32_t *chunk_crcs;
+    unsigned char *stage; /* lines that aren't written yet: at most WM_STAGE_SIZE bytes, from the beginning of a chunk on */
+    size_t staged;
+    uint32_t *chunk_crcs; /* of the next chunk */
     uint16_t *chunk_ones;
-    uint64_t cpl;
-    uint64_t chunk_idx;
-    uint32_t chunk_crc;
-    uint32_t chunk_one_cnt;
-    unsigned lines_in_chunk;
-    uint64_t cur_prefix1;
-    uint64_t cur_words[7];
-    unsigned bit_in_line;
-    uint64_t ones;
-    uint64_t zeros;
+    uint64_t ones; /* in the level's lines so far */
+    uint64_t words[7]; /* the line that isn't full yet, */
+    unsigned bits;     /* and its bits */
 };
 
-static int emitter_flush_stage(struct level_emitter *e)
+static uint64_t line_popcount7(const uint64_t w[7]);
+
+static int emit_line(struct level_emitter *e, int last)
 {
-    if (e->stage_used == 0)
+    unsigned char *const raw = e->stage + e->staged;
+    store_le64(raw, e->ones);
+    for (unsigned k = 0u; k < 7u; k++)
+        store_le64(raw + 8u + 8u * k, e->words[k]);
+    e->ones += line_popcount7(e->words);
+    memset(e->words, 0, sizeof e->words);
+    e->bits = 0u;
+    e->staged += WM_LINE_BYTES;
+    if (last || e->staged % WM_CHUNK_BYTES == 0u) {
+        const size_t at = (e->staged - 1u) / WM_CHUNK_BYTES * WM_CHUNK_BYTES;
+        *e->chunk_crcs++ = crc32_chunked(0u, e->stage + at, e->staged - at);
+        *e->chunk_ones++ = (uint16_t)(e->ones - load_le64(e->stage + at));
+    }
+    if (!last && e->staged < WM_STAGE_SIZE)
         return 0;
-    if (sys_fwrite(e->stage, 1, e->stage_used, e->out) != e->stage_used)
-        return -1;
-    e->stage_used = 0;
-    return 0;
+    const size_t bytes = e->staged;
+    e->staged = 0u;
+    return sys_fwrite(e->stage, 1u, bytes, e->out) == bytes ? 0 : -1;
 }
 
-static int emitter_write_line(struct level_emitter *e)
+/* The level goes on with bit `shift` of n values. */
+static HOT int emit_bits(struct level_emitter *e, const uint16_t *v, size_t n, unsigned shift)
 {
-    unsigned char raw[WM_LINE_BYTES];
-    store_le64(raw, e->cur_prefix1);
-    for (unsigned k = 0; k < 7u; k++)
-        store_le64(raw + 8u + 8u * k, e->cur_words[k]);
-    e->chunk_crc = (uint32_t)crc32(e->chunk_crc, raw, WM_LINE_BYTES);
-    e->chunk_one_cnt += (uint32_t)(e->ones - e->cur_prefix1);
-    e->lines_in_chunk++;
-    if (e->lines_in_chunk == WM_CHUNK_LINES) {
-        e->chunk_crcs[e->chunk_idx] = e->chunk_crc;
-        e->chunk_ones[e->chunk_idx] = (uint16_t)e->chunk_one_cnt;
-        e->chunk_idx++;
-        e->chunk_crc = 0u;
-        e->chunk_one_cnt = 0u;
-        e->lines_in_chunk = 0u;
-    }
-    if (e->stage_used + WM_LINE_BYTES > WM_STAGE_SIZE && emitter_flush_stage(e) != 0)
-        return -1;
-    memcpy(e->stage + e->stage_used, raw, WM_LINE_BYTES);
-    e->stage_used += WM_LINE_BYTES;
-    e->cur_prefix1 = e->ones;
-    memset(e->cur_words, 0, sizeof e->cur_words);
-    e->bit_in_line = 0u;
-    return 0;
-}
-
-static void emitter_reset_level(struct level_emitter *e, uint32_t *lvl_crcs, uint16_t *lvl_ones)
-{
-    e->chunk_crcs = lvl_crcs;
-    e->chunk_ones = lvl_ones;
-    e->chunk_idx = 0;
-    e->chunk_crc = 0u;
-    e->chunk_one_cnt = 0u;
-    e->lines_in_chunk = 0u;
-    e->cur_prefix1 = 0u;
-    memset(e->cur_words, 0, sizeof e->cur_words);
-    e->bit_in_line = 0u;
-    e->ones = 0u;
-    e->zeros = 0u;
-}
-
-static int emitter_push_bit(struct level_emitter *e, unsigned bit)
-{
-    if (bit != 0u) {
-        e->cur_words[e->bit_in_line >> 6] |= UINT64_C(1) << (e->bit_in_line & 63u);
-        e->ones++;
-    } else {
-        e->zeros++;
-    }
-    e->bit_in_line++;
-    if (e->bit_in_line == WM_LINE_BITS)
-        return emitter_write_line(e);
-    return 0;
-}
-
-static int emitter_finish_level(struct level_emitter *e)
-{
-    /* Always emit final line (holds remaining n % 448 bits, or all-zero sentinel when 448 | n). */
-    if (emitter_write_line(e) != 0)
-        return -1;
-    if (e->lines_in_chunk > 0u) {
-        e->chunk_crcs[e->chunk_idx] = e->chunk_crc;
-        e->chunk_ones[e->chunk_idx] = (uint16_t)e->chunk_one_cnt;
-        e->chunk_idx++;
-    }
-    return emitter_flush_stage(e);
-}
-
-static int write_u16_buf(FILE *f, unsigned char *buf, size_t *used, uint16_t v)
-{
-    if (*used + 2u > WM_STAGE_SIZE) {
-        if (sys_fwrite(buf, 1, *used, f) != *used)
+    while (n > 0u) {
+        const unsigned at = e->bits % 64u;
+        const size_t take = n < 64u - at ? n : 64u - at;
+        uint64_t w = 0u;
+        for (size_t i = 0u; i < take; i++)
+            w = w >> 1 | (uint64_t)((unsigned)v[i] >> shift) << 63; /* the first one ends up lowest */
+        e->words[e->bits / 64u] |= w >> (64u - take) << at;
+        e->bits += (unsigned)take;
+        v += take;
+        n -= take;
+        if (e->bits == WM_LINE_BITS && emit_line(e, 0) != 0)
             return -1;
-        *used = 0;
     }
-    store_le16(buf + *used, v);
-    *used += 2u;
     return 0;
 }
 
-static int flush_u16_buf(FILE *f, unsigned char *buf, size_t *used)
+/* Ends the level: its last line has the bits that are left, or none. Returns the number of 1-bits, or UINT64_MAX. */
+static uint64_t end_level(struct level_emitter *e)
 {
-    if (*used == 0)
-        return 0;
-    if (sys_fwrite(buf, 1, *used, f) != *used)
+    const int failed = emit_line(e, 1) != 0;
+    const uint64_t ones = e->ones;
+    e->ones = 0u;
+    return failed ? UINT64_MAX : ones;
+}
+
+/* Of n values, those with a 0 as bit `shift` go to zero[], where at most `zeros` have room, and those with a 1 to one[], both in their order. What
+ * lies behind the last one of each may be overwritten once. Returns how many have a 1. */
+static HOT size_t split_values(const uint16_t *v, size_t n, unsigned shift, uint16_t *zero, size_t zeros, uint16_t *one)
+{
+    size_t i = 0u, ones = 0u;
+    for (; i < n && i - ones < zeros; i++) { /* without a branch: the bits are as good as random */
+        one[ones] = zero[i - ones] = v[i];
+        ones += ((unsigned)v[i] >> shift) & 1u;
+    }
+    memcpy(one + ones, v + i, (n - i) * sizeof *v);
+    return ones + (n - i);
+}
+
+#define WM_BATCH (WM_STAGE_SIZE / 2u) /* values that are read at once */
+
+/* Reads n values and adds them to *sum; `first`: from the caller's file, which has the lower byte first. */
+static int read_values(FILE *in, int first, uint16_t *v, size_t n, uint64_t *sum)
+{
+    errno = 0;
+    if (sys_fread(v, sizeof *v, n, in) != n)
         return -1;
-    *used = 0;
+    for (size_t i = 0u; i < n; i++) {
+        if (first)
+            v[i] = load_le16((const unsigned char *)&v[i]);
+        *sum += v[i];
+    }
     return 0;
 }
 
-static int rewind_truncate(FILE *f)
+/* All levels, with the values in v[], and next[] (NULL: there is one level) for those of the next level; both have room for n + 1. */
+static enum build_status write_levels_in_memory(struct level_emitter *e, FILE *spool, uint64_t n, unsigned bits, uint16_t *v, uint16_t *next, const uint64_t *sum, uint64_t *zeros)
 {
-    if (sys_fflush(f) != 0 || sys_fseeko(f, 0, SEEK_SET) != 0)
-        return -1;
-    int fd = fileno(f);
+    uint64_t seen = 0u;
+    for (uint64_t at = 0u; at < n; at += WM_BATCH) {
+        if (read_values(spool, 1, v + at, n - at < WM_BATCH ? (size_t)(n - at) : WM_BATCH, &seen) != 0)
+            return BUILD_TEMP_ERROR;
+    }
+    if (sum != NULL && seen != *sum)
+        return BUILD_TEMP_ERROR;
+    for (unsigned d = 0u; d < bits; d++) {
+        const unsigned shift = bits - 1u - d;
+        errno = 0;
+        const uint64_t ones = emit_bits(e, v, (size_t)n, shift) == 0 ? end_level(e) : UINT64_MAX;
+        if (ones == UINT64_MAX)
+            return BUILD_WRITE_ERROR;
+        zeros[d] = n - ones;
+        if (shift > 0u) {
+            (void)split_values(v, (size_t)n, shift, next, (size_t)zeros[d], next + zeros[d]);
+            uint16_t *const swap = v;
+            v = next;
+            next = swap;
+        }
+    }
+    return BUILD_OK;
+}
+
+/* A new temporary file, or an old one that begins again. */
+static int start_file(FILE **f, const struct wm_tmp_factory *tmp)
+{
+    errno = 0;
+    if (*f == NULL) {
+        *f = tmp != NULL && tmp->open != NULL ? tmp->open(tmp->ctx) : NULL;
+        return *f != NULL ? 0 : -1;
+    }
+    const int fd = sys_fflush(*f) == 0 && sys_fseeko(*f, 0, SEEK_SET) == 0 ? fileno(*f) : -1;
     if (fd < 0 || sys_ftruncate(fd, 0) != 0)
         return -1;
-    clearerr(f);
+    clearerr(*f);
     return 0;
 }
 
-enum build_status wm_write_section(FILE *out, FILE *spool, uint64_t n, const struct wm_params *p,
+/* The same with little memory: the values of a level lie in two temporary files, those with a 0 as the bit before and those with a 1, and go to
+ * two others. buf[] has room for 3 * WM_BATCH. */
+static enum build_status write_levels_from_files(struct level_emitter *e, FILE *spool, uint64_t n, unsigned bits, const struct wm_tmp_factory *tmp, uint16_t *buf, const uint64_t *sum,
+                                                 uint64_t *zeros)
+{
+    FILE *file[4] = {spool, NULL, NULL, NULL};
+    uint64_t count[2] = {n, 0u};
+    uint16_t *const zero = buf + WM_BATCH, *const one = zero + WM_BATCH;
+    enum build_status status = BUILD_OK;
+    for (unsigned d = 0u; d < bits && status == BUILD_OK; d++) {
+        FILE **const from = file + 2u * (d & 1u), **const to = file + 2u - 2u * (d & 1u);
+        const unsigned shift = bits - 1u - d;
+        uint64_t seen = 0u;
+        if (shift > 0u && (start_file(&to[0], tmp) != 0 || start_file(&to[1], tmp) != 0))
+            status = BUILD_TEMP_ERROR;
+        for (unsigned k = 0u; k < 2u && status == BUILD_OK; k++) {
+            if (d > 0u && (sys_fflush(from[k]) != 0 || sys_fseeko(from[k], 0, SEEK_SET) != 0))
+                status = BUILD_TEMP_ERROR;
+            for (uint64_t left = count[k]; left > 0u && status == BUILD_OK;) {
+                const size_t take = left < WM_BATCH ? (size_t)left : WM_BATCH;
+                left -= take;
+                if (read_values(from[k], d == 0u, buf, take, &seen) != 0) {
+                    status = BUILD_TEMP_ERROR;
+                } else if (emit_bits(e, buf, take, shift) != 0) {
+                    status = BUILD_WRITE_ERROR;
+                } else if (shift > 0u) {
+                    const size_t ones = split_values(buf, take, shift, zero, take, one);
+                    if (sys_fwrite(zero, sizeof *zero, take - ones, to[0]) != take - ones || sys_fwrite(one, sizeof *one, ones, to[1]) != ones)
+                        status = BUILD_TEMP_ERROR;
+                }
+            }
+        }
+        if (status == BUILD_OK && sum != NULL && seen != *sum) /* each level reads the same values, in another order */
+            status = BUILD_TEMP_ERROR;
+        if (status == BUILD_OK && (count[1] = end_level(e)) == UINT64_MAX)
+            status = BUILD_WRITE_ERROR;
+        count[0] = zeros[d] = n - count[1];
+        if (d == 0u)
+            file[0] = NULL; /* the caller's */
+    }
+    const int why = errno;
+    for (unsigned i = 0u; i < 4u; i++) {
+        if (file[i] != NULL && file[i] != spool)
+            (void)sys_fclose(file[i]);
+    }
+    errno = why;
+    return status;
+}
+
+SELDOM enum build_status wm_write_section(FILE *out, FILE *spool, uint64_t n, const struct wm_params *p,
                                    const struct wm_tmp_factory *tmp, uint64_t mem_budget, const uint64_t *sum,
                                    uint64_t *wm_bytes_out, uint32_t *wm_crc32_out)
 {
@@ -528,349 +577,71 @@ enum build_status wm_write_section(FILE *out, FILE *spool, uint64_t n, const str
         return BUILD_WRITE_ERROR;
     if (sys_fflush(spool) != 0 || sys_fseeko(spool, 0, SEEK_SET) != 0)
         return BUILD_TEMP_ERROR;
-    off_t wm_off_signed = ftello(out);
-    if (wm_off_signed < 0 || total_bytes > (uint64_t)INT64_MAX - (uint64_t)wm_off_signed)
+    const off_t wm_off = ftello(out);
+    if (wm_off < 0 || total_bytes > (uint64_t)INT64_MAX - (uint64_t)wm_off)
         return BUILD_WRITE_ERROR;
-
     if ((uint64_t)p->wm_bits * cpl > SIZE_MAX / sizeof(uint32_t))
         return BUILD_NO_MEMORY;
-    size_t total_chunks = (size_t)((uint64_t)p->wm_bits * cpl);
-    uint32_t *chunk_crcs = sys_calloc(total_chunks, sizeof *chunk_crcs);
-    uint16_t *chunk_ones = sys_calloc(total_chunks, sizeof *chunk_ones);
-    unsigned char *stage = sys_malloc(WM_STAGE_SIZE);
-    if (chunk_crcs == NULL || chunk_ones == NULL || stage == NULL) {
-        free(chunk_crcs);
-        free(chunk_ones);
-        free(stage);
-        return BUILD_NO_MEMORY;
+
+    const size_t chunks = (size_t)((uint64_t)p->wm_bits * cpl);
+    unsigned char hdr[WM_HEADER_SIZE] = {0};
+    uint64_t zeros[WM_MAX_BITS] = {0};
+    uint32_t *const chunk_crcs = sys_calloc(chunks, sizeof *chunk_crcs);
+    uint16_t *const chunk_ones = sys_calloc(chunks, sizeof *chunk_ones);
+    struct level_emitter e = {.out = out, .stage = sys_malloc(WM_STAGE_SIZE), .chunk_crcs = chunk_crcs, .chunk_ones = chunk_ones};
+    uint16_t *v = NULL, *next = NULL;
+    enum build_status status = BUILD_NO_MEMORY;
+    if (chunk_crcs == NULL || chunk_ones == NULL || e.stage == NULL)
+        goto done;
+    if (n <= SIZE_MAX / 4u - 1u && 4u * n <= mem_budget) {
+        v = sys_malloc(((size_t)n + 1u) * sizeof *v);
+        next = v != NULL && p->wm_bits > 1u ? sys_malloc(((size_t)n + 1u) * sizeof *next) : NULL;
+    }
+    const int in_memory = v != NULL && (next != NULL || p->wm_bits == 1u);
+    if (!in_memory) {
+        free(v);
+        v = sys_malloc(3u * WM_BATCH * sizeof *v);
+        if (v == NULL)
+            goto done;
     }
 
-    unsigned char hdr[WM_HEADER_SIZE];
-    memset(hdr, 0, sizeof hdr);
-    if (sys_fwrite(hdr, 1, sizeof hdr, out) != sizeof hdr) {
-        int saved_err = errno;
-        free(chunk_crcs);
-        free(chunk_ones);
-        free(stage);
-        errno = saved_err;
-        return BUILD_WRITE_ERROR;
+    errno = 0;
+    status = sys_fwrite(hdr, 1u, sizeof hdr, out) != sizeof hdr ? BUILD_WRITE_ERROR
+           : in_memory ? write_levels_in_memory(&e, spool, n, p->wm_bits, v, next, sum, zeros)
+                       : write_levels_from_files(&e, spool, n, p->wm_bits, tmp, v, sum, zeros);
+    if (status != BUILD_OK)
+        goto done;
+
+    /* Behind the levels the tables of the chunks; the CRC-32 of header and tables goes into the file's header. */
+    for (size_t i = 0u; i < chunks; i++) {
+        store_le32((unsigned char *)&chunk_crcs[i], chunk_crcs[i]);
+        store_le16((unsigned char *)&chunk_ones[i], chunk_ones[i]);
     }
-
-    uint64_t zeros[WM_MAX_BITS];
-    memset(zeros, 0, sizeof zeros);
-    struct level_emitter em;
-    memset(&em, 0, sizeof em);
-    em.out = out;
-    em.stage = stage;
-    em.cpl = cpl;
-
-    enum build_status status = BUILD_OK;
-    int saved_err = 0;
-
-    /* Fast in-RAM path when 2 * n * sizeof(uint16_t) fits in mem_budget. */
-    uint16_t *ram_a = NULL, *ram_b = NULL;
-    int use_ram = 0;
-    if (n <= SIZE_MAX / 4u && 4u * n <= mem_budget) {
-        ram_a = sys_malloc((size_t)n * sizeof *ram_a);
-        ram_b = p->wm_bits > 1u ? sys_malloc((size_t)n * sizeof *ram_b) : NULL;
-        if (ram_a != NULL && (p->wm_bits == 1u || ram_b != NULL))
-            use_ram = 1;
-        else {
-            free(ram_a);
-            free(ram_b);
-            ram_a = ram_b = NULL;
-        }
-    }
-
-    if (use_ram) {
-        /* Load spool (LE uint16_t) once into ram_a. */
-        uint64_t loaded = 0, seen = 0;
-        while (loaded < n) {
-            uint64_t rem = n - loaded;
-            size_t take = rem > (WM_STAGE_SIZE / 2u) ? (WM_STAGE_SIZE / 2u) : (size_t)rem;
-            errno = 0;
-            if (sys_fread(stage, 2u, take, spool) != take) {
-                saved_err = errno != 0 ? errno : EIO;
-                status = BUILD_TEMP_ERROR;
-                goto cleanup;
-            }
-            for (size_t i = 0; i < take; i++) {
-                ram_a[loaded + i] = load_le16(stage + 2u * i);
-                seen += ram_a[loaded + i];
-            }
-            loaded += (uint64_t)take;
-        }
-        if (sum != NULL && seen != *sum) {
-            saved_err = EIO;
-            status = BUILD_TEMP_ERROR;
-            goto cleanup;
-        }
-
-        uint16_t *cur = ram_a;
-        uint16_t *next = ram_b;
-        for (uint32_t d = 0; d < p->wm_bits; d++) {
-            unsigned shift = p->wm_bits - 1u - d;
-            emitter_reset_level(&em, chunk_crcs + (size_t)d * (size_t)cpl,
-                                chunk_ones + (size_t)d * (size_t)cpl);
-            for (uint64_t i = 0; i < n; i++) {
-                if (emitter_push_bit(&em, ((unsigned)cur[i] >> shift) & 1u) != 0) {
-                    saved_err = errno != 0 ? errno : EIO;
-                    status = BUILD_WRITE_ERROR;
-                    goto cleanup;
-                }
-            }
-            if (emitter_finish_level(&em) != 0) {
-                saved_err = errno != 0 ? errno : EIO;
-                status = BUILD_WRITE_ERROR;
-                goto cleanup;
-            }
-            zeros[d] = em.zeros;
-            if (d + 1u < p->wm_bits) {
-                uint64_t p0 = 0, p1 = em.zeros;
-                for (uint64_t i = 0; i < n; i++) {
-                    uint16_t v = cur[i];
-                    if (((unsigned)v >> shift) & 1u)
-                        next[p1++] = v;
-                    else
-                        next[p0++] = v;
-                }
-                uint16_t *sw = cur;
-                cur = next;
-                next = sw;
-            }
-        }
-    } else {
-        /* O(1)-RAM streaming 4-handle partition path (matches in-RAM path byte for byte). */
-        if (tmp == NULL || tmp->open == NULL) {
-            saved_err = EIO;
-            status = BUILD_TEMP_ERROR;
-            goto cleanup;
-        }
-        unsigned char *rbuf = sys_malloc(WM_STAGE_SIZE);
-        unsigned char *wbuf0 = sys_malloc(WM_STAGE_SIZE);
-        unsigned char *wbuf1 = sys_malloc(WM_STAGE_SIZE);
-        FILE *f_in0 = NULL, *f_in1 = NULL, *f_out0 = NULL, *f_out1 = NULL;
-        if (rbuf == NULL || wbuf0 == NULL || wbuf1 == NULL) {
-            free(rbuf);
-            free(wbuf0);
-            free(wbuf1);
-            status = BUILD_NO_MEMORY;
-            goto cleanup;
-        }
-        if (p->wm_bits > 1u) {
-            errno = 0;
-            f_out0 = tmp->open(tmp->ctx);
-            if (f_out0 != NULL)
-                f_out1 = tmp->open(tmp->ctx);
-            if (p->wm_bits > 2u && f_out0 != NULL && f_out1 != NULL) {
-                f_in0 = tmp->open(tmp->ctx);
-                if (f_in0 != NULL)
-                    f_in1 = tmp->open(tmp->ctx);
-            }
-            if (f_out0 == NULL || f_out1 == NULL || (p->wm_bits > 2u && (f_in0 == NULL || f_in1 == NULL))) {
-                saved_err = errno != 0 ? errno : EIO;
-                if (f_out0)
-                    sys_fclose(f_out0);
-                if (f_out1)
-                    sys_fclose(f_out1);
-                if (f_in0)
-                    sys_fclose(f_in0);
-                if (f_in1)
-                    sys_fclose(f_in1);
-                free(rbuf);
-                free(wbuf0);
-                free(wbuf1);
-                status = BUILD_TEMP_ERROR;
-                goto cleanup;
-            }
-        }
-
-        uint64_t in0_cnt = n, in1_cnt = 0;
-        for (uint32_t d = 0; d < p->wm_bits; d++) {
-            unsigned shift = p->wm_bits - 1u - d;
-            int need_part = d + 1u < p->wm_bits;
-            size_t u0 = 0, u1 = 0;
-            uint64_t seen = 0;
-            emitter_reset_level(&em, chunk_crcs + (size_t)d * (size_t)cpl,
-                                chunk_ones + (size_t)d * (size_t)cpl);
-
-            FILE *srcs[2];
-            uint64_t cnts[2];
-            unsigned nsrc = 0;
-            if (d == 0u) {
-                srcs[0] = spool;
-                cnts[0] = n;
-                nsrc = 1u;
-            } else {
-                srcs[0] = f_in0;
-                cnts[0] = in0_cnt;
-                srcs[1] = f_in1;
-                cnts[1] = in1_cnt;
-                nsrc = 2u;
-                errno = 0;
-                if (sys_fseeko(f_in0, 0, SEEK_SET) != 0 || sys_fseeko(f_in1, 0, SEEK_SET) != 0) {
-                    saved_err = errno != 0 ? errno : EIO;
-                    status = BUILD_TEMP_ERROR;
-                    break;
-                }
-            }
-
-            for (unsigned s = 0; s < nsrc && status == BUILD_OK; s++) {
-                uint64_t rem = cnts[s];
-                while (rem > 0) {
-                    size_t take = rem > (WM_STAGE_SIZE / 2u) ? (WM_STAGE_SIZE / 2u) : (size_t)rem;
-                    errno = 0;
-                    if (sys_fread(rbuf, 2u, take, srcs[s]) != take) {
-                        saved_err = errno != 0 ? errno : EIO;
-                        status = BUILD_TEMP_ERROR;
-                        break;
-                    }
-                    for (size_t i = 0; i < take; i++) {
-                        uint16_t v = load_le16(rbuf + 2u * i);
-                        unsigned bit = ((unsigned)v >> shift) & 1u;
-                        seen += v;
-                        if (emitter_push_bit(&em, bit) != 0) {
-                            saved_err = errno != 0 ? errno : EIO;
-                            status = BUILD_WRITE_ERROR;
-                            break;
-                        }
-                        if (need_part) {
-                            if (bit == 0u) {
-                                if (write_u16_buf(f_out0, wbuf0, &u0, v) != 0) {
-                                    saved_err = errno != 0 ? errno : EIO;
-                                    status = BUILD_TEMP_ERROR;
-                                    break;
-                                }
-                            } else {
-                                if (write_u16_buf(f_out1, wbuf1, &u1, v) != 0) {
-                                    saved_err = errno != 0 ? errno : EIO;
-                                    status = BUILD_TEMP_ERROR;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    if (status != BUILD_OK)
-                        break;
-                    rem -= (uint64_t)take;
-                }
-            }
-            if (status != BUILD_OK)
-                break;
-            if (sum != NULL && seen != *sum) { /* each level reads the same values, in another order */
-                saved_err = EIO;
-                status = BUILD_TEMP_ERROR;
-                break;
-            }
-            if (emitter_finish_level(&em) != 0) {
-                saved_err = errno != 0 ? errno : EIO;
-                status = BUILD_WRITE_ERROR;
-                break;
-            }
-            if (need_part && (flush_u16_buf(f_out0, wbuf0, &u0) != 0 || flush_u16_buf(f_out1, wbuf1, &u1) != 0)) {
-                saved_err = errno != 0 ? errno : EIO;
-                status = BUILD_TEMP_ERROR;
-                break;
-            }
-            zeros[d] = em.zeros;
-            in0_cnt = em.zeros;
-            in1_cnt = em.ones;
-
-            if (need_part) {
-                if (d == 0u && p->wm_bits == 2u) {
-                    f_in0 = f_out0;
-                    f_in1 = f_out1;
-                    f_out0 = NULL;
-                    f_out1 = NULL;
-                } else {
-                    FILE *sw0 = f_in0, *sw1 = f_in1;
-                    f_in0 = f_out0;
-                    f_in1 = f_out1;
-                    f_out0 = sw0;
-                    f_out1 = sw1;
-                    if (d + 2u < p->wm_bits && (rewind_truncate(f_out0) != 0 || rewind_truncate(f_out1) != 0)) {
-                        saved_err = errno != 0 ? errno : EIO;
-                        status = BUILD_TEMP_ERROR;
-                        break;
-                    }
-                }
-            }
-        }
-        if (f_in0)
-            sys_fclose(f_in0);
-        if (f_in1)
-            sys_fclose(f_in1);
-        if (f_out0)
-            sys_fclose(f_out0);
-        if (f_out1)
-            sys_fclose(f_out1);
-        free(rbuf);
-        free(wbuf0);
-        free(wbuf1);
-        if (status != BUILD_OK)
-            goto cleanup;
-    }
-
-    /* Emit per-chunk CRC-32 table (u32 LE) + per-chunk popcount table (u16 LE) and compute
-     * wm_crc32 = crc32(hdr192 || chunk_crcs || chunk_ones). */
     encode_wm_header(hdr, n, lpl, p, zeros);
-    uint32_t wm_crc = crc32_chunked(0u, hdr, WM_HEADER_SIZE);
-
-    size_t idx = 0;
-    while (idx < total_chunks) {
-        size_t take = total_chunks - idx;
-        if (take > WM_STAGE_SIZE / 4u)
-            take = WM_STAGE_SIZE / 4u;
-        for (size_t i = 0; i < take; i++)
-            store_le32(stage + 4u * i, chunk_crcs[idx + i]);
-        size_t bytes = take * 4u;
-        wm_crc = crc32_chunked(wm_crc, stage, bytes);
-        if (sys_fwrite(stage, 1, bytes, out) != bytes) {
-            saved_err = errno != 0 ? errno : EIO;
-            status = BUILD_WRITE_ERROR;
-            goto cleanup;
-        }
-        idx += take;
-    }
-
-    idx = 0;
-    while (idx < total_chunks) {
-        size_t take = total_chunks - idx;
-        if (take > WM_STAGE_SIZE / 2u)
-            take = WM_STAGE_SIZE / 2u;
-        for (size_t i = 0; i < take; i++)
-            store_le16(stage + 2u * i, chunk_ones[idx + i]);
-        size_t bytes = take * 2u;
-        wm_crc = crc32_chunked(wm_crc, stage, bytes);
-        if (sys_fwrite(stage, 1, bytes, out) != bytes) {
-            saved_err = errno != 0 ? errno : EIO;
-            status = BUILD_WRITE_ERROR;
-            goto cleanup;
-        }
-        idx += take;
-    }
-
-    if (sys_fflush(out) != 0 || sys_fseeko(out, wm_off_signed, SEEK_SET) != 0 ||
-        sys_fwrite(hdr, 1, WM_HEADER_SIZE, out) != WM_HEADER_SIZE || sys_fflush(out) != 0 ||
-        sys_fseeko(out, wm_off_signed + (off_t)total_bytes, SEEK_SET) != 0) {
-        saved_err = errno != 0 ? errno : EIO;
+    uint32_t crc = crc32_chunked(0u, hdr, sizeof hdr);
+    crc = crc32_chunked(crc, (const unsigned char *)chunk_crcs, chunks * sizeof *chunk_crcs);
+    crc = crc32_chunked(crc, (const unsigned char *)chunk_ones, chunks * sizeof *chunk_ones);
+    errno = 0;
+    if (sys_fwrite(chunk_crcs, sizeof *chunk_crcs, chunks, out) != chunks || sys_fwrite(chunk_ones, sizeof *chunk_ones, chunks, out) != chunks || sys_fflush(out) != 0 ||
+        sys_fseeko(out, wm_off, SEEK_SET) != 0 || sys_fwrite(hdr, 1u, sizeof hdr, out) != sizeof hdr || sys_fflush(out) != 0 ||
+        sys_fseeko(out, wm_off + (off_t)total_bytes, SEEK_SET) != 0) {
         status = BUILD_WRITE_ERROR;
-        goto cleanup;
+        goto done;
     }
-
     if (wm_bytes_out != NULL)
         *wm_bytes_out = total_bytes;
     if (wm_crc32_out != NULL)
-        *wm_crc32_out = wm_crc;
+        *wm_crc32_out = crc;
 
-cleanup:
-    free(ram_a);
-    free(ram_b);
+done:;
+    const int why = errno != 0 ? errno : EIO; /* a file that is too short has no reason of its own */
+    free(v);
+    free(next);
     free(chunk_crcs);
     free(chunk_ones);
-    free(stage);
-    if (status != BUILD_OK && saved_err != 0)
-        errno = saved_err;
+    free(e.stage);
+    if (status == BUILD_WRITE_ERROR || status == BUILD_TEMP_ERROR)
+        errno = why;
     return status;
 }
 
@@ -890,7 +661,9 @@ struct wm_index {
     uint64_t scpl; /* ceil(cpl / 64): super-chunk prefix anchors */
     struct wm_params params;
     uint64_t zeros[WM_MAX_BITS];
-    uint64_t lvl_off[WM_MAX_BITS];
+    uint64_t lvl_off[WM_MAX_BITS + 1u]; /* behind the last level: the points' seconds, or 0 */
+    uint64_t seconds_lines;             /* as if they were a level, too */
+    uint32_t seconds_bits, seconds_crc;
     uint32_t *chunk_crcs;    /* [wm_bits * cpl] */
     uint16_t *chunk_ones;    /* [wm_bits * cpl]: exact 1-bits in each 64-line chunk */
     uint64_t *super_prefix1; /* [wm_bits * scpl]: cumulative 1-bits before chunk (s * 64) */
@@ -961,7 +734,7 @@ static void wm_fadvise_dontneed(const struct wm_index *wm, uint64_t off, size_t 
 
 /* The chunks of level d with the positions pos[i..m), which ascend, will be read, but for those in the cache; those before pos[least)
  * now. Returns the first position that it said nothing about: the rest has to wait until so many chunks are read. */
-static size_t tell_level(const struct wm_index *wm, unsigned d, const uint64_t *pos, size_t i, size_t least, size_t m)
+static SMALL size_t tell_level(const struct wm_index *wm, unsigned d, const uint64_t *pos, size_t i, size_t least, size_t m)
 {
     struct blkcache *cache = wm_active_cache(wm);
     const uint64_t id = atomic_load_explicit(&wm->dataset_id, memory_order_acquire);
@@ -1054,7 +827,7 @@ ALWAYS_INLINE uint64_t rank_in_line(const struct wm_line *L, unsigned off_in_lin
 }
 
 #if ASKS_FOR_POPCNT
-__attribute__((target("popcnt"))) static uint64_t line_popcount7_hw(const uint64_t w[7])
+WITH_POPCNT static uint64_t line_popcount7_hw(const uint64_t w[7])
 {
     return line_ones(w, 1);
 }
@@ -1064,7 +837,7 @@ static NOINLINE SELDOM uint64_t line_popcount7_sw(const uint64_t w[7])
     return line_ones(w, 0);
 }
 
-__attribute__((target("popcnt"))) static uint64_t rank1_in_line_hw(const struct wm_line *L, unsigned off_in_line)
+WITH_POPCNT static uint64_t rank1_in_line_hw(const struct wm_line *L, unsigned off_in_line)
 {
     return rank_in_line(L, off_in_line, 1);
 }
@@ -1141,8 +914,8 @@ static int decode_and_check_line(const struct wm_index *wm, unsigned d, uint64_t
  * using a per-line 7-word prefix sum, stopping at the first position >= chk_hi_bit
  * (returned in *end_out) so warm cache hits avoid a separate chunk-boundary pre-scan pass. */
 ALWAYS_INLINE int chunk_ranks(const struct wm_line *restrict lines, uint64_t chk_lo_bit, uint64_t chk_hi_bit,
-                              uint64_t wm_n, uint64_t ones, uint64_t zeros_d, const uint64_t *restrict pos, size_t i,
-                              size_t limit, uint64_t *restrict out_r1, uint64_t *ranks_done_io, size_t *end_out, int hw)
+                              uint64_t wm_n, const uint64_t *restrict pos, size_t i, size_t limit,
+                              uint64_t *restrict out_r1, uint64_t *ranks_done_io, size_t *end_out, int hw)
 {
     uint64_t line_lo = 0u, line_hi = 0u;
     const struct wm_line *cur_L = NULL;
@@ -1193,10 +966,6 @@ ALWAYS_INLINE int chunk_ranks(const struct wm_line *restrict lines, uint64_t chk
         unsigned wi = off >> 6;
         unsigned bi = off & 63u;
         uint64_t r1 = wpfx[wi] + COUNT_BITS(cur_L->w[wi] & ((UINT64_C(1) << bi) - 1u), hw);
-        if ((r1 > p) | (r1 > ones) | (p - r1 > zeros_d) | (r1 < prev_r1)) {
-            *ranks_done_io += (uint64_t)(k - i + 1u) - dups;
-            return -1;
-        }
         out_r1[k] = r1;
         prev_p = p;
         prev_r1 = r1;
@@ -1208,11 +977,10 @@ ALWAYS_INLINE int chunk_ranks(const struct wm_line *restrict lines, uint64_t chk
 }
 
 #define CHUNK_RANKS(name)                                                                                                       \
-    name(const struct wm_line *lines, uint64_t chk_lo_bit, uint64_t chk_hi_bit, uint64_t wm_n, uint64_t ones, uint64_t zeros_d, \
-         const uint64_t *pos, size_t i, size_t limit, uint64_t *out_r1, uint64_t *ranks_done_io, size_t *end_out)
-#define RANKS_ASKED lines, chk_lo_bit, chk_hi_bit, wm_n, ones, zeros_d, pos, i, limit, out_r1, ranks_done_io, end_out
+    name(const struct wm_line *lines, uint64_t chk_lo_bit, uint64_t chk_hi_bit, uint64_t wm_n, const uint64_t *pos, size_t i, size_t limit, uint64_t *out_r1, uint64_t *ranks_done_io, size_t *end_out)
+#define RANKS_ASKED lines, chk_lo_bit, chk_hi_bit, wm_n, pos, i, limit, out_r1, ranks_done_io, end_out
 #if ASKS_FOR_POPCNT
-__attribute__((target("popcnt"))) static int CHUNK_RANKS(eval_chunk_ranks_hw)
+WITH_POPCNT static HOT int CHUNK_RANKS(eval_chunk_ranks_hw)
 {
     return chunk_ranks(RANKS_ASKED, 1);
 }
@@ -1694,6 +1462,25 @@ SELDOM enum tilefile_status wm_open(int fd, const unsigned char *buf, uint64_t f
     return TILEFILE_OK;
 }
 
+SMALL void wm_set_seconds(struct wm_index *wm, uint64_t off, uint32_t crc32)
+{
+    wm->seconds_lines = wm_seconds_bytes(wm->n, wm->params.t_step) / WM_LINE_BYTES;
+    wm->lvl_off[wm->params.wm_bits] = off;
+    wm->seconds_crc = crc32;
+    wm_use_seconds(wm, 1);
+}
+
+void wm_use_seconds(struct wm_index *wm, int use)
+{
+    wm->params.seconds = use;
+    wm->seconds_bits = use && wm->seconds_lines != 0u ? bit_width_u32(wm->params.t_step - 1u) : 0u;
+}
+
+void wm_set_first(struct wm_index *wm, int64_t t_min)
+{
+    wm->params.t_min = t_min;
+}
+
 SELDOM void wm_close(struct wm_index *wm)
 {
     if (wm == NULL)
@@ -1786,6 +1573,12 @@ const struct wm_params *wm_get_params(const struct wm_index *wm)
 #define WM_CURSOR_RETAIN_U_CAP 262144u
 #define WM_CURSOR_RETAIN_ROOM (1024u * 1024u)
 
+/* Two arrays that grow together. */
+struct pair {
+    void *a, *b;
+    size_t cap;
+};
+
 struct wm_cursor {
     const struct wm_index *wm;
     unsigned char *io; /* 64-byte aligned WM_IO_MAX bytes on heap */
@@ -1794,19 +1587,11 @@ struct wm_cursor {
 #endif
     void *room; /* what wm_extract_many() works in */
     size_t room_bytes;
-    /* Empty-dropping batched range-count scratch (active intervals per branch + deduped endpoints). */
-    struct wm_interval *iv_a;
-    struct wm_interval *iv_b;
-    uint32_t *orig_a;
-    uint32_t *orig_b;
-    size_t iv_cap;
-    size_t orig_cap;
-    uint64_t *part_a;
-    uint64_t *part_b;
-    size_t part_cap;
-    uint64_t *u_pos;
-    uint64_t *u_r1;
-    size_t u_cap;
+    uint16_t *times; /* wm_times(): WM_EXTRACT_MAX buckets, then as many seconds */
+    struct pair iv;    /* struct wm_interval: the pieces of a level and of the next one, */
+    struct pair whose; /* uint32_t: and what they count for */
+    struct pair at;    /* uint64_t: the same, for pieces without gaps (struct pieces) */
+    struct pair u;     /* uint64_t: positions in ascending order, and the ones before each */
     enum wm_err err;
     int sys_errno;
     uint64_t io_reads;
@@ -1890,26 +1675,12 @@ struct wm_cursor *wm_cursor_new(const struct wm_index *wm)
 
 static void wm_cursor_free_batch_bufs(struct wm_cursor *c)
 {
-    free(c->iv_a);
-    free(c->iv_b);
-    free(c->orig_a);
-    free(c->orig_b);
-    free(c->part_a);
-    free(c->part_b);
-    free(c->u_pos);
-    free(c->u_r1);
-    c->iv_a = NULL;
-    c->iv_b = NULL;
-    c->orig_a = NULL;
-    c->orig_b = NULL;
-    c->part_a = NULL;
-    c->part_b = NULL;
-    c->u_pos = NULL;
-    c->u_r1 = NULL;
-    c->iv_cap = 0u;
-    c->orig_cap = 0u;
-    c->part_cap = 0u;
-    c->u_cap = 0u;
+    struct pair *const all[] = {&c->iv, &c->whose, &c->at, &c->u};
+    for (size_t i = 0u; i < sizeof all / sizeof all[0]; i++) {
+        free(all[i]->a);
+        free(all[i]->b);
+        *all[i] = (struct pair){0};
+    }
 }
 
 void wm_cursor_free(struct wm_cursor *c)
@@ -1919,6 +1690,7 @@ void wm_cursor_free(struct wm_cursor *c)
     wm_cursor_unpin_all(c);
     free(c->io);
     free(c->room);
+    free(c->times);
     wm_cursor_free_batch_bufs(c);
     free(c);
 }
@@ -1952,15 +1724,14 @@ struct wm_cursor *wm_cursor_acquire(const struct wm_index *wm)
     return c;
 }
 
-void wm_cursor_release(struct wm_cursor *c)
+SMALL void wm_cursor_release(struct wm_cursor *c)
 {
     if (c == NULL)
         return;
     c->budget = NULL;
     wm_cursor_unpin_all(c);
     if (c->tls_pooled) {
-        if (c->iv_cap > WM_CURSOR_RETAIN_IV_CAP || c->part_cap > WM_CURSOR_RETAIN_IV_CAP + 1u ||
-            c->u_cap > WM_CURSOR_RETAIN_U_CAP)
+        if (c->iv.cap > WM_CURSOR_RETAIN_IV_CAP || c->at.cap > WM_CURSOR_RETAIN_IV_CAP + 1u || c->u.cap > WM_CURSOR_RETAIN_U_CAP)
             wm_cursor_free_batch_bufs(c);
         if (c->room_bytes > WM_CURSOR_RETAIN_ROOM) {
             free(c->room);
@@ -2072,115 +1843,27 @@ static void wm_set_err(struct wm_cursor *c, enum wm_err err, int sys_errno)
     wm_set_err_at(c, err, sys_errno, NULL, 0, 0);
 }
 
-static int ensure_iv_cap(struct wm_cursor *c, size_t need, int need_orig)
+/* Makes room for `need` elements of `size` bytes in both; what they held is gone then. */
+static int ensure(struct wm_cursor *c, struct pair *p, size_t need, size_t size)
 {
-    if (need > c->iv_cap) {
-        if (need > SIZE_MAX / sizeof(struct wm_interval)) {
-            wm_set_err(c, WM_E_NOMEM, 0);
-            return -1;
-        }
-        struct wm_interval *na = sys_malloc(need * sizeof *na);
-        struct wm_interval *nb = sys_malloc(need * sizeof *nb);
-        if (na == NULL || nb == NULL) {
-            free(na);
-            free(nb);
-            wm_set_err(c, WM_E_NOMEM, 0);
-            return -1;
-        }
-        free(c->iv_a);
-        free(c->iv_b);
-        c->iv_a = na;
-        c->iv_b = nb;
-        c->iv_cap = need;
-    }
-    if (need_orig && need > c->orig_cap) {
-        if (need > SIZE_MAX / sizeof(uint32_t)) {
-            wm_set_err(c, WM_E_NOMEM, 0);
-            return -1;
-        }
-        uint32_t *oa = sys_malloc(need * sizeof *oa);
-        uint32_t *ob = sys_malloc(need * sizeof *ob);
-        if (oa == NULL || ob == NULL) {
-            free(oa);
-            free(ob);
-            wm_set_err(c, WM_E_NOMEM, 0);
-            return -1;
-        }
-        free(c->orig_a);
-        free(c->orig_b);
-        c->orig_a = oa;
-        c->orig_b = ob;
-        c->orig_cap = need;
-    }
-    return 0;
-}
-
-static int ensure_part_cap(struct wm_cursor *c, size_t k)
-{
-    if (k > SIZE_MAX - 1u || (k + 1u) > SIZE_MAX / sizeof(uint64_t)) {
-        wm_set_err(c, WM_E_NOMEM, 0);
-        return -1;
-    }
-    size_t need_p = k + 1u;
-    if (need_p > c->part_cap) {
-        uint64_t *pa = sys_malloc(need_p * sizeof *pa);
-        uint64_t *pb = sys_malloc(need_p * sizeof *pb);
-        if (pa == NULL || pb == NULL) {
-            free(pa);
-            free(pb);
-            wm_set_err(c, WM_E_NOMEM, 0);
-            return -1;
-        }
-        free(c->part_a);
-        free(c->part_b);
-        c->part_a = pa;
-        c->part_b = pb;
-        c->part_cap = need_p;
-    }
-    if (k > c->orig_cap) {
-        if (k > SIZE_MAX / sizeof(uint32_t)) {
-            wm_set_err(c, WM_E_NOMEM, 0);
-            return -1;
-        }
-        uint32_t *oa = sys_malloc(k * sizeof *oa);
-        uint32_t *ob = sys_malloc(k * sizeof *ob);
-        if (oa == NULL || ob == NULL) {
-            free(oa);
-            free(ob);
-            wm_set_err(c, WM_E_NOMEM, 0);
-            return -1;
-        }
-        free(c->orig_a);
-        free(c->orig_b);
-        c->orig_a = oa;
-        c->orig_b = ob;
-        c->orig_cap = k;
-    }
-    return 0;
-}
-
-static int ensure_u_cap(struct wm_cursor *c, size_t need)
-{
-    if (need <= c->u_cap)
+    if (need <= p->cap)
         return 0;
-    if (need > SIZE_MAX / sizeof(uint64_t)) {
+    void *const a = need <= SIZE_MAX / size ? sys_malloc(need * size) : NULL, *const b = a != NULL ? sys_malloc(need * size) : NULL;
+    if (b == NULL) {
+        free(a);
         wm_set_err(c, WM_E_NOMEM, 0);
         return -1;
     }
-    uint64_t *np = sys_malloc(need * sizeof *np);
-    uint64_t *nr = sys_malloc(need * sizeof *nr);
-    if (np == NULL || nr == NULL) {
-        free(np);
-        free(nr);
-        wm_set_err(c, WM_E_NOMEM, 0);
-        return -1;
-    }
-    free(c->u_pos);
-    free(c->u_r1);
-    c->u_pos = np;
-    c->u_r1 = nr;
-    c->u_cap = need;
+    free(p->a);
+    free(p->b);
+    *p = (struct pair){a, b, need};
     return 0;
+}
+
+/* Room for intervals on two levels, for what they count for, and for their ends. */
+static int ensure_intervals(struct wm_cursor *c, size_t intervals, size_t ends)
+{
+    return ensure(c, &c->iv, intervals, sizeof(struct wm_interval)) != 0 || ensure(c, &c->whose, intervals, sizeof(uint32_t)) != 0 ? -1 : ensure(c, &c->u, ends, sizeof(uint64_t));
 }
 
 #ifdef GPSTILES_WASM
@@ -2196,14 +1879,17 @@ static int wm_read_chunks(const struct wm_index *wm, struct wm_cursor *c, unsign
         return wm_read_src(wm, c->io, bytes, off, err, sys_err);
     for (size_t at = 0u; at < bytes; at += WM_CHUNK_BYTES, chk++) {
         const size_t len = bytes - at < WM_CHUNK_BYTES ? bytes - at : WM_CHUNK_BYTES;
-        const int known = remote_chunk_known(wm, d, chk);
+        const int seconds = d == wm->params.wm_bits, known = seconds || remote_chunk_known(wm, d, chk);
         if (!remote_have(wm->remote, wm->fd, off + at, len, 0) || !known) {
             if (remote_enough) {
                 *err = WM_E_IO;
                 *sys_err = EAGAIN;
                 return -1;
             }
-            remote_make_up(wm, d, chk, c->io + at, len);
+            if (seconds)
+                memset(c->io + at, 0, len);
+            else
+                remote_make_up(wm, d, chk, c->io + at, len);
             c->made_up |= UINT64_C(1) << (at / WM_CHUNK_BYTES);
         } else if (wm_read_src(wm, c->io + at, len, off + at, err, sys_err) != 0) {
             return -1;
@@ -2220,7 +1906,7 @@ static int wm_read_chunks(const struct wm_index *wm, struct wm_cursor *c, unsign
  * whole 64-line (4 KiB) chunks, ALWAYS verifying chunk CRC-32 on the freshly read bytes, and
  * ALWAYS verifying exact line-by-line prefix1 continuity against chunk_prefix1 + chunk_ones!
  * Sets *buf_lo_out to the first line index stored at c->io[0]. */
-static int read_verified_lines(struct wm_cursor *c, unsigned d, uint64_t want_lo, uint64_t want_hi,
+static SMALL int read_verified_lines(struct wm_cursor *c, unsigned d, uint64_t want_lo, uint64_t want_hi,
                                uint64_t *buf_lo_out)
 {
     const struct wm_index *wm = c->wm;
@@ -2299,7 +1985,7 @@ static int read_verified_lines(struct wm_cursor *c, unsigned d, uint64_t want_lo
 
 /* Verifies CRC-32, decodes all lines of chunk `chk` (level `d`) into `dst`, and validates exact
  * line-by-line prefix1 continuity + chunk_ones + final level total popcount. */
-static int wm_verify_chunk_into(struct wm_cursor *c, unsigned d, uint64_t chk, const unsigned char *raw_chunk,
+static HOT int wm_verify_chunk_into(struct wm_cursor *c, unsigned d, uint64_t chk, const unsigned char *raw_chunk,
                                 struct wm_line *dst, uint64_t *running_io)
 {
     const struct wm_index *wm = c->wm;
@@ -2341,7 +2027,7 @@ static int wm_verify_chunk_into(struct wm_cursor *c, unsigned d, uint64_t chk, c
 #ifndef GPSTILES_WASM
 /* Fetches one verified decoded WM chunk from cache, or reads + verifies + admits it on miss.
  * Caller MUST call blkcache_release(*ent_out) when done. Requires wm->cache != NULL. */
-static int wm_fetch_chunk_cached(struct wm_cursor *c, struct blkcache *cache, unsigned d, uint64_t chk,
+static SMALL int wm_fetch_chunk_cached(struct wm_cursor *c, struct blkcache *cache, unsigned d, uint64_t chk,
                                  struct blkcache_entry **ent_out)
 {
     const struct wm_index *wm = c->wm;
@@ -2409,7 +2095,7 @@ struct wm_miss_span {
 /* Builds one maximal coalesced missing-chunk run starting at known-missing endpoint `start`
  * (chunk `chk = pos[start] / chk_span`), stopping on WM_GAP_LINES, max_lines, or the first
  * level-pin / CLOCK cache hit (saved in *prefetched_io so we never double-probe or look past hits). */
-static int wm_build_miss_run(struct wm_cursor *c, struct blkcache *cache, uint64_t snap_ds_id, unsigned d,
+static SMALL int wm_build_miss_run(struct wm_cursor *c, struct blkcache *cache, uint64_t snap_ds_id, unsigned d,
                              int use_lpin, const uint64_t *pos, size_t start, size_t m, uint64_t max_lines,
                              struct blkcache_entry **prefetched_io, uint64_t *prefetched_chk_io,
                              struct wm_miss_span *out, int *hit_fence_out)
@@ -2495,11 +2181,10 @@ static int wm_build_miss_run(struct wm_cursor *c, struct blkcache *cache, uint64
  * CLOCK cache (when attached) with bounded ReadBatch readahead or coalesced bounded pread()s
  * (each <= WM_IO_MAX). Stores results into out_r1[0..m). Enforces strict per-line anti-underflow
  * checks and monotonic rank results. */
-static int level_rank1_sorted(struct wm_cursor *c, unsigned d, const uint64_t *pos, size_t m, uint64_t *out_r1)
+static SMALL int level_rank1_sorted(struct wm_cursor *c, unsigned d, const uint64_t *pos, size_t m, uint64_t *out_r1)
 {
     const struct wm_index *wm = c->wm;
     const uint64_t max_lines = (WM_IO_MAX / WM_LINE_BYTES) - WM_CHUNK_LINES; /* leave headroom for chunk widening */
-    uint64_t ones = wm->n - wm->zeros[d];
     uint64_t ranks_done = 0u;
     size_t i = 0, told = 0;
     if (wm_charge_positions(c, (uint64_t)m) != 0)
@@ -2564,7 +2249,7 @@ restart_policy:;
                     tilefile_explain_inc_cache_hits(1u);
                     const struct wm_line *lines = (const struct wm_line *)blkcache_data(local_pin);
                     size_t chunk_end = i;
-                    if (eval_chunk_ranks(lines, chk_lo_bit, chk_hi_bit, wm->n, ones, wm->zeros[d], pos, i, m, out_r1,
+                    if (eval_chunk_ranks(lines, chk_lo_bit, chk_hi_bit, wm->n, pos, i, m, out_r1,
                                          &ranks_done, &chunk_end) != 0) {
                         blkcache_release(prefetched);
                         wm_set_err(c, WM_E_CORRUPT, 0);
@@ -2586,7 +2271,7 @@ restart_policy:;
                     tilefile_explain_inc_cache_hits(1u);
                     const struct wm_line *lines = (const struct wm_line *)blkcache_data(ent);
                     size_t chunk_end = i;
-                    if (eval_chunk_ranks(lines, chk_lo_bit, chk_hi_bit, wm->n, ones, wm->zeros[d], pos, i, m, out_r1,
+                    if (eval_chunk_ranks(lines, chk_lo_bit, chk_hi_bit, wm->n, pos, i, m, out_r1,
                                          &ranks_done, &chunk_end) != 0) {
                         blkcache_release(ent);
                         blkcache_release(prefetched);
@@ -2737,8 +2422,7 @@ restart_policy:;
                     }
                     if (k < sp->ep_end && (pos[k] / WM_LINE_BITS) < cl1) {
                         size_t k_end = k;
-                        if (eval_chunk_ranks(lines, cl0 * WM_LINE_BITS, cl1 * WM_LINE_BITS, wm->n, ones, wm->zeros[d],
-                                             pos, k, sp->ep_end, out_r1, &ranks_done, &k_end) != 0) {
+                        if (eval_chunk_ranks(lines, cl0 * WM_LINE_BITS, cl1 * WM_LINE_BITS, wm->n, pos, k, sp->ep_end, out_r1, &ranks_done, &k_end) != 0) {
                             blkcache_release(ce);
                             blkcache_release(prefetched);
                             wm_set_err(c, WM_E_CORRUPT, 0);
@@ -2821,6 +2505,7 @@ restart_policy:;
         struct wm_line line;
         for (size_t k = i; k < j; k++) {
             uint64_t p = pos[k];
+            uncached_ranks++;
             if (k > i && p == pos[k - 1u]) {
                 out_r1[k] = out_r1[k - 1u];
                 continue;
@@ -2834,17 +2519,7 @@ restart_policy:;
                 }
                 cached_ln = ln;
             }
-            uint64_t r1 = rank1_in_line(&line, off);
-            uncached_ranks++;
-            if (r1 > p || r1 > ones || p - r1 > wm->zeros[d]) {
-                wm_set_err(c, WM_E_CORRUPT, 0);
-                return -1;
-            }
-            if (k > 0u && r1 < out_r1[k - 1u]) {
-                wm_set_err(c, WM_E_CORRUPT, 0);
-                return -1;
-            }
-            out_r1[k] = r1;
+            out_r1[k] = rank1_in_line(&line, off);
         }
         i = j;
     }
@@ -2863,394 +2538,196 @@ static int last_one_level(uint32_t bound, unsigned wm_bits)
     return -1;
 }
 
-/* Appends sorted non-empty intervals iv[0..n) into strictly increasing u_pos[*nu_io..),
- * deduplicating touching boundaries (including across a prior branch's trailing endpoint).
- * Sets *start_ui_out to the u_pos index of iv[0].a for O(1) rank replay. */
-static void pack_branch_endpoints(const struct wm_interval *iv, size_t n, uint64_t *u_pos, size_t *nu_io,
-                                  size_t *start_ui_out)
+/* The ends of the intervals iv[0..n), n > 0, each one once: where one interval touches the next, they have the same. Returns how many. */
+static size_t ends_of(const struct wm_interval *iv, size_t n, uint64_t *u_pos)
 {
-    size_t nu = *nu_io;
-    if (nu > 0u && u_pos[nu - 1u] == iv[0].a) {
-        *start_ui_out = nu - 1u;
-    } else {
-        *start_ui_out = nu;
-        u_pos[nu++] = iv[0].a;
-    }
-    u_pos[nu++] = iv[0].b;
-    uint64_t prev_b = iv[0].b;
-    for (size_t i = 1u; i < n; i++) {
-        uint64_t a = iv[i].a, b = iv[i].b;
-        if (a != prev_b)
-            u_pos[nu++] = a;
-        u_pos[nu++] = b;
-        prev_b = b;
-    }
-    *nu_io = nu;
-}
-
-/* Fused single-pass rank replay, count update (sign = +1 / -1 / 0), monotonicity verification,
- * empty-interval dropping (na == nb), and touching-interval coalescing (when orig == NULL). */
-static int update_branch(struct wm_cursor *c, struct wm_interval *iv, uint32_t *orig, size_t n,
-                         const uint64_t *u_r1, size_t start_ui, uint64_t z, unsigned bit, int sign,
-                         int keep_next, uint64_t *counts, uint64_t *total_out, size_t *out_n)
-{
-    const uint64_t limit_n = c->wm->n;
-    size_t ui = start_ui;
-    size_t wn = 0u;
-    uint64_t prev_b = 0u;
-    uint64_t prev_mapped = 0u;
+    size_t nu = 0u;
     for (size_t i = 0u; i < n; i++) {
-        uint64_t a = iv[i].a, b = iv[i].b;
-        uint64_t r1a;
-        if (i == 0u) {
-            r1a = u_r1[ui];
-        } else {
-            if (a != prev_b)
-                ui++;
-            r1a = u_r1[ui];
-        }
-        ui++;
-        uint64_t r1b = u_r1[ui];
-        prev_b = b;
-
-        uint64_t r0a = a - r1a, r0b = b - r1b;
-        if (r0b < r0a || r1b < r1a) {
-            wm_set_err(c, WM_E_CORRUPT, 0);
-            return -1;
-        }
-        uint64_t na, nb;
-        if (bit == 1u) {
-            if (sign != 0) {
-                uint64_t add0 = r0b - r0a;
-                if (counts != NULL) {
-                    uint32_t idx = orig[i];
-                    if (sign > 0) {
-                        counts[idx] += add0;
-                    } else {
-                        if (add0 > counts[idx]) {
-                            wm_set_err(c, WM_E_CORRUPT, 0);
-                            return -1;
-                        }
-                        counts[idx] -= add0;
-                    }
-                } else {
-                    if (sign > 0) {
-                        *total_out += add0;
-                    } else {
-                        if (add0 > *total_out) {
-                            wm_set_err(c, WM_E_CORRUPT, 0);
-                            return -1;
-                        }
-                        *total_out -= add0;
-                    }
-                }
-            }
-            na = z + r1a;
-            nb = z + r1b;
-        } else {
-            na = r0a;
-            nb = r0b;
-        }
-        if (na > nb || nb > limit_n || (i > 0u && na < prev_mapped)) {
-            wm_set_err(c, WM_E_CORRUPT, 0);
-            return -1;
-        }
-        prev_mapped = nb;
-        if (keep_next && na < nb) {
-            if (orig == NULL && wn > 0u && iv[wn - 1u].b == na) {
-                iv[wn - 1u].b = nb;
-            } else {
-                iv[wn] = (struct wm_interval){na, nb};
-                if (orig != NULL)
-                    orig[wn] = orig[i];
-                wn++;
-            }
-        }
+        if (i == 0u || iv[i].a != iv[i - 1u].b)
+            u_pos[nu++] = iv[i].a;
+        u_pos[nu++] = iv[i].b;
     }
-    *out_n = wn;
+    return nu;
+}
+
+/* ---- Counting ----
+ *
+ * Pieces of a level that lie one behind the other: the i-th one goes from at[i] to before at[i + 1], and its points count for who[i]. What lies
+ * between two of them is a piece, too, and NOBODY's. */
+struct pieces {
+    uint64_t *at;
+    uint32_t *who;
+    size_t n;
+    int gaps; /* some can be NOBODY's; otherwise each counts for another one */
+};
+
+#define NOBODY UINT32_MAX
+
+/* Makes pieces in c->at.b of the k intervals (iv, or those between pts[0..k]) as far as they have points: the i-th one counts for i, or each for 0 if `one`. */
+static SMALL int load_pieces(struct wm_cursor *c, const struct wm_interval *iv, const uint64_t *pts, size_t k, int one, struct pieces *p)
+{
+    const size_t most = iv != NULL ? 2u * k : k;
+    if (k > NOBODY / 2u) {
+        wm_set_err(c, WM_E_NOMEM, 0);
+        return -1;
+    }
+    if (ensure(c, &c->at, most + 1u, sizeof(uint64_t)) != 0 || ensure(c, &c->whose, most, sizeof(uint32_t)) != 0 || ensure(c, &c->u, 2u * (most + 1u), sizeof(uint64_t)) != 0)
+        return -1;
+    uint64_t *const at = c->at.b;
+    uint32_t *const who = c->whose.b;
+    size_t n = 0u;
+    for (size_t i = 0u; i < k; i++) {
+        const uint64_t a = iv != NULL ? iv[i].a : pts[i], b = iv != NULL ? iv[i].b : pts[i + 1u];
+        if (a == b)
+            continue;
+        if (n == 0u)
+            at[0] = a;
+        if (a != at[n]) {
+            who[n] = NOBODY;
+            at[++n] = a;
+        }
+        n -= one && n > 0u && who[n - 1u] == 0u; /* it goes on */
+        who[n] = one ? 0u : (uint32_t)i;
+        at[++n] = b;
+    }
+    *p = (struct pieces){at, who, n, iv != NULL};
     return 0;
 }
 
-/* Walks levels [start_d .. last_d] for a single bound `bound` on active intervals iv[0..n),
- * dropping collapsed intervals at every level and stopping at last_d (trailing-zero skip). */
-static int bfs_one_branch(struct wm_cursor *c, struct wm_interval *iv, uint32_t *orig, size_t n,
-                          uint32_t bound, unsigned start_d, unsigned last_d, int sign, uint64_t *counts,
-                          uint64_t *total_out)
+/* step_down()'s loop. For a map tile it runs millions of times: so it has no branches, and is made anew for each of the three things that tiles need. */
+ALWAYS_INLINE void walk_pieces(const struct pieces *from, const uint64_t *r1, struct pieces *to, size_t goes_on, uint64_t zeros, unsigned bit, uint64_t times,
+                               uint64_t *counts, int gaps)
 {
-    const struct wm_index *wm = c->wm;
-    for (unsigned d = start_d; d <= last_d && n > 0u; d++) {
-        if (ensure_u_cap(c, 2u * n) != 0)
-            return -1;
-        size_t nu = 0u, ui = 0u;
-        pack_branch_endpoints(iv, n, c->u_pos, &nu, &ui);
-        if (level_rank1_sorted(c, d, c->u_pos, nu, c->u_r1) != 0)
-            return -1;
-        unsigned bit = (bound >> (wm->params.wm_bits - 1u - d)) & 1u;
-        int keep = d < last_d;
-        size_t next_n = 0u;
-        if (update_branch(c, iv, orig, n, c->u_r1, ui, wm->zeros[d], bit, sign, keep, counts, total_out,
-                          &next_n) != 0)
-            return -1;
-        n = next_n;
+    const uint64_t *const at = from->at, base = bit != 0u ? zeros : 0u;
+    const uint32_t *const whose = from->who;
+    uint64_t *const to_at = to->at;
+    uint32_t *const to_who = to->who;
+    const size_t n = from->n;
+    uint64_t nobodys = 0u, none = at[0] - r1[0], here = bit != 0u ? r1[0] : none;
+    uint32_t last = NOBODY;
+    size_t kept = 0u;
+    for (size_t i = 0u; i < n; i++) {
+        const uint64_t next_ones = r1[i + 1u], next_none = at[i + 1u] - next_ones, there = bit != 0u ? next_ones : next_none;
+        const uint32_t who = whose[i];
+        if (gaps || times != 0u)
+            *(gaps && who == NOBODY ? &nobodys : counts + who) += (next_none - none) * times;
+        const size_t stays = (size_t)(there != here) & goes_on & (size_t)(!gaps || who != last);
+        to_at[kept] = base + here;
+        to_who[kept] = who;
+        kept += stays;
+        last = gaps && stays != 0u ? who : last;
+        none = next_none;
+        here = there;
     }
-    return 0;
+    if (gaps && kept > 0u && last == NOBODY)
+        kept--; /* it begins where the one before it ends */
+    else if (kept > 0u)
+        to_at[kept] = base + here;
+    to->n = kept;
+}
+
+/* Takes the pieces `from` one level down into `to` (which can be the same), to the points with this bit; r1[] has the ones before each of from->at[]. `zeros`
+ * points of the level have a 0: `times` (1, 0 or, as an unsigned number, -1; not 0 only with bit 1) times those of each piece are added to its count. Pieces without
+ * points are dropped, and of neighbors that count for the same one becomes one, so NOBODY is never first or last. to->n is 0 unless `on`. The ranks are right:
+ * each chunk of the index is checked line by line when it is loaded. */
+static HOT void step_down(const struct pieces *from, const uint64_t *r1, struct pieces *to, int on, uint64_t zeros, unsigned bit, uint64_t times, uint64_t *counts)
+{
+    const size_t goes_on = on != 0;
+    if (from->gaps)
+        walk_pieces(from, r1, to, goes_on, zeros, bit, times, counts, 1);
+    else if (times != 0u)
+        walk_pieces(from, r1, to, goes_on, zeros, 1u, times, counts, 0);
+    else if (bit != 0u)
+        walk_pieces(from, r1, to, goes_on, zeros, 1u, 0u, counts, 0);
+    else
+        walk_pieces(from, r1, to, goes_on, zeros, 0u, 0u, counts, 0);
 }
 
 /* No point is later than the last bucket (wm_open() has checked it). So a window up to there, "the last seven days", has no end,
  * and only its start has to be looked for. */
 static uint32_t open_end(const struct wm_cursor *c, uint32_t hi)
 {
-    return c != NULL && c->wm != NULL && hi >= c->wm->params.max_bucket ? UINT32_MAX : hi;
+    return hi >= c->wm->params.max_bucket ? UINT32_MAX : hi;
 }
 
-static int wm_range_count_core(struct wm_cursor *c, const struct wm_interval *iv, size_t k, uint32_t lo,
-                               uint32_t hi, uint64_t *counts, uint64_t *total_out)
+/* The k intervals (iv, or those between pts[0..k]) lie one behind the other: writes how many points of each one, or of all if `one`, have a bucket from lo to hi. These are
+ * those before the bucket `end`, less those before lo: on the way down along the bits of a bucket, at each bit that is 1 the points with a 0 are before it. As long as
+ * both have the same bits it is one way. */
+static SMALL int count_window(struct wm_cursor *c, const struct wm_interval *iv, const uint64_t *pts, size_t k, uint32_t lo, uint32_t hi, int one, uint64_t *counts)
 {
     if (c != NULL) {
         c->err = WM_OK;
         c->sys_errno = 0;
     }
-    if (c == NULL || (counts == NULL) == (total_out == NULL) || (k > 0u && iv == NULL)) {
+    if (c == NULL || counts == NULL || (k > 0u && iv == NULL && pts == NULL)) {
         if (c != NULL)
             wm_set_err(c, WM_E_ARG, 0);
         return -1;
     }
-    if (total_out != NULL)
-        *total_out = 0u;
-    if (k == 0u)
-        return 0;
-    const struct wm_index *wm = c->wm;
+    const struct wm_index *const wm = c->wm;
+    const unsigned bits = wm->params.wm_bits;
+    const uint32_t all = UINT32_C(1) << bits, end = open_end(c, hi) == UINT32_MAX ? all : hi + 1u;
+    const int empty = lo > hi || lo >= all;
+    uint64_t before = 0u;
+    memset(counts, 0, (one ? 1u : k) * sizeof *counts);
     for (size_t i = 0u; i < k; i++) {
-        if (iv[i].a > iv[i].b || iv[i].b > wm->n || (i > 0u && iv[i].a < iv[i - 1u].b)) {
+        const uint64_t a = iv != NULL ? iv[i].a : pts[i], b = iv != NULL ? iv[i].b : pts[i + 1u];
+        if (a < before || b < a || b > wm->n) {
             wm_set_err(c, WM_E_ARG, 0);
             return -1;
         }
+        before = b;
+        counts[one ? 0u : i] += end == all && !empty ? b - a : 0u;
     }
     tilefile_explain_inc_intervals((uint64_t)k);
-
-    uint32_t max_val = UINT32_C(1) << wm->params.wm_bits;
-    if (lo > hi || lo >= max_val) {
-        if (counts != NULL)
-            memset(counts, 0, k * sizeof *counts);
+    if (empty || k == 0u || (lo == 0u && end == all))
         return 0;
-    }
-    uint32_t hi_excl = hi >= max_val - 1u ? max_val : hi + 1u;
 
-    /* Fast path 1: full range [0, max_val) -> interval lengths directly. */
-    if (lo == 0u && hi_excl == max_val) {
-        if (counts != NULL) {
-            for (size_t i = 0u; i < k; i++)
-                counts[i] = iv[i].b - iv[i].a;
-        } else {
-            uint64_t sum = 0u;
-            for (size_t i = 0u; i < k; i++)
-                sum += iv[i].b - iv[i].a;
-            *total_out = sum;
-        }
-        return 0;
-    }
-
-    if (counts != NULL) {
-        if (k > UINT32_MAX) {
-            wm_set_err(c, WM_E_NOMEM, 0);
-            return -1;
-        }
-        memset(counts, 0, k * sizeof *counts);
-    }
-
-    if (ensure_iv_cap(c, k, counts != NULL) != 0)
+    const int last_low = last_one_level(lo, bits), last_high = end != all ? last_one_level(end, bits) : -1;
+    struct pieces low, high;
+    if (load_pieces(c, iv, pts, k, one, &high) != 0)
         return -1;
-
-    /* Load non-empty intervals into iv_b[0..nb), coalescing touching intervals in sum-only mode. */
-    size_t nb = 0u;
+    low = (struct pieces){c->at.a, c->whose.a, 0u, high.gaps};
+    if (end == all) {
+        low = high;
+        high.n = 0u;
+    }
+    uint64_t *const ends = c->u.a, *const ranks = c->u.b;
+    const uint64_t reads = c->io_reads;
+    int together = lo != 0u && end != all;
+    for (unsigned d = 0u; d < bits && (low.n | high.n) != 0u; d++) {
+        const unsigned low_bit = lo >> (bits - 1u - d) & 1u, high_bit = end >> (bits - 1u - d) & 1u;
+        const uint64_t zeros = wm->zeros[d], *low_ranks = ranks, *high_ranks = ranks;
+        const int part = together && low_bit != high_bit; /* here lo has a 0, and `end` a 1 */
+        const int at_once = low.n != 0u && high.n != 0u && (c->io_reads != reads || wm_active_cache(wm) == NULL);
+        together = together && !part;
+        if (at_once) { /* what the file is asked for is asked for once, and all of it before the first wait */
+            *(low.at[0] < high.at[0] ? &high_ranks : &low_ranks) += low.at[0] < high.at[0] ? low.n + 1u : high.n + 1u;
+            memcpy(ends + (low_ranks - ranks), low.at, (low.n + 1u) * sizeof *ends);
+            memcpy(ends + (high_ranks - ranks), high.at, (high.n + 1u) * sizeof *ends);
+            if (level_rank1_sorted(c, d, ends, low.n + high.n + 2u, ranks) != 0)
+                return -1;
+        }
+        if (high.n != 0u) {
+            if (!at_once && level_rank1_sorted(c, d, high.at, high.n + 1u, ranks) != 0)
+                return -1;
+            if (part)
+                step_down(&high, high_ranks, &low, (int)d < last_low, zeros, 0u, 0u, counts);
+            step_down(&high, high_ranks, &high, (int)d < last_high, zeros, high_bit, high_bit != 0u && !together, counts);
+        }
+        if (low.n != 0u && !part) {
+            if (!at_once && level_rank1_sorted(c, d, low.at, low.n + 1u, ranks) != 0)
+                return -1;
+            step_down(&low, low_ranks, &low, (int)d < last_low, zeros, low_bit, low_bit != 0u ? UINT64_MAX : 0u, counts);
+        }
+    }
+    /* No piece can have more points in the window than in all. */
+    uint64_t most = 0u;
     for (size_t i = 0u; i < k; i++) {
-        uint64_t a = iv[i].a, b = iv[i].b;
-        if (a == b)
-            continue;
-        if (counts == NULL && nb > 0u && c->iv_b[nb - 1u].b == a) {
-            c->iv_b[nb - 1u].b = b;
-        } else {
-            c->iv_b[nb] = (struct wm_interval){a, b};
-            if (counts != NULL)
-                c->orig_b[nb] = (uint32_t)i;
-            nb++;
-        }
-    }
-    if (nb == 0u)
-        return 0;
-
-    uint32_t *ob = counts != NULL ? c->orig_b : NULL;
-    uint32_t *oa = counts != NULL ? c->orig_a : NULL;
-
-    /* Fast path 2: [0, hi_excl) -> single path less(hi_excl). */
-    if (lo == 0u) {
-        int last_hi = last_one_level(hi_excl, wm->params.wm_bits);
-        if (last_hi < 0)
-            return 0;
-        return bfs_one_branch(c, c->iv_b, ob, nb, hi_excl, 0u, (unsigned)last_hi, +1, counts, total_out);
-    }
-
-    /* Fast path 3: [lo, max_val) -> (b - a) - less(lo). */
-    if (hi_excl == max_val) {
-        if (counts != NULL) {
-            for (size_t i = 0u; i < nb; i++)
-                counts[ob[i]] = c->iv_b[i].b - c->iv_b[i].a;
-        } else {
-            uint64_t sum = 0u;
-            for (size_t i = 0u; i < nb; i++)
-                sum += c->iv_b[i].b - c->iv_b[i].a;
-            *total_out = sum;
-        }
-        int last_lo = last_one_level(lo, wm->params.wm_bits);
-        if (last_lo < 0)
-            return 0;
-        return bfs_one_branch(c, c->iv_b, ob, nb, lo, 0u, (unsigned)last_lo, -1, counts, total_out);
-    }
-
-    /* General case: shared-prefix dual-path BFS (0 < lo < hi_excl < max_val). */
-    uint32_t diff = lo ^ hi_excl;
-    unsigned lcp = 0u;
-    while (lcp < wm->params.wm_bits && ((diff >> (wm->params.wm_bits - 1u - lcp)) & 1u) == 0u)
-        lcp++;
-    int last_lo = last_one_level(lo, wm->params.wm_bits);
-    int last_hi = last_one_level(hi_excl, wm->params.wm_bits);
-
-    for (unsigned d = 0u; d < lcp && nb > 0u; d++) {
-        if (ensure_u_cap(c, 2u * nb) != 0)
-            return -1;
-        size_t nu = 0u, ui = 0u;
-        pack_branch_endpoints(c->iv_b, nb, c->u_pos, &nu, &ui);
-        if (level_rank1_sorted(c, d, c->u_pos, nu, c->u_r1) != 0)
-            return -1;
-        unsigned bit = (lo >> (wm->params.wm_bits - 1u - d)) & 1u;
-        size_t next_nb = 0u;
-        if (update_branch(c, c->iv_b, ob, nb, c->u_r1, ui, wm->zeros[d], bit, 0, 1, counts, total_out,
-                          &next_nb) != 0)
-            return -1;
-        nb = next_nb;
-    }
-    if (nb == 0u)
-        return 0;
-
-    /* Split level d = lcp: lo has bit 0, hi_excl has bit 1 -> ONE rank1 feeds both branches! */
-    if (ensure_u_cap(c, 2u * nb) != 0)
-        return -1;
-    size_t split_nu = 0u, split_ui = 0u;
-    pack_branch_endpoints(c->iv_b, nb, c->u_pos, &split_nu, &split_ui);
-    if (level_rank1_sorted(c, lcp, c->u_pos, split_nu, c->u_r1) != 0)
-        return -1;
-
-    uint64_t z = wm->zeros[lcp];
-    int want_a = last_lo > (int)lcp;
-    int want_b = last_hi > (int)lcp;
-    size_t na = 0u, new_nb = 0u;
-    size_t ui = split_ui;
-    uint64_t prev_b = 0u;
-    uint64_t prev_r0 = 0u, prev_r1 = 0u;
-    for (size_t i = 0u; i < nb; i++) {
-        uint64_t a = c->iv_b[i].a, b = c->iv_b[i].b;
-        uint64_t r1a;
-        if (i == 0u) {
-            r1a = c->u_r1[ui];
-        } else {
-            if (a != prev_b)
-                ui++;
-            r1a = c->u_r1[ui];
-        }
-        ui++;
-        uint64_t r1b = c->u_r1[ui];
-        prev_b = b;
-
-        uint64_t r0a = a - r1a, r0b = b - r1b;
-        if (r0b < r0a || r1b < r1a || r0b > z || z + r1b > wm->n ||
-            (i > 0u && (r0a < prev_r0 || r1a < prev_r1))) {
+        most = (one ? most : 0u) + (iv != NULL ? iv[i].b - iv[i].a : pts[i + 1u] - pts[i]);
+        if ((!one || i + 1u == k) && counts[one ? 0u : i] > most) {
             wm_set_err(c, WM_E_CORRUPT, 0);
             return -1;
-        }
-        prev_r0 = r0b;
-        prev_r1 = r1b;
-
-        uint64_t add0 = r0b - r0a;
-        if (counts != NULL)
-            counts[ob[i]] = add0;
-        else
-            *total_out += add0;
-
-        if (want_a && r0a < r0b) {
-            if (oa == NULL && na > 0u && c->iv_a[na - 1u].b == r0a) {
-                c->iv_a[na - 1u].b = r0b;
-            } else {
-                c->iv_a[na] = (struct wm_interval){r0a, r0b};
-                if (oa != NULL)
-                    oa[na] = ob[i];
-                na++;
-            }
-        }
-        if (want_b && r1a < r1b) {
-            uint64_t b0 = z + r1a, b1 = z + r1b;
-            if (ob == NULL && new_nb > 0u && c->iv_b[new_nb - 1u].b == b0) {
-                c->iv_b[new_nb - 1u].b = b1;
-            } else {
-                c->iv_b[new_nb] = (struct wm_interval){b0, b1};
-                if (ob != NULL)
-                    ob[new_nb] = ob[i];
-                new_nb++;
-            }
-        }
-    }
-    nb = new_nb;
-
-    int max_last = last_lo > last_hi ? last_lo : last_hi;
-    for (unsigned d = lcp + 1u; (int)d <= max_last; d++) {
-        if ((int)d > last_lo)
-            na = 0u;
-        if ((int)d > last_hi)
-            nb = 0u;
-        if (na == 0u && nb == 0u)
-            break;
-
-        if (ensure_u_cap(c, 2u * (na + nb)) != 0)
-            return -1;
-        size_t nu = 0u, ui_a = 0u, ui_b = 0u;
-        if (na > 0u && nb > 0u) {
-            int a_first = c->iv_a[na - 1u].b <= c->iv_b[0].a;
-            if (!a_first && c->iv_b[nb - 1u].b > c->iv_a[0].a) {
-                wm_set_err(c, WM_E_CORRUPT, 0);
-                return -1;
-            }
-            if (a_first) {
-                pack_branch_endpoints(c->iv_a, na, c->u_pos, &nu, &ui_a);
-                pack_branch_endpoints(c->iv_b, nb, c->u_pos, &nu, &ui_b);
-            } else {
-                pack_branch_endpoints(c->iv_b, nb, c->u_pos, &nu, &ui_b);
-                pack_branch_endpoints(c->iv_a, na, c->u_pos, &nu, &ui_a);
-            }
-        } else if (na > 0u) {
-            pack_branch_endpoints(c->iv_a, na, c->u_pos, &nu, &ui_a);
-        } else {
-            pack_branch_endpoints(c->iv_b, nb, c->u_pos, &nu, &ui_b);
-        }
-
-        if (level_rank1_sorted(c, d, c->u_pos, nu, c->u_r1) != 0)
-            return -1;
-        uint64_t zd = wm->zeros[d];
-
-        /* Update upper-bound branch (+1) first, then lower-bound branch (-1) so underflow checks stay exact. */
-        if (nb > 0u) {
-            unsigned bit_b = (hi_excl >> (wm->params.wm_bits - 1u - d)) & 1u;
-            size_t next_nb = 0u;
-            if (update_branch(c, c->iv_b, ob, nb, c->u_r1, ui_b, zd, bit_b, +1, (int)d < last_hi, counts,
-                              total_out, &next_nb) != 0)
-                return -1;
-            nb = next_nb;
-        }
-        if (na > 0u) {
-            unsigned bit_a = (lo >> (wm->params.wm_bits - 1u - d)) & 1u;
-            size_t next_na = 0u;
-            if (update_branch(c, c->iv_a, oa, na, c->u_r1, ui_a, zd, bit_a, -1, (int)d < last_lo, counts,
-                              total_out, &next_na) != 0)
-                return -1;
-            na = next_na;
         }
     }
     return 0;
@@ -3261,63 +2738,78 @@ static int wm_range_count_core(struct wm_cursor *c, const struct wm_interval *iv
 
 /* The few points of a small interval easily seem to be all in the other half if a chunk is made up. The count above ends there,
  * and would ask for one more level in each run. Where the ends of an interval lead to is known better, whether there is anything
- * between them or not: so some are followed down to the last level, along the path of `bound`. (The browser reader doesn't have
+ * between them or not: so some are followed down to the level `last`, along the path of `bound`; c->u.a has them then. (The browser reader doesn't have
  * wm_select(), wm_access(), wm_range_positions() and wm_order_many(), which look at one place at a time.) */
-static void look_ahead(struct wm_cursor *c, const struct wm_interval *iv, size_t k, uint64_t bound)
+static size_t look_ahead(struct wm_cursor *c, const struct wm_interval *iv, size_t k, uint32_t bound, int last)
 {
     const struct wm_index *wm = c->wm;
-    if (wm->remote == NULL || bound == 0u || bound >> wm->params.wm_bits != 0u || ensure_u_cap(c, LOOK_AHEAD) != 0)
-        return;
-    const int last = last_one_level((uint32_t)bound, wm->params.wm_bits);
+    if (wm->remote == NULL || ensure(c, &c->u, LOOK_AHEAD, sizeof(uint64_t)) != 0)
+        return 0u;
+    uint64_t *const u_pos = c->u.a, *const u_r1 = c->u.b;
     const size_t step = (k - 1u) / (LOOK_AHEAD / 2u) + 1u;
     size_t n = 0u;
     for (size_t i = 0u; i < k; i += step) {
         const uint64_t ends[2] = {iv[i].a, iv[i].b};
         for (unsigned j = 0u; j < 2u; j++)
-            if (n == 0u || ends[j] > c->u_pos[n - 1u])
-                c->u_pos[n++] = ends[j];
+            if (n == 0u || ends[j] > u_pos[n - 1u])
+                u_pos[n++] = ends[j];
     }
     for (unsigned d = 0u; (int)d <= last; d++) {
-        if (level_rank1_sorted(c, d, c->u_pos, n, c->u_r1) != 0)
-            return;
+        if (level_rank1_sorted(c, d, u_pos, n, u_r1) != 0)
+            return 0u;
         const int one = (bound >> (wm->params.wm_bits - 1u - d)) & 1u;
         size_t m = 0u;
         for (size_t i = 0u; i < n; i++) {
-            const uint64_t to = one ? wm->zeros[d] + c->u_r1[i] : c->u_pos[i] - c->u_r1[i];
-            if (m == 0u || to > c->u_pos[m - 1u])
-                c->u_pos[m++] = to;
+            const uint64_t to = one ? wm->zeros[d] + u_r1[i] : u_pos[i] - u_r1[i];
+            if (m == 0u || to > u_pos[m - 1u])
+                u_pos[m++] = to;
         }
         n = m;
     }
+    return n;
 }
 
-#define LOOK_AHEAD_IF_LOST(c, iv, k, lo, hi)                                                                                    \
-    do {                                                                                                                       \
-        if (remote_missing != 0u && (c) != NULL && (k) != 0u && !remote_enough) {                                               \
-            look_ahead(c, iv, k, lo);                                                                                           \
-            look_ahead(c, iv, k, (uint64_t)(hi) + 1u);                                                                          \
-        }                                                                                                                      \
-    } while (0)
+static void look_ahead_if_lost(struct wm_cursor *c, const struct wm_interval *iv, size_t k, uint32_t lo, uint32_t hi)
+{
+    if (remote_missing == 0u || c == NULL || k == 0u || lo > hi || remote_enough)
+        return;
+    const uint32_t end = open_end(c, hi) + 1u; /* 0: none */
+    (void)look_ahead(c, iv, k, lo, last_one_level(lo, c->wm->params.wm_bits));
+    (void)look_ahead(c, iv, k, end, last_one_level(end, c->wm->params.wm_bits));
+}
 #else
-#define LOOK_AHEAD_IF_LOST(c, iv, k, lo, hi) ((void)0)
+#define look_ahead_if_lost(c, iv, k, lo, hi) ((void)0)
 #endif
 
-int wm_range_count_many(struct wm_cursor *c, const struct wm_interval *iv, size_t k,
-                        uint32_t lo, uint32_t hi, uint64_t *counts)
+int wm_range_count_many(struct wm_cursor *c, const struct wm_interval *iv, size_t k, uint32_t lo, uint32_t hi, uint64_t *counts)
 {
-    hi = open_end(c, hi);
-    const int rc = wm_range_count_core(c, iv, k, lo, hi, counts, NULL);
-    LOOK_AHEAD_IF_LOST(c, iv, k, lo, hi);
+    const int rc = count_window(c, iv, NULL, k, lo, hi, 0, counts);
+    look_ahead_if_lost(c, iv, k, lo, hi);
     return rc;
 }
 
-int wm_range_count_total(struct wm_cursor *c, const struct wm_interval *iv, size_t k,
-                         uint32_t lo, uint32_t hi, uint64_t *total_out)
+int wm_range_count_total(struct wm_cursor *c, const struct wm_interval *iv, size_t k, uint32_t lo, uint32_t hi, uint64_t *total_out)
 {
-    hi = open_end(c, hi);
-    const int rc = wm_range_count_core(c, iv, k, lo, hi, NULL, total_out);
-    LOOK_AHEAD_IF_LOST(c, iv, k, lo, hi);
+    const int rc = count_window(c, iv, NULL, k, lo, hi, 1, total_out);
+    look_ahead_if_lost(c, iv, k, lo, hi);
     return rc;
+}
+
+int wm_range_count_partition(struct wm_cursor *c, const uint64_t *pts, size_t k, uint32_t lo, uint32_t hi, uint64_t *counts, uint64_t *sum_out)
+{
+    const int rc = count_window(c, NULL, pts, k, lo, hi, 0, counts);
+    uint64_t sum = 0u;
+    for (size_t i = 0u; rc == 0 && i < k; i++)
+        sum += counts[i];
+    if (sum_out != NULL)
+        *sum_out = sum;
+    return rc;
+}
+
+int wm_range_count(struct wm_cursor *c, uint64_t a, uint64_t b, uint32_t lo, uint32_t hi, uint64_t *out)
+{
+    const struct wm_interval iv = {a, b};
+    return wm_range_count_many(c, &iv, 1u, lo, hi, out);
 }
 
 #ifndef WM_HIST_NODE_CAP
@@ -3391,13 +2883,12 @@ int wm_histogram_window(struct wm_cursor *c, const struct wm_interval *iv, size_
         if (need_nodes == 0u)
             continue;
 
-        if (ensure_iv_cap(c, 2u * need_nodes, 1) != 0 || ensure_u_cap(c, 2u * need_nodes) != 0)
+        if (ensure_intervals(c, 2u * need_nodes, 2u * need_nodes) != 0)
             return -1;
 
-        struct wm_interval *cur_iv = c->iv_a;
-        uint32_t *cur_pref = c->orig_a;
-        struct wm_interval *next_iv = c->iv_b;
-        uint32_t *next_pref = c->orig_b;
+        struct wm_interval *cur_iv = c->iv.a, *next_iv = c->iv.b;
+        uint32_t *cur_pref = c->whose.a, *next_pref = c->whose.b;
+        uint64_t *const u_pos = c->u.a, *const u_r1 = c->u.b;
 
         size_t cur_n = 0u;
         for (size_t i = s; i < pos; i++) {
@@ -3415,9 +2906,9 @@ int wm_histogram_window(struct wm_cursor *c, const struct wm_interval *iv, size_
 
         const uint64_t limit_n = wm->n;
         for (unsigned d = 0u; d < depth && cur_n > 0u; d++) {
-            size_t nu = 0u, ui = 0u;
-            pack_branch_endpoints(cur_iv, cur_n, c->u_pos, &nu, &ui);
-            if (level_rank1_sorted(c, d, c->u_pos, nu, c->u_r1) != 0)
+            const size_t nu = ends_of(cur_iv, cur_n, u_pos);
+            size_t ui = 0u;
+            if (level_rank1_sorted(c, d, u_pos, nu, u_r1) != 0)
                 return -1;
 
             const uint64_t z = wm->zeros[d];
@@ -3433,14 +2924,14 @@ int wm_histogram_window(struct wm_cursor *c, const struct wm_interval *iv, size_
                 uint64_t a = cur_iv[i].a, b = cur_iv[i].b;
                 uint64_t r1a;
                 if (i == 0u) {
-                    r1a = c->u_r1[ui];
+                    r1a = u_r1[ui];
                 } else {
                     if (a != prev_b)
                         ui++;
-                    r1a = c->u_r1[ui];
+                    r1a = u_r1[ui];
                 }
                 ui++;
-                uint64_t r1b = c->u_r1[ui];
+                uint64_t r1b = u_r1[ui];
                 prev_b = b;
 
                 uint64_t r0a = a - r1a, r0b = b - r1b;
@@ -3535,8 +3026,13 @@ int wm_histogram_window(struct wm_cursor *c, const struct wm_interval *iv, size_
     return 0;
 }
 
+#ifndef LONGEST_RUN
+#define LONGEST_RUN (UINT32_C(1) << 31) /* points in a struct wm_run; the fault tests have too few for that */
+#endif
+
 #ifndef GPSTILES_WASM
-/* A node of the index with questions in it: ask[lo..hi). Its points come after `base` others in the order of time. */
+/* A node of the index with questions in it: ask[lo..hi). Its points come after `base` others in the order of time.
+ * The nodes that are left after the last level have questions about their bucket's seconds. */
 struct order_node {
     uint64_t base, zeros;
     uint32_t lo, hi;
@@ -3544,6 +3040,9 @@ struct order_node {
 };
 #define NO_NODE UINT32_MAX
 #define WM_ORDER_CAP 65536u /* intervals of one level: with more, a part is asked at a time */
+
+static int count_moments(struct wm_cursor *c, const struct wm_interval *iv, const uint32_t *node_of, size_t n, struct wm_run *run,
+                         const struct order_node *node, const struct wm_order *ask, uint64_t *hits);
 
 /* Gives a child its questions ask[lo..hi). At the last level, or if what is left of a bucket number is zero, they are
  * answered: a bucket is written, a rank is added to ask[].rank. Returns the child's place among the *n nodes of its level, or
@@ -3557,7 +3056,7 @@ static uint32_t order_child(struct wm_order *ask, uint32_t lo, uint32_t hi, uint
         if (bits_left == 0u)
             return NO_NODE;
     } else {
-        while (lo < hi && (ask[lo].bucket & ((UINT32_C(1) << bits_left) - 1u)) == 0u)
+        while (lo < hi && ask[lo].second == 0u && (ask[lo].bucket & ((UINT32_C(1) << bits_left) - 1u)) == 0u)
             ask[lo++].rank += base;
     }
     if (lo == hi)
@@ -3566,19 +3065,21 @@ static uint32_t order_child(struct wm_order *ask, uint32_t lo, uint32_t hi, uint
     return (*n)++;
 }
 
-/* The walk for questions that fit in one go. `iv` has k > 0 intervals, `points` in all; nodes has room for 2 * m. */
+/* The walk for questions that fit in one go. `iv` has k > 0 intervals, `points` in all; nodes has room for 2 * m, hits for m numbers. */
 static int order_walk(struct wm_cursor *c, const struct wm_interval *iv, size_t k, uint64_t points, struct wm_order *ask,
-                      uint32_t m, int by_rank, struct order_node *nodes)
+                      uint32_t m, int by_rank, struct order_node *nodes, uint64_t *hits)
 {
     const struct wm_index *wm = c->wm;
     const unsigned bits = wm->params.wm_bits;
     size_t cap = k * m; /* an interval goes on in at most one node for each question, and no interval is empty */
     if ((uint64_t)cap > points)
         cap = (size_t)points;
-    if (ensure_iv_cap(c, cap, 1) != 0 || ensure_u_cap(c, 2u * cap) != 0)
+    if (ensure_intervals(c, cap + (size_t)(points / LONGEST_RUN), 2u * cap) != 0)
         return -1;
-    struct wm_interval *cur = c->iv_a, *next = c->iv_b;
-    uint32_t *cur_node = c->orig_a, *next_node = c->orig_b;
+    uint64_t *const u_pos = c->u.a, *const u_r1 = c->u.b;
+    memset(hits, 0, m * sizeof *hits);
+    struct wm_interval *cur = c->iv.a, *next = c->iv.b;
+    uint32_t *cur_node = c->whose.a, *next_node = c->whose.b;
     struct order_node *level = nodes, *below = nodes + m;
     uint32_t level_n = 0u;
     size_t n = 0u;
@@ -3596,9 +3097,7 @@ static int order_walk(struct wm_cursor *c, const struct wm_interval *iv, size_t 
     }
 
     for (unsigned d = 0u; d < bits && n > 0u; d++) {
-        size_t nu = 0u, ui = 0u;
-        pack_branch_endpoints(cur, n, c->u_pos, &nu, &ui);
-        if (level_rank1_sorted(c, d, c->u_pos, nu, c->u_r1) != 0)
+        if (level_rank1_sorted(c, d, u_pos, ends_of(cur, n, u_pos), u_r1) != 0)
             return -1;
 
         /* How many points of each node have a 0 here: they come first in the order of time. */
@@ -3607,7 +3106,7 @@ static int order_walk(struct wm_cursor *c, const struct wm_interval *iv, size_t 
         for (size_t i = 0u; i < n; i++, u++) {
             if (i > 0u && cur[i].a == cur[i - 1u].b)
                 u--;
-            uint64_t a1 = c->u_r1[u], b1 = c->u_r1[++u];
+            uint64_t a1 = u_r1[u], b1 = u_r1[++u];
             if (b1 < a1 || cur[i].b - b1 < cur[i].a - a1 || cur[i].b - b1 > z || z + b1 > wm->n) {
                 wm_set_err(c, WM_E_CORRUPT, 0);
                 return -1;
@@ -3638,7 +3137,7 @@ static int order_walk(struct wm_cursor *c, const struct wm_interval *iv, size_t 
             for (size_t i = 0u; i < n; i++, u++) {
                 if (i > 0u && cur[i].a == cur[i - 1u].b)
                     u--;
-                uint64_t a1 = c->u_r1[u], b1 = c->u_r1[++u];
+                uint64_t a1 = u_r1[u], b1 = u_r1[++u];
                 uint64_t a = bit ? z + a1 : cur[i].a - a1, b = bit ? z + b1 : cur[i].b - b1;
                 uint32_t to = level[cur_node[i]].child[bit];
                 if (to == NO_NODE || a == b)
@@ -3667,10 +3166,13 @@ static int order_walk(struct wm_cursor *c, const struct wm_interval *iv, size_t 
         n = next_n;
         level_n = below_n;
     }
-    /* Without points left in a node, its questions about bucket numbers have their answer. */
+    /* Without points left in a node, its questions about bucket numbers have their answer. With some, it is a bucket. */
+    if (n > 0u && count_moments(c, cur, cur_node, n, (struct wm_run *)(void *)next, level, ask, hits) != 0)
+        return -1;
     for (uint32_t i = 0u; i < level_n; i++) {
+        uint64_t before = level[i].base;
         for (uint32_t q = level[i].lo; q < level[i].hi; q++)
-            ask[q].rank += level[i].base;
+            ask[q].rank += before += hits[q];
     }
     return 0;
 }
@@ -3722,15 +3224,16 @@ int wm_order_many(struct wm_cursor *c, const struct wm_interval *iv, size_t k, s
         return -1;
     c->err = WM_OK;
     c->sys_errno = 0;
-    uint64_t points = 0u;
+    uint64_t points = 0u, before = 0u;
     int bad = c->wm == NULL || (k > 0u && iv == NULL) || (m > 0u && ask == NULL) || m > WM_ORDER_CAP;
     for (size_t i = 0u; !bad && i < k; i++) {
         bad = iv[i].a > iv[i].b || iv[i].b > c->wm->n || (i > 0u && iv[i].a < iv[i - 1u].b);
         points += iv[i].b - iv[i].a;
     }
     for (size_t i = 0u; !bad && i < m; i++) {
-        bad = by_rank ? ask[i].rank >= points || (i > 0u && ask[i].rank < ask[i - 1u].rank)
-                      : ask[i].bucket > UINT32_C(1) << c->wm->params.wm_bits || (i > 0u && ask[i].bucket < ask[i - 1u].bucket);
+        const uint64_t step = c->wm->params.t_step, at = by_rank ? ask[i].rank : ask[i].bucket * step + ask[i].second;
+        bad = at < before || (by_rank ? at >= points : at > step << c->wm->params.wm_bits || ask[i].second >= (c->wm->seconds_bits != 0u ? step : 1u));
+        before = at;
     }
     if (bad) {
         wm_set_err(c, WM_E_ARG, 0);
@@ -3741,7 +3244,7 @@ int wm_order_many(struct wm_cursor *c, const struct wm_interval *iv, size_t k, s
         ask[i - 1u].rank = points; /* above every bucket */
     for (size_t i = 0u; i < m; i++) {
         if (by_rank)
-            ask[i].bucket = 0u;
+            ask[i].bucket = ask[i].second = 0u;
         else
             ask[i].rank = 0u;
     }
@@ -3755,522 +3258,27 @@ int wm_order_many(struct wm_cursor *c, const struct wm_interval *iv, size_t k, s
             return order_by_reading(c, iv, k, ask, m);
         step = k < WM_ORDER_CAP ? WM_ORDER_CAP / k : 1u;
     }
-    struct order_node *nodes = sys_malloc(2u * step * sizeof *nodes);
+    struct order_node *nodes = sys_malloc(step * (2u * sizeof *nodes + sizeof(uint64_t)));
     if (nodes == NULL) {
         wm_set_err(c, WM_E_NOMEM, 0);
         return -1;
     }
+    uint64_t *hits = (uint64_t *)(void *)(nodes + 2u * step);
     int rc = 0;
     for (size_t at = 0u; by_rank && at < m && rc == 0; at += step)
-        rc = order_walk(c, iv, k, points, ask + at, (uint32_t)(m - at < step ? m - at : step), 1, nodes);
+        rc = order_walk(c, iv, k, points, ask + at, (uint32_t)(m - at < step ? m - at : step), 1, nodes, hits);
     /* The points below a bucket add up: all questions are asked of a few intervals at a time, and share the upper levels. */
     for (size_t i = 0u, end = 0u; !by_rank && i < k && rc == 0; i = end) {
         uint64_t n = 0u;
         do
             n += iv[end].b - iv[end].a;
         while (++end < k && ((end + 1u - i) * m <= WM_ORDER_CAP || n + (iv[end].b - iv[end].a) <= WM_ORDER_CAP));
-        rc = order_walk(c, iv + i, end - i, n, ask, (uint32_t)m, 0, nodes);
+        rc = order_walk(c, iv + i, end - i, n, ask, (uint32_t)m, 0, nodes, hits);
     }
     free(nodes);
     return rc;
 }
 #endif /* !GPSTILES_WASM */
-
-/* Fused single-pass update & branchless compaction for a contiguous partition pos[0..n] (n + 1
- * strictly increasing endpoints). Hoists bit/sign/keep_next outside the inner loop and uses
- * branchless wn += (nb > prev_m) to eliminate 50/50 survival mispredictions as slices collapse. */
-static int update_partition(struct wm_cursor *c, uint64_t *restrict pos, uint32_t *restrict orig, size_t n,
-                            const uint64_t *restrict r1, uint64_t z, unsigned bit, int sign,
-                            int keep_next, uint64_t *restrict counts, uint64_t *restrict sum_io, size_t *out_n)
-{
-    const uint64_t limit_n = c->wm->n;
-    uint64_t a = pos[0], r1a = r1[0];
-    uint64_t r0a = a - r1a;
-    size_t wn = 0u;
-
-    if (bit == 0u) {
-        if (r0a > limit_n) {
-            wm_set_err(c, WM_E_CORRUPT, 0);
-            return -1;
-        }
-        for (size_t i = 0u; i < n; i++) {
-            uint64_t b = pos[i + 1u];
-            uint64_t r1b = r1[i + 1u];
-            uint64_t r0b = b - r1b;
-            if ((r0b < r0a) | (r1b < r1a) | (r0b > limit_n)) {
-                wm_set_err(c, WM_E_CORRUPT, 0);
-                return -1;
-            }
-            if (keep_next) {
-                pos[wn] = r0a;
-                orig[wn] = orig[i];
-                wn += (size_t)(r0b > r0a);
-            }
-            r1a = r1b;
-            r0a = r0b;
-        }
-        if (keep_next && wn > 0u)
-            pos[wn] = r0a;
-        *out_n = wn;
-        return 0;
-    }
-
-    uint64_t prev_m = z + r1a;
-    if (prev_m > limit_n) {
-        wm_set_err(c, WM_E_CORRUPT, 0);
-        return -1;
-    }
-    if (sign == 0) {
-        for (size_t i = 0u; i < n; i++) {
-            uint64_t b = pos[i + 1u];
-            uint64_t r1b = r1[i + 1u];
-            uint64_t r0b = b - r1b;
-            uint64_t nb = z + r1b;
-            if ((r0b < r0a) | (r1b < r1a) | (nb > limit_n)) {
-                wm_set_err(c, WM_E_CORRUPT, 0);
-                return -1;
-            }
-            if (keep_next) {
-                pos[wn] = prev_m;
-                orig[wn] = orig[i];
-                wn += (size_t)(nb > prev_m);
-            }
-            prev_m = nb;
-            r1a = r1b;
-            r0a = r0b;
-        }
-    } else if (sign > 0) {
-        uint64_t acc = *sum_io;
-        if (keep_next) {
-            for (size_t i = 0u; i < n; i++) {
-                uint64_t b = pos[i + 1u];
-                uint64_t r1b = r1[i + 1u];
-                uint64_t r0b = b - r1b;
-                uint64_t nb = z + r1b;
-                if ((r0b < r0a) | (r1b < r1a) | (nb > limit_n)) {
-                    wm_set_err(c, WM_E_CORRUPT, 0);
-                    return -1;
-                }
-                uint64_t add0 = r0b - r0a;
-                uint32_t idx = orig[i];
-                counts[idx] += add0;
-                acc += add0;
-                pos[wn] = prev_m;
-                orig[wn] = idx;
-                wn += (size_t)(nb > prev_m);
-                prev_m = nb;
-                r1a = r1b;
-                r0a = r0b;
-            }
-        } else {
-            for (size_t i = 0u; i < n; i++) {
-                uint64_t b = pos[i + 1u];
-                uint64_t r1b = r1[i + 1u];
-                uint64_t r0b = b - r1b;
-                if ((r0b < r0a) | (r1b < r1a) | (z + r1b > limit_n)) {
-                    wm_set_err(c, WM_E_CORRUPT, 0);
-                    return -1;
-                }
-                uint64_t add0 = r0b - r0a;
-                counts[orig[i]] += add0;
-                acc += add0;
-                r1a = r1b;
-                r0a = r0b;
-            }
-        }
-        *sum_io = acc;
-    } else {
-        uint64_t acc = *sum_io;
-        if (keep_next) {
-            for (size_t i = 0u; i < n; i++) {
-                uint64_t b = pos[i + 1u];
-                uint64_t r1b = r1[i + 1u];
-                uint64_t r0b = b - r1b;
-                uint64_t nb = z + r1b;
-                if ((r0b < r0a) | (r1b < r1a) | (nb > limit_n)) {
-                    wm_set_err(c, WM_E_CORRUPT, 0);
-                    return -1;
-                }
-                uint64_t add0 = r0b - r0a;
-                uint32_t idx = orig[i];
-                if (add0 > counts[idx] || add0 > acc) {
-                    wm_set_err(c, WM_E_CORRUPT, 0);
-                    return -1;
-                }
-                counts[idx] -= add0;
-                acc -= add0;
-                pos[wn] = prev_m;
-                orig[wn] = idx;
-                wn += (size_t)(nb > prev_m);
-                prev_m = nb;
-                r1a = r1b;
-                r0a = r0b;
-            }
-        } else {
-            for (size_t i = 0u; i < n; i++) {
-                uint64_t b = pos[i + 1u];
-                uint64_t r1b = r1[i + 1u];
-                uint64_t r0b = b - r1b;
-                if ((r0b < r0a) | (r1b < r1a) | (z + r1b > limit_n)) {
-                    wm_set_err(c, WM_E_CORRUPT, 0);
-                    return -1;
-                }
-                uint64_t add0 = r0b - r0a;
-                uint32_t idx = orig[i];
-                if (add0 > counts[idx] || add0 > acc) {
-                    wm_set_err(c, WM_E_CORRUPT, 0);
-                    return -1;
-                }
-                counts[idx] -= add0;
-                acc -= add0;
-                r1a = r1b;
-                r0a = r0b;
-            }
-        }
-        *sum_io = acc;
-    }
-    if (keep_next && wn > 0u)
-        pos[wn] = prev_m;
-    *out_n = wn;
-    return 0;
-}
-
-static int bfs_one_partition(struct wm_cursor *c, uint64_t *pos, uint32_t *orig, size_t n,
-                             uint32_t bound, unsigned start_d, unsigned last_d, int sign,
-                             uint64_t *counts, uint64_t *sum_io)
-{
-    const struct wm_index *wm = c->wm;
-    for (unsigned d = start_d; d <= last_d && n > 0u; d++) {
-        if (ensure_u_cap(c, n + 1u) != 0)
-            return -1;
-        if (level_rank1_sorted(c, d, pos, n + 1u, c->u_r1) != 0)
-            return -1;
-        unsigned bit = (bound >> (wm->params.wm_bits - 1u - d)) & 1u;
-        size_t next_n = 0u;
-        if (update_partition(c, pos, orig, n, c->u_r1, wm->zeros[d], bit, sign, d < last_d, counts, sum_io,
-                             &next_n) != 0)
-            return -1;
-        n = next_n;
-    }
-    return 0;
-}
-
-int wm_range_count_partition(struct wm_cursor *c, const uint64_t *pts, size_t k,
-                             uint32_t lo, uint32_t hi, uint64_t *counts, uint64_t *sum_out)
-{
-    if (sum_out != NULL)
-        *sum_out = 0u;
-    if (c != NULL) {
-        c->err = WM_OK;
-        c->sys_errno = 0;
-    }
-    if (c == NULL || counts == NULL || (k > 0u && pts == NULL)) {
-        if (c != NULL)
-            wm_set_err(c, WM_E_ARG, 0);
-        return -1;
-    }
-    if (k == 0u)
-        return 0;
-    const struct wm_index *wm = c->wm;
-    if (pts[0] > wm->n) {
-        wm_set_err(c, WM_E_ARG, 0);
-        return -1;
-    }
-    tilefile_explain_inc_intervals((uint64_t)k);
-
-    uint32_t max_val = UINT32_C(1) << wm->params.wm_bits;
-    if (lo > hi || lo >= max_val) {
-        for (size_t i = 0u; i < k; i++) {
-            if (pts[i + 1u] < pts[i] || pts[i + 1u] > wm->n) {
-                wm_set_err(c, WM_E_ARG, 0);
-                return -1;
-            }
-        }
-        memset(counts, 0, k * sizeof *counts);
-        return 0;
-    }
-    uint32_t hi_excl = hi >= max_val - 1u ? max_val : hi + 1u;
-
-    if (lo == 0u && hi_excl == max_val) {
-        uint64_t acc = 0u;
-        for (size_t i = 0u; i < k; i++) {
-            if (pts[i + 1u] < pts[i] || pts[i + 1u] > wm->n) {
-                wm_set_err(c, WM_E_ARG, 0);
-                return -1;
-            }
-            uint64_t len = pts[i + 1u] - pts[i];
-            counts[i] = len;
-            acc += len;
-        }
-        if (sum_out != NULL)
-            *sum_out = acc;
-        return 0;
-    }
-    if (k > UINT32_MAX) {
-        wm_set_err(c, WM_E_NOMEM, 0);
-        return -1;
-    }
-    if (ensure_part_cap(c, k) != 0)
-        return -1;
-
-    /* Validate monotonicity and compact any empty pts[i] == pts[i + 1] in a single pass. */
-    size_t nb = 0u;
-    uint64_t prev_p = pts[0];
-    for (size_t i = 0u; i < k; i++) {
-        uint64_t nxt = pts[i + 1u];
-        if (nxt < prev_p || nxt > wm->n) {
-            wm_set_err(c, WM_E_ARG, 0);
-            return -1;
-        }
-        if (nxt > prev_p) {
-            c->part_b[nb] = prev_p;
-            c->orig_b[nb] = (uint32_t)i;
-            nb++;
-        }
-        prev_p = nxt;
-    }
-    memset(counts, 0, k * sizeof *counts);
-    if (nb == 0u)
-        return 0;
-    c->part_b[nb] = prev_p;
-
-    uint64_t total_sum = 0u;
-    if (lo == 0u) {
-        int last_hi = last_one_level(hi_excl, wm->params.wm_bits);
-        if (last_hi < 0)
-            return 0;
-        if (bfs_one_partition(c, c->part_b, c->orig_b, nb, hi_excl, 0u, (unsigned)last_hi, +1, counts,
-                              &total_sum) != 0)
-            return -1;
-        if (sum_out != NULL)
-            *sum_out = total_sum;
-        return 0;
-    }
-    if (hi_excl == max_val) {
-        for (size_t i = 0u; i < nb; i++) {
-            uint64_t len = c->part_b[i + 1u] - c->part_b[i];
-            counts[c->orig_b[i]] = len;
-            total_sum += len;
-        }
-        int last_lo = last_one_level(lo, wm->params.wm_bits);
-        if (last_lo >= 0 &&
-            bfs_one_partition(c, c->part_b, c->orig_b, nb, lo, 0u, (unsigned)last_lo, -1, counts, &total_sum) != 0)
-            return -1;
-        if (sum_out != NULL)
-            *sum_out = total_sum;
-        return 0;
-    }
-
-    uint32_t diff = lo ^ hi_excl;
-    unsigned lcp = 0u;
-    while (lcp < wm->params.wm_bits && ((diff >> (wm->params.wm_bits - 1u - lcp)) & 1u) == 0u)
-        lcp++;
-    int last_lo = last_one_level(lo, wm->params.wm_bits);
-    int last_hi = last_one_level(hi_excl, wm->params.wm_bits);
-
-    for (unsigned d = 0u; d < lcp && nb > 0u; d++) {
-        if (ensure_u_cap(c, nb + 1u) != 0)
-            return -1;
-        if (level_rank1_sorted(c, d, c->part_b, nb + 1u, c->u_r1) != 0)
-            return -1;
-        unsigned bit = (lo >> (wm->params.wm_bits - 1u - d)) & 1u;
-        size_t next_nb = 0u;
-        if (update_partition(c, c->part_b, c->orig_b, nb, c->u_r1, wm->zeros[d], bit, 0, 1, counts, &total_sum,
-                             &next_nb) != 0)
-            return -1;
-        nb = next_nb;
-    }
-    if (nb == 0u)
-        return 0;
-
-    /* Split level d = lcp: ONE level_rank1_sorted directly on part_b[0..nb] feeds both branches. */
-    if (ensure_u_cap(c, nb + 1u) != 0)
-        return -1;
-    if (level_rank1_sorted(c, lcp, c->part_b, nb + 1u, c->u_r1) != 0)
-        return -1;
-    uint64_t z = wm->zeros[lcp];
-    int want_a = last_lo > (int)lcp;
-    int want_b = last_hi > (int)lcp;
-    uint64_t a0 = c->part_b[0], r1a = c->u_r1[0];
-    uint64_t r0a = a0 - r1a;
-    if (r0a > z || z + r1a > wm->n) {
-        wm_set_err(c, WM_E_CORRUPT, 0);
-        return -1;
-    }
-    size_t na = 0u, new_nb = 0u;
-    for (size_t i = 0u; i < nb; i++) {
-        uint64_t b0 = c->part_b[i + 1u];
-        uint64_t r1b = c->u_r1[i + 1u];
-        uint64_t r0b = b0 - r1b;
-        if ((r0b < r0a) | (r1b < r1a) | (r0b > z) | (z + r1b > wm->n)) {
-            wm_set_err(c, WM_E_CORRUPT, 0);
-            return -1;
-        }
-        uint64_t add0 = r0b - r0a;
-        uint32_t idx = c->orig_b[i];
-        counts[idx] = add0;
-        total_sum += add0;
-        if (want_a) {
-            c->part_a[na] = r0a;
-            c->orig_a[na] = idx;
-            na += (size_t)(r0b > r0a);
-        }
-        if (want_b) {
-            c->part_b[new_nb] = z + r1a;
-            c->orig_b[new_nb] = idx;
-            new_nb += (size_t)(r1b > r1a);
-        }
-        r0a = r0b;
-        r1a = r1b;
-    }
-    if (want_a && na > 0u)
-        c->part_a[na] = r0a;
-    if (want_b && new_nb > 0u)
-        c->part_b[new_nb] = z + r1a;
-    nb = new_nb;
-
-    int max_last = last_lo > last_hi ? last_lo : last_hi;
-    for (unsigned d = lcp + 1u; (int)d <= max_last; d++) {
-        if ((int)d > last_lo)
-            na = 0u;
-        if ((int)d > last_hi)
-            nb = 0u;
-        if (na == 0u && nb == 0u)
-            break;
-        uint64_t zd = wm->zeros[d];
-        if (wm_active_cache(wm) != NULL) {
-            /* Cached mode: evaluate each live branch directly in place (zero u_pos copy) while
-             * sharing any touching boundary endpoint so rank counts match uncached mode exactly.
-             * Update hi_excl (+1) BEFORE lo (-1) so per-interval underflow checks stay exact. */
-            if (na > 0u && nb > 0u && c->part_a[na] > c->part_b[0] && c->part_b[nb] > c->part_a[0]) {
-                wm_set_err(c, WM_E_CORRUPT, 0);
-                return -1;
-            }
-            int touch_ab = (na > 0u && nb > 0u && c->part_a[na] == c->part_b[0]);
-            int touch_ba = (na > 0u && nb > 0u && !touch_ab && c->part_b[nb] == c->part_a[0]);
-            uint64_t shared_r1 = 0u;
-            if (nb > 0u) {
-                if (ensure_u_cap(c, nb + 1u) != 0)
-                    return -1;
-                if (level_rank1_sorted(c, d, c->part_b, nb + 1u, c->u_r1) != 0)
-                    return -1;
-                if (touch_ab)
-                    shared_r1 = c->u_r1[0];
-                else if (touch_ba)
-                    shared_r1 = c->u_r1[nb];
-                unsigned bit_b = (hi_excl >> (wm->params.wm_bits - 1u - d)) & 1u;
-                size_t next_nb = 0u;
-                if (update_partition(c, c->part_b, c->orig_b, nb, c->u_r1, zd, bit_b, +1, (int)d < last_hi, counts,
-                                     &total_sum, &next_nb) != 0)
-                    return -1;
-                nb = next_nb;
-            }
-            if (na > 0u) {
-                if (ensure_u_cap(c, na + 1u) != 0)
-                    return -1;
-                if (touch_ab) {
-                    if (level_rank1_sorted(c, d, c->part_a, na, c->u_r1) != 0)
-                        return -1;
-                    c->u_r1[na] = shared_r1;
-                } else if (touch_ba) {
-                    c->u_r1[0] = shared_r1;
-                    if (level_rank1_sorted(c, d, c->part_a + 1u, na, c->u_r1 + 1u) != 0)
-                        return -1;
-                } else {
-                    if (level_rank1_sorted(c, d, c->part_a, na + 1u, c->u_r1) != 0)
-                        return -1;
-                }
-                unsigned bit_a = (lo >> (wm->params.wm_bits - 1u - d)) & 1u;
-                size_t next_na = 0u;
-                if (update_partition(c, c->part_a, c->orig_a, na, c->u_r1, zd, bit_a, -1, (int)d < last_lo, counts,
-                                     &total_sum, &next_na) != 0)
-                    return -1;
-                na = next_na;
-            }
-        } else {
-            /* Uncached mode: combine both live branches into one sorted u_pos for coalesced pread(). */
-            if (ensure_u_cap(c, (na + 1u) + (nb + 1u)) != 0)
-                return -1;
-            size_t nu = 0u, off_a = 0u, off_b = 0u;
-            if (na > 0u && nb > 0u) {
-                int a_first = c->part_a[na] <= c->part_b[0];
-                if (!a_first && c->part_b[nb] > c->part_a[0]) {
-                    wm_set_err(c, WM_E_CORRUPT, 0);
-                    return -1;
-                }
-                if (a_first) {
-                    memcpy(c->u_pos, c->part_a, (na + 1u) * sizeof(uint64_t));
-                    off_a = 0u;
-                    nu = na + 1u;
-                    if (c->part_b[0] == c->u_pos[nu - 1u]) {
-                        off_b = nu - 1u;
-                        memcpy(c->u_pos + nu, c->part_b + 1u, nb * sizeof(uint64_t));
-                        nu += nb;
-                    } else {
-                        off_b = nu;
-                        memcpy(c->u_pos + nu, c->part_b, (nb + 1u) * sizeof(uint64_t));
-                        nu += nb + 1u;
-                    }
-                } else {
-                    memcpy(c->u_pos, c->part_b, (nb + 1u) * sizeof(uint64_t));
-                    off_b = 0u;
-                    nu = nb + 1u;
-                    if (c->part_a[0] == c->u_pos[nu - 1u]) {
-                        off_a = nu - 1u;
-                        memcpy(c->u_pos + nu, c->part_a + 1u, na * sizeof(uint64_t));
-                        nu += na;
-                    } else {
-                        off_a = nu;
-                        memcpy(c->u_pos + nu, c->part_a, (na + 1u) * sizeof(uint64_t));
-                        nu += na + 1u;
-                    }
-                }
-            } else if (na > 0u) {
-                memcpy(c->u_pos, c->part_a, (na + 1u) * sizeof(uint64_t));
-                nu = na + 1u;
-            } else {
-                memcpy(c->u_pos, c->part_b, (nb + 1u) * sizeof(uint64_t));
-                nu = nb + 1u;
-            }
-            if (level_rank1_sorted(c, d, c->u_pos, nu, c->u_r1) != 0)
-                return -1;
-            if (nb > 0u) {
-                unsigned bit_b = (hi_excl >> (wm->params.wm_bits - 1u - d)) & 1u;
-                size_t next_nb = 0u;
-                if (update_partition(c, c->part_b, c->orig_b, nb, c->u_r1 + off_b, zd, bit_b, +1, (int)d < last_hi,
-                                     counts, &total_sum, &next_nb) != 0)
-                    return -1;
-                nb = next_nb;
-            }
-            if (na > 0u) {
-                unsigned bit_a = (lo >> (wm->params.wm_bits - 1u - d)) & 1u;
-                size_t next_na = 0u;
-                if (update_partition(c, c->part_a, c->orig_a, na, c->u_r1 + off_a, zd, bit_a, -1, (int)d < last_lo,
-                                     counts, &total_sum, &next_na) != 0)
-                    return -1;
-                na = next_na;
-            }
-        }
-    }
-    if (sum_out != NULL)
-        *sum_out = total_sum;
-    return 0;
-}
-
-int wm_range_count(struct wm_cursor *c, uint64_t a, uint64_t b, uint32_t lo, uint32_t hi, uint64_t *out)
-{
-    if (c != NULL) {
-        c->err = WM_OK;
-        c->sys_errno = 0;
-    }
-    if (out == NULL) {
-        if (c != NULL)
-            wm_set_err(c, WM_E_ARG, 0);
-        return -1;
-    }
-    struct wm_interval iv = {a, b};
-    return wm_range_count_many(c, &iv, 1u, lo, hi, out);
-}
 
 #ifndef GPSTILES_WASM
 int wm_access(struct wm_cursor *c, uint64_t pos, uint16_t *bucket_out)
@@ -4341,17 +3349,12 @@ int wm_access(struct wm_cursor *c, uint64_t pos, uint16_t *bucket_out)
 
 #define WM_CHUNK_BITS ((uint64_t)WM_CHUNK_LINES * WM_LINE_BITS)
 
-/* Points next to each other in a level of the index that have the same bits above it, `prefix`. */
-struct wm_run {
-    uint64_t pos;
-    uint32_t n, prefix;
-};
-
-/* Gives the chunks of one level that runs need, one after the other: checked, from the cache or from the file. Chunks
- * next to each other are read together. */
+/* Here a run (struct wm_run) is of points next to each other in a level of the index that have the same bits above it, `prefix`. This gives the chunks
+ * of one level that runs need, one after the other: checked, from the cache or from the file. Chunks next to each other are read together. */
 struct chunk_reader {
     struct wm_cursor *c;
-    unsigned level;
+    unsigned level;         /* wm_bits: the points' seconds */
+    uint64_t points, lines; /* so many points has a chunk, and so many lines the level */
     struct blkcache *cache; /* NULL: `own` has the lines */
     uint64_t dataset_id;
     struct blkcache_entry *held;
@@ -4364,8 +3367,11 @@ struct chunk_reader {
 
 static void reader_open(struct chunk_reader *r, struct wm_cursor *c, unsigned level)
 {
+    const int seconds = level == c->wm->params.wm_bits;
     r->c = c;
     r->level = level;
+    r->points = seconds ? seconds_per_chunk(c->wm->seconds_bits) : WM_CHUNK_BITS;
+    r->lines = seconds ? c->wm->seconds_lines : c->wm->lpl;
     r->cache = wm_active_cache(c->wm);
     r->dataset_id = atomic_load_explicit(&c->wm->dataset_id, memory_order_acquire);
     r->held = NULL;
@@ -4401,16 +3407,16 @@ static int reader_read(struct chunk_reader *r, uint64_t chk, const struct wm_run
     const struct wm_index *wm = c->wm;
     uint64_t end = chk + 1u;
     for (; end - chk < WM_IO_MAX / (WM_CHUNK_LINES * WM_LINE_BYTES); end++) {
-        while (i < n && run[i].pos + run[i].n <= end * WM_CHUNK_BITS)
+        while (i < n && run[i].pos + run[i].n <= end * r->points)
             i++;
-        if (i == n || run[i].pos >= (end + 1u) * WM_CHUNK_BITS)
+        if (i == n || run[i].pos >= (end + 1u) * r->points)
             break;
         struct blkcache_entry *e = reader_cached(r, end);
         blkcache_release(e);
         if (e != NULL)
             break;
     }
-    const uint64_t first = chk * WM_CHUNK_LINES, last = end * WM_CHUNK_LINES < wm->lpl ? end * WM_CHUNK_LINES : wm->lpl;
+    const uint64_t first = chk * WM_CHUNK_LINES, last = end * WM_CHUNK_LINES < r->lines ? end * WM_CHUNK_LINES : r->lines;
     const size_t bytes = (size_t)(last - first) * WM_LINE_BYTES;
     const uint64_t off = wm->lvl_off[r->level] + first * WM_LINE_BYTES;
     if (wm_charge_payload(c, bytes) != 0)
@@ -4432,12 +3438,29 @@ static int reader_read(struct chunk_reader *r, uint64_t chk, const struct wm_run
     c->last_level = (int)r->level;
     r->start = r->next = chk;
     r->end = end;
-    r->ones = chunk_prefix1(wm, r->level, chk);
+    r->ones = r->level < wm->params.wm_bits ? chunk_prefix1(wm, r->level, chk) : 0u;
+    return 0;
+}
+
+/* Checks a chunk as it was read, and puts its lines, or the seconds as they are, to dst. */
+static SMALL int reader_check(struct chunk_reader *r, uint64_t chk, const unsigned char *raw, struct wm_line *dst)
+{
+    struct wm_cursor *c = r->c;
+    const struct wm_index *wm = c->wm;
+    if (r->level < wm->params.wm_bits)
+        return wm_verify_chunk_into(c, r->level, chk, raw, dst, &r->ones);
+    tilefile_explain_inc_bytes_crc(WM_CHUNK_BYTES);
+    if (!MADE_UP(c, raw) && wm_seconds_crc(crc32_chunked(0u, raw, SECONDS_BYTES), wm->seconds_crc, chk) != load_le32(raw + SECONDS_BYTES)) {
+        remote_wrong(wm->fd, wm->lvl_off[r->level] + chk * WM_CHUNK_BYTES, WM_CHUNK_BYTES);
+        wm_set_err_at(c, WM_E_CORRUPT, 0, "CRC-32 mismatch in the points' seconds", chk, 1);
+        return -1;
+    }
+    memcpy(dst, raw, WM_CHUNK_BYTES);
     return 0;
 }
 
 /* The lines of chunk `chk`, which comes after the one asked before and which run[i] needs; NULL after an error. */
-static const struct wm_line *reader_chunk(struct chunk_reader *r, uint64_t chk, const struct wm_run *run, size_t i, size_t n)
+static SMALL const struct wm_line *reader_chunk(struct chunk_reader *r, uint64_t chk, const struct wm_run *run, size_t i, size_t n)
 {
     struct wm_cursor *c = r->c;
     blkcache_release(r->held);
@@ -4454,16 +3477,16 @@ static const struct wm_line *reader_chunk(struct chunk_reader *r, uint64_t chk, 
     const unsigned char *raw = c->io + (size_t)(chk - r->start) * WM_CHUNK_LINES * WM_LINE_BYTES;
     r->next++;
     if (r->cache == NULL)
-        return wm_verify_chunk_into(c, r->level, chk, raw, r->own, &r->ones) == 0 ? r->own : NULL;
+        return reader_check(r, chk, raw, r->own) == 0 ? r->own : NULL;
 
-    const uint64_t first = chk * WM_CHUNK_LINES, rest = c->wm->lpl - first;
+    const uint64_t first = chk * WM_CHUNK_LINES, rest = r->lines - first;
     const size_t bytes = (size_t)(rest < WM_CHUNK_LINES ? rest : WM_CHUNK_LINES) * WM_LINE_BYTES;
     r->held = blkcache_alloc(bytes);
     if (r->held == NULL) {
         wm_set_err(c, WM_E_NOMEM, ENOMEM);
         return NULL;
     }
-    if (wm_verify_chunk_into(c, r->level, chk, raw, blkcache_data_mut(r->held), &r->ones) != 0)
+    if (reader_check(r, chk, raw, blkcache_data_mut(r->held)) != 0)
         return NULL;
     if (!MADE_UP(c, raw) && reader_may_cache(r)) {
         int admitted = 0;
@@ -4480,9 +3503,250 @@ static const struct wm_line *reader_chunk(struct chunk_reader *r, uint64_t chk, 
     return blkcache_data(r->held);
 }
 
+/* ---- The points' seconds within their buckets ---- */
+
+uint32_t wm_seconds_crc(uint32_t payload, uint32_t section, uint64_t chunk)
+{
+    unsigned char of[8];
+    store_le32(of, section);
+    store_le32(of + 4, (uint32_t)chunk);
+    return crc32_chunked(payload, of, sizeof of);
+}
+
+/* What to do with the seconds of the points in some runs of the index's last level. Of those from `first` to `last`: count them, at each[second] or at
+ * counts[the run's prefix] and in *sum. Or, with `out`: put each to its point's place, which who[] has as in wm_extract_times(). Or, with `hits`: count
+ * it for the first question of node[the run's prefix] that is about a later second. */
+struct seconds {
+    uint32_t first, last;
+    uint64_t *each, *counts, *sum, *hits;
+    const struct order_node *node;
+    const struct wm_order *ask;
+    const uint32_t *who;
+    size_t points, turn;
+    uint16_t *out;
+};
+
+ALWAYS_INLINE uint32_t second_at(const unsigned char *chunk, uint32_t bits, uint64_t i)
+{
+    const uint64_t at = i * bits; /* a chunk ends with 4 bytes that aren't seconds: so there are always 4 to be read */
+    return load_le32(chunk + at / 8u) >> (at % 8u) & ((UINT32_C(1) << bits) - 1u);
+}
+
+static int read_seconds(struct wm_cursor *c, const struct wm_run *run, size_t n, const struct seconds *q)
+{
+    const struct wm_index *wm = c->wm;
+    const uint32_t bits = wm->seconds_bits;
+    if (bits == 0u) {
+        wm_set_err(c, WM_E_ARG, 0);
+        return -1;
+    }
+    struct chunk_reader r;
+    reader_open(&r, c, wm->params.wm_bits);
+    const unsigned char *chunk = NULL;
+    const uint32_t *from = q->who;
+    ptrdiff_t way = 1;
+    uint64_t chk = UINT64_MAX;
+    uint32_t most = 0u;
+    for (size_t i = 0u; i < n; i++) {
+        if (q->out != NULL && i == q->turn) {
+            from = q->who + q->points - 1u;
+            way = -1;
+        }
+        uint64_t hits = 0u;
+        for (uint64_t p = run[i].pos, end = p + run[i].n; p < end;) {
+            if (p / r.points != chk) {
+                chk = p / r.points;
+                chunk = (const unsigned char *)reader_chunk(&r, chk, run, i, n);
+                if (chunk == NULL) {
+                    reader_close(&r);
+                    return -1;
+                }
+            }
+            uint64_t at = p - chk * r.points;
+            const uint64_t stop = end - p < r.points - at ? at + (end - p) : r.points;
+            p += stop - at;
+            for (; at < stop; at++) {
+                const uint32_t v = second_at(chunk, bits, at);
+                most = v > most ? v : most;
+                if (q->out != NULL) {
+                    q->out[*from] = (uint16_t)v;
+                    from += way;
+                } else if (q->each != NULL) {
+                    q->each[v < wm->params.t_step ? v : 0u]++;
+#ifndef GPSTILES_WASM
+                } else if (q->hits != NULL) {
+                    uint32_t lo = q->node[run[i].prefix].lo, hi = q->node[run[i].prefix].hi;
+                    const uint32_t none = hi;
+                    while (lo < hi) {
+                        const uint32_t mid = lo + (hi - lo) / 2u;
+                        if (q->ask[mid].second > v)
+                            hi = mid;
+                        else
+                            lo = mid + 1u;
+                    }
+                    if (lo < none)
+                        q->hits[lo]++;
+#endif
+                } else {
+                    hits += (uint64_t)(v - q->first <= q->last - q->first);
+                }
+            }
+        }
+        if (q->counts != NULL)
+            q->counts[run[i].prefix] += hits;
+        if (q->sum != NULL)
+            *q->sum += hits;
+    }
+    reader_close(&r);
+    if (most >= wm->params.t_step) {
+        wm_set_err(c, WM_E_CORRUPT, 0);
+        return -1;
+    }
+    return 0;
+}
+
+#ifdef GPSTILES_WASM
+/* The chunks of seconds that the points between the n positions in c->u.a will need: these are the ends of intervals in the last level. */
+static void look_for_seconds(struct wm_cursor *c, size_t n)
+{
+    const struct wm_index *wm = c->wm;
+    const uint64_t each = seconds_per_chunk(wm->seconds_bits), last = wm->seconds_lines / WM_CHUNK_LINES - 1u;
+    const uint64_t *const u_pos = c->u.a;
+    uint64_t next = 0u;
+    for (size_t i = 0u; i < n; i++) {
+        const uint64_t chk = u_pos[i] / each < last ? u_pos[i] / each : last;
+        for (next = i > 0u && chk - next < 8u ? next : chk; next <= chk; next++)
+            (void)remote_have(wm->remote, wm->fd, wm->lvl_off[wm->params.wm_bits] + next * WM_CHUNK_BYTES, WM_CHUNK_BYTES, 0);
+    }
+}
+#endif
+
+/* Reads the seconds of the points in iv[0..n), which lie in the index's last level; `whose` has their runs' prefixes. */
+static SMALL int read_runs(struct wm_cursor *c, const struct wm_interval *iv, const uint32_t *whose, size_t n, struct wm_run *run, const struct seconds *q)
+{
+    size_t runs = 0u;
+    uint64_t points = 0u;
+    for (size_t i = 0u; i < n; i++) {
+        for (uint64_t a = iv[i].a; a < iv[i].b; a += run[runs++].n)
+            run[runs] = (struct wm_run){a, iv[i].b - a < LONGEST_RUN ? (uint32_t)(iv[i].b - a) : LONGEST_RUN, whose[i]};
+        points += iv[i].b - iv[i].a;
+    }
+    return points == 0u ? 0 : wm_charge_positions(c, points) != 0 ? -1 : read_seconds(c, run, runs, q);
+}
+
+#ifndef GPSTILES_WASM
+/* hits[i] = the points in iv[0..n) that are earlier than the second of ask[i], but not than that of a question before it about the same bucket. */
+static int count_moments(struct wm_cursor *c, const struct wm_interval *iv, const uint32_t *node_of, size_t n, struct wm_run *run,
+                         const struct order_node *node, const struct wm_order *ask, uint64_t *hits)
+{
+    const struct seconds q = {.node = node, .ask = ask, .hits = hits};
+    return read_runs(c, iv, node_of, n, run, &q);
+}
+#endif
+
+/* How many points of the k intervals (iv, or the pieces between pts[0..k]) a bucket has at its seconds q->first..q->last. In the index's last level the
+ * points of a bucket lie next to each other, in the order of their places: so the intervals are followed down to there. */
+static SMALL int count_part(struct wm_cursor *c, const struct wm_interval *iv, const uint64_t *pts, size_t k, uint32_t bucket, const struct seconds *q)
+{
+    const struct wm_index *wm = c->wm;
+    const unsigned bits = wm->params.wm_bits;
+    struct pieces p;
+    size_t n = 0u;
+    uint64_t no_count = 0u; /* nothing is counted on the way */
+    if (wm->seconds_bits == 0u) { /* refused also if there is no point whose second would be needed */
+        wm_set_err(c, WM_E_ARG, 0);
+        return -1;
+    }
+    if (load_pieces(c, iv, pts, k, q->counts == NULL, &p) != 0 || ensure(c, &c->iv, k + (size_t)(wm->n / LONGEST_RUN), sizeof(struct wm_interval)) != 0)
+        return -1;
+    for (unsigned d = 0u; d < bits && p.n > 0u; d++) {
+        if (level_rank1_sorted(c, d, p.at, p.n + 1u, c->u.b) != 0)
+            return -1;
+        step_down(&p, c->u.b, &p, 1, wm->zeros[d], bucket >> (bits - 1u - d) & 1u, 0u, q->counts != NULL ? q->counts : &no_count);
+    }
+    struct wm_interval *const found = c->iv.b;
+    for (size_t i = 0u; i < p.n; i++) {
+        if (p.who[i] != NOBODY) {
+            found[n] = (struct wm_interval){p.at[i], p.at[i + 1u]};
+            p.who[n++] = p.who[i];
+        }
+    }
+#ifdef GPSTILES_WASM
+    if (remote_missing != 0u && !remote_enough && iv != NULL)
+        look_for_seconds(c, look_ahead(c, iv, k, bucket, (int)bits - 1));
+#endif
+    return read_runs(c, found, p.who, n, c->iv.a, q);
+}
+
+/* The buckets that count as a whole: lo..hi, or lo > hi. */
+static SMALL struct wm_time_filter whole_buckets(const struct wm_time_filter *in)
+{
+    const uint32_t lo = in->lo + (in->from != 0u), cut = in->end != 0u; /* hi may be UINT32_MAX */
+    return in->hi >= cut && lo <= in->hi - cut ? (struct wm_time_filter){.lo = lo, .hi = in->hi - cut} : (struct wm_time_filter){.lo = 1u, .hi = 0u};
+}
+
+/* Adds the points of the window's first and last bucket, if only a part of it counts. */
+static SMALL int add_parts(struct wm_cursor *c, const struct wm_interval *iv, const uint64_t *pts, size_t k, const struct wm_time_filter *in, uint64_t *counts, uint64_t *sum)
+{
+    const int one = in->lo == in->hi;
+    const struct seconds first = {.first = in->from, .last = one ? in->end - 1u : UINT32_MAX, .counts = counts, .sum = sum};
+    const struct seconds last = {.last = in->end - 1u, .counts = counts, .sum = sum};
+    if ((in->from != 0u || (one && in->end != 0u)) && count_part(c, iv, pts, k, in->lo, &first) != 0)
+        return -1;
+    return in->end != 0u && !one ? count_part(c, iv, pts, k, in->hi, &last) : 0;
+}
+
+SMALL int wm_window_count_many(struct wm_cursor *c, const struct wm_interval *iv, size_t k, const struct wm_time_filter *in, uint64_t *counts)
+{
+    const struct wm_time_filter whole = whole_buckets(in);
+    return wm_range_count_many(c, iv, k, whole.lo, whole.hi, counts) != 0 ? -1 : add_parts(c, iv, NULL, k, in, counts, NULL);
+}
+
+SMALL int wm_window_count(struct wm_cursor *c, uint64_t a, uint64_t b, const struct wm_time_filter *in, uint64_t *out)
+{
+    const struct wm_interval iv = {a, b};
+    return wm_window_count_many(c, &iv, 1u, in, out);
+}
+
+SMALL int wm_window_count_total(struct wm_cursor *c, const struct wm_interval *iv, size_t k, const struct wm_time_filter *in, uint64_t *total_out)
+{
+    const struct wm_time_filter whole = whole_buckets(in);
+    return wm_range_count_total(c, iv, k, whole.lo, whole.hi, total_out) != 0 ? -1 : add_parts(c, iv, NULL, k, in, NULL, total_out);
+}
+
+SMALL int wm_window_count_partition(struct wm_cursor *c, const uint64_t *pts, size_t k, const struct wm_time_filter *in, uint64_t *counts, uint64_t *sum_out)
+{
+    const struct wm_time_filter whole = whole_buckets(in);
+    return wm_range_count_partition(c, pts, k, whole.lo, whole.hi, counts, sum_out) != 0 ? -1 : add_parts(c, NULL, pts, k, in, counts, sum_out);
+}
+
+int wm_seconds_count(struct wm_cursor *c, const struct wm_interval *iv, size_t k, uint32_t bucket, uint64_t *counts)
+{
+    const struct seconds q = {.last = UINT32_MAX, .each = counts};
+    c->err = WM_OK;
+    c->sys_errno = 0;
+    return count_part(c, iv, NULL, k, bucket, &q);
+}
+
+SMALL struct wm_run *wm_runs(struct wm_cursor *c, size_t n)
+{
+    return ensure(c, &c->iv, n, sizeof(struct wm_run)) == 0 ? c->iv.a : NULL;
+}
+
+SMALL int wm_runs_count(struct wm_cursor *c, size_t n, uint32_t first, uint32_t last, uint64_t *counts, uint64_t *sum)
+{
+    const struct seconds q = {.first = first, .last = last, .counts = counts, .sum = sum};
+    c->err = WM_OK;
+    c->sys_errno = 0;
+    return read_seconds(c, c->iv.a, n, &q);
+}
+
+/* ---- And the buckets and seconds of many points ---- */
+
 struct wm_extract {
     uint32_t lo, hi;
-    int exact;
+    uint32_t from, to; /* of a point in one of these buckets nothing more need be known */
+    int keep;          /* points stay in their run at the last level, too */
     uint16_t *out;
 };
 
@@ -4494,10 +3758,12 @@ static int extract_child(const struct wm_extract *x, uint32_t prefix, unsigned l
     const uint32_t first = prefix << left, last = first + ((UINT32_C(1) << left) - 1u);
     if (n == 0u || last < x->lo || first > x->hi)
         return 0;
-    if (left == 0u || (!x->exact && first >= x->lo && last <= x->hi)) {
+    const int enough = first >= x->from && last <= x->to;
+    if (left == 0u || enough) {
         for (uint32_t i = 0u; i < n; i++)
             x->out[who[i]] = (uint16_t)first;
-        return 0;
+        if (enough || !x->keep)
+            return 0;
     }
     run += way * (ptrdiff_t)*runs;
     if (*runs > 0u && run[-way].prefix == prefix && run[-way].pos + run[-way].n == pos) {
@@ -4528,11 +3794,13 @@ static int ensure_extract_room(struct wm_cursor *c, size_t points, size_t runs)
 
 /* Goes down the index once, with all points. In every level the points of a node are next to each other: a run. So it takes
  * one rank for each run, and for each point only its bit, which sorts it into the node's left or right child. */
-int wm_extract_many(struct wm_cursor *c, const struct wm_interval *iv, size_t k, uint32_t lo, uint32_t hi, int exact,
-                    uint16_t *out)
+int wm_extract_times(struct wm_cursor *c, const struct wm_interval *iv, size_t k, const struct wm_time_filter *in, int exact,
+                     uint16_t *out, uint16_t *seconds)
 {
     if (c == NULL)
         return -1;
+    const uint32_t lo = in->lo;
+    uint32_t hi = in->hi;
     c->err = WM_OK;
     c->sys_errno = 0;
     const struct wm_index *wm = c->wm;
@@ -4543,24 +3811,28 @@ int wm_extract_many(struct wm_cursor *c, const struct wm_interval *iv, size_t k,
         points += iv[i].b - iv[i].a;
         bad = iv[i].a > iv[i].b || iv[i].b > wm->n || (i > 0u && iv[i].a < iv[i - 1u].b) || points > WM_EXTRACT_MOST;
     }
-    if (bad || (points > 0u && out == NULL)) {
+    const int keep = seconds != NULL && wm->seconds_bits != 0u;
+    if (bad || (points > 0u && out == NULL) || (!keep && (in->from != 0u || in->end != 0u))) {
         wm_set_err(c, WM_E_ARG, 0);
         return -1;
     }
     if (points == 0u)
         return 0;
+    if (seconds != NULL)
+        memset(seconds, 0, (size_t)points * sizeof *seconds);
     if (wm_charge_positions(c, points * bits) != 0)
         return -1;
     tilefile_explain_inc_wm_extracts(1u);
 
     /* A level has at most twice as many runs as the one above it, and never more than points. */
-    const size_t m = (size_t)points, most = k <= m >> (bits - 1u) ? k << (bits - 1u) : m;
+    const size_t m = (size_t)points, most = k <= m >> bits ? k << bits : m;
     if (ensure_extract_room(c, m, most) != 0)
         return -1;
     struct wm_run *run = c->room, *next = run + most;
     uint32_t *who = (uint32_t *)(void *)(next + most), *then = who + m;
     hi = open_end(c, hi); /* or the group with the last bucket and unused ones after it doesn't lie inside */
-    const struct wm_extract x = {.lo = lo, .hi = hi, .exact = exact, .out = out};
+    const struct wm_time_filter whole = exact ? (struct wm_time_filter){.lo = 1u} : whole_buckets(in);
+    const struct wm_extract x = {.lo = lo, .hi = hi, .from = whole.lo, .to = exact ? 0u : open_end(c, whole.hi), .keep = keep, .out = out};
     const uint16_t outside = lo > 0u || hi >= wm->params.max_bucket ? 0u : (uint16_t)(hi + 1u);
     size_t n = 0u;
     for (size_t i = 0u; i < k; i++) {
@@ -4673,6 +3945,10 @@ level_done:
         }
     }
     tilefile_explain_inc_ranks(ranks);
+    if (rc == 0 && keep && n > 0u) {
+        const struct seconds q = {.who = who, .points = m, .turn = turn, .out = seconds};
+        rc = read_seconds(c, run, n, &q);
+    }
     for (size_t i = 0u; rc == 0 && i < m; i++) {
         if (out[i] > wm->params.max_bucket) {
             if (remote_noted() != noted) {
@@ -4684,6 +3960,33 @@ level_done:
         }
     }
     return rc;
+}
+
+int wm_extract_many(struct wm_cursor *c, const struct wm_interval *iv, size_t k, uint32_t lo, uint32_t hi, int exact, uint16_t *out)
+{
+    const struct wm_time_filter in = {.lo = lo, .hi = hi};
+    return wm_extract_times(c, iv, k, &in, exact, out, NULL);
+}
+
+SMALL int wm_times(struct wm_cursor *c, uint64_t a, uint64_t b, const struct wm_time_filter *in, int exact, int64_t *out)
+{
+    const struct wm_params *p = &c->wm->params;
+    const struct wm_interval iv = {a, b};
+    if (c->times == NULL)
+        c->times = sys_malloc(2u * WM_EXTRACT_MAX * sizeof *c->times);
+    if (c->times == NULL || a > b || b - a > WM_EXTRACT_MAX) {
+        wm_set_err(c, c->times == NULL ? WM_E_NOMEM : WM_E_ARG, 0);
+        return -1;
+    }
+    uint16_t *bucket = c->times, *second = bucket + WM_EXTRACT_MAX;
+    const int seconds = p->seconds && (exact || in->from != 0u || in->end != 0u);
+    if (wm_extract_times(c, &iv, 1u, in, exact, bucket, seconds ? second : NULL) != 0)
+        return -1;
+    for (size_t i = 0u; i < b - a; i++) {
+        const uint32_t past = seconds ? second[i] : 0u;
+        out[i] = wm_inside(in, bucket[i], past) ? (int64_t)((uint64_t)p->t_epoch + (uint64_t)bucket[i] * p->t_step + past) : WM_NEVER;
+    }
+    return 0;
 }
 
 int wm_extract(struct wm_cursor *c, uint64_t a, uint64_t b, uint16_t *out)

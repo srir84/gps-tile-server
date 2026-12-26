@@ -106,7 +106,8 @@ static FILE *seed_open_tmp(void *ctx)
 }
 
 /* slot_bucket > 0: a slot file whose first point is in that bucket of its slot. */
-/* `timed`: 2 for the points also in the order of their times. */
+/* `timed`: 1, or 2 for the points also in the order of their times; + SECONDS: with the seconds within their steps. */
+enum { SECONDS = 4 };
 static int write_gpt2_seed_slot(const char *path, size_t n, int timed, uint64_t pyr_thresh, uint32_t step, uint32_t slot_bucket)
 {
     FILE *in = tmpfile();
@@ -139,7 +140,7 @@ static int write_gpt2_seed_slot(const char *path, size_t n, int timed, uint64_t 
         uint64_t code = geo_code(x, y);
         uint8_t rec[16];
         put64(rec, code);
-        put64(rec + 8, (uint64_t)(INT64_C(1700000000) + (int64_t)((i % 250u) * (size_t)step)));
+        put64(rec + 8, (uint64_t)(INT64_C(1700000000) + (int64_t)((i % 250u) * (size_t)step) + (timed >= SECONDS ? (int64_t)(i * 7u % step) : 0)));
         if (fwrite(rec, 1, timed ? 16u : 8u, in) != (timed ? 16u : 8u))
             goto fail;
     }
@@ -153,7 +154,8 @@ static int write_gpt2_seed_slot(const char *path, size_t n, int timed, uint64_t 
     struct build_finish_opts opts = {.format = BUILD_FORMAT_V2,
                                      .pyr_thresh = pyr_thresh,
                                      .time_step = step,
-                                     .by_time = timed == 2,
+                                     .by_time = timed % SECONDS == 2,
+                                     .seconds = timed >= SECONDS,
                                      .min_time_step_out = NULL,
                                      .has_grid = slot_bucket > 0u,
                                      .grid_anchor = INT64_C(1700000000) - (int64_t)slot_bucket * step,
@@ -172,6 +174,10 @@ static int write_gpt2_seed_slot(const char *path, size_t n, int timed, uint64_t 
         goto fail;
     memset(buf, 0, 16u);
     buf[1] = 2u;
+    if (timed >= SECONDS) { /* a window from the middle of a step to the middle of another, and two points for its box */
+        static const uint8_t window[12] = {17u, 0u, 0u, 0u, 5u, 0u, 3u, 0u, 30u, 0u, 100u, 50u};
+        memcpy(buf + 4u, window, sizeof window);
+    }
     if (fread(buf + 16u, 1, (size_t)sz, out) != (size_t)sz) {
         free(buf);
         goto fail;
@@ -323,6 +329,17 @@ static int gen_seeds(const char *root)
         return 1;
     snprintf(p, sizeof p, "%s/gpt2/seed_by_time_slot.bin", root);
     if (write_gpt2_seed_slot(p, 40u, 2, 4096u, 60u, 1001u) != 0)
+        return 1;
+
+    /* Files that know their points' seconds: a small one, one with a pyramid and the points by time, a slot file */
+    snprintf(p, sizeof p, "%s/gpt2/seed_seconds_small.bin", root);
+    if (write_gpt2_seed(p, 200u, 1 + SECONDS, 4096u, 60u) != 0)
+        return 1;
+    snprintf(p, sizeof p, "%s/gpt2/seed_seconds_by_time.bin", root);
+    if (write_gpt2_seed(p, 4500u, 2 + SECONDS, 4096u, 45u) != 0)
+        return 1;
+    snprintf(p, sizeof p, "%s/gpt2/seed_seconds_slot.bin", root);
+    if (write_gpt2_seed_slot(p, 40u, 1 + SECONDS, 4096u, 60u, 1001u) != 0)
         return 1;
 
     /* 3. wm seeds: 1-bit constant, 8-bit multi-line, 448-multiple sentinel, 16-bit */
@@ -489,7 +506,7 @@ int main(int argc, char **argv)
     }
     printf("fuzz-replay %zu sidecars passed (%" PRIu64 " answers the same as the files' own)", total, fuzz_sidecar_answers());
 #else
-    if (fuzz_gpt2_verified_hits() < 3u || fuzz_gpt2_by_time_hits() < 3u || fuzz_gpt2_said() < 100u || fuzz_wm_open_hits() < 3u || fuzz_http_ok_hits() < 3u ||
+    if (fuzz_gpt2_verified_hits() < 3u || fuzz_gpt2_by_time_hits() < 3u || fuzz_gpt2_seconds_hits() < 3u || fuzz_gpt2_said() < 100u || fuzz_wm_open_hits() < 3u || fuzz_http_ok_hits() < 3u ||
         fuzz_counts_ok_hits() < 3u || fuzz_manifest_ok_hits() < 3u || fuzz_zones_counted_hits() < 3u || fuzz_zones_answer_hits() < 3u) {
         fprintf(stderr,
                 "fuzz-replay: vacuous corpus (gpt2_verified=%" PRIu64 " wm_open=%" PRIu64 " http_ok=%" PRIu64

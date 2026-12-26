@@ -18,6 +18,7 @@ int fuzz_sidecar_one(const uint8_t *data, size_t size); /* in the browser reader
 
 uint64_t fuzz_gpt2_verified_hits(void);
 uint64_t fuzz_gpt2_by_time_hits(void); /* those with the points in the order of their times, too */
+uint64_t fuzz_gpt2_seconds_hits(void); /* those that know their points' seconds */
 uint64_t fuzz_gpt2_said(void); /* how often something was said about what is read next */
 uint64_t fuzz_wm_open_hits(void);
 uint64_t fuzz_http_ok_hits(void);

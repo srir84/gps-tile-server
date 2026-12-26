@@ -85,6 +85,26 @@ static int belongs(const struct host_file *side, int there, int here)
     return 1;
 }
 
+/* How many points lie in each bin of time is in the sidecar, too, and a reader can't see that it's wrong there (docs/FORMAT.md §7.6): the files here say what is right.
+ * If they give no histogram, the questions must show that there is none on the server either. */
+static int right_histograms(struct gpsw_ds *here, const unsigned char *hist)
+{
+    for (uint32_t bins = 64u; bins <= 256u; bins *= 2u) {
+        if (gpsw_histogram(here, "-180,-85.05112877980659,180,85.05112877980659", bins) != 0)
+            return 1;
+        const char *at = strstr((const char *)gpsw_out_ptr(), "\"counts\":[");
+        for (uint32_t i = 0u; i < bins; i++, hist += 8) {
+            char *end = NULL;
+            at = at != NULL ? strpbrk(at, i == 0u ? "[" : ",") : NULL;
+            if (at == NULL)
+                die("a histogram without %" PRIu32 " bins", bins);
+            if (strtoull(++at, &end, 10) != get64(hist))
+                return 0;
+        }
+    }
+    return 1;
+}
+
 static void close_all(struct data *d, unsigned char *const *copies)
 {
     if (d->there != NULL)
@@ -100,7 +120,8 @@ static void close_all(struct data *d, unsigned char *const *copies)
     file_count = 0;
 }
 
-/* The tables among the files, if there is one for each file with points. */
+/* The tables among the files, if there is one for each file with points. Nobody tells the reader how large a table on a server is, so it goes by what the table
+ * says. The one that is here has that size, with zeros for what is missing: then it must get the same answers, also if the other one was cut short. */
 static void take_tables(struct data *d, const uint32_t *tables, uint32_t n, unsigned char *const *copies, const uint64_t *sizes, const unsigned char *side)
 {
     struct zones *z = &d->zones[0];
@@ -109,9 +130,11 @@ static void take_tables(struct data *d, const uint32_t *tables, uint32_t n, unsi
         return;
     snprintf(z->name, sizeof z->name, "%.32s", zset != 0u ? (const char *)side + zset : "z"); /* the reader has checked where it lies */
     for (uint32_t i = 0u; i < n; i++) {
-        z->here[i] = add_bytes(copies[tables[i]], sizes[tables[i]], 0);
-        z->there[i] = add_bytes(copies[tables[i]], sizes[tables[i]], 1);
-        z->sizes[i] = sizes[tables[i]];
+        const uint64_t says = get64(copies[tables[i]] + 48), size = sizes[tables[i]];
+        z->here[i] = add_bytes(copies[tables[i]], size, 0);
+        z->there[i] = add_bytes(copies[tables[i]], size, 1);
+        z->sizes[i] = files[z->here[i]].size = says != 0u ? says : size;
+        files[z->here[i]].filled = says != 0u && says < size ? says : size;
     }
     d->sets = 1;
 }
@@ -190,6 +213,8 @@ int fuzz_sidecar_one(const uint8_t *data, size_t size)
         for (uint32_t i = 0u; honest && (plain || d.no_pages) && i < d.parts; i++)
             honest = gpsw_verify_handle(local[i], sizes[i]) == 0;
         /* else a file isn't valid itself: what it answers depends on which of its parts are looked at first */
+        if (honest && !plain && get64(side + 64 + 2 * 24 + 16) != 0u)
+            honest = right_histograms(d.here, side + get64(side + 64 + 2 * 24 + 8));
     }
     lying = !honest;
     take_tables(&d, tables, table_count, copies, all_sizes, plain ? NULL : side);

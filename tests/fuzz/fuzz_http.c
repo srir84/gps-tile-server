@@ -233,7 +233,7 @@ int fuzz_http_one(const uint8_t *data, size_t size)
         if (dec1.status == SERVER_HEAD_OK || dec2.status == SERVER_HEAD_OK) {
             if (!decisions_match(&dec1, &dec2))
                 fuzz_abort();
-            /* Mirror reactor pipelined keep-alive compaction (src/server.c:3103): feed suffix into 2nd decide! */
+            /* What comes behind a request in the same bytes is the next one, as for src/server.c's reactor: it moves to the front and is judged anew. */
             if (dec1.status == SERVER_HEAD_OK && dec1.head_len < st1.used) {
                 size_t rem1 = st1.used - dec1.head_len;
                 memmove(one, one + dec1.head_len, rem1);

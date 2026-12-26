@@ -215,6 +215,7 @@ def _stream_import_and_build(
     mem: str = "1G",
     tmp: str | os.PathLike[str] | None = None,
     time_step: int | None = None,
+    seconds: bool = False,
     strict: bool = False,
     overwrite: bool = False,
     fmt: str = "v2",
@@ -225,6 +226,8 @@ def _stream_import_and_build(
         raise ValueError(f"format must be 'v1' or 'v2' (got {fmt!r})")
     if has_time and fmt != "v2":
         raise ValueError("timed datasets require format='v2'")
+    if seconds and not has_time:
+        raise ValueError("seconds=True needs the points' times")
 
     out_path, owned_tmpdir = _check_out_path(out, fmt=fmt, overwrite=overwrite)
     pts_dir_obj = tempfile.TemporaryDirectory(prefix="gpstiles-pts-", dir=str(tmp) if tmp is not None else None)
@@ -366,6 +369,8 @@ def _stream_import_and_build(
             build_args.extend(["--tmp", str(tmp)])
         if time_step is not None:
             build_args.extend(["--time-step", str(int(time_step))])
+        if seconds:
+            build_args.append("--seconds")
         if owned_tmpdir is not None:
             build_args.extend(["-o", str(out_path), str(pts_path)])
             run_cli(build_args)
@@ -611,6 +616,7 @@ def from_numpy(
     mem: str = "1G",
     tmp: str | os.PathLike[str] | None = None,
     time_step: int | None = None,
+    seconds: bool = False,
     strict: bool = False,
     overwrite: bool = False,
     fmt: str = "v2",
@@ -628,6 +634,7 @@ def from_numpy(
         mem=mem,
         tmp=tmp,
         time_step=time_step,
+        seconds=seconds,
         strict=strict,
         overwrite=overwrite,
         fmt=fmt,
@@ -645,6 +652,7 @@ def from_arrow(
     mem: str = "1G",
     tmp: str | os.PathLike[str] | None = None,
     time_step: int | None = None,
+    seconds: bool = False,
     strict: bool = False,
     overwrite: bool = False,
     fmt: str = "v2",
@@ -696,6 +704,7 @@ def from_arrow(
         mem=mem,
         tmp=tmp,
         time_step=time_step,
+        seconds=seconds,
         strict=strict,
         overwrite=overwrite,
         fmt=fmt,
@@ -714,6 +723,7 @@ def from_parquet(
     mem: str = "1G",
     tmp: str | os.PathLike[str] | None = None,
     time_step: int | None = None,
+    seconds: bool = False,
     strict: bool = False,
     overwrite: bool = False,
     fmt: str = "v2",
@@ -798,6 +808,7 @@ def from_parquet(
         mem=mem,
         tmp=tmp,
         time_step=time_step,
+        seconds=seconds,
         strict=strict,
         overwrite=overwrite,
         fmt=fmt,
@@ -816,6 +827,7 @@ def from_duckdb(
     mem: str = "1G",
     tmp: str | os.PathLike[str] | None = None,
     time_step: int | None = None,
+    seconds: bool = False,
     strict: bool = False,
     overwrite: bool = False,
     fmt: str = "v2",
@@ -842,6 +854,7 @@ def from_duckdb(
                 mem=mem,
                 tmp=tmp,
                 time_step=time_step,
+                seconds=seconds,
                 strict=strict,
                 overwrite=overwrite,
                 fmt=fmt,
@@ -861,6 +874,7 @@ def from_duckdb(
             mem=mem,
             tmp=tmp,
             time_step=time_step,
+            seconds=seconds,
             strict=strict,
             overwrite=overwrite,
             fmt=fmt,
@@ -886,6 +900,7 @@ def build(
     mem: str = "1G",
     tmp: str | os.PathLike[str] | None = None,
     time_step: int | None = None,
+    seconds: bool = False,
     fmt: str = "v2",
     overwrite: bool = False,
 ) -> Dataset:
@@ -903,6 +918,8 @@ def build(
         args.extend(["--tmp", str(tmp)])
     if time_step is not None:
         args.extend(["--time-step", str(int(time_step))])
+    if seconds:
+        args.append("--seconds")
     try:
         if owned_tmpdir is not None:
             run_cli([*args, "-o", str(out_path), *inputs])

@@ -1703,6 +1703,8 @@ int main(int argc, char **argv)
     Data plain = read_data("plain", 0, 0), empty = read_data("empty", 0, 0);
     Data rounded = read_data("rounded", 60, 0), series = read_data(NULL, 1, 8);
     round_times(rounded, -119);
+    Data exact = read_data("rounded", 1, 0); /* the same points, whose seconds the file knows: as if it had steps of a second */
+    exact.bytes = file_size("exact.gpt2");
     Data seven = read_data(NULL, 1, 7), first = read_data(NULL, 1, 1);
     Data rolled = seven; /* the rollup of those seven stays when the eighth comes */
     rolled.bytes += file_size("rollup.gpt2");
@@ -1712,6 +1714,7 @@ int main(int argc, char **argv)
     fixture("plain.gpt2", plain, true);
     fixture("empty.gpt2", empty, true);
     fixture("rounded.gpt2", rounded, true);
+    fixture("exact.gpt2", exact, true);
     unanchored_time();
     fixture("first.gpsm", first, false);
     fixture("seven.gpsm", seven, false);
@@ -1723,6 +1726,7 @@ int main(int argc, char **argv)
     snapshots("rolled.gpsm", rolled, "series.gpsm", series, true);
     rollup_generation(seven, rolled);
     corruption("tiny.gpt2", tiny, 151);
+    corruption("exact.gpt2", exact, 151);
     corruption("world.gpt2", world, 29);
     corruption("series.gpsm", series, 51);
     capacities(tiny);
@@ -1743,6 +1747,7 @@ int main(int argc, char **argv)
     free(first.p);
     free(seven.p);
     free(series.p);
+    free(exact.p);
     free(rounded.p);
     free(empty.p);
     free(plain.p);

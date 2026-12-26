@@ -3,7 +3,8 @@
  * blobs -> dir -> pidx -> WM chunks/tables -> header LAST) plus a verify-vs-query brute-force
  * cross-oracle (DESIGN §12.9, TESTING §9).
  * catches: .gpt2 parser crashes/UB/OOB, verify-vs-open divergence, transposed tile pixels, shifted
- * histogram bins, wrong partial-time counts, or corrupt superblocks/WM chunks escaping full scans. */
+ * histogram bins, wrong counts of a window that begins and ends within time steps, a point with another time than its own, or corrupt
+ * superblocks, WM chunks or seconds escaping full scans. */
 #define _POSIX_C_SOURCE 200809L
 
 #include "fuzz_targets.h"
@@ -31,7 +32,7 @@
 static uint64_t g_tile_counts[GPT2_TILE_PIXELS];
 static uint64_t g_tile_counts_t[GPT2_TILE_PIXELS];
 
-static uint64_t g_gpt2_verified_hits, g_gpt2_by_time_hits;
+static uint64_t g_gpt2_verified_hits, g_gpt2_by_time_hits, g_gpt2_seconds_hits;
 
 uint64_t fuzz_gpt2_verified_hits(void)
 {
@@ -41,6 +42,11 @@ uint64_t fuzz_gpt2_verified_hits(void)
 uint64_t fuzz_gpt2_by_time_hits(void)
 {
     return g_gpt2_by_time_hits;
+}
+
+uint64_t fuzz_gpt2_seconds_hits(void)
+{
+    return g_gpt2_seconds_hits;
 }
 
 static void fuzz_abort(void)
@@ -121,8 +127,17 @@ static int range_ok(size_t size, uint64_t off, uint64_t len)
     return off <= (uint64_t)size && len <= (uint64_t)size - off;
 }
 
+/* The record of a section in the file's header; NULL: it has none of this name. */
+static uint8_t *section_record(uint8_t *buf, const char *name)
+{
+    for (size_t at = 408u; at < 504u && (le32(buf + 20) & GPT2_FLAG_SECTIONS) != 0u; at += 24u)
+        if (memcmp(buf + at, name, 4u) == 0)
+            return buf + at;
+    return NULL;
+}
+
 /* Bottom-up bounds-checked CRC repair for a .gpt2 payload (superblocks -> pyramid blobs -> dir ->
- * pidx -> WM chunks/tables -> header LAST). Returns 1 if header looked like GPSTILE2. */
+ * pidx -> WM chunks/tables -> sections -> header LAST). Returns 1 if header looked like GPSTILE2. */
 static int repair_gpt2_crcs(uint8_t *buf, size_t size, int fix_wm_struct, int skip_section)
 {
     if (size < GPT2_HEADER_SIZE || memcmp(buf, GPT2_MAGIC, 8) != 0)
@@ -243,9 +258,29 @@ static int repair_gpt2_crcs(uint8_t *buf, size_t size, int fix_wm_struct, int sk
         }
     }
 
-    /* 4. The points by time: each block's CRC, then that of the tables. The first record must be theirs. */
-    if ((flags & GPT2_FLAG_SECTIONS) != 0u && memcmp(buf + 408, GPT2_TIME_ORDER, 4u) == 0 && skip_section != 7) {
-        const uint64_t off = le64(buf + 416), len = le64(buf + 424), wm_off = le64(buf + 344);
+    /* 4. The points' seconds: the CRC-32s of all chunks' numbers make the section's, and that one goes into each chunk's own. */
+    uint8_t *rec = section_record(buf, GPT2_SECONDS);
+    if (rec != NULL && skip_section != 8) {
+        enum { CHUNK = WM_CHUNK_LINES * WM_LINE_BYTES };
+        const uint64_t off = le64(rec + 8), chunks = le64(rec + 16) / CHUNK;
+        for (int all_known = 0; all_known < 2 && range_ok(size, off, chunks * CHUNK); all_known++) {
+            uint32_t all = 0u;
+            for (uint64_t j = 0u; j < chunks; j++) {
+                uint8_t *chunk = buf + off + j * CHUNK, one[4];
+                const uint32_t numbers = (uint32_t)crc32(0u, chunk, CHUNK - 4u);
+                put32(one, numbers);
+                all = (uint32_t)crc32(all, one, sizeof one);
+                if (all_known)
+                    put32(chunk + CHUNK - 4u, wm_seconds_crc(numbers, le32(rec + 4), j));
+            }
+            put32(rec + 4, all);
+        }
+    }
+
+    /* 5. The points by time: each block's CRC, then that of the tables. */
+    rec = section_record(buf, GPT2_TIME_ORDER);
+    if (rec != NULL && skip_section != 7) {
+        const uint64_t off = le64(rec + 8), len = le64(rec + 16), wm_off = le64(buf + 344);
         const uint64_t buckets = range_ok(size, wm_off, WM_HEADER_SIZE) ? (uint64_t)le32(buf + wm_off + 48u) + 1u : 0u;
         if (range_ok(size, off, len) && buckets > 0u && buckets <= len / 8u) {
             const uint64_t ends = off + len - buckets * 8u;
@@ -264,12 +299,12 @@ static int repair_gpt2_crcs(uint8_t *buf, size_t size, int fix_wm_struct, int sk
                     if (to > from && range_ok(size, from, to - from))
                         put32(buf + dir + (2u * blocks + 1u) * 8u + 4u * b, (uint32_t)crc32(0u, buf + from, (uInt)(to - from)));
                 }
-                put32(buf + 412, (uint32_t)crc32(0u, buf + dir, (uInt)(off + len - dir)));
+                put32(rec + 4, (uint32_t)crc32(0u, buf + dir, (uInt)(off + len - dir)));
             }
         }
     }
 
-    /* 5. Header CRC-32 LAST. */
+    /* 6. Header CRC-32 LAST. */
     if (skip_section != 6) {
         uint8_t hcopy[GPT2_HEADER_SIZE];
         memcpy(hcopy, buf, GPT2_HEADER_SIZE);
@@ -312,7 +347,7 @@ size_t LLVMFuzzerCustomMutator(uint8_t *Data, size_t Size, size_t MaxSize, unsig
             else
                 Data[pos] = 0xFFu;
         }
-        int skip = (roll >= 60u) ? (int)(1u + (prng_next(&rng) % 7u)) : 0;
+        int skip = (roll >= 60u) ? (int)(1u + (prng_next(&rng) % 8u)) : 0;
         int fix_wm = (prng_next(&rng) & 1u) != 0u;
         (void)repair_gpt2_crcs(Data + base, plen, fix_wm, skip);
         return Size;
@@ -346,6 +381,19 @@ static int collect_keys_cb(const uint64_t *keys, size_t n, void *vctx)
     memcpy(c->keys + c->len, keys, n * sizeof(uint64_t));
     c->len += n;
     return 0;
+}
+
+/* The times of all n points from t0 to t1, WM_NEVER for the others. Ends the run if they can't be read. */
+static void read_times(struct wm_cursor *c, const struct wm_params *p, uint64_t n, int64_t t0, int64_t t1, int exact, int64_t *out)
+{
+    struct wm_time_filter in;
+    if (wm_make_filter(p, t0, t1, &in) != 0)
+        fuzz_abort();
+    for (uint64_t i = 0u; in.empty && i < n; i++)
+        out[i] = WM_NEVER;
+    for (uint64_t pos = 0u; !in.empty && pos < n; pos += WM_EXTRACT_MAX)
+        if (wm_times(c, pos, n - pos < WM_EXTRACT_MAX ? n : pos + WM_EXTRACT_MAX, &in, exact, out + pos) != 0)
+            fuzz_abort();
 }
 
 static void run_verified_cross_oracle(const struct tilefile *tf, const struct verify_result *vr,
@@ -446,8 +494,10 @@ static void run_verified_cross_oracle(const struct tilefile *tf, const struct ve
         const struct wm_params *wp = wm != NULL ? wm_get_params(wm) : NULL;
         struct wm_cursor *wcur = wm != NULL ? wm_cursor_new(wm) : NULL;
         uint16_t *all_bkts = malloc((size_t)n * sizeof *all_bkts);
-        if (wp == NULL || wcur == NULL || all_bkts == NULL) {
+        int64_t *all_times = malloc(2u * (size_t)n * sizeof *all_times);
+        if (wp == NULL || wcur == NULL || all_bkts == NULL || all_times == NULL) {
             free(all_bkts);
+            free(all_times);
             wm_cursor_free(wcur);
             free(all_keys);
             gpt2_cursor_free(cur);
@@ -458,7 +508,19 @@ static void run_verified_cross_oracle(const struct tilefile *tf, const struct ve
             if (wm_extract(wcur, pos, stop, all_bkts + pos) != 0)
                 fuzz_abort();
         }
-        wm_cursor_free(wcur);
+        /* The times as the file knows them: to the second, or when their buckets begin. The first and the last are what it says. */
+        int64_t first_t = 0, last_t = 0, least_t = INT64_MAX, most_t = INT64_MIN, *const in_window = all_times + n;
+        read_times(wcur, wp, n, INT64_MIN, INT64_MAX, 1, all_times);
+        for (uint64_t i = 0u; i < n; i++) {
+            const int64_t past = all_times[i] - (wp->t_epoch + (int64_t)((uint64_t)all_bkts[i] * wp->t_step));
+            if (past < 0 || past >= (wp->seconds ? (int64_t)wp->t_step : 1))
+                fuzz_abort();
+            least_t = all_times[i] < least_t ? all_times[i] : least_t;
+            most_t = all_times[i] > most_t ? all_times[i] : most_t;
+        }
+        tilefile_time_limits(tf, &first_t, &last_t);
+        if (first_t != least_t || last_t != most_t)
+            fuzz_abort();
 
         /* 3a. Exact bin-by-bin histogram check against brute-force bucket scan! */
         static const uint32_t bin_opts[3] = {64u, 128u, 256u};
@@ -489,30 +551,32 @@ static void run_verified_cross_oracle(const struct tilefile *tf, const struct ve
             memcmp(h.counts, brute_hist, (size_t)bins * sizeof(uint64_t)) != 0)
             fuzz_abort();
 
-        /* 3b. Partial time sub-window [t_lo, t_hi] exact box count & pixel-by-pixel tile render check! */
-        int64_t tmin = 0, tmax = 0;
-        uint32_t tstep = 0u, tbits = 0u;
-        if (tilefile_time_info(tf, &tmin, &tmax, &tstep, &tbits) != 0)
-            fuzz_abort();
+        /* 3b. A window from any second of a bucket to any one of another: exact times, box count & pixel-by-pixel tile render check! */
         uint32_t raw_lo = (uint32_t)ctrl[10] | ((uint32_t)ctrl[11] << 8);
         uint32_t raw_hi = (uint32_t)ctrl[12] | ((uint32_t)ctrl[13] << 8);
-        uint32_t blo = wp->max_bucket > 0u ? (raw_lo % (wp->max_bucket + 1u)) : 0u;
-        uint32_t bhi = wp->max_bucket > 0u ? (raw_hi % (wp->max_bucket + 1u)) : 0u;
-        if (blo > bhi) {
-            uint32_t t = blo;
-            blo = bhi;
-            bhi = t;
+        int64_t t_lo = wp->t_epoch + (int64_t)((uint64_t)(raw_lo % (wp->max_bucket + 1u)) * wp->t_step + (uint64_t)ctrl[14] * wp->t_step / 256u);
+        int64_t t_hi = wp->t_epoch + (int64_t)((uint64_t)(raw_hi % (wp->max_bucket + 1u)) * wp->t_step + (uint64_t)ctrl[15] * wp->t_step / 256u);
+        if (t_lo > t_hi) {
+            int64_t t = t_lo;
+            t_lo = t_hi;
+            t_hi = t;
         }
-        int64_t t_lo = tmin + (int64_t)((uint64_t)blo * (uint64_t)tstep);
-        int64_t t_hi = tmin + (int64_t)((uint64_t)bhi * (uint64_t)tstep);
         uint64_t tc_full = 0u, tc_sub = 0u;
-        if (area_count_checked_time(tf, &box, tmin, tmax, &tc_full, NULL) != AREA_OK || tc_full != brute_box)
+        if (area_count_checked_time(tf, &box, first_t, last_t, &tc_full, NULL) != AREA_OK || tc_full != brute_box)
             fuzz_abort();
+        for (int exact = 0; exact < 2; exact++) {
+            read_times(wcur, wp, n, t_lo, t_hi, exact, in_window);
+            for (uint64_t i = 0u; i < n; i++) {
+                const int is_in = all_times[i] >= t_lo && all_times[i] <= t_hi;
+                if (is_in ? exact ? in_window[i] != all_times[i] : in_window[i] == WM_NEVER : in_window[i] != WM_NEVER)
+                    fuzz_abort();
+            }
+        }
         uint64_t brute_sub_box = 0u;
         memset(g_brute_pix_t, 0, sizeof g_brute_pix_t);
         uint64_t brute_sub_tile = 0u;
         for (uint64_t i = 0u; i < n; i++) {
-            if (all_bkts[i] < blo || all_bkts[i] > bhi)
+            if (all_times[i] < t_lo || all_times[i] > t_hi)
                 continue;
             uint32_t px = 0u, py = 0u;
             geo_split(all_keys[i], &px, &py);
@@ -539,16 +603,29 @@ static void run_verified_cross_oracle(const struct tilefile *tf, const struct ve
         gpt2_set_way_for_test(0);
         g_gpt2_by_time_hits += gpt2_time_order_bytes(tf->v2) != 0u;
 
-        /* Partition additivity across [tmin, b_end] + [b_next, tmax] == full box! */
-        if (wp->max_bucket > 0u) {
-            uint32_t mid_b = wp->max_bucket / 2u;
-            int64_t b_end = tmin + (int64_t)((uint64_t)mid_b * (uint64_t)tstep);
-            int64_t b_next = b_end + (int64_t)tstep;
-            uint64_t p1 = 0u, p2 = 0u;
-            if (area_count_checked_time(tf, &box, tmin, b_end, &p1, NULL) != AREA_OK ||
-                area_count_checked_time(tf, &box, b_next, tmax, &p2, NULL) != AREA_OK || p1 + p2 != brute_box)
+        /* 3c. Cut at any second, the two halves have all the points. */
+        const int64_t cut = t_lo + (t_hi - t_lo) / 2;
+        uint64_t p1 = 0u, p2 = 0u;
+        if (area_count_checked_time(tf, &box, INT64_MIN, cut, &p1, NULL) != AREA_OK ||
+            area_count_checked_time(tf, &box, cut + 1, INT64_MAX, &p2, NULL) != AREA_OK || p1 + p2 != brute_box)
+            fuzz_abort();
+
+        /* 3d. How many points has each second of one bucket? (Of a bucket of one second nobody asks that: the file has no list for it.) */
+        if (wp->seconds && wp->t_step > 1u && wp->t_step <= FUZZ_GPT2_ORACLE_MAX_N) {
+            static uint64_t each[FUZZ_GPT2_ORACLE_MAX_N];
+            const struct wm_interval every = {0u, n};
+            const uint32_t bucket = all_bkts[ridx];
+            if (wm_seconds_count(wcur, &every, 1u, bucket, each) != 0)
                 fuzz_abort();
+            for (uint64_t i = 0u; i < n; i++)
+                each[all_bkts[i] == bucket ? (uint64_t)(all_times[i] - wp->t_epoch) % wp->t_step : 0u] -= all_bkts[i] == bucket;
+            for (uint32_t s = 0u; s < wp->t_step; s++)
+                if (each[s] != 0u)
+                    fuzz_abort();
+            g_gpt2_seconds_hits++;
         }
+        wm_cursor_free(wcur);
+        free(all_times);
         free(all_bkts);
     }
 
@@ -579,8 +656,8 @@ int fuzz_gpt2_one(const uint8_t *data, size_t size)
         pay = data + FUZZ_GPT2_CTRL_LEN;
         pay_len = size - FUZZ_GPT2_CTRL_LEN;
     } else {
-        memset(ctrl, 0, sizeof ctrl);
-        ctrl[1] = 2u;
+        static const uint8_t usual[FUZZ_GPT2_CTRL_LEN] = {0u, 2u, 0u, 0u, 1u, 0u, 0u, 0u, 0u, 0u, 1u, 0u, 0xFEu, 0xFFu, 100u, 200u};
+        memcpy(ctrl, usual, sizeof ctrl);
     }
 
     if (pay_len > 131072u)
@@ -634,25 +711,25 @@ int fuzz_gpt2_one(const uint8_t *data, size_t size)
         }
         /* The index can be read and say something that breaks a rule: a time after the last one, or two at one place out of order. */
         const int only_wrong_times = strstr(vr.message, "a time after the last") != NULL || strstr(vr.message, "decreasing timestamp") != NULL;
-        if (run_verify && vr.status == VERIFY_CORRUPT && strcmp(vr.section, "wm_chunk") == 0 && !only_wrong_times &&
+        const int bad_times = strcmp(vr.section, "wm_chunk") == 0 && !only_wrong_times;
+        const int bad_seconds = strcmp(vr.section, "seconds") == 0 && strstr(vr.message, "CRC-32 mismatch") != NULL; /* the rest are such rules, too */
+        if (run_verify && vr.status == VERIFY_CORRUPT && (bad_times || bad_seconds) &&
             tilefile_has_time(&tf) && tf.header.count > 0u && tf.header.count <= FUZZ_GPT2_ORACLE_MAX_N) {
             const struct wm_index *wm = gpt2_wm(tf.v2);
             struct wm_cursor *wcur = wm != NULL ? wm_cursor_new(wm) : NULL;
-            uint16_t *wb = malloc(WM_EXTRACT_MAX * sizeof *wb);
-            if (wcur != NULL && wb != NULL) {
+            int64_t *wt = malloc(WM_EXTRACT_MAX * sizeof *wt);
+            struct wm_time_filter every;
+            if (wcur != NULL && wt != NULL && wm_make_filter(wm_get_params(wm), INT64_MIN, INT64_MAX, &every) == 0) {
                 int all_ok = 1;
-                for (uint64_t pos = 0u; pos < tf.header.count; pos += WM_EXTRACT_MAX) {
+                for (uint64_t pos = 0u; all_ok && pos < tf.header.count; pos += WM_EXTRACT_MAX) {
                     uint64_t stop =
                         tf.header.count - pos < WM_EXTRACT_MAX ? tf.header.count : pos + WM_EXTRACT_MAX;
-                    if (wm_extract(wcur, pos, stop, wb) != 0) {
-                        all_ok = 0;
-                        break;
-                    }
+                    all_ok = (bad_seconds ? wm_times(wcur, pos, stop, &every, 1, wt) : wm_extract(wcur, pos, stop, (uint16_t *)wt)) == 0;
                 }
                 if (all_ok)
-                    fuzz_abort(); /* full WM extract missed verify's corrupt wm_chunk! */
+                    fuzz_abort(); /* all times were read, and what verify says is damaged wasn't noticed! */
             }
-            free(wb);
+            free(wt);
             wm_cursor_free(wcur);
         }
         unsigned z = ctrl[1] % (GEO_MAX_ZOOM + 1u);
@@ -702,8 +779,8 @@ int fuzz_gpt2_one(const uint8_t *data, size_t size)
                         uint64_t ttp = 0u;
                         gpt2_set_way_for_test(way);
                         slow_read();
-                        (void)area_count_checked_time(&tf, &box, tmin, mid, &cnt, NULL);
-                        (void)tilefile_tile_counts_time(&tf, z, tx, ty, tmin, mid, g_tile_counts_t, &ttp);
+                        (void)area_count_checked_time(&tf, &box, tmin + (mid > tmin), mid, &cnt, NULL);
+                        (void)tilefile_tile_counts_time(&tf, z, tx, ty, tmin + (mid > tmin), mid, g_tile_counts_t, &ttp);
                     }
                     gpt2_set_way_for_test(0);
                 }

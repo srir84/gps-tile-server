@@ -241,13 +241,17 @@ def test_a_client_that_reads_steadily_gets_a_long_export():
         codes = [gpt.code_of(x * 4096, 2**31) for x in range(120_000)]  # about 3.3 MB: well past socket buffers
         path = make_gpt(pathlib.Path(tmp), "big", codes)
         with Server(path, extra=["--timeout", "1"]) as server:  # an export's client may pause 3 s
-            with socket.create_connection(("127.0.0.1", server.port)) as s:
+            with socket.socket() as s:
+                # A buffer that may grow tells the server about new room only when a quarter of it is free: on a slow machine after more than 3 s.
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+                s.connect(("127.0.0.1", server.port))
                 s.sendall(b"GET /api/datasets/big/export.csv?bbox=-180,-85.05112877980659,180,85.05112877980659"
                           b" HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
                 data, start = bytearray(), time.monotonic()
                 while chunk := s.recv(16384):
                     data += chunk
-                    time.sleep(0.04)  # about 400 KB/s: the file takes twice the 3 s pause, after the buffers
+                    # 400 KB/s by the clock, however slow the machine: the file takes twice the 3 s pause, after the buffers
+                    time.sleep(max(0.0, start + len(data) / 400_000 - time.monotonic()))
             seconds = time.monotonic() - start
             rows = data.count(b"\n") - data.count(b"\r\n") - 1  # rows end with \n, chunk lines with \r\n
             assert data.endswith(b"\r\n0\r\n\r\n") and rows == 120_000 and seconds > 6, (seconds, rows, len(data))

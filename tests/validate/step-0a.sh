@@ -5,7 +5,8 @@ set -u
 . "$(dirname "$0")/lib.sh"
 scratch_copy
 
-make --no-print-directory check > "$SCRATCH/log" 2>&1 || fail "make check fails on an unchanged copy"
+make --no-print-directory check > "$SCRATCH/log" 2>&1 ||
+    fail "make check fails on an unchanged copy: $(grep -A 3 '^FAIL ' "$SCRATCH/log"; tail -n 5 "$SCRATCH/log")"
 ok "make check passes on an unchanged copy"
 
 break_unit_test

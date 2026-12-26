@@ -676,6 +676,13 @@ static int manifest_build_from_wire(const unsigned char *man_buf, size_t man_len
         man_set_err(err, err_cap, "not all of the files' indexes are here yet");
         goto fail;
     }
+    int seconds = 1;
+    for (uint32_t i = 0u; i < m->seg_count; i++)
+        seconds &= wm_get_params(tilefile_wm(&m->segs[i].tf))->seconds;
+    for (uint32_t i = 0u; i < m->seg_count; i++) { /* one rule for all points: or else a window would mean two things */
+        gpt2_use_seconds(m->segs[i].tf.v2, seconds);
+        tilefile_time_limits(&m->segs[i].tf, &m->segs[i].t_first, &m->segs[i].t_last);
+    }
     if (m->rollup_covers != 0u && !rollup_has_the_box_of_its_segments(m)) {
         if (err_errno_out != NULL)
             *err_errno_out = MANIFEST_RETRY;
@@ -800,6 +807,12 @@ const struct manifest_seg *manifest_rollup(const struct manifest *m, uint32_t *s
     return m->file_count > m->seg_count ? &m->segs[m->seg_count] : NULL;
 }
 
+void manifest_time_limits(const struct manifest *m, int64_t *first, int64_t *last)
+{
+    *first = m->segs[0].t_first;
+    *last = m->segs[m->seg_count - 1u].t_last; /* they are in the order of time */
+}
+
 int manifest_time_info(const struct manifest *m, int64_t *time_min, int64_t *time_max, uint32_t *time_step,
                        uint32_t *time_bits)
 {
@@ -814,6 +827,28 @@ int manifest_time_info(const struct manifest *m, int64_t *time_min, int64_t *tim
         *time_step = m->grid_step;
     if (time_bits != NULL)
         *time_bits = bit_width_u64(span_b);
+    return 0;
+}
+
+int manifest_shown_times(const struct manifest *m, const struct tilefile *tf, struct shown_times *out)
+{
+    struct gpt2_epoch_slot slot;
+    *out = (struct shown_times){0};
+    if (m != NULL) {
+        (void)manifest_time_info(m, &out->grid, NULL, &out->step, &out->bits);
+        manifest_time_limits(m, &out->min, &out->max);
+    } else {
+        if (tilefile_time_info(tf, &out->grid, NULL, &out->step, &out->bits) != 0)
+            return -1;
+        if (tilefile_epoch_slot_info(tf, &slot))
+            out->grid = slot.t_data_min_q;
+        tilefile_time_limits(tf, &out->min, &out->max);
+    }
+    for (uint32_t i = 0u; i < (m != NULL ? m->seg_count : 1u); i++) {
+        const struct tilefile *f = m != NULL ? &m->segs[i].tf : tf;
+        out->seconds = wm_get_params(tilefile_wm(f))->seconds;
+        out->seconds_bytes += out->seconds ? wm_seconds_bytes(f->header.count, out->step) : 0u;
+    }
     return 0;
 }
 
@@ -1152,7 +1187,7 @@ static int seg_overlaps_time(const struct manifest_seg *s, int has_time, int64_t
 {
     if (!has_time)
         return 1;
-    return !(s->t_data_max_q < t0 || s->t_data_min_q > t1);
+    return !(s->t_last < t0 || s->t_first > t1);
 }
 
 uint32_t manifest_files_to_ask(const struct manifest *m, int by_time, int has_time, int64_t t0, int64_t t1,
@@ -1160,7 +1195,7 @@ uint32_t manifest_files_to_ask(const struct manifest *m, int by_time, int has_ti
 {
     uint64_t covers = by_time ? 0u : m->rollup_covers;
     for (uint32_t i = 0u; has_time && i < m->seg_count; i++) {
-        if (((covers >> i) & 1u) != 0u && (m->segs[i].t_data_min_q < t0 || m->segs[i].t_data_max_q > t1))
+        if (((covers >> i) & 1u) != 0u && (m->segs[i].t_first < t0 || m->segs[i].t_last > t1))
             covers = 0u;
     }
     uint32_t n = 0u;
@@ -1421,7 +1456,7 @@ static enum area_points_status map_wm_pts_err(enum wm_err c)
 
 struct box_scan_fill {
     struct seg_box_iter *it;
-    const uint16_t *bkts;
+    const int64_t *times; /* NULL: not asked for */
     uint64_t base_pos;
     uint64_t cur_pos;
 };
@@ -1431,22 +1466,16 @@ static int box_scan_fill_cb(const uint64_t *keys, size_t n, void *uctx)
     struct box_scan_fill *sf = uctx;
     struct seg_box_iter *it = sf->it;
     const struct area_box *b = it->box;
-    const struct wm_params *wp = wm_get_params(tilefile_wm(&it->seg->tf));
-    int64_t ep = wp->t_epoch;
-    uint64_t step = (uint64_t)wp->t_step;
     for (size_t i = 0u; i < n; i++) {
-        uint16_t bkt = sf->bkts != NULL ? sf->bkts[sf->cur_pos - sf->base_pos] : 0u;
+        const int64_t time = sf->times != NULL ? sf->times[sf->cur_pos - sf->base_pos] : 0;
         sf->cur_pos++;
-        if (it->flt.active && (bkt < it->flt.lo || bkt > it->flt.hi))
+        if (time == WM_NEVER)
             continue;
         uint32_t x = 0u, y = 0u;
         geo_split(keys[i], &x, &y);
         if (!it->sl_inside && (x < b->x0 || x > b->x1 || y < b->y0 || y > b->y1))
             continue;
-        it->buf[it->len++] = (struct box_pt){
-            .code = keys[i],
-            .ts_sec = (int64_t)((uint64_t)ep + (uint64_t)bkt * step),
-        };
+        it->buf[it->len++] = (struct box_pt){keys[i], time};
     }
     return 0;
 }
@@ -1455,9 +1484,9 @@ static NOINLINE int seg_box_iter_refill(struct seg_box_iter *it)
 {
     it->head = 0u;
     it->len = 0u;
-    uint16_t bkts[MAN_ITER_BUF];
+    int64_t times[MAN_ITER_BUF];
     const struct area_box *b = it->box;
-    const int need_bkt = it->flt.active || it->include_time;
+    const int need_times = it->flt.active || it->include_time;
 
     while (it->len == 0u) {
         if (it->sl_pos < it->sl_end) {
@@ -1466,7 +1495,7 @@ static NOINLINE int seg_box_iter_refill(struct seg_box_iter *it)
             it->step = it->step > MAN_ITER_BUF / 2u ? MAN_ITER_BUF : it->step * 2u;
             if (it->flt.active && take >= 64u) {
                 uint64_t sub = 0u;
-                if (wm_range_count(it->wcur, it->sl_pos, it->sl_pos + take, it->flt.lo, it->flt.hi, &sub) != 0) {
+                if (wm_window_count(it->wcur, it->sl_pos, it->sl_pos + take, &it->flt, &sub) != 0) {
                     it->err = map_wm_pts_err(wm_cursor_error(it->wcur));
                     return -1;
                 }
@@ -1475,13 +1504,12 @@ static NOINLINE int seg_box_iter_refill(struct seg_box_iter *it)
                     continue;
                 }
             }
-            const struct wm_interval iv = {it->sl_pos, it->sl_pos + take};
-            if (need_bkt && wm_extract_many(it->wcur, &iv, 1u, it->flt.lo, it->flt.hi, it->include_time, bkts) != 0) {
+            if (need_times && wm_times(it->wcur, it->sl_pos, it->sl_pos + take, &it->flt, it->include_time, times) != 0) {
                 it->err = map_wm_pts_err(wm_cursor_error(it->wcur));
                 return -1;
             }
             struct box_scan_fill sf = {
-                .it = it, .bkts = need_bkt ? bkts : NULL, .base_pos = it->sl_pos, .cur_pos = it->sl_pos};
+                .it = it, .times = need_times ? times : NULL, .base_pos = it->sl_pos, .cur_pos = it->sl_pos};
             if (gpt2_scan(it->cur, it->sl_pos, it->sl_pos + take, box_scan_fill_cb, &sf) < 0) {
                 it->err = map_gpt2_pts_err(gpt2_cursor_error(it->cur)->code);
                 return -1;
@@ -1508,7 +1536,7 @@ static NOINLINE int seg_box_iter_refill(struct seg_box_iter *it)
             int inside = (f->sx >= b->x0 && ex <= b->x1 && f->sy >= b->y0 && ey <= b->y1);
             if (it->flt.active && (inside || f->end - f->first > MAN_SCAN_LIMIT)) {
                 uint64_t sub = 0u;
-                if (wm_range_count(it->wcur, f->first, f->end, it->flt.lo, it->flt.hi, &sub) != 0) {
+                if (wm_window_count(it->wcur, f->first, f->end, &it->flt, &sub) != 0) {
                     it->err = map_wm_pts_err(wm_cursor_error(it->wcur));
                     return -1;
                 }
@@ -1731,7 +1759,7 @@ struct seg_poly_iter {
 
 struct poly_fill_ctx {
     struct seg_poly_iter *it;
-    const uint16_t *bkts;
+    const int64_t *times; /* NULL: not asked for */
     uint64_t base_pos;
     uint64_t cur_pos;
 };
@@ -1740,18 +1768,11 @@ static int poly_fill_cb(const uint64_t *keys, size_t n, void *uctx)
 {
     struct poly_fill_ctx *pf = uctx;
     struct seg_poly_iter *it = pf->it;
-    const struct wm_params *wp = wm_get_params(tilefile_wm(&it->seg->tf));
-    int64_t ep = wp->t_epoch;
-    uint64_t step = (uint64_t)wp->t_step;
     for (size_t i = 0u; i < n; i++) {
-        uint16_t bkt = pf->bkts != NULL ? pf->bkts[pf->cur_pos - pf->base_pos] : 0u;
+        const int64_t time = pf->times != NULL ? pf->times[pf->cur_pos - pf->base_pos] : 0;
         pf->cur_pos++;
-        if (it->flt.active && (bkt < it->flt.lo || bkt > it->flt.hi))
-            continue;
-        it->buf[it->len++] = (struct box_pt){
-            .code = keys[i],
-            .ts_sec = pf->bkts != NULL ? (int64_t)((uint64_t)ep + (uint64_t)bkt * step) : ep,
-        };
+        if (time != WM_NEVER)
+            it->buf[it->len++] = (struct box_pt){keys[i], time};
     }
     return 0;
 }
@@ -1760,8 +1781,8 @@ static NOINLINE int seg_poly_iter_refill(struct seg_poly_iter *it, uint64_t *con
 {
     it->head = 0u;
     it->len = 0u;
-    uint16_t bkts[MAN_ITER_BUF];
-    int need_bkt = it->flt.active || it->include_time;
+    int64_t times[MAN_ITER_BUF];
+    const int need_times = it->flt.active || it->include_time;
 
     while (it->len == 0u) {
         while (it->iv_idx < it->iv_len) {
@@ -1788,7 +1809,7 @@ static NOINLINE int seg_poly_iter_refill(struct seg_poly_iter *it, uint64_t *con
         uint64_t take = rem > MAN_ITER_BUF ? MAN_ITER_BUF : rem;
         if (it->flt.active && take >= 64u && (it->pos > it->iv[it->iv_idx].a || it->pos + take < end)) {
             uint64_t sub = 0u;
-            if (wm_range_count(it->wcur, it->pos, it->pos + take, it->flt.lo, it->flt.hi, &sub) != 0) {
+            if (wm_window_count(it->wcur, it->pos, it->pos + take, &it->flt, &sub) != 0) {
                 it->err = map_wm_area_err(wm_cursor_error(it->wcur));
                 return -1;
             }
@@ -1804,16 +1825,12 @@ static NOINLINE int seg_poly_iter_refill(struct seg_poly_iter *it, uint64_t *con
         if (take > *considered_left)
             take = *considered_left;
         *considered_left -= take;
-        if (need_bkt) {
-            const struct wm_interval part = {it->pos, it->pos + take};
-            const uint32_t lo = it->flt.active ? it->flt.lo : 0u, hi = it->flt.active ? it->flt.hi : UINT16_MAX;
-            if (wm_extract_many(it->wcur, &part, 1u, lo, hi, it->include_time, bkts) != 0) {
-                it->err = map_wm_area_err(wm_cursor_error(it->wcur));
-                return -1;
-            }
+        if (need_times && wm_times(it->wcur, it->pos, it->pos + take, &it->flt, it->include_time, times) != 0) {
+            it->err = map_wm_area_err(wm_cursor_error(it->wcur));
+            return -1;
         }
         struct poly_fill_ctx pf = {
-            .it = it, .bkts = need_bkt ? bkts : NULL, .base_pos = it->pos, .cur_pos = it->pos};
+            .it = it, .times = need_times ? times : NULL, .base_pos = it->pos, .cur_pos = it->pos};
         if (gpt2_scan(it->cur, it->pos, it->pos + take, poly_fill_cb, &pf) < 0) {
             it->err = map_gpt2_area_err(gpt2_cursor_error(it->cur)->code);
             return -1;
@@ -1852,11 +1869,11 @@ static uint64_t man_iv_span_sum(const struct wm_interval *iv, uint32_t len)
     return s;
 }
 
-/* One time-index query over a polygon's intervals: a histogram (map given), else counts of buckets lo..hi, in total
+/* One time-index query over a polygon's intervals: a histogram (map given), else counts of the points in a window, in total
  * (total given) or per interval. */
 static enum area_status man_poly_wm_run(const struct wm_index *wm, struct wm_work_budget *io_b,
                                         const struct wm_interval *iv, uint32_t iv_len, const struct area_hist_map *map,
-                                        uint32_t lo, uint32_t hi, uint64_t *counts, uint64_t *total, const char **why_out,
+                                        const struct wm_time_filter *in, uint64_t *counts, uint64_t *total, const char **why_out,
                                         const char *limit_msg)
 {
     struct wm_cursor *wcur = wm_cursor_acquire(wm);
@@ -1864,8 +1881,8 @@ static enum area_status man_poly_wm_run(const struct wm_index *wm, struct wm_wor
         return AREA_NO_MEMORY;
     wm_cursor_set_budget(wcur, io_b);
     int wrc = map != NULL     ? wm_histogram_window(wcur, iv, iv_len, map->depth, map->first, map->n, counts)
-              : total != NULL ? wm_range_count_total(wcur, iv, iv_len, lo, hi, total)
-                              : wm_range_count_many(wcur, iv, iv_len, lo, hi, counts);
+              : total != NULL ? wm_window_count_total(wcur, iv, iv_len, in, total)
+                              : wm_window_count_many(wcur, iv, iv_len, in, counts);
     enum wm_err we = wm_cursor_error(wcur);
     wm_cursor_release(wcur);
     if (wrc != 0) {
@@ -1879,7 +1896,7 @@ static enum area_status man_poly_wm_run(const struct wm_index *wm, struct wm_wor
 
 enum area_status manifest_poly_query_limits(const struct manifest *m, const struct area_polygon *poly,
                                             const struct area_poly_request *req, const struct area_poly_limits *limits,
-                                            struct manifest_poly_result *out, const char **why_out)
+                                            struct area_poly_result *out, const char **why_out)
 {
     if (out != NULL)
         memset(out, 0, sizeof *out);
@@ -1901,7 +1918,7 @@ enum area_status manifest_poly_query_limits(const struct manifest *m, const stru
     else
         area_poly_default_limits(&rem);
 
-    struct manifest_poly_result local;
+    struct area_poly_result local;
     memset(&local, 0, sizeof local);
     struct area_hist_map map[MANIFEST_MAX_SEGMENTS];
     if (req->bins != 0u) {
@@ -1920,7 +1937,7 @@ enum area_status manifest_poly_query_limits(const struct manifest *m, const stru
     memset(seg_flt, 0, sizeof seg_flt);
 
     enum area_status st = AREA_OK;
-    struct manifest_poly_row *rows = NULL;
+    struct area_poly_row *rows = NULL;
     struct seg_poly_iter *its = NULL;
 
     /* Phase 1: shared spatial walk across the files that hold the points, using ONE request-wide budget. Histograms and
@@ -1973,7 +1990,7 @@ enum area_status manifest_poly_query_limits(const struct manifest *m, const stru
             if (map[i].depth == 0u) {
                 batch[0] = man_iv_span_sum(seg_iv[i], seg_iv_len[i]);
             } else {
-                st = man_poly_wm_run(tilefile_wm(&m->segs[i].tf), &io_b, seg_iv[i], seg_iv_len[i], &map[i], 0u, 0u, batch, NULL,
+                st = man_poly_wm_run(tilefile_wm(&m->segs[i].tf), &io_b, seg_iv[i], seg_iv_len[i], &map[i], NULL, batch, NULL,
                                      why_out, "polygon query exceeded work limit");
                 if (st != AREA_OK)
                     goto cleanup;
@@ -1997,8 +2014,8 @@ enum area_status manifest_poly_query_limits(const struct manifest *m, const stru
                 continue;
             if (req->has_time && seg_flt[i].active) {
                 uint64_t c = 0u;
-                st = man_poly_wm_run(tilefile_wm(&m->segs[i].tf), &io_b, seg_iv[i], seg_iv_len[i], NULL, seg_flt[i].lo,
-                                     seg_flt[i].hi, NULL, &c, why_out, "polygon query exceeded work limit");
+                st = man_poly_wm_run(tilefile_wm(&m->segs[i].tf), &io_b, seg_iv[i], seg_iv_len[i], NULL, &seg_flt[i], NULL, &c,
+                                     why_out, "polygon query exceeded work limit");
                 if (st != AREA_OK)
                     goto cleanup;
                 total += c;
@@ -2027,9 +2044,8 @@ enum area_status manifest_poly_query_limits(const struct manifest *m, const stru
                 st = AREA_NO_MEMORY;
                 goto cleanup;
             }
-            st = man_poly_wm_run(tilefile_wm(&m->segs[i].tf), &io_b, seg_iv[i], seg_iv_len[i], NULL, seg_flt[i].lo,
-                                 seg_flt[i].hi, seg_iv_cnts[i], NULL, why_out,
-                                 "polygon export exceeded row or scan limit");
+            st = man_poly_wm_run(tilefile_wm(&m->segs[i].tf), &io_b, seg_iv[i], seg_iv_len[i], NULL, &seg_flt[i], seg_iv_cnts[i],
+                                 NULL, why_out, "polygon export exceeded row or scan limit");
             if (st != AREA_OK)
                 goto cleanup;
             for (uint32_t j = 0u; j < seg_iv_len[i]; j++)
@@ -2074,6 +2090,8 @@ enum area_status manifest_poly_query_limits(const struct manifest *m, const stru
         struct seg_poly_iter *it = &its[i];
         it->seg = &m->segs[i];
         it->flt = seg_flt[i];
+        if (!req->has_time)
+            it->flt.hi = UINT16_MAX;
         it->iv = seg_iv[i];
         it->iv_counts = seg_iv_cnts[i];
         it->iv_len = seg_iv_len[i];
@@ -2113,7 +2131,7 @@ enum area_status manifest_poly_query_limits(const struct manifest *m, const stru
         struct box_pt pt = it->buf[it->head++];
         uint32_t x = 0u, y = 0u;
         geo_split(pt.code, &x, &y);
-        rows[staged++] = (struct manifest_poly_row){.x = x, .y = y, .ts_sec = pt.ts_sec};
+        rows[staged++] = (struct area_poly_row){x, y, pt.ts_sec};
         if (it->head == it->len && staged < want) {
             if (seg_poly_iter_refill(it, &considered_left) != 0) {
                 st = it->err;
@@ -3134,7 +3152,7 @@ int manifest_cmd_drop(const char *manifest_path, enum manifest_drop_kind kind, i
         if (kind == MANIFEST_DROP_FILE)
             drop = (file_arg != NULL && strcmp(s->filename, file_arg) == 0);
         else if (i < m->seg_count) /* a rollup has no times: the commit decides if it stays */
-            drop = kind == MANIFEST_DROP_BEFORE ? s->t_data_max_q < num_arg : s->slot_index == num_arg;
+            drop = kind == MANIFEST_DROP_BEFORE ? s->t_last < num_arg : s->slot_index == num_arg;
         if (drop) {
             dropped++;
             if (i < m->seg_count)
@@ -3500,6 +3518,7 @@ struct merge_src {
     size_t batch; /* so many blocks are read at once */
     uint64_t *keys;
     uint16_t *bkts;
+    uint16_t *secs; /* within them; NULL: the files don't know them */
     size_t have;
     size_t pos;
 };
@@ -3507,7 +3526,7 @@ struct merge_src {
 /* How many blocks of each source to read at once. The times of a block's points lie all over the lower levels of the time index,
  * and what is read there is checked every time: with many blocks at once that is a small part of the work. For five months of ships
  * with 65,536 times: 1,024 blocks at once take a twentieth of the time of 64. They get an eighth of the memory: 24 bytes for a
- * point (its key, its bucket, and in wm_extract), and there 52 for each run of points, of which there are at most 65,536. */
+ * point (its key, its bucket and second, and in wm_extract_times), and there 52 for each run of points, of which there are at most 65,536. */
 static size_t merge_batch(uint64_t mem, size_t sources)
 {
     const uint64_t each = mem / 8u / sources, runs = 65536u * 52u;
@@ -3518,6 +3537,7 @@ static size_t merge_batch(uint64_t mem, size_t sources)
 static void merge_srcs_free(struct merge_src *srcs, size_t n)
 {
     for (size_t i = 0u; srcs != NULL && i < n; i++) {
+        free(srcs[i].secs);
         free(srcs[i].bkts);
         free(srcs[i].keys);
         wm_cursor_free(srcs[i].wcur);
@@ -3536,12 +3556,14 @@ static int merge_src_refill(struct merge_src *s, int timed)
             return -1;
         s->have += n;
     }
-    return timed && s->have > 0u ? wm_extract(s->wcur, a, a + (uint64_t)s->have, s->bkts) : 0;
+    const struct wm_interval iv = {a, a + (uint64_t)s->have};
+    const struct wm_time_filter all = {.hi = UINT16_MAX};
+    return timed && s->have > 0u ? wm_extract_times(s->wcur, &iv, 1u, &all, 1, s->bkts, s->secs) : 0;
 }
 
 static int64_t merge_src_ts(const struct merge_src *s)
 {
-    return (int64_t)((uint64_t)s->t_epoch + (uint64_t)s->bkts[s->pos] * (uint64_t)s->t_step);
+    return (int64_t)((uint64_t)s->t_epoch + (uint64_t)s->bkts[s->pos] * (uint64_t)s->t_step + (s->secs != NULL ? s->secs[s->pos] : 0u));
 }
 
 static int merge_src_lt(const struct merge_src *a, const struct merge_src *b, int timed)
@@ -3598,6 +3620,14 @@ enum merge_kind {
     MERGE_ROLLUP /* a .gpt2 without time, whatever the inputs have */
 };
 
+/* Why the writer gave up. */
+static const char *merge_reason(enum build_status st)
+{
+    return st == BUILD_NO_MEMORY  ? "out of memory"
+           : st == BUILD_BAD_TIME ? "an input's points don't have the times that its header says (gpstiles verify finds it)"
+                                  : strerror(errno != 0 ? errno : EIO);
+}
+
 /* Streams `n_in` open v2 .gpt2 files directly into an open seekable `out_fp` (zero external sort). */
 static NOINLINE int merge_gpt2_stream(const struct tilefile *const *tfs, size_t n_in, FILE *out_fp,
                                           int default_tmp_dfd, const struct manifest_merge_opts *opts,
@@ -3621,6 +3651,7 @@ static NOINLINE int merge_gpt2_stream(const struct tilefile *const *tfs, size_t 
     int64_t common_ep = 0, common_anchor = 0;
     uint32_t common_step = 0u;
     int all_same_step = 1, all_same_phase = 1, all_epoch_slot = 1, all_same_anchor = 1, all_by_time = 1;
+    int seconds = 0, all_exact = 1; /* some inputs know their points' seconds; all do, if only because a step is a second */
 
     for (size_t i = 0u; i < n_in; i++) {
         if (tfs[i]->format != TILEFILE_FORMAT_V2) {
@@ -3642,6 +3673,7 @@ static NOINLINE int merge_gpt2_stream(const struct tilefile *const *tfs, size_t 
         }
         total_points += tfs[i]->header.count;
         if (timed && tfs[i]->header.count > 0u) {
+            gpt2_use_seconds(tfs[i]->v2, 1); /* a manifest may have hidden them */
             const struct wm_index *wm = tilefile_wm(tfs[i]);
             const struct wm_params *wp = wm != NULL ? wm_get_params(wm) : NULL;
             struct gpt2_epoch_slot es;
@@ -3656,6 +3688,8 @@ static NOINLINE int merge_gpt2_stream(const struct tilefile *const *tfs, size_t 
                 all_epoch_slot = 0;
             if (gpt2_time_order_bytes(tfs[i]->v2) == 0u)
                 all_by_time = 0;
+            seconds |= wp != NULL && wp->seconds;
+            all_exact &= wp != NULL && (wp->seconds || stp == 1u);
             if (!have_tb) {
                 t_min_q_all = tmin_q;
                 t_max_q_all = tmax_q;
@@ -3688,6 +3722,15 @@ static NOINLINE int merge_gpt2_stream(const struct tilefile *const *tfs, size_t 
                     all_same_anchor = 0;
             }
         }
+    }
+
+    if (seconds && !all_exact) {
+        man_set_err(err, err_cap, "some inputs know their points' seconds and others only time steps: build them all with --seconds, or none");
+        return -1;
+    }
+    if (seconds) { /* then nothing is rounded: it becomes the file that `build` makes from all the points */
+        t_min_q_all = raw_t_min_all;
+        t_max_q_all = raw_t_max_all;
     }
 
     int own_tmp_dfd = -1;
@@ -3738,7 +3781,7 @@ static NOINLINE int merge_gpt2_stream(const struct tilefile *const *tfs, size_t 
             out_anchor = target_anchor;
             out_slot = target_slot;
         } else {
-            if (!all_same_step || !all_same_phase) {
+            if (!all_same_step || (!all_same_phase && !seconds)) {
                 if (own_tmp_dfd >= 0)
                     close(own_tmp_dfd);
                 man_set_err(err, err_cap,
@@ -3774,14 +3817,18 @@ static NOINLINE int merge_gpt2_stream(const struct tilefile *const *tfs, size_t 
     if (write_slot)
         gpt2_writer_set_epoch_slot(w, out_anchor, out_slot, out_t_data_min);
     const int with_times = timed && (all_by_time || (opts != NULL && opts->by_time)); /* does nothing for a file without points */
-    const int time_order_failed = with_times && gpt2_writer_set_time_order(w) != BUILD_OK;
+    bst = with_times ? gpt2_writer_set_time_order(w) : BUILD_OK;
+    if (bst == BUILD_OK && seconds)
+        bst = gpt2_writer_set_seconds(w);
 
     struct merge_src *srcs = sys_calloc(n_in, sizeof *srcs);
     size_t *heap = sys_calloc(n_in, sizeof *heap);
     struct mapstats_count stats;
     int rc = -1;
-    if (mapstats_count_start(&stats) != 0 || srcs == NULL || heap == NULL || time_order_failed) {
-        man_set_err(err, err_cap, "out of memory allocating merge state");
+    if (mapstats_count_start(&stats) != 0 || srcs == NULL || heap == NULL || bst != BUILD_OK) {
+        man_set_err(err, err_cap, bst == BUILD_STEP_TOO_LONG  ? "to keep the points' seconds, a time step can have at most 65536"
+                                  : bst == BUILD_TEMP_ERROR ? "cannot create a temporary file for the points' seconds"
+                                                            : "out of memory allocating merge state");
         goto cleanup;
     }
 
@@ -3810,7 +3857,8 @@ static NOINLINE int merge_gpt2_stream(const struct tilefile *const *tfs, size_t 
             srcs[i].batch = srcs[i].total_blocks != 0u ? (size_t)srcs[i].total_blocks : 1u;
         srcs[i].keys = sys_malloc(srcs[i].batch * FOR64_SUPER * sizeof *srcs[i].keys);
         srcs[i].bkts = timed ? sys_malloc(srcs[i].batch * FOR64_SUPER * sizeof *srcs[i].bkts) : NULL;
-        if (srcs[i].keys == NULL || (timed && srcs[i].bkts == NULL)) {
+        srcs[i].secs = seconds ? sys_malloc(srcs[i].batch * FOR64_SUPER * sizeof *srcs[i].secs) : NULL;
+        if (srcs[i].keys == NULL || (timed && srcs[i].bkts == NULL) || (seconds && srcs[i].secs == NULL)) {
             man_set_err(err, err_cap, "out of memory");
             goto cleanup;
         }
@@ -3827,6 +3875,7 @@ static NOINLINE int merge_gpt2_stream(const struct tilefile *const *tfs, size_t 
     struct build_header ghdr;
     memset(&ghdr, 0, sizeof ghdr);
 
+    errno = 0;
     while (hn > 0u) {
         struct merge_src *s = &srcs[heap[0]];
         uint64_t code = s->keys[s->pos];
@@ -3834,13 +3883,9 @@ static NOINLINE int merge_gpt2_stream(const struct tilefile *const *tfs, size_t 
         s->pos++;
 
         mapstats_count_point(&stats, &ghdr, code);
-        if (wm_ptr != NULL) {
-            bst = gpt2_writer_push_timed(w, code, wm_bucket_of(wm_ptr, ts));
-        } else {
-            bst = gpt2_writer_push(w, code);
-        }
+        bst = timed ? gpt2_writer_push_timed(w, code, ts) : gpt2_writer_push(w, code);
         if (bst != BUILD_OK) {
-            man_set_err(err, err_cap, "failed writing merged .gpt2 points");
+            man_set_err(err, err_cap, "can't write the merged .gpt2: %s", merge_reason(bst));
             goto cleanup;
         }
 
@@ -3859,8 +3904,9 @@ static NOINLINE int merge_gpt2_stream(const struct tilefile *const *tfs, size_t 
     mapstats_count_end(&stats, &ghdr);
     merge_srcs_free(srcs, n_in); /* the writer takes all of the memory now */
     srcs = NULL;
-    if (gpt2_writer_finish(w, &ghdr) != BUILD_OK) {
-        man_set_err(err, err_cap, "failed finalizing merged .gpt2");
+    bst = gpt2_writer_finish(w, &ghdr);
+    if (bst != BUILD_OK) {
+        man_set_err(err, err_cap, "can't write the merged .gpt2: %s", merge_reason(bst));
         goto cleanup;
     }
     if (hdr_out != NULL)

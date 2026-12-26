@@ -42,7 +42,7 @@ int main(void) {
 }
 EOF
 "${CC:-cc}" -std=c11 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror -O2 -D_FILE_OFFSET_BITS=64 -pthread -Isrc \
-    "$work/area_link.c" src/ahead.c src/area.c src/tilefile.c src/threadctx.c src/gpt2.c src/wm.c src/cache.c src/for64.c src/geo.c src/import.c \
+    "$work/area_link.c" $(cat tests/validate/area-sources.txt) \
     -lm -lz -o "$work/area_link" && "$work/area_link" ||
     fail "Step 19 standalone area.o link check failed"
 ok "read_batch.h freestanding C11 check & Step 19 standalone area.o link passed"

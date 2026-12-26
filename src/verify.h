@@ -28,6 +28,7 @@ struct verify_result {
     uint32_t wm_bits;       /* v2 WM bit width (1..16) */
     uint64_t wm_chunks;     /* total WM 4 KiB chunks verified across all levels */
     uint64_t time_blocks;   /* superblocks with the points once more, in the order of their times; 0: the file has none */
+    int has_seconds;        /* 1: it knows the points' seconds, not only their time steps */
     int legacy_1pct;        /* 1 if v1 view_box matched Step 11 legacy 1% trim (not 5%) */
     uint64_t fp1;           /* v2 128-bit content fingerprint (matches gpt2_header_fingerprint) */
     uint64_t fp2;

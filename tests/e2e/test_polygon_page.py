@@ -497,7 +497,7 @@ def test_a_polygons_count_follows_the_time_slider():
             chrome.js("""(() => { const a = document.getElementById('time-from'), b = document.getElementById('time-to');
                 a.value = '2'; a.dispatchEvent(new Event('input', {bubbles: true}));
                 b.value = '4'; b.dispatchEvent(new Event('change', {bubbles: true})); })()""")
-            window = (T0 + 2 * STEP, T0 + 4 * STEP)
+            window = (T0 + 2 * STEP, T0 + 5 * STEP - 1)
             chrome.wait(f"location.hash.includes('t0={window[0]}&t1={window[1]}')")
             chrome.wait(f"document.getElementById('box-count').textContent === '{len(inside(points, text, window))} points'")
 

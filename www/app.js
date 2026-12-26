@@ -12,7 +12,7 @@ if (performance && typeof performance.setResourceTimingBufferSize === "function"
 const state = {
   datasets: [], current: null, time: null, contrast: false, hist: null, boxHist: null,
   histMode: "shape", // "shape" (peak-normalized) | "abs" (shared absolute max)
-  compare: null,     // null or { aFrom, aTo } (Window A; active brush is Window B)
+  compare: null,     // null or Window A, as from windowOf() (active brush is Window B)
   areaA: null,       // null or { bounds, boxes, rect, count, km2, dens }
   hotspots: [],      // last /hotspots response items
   peaks: [],         // top local maxima bins on current sparkline
@@ -132,14 +132,22 @@ map.createPane("zones");
 let base = null; // the base map: none until /api/datasets names it
 const ringLayer = L.layerGroup().addTo(map);
 
+// A window lasts from the first second of its first step to the last second of its last one. But where the points' seconds are known, a link's window may
+// begin and end at any second: that is t.linked, for as long as the sliders stay where the link put them.
+function windowOf(fromIdx, toIdx, t = state.time) {
+  return t.linked && t.linked.fromIdx === fromIdx && t.linked.toIdx === toIdx ? t.linked
+    : { t0: t.min + fromIdx * t.step, t1: t.min + (toIdx + 1) * t.step - 1, fromIdx, toIdx };
+}
+// Another window than the link's: that one is gone for good, also if the sliders come back to its steps.
+function forgetLinked(t = state.time) {
+  if (t.linked !== windowOf(t.fromIdx, t.toIdx)) t.linked = null;
+}
+const byTheSecond = () => state.time.step < 60 || [state.time.linked, state.compare].some((w) => w && w.linked); // short times name seconds, too
 function compareWindowA(cmp = state.compare) {
-  const t = state.time;
-  if (!t || !cmp) return null;
-  return { t0: t.min + cmp.aFrom * t.step, t1: t.min + cmp.aTo * t.step, fromIdx: cmp.aFrom, toIdx: cmp.aTo };
+  return state.time && cmp;
 }
 function compareWindowB(cmp = state.compare, t = state.time) {
-  if (!t || !cmp) return null;
-  return { t0: t.min + t.fromIdx * t.step, t1: t.min + t.toIdx * t.step, fromIdx: t.fromIdx, toIdx: t.toIdx };
+  return t && cmp ? windowOf(t.fromIdx, t.toIdx, t) : null;
 }
 // The queries of a tile's numbers: "?t0=&t1=&v=", or to compare two of them: first that of window B, then that of A.
 function tileQueries(win = timeFilter(), cmp = state.compare, ds = state.current) {
@@ -165,9 +173,11 @@ const paint = { palette: "heat", top: 1, least: 1 };
 function scaleFor(z, win, contrastOn, cmp) {
   const t = state.time, w = win || { fromIdx: 0, toIdx: t && t.maxBucket };
   let most = zonesFilled() ? zones.top : state.current.max_pixel[Math.min(z, 24)] || 1;
-  if (t && t.maxBucket && (cmp || (contrastOn && win))) {
-    const width = Math.max(w.toIdx - w.fromIdx, cmp ? cmp.aTo - cmp.aFrom : 0) + 1;
-    if (width <= t.maxBucket) most = (most * width) / (t.maxBucket + 1);
+  if (t && (cmp || (contrastOn && win))) {
+    const all = t.maxBucket + 1, end = t.min + all * t.step;
+    const steps = (one) => (one.linked ? Math.max((Math.min(one.t1 + 1, end) - Math.max(one.t0, t.min)) / t.step, 0) : one.toIdx - one.fromIdx + 1);
+    const width = Math.max(steps(w), cmp ? steps(cmp) : 0);
+    if (width < all) most = (most * width) / all;
   }
   if (zonesFilled()) return [most / zones.span, (most / zones.span) * zones.span ** paint.top];
   return [1, Math.round(Math.max(1, Math.round(most)) ** paint.top)];
@@ -797,6 +807,11 @@ async function openZones(ds, wanted) {
   zonesComing = null;
   closeZones();
   invalidateHotspots(true); // the list is for one or the other
+  const cut = next && state.time && (state.time.linked || state.compare?.linked); // zones are counted by whole steps
+  if (cut) {
+    state.time.linked = null;
+    if (state.compare) state.compare = windowOf(state.compare.fromIdx, state.compare.toIdx);
+  }
   if (next) {
     const el = document.createElement("div");
     map.getPane("zones").append(el);
@@ -806,6 +821,7 @@ async function openZones(ds, wanted) {
     next.measure();
     zones = next;
     zones.addTo(map);
+    if (cut) applyTimeFilter(true, true);
     $("zones-km2").checked = zones.perKm2;
   } else $("zones").value = "";
   setHeat(!zones || !!wanted.heat);
@@ -1089,8 +1105,8 @@ function boxesOf(bounds) {
   return [bboxText(w, s, 180, n), bboxText(-180, s, e - 360, n)];
 }
 
-function fmtCompactSpan(t0, t1, step = 60) {
-  const showSec = step > 0 && step < 60;
+function fmtCompactSpan({ t0, t1 }) {
+  const showSec = byTheSecond();
   const s0 = formatShortUtc(t0, showSec), s1 = formatShortUtc(t1, showSec);
   const timePart = (s) => showSec ? s.slice(11, 19) : s.slice(11, 16);
   if (s0.slice(0, 10) === s1.slice(0, 10)) return `${s0.slice(5, 10)} ${timePart(s0)}–${timePart(s1)}Z`;
@@ -1110,8 +1126,8 @@ function updateInsightLine() {
     return;
   }
   if (state.compare && state.time) {
-    const wa = compareWindowA(), wb = compareWindowB(), step = state.time.step;
-    el.textContent = `Compare A (${fmtCompactSpan(wa.t0, wa.t1, step)}) → B (${fmtCompactSpan(wb.t0, wb.t1, step)}) · Red = surge, Blue = drop`;
+    const wa = compareWindowA(), wb = compareWindowB();
+    el.textContent = `Compare A (${fmtCompactSpan(wa)}) → B (${fmtCompactSpan(wb)}) · Red = surge, Blue = drop`;
     el.title = `Window A: ${formatUtc(wa.t0)} → ${formatUtc(wa.t1)}\nWindow B: ${formatUtc(wb.t0)} → ${formatUtc(wb.t1)}`;
     el.classList.add("diff-on");
     el.hidden = false;
@@ -1312,8 +1328,8 @@ function formatStep(step) {
 }
 function timeFilter() {
   const t = state.time;
-  if (!t || (t.fromIdx === 0 && t.toIdx === t.maxBucket)) return null;
-  return { t0: t.min + t.fromIdx * t.step, t1: t.min + t.toIdx * t.step, fromIdx: t.fromIdx, toIdx: t.toIdx, maxBucket: t.maxBucket };
+  if (!t || (!t.linked && t.fromIdx === 0 && t.toIdx === t.maxBucket)) return null;
+  return { ...windowOf(t.fromIdx, t.toIdx), maxBucket: t.maxBucket };
 }
 function timeQuery(prefix) {
   if (state.compare && state.time) {
@@ -1332,8 +1348,8 @@ function syncBrush(fromIdx, toIdx) {
   if (elA) {
     if (state.compare) {
       elA.hidden = false;
-      elA.style.left = `${(state.compare.aFrom / span) * 100}%`;
-      elA.style.width = `${((state.compare.aTo - state.compare.aFrom + 1) / span) * 100}%`;
+      elA.style.left = `${(state.compare.fromIdx / span) * 100}%`;
+      elA.style.width = `${((state.compare.toIdx - state.compare.fromIdx + 1) / span) * 100}%`;
     } else {
       elA.hidden = true;
     }
@@ -1415,7 +1431,7 @@ function computePeaks(h) {
     for (let j = Math.max(0, c.i - sep); j <= Math.min(activeCount - 1, c.i + sep); j++) used[j] = 1;
     out.push({
       bin: c.i, b0: c.b0, b1: c.b1, count: c.count,
-      t0: state.time.min + c.b0 * h.t_step, t1: state.time.min + (c.b1 + 1) * h.t_step, showSec,
+      t0: state.time.min + c.b0 * h.t_step, showSec,
     });
   }
   return out;
@@ -1538,7 +1554,7 @@ function updateSparkHoverText() {
   const maxBin = (active.active_bins || active.counts.length) - 1;
   if (sparkHoverBin > maxBin) { sparkHoverBin = -1; $("time-meta").textContent = defaultTimeMeta(); return; }
   const [b0, b1] = binSteps(active, sparkHoverBin);
-  const t0 = state.time.min + b0 * active.t_step, t1 = state.time.min + (b1 + 1) * active.t_step;
+  const t0 = state.time.min + b0 * active.t_step, t1 = state.time.min + (b1 + 1) * active.t_step - 1;
   const showSec = active.bin_buckets * active.t_step < 60;
   const tag = state.boxHist ? " in box" : "";
   $("time-meta").textContent = `${format(active.counts[sparkHoverBin] || 0)} pts${tag} · ${formatShortUtc(t0, showSec)} – ${formatShortUtc(t1, showSec)}`;
@@ -1616,7 +1632,7 @@ function syncCompareUI() {
   $("compare-bar").hidden = !on;
   $("in-view-label").textContent = on ? "Points on screen (B)" : "Points on screen";
   if (on) {
-    const wa = compareWindowA(), t = state.time, showSec = t.step < 60;
+    const wa = compareWindowA(), t = state.time, showSec = byTheSecond();
     const lbl = $("compare-a-lbl");
     lbl.textContent = `Baseline A: ${formatShortUtc(wa.t0, showSec)} → ${formatShortUtc(wa.t1, showSec)}`;
     lbl.title = `Window A: ${formatUtc(wa.t0)} → ${formatUtc(wa.t1)}`;
@@ -1634,23 +1650,22 @@ function enterCompareMode() {
   const t = state.time;
   if (!t || t.maxBucket < 1) return;
   stopPlay(false);
+  t.linked = null; // as many whole steps in both windows
   let bFrom = t.fromIdx, bTo = t.toIdx;
   if (bFrom === 0 && bTo === t.maxBucket) {
     // Full span selected: contrast First 25% vs Last 25% (or First Half vs Second Half on short timelines).
     const q = t.maxBucket >= 7 ? Math.floor(t.maxBucket / 4) : Math.floor(t.maxBucket / 2);
-    state.compare = { aFrom: 0, aTo: q };
+    state.compare = windowOf(0, q);
     t.fromIdx = Math.max(q + 1, t.maxBucket - q);
     t.toIdx = t.maxBucket;
   } else if (bFrom > 0) {
     // Active window becomes B; Window A is the immediately preceding equal-duration period.
     const w = bTo - bFrom;
-    const aTo = bFrom - 1;
-    const aFrom = Math.max(0, aTo - w);
-    state.compare = { aFrom, aTo };
+    state.compare = windowOf(Math.max(0, bFrom - 1 - w), bFrom - 1);
   } else {
     // Active window starts at bucket 0: keep it as baseline A and advance Window B forward so A is always earlier than B.
     const w = bTo - bFrom;
-    state.compare = { aFrom: bFrom, aTo: bTo };
+    state.compare = windowOf(bFrom, bTo);
     t.fromIdx = Math.min(t.maxBucket, bTo + 1);
     t.toIdx = Math.min(t.maxBucket, t.fromIdx + w);
   }
@@ -1670,17 +1685,16 @@ function syncTimeUI() {
   if (!t) return;
   // While it plays, the next window is set before the map shows it.
   const { fromIdx, toIdx } = playing ? state.committedWin || { fromIdx: 0, toIdx: t.maxBucket } : t;
-  const fromUtc = formatUtc(t.min + fromIdx * t.step);
-  const toUtc = formatUtc(t.min + toIdx * t.step);
+  const { t0, t1, linked } = windowOf(fromIdx, toIdx), fromUtc = formatUtc(t0), toUtc = formatUtc(t1);
   $("time-from").value = String(fromIdx);
   $("time-to").value = String(toIdx);
   $("time-from").setAttribute("aria-valuetext", fromUtc);
   $("time-to").setAttribute("aria-valuetext", toUtc);
   $("time-from-label").textContent = fromUtc;
   $("time-to-label").textContent = toUtc;
-  const filtered = fromIdx > 0 || toIdx < t.maxBucket;
-  $("time-reset").disabled = (!filtered && !state.compare) || t.maxBucket === 0;
-  $("time-compare").disabled = t.maxBucket < 1;
+  const filtered = !!linked || fromIdx > 0 || toIdx < t.maxBucket;
+  $("time-reset").disabled = !filtered && !state.compare;
+  $("time-compare").disabled = t.maxBucket < 1 && !state.compare;
   $("time-play").textContent = playing ? "Pause" : "Play";
   $("time-play").classList.toggle("on", playing);
   $("time-play").disabled = t.maxBucket === 0 || !!state.compare;
@@ -1700,14 +1714,15 @@ function syncTimeUI() {
     const p = btn.dataset.preset;
     btn.classList.toggle("on", !state.compare && t.maxBucket > 0 && (
       (p === "all" && !filtered) ||
-      (p === "first25" && fromIdx === 0 && toIdx === f25 && filtered) ||
-      (p === "last25" && fromIdx === l25 && toIdx === t.maxBucket && filtered)));
+      (p === "first25" && fromIdx === 0 && toIdx === f25 && filtered && !linked) ||
+      (p === "last25" && fromIdx === l25 && toIdx === t.maxBucket && filtered && !linked)));
   }
 }
 function applyTimeFilter(immediateHash = true, forceRefresh = false) {
   clearTimeout(timeTimer);
   timeTimer = null;
   if (!state.current || !state.time) return;
+  forgetLinked();
   syncTimeUI();
   const changed = forceRefresh || state.time.fromIdx !== state.time.appliedFrom ||
     state.time.toIdx !== state.time.appliedTo || state.contrast !== state.time.appliedContrast;
@@ -1762,6 +1777,7 @@ function invalidateCounts() {
   }
 }
 function scheduleTimeFilter() {
+  forgetLinked();
   syncTimeUI();
   if (state.compare) watchBehind(); else scheduleScrubFrame();
   invalidateCounts();
@@ -1824,6 +1840,7 @@ function startPlay() {
   invalidateCounts();
   invalidateHotspots(false);
   playing = true;
+  t.linked = null;
   if (t.fromIdx === 0 && t.toIdx === t.maxBucket) {
     playWidth = t.maxBucket >= 12 ? Math.max(1, Math.round(t.maxBucket / 12)) : 0;
     t.fromIdx = 0;
@@ -1850,22 +1867,25 @@ function onPlayFrameCommitted(alreadyOnVsync = true) {
   else if (alreadyOnVsync) advancePlayWindow();
   else playRaf = requestAnimationFrame(() => { playRaf = 0; advancePlayWindow(); });
 }
+// Shows the window that a button stands for.
+function pick(fromIdx, toIdx, force = false) {
+  const t = state.time, wasLinked = !!t.linked;
+  stopPlay(false);
+  Object.assign(t, { fromIdx, toIdx, linked: null });
+  applyTimeFilter(true, force || wasLinked);
+}
 function stepWindow(dir) {
   const t = state.time;
   if (!t || t.maxBucket === 0) return;
-  stopPlay(false);
   const w = t.toIdx - t.fromIdx;
   const delta = Math.max(1, Math.round((w + 1) / 4)) * dir;
   if (w >= t.maxBucket) {
-    const nw = Math.max(0, Math.round(t.maxBucket / 12));
-    t.fromIdx = dir > 0 ? 0 : Math.max(0, t.maxBucket - nw);
-    t.toIdx = Math.min(t.maxBucket, t.fromIdx + nw);
+    const nw = Math.max(0, Math.round(t.maxBucket / 12)), lo = dir > 0 ? 0 : Math.max(0, t.maxBucket - nw);
+    pick(lo, Math.min(t.maxBucket, lo + nw));
   } else {
     const lo = Math.min(Math.max(0, t.fromIdx + delta), t.maxBucket - w);
-    t.fromIdx = lo;
-    t.toIdx = lo + w;
+    pick(lo, lo + w);
   }
-  applyTimeFilter(true);
 }
 
 function initTime(dataset, hashTime = null) {
@@ -1890,33 +1910,27 @@ function initTime(dataset, hashTime = null) {
     syncCompareUI();
     return;
   }
-  const { min, max, step, bits } = dataset.time;
-  const maxBucket = step > 0 ? Math.max(0, Math.round((max - min) / step)) : 0;
-  let fromIdx = 0, toIdx = maxBucket;
-  let contrastOn = !!(hashTime && hashTime.contrast && maxBucket > 0);
-  if (hashTime && hashTime.hasDiff && maxBucket > 0) {
-    const aLo = hashTime.t0 <= min ? 0 : Math.ceil((hashTime.t0 - min) / step);
-    const aHi = Math.min(Math.floor((hashTime.t1 - min) / step), maxBucket);
-    const bLo = hashTime.t0b <= min ? 0 : Math.ceil((hashTime.t0b - min) / step);
-    const bHi = Math.min(Math.floor((hashTime.t1b - min) / step), maxBucket);
-    if (aLo >= 0 && aHi >= aLo && aLo <= maxBucket && bLo >= 0 && bHi >= bLo && bLo <= maxBucket) {
-      state.compare = { aFrom: aLo, aTo: aHi };
-      fromIdx = bLo;
-      toIdx = bHi;
-    } else if (aLo >= 0 && aHi >= aLo && aLo <= maxBucket) {
-      fromIdx = aLo;
-      toIdx = aHi;
-    }
-  } else if (hashTime && hashTime.hasWindow && maxBucket > 0) {
-    const lo = hashTime.t0 <= min ? 0 : Math.ceil((hashTime.t0 - min) / step);
-    const hi = Math.min(Math.floor((hashTime.t1 - min) / step), maxBucket);
-    if (lo >= 0 && hi >= 0 && lo <= hi && lo <= maxBucket) { fromIdx = lo; toIdx = hi; }
-  }
+  // Data that knows each point's second begins and ends anywhere in a step: grid is where its first step begins.
+  const { max, step, bits, grid } = dataset.time, min = grid ?? dataset.time.min;
+  const maxBucket = step > 0 ? Math.max(0, Math.floor((max - min) / step)) : 0;
+  const contrastOn = !!(hashTime && hashTime.contrast && maxBucket > 0);
   state.contrast = contrastOn;
-  state.time = {
-    min, max, step, bits, maxBucket, fromIdx, toIdx,
-    appliedFrom: fromIdx, appliedTo: toIdx, appliedContrast: contrastOn,
+  state.time = { min, max, step, bits, maxBucket, linked: null };
+  // The steps of a link's window. If the points' seconds aren't known, a step belongs to it that begins in it; if none does, the one around it is shown.
+  // If they are known, the window stays as it is. (Zones are counted by whole steps: openZones() widens it when they are there.)
+  const asked = (t0, t1) => {
+    const at = (t, round) => Math.min(Math.max(round((t - min) / step), 0), maxBucket);
+    const toIdx = at(t1, Math.floor), fromIdx = Math.min(at(t0, grid === undefined ? Math.ceil : Math.floor), toIdx), whole = windowOf(fromIdx, toIdx);
+    const same = t1 >= dataset.time.min && t0 <= max && (t0 <= whole.t0 || t0 <= dataset.time.min) && (t1 >= whole.t1 || t1 >= max);
+    return grid === undefined || same ? whole : { t0, t1, fromIdx, toIdx, linked: true };
   };
+  let shown = windowOf(0, maxBucket);
+  if (hashTime && hashTime.hasDiff && (maxBucket > 0 || grid !== undefined)) { // of data in one step, two parts of it
+    state.compare = asked(hashTime.t0, hashTime.t1);
+    shown = asked(hashTime.t0b, hashTime.t1b);
+  } else if (hashTime && hashTime.hasWindow) shown = asked(hashTime.t0, hashTime.t1);
+  const { fromIdx, toIdx } = shown;
+  Object.assign(state.time, { fromIdx, toIdx, linked: shown.linked ? shown : null, appliedFrom: fromIdx, appliedTo: toIdx, appliedContrast: contrastOn });
   $("time-from").max = String(maxBucket);
   $("time-to").max = String(maxBucket);
   $("time-from").disabled = maxBucket === 0;
@@ -2020,11 +2034,8 @@ $("time-hist-mode").addEventListener("click", () => {
 $("time-peak").addEventListener("click", () => {
   const t = state.time;
   if (!t || state.peaks.length === 0) return;
-  stopPlay(false);
   const pk = state.peaks[0];
-  t.fromIdx = Math.max(0, pk.b0);
-  t.toIdx = Math.min(t.maxBucket, pk.b1);
-  applyTimeFilter(true);
+  pick(Math.max(0, pk.b0), Math.min(t.maxBucket, pk.b1));
 });
 $("time-compare").addEventListener("click", () => {
   if (state.compare) exitCompareMode(true);
@@ -2034,26 +2045,26 @@ $("cmp-prev").addEventListener("click", () => {
   const t = state.time;
   if (!t || !state.compare || t.fromIdx === 0) return;
   const w = t.toIdx - t.fromIdx;
-  const aTo = t.fromIdx - 1;
-  const aFrom = Math.max(0, aTo - w);
-  state.compare = { aFrom, aTo };
+  t.linked = null;
+  state.compare = windowOf(Math.max(0, t.fromIdx - 1 - w), t.fromIdx - 1);
   syncCompareUI();
   applyTimeFilter(true, true);
 });
 $("cmp-swap").addEventListener("click", () => {
   const t = state.time;
   if (!t || !state.compare) return;
-  const oldA = { ...state.compare };
-  state.compare = { aFrom: t.fromIdx, aTo: t.toIdx };
-  t.fromIdx = oldA.aFrom;
-  t.toIdx = oldA.aTo;
+  const oldA = state.compare;
+  state.compare = windowOf(t.fromIdx, t.toIdx);
+  t.linked = oldA.linked ? oldA : null;
+  t.fromIdx = oldA.fromIdx;
+  t.toIdx = oldA.toIdx;
   syncCompareUI();
   applyTimeFilter(true, true);
 });
 $("cmp-pin-a").addEventListener("click", () => {
   const t = state.time;
   if (!t || !state.compare) return;
-  state.compare = { aFrom: t.fromIdx, aTo: t.toIdx };
+  state.compare = windowOf(t.fromIdx, t.toIdx);
   syncCompareUI();
   applyTimeFilter(true, true);
 });
@@ -2086,35 +2097,25 @@ $("time-to").addEventListener("change", (e) => {
 });
 $("time-reset").addEventListener("click", () => {
   if (!state.time) return;
-  stopPlay(false);
   const wasDiff = !!state.compare;
   state.compare = null;
   $("box-diff").hidden = true;
-  state.time.fromIdx = 0;
-  state.time.toIdx = state.time.maxBucket;
   if (wasDiff) syncCompareUI();
-  applyTimeFilter(true, wasDiff);
+  pick(0, state.time.maxBucket, wasDiff);
 });
 $("time-presets").addEventListener("click", (e) => {
   const btn = e.target.closest("button[data-preset]");
   if (!btn || !state.time || state.time.maxBucket === 0) return;
-  stopPlay(false);
-  const max = state.time.maxBucket, preset = btn.dataset.preset;
-  if (preset === "all") { state.time.fromIdx = 0; state.time.toIdx = max; }
-  else if (preset === "first25") { state.time.fromIdx = 0; state.time.toIdx = Math.floor(max / 4); }
-  else if (preset === "last25") { state.time.fromIdx = Math.ceil((max * 3) / 4); state.time.toIdx = max; }
-  applyTimeFilter(true);
+  const max = state.time.maxBucket;
+  pick(...{ all: [0, max], first25: [0, Math.floor(max / 4)], last25: [Math.ceil((max * 3) / 4), max] }[btn.dataset.preset]);
 });
 $("time-durations").addEventListener("click", (e) => {
   const btn = e.target.closest("button[data-dur]");
   if (!btn || !state.time || state.time.maxBucket === 0) return;
-  stopPlay(false);
   const t = state.time, durSec = Number(btn.dataset.dur);
   const w = Math.max(0, Math.min(t.maxBucket, Math.round(durSec / t.step) - 1));
-  const lo = Math.min(t.fromIdx, t.maxBucket - w);
-  t.fromIdx = Math.max(0, lo);
-  t.toIdx = Math.min(t.maxBucket, t.fromIdx + w);
-  applyTimeFilter(true);
+  const lo = Math.max(0, Math.min(t.fromIdx, t.maxBucket - w));
+  pick(lo, Math.min(t.maxBucket, lo + w));
 });
 
 // ---- Auto-discovered Hotspots & Biggest Changes (rings + ranked list) ----

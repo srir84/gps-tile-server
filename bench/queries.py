@@ -934,10 +934,12 @@ def build_and_verify_manifest(
     cold_per_class=20,
     max_nudge_rounds=3,
     allow_residual_ambig=False,
+    time_step=None,
 ):
     """End-to-end: sample raw anchors -> generate frozen manifest -> run independent raw oracle ->
     nudge any ±2-unit edge-ambiguous boxes -> fail unless 0 ambiguity (or allow_residual_ambig=True) ->
-    atomically write JSON + pixels."""
+    atomically write JSON + pixels.
+    time_step: windows begin and end so many seconds apart (step 49 asks with 1), else at the borders of the dataset's own time steps."""
     if dataset == "tdrive":
         raw_inputs = sorted(glob.glob(str(ROOT / "data/raw/tdrive_txt/*.txt")))
         check_paths_no_alias(
@@ -967,7 +969,7 @@ def build_and_verify_manifest(
 
     spec = DATASET_SPECS[dataset]
     manifest = generate_manifest(
-        dataset, anchors, st["time_min"], st["time_max"], spec["time_step"],
+        dataset, anchors, st["time_min"], st["time_max"], time_step or spec["time_step"],
         seed=seed, per_class=per_class, cold_per_class=cold_per_class,
         raw_valid_count=st["imported"],
     )
@@ -1013,6 +1015,8 @@ def parse_args(argv=None):
     ap.add_argument("--max-nudge-rounds", type=int, default=3)
     ap.add_argument("--allow-residual-ambig", action="store_true",
                     help="Accept residual ±2-unit edge halo hits after max-nudge-rounds (e.g. dense urban grids)")
+    ap.add_argument("--time-step", type=int, default=None,
+                    help="Windows begin and end at multiples of so many seconds after the first point, 1: at any second (default: the dataset's time step)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--pixels-out", required=True)
     return ap.parse_args(argv)
@@ -1023,7 +1027,7 @@ def main(argv=None):
     m = build_and_verify_manifest(
         args.dataset, args.out, args.pixels_out,
         seed=args.seed, per_class=args.per_class, cold_per_class=args.cold_per_class,
-        max_nudge_rounds=args.max_nudge_rounds, allow_residual_ambig=args.allow_residual_ambig,
+        max_nudge_rounds=args.max_nudge_rounds, allow_residual_ambig=args.allow_residual_ambig, time_step=args.time_step,
     )
     print(json.dumps({
         "dataset": m["dataset"],

@@ -57,17 +57,13 @@ enum area_points_status area_points_checked(const struct tilefile *tf, const str
                                             int (*emit)(uint32_t x, uint32_t y, void *context), void *context,
                                             uint64_t *emitted_out);
 
-/* Time-filtered variants (Step 21): inclusive closed interval [t0, t1] over quantized timestamps. */
+/* Of timed data: the points from t0 to t1, both included. A point's time is what the file knows of it: its second, or the start of its time step. */
 int area_count_checked_time(const struct tilefile *tf, const struct area_box *box, int64_t t0, int64_t t1,
                             uint64_t *count_out, struct area_stats *stats);
-enum area_points_status area_points_checked_time(const struct tilefile *tf, const struct area_box *box,
-                                                 int64_t t0, int64_t t1, uint64_t limit,
-                                                 int (*emit)(uint32_t x, uint32_t y, void *context), void *context,
-                                                 uint64_t *emitted_out);
-enum area_points_status area_points_checked_time_bkt(const struct tilefile *tf, const struct area_box *box,
-                                                     int has_time, int64_t t0, int64_t t1, uint64_t limit,
-                                                     int (*emit)(uint32_t x, uint32_t y, uint16_t bkt, void *context),
-                                                     void *context, uint64_t *emitted_out);
+/* All points, or with has_time those from t0 to t1; `time` says something only with include_time. */
+enum area_points_status area_points_checked_time(const struct tilefile *tf, const struct area_box *box, int has_time, int64_t t0, int64_t t1,
+                                                 int include_time, uint64_t limit, int (*emit)(uint32_t x, uint32_t y, int64_t time, void *context),
+                                                 void *context, uint64_t *emitted_out);
 
 /* Wavelet-Matrix time histogram for a spatial box (Step 28): req_bins must be 64, 128, or 256.
  * Always emits exact `bins == req_bins` entries, each `bin_buckets` (a power of two) time steps long. Bins begin at
@@ -195,7 +191,7 @@ struct area_polygon {
 
 struct area_poly_row {
     uint32_t x, y;
-    uint16_t bucket;
+    int64_t time; /* if asked for */
 };
 
 struct area_poly_request {

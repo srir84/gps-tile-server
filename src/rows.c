@@ -93,9 +93,11 @@ enum area_status rows_find(const struct tilefile *tf, const struct manifest *m, 
             struct wm_time_filter flt;
             if (wm_make_filter(wm_get_params(tilefile_wm(f->tf)), w->t0, w->t1, &flt) != 0 || flt.empty)
                 continue;
-            f->by_time = flt.active;
-            f->lo = flt.lo;
-            f->end = flt.hi + 1u;
+            f->in = flt;
+        }
+        if (tilefile_has_time(f->tf)) {
+            const struct wm_params *p = wm_get_params(tilefile_wm(f->tf));
+            f->seconds = p->seconds && p->t_step > 1u;
         }
         enum area_status st = find_in_file(w, &lim, &left, f, why);
         if (st != AREA_OK) {
@@ -143,33 +145,65 @@ static enum area_status ask_order(struct rows_set *s, const struct rows_file *f,
     return st;
 }
 
-/* The file's first and last time bucket that count, the last one plus 1. */
-static void bucket_range(const struct rows_file *f, const struct wm_params *p, uint32_t *lo, uint32_t *end)
+/* before[i] = the file's rows in this step of time at its seconds before i, for i = 0..t_step. Allocates *before if it is NULL. */
+static enum area_status seconds_of(struct rows_set *s, const struct rows_file *f, uint32_t bucket, uint64_t **before)
 {
-    *lo = f->by_time ? f->lo : 0u;
-    *end = f->by_time ? f->end : p->max_bucket + 1u;
+    const size_t step = wm_get_params(tilefile_wm(f->tf))->t_step;
+    if (*before == NULL)
+        *before = sys_malloc((step + 1u) * sizeof **before);
+    struct wm_cursor *c = time_cursor(s, f);
+    enum area_status st = *before != NULL && c != NULL ? AREA_OK : AREA_NO_MEMORY;
+    if (st == AREA_OK) {
+        memset(*before, 0, (step + 1u) * sizeof **before);
+        st = wm_seconds_count(c, f->iv, f->n, bucket, *before + 1) == 0 ? AREA_OK : from_wm(c);
+    }
+    wm_cursor_release(c);
+    for (size_t i = 0u; st == AREA_OK && i < step; i++)
+        (*before)[i + 1u] += (*before)[i];
+    return st;
+}
+
+/* at[i].rank = how many of the file's rows are earlier than when[i], in seconds after its epoch; these ascend. */
+static enum area_status count_before(struct rows_set *s, const struct rows_file *f, const uint64_t *when, size_t m, struct wm_order *at)
+{
+    const struct wm_params *p = wm_get_params(tilefile_wm(f->tf));
+    for (size_t i = 0u; i < m; i++) { /* a row without a second has the time at which its step starts: all of a step are earlier than its middle */
+        const uint64_t past = when[i] % p->t_step;
+        at[i].bucket = (uint32_t)(when[i] / p->t_step) + (past != 0u && !p->seconds);
+        at[i].second = p->seconds ? (uint32_t)past : 0u;
+    }
+    return ask_order(s, f, at, m, 0);
+}
+
+/* The times that count in a file: from *first to *end - 1, in seconds after its epoch. */
+static void limits_of(const struct rows_file *f, const struct wm_params *p, uint64_t *first, uint64_t *end)
+{
+    const uint64_t step = p->t_step;
+    *first = f->in.active ? f->in.lo * step + f->in.from : 0u;
+    *end = f->in.active ? f->in.hi * step + (f->in.end != 0u ? f->in.end : step) : (p->max_bucket + UINT64_C(1)) * step;
 }
 
 enum area_status rows_histogram(struct rows_set *s, const int64_t *edges, uint32_t edge_count, uint64_t *counts)
 {
     memset(counts, 0, (edge_count - 1u) * sizeof *counts);
-    struct wm_order *ask = sys_malloc(edge_count * sizeof *ask);
-    enum area_status st = ask != NULL ? AREA_OK : AREA_NO_MEMORY;
+    struct wm_order *at = sys_malloc(edge_count * sizeof *at);
+    uint64_t *when = sys_malloc(edge_count * sizeof *when);
+    enum area_status st = at != NULL && when != NULL ? AREA_OK : AREA_NO_MEMORY;
     for (uint32_t i = 0u; st == AREA_OK && i < s->n; i++) {
         const struct rows_file *f = &s->file[i];
         const struct wm_params *p = wm_get_params(tilefile_wm(f->tf));
-        uint32_t lo, end;
-        bucket_range(f, p, &lo, &end);
-        for (uint32_t k = 0u; k < edge_count; k++) { /* the first bucket at or after the edge */
+        uint64_t first, end;
+        limits_of(f, p, &first, &end);
+        for (uint32_t k = 0u; k < edge_count; k++) {
             const uint64_t d = edges[k] > p->t_epoch ? (uint64_t)edges[k] - (uint64_t)p->t_epoch : 0u;
-            const uint64_t b = d / p->t_step + (d % p->t_step != 0u);
-            ask[k].bucket = b < lo ? lo : b > end ? end : (uint32_t)b;
+            when[k] = d < first ? first : d > end ? end : d;
         }
-        st = ask_order(s, f, ask, edge_count, 0);
+        st = count_before(s, f, when, edge_count, at);
         for (uint32_t k = 0u; st == AREA_OK && k + 1u < edge_count; k++)
-            counts[k] += ask[k + 1u].rank - ask[k].rank;
+            counts[k] += at[k + 1u].rank - at[k].rank;
     }
-    free(ask);
+    free(when);
+    free(at);
     return st;
 }
 
@@ -185,9 +219,11 @@ enum area_status rows_quantiles(struct rows_set *s, const double *q, uint32_t q_
     enum area_status st = AREA_OK;
     for (uint32_t i = 0u; st == AREA_OK && i < s->n; i++) {
         const struct rows_file *f = &s->file[i];
-        struct wm_order at[2] = {{.rank = 0u, .bucket = f->lo}, {.rank = f->rows, .bucket = f->end}};
-        if (f->by_time)
-            st = ask_order(s, f, at, 2u, 0);
+        struct wm_order at[2] = {{.rank = 0u}, {.rank = f->rows}};
+        uint64_t when[2];
+        limits_of(f, wm_get_params(tilefile_wm(f->tf)), &when[0], &when[1]);
+        if (f->in.active)
+            st = count_before(s, f, when, 2u, at);
         skip[i] = at[0].rank;
         have[i] = at[1].rank - at[0].rank;
         n += have[i];
@@ -214,15 +250,33 @@ enum area_status rows_quantiles(struct rows_set *s, const double *q, uint32_t q_
     uint64_t before = 0u;
     uint32_t done = 0u;
     for (uint32_t i = 0u; st == AREA_OK && i < s->n; before += have[i++]) {
-        const struct wm_params *p = wm_get_params(tilefile_wm(s->file[i].tf));
-        struct wm_order ask[ROWS_MAX_SHARES];
+        const struct rows_file *f = &s->file[i];
+        const struct wm_params *p = wm_get_params(tilefile_wm(f->tf));
+        struct wm_order ask[ROWS_MAX_SHARES], step[ROWS_MAX_SHARES]; /* step[k].rank: the rows before the step in which ask[k]'s row is */
         uint32_t m = 0u;
         for (; done + m < q_count && rank[done + m] - before < have[i]; m++)
             ask[m].rank = skip[i] + (rank[done + m] - before);
         if (m > 0u)
-            st = ask_order(s, &s->file[i], ask, m, 1);
-        for (uint32_t k = 0u; st == AREA_OK && k < m; k++)
-            times[whose[done + k]] = (int64_t)((uint64_t)p->t_epoch + (uint64_t)ask[k].bucket * p->t_step);
+            st = ask_order(s, f, ask, m, 1);
+        const int seconds = p->seconds && p->t_step > 1u;
+        memcpy(step, ask, m * sizeof *step);
+        if (st == AREA_OK && m > 0u && seconds)
+            st = ask_order(s, f, step, m, 0);
+        uint64_t *earlier = NULL;
+        for (uint32_t k = 0u; st == AREA_OK && k < m; k++) {
+            if (seconds && (k == 0u || step[k].bucket != step[k - 1u].bucket))
+                st = seconds_of(s, f, step[k].bucket, &earlier);
+            uint32_t second = 0u, past = p->t_step; /* the last second with no more rows of its step before it than ask[k]'s has */
+            while (st == AREA_OK && seconds && past - second > 1u) {
+                const uint32_t mid = second + (past - second) / 2u;
+                if (earlier[mid] <= ask[k].rank - step[k].rank)
+                    second = mid;
+                else
+                    past = mid;
+            }
+            times[whose[done + k]] = (int64_t)((uint64_t)p->t_epoch + (uint64_t)ask[k].bucket * p->t_step + second);
+        }
+        free(earlier);
         done += m;
     }
     return st;
@@ -242,7 +296,7 @@ static enum area_status keep_hits(struct rows_set *s, const struct rows_file *f,
         const size_t m = *n - at < COUNT_BATCH ? *n - at : COUNT_BATCH;
         for (size_t i = 0u; i < m; i++)
             iv[i] = (struct wm_interval){c[at + i].at, c[at + i].at + c[at + i].n};
-        if (wm_range_count_many(cur, iv, m, f->lo, f->end - 1u, hits) != 0)
+        if (wm_window_count_many(cur, iv, m, &f->in, hits) != 0)
             st = from_wm(cur);
         for (size_t i = 0u; st == AREA_OK && i < m; i++) {
             if (hits[i] == 0u)
@@ -289,7 +343,7 @@ enum area_status rows_make_plan(struct rows_plan *p)
         free(f->iv); /* the chunks say it all */
         f->iv = NULL;
         f->n = 0u;
-        enum area_status st = f->by_time ? keep_hits(&p->set, f, c, &n) : AREA_OK;
+        enum area_status st = f->in.active ? keep_hits(&p->set, f, c, &n) : AREA_OK;
         if (st != AREA_OK)
             return st;
         for (size_t k = 0u; k < n; k++)
@@ -327,7 +381,7 @@ void rows_plan_free(struct rows_plan *p)
     p->piece = NULL;
 }
 
-enum area_status rows_times(const struct rows_plan *p, size_t first, size_t end, int exact, uint16_t *out)
+enum area_status rows_times(const struct rows_plan *p, size_t first, size_t end, int exact, uint16_t *when)
 {
     const struct rows_file *f = &p->set.file[p->chunk[first].file];
     struct wm_interval *iv = sys_malloc((end - first) * sizeof *iv);
@@ -335,17 +389,22 @@ enum area_status rows_times(const struct rows_plan *p, size_t first, size_t end,
     enum area_status st = iv != NULL && c != NULL ? AREA_OK : AREA_NO_MEMORY;
     for (size_t i = first; st == AREA_OK && i < end; i++)
         iv[i - first] = (struct wm_interval){p->chunk[i].at, p->chunk[i].at + p->chunk[i].n};
-    if (st == AREA_OK &&
-        wm_extract_many(c, iv, end - first, f->by_time ? f->lo : 0u, f->by_time ? f->end - 1u : UINT32_MAX, exact, out) != 0)
+    const struct wm_time_filter all = {.hi = UINT32_MAX};
+    if (st == AREA_OK && wm_extract_times(c, iv, end - first, f->in.active ? &f->in : &all, exact, when, f->seconds ? when + ROWS_PIECE : NULL) != 0)
         st = from_wm(c);
     wm_cursor_release(c);
     free(iv);
     return st;
 }
 
-static int in_window(const struct rows_file *f, uint16_t bucket)
+static uint16_t second_of(const struct rows_file *f, const uint16_t *when, uint32_t i)
 {
-    return !f->by_time || (uint32_t)bucket - f->lo < f->end - f->lo;
+    return f->seconds ? when[ROWS_PIECE + i] : 0u;
+}
+
+static int in_window(const struct rows_file *f, const uint16_t *when, uint32_t i)
+{
+    return !f->in.active || wm_inside(&f->in, when[i], second_of(f, when, i));
 }
 
 static int copy_keys(const uint64_t *keys, size_t n, void *ctx)
@@ -380,7 +439,8 @@ static enum area_status read_part(struct gpt2_cursor *cur, const struct rows_fil
         out->key[n] = out->key[before + i - from];
         out->place[n] = (uint16_t)i;
         out->bucket[n] = when[i];
-        n += (uint32_t)in_window(f, when[i]);
+        out->second[n] = second_of(f, when, i);
+        n += (uint32_t)in_window(f, when, i);
     }
     out->n = n;
     return AREA_OK;
@@ -396,7 +456,8 @@ enum area_status rows_read(const struct rows_plan *p, size_t chunk, const uint16
         for (uint32_t i = 0u; i < c->n; i++) {
             out->place[out->n] = (uint16_t)i;
             out->bucket[out->n] = when != NULL ? when[i] : 0u;
-            out->n += (uint32_t)(when == NULL || in_window(f, when[i]));
+            out->second[out->n] = when != NULL ? second_of(f, when, i) : 0u;
+            out->n += (uint32_t)(when == NULL || in_window(f, when, i));
         }
         return out->n != c->hits ? AREA_DATA_ERROR : AREA_OK;
     }
@@ -408,9 +469,9 @@ enum area_status rows_read(const struct rows_plan *p, size_t chunk, const uint16
     for (uint32_t at = 0u, next; st == AREA_OK && at < c->n; at = next) {
         next = at + FOR64_BLOCK - (uint32_t)((c->at + at) % FOR64_BLOCK);
         next = next < c->n ? next : c->n;
-        int any = when == NULL || !f->by_time;
+        int any = when == NULL || !f->in.active;
         for (uint32_t i = at; !any && i < next; i++)
-            any = in_window(f, when[i]);
+            any = in_window(f, when, i);
         if (any && end != at) {
             st = read_part(cur, f, c, from, end, when, out);
             from = at;

@@ -1,10 +1,10 @@
 /* two_orders.c: asks a .gpt2 that has its points by place and by time (build --by-time) each question both ways, and once more as the
- * program itself chooses, and times it. For tests/validate/step-47.sh: it is linked with the program's own objects.
+ * program itself chooses, and times it. For tests/validate/step-47.sh and step-49.sh: it is linked with the program's own objects.
  *
- * two_orders FILE.gpt2 < QUESTIONS, one per line: CLASS box X0 Y0 X1 Y1 T0 T1 POINTS, or CLASS tile Z X Y T0 T1 POINTS (both times
- * included; POINTS may be - if nobody knows). Prints for each: CLASS, whether the choice is by time, three times in ms: by place, by time,
- * as chosen, and for the first two how many reads they make and how often they would wait for a disk (see seen()). Every answer must have
- * POINTS points, and a tile the same pixels both ways. Nothing is in the cache when a question is asked. */
+ * two_orders FILE.gpt2 [steps] < QUESTIONS (steps: as if the file didn't know its points' seconds), one per line: CLASS box X0 Y0 X1 Y1 T0 T1
+ * POINTS, or CLASS tile Z X Y T0 T1 POINTS (both times included; POINTS may be - if nobody knows). Prints for each: CLASS, whether the choice is
+ * by time, three times in ms: by place, by time, as chosen, and for the first two how many reads they make and how often they would wait for a
+ * disk (see seen()). Every answer must have POINTS points, and a tile the same pixels both ways. Nothing is in the cache when a question is asked. */
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -57,10 +57,13 @@ int main(int argc, char **argv)
     static const int ways[3] = {1, 2, 0}; /* by place, by time, the program's choice */
     struct tilefile tf;
     char class[64], kind[8];
-    if (argc != 2 || tilefile_open(argv[1], &tf) != TILEFILE_OK || tf.v2 == NULL || gpt2_time_order_bytes(tf.v2) == 0u) {
+    if (argc < 2 || argc > 3 || (argc == 3 && strcmp(argv[2], "steps") != 0) || tilefile_open(argv[1], &tf) != TILEFILE_OK || tf.v2 == NULL ||
+        gpt2_time_order_bytes(tf.v2) == 0u) {
         fprintf(stderr, "want a .gpt2 made with --by-time\n");
         return 2;
     }
+    if (argc == 3)
+        gpt2_use_seconds(tf.v2, 0);
     struct stat st;
     const size_t pages = gpt2_fd(tf.v2) >= 0 && fstat(gpt2_fd(tf.v2), &st) == 0 ? (size_t)(st.st_size / 4096 + 1) : 0u;
     disk.pages = malloc(pages + 1u);

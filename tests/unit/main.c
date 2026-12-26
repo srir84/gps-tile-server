@@ -24,6 +24,7 @@ int main(void)
     check_suite(wm_cases, wm_cases_count);
     check_suite(timeorder_cases, timeorder_cases_count);
     check_suite(zones_cases, zones_cases_count);
+    check_suite(seconds_cases, seconds_cases_count);
     check_suite(ahead_cases, ahead_cases_count);
     check_suite(server_cases, server_cases_count);
     check_suite(verify_cases, verify_cases_count);

@@ -22,7 +22,10 @@
 
 /* NOINLINE keeps a function on its own: called from several places it is there once, or it is compiled in another way than its caller.
  * SELDOM is for what runs once for a file or a command and not for each question, in the modules that the Makefile builds with -O2: small
- * instead of fast. ALWAYS_INLINE is for a function that is to be compiled in several ways, once in each of its callers. */
+ * instead of fast. SMALL is the same for what runs once for a question, a level or a block, because its time goes into the loops over points and
+ * pixels that it calls; those are HOT, or GCC would make them small as well, also when they only call something SMALL each time. (With -O2, GCC
+ * makes these modules a third larger than clang does.)
+ * ALWAYS_INLINE is for a function that is to be compiled in several ways, once in each of its callers. */
 #if defined(__clang__) || defined(__GNUC__)
 #define ALWAYS_INLINE static inline __attribute__((always_inline))
 #else
@@ -31,12 +34,18 @@
 #if defined(__clang__)
 #define NOINLINE __attribute__((noinline))
 #define SELDOM __attribute__((minsize))
+#define SMALL
+#define HOT
 #elif defined(__GNUC__)
 #define NOINLINE __attribute__((noinline))
 #define SELDOM __attribute__((cold))
+#define SMALL __attribute__((cold))
+#define HOT __attribute__((hot, noinline))
 #else
 #define NOINLINE
 #define SELDOM
+#define SMALL
+#define HOT
 #endif
 
 #ifdef GPSTILES_FAULT_INJECT

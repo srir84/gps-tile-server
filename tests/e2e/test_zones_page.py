@@ -229,7 +229,7 @@ def test_every_zone_has_the_color_of_its_points():
             # Two times.
             chrome.js("$('time-compare').click(); 0")
             chrome.wait("state.committedCompare && " + SETTLED)
-            windows = chrome.js("[state.time.fromIdx, state.time.toIdx, state.compare.aFrom, state.compare.aTo]")
+            windows = chrome.js("[state.time.fromIdx, state.time.toIdx, state.compare.fromIdx, state.compare.toIdx]")
             check(chrome, look, "a comparison", lo=windows[0], hi=windows[1], before=windows[2:])
             chrome.js("$('time-compare').click(); 0")
             # Elsewhere, and nearer or farther.
@@ -296,7 +296,7 @@ def test_the_numbers_of_the_zones_are_at_hand():
             # The file of all zones is of the time that is shown.
             _, head, body = http.http_req(server.port, chrome.js("$('zones-csv').getAttribute('href')"))
             assert head["Content-Type"].startswith("text/csv") and body == http.http_req(
-                server.port, f"/api/datasets/town/zonal?zones=areas&t0={EPOCH + 40 * STEP}&t1={EPOCH + 90 * STEP}&format=csv")[2]
+                server.port, f"/api/datasets/town/zonal?zones=areas&t0={EPOCH + 40 * STEP}&t1={EPOCH + 91 * STEP - 1}&format=csv")[2]
             assert body.decode().splitlines()[1] == f'"1","block 00",{http.fmt_utc(EPOCH + 40 * STEP)},{look.points(40, 90)["block 00"]}'
             # One point is a point.
             step = next(t for t in range(town.steps) if sorted(look.points(t, t).values())[-4:-1].count(1) > 0)
@@ -316,12 +316,12 @@ def test_the_numbers_of_the_zones_are_at_hand():
             # Two times.
             chrome.js("$('time-compare').click(); 0")
             chrome.wait("state.committedCompare && " + SETTLED)
-            lo, hi, *before = chrome.js("[state.time.fromIdx, state.time.toIdx, state.compare.aFrom, state.compare.aTo]")
+            lo, hi, *before = chrome.js("[state.time.fromIdx, state.time.toIdx, state.compare.fromIdx, state.compare.toIdx]")
             listed(look.points(lo, hi), look.points(*before))
             hovered(look.points(lo, hi), look.points(*before))
             assert chrome.js("[$('hotspots-title').textContent, $('legend-title').textContent]") == ["BIGGEST CHANGES", "CHANGE (B − A PER ZONE)"]
             link, title = chrome.js("[$('zones-csv').getAttribute('href'), $('zones-csv').title]")
-            assert f"t0={EPOCH + lo * STEP}&t1={EPOCH + hi * STEP}&" in link and title.endswith(" of Window B"), (link, title)
+            assert f"t0={EPOCH + lo * STEP}&t1={EPOCH + (hi + 1) * STEP - 1}&" in link and title.endswith(" of Window B"), (link, title)
             chrome.js("$('time-compare').click(); 0")
             chrome.wait("!state.committedCompare && " + SETTLED)
             assert chrome.js("$('hotspots-title').textContent") == "BUSIEST ZONES"

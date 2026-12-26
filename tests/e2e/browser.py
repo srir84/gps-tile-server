@@ -109,7 +109,7 @@ class Browser:
         while (end := self.buffer.find(b"\0")) < 0:
             ready, _, _ = select.select([self.reader], [], [], max(deadline - time.monotonic(), 0))
             if not ready:
-                raise TimeoutError("Chrome didn't answer in time")
+                raise TimeoutError
             chunk = os.read(self.reader, 1 << 20)
             if not chunk:
                 raise EOFError("Chrome closed its pipe")
@@ -129,7 +129,10 @@ class Browser:
             data = data[os.write(self.writer, data):]
         deadline = time.monotonic() + timeout
         while True:
-            answer = self._read(deadline)
+            try:
+                answer = self._read(deadline)
+            except TimeoutError:
+                raise TimeoutError(f"Chrome didn't answer within {timeout} s: {method} {message['params'].get('expression', '')[:200]}") from None
             if answer.get("id") == self.next_id:
                 if "error" in answer:
                     raise RuntimeError(f"{method}: {answer['error']}")

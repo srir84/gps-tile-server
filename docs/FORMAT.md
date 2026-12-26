@@ -112,7 +112,7 @@ Exact section order and adjacency (no hidden gaps; `0..63` verified `0x00` align
 | 8 | 4 | `u32` | `version` | `2` (`0` = unfinished placeholder) |
 | 12 | 4 | `u32` | `header_size` | `512` |
 | 16 | 4 | `u32` | `header_crc32` | `crc32(0, hdr_with_16_19_zeroed, 512)` |
-| 20 | 4 | `u32` | `flags` | Bit 0 (`GPT2_FLAG_WM_TIME = 1`): WM present (requires `N > 0`). Bit 1 (`GPT2_FLAG_EPOCH_SLOT = 2`): epoch-grid aligned segment (REQUIRES bit 0). Bit 2 (`GPT2_FLAG_LOCAL_WM_BASE = 4`): the time index counts from inside the slot, §4.6 (REQUIRES bit 1). Bit 3 (`GPT2_FLAG_SECTIONS = 8`): further sections, §4.8. Bits 4..31 MUST be `0`, so `flags` is `0`, `1`, `3` or `7`, or one of these and 8 |
+| 20 | 4 | `u32` | `flags` | Bit 0 (`GPT2_FLAG_WM_TIME = 1`): WM present (requires `N > 0`). Bit 1 (`GPT2_FLAG_EPOCH_SLOT = 2`): epoch-grid aligned segment (REQUIRES bit 0). Bit 2 (`GPT2_FLAG_LOCAL_WM_BASE = 4`): the time index counts from inside the slot, §4.6 (REQUIRES bit 1). Bit 3 (`GPT2_FLAG_SECTIONS = 8`): further sections, §4.8. Bit 4 (`GPT2_FLAG_SECONDS = 16`): the points' seconds are known, §4.9 (REQUIRES bit 0). Bits 5..31 MUST be `0` |
 | 24 | 8 | `u64` | `count` | Number of points `N` |
 | 32 | 16 | `4 × u32` | `bounds` | `min_x, min_y, max_x, max_y` (all `0` when `N == 0`; else exact point bounds) |
 | 48 | 16 | `4 × u32` | `view_box` | `view_min_x, view_min_y, view_max_x, view_max_y` (exact 5%-trimmed `cut = N // 20` 65,536-unit bucket box; all `0` when `N == 0`) |
@@ -131,8 +131,8 @@ Exact section order and adjacency (no hidden gaps; `0..63` verified `0x00` align
 | 340 | 4 | `u32` | `pidx_crc32` | `crc32(0, file[pidx_off .. pidx_off + 32 * P))` (`0` when `P == 0`) |
 | 344 | 8 | `u64` | `wm_off` | `0` if `!(flags & 1)`, else `align64(pidx_off + 32 * P)`, or `align64` of the end of the last further section (§4.8) |
 | 352 | 8 | `u64` | `wm_bytes` | `0` if `!(flags & 1)`, else `file_size - wm_off == wm_section_bytes(N, wm_bits)` |
-| 360 | 8 | `i64` | `t_epoch` | `0` if `!(flags & 1)`. If `flags & 7` is `1`: earliest quantized data timestamp `t_min` in `[IMPORT_TIME_MIN, IMPORT_TIME_MAX]`. If it is `3`: the slot's start `E = A + slot_index * 65536 * t_step`. If it is `7`: `E + base * t_step` with the `base > 0` of §4.6 |
-| 368 | 4 | `u32` | `t_step` | `0` if `!(flags & 1)`, else `>= 1` |
+| 360 | 8 | `i64` | `t_epoch` | `0` if `!(flags & 1)`. If `flags & 7` is `1`: the earliest point's timestamp `t_min`, in `[IMPORT_TIME_MIN, IMPORT_TIME_MAX]`. If it is `3`: the slot's start `E = A + slot_index * 65536 * t_step`. If it is `7`: `E + base * t_step` with the `base > 0` of §4.6 |
+| 368 | 4 | `u32` | `t_step` | `0` if `!(flags & 1)`, else `>= 1`. At most `65536` if `flags & 16` (§4.9) |
 | 372 | 4 | `u32` | `wm_crc32` | `0` if `!(flags & 1)`, else `crc32(hdr192 \|\| chunk_crcs \|\| chunk_ones)` |
 | 376 | 4 | `u32` | `wm_bits` | `0` if `!(flags & 1)`, else canonical minimal width `max(1, bit_width(max_bucket))` in `1..16` |
 | 380 | 8 | `i64` | `grid_anchor` | `0` if `!(flags & 2)`, else global grid anchor `A` in `[IMPORT_TIME_MIN, IMPORT_TIME_MAX]` |
@@ -268,6 +268,28 @@ Let `M = max_bucket + 1` (§4.5), and `c[k]` the number of points in bucket `k` 
 When it opens a file, a reader that uses `TORD` checks the tables: the CRC-32, that `ends` doesn't descend and ends with `N`, that each superblock has a length that is possible for its number of codes, and the order of `first_keys`. When it uses a superblock, it checks that against its CRC-32, its encoding, its `first_key` and the next one in the same bucket, which its last code MUST NOT exceed: a reader counts a superblock as a whole when these two are inside a box. What it can't see without reading everything is whether both orders hold the same points.
 
 **The points are those of §4.2 with the times of §4.5.** The pyramid and `TORD` are made from them. A program that writes a new file from this one takes the points from there and makes the others anew. Where `TORD` says something else under right checksums, the file was written wrongly, and a reader that asks `TORD` gives a wrong number. `gpstiles verify` finds that: for each bucket it makes a 64-bit number from the codes in their order, once from either side, and compares the two. Two different lists have the same number by accident once in 2⁶⁴ times; it is no protection against somebody who looks for such lists. A tile's total is known from §4.2 and §4.5 in any case, so a reader SHOULD refuse a tile for which `TORD` gives another. (That doesn't find points in the wrong pixels of the right tile.)
+
+### 4.9 The Points' Seconds (`flags & 16`)
+
+The time index knows in which time step a point is: `b = floor((ts - t_epoch) / t_step)`. With this bit the file knows the rest, too, `s = (ts - t_epoch) mod t_step`, and with it each point's own time `ts = t_epoch + b * t_step + s`. It REQUIRES bit 0 and `t_step <= 65536`.
+
+- With `t_step == 1` there is nothing more to store: every `s` is `0`, and the file MUST NOT have a section `SECS`.
+- With a longer step it MUST have one. Without this bit it MUST NOT.
+
+**`SECS`** (§4.8) holds the `N` numbers `s`, each in `R = bit_width(t_step - 1)` bits (`1..16`), one right behind the other, LSB-first packed like the deltas of §4.2: bit `k` of a chunk's `i`-th number (`i` from `0`) is bit `(i * R + k) mod 8` of the chunk's byte `floor((i * R + k) / 8)`. In a file that has `TORD`, too, either section may come first.
+
+**Their order** is that of the time index's lowest level (§4.5), where the walk that finds a point's bucket ends: the buckets by their numbers with the `wm_bits` bits reversed, and the points of a bucket by place (§4.2). With `wm_bits == 3` these are buckets 0, 4, 2, 6, 1, 5, 3, 7. So a reader that knows a point's bucket knows where its second is, and the seconds of one bucket lie in one piece.
+
+**Chunks.** `SECS` is a row of chunks of 4,096 bytes, numbered from `0`. Each holds `V = floor(32736 / R)` numbers in its first 4,092 bytes, then its CRC-32 (`u32`). `offset` is the first chunk's place, and `size == 4096 * ceil(N / V)`: the last chunk is as long as the others. There are at most `2^32` chunks. All bits that hold no point's number are `0`: those behind the `V`-th number of a chunk, and the numbers behind the `N`-th.
+
+**Checksums.** Let `p[j]` be the CRC-32 of the first 4,092 bytes of chunk `j`. The section's `crc32` in the header is the CRC-32 of the list `p[0], p[1], ...` (`u32` each). The CRC-32 at the end of chunk `j` goes over its first 4,092 bytes and then over two more numbers that aren't stored there: the section's `crc32` and `j` (`u32` each). So a chunk of another file, or one from another place, doesn't pass for the right one, although a reader looks at no other chunk.
+
+**What else MUST hold**, and `gpstiles verify` checks:
+- every `s < t_step` (a reader that uses a number checks that, too);
+- the points of one place and one bucket are in the order of their seconds;
+- the earliest point's time is `t_epoch`, or `t_data_min` in a file with an epoch slot (`flags & 2`), and the latest one's is `t_max` (§4.5), to the second. Readers take these two from the header without looking at the points; only `verify` compares them, as it alone compares `TORD` with the points.
+
+**What counts.** A window from `t0` to `t1`, both included, holds the points with `t0 <= ts <= t1`. In a file without this bit a point has the time at which its step begins, `t_epoch + b * t_step`. A `.gpsm` (§6) knows its points' seconds if all of its segments do. If only some do, all points have the times at which their steps begin, so that one rule holds for the whole.
 
 ---
 
@@ -624,7 +646,7 @@ A row's CRC-32 begins with the data's fingerprint and the CRC-32 of the zones' h
 ### 9.4 Reading
 
 - `before(k)`, how many points a column has before step `k`: none, if `k` isn't after block 0's first step; the last row's total, if `k > last`; else the total in the row of the block that `k` is in, and to it the block's numbers before `k`. From step `i` to step `j`, both included, there are `before(j + 1) - before(i)`. A table without times has only its one row: those are the numbers of all points.
-- A point has the time at which its step begins, as everywhere (DESIGN §9.2).
+- A table counts whole steps. For data that doesn't know its points' seconds a point has the time at which its step begins, as everywhere (DESIGN §9.2). For data that does (§4.9), it has its own second, which a table doesn't know. So a reader MUST refuse a window that cuts a step between the first and the last point: one whose `t0` isn't a step's first second and lies after the first point's time but not after the last one's, or whose `t1` isn't a step's last second and lies neither before the first point's time nor at or after the last one's. If the answer has several bins, `t0` MUST be a step's first second in any case. A window that begins in the first point's step, but before that point, has the whole step; one that ends there has none of it.
 - When it opens a table, a reader checks the header, and `ZONE`'s header and names (§8.1, §8.2). It MUST compare all that the header says about the data with the data: `fp1`, `fp2`, `count`, `data_bytes`, `epoch`, `step`, `first` and `last`. The checksums only say that the header is as it was written: with another `epoch`, right numbers would be given for wrong times.
 - Of each row that it uses it checks the number and the CRC-32; and of each block that it uses that it lies in `DATA`, its CRC-32, and that its tokens are as §9.2 says.
 - No total is above `count`, neither in a row nor within a block, and the last row's total of column 0 is `count`.

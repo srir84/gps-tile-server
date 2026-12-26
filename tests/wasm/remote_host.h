@@ -60,7 +60,8 @@ struct host_file {
     unsigned char *got; /* what was delivered; NULL: the file is here */
     uint64_t *have;     /* a bit for each byte of it */
     uint64_t size;
-    int is_side; /* a sidecar */
+    uint64_t filled; /* so many of them are in `data`; from there on they are zeros */
+    int is_side;     /* a sidecar */
 };
 struct want {
     int handle;
@@ -162,12 +163,14 @@ int32_t gps_have(int32_t handle, uint64_t off, uint64_t len, int32_t ask)
 int32_t gps_read(int32_t handle, void *ptr, uint32_t len, uint64_t off)
 {
     const struct host_file *f = &files[handle];
-    if (off > f->size)
-        return -5;
-    const uint64_t n = f->size - off < len ? f->size - off : len;
+    if (off >= f->size)
+        return 0; /* as on a disk */
+    const uint64_t n = f->size - off < len ? f->size - off : len, filled = off >= f->filled ? 0u : f->filled - off < n ? f->filled - off : n;
     if (gps_have(handle, off, n, 1) != 1)
         return GPS_ABSENT;
-    memcpy(ptr, (f->got != NULL ? f->got : f->data) + off, (size_t)n);
+    if (filled > 0u)
+        memcpy(ptr, (f->got != NULL ? f->got : f->data) + off, (size_t)filled);
+    memset((unsigned char *)ptr + filled, 0, (size_t)(n - filled));
     return (int32_t)n;
 }
 
@@ -249,8 +252,20 @@ static int is_piece(const struct host_file *f, uint64_t off, uint64_t len)
     }
     if (off == dir)
         return len == index - dir;
-    if (times == 0u || off < times)
-        return (off == index && len == 32u * tiles) || (times != 0u && off == index + 32u * tiles && len == times - off);
+    if (times == 0u || off < times) {
+        uint64_t end = index + 32u * tiles; /* of the part before; from there on only zeros up to the next one */
+        if (off < end)
+            return off == index && len == 32u * tiles;
+        for (const unsigned char *s = p + 408; s < p + 504 && s[0] != 0u; s += 24) {
+            const uint64_t from = get64(s + 8), size = get64(s + 16);
+            if (off < from)
+                return off == end && len == from - end;
+            if (off < from + size) /* of the points' seconds each chunk has a checksum. The reader has no use for the other sections. */
+                return memcmp(s, "SECS", 4u) == 0 && (off - from) % 4096u == 0u && len == 4096u;
+            end = from + size;
+        }
+        return times != 0u && off == end && len == times - end;
+    }
     const uint64_t at = (off - times - 192u) % (64u * lines), rest = 64u * lines - at; /* in its level: 64 lines */
     return at % 4096u == 0u && len == (rest < 4096u ? rest : 4096u);
 }
@@ -283,7 +298,7 @@ static int add_bytes(const unsigned char *data, uint64_t size, int remote)
     if (file_count == MAX_FILES)
         die("more than %d files", MAX_FILES);
     struct host_file *f = &files[file_count];
-    *f = (struct host_file){.data = data, .size = size};
+    *f = (struct host_file){.data = data, .size = size, .filled = size};
     if (remote) {
         f->got = malloc((size_t)size + 1u);
         f->have = calloc((size_t)(size / 64u) + 1u, sizeof *f->have);
@@ -345,8 +360,8 @@ struct data {
         double lon, lat;
         int64_t ts;
     } place[PLACES]; /* of points in the file */
-    int places, has_time;
-    int64_t t_min, t_max, t_step;
+    int places, has_time, exact; /* exact: it knows the points' seconds */
+    int64_t t_min, t_max, t_step, grid; /* grid: where its first time step begins */
     struct zones zones[MAX_SETS];
     int sets;
     int no_pages; /* only what the sidecar says at its start is used, as after one of its pages was wrong */
@@ -446,6 +461,8 @@ static void describe(struct data *d, struct gpsw_ds *ds)
         d->t_min = (int64_t)number_after(info, "\"time\":{\"min\":", 0);
         d->t_max = (int64_t)number_after(info, "\"max\":", 0);
         d->t_step = (int64_t)number_after(info, "\"step\":", 0);
+        d->exact = strstr(info, "\"grid\":") != NULL;
+        d->grid = d->exact ? (int64_t)number_after(info, "\"grid\":", 0) : d->t_min;
     }
 }
 
@@ -589,6 +606,10 @@ static void random_zones(const struct data *d, struct question *q)
         q->every = d->has_time ? (uint64_t)d->t_step * (1u + steps / (1u + below(below(9u) == 0u ? steps : 100u))) : below(3u);
     if (below(30u) == 0u)
         q->every++;
+    if (d->exact && q->has_time && below(4u) != 0u) { /* a table refuses windows that cut a time step: most of these don't */
+        q->t0 -= q->t0 > d->grid && q->t0 <= d->t_max ? (q->t0 - d->grid) % d->t_step : 0;
+        q->t1 += q->t1 > d->grid && q->t1 <= d->t_max ? d->t_step - 1 - (q->t1 - d->grid) % d->t_step : 0;
+    }
     snprintf(q->says, sizeof q->says, "zonal %s zone='%s' every=%" PRIu64 " format=%d", z->name, q->zone, q->every, q->format);
 }
 

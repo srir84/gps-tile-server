@@ -87,7 +87,7 @@ class Info:
     bounds: tuple[float, float, float, float] | None  # west, south, east, north; None without points
     time_min: int | None
     time_max: int | None
-    time_step: int | None  # seconds; the stored times are rounded down to it
+    time_step: int | None  # seconds; the stored times are rounded down to it. 1 if the file keeps them to the second
     segments: int
     generation: int
     fingerprint: str
@@ -427,7 +427,7 @@ class Rows:
     - `for batch in rows`: dicts of NumPy arrays, one after the other
     - `to_numpy()`, `to_arrow()`, `to_pandas()`: everything at once, read by several threads
 
-    Each of them reads from the beginning. `time` is in UTC, rounded down to the file's time step. The columns are always in the
+    Each of them reads from the beginning. `time` is in UTC, rounded down to `info().time_step`. The columns are always in the
     order lon, lat, time, x, y, row, geometry. A stream or a loop that began before a fork() belongs to the parent process.
     """
 

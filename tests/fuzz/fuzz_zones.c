@@ -461,10 +461,21 @@ UNWATCHED static void ask(const struct table *t, const struct ztable *const *tab
     if (no_time || bad_every)
         goto end;
     wide lo = 0, hi = 0;
+    int parts = 0;
     if (t->step != 0u) {
         lo = q->has_time ? -floor_div(-((wide)q->t0 - t->epoch), t->step) : (wide)t->first;
         hi = q->has_time ? floor_div((wide)q->t1 - t->epoch, t->step) : (wide)shift[n - 1u] + t->last;
+        if (q->has_time && q->seconds) { /* then a point counts by its own second, and there is an answer only if the window parts no step's points */
+            const wide from = (wide)q->t0 - t->epoch, to = (wide)q->t1 + 1 - t->epoch;
+            parts = (from % t->step != 0 && (q->every != 0u || (q->t0 > q->first && q->t0 <= q->last))) ||
+                    (to % t->step != 0 && q->t1 >= q->first && q->t1 < q->last);
+            lo = q->t0 <= q->first && lo > t->first ? (wide)t->first : lo; /* it begins or ends in the first point's step, but before that point */
+            hi = q->t1 < q->first && hi >= t->first ? (wide)t->first - 1 : hi;
+        }
     }
+    demand(parts == (status == ZONAL_CUTS_STEP), "whether the window parts a step");
+    if (parts)
+        goto end;
     const wide length = q->every != 0u ? (wide)(q->every / t->step) : (wide)1 << 90;
     const wide bins = hi < lo ? 1 : (hi - lo) / length + 1;
     demand((bins > 262144 / zones) == (status == ZONAL_TOO_MANY), "how many numbers there may be");
@@ -604,6 +615,15 @@ UNWATCHED static void ask_all(const struct table *t, const struct ztable *z)
         q[n].t1 = q[n].t0 + (int64_t)some((uint64_t)(span + 20 * s));
         q[n].every = some(3u) == 0u ? 0u : (1u + some(9u)) * some_every;
         q[n].zone = some(3u) == 0u ? last : NULL;
+        if (some(2u) != 0u) { /* the points' seconds are known, those of the first and the last one, too */
+            q[n].seconds = 1;
+            q[n].first = a + (int64_t)some((uint64_t)s);
+            q[n].last = b + (a == b ? q[n].first - a : (int64_t)some((uint64_t)s));
+            const int64_t near[4] = {q[n].first, q[n].last, a + (q[n].t0 - a) / s * s, a + (q[n].t1 - a) / s * s - 1};
+            q[n].t0 = some(2u) != 0u ? near[some(3u)] + (int64_t)(some(6u) == 0u) : q[n].t0;
+            q[n].t1 = some(2u) != 0u ? near[(some(3u) + 3u) % 4u] : q[n].t1;
+            q[n].t1 = q[n].t1 < q[n].t0 ? q[n].t0 : q[n].t1;
+        }
     }
     struct ztable second = *z;
     second.epoch += 65536 * s;

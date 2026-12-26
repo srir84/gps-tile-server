@@ -625,14 +625,14 @@ def test_chrome_time_slider_filters_tiles_counts_box_and_export():
             chrome.wait("document.getElementById('in-view').textContent === '100'")
             chrome.wait(f"document.querySelectorAll('#map .heat-tile').length > 0 && "
                         f"[...document.querySelectorAll('#map .heat-tile')].every((t) => "
-                        f"t.dataset.q === '?t0={base_ts}&t1={base_ts}&v={want_v}')")
+                        f"t.dataset.q === '?t0={base_ts}&t1={base_ts + step - 1}&v={want_v}')")
             chrome.wait(loaded)
             assert chrome.js("document.getElementById('time-reset').disabled") is False
             urls_f25 = chrome.js("""performance.getEntriesByType("resource")
                 .map((e) => new URL(e.name)).filter((u) => u.pathname.startsWith("/tiles/bj-timed/"))
                 .map((u) => u.search)""")
             parsed_f25 = [dict(urllib.parse.parse_qsl(q[1:], strict_parsing=True)) for q in urls_f25 if q.startswith("?")]
-            want_params = {"t0": str(base_ts), "t1": str(base_ts), "v": want_v}
+            want_params = {"t0": str(base_ts), "t1": str(base_ts + step - 1), "v": want_v}
             assert any(p == want_params for p in parsed_f25), (want_params, urls_f25)
 
             # 4. Move sliders to middle window (buckets 1..2 -> 200 + 300 = 500 pts).
@@ -644,7 +644,7 @@ def test_chrome_time_slider_filters_tiles_counts_box_and_export():
             chrome.wait("document.getElementById('in-view').textContent === '500'")
             chrome.wait(loaded)
             assert "2008-02-02 16:36:08Z" in chrome.js("document.getElementById('time-from-label').textContent")
-            assert "2008-02-02 17:36:08Z" in chrome.js("document.getElementById('time-to-label').textContent")
+            assert "2008-02-02 18:36:07Z" in chrome.js("document.getElementById('time-to-label').textContent")  # the last second of its last step
 
             # 5. Draw a box covering the map center -> #box-count and #export href must include t0 & t1!
             chrome.click("#box-tool")
@@ -652,7 +652,7 @@ def test_chrome_time_slider_filters_tiles_counts_box_and_export():
             chrome.wait("document.getElementById('box-count').textContent.includes('point')")
             box_txt = chrome.js("document.getElementById('box-count').textContent")
             export_href = chrome.js("document.getElementById('export').getAttribute('href')")
-            assert export_href and f"t0={base_ts + step}&t1={base_ts + 2 * step}" in export_href, (box_txt, export_href)
+            assert export_href and f"t0={base_ts + step}&t1={base_ts + 3 * step - 1}" in export_href, (box_txt, export_href)
             # Fetch the exact export href and verify row count == #box-count!
             st, hdr, csv_body = srv.get(export_href)
             assert st == 200

@@ -48,6 +48,7 @@ def generate(folder, program):
     build("rounded", [(10, 10, t) for t in (-119, -61, -60, -59, -1, 0, 1, 59, 60, 61, 119, 120)]
           + cloud(700, 0), "--grid", "-119:60")
     run("build", "--time-step", "60", "-o", "unanchored.gpt2", "rounded.pts")
+    run("build", "--grid", "-119:60", "--seconds", "-o", "exact.gpt2", "rounded.pts")
     # A dense region extending over several batches, plus scattered global data.
     dense = [(45 + (i % 31) * 1e-7, (i % 43) * 1e-7, i % 300) for i in range(9500)]
     build("world", tiny + dense + [(45, 0, 42)] * 3000 + cloud(21500, 0),

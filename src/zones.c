@@ -523,7 +523,7 @@ static void count_all(struct count *c, uint64_t *all)
     struct wm_order *ask = sys_malloc(buckets * sizeof *ask);
     struct wm_cursor *cur = wm_cursor_new(tilefile_wm(c->tf));
     for (uint32_t i = 0u; ask != NULL && i < buckets; i++)
-        ask[i].bucket = c->bucket_lo + i;
+        ask[i] = (struct wm_order){.bucket = c->bucket_lo + i};
     if (ask == NULL || cur == NULL)
         fail(c, "out of memory");
     else if (wm_order_many(cur, &iv, 1u, ask, buckets, 0) != 0)

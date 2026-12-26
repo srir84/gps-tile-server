@@ -103,21 +103,6 @@ static int collect_man_row(uint32_t x, uint32_t y, int64_t ts, void *ctx)
     return 0;
 }
 
-struct tf_exp_ctx {
-    struct exp_buf *b;
-    int64_t t_epoch;
-    uint32_t t_step;
-};
-
-static int collect_tf_row(uint32_t x, uint32_t y, uint16_t bkt, void *ctx)
-{
-    struct tf_exp_ctx *c = ctx;
-    if (c->b->n >= c->b->cap)
-        return 1;
-    c->b->rows[c->b->n++] = (struct exp_row){x, y, c->t_epoch + (int64_t)bkt * (int64_t)c->t_step};
-    return 0;
-}
-
 /* The rule of docs/FORMAT.md 4.6, checked from its two properties instead of its formula: a base is a multiple of
  * 2^(bits - 1) at or before the first bucket, and fewer bits can't reach the last bucket from any such base. */
 static void check_slot_wm_params(uint32_t lo, uint32_t hi)
@@ -208,7 +193,7 @@ static int write_as_step38(const char *in_path, const char *out_path)
         uint64_t code = 0u;
         uint16_t bucket = 0u;
         if (gpt2_read_code(cur, i, &code) != 0 || wm_access(wcur, i, &bucket) != 0 ||
-            gpt2_writer_push_timed(w, code, (uint16_t)(bucket + base)) != BUILD_OK)
+            gpt2_writer_push_timed(w, code, p.t_epoch + (int64_t)(bucket + base) * p.t_step) != BUILD_OK)
             goto done;
     }
     rc = gpt2_writer_finish(w, &tf.header) == BUILD_OK ? 0 : -1;
@@ -337,7 +322,7 @@ static void manifest_answers_do_not_depend_on_where_segments_count_time_from(voi
                     CHECK(memcmp(&want, &got, sizeof want) == 0);
                 }
             }
-            struct manifest_poly_result pr[3];
+            struct area_poly_result pr[3];
             struct area_poly_request req = {.bins = bins};
             for (unsigned v = 0u; v < 3u; v++)
                 CHECK(manifest_poly_query_limits(man[v], &poly, &req, NULL, &pr[v], &why) == AREA_OK);
@@ -623,9 +608,7 @@ static void manifest_three_way_parity(void)
     struct exp_row *r3 = malloc(total_n * sizeof *r3);
     CHECK(r0 != NULL && r3 != NULL);
     struct exp_buf b0 = {r0, 0u, total_n}, b3 = {r3, 0u, total_n};
-    struct tf_exp_ctx tc = {&b0, anchor, step};
-    CHECK(area_points_checked_time_bkt(&tf_mono, &box, 1, t_a, t_b, total_n, collect_tf_row, &tc, NULL) ==
-          AREA_POINTS_OK);
+    CHECK(area_points_checked_time(&tf_mono, &box, 1, t_a, t_b, 1, total_n, collect_man_row, &b0, NULL) == AREA_POINTS_OK);
     CHECK(manifest_area_points_export(man3, &box, 1, t_a, t_b, 1, total_n, collect_man_row, &b3, NULL) == AREA_POINTS_OK);
     CHECK_EQ_U64(b0.n, b3.n);
     CHECK(memcmp(r0, r3, b0.n * sizeof *r0) == 0);
@@ -637,7 +620,7 @@ static void manifest_three_way_parity(void)
     CHECK(area_parse_poly_msg("-74.03,40.70,-73.94,40.71,-73.93,40.79,-74.02,40.78", &poly, &why) == AREA_OK);
     struct area_poly_request preq_cnt = {.has_time = 1, .t0 = t_a, .t1 = t_b};
     struct area_poly_result pr0;
-    struct manifest_poly_result pr3, pr1;
+    struct area_poly_result pr3, pr1;
     CHECK(area_poly_query_limits(&tf_mono, &poly, &preq_cnt, NULL, &pr0, &why) == AREA_OK);
     CHECK(manifest_poly_query_limits(man3, &poly, &preq_cnt, NULL, &pr3, &why) == AREA_OK);
     CHECK(manifest_poly_query_limits(man1, &poly, &preq_cnt, NULL, &pr1, &why) == AREA_OK);
@@ -660,9 +643,10 @@ static void manifest_three_way_parity(void)
     CHECK_EQ_U64(pr0.nrows, pr3.nrows);
     CHECK_EQ_U64(pr0.nrows, pr1.nrows);
     for (uint32_t i = 0u; i < pr0.nrows; i++) {
-        int64_t ts0 = anchor + (int64_t)pr0.rows[i].bucket * (int64_t)step;
-        CHECK(pr0.rows[i].x == pr3.rows[i].x && pr0.rows[i].y == pr3.rows[i].y && ts0 == pr3.rows[i].ts_sec);
-        CHECK(pr0.rows[i].x == pr1.rows[i].x && pr0.rows[i].y == pr1.rows[i].y && ts0 == pr1.rows[i].ts_sec);
+        const int64_t ts0 = pr0.rows[i].time;
+        CHECK(ts0 >= t_a && ts0 <= t_b && (ts0 - anchor) % step == 0);
+        CHECK(pr0.rows[i].x == pr3.rows[i].x && pr0.rows[i].y == pr3.rows[i].y && ts0 == pr3.rows[i].time);
+        CHECK(pr0.rows[i].x == pr1.rows[i].x && pr0.rows[i].y == pr1.rows[i].y && ts0 == pr1.rows[i].time);
     }
     free(pr0.rows);
     free(pr3.rows);
@@ -695,7 +679,7 @@ static void manifest_three_way_parity(void)
         struct area_poly_result si_res;
         CHECK(area_poly_query_limits(&man3->segs[si].tf, &poly, &preq_u, &shared_lim, &si_res, &why) == AREA_OK);
     }
-    struct manifest_poly_result pr_lim;
+    struct area_poly_result pr_lim;
     enum area_status lst = manifest_poly_query_limits(man3, &poly, &preq_u, &shared_lim, &pr_lim, &why);
     CHECK(lst == AREA_LIMIT);
     CHECK(pr_lim.rows == NULL);
@@ -852,7 +836,7 @@ static void manifest_polygon_limits_grow_with_the_files(void)
     for (int timed = 0; timed < 2; timed++) {
         const struct area_poly_request count = {.has_time = timed, .t0 = anchor, .t1 = anchor + (FILES * 2000 + 999) * 60};
         struct area_poly_result r1;
-        struct manifest_poly_result rk;
+        struct area_poly_result rk;
         CHECK(area_poly_query_limits(&tf, &right_of_it, &count, NULL, &r1, &why) == AREA_OK);
         CHECK_EQ_U64(PLACES / 2 * FILES, r1.total);
         CHECK(manifest_poly_query_limits(m, &right_of_it, &count, NULL, &rk, &why) == AREA_OK);
@@ -1138,7 +1122,7 @@ static void check_roll_answers(const struct manifest *m, const struct roll_model
             struct area_polygon poly;
             CHECK(area_parse_poly_msg(text, &poly, &why) == AREA_OK);
             struct area_poly_request req = {.has_time = timed, .t0 = t0, .t1 = t1};
-            struct manifest_poly_result pr;
+            struct area_poly_result pr;
             CHECK(manifest_poly_query_limits(m, &poly, &req, NULL, &pr, &why) == AREA_OK);
             CHECK_EQ_U64(pr.total, got); /* the polygon is the box */
         }
@@ -1186,6 +1170,64 @@ static void overwrite_points(const char *dir, const struct manifest_seg *f)
     snprintf(path, sizeof path, "%s/%s", dir, f->filename);
     FILE *fp = fopen(path, "r+b");
     CHECK(fp != NULL && fseeko(fp, 512, SEEK_SET) == 0 && fwrite(zeros, 1u, sizeof zeros, fp) == sizeof zeros && fclose(fp) == 0);
+}
+
+/* Segments that know their points' seconds: the rollup, which has no times, answers for a window that holds their first and last second, and for no
+ * shorter one, though these lie within a step. */
+static void manifest_rollup_is_asked_to_the_second(void)
+{
+    enum { POINTS = 5000 };
+    const uint32_t left = 0x90000000u, top = 0x60000000u, cell = 65536u;
+    char dir[] = "/tmp/gpstiles_ut_rols_XXXXXX", name[2][320], man[320], err[192] = "";
+    struct pt_rec *pts = malloc(2u * POINTS * sizeof *pts);
+    CHECK(pts != NULL && mkdtemp(dir) != NULL);
+    for (unsigned i = 0u; i < 2u * POINTS; i++)
+        pts[i] = (struct pt_rec){geo_code(left + (uint32_t)(check_rand() % 1000u) * cell, top + (uint32_t)(check_rand() % 1000u) * cell),
+                                 ROLL_ANCHOR + ((int64_t)(i / POINTS) * 32768 + 100 + (int64_t)(check_rand() % 20000u)) * ROLL_STEP + 20 + (int64_t)(check_rand() % 20u)};
+    const int64_t first = ROLL_ANCHOR + 100 * ROLL_STEP + 5, last = ROLL_ANCHOR + (32768 + 20099) * ROLL_STEP + 50;
+    pts[0] = (struct pt_rec){geo_code(left + 300u * cell, top + 300u * cell), first};
+    pts[2u * POINTS - 1u] = (struct pt_rec){pts[0].code, last};
+    const char *in[2] = {name[0], name[1]};
+    for (unsigned s = 0u; s < 2u; s++) {
+        snprintf(name[s], sizeof name[s], "%s/in%u.gpt2", dir, s);
+        CHECK(build_seconds_file(name[s], pts + s * POINTS, POINTS, 1, ROLL_ANCHOR, ROLL_STEP) == 0);
+    }
+    snprintf(man, sizeof man, "%s/m.gpsm", dir);
+    struct manifest_commit_info ci;
+    const struct manifest_merge_opts opts = {.mem_bytes = 8u * 1024u * 1024u};
+    CHECK(manifest_cmd_add(man, in, 2u, &ci, err, sizeof err) == 0 && manifest_cmd_rollup(man, &opts, &ci, err, sizeof err) == 0 && ci.rollup_segments == 2u);
+    struct manifest *m = NULL;
+    CHECK(manifest_open(man, NULL, &m, err, sizeof err) == 0);
+    CHECK(first == m->t_min_q + 5 && last == m->t_max_q + 50); /* so there are shorter windows that hold the same steps */
+    const struct {
+        int64_t t0, t1;
+        int by_rollup;
+    } window[] = {{first, last, 1}, {m->t_min_q, last + 1, 1}, {INT64_MIN, INT64_MAX, 1}, {first + 1, last, 0}, {first, last - 1, 0}, {first + 1, INT64_MAX, 0}, {INT64_MIN, last - 1, 0}};
+    /* A box that cuts blocks of points, and the tile 7/72/48. */
+    const struct area_box box = {.x0 = left + 100u * cell, .y0 = top + 100u * cell, .x1 = left + 899u * cell, .y1 = top + 899u * cell};
+    for (int damaged = 0; damaged < 2; damaged++) {
+        for (size_t i = 0u; i < sizeof window / sizeof window[0]; i++) {
+            uint64_t in_box = 0u, in_tile = 0u, got = 0u;
+            for (unsigned k = 0u; k < 2u * POINTS; k++) {
+                uint32_t x, y;
+                geo_split(pts[k].code, &x, &y);
+                if (pts[k].ts < window[i].t0 || pts[k].ts > window[i].t1)
+                    continue;
+                in_box += x >= box.x0 && x <= box.x1 && y >= box.y0 && y <= box.y1;
+                in_tile += x >> 25 == 72u && y >> 25 == 48u;
+            }
+            const int answered = !damaged || window[i].by_rollup;
+            CHECK((manifest_area_count(m, &box, 1, window[i].t0, window[i].t1, &got) == AREA_OK) == answered && (!answered || got == in_box));
+            CHECK((manifest_count_tile_time(m, 7u, 72u, 48u, 1, window[i].t0, window[i].t1, &got) == 0) == answered && (!answered || got == in_tile));
+        }
+        manifest_close(m); /* and once more, with the segments' points overwritten */
+        CHECK(manifest_open(man, NULL, &m, err, sizeof err) == 0);
+        overwrite_points(dir, &m->segs[0]);
+        overwrite_points(dir, &m->segs[1]);
+    }
+    manifest_close(m);
+    free(pts);
+    rm_tree_shallow(dir);
 }
 
 static void manifest_rollup_answers_for_its_segments(void)
@@ -1281,7 +1323,7 @@ static void manifest_rollup_answers_for_its_segments(void)
     CHECK(manifest_area_count(m, &world, 1, m->t_min_q + 1, m->t_max_q, &got) != AREA_OK);
     CHECK(manifest_area_count(m, &world, 1, m->t_min_q, m->t_max_q - 1, &got) != AREA_OK);
     struct area_polygon poly;
-    struct manifest_poly_result pr;
+    struct area_poly_result pr;
     struct area_hotspots_result spots;
     uint64_t *cells = malloc(65536u * sizeof *cells);
     CHECK(cells != NULL && area_parse_poly_msg("-74.02,40.69,-73.95,40.69,-73.95,40.78,-74.02,40.78", &poly, &why) == AREA_OK);
@@ -1506,6 +1548,9 @@ const struct check_case manifest_cases[] = {
     {"manifest_commits_read_only_what_changes",
      "adding, dropping or joining segments writes statistics or notes that aren't true about the points, reads the whole history for each new day, or trusts notes that a manifest of step 38 doesn't have (step 41)",
      manifest_commits_read_only_what_changes},
+    {"manifest_rollup_is_asked_to_the_second",
+     "a window that leaves out the first or the last point answered by the rollup, which has no times, because it holds the segments' first and last steps (step 49)",
+     manifest_rollup_is_asked_to_the_second},
     {"manifest_rollup_answers_for_its_segments",
      "with a rollup, points counted twice or not at all (after a segment was added between others, joined or dropped), a window that cuts a covered segment answered without its time, a rollup kept whose points are gone, or gc deleting the one in use (step 41)",
      manifest_rollup_answers_for_its_segments},

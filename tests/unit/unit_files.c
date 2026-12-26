@@ -96,6 +96,13 @@ int build_epoch_gpt2_file(const char *path, const struct pt_rec *pts, size_t n, 
     return build_file(path, pts, n, &opts);
 }
 
+int build_seconds_file(const char *path, const struct pt_rec *pts, size_t n, int has_grid, int64_t anchor, uint32_t step)
+{
+    struct build_finish_opts opts = {.format = BUILD_FORMAT_V2, .pyr_thresh = 4096u, .time_step = step, .open_tmp = ut_open_tmp,
+                                     .has_grid = has_grid, .grid_anchor = anchor, .seconds = 1};
+    return build_file(path, pts, n, &opts);
+}
+
 int build_by_time_file(const char *path, const struct pt_rec *pts, size_t n, uint32_t step)
 {
     struct build_finish_opts opts = {.format = BUILD_FORMAT_V2, .time_step = step, .open_tmp = ut_open_tmp, .by_time = 1};

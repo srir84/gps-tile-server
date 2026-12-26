@@ -10,7 +10,7 @@ commands:
   where LON LAT --zoom Z   print the map tile zoom/x/y for a place
   import (--lon-col C --lat-col C | --polyline C | --gpx | --raw 16|24) [--time-col C] [--delim D] [--skip N] [--strict] -o OUT.pts FILE...
                            read CSV/TSV rows (column number or header name), polylines, GPX, or raw LE f64/i64 into .pts
-  build [--mem SIZE] [--tmp DIR] [--format v1|v2] [--time-step S | --grid A:S [--slot K]] [--by-time] -o OUT.gpt|.gpt2 IN.pts...
+  build [--mem SIZE] [--tmp DIR] [--format v1|v2] [--time-step S | --grid A:S [--slot K]] [--by-time] [--seconds] -o OUT.gpt|.gpt2 IN.pts...
                            sort the points into a .gpt (v1) or compressed .gpt2 (v2) file
   manifest (add|drop|gc) MANIFEST.gpsm ...
                            manage an opt-in disjoint time-epoch segment manifest (.gpsm)
@@ -70,7 +70,7 @@ Options:
   --strict         fail (exit 1) without replacing -o if any malformed row is encountered
   -o OUT.pts       output .pts file (written atomically)
 @ build
-usage: gpstiles build [--mem SIZE] [--tmp DIR] [--format v1|v2] [--time-step S | --grid A:S [--slot K]] [--by-time] -o OUT.gpt|.gpt2 IN.pts...
+usage: gpstiles build [--mem SIZE] [--tmp DIR] [--format v1|v2] [--time-step S | --grid A:S [--slot K]] [--by-time] [--seconds] -o OUT.gpt|.gpt2 IN.pts...
 
 Sort .pts records into a v1 .gpt or compressed v2 .gpt2 dataset file.
 Options:
@@ -83,6 +83,9 @@ Options:
   --by-time        write the points once more, in the order of their times: counts in boxes and tiles
                    within a few hours get much faster, and the file about twice as large. Takes at least
                    32K of memory for each million points, whatever --mem says
+  --seconds        keep each point's second, not only its time step: windows may begin and end at any
+                   second, and exports tell the exact times. Takes as many bits a point as the step needs
+                   (300 s: 9 bits). A step can have at most 65536 s
   -o OUT           output .gpt or .gpt2 file (written atomically)
 @ manifest
 usage: gpstiles manifest (add MANIFEST.gpsm SEG.gpt2... | drop MANIFEST.gpsm (--before SEC | --slot K | --file NAME) | gc MANIFEST.gpsm [--dry-run])
@@ -108,6 +111,8 @@ Options:
   --grid A:S       emit an epoch-slot aligned .gpt2 when merging into a single file
   --by-time        write the points in the order of their times, too, as build --by-time does (without
                    this, only if all inputs have them). Also for a single input
+                   Points keep their seconds (build --seconds) if all inputs have them; some with
+                   them and some without are refused
   -o OUT           output .gpt2 (or .gpsm with --compact)
 @ info
 usage: gpstiles info FILE.gpt|.gpt2|.gpsm
@@ -121,7 +126,8 @@ For a table of zones (.gpzt) all its points are counted again and compared.
 @ count
 usage: gpstiles count FILE.gpt|.gpt2|.gpsm (Z X Y | --bbox W,S,E,N | --poly LON,LAT,...) [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain]
 
-Count points in a tile, bounding box or polygon (edges included), optionally filtered by --t0/--t1.
+Count points in a tile, bounding box or polygon (edges included), optionally only those from --t0 to --t1,
+both included. A point's time is its second in data built with --seconds, else the beginning of its time step.
 @ zones
 usage: gpstiles zones FILE.gpt2|.gpsm (ZONES.gpzone [--mem SIZE] | ZONES [--t0 SEC --t1 SEC] [--every SEC] [--zone ID] [--csv])
 
@@ -130,14 +136,15 @@ FILE.ZONES.gpzt beside the data. With ZONES alone: ask that table, which takes m
 python3 -m gpstiles.zones AREAS.geojson ZONES.gpzone makes the file of the areas.
 Options:
   --mem SIZE       the most memory for counting, 1M..64G (default 1024M)
-  --t0, --t1 SEC   only points of these times, both included (Unix sec)
+  --t0, --t1 SEC   only points of these times, both included (Unix sec). For data built with --seconds
+                   they must be the first and the last second of time steps
   --every SEC      a number for each SEC seconds, a multiple of the data's time step (default: one for all)
   --zone ID        only this zone
   --csv            rows of zone,name,start,points instead of JSON
 @ render
 usage: gpstiles render FILE.gpt|.gpt2|.gpsm Z X Y [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain] -o OUT.png
 
-Render tile Z X Y as a 256x256 heat-map PNG to -o OUT.png.
+Render tile Z X Y as a 256x256 heat-map PNG to -o OUT.png. --t0 and --t1 as for count.
 @ bench
 usage: gpstiles bench FILE.gpt|.gpt2 [--t0 SEC --t1 SEC] [--cache-mib 64]
 

@@ -20,8 +20,10 @@
 #define GPT2_FLAG_EPOCH_SLOT 2u         /* header flags bit 1: aligned 2^16-bucket epoch slot (requires bit 0) */
 #define GPT2_FLAG_LOCAL_WM_BASE 4u      /* header flags bit 2: the time index counts from inside the slot (requires bit 1) */
 #define GPT2_FLAG_SECTIONS 8u           /* header flags bit 3: there are sections, named in bytes 408..503 */
+#define GPT2_FLAG_SECONDS 16u           /* header flags bit 4: the points' seconds are known, not only their time steps (requires bit 0) */
 #define GPT2_SECTIONS 4u                /* so many at most */
 #define GPT2_TIME_ORDER "TORD"          /* the section with the points once more, in the order of their times (requires bit 0) */
+#define GPT2_SECONDS "SECS"             /* the section with the points' seconds; bit 4 without it: a time step is one second */
 #define GPT2_DEFAULT_PYR_THRESH 131072u /* 32 * 4096 points */
 #define GPT2_MIN_PYR_THRESH 4096u       /* >= 4096 rejects empty-sibling pidx entries against first_keys[] */
 #define GPT2_MAX_PYR_THRESH 131072u     /* caps sparse tile scans to at most 33 superblocks */
@@ -96,9 +98,15 @@ void gpt2_writer_set_epoch_slot(struct gpt2_writer *w, int64_t grid_anchor, int6
  * for a writer without times. Returns BUILD_OK or BUILD_NO_MEMORY. */
 enum build_status gpt2_writer_set_time_order(struct gpt2_writer *w);
 
-/* Pushes one sorted Z-order code (must be nondecreasing). Buffers 4,096 codes per FOR-64 superblock. */
+/* Has the writer keep the points' seconds, not only their time steps. Before the first push; the limits of the times (in wm_params and
+ * gpt2_writer_set_epoch_slot) must be exact then. Changes nothing for a writer without times. Returns BUILD_OK, BUILD_STEP_TOO_LONG,
+ * BUILD_NO_MEMORY or BUILD_TEMP_ERROR. */
+enum build_status gpt2_writer_set_seconds(struct gpt2_writer *w);
+
+/* Pushes one sorted Z-order code (must be nondecreasing). Buffers 4,096 codes per FOR-64 superblock. With times: those of one place in
+ * their order. */
 enum build_status gpt2_writer_push(struct gpt2_writer *w, uint64_t code);
-enum build_status gpt2_writer_push_timed(struct gpt2_writer *w, uint64_t code, uint16_t bucket);
+enum build_status gpt2_writer_push_timed(struct gpt2_writer *w, uint64_t code, int64_t ts);
 
 /* Flushes final superblock, builds the sparse dense-tile pyramid bottom-up (z=24..0) via pread()
  * without a 512 KiB grid, writes directory + pyramid index (+ optional WM section), and backpatches
@@ -198,6 +206,10 @@ uint64_t gpt2_time_order_bytes(const struct gpt2_file *g);
 /* Frees what the file keeps in memory for them, for somebody who won't ask short windows. gpt2_time_order_bytes still tells of them. */
 void gpt2_drop_time_order(struct gpt2_file *g);
 
+/* 0: from here on the file knows only its points' time steps, like one without their seconds. 1: their seconds, too, if it has them. Before anybody
+ * asks it. */
+void gpt2_use_seconds(struct gpt2_file *g, int use);
+
 /* 1 and the name of a section that this program doesn't know, or 0: whoever makes a new file of this one would lose it. */
 int gpt2_unknown_section(const struct gpt2_file *g, char name[5]);
 
@@ -209,11 +221,11 @@ struct gpt2_box {
 /* The cursor is going to look for the edges of this box by place, so it knows which blocks it will read (ahead.h). */
 void gpt2_expect_box(struct gpt2_cursor *c, const struct gpt2_box *box);
 
-/* 1 if the points of the buckets lo..hi in the box are counted faster in the order of times than by place. Reads nothing. */
-int gpt2_time_order_faster(const struct gpt2_file *g, uint32_t lo, uint32_t hi, const struct gpt2_box *box);
+/* 1 if the window's points in the box are counted faster in the order of times than by place. Reads nothing. */
+int gpt2_time_order_faster(const struct gpt2_file *g, const struct wm_time_filter *in, const struct gpt2_box *box);
 
 /* Counts them in the order of times. Returns 0 or -1 (see gpt2_cursor_error). */
-int gpt2_time_order_count(struct gpt2_cursor *c, uint32_t lo, uint32_t hi, const struct gpt2_box *box, uint64_t *count_out);
+int gpt2_time_order_count(struct gpt2_cursor *c, const struct wm_time_filter *in, const struct gpt2_box *box, uint64_t *count_out);
 
 /* For tests: 1 answers every question with a time by place, 2 in the order of times, 0 (usual) the faster way. */
 void gpt2_set_way_for_test(int way);

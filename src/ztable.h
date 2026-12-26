@@ -112,6 +112,9 @@ struct zonal_ask {
     uint64_t every;    /* a number for each so many seconds, counted from t0; 0: one for all */
     const char *zone;  /* only the zone with this id, or NULL */
     int csv;           /* instead of JSON */
+    int seconds;       /* 1: the data knows its points' seconds, from `first` to `last`. A table counts whole steps, so the window may cut one only
+                        * where there are no points: before the first or after the last. 0: a point has the time at which its step begins. */
+    int64_t first, last;
 };
 
 enum zonal_status {
@@ -119,6 +122,7 @@ enum zonal_status {
     ZONAL_NO_ZONE,   /* none with this id */
     ZONAL_NO_TIME,   /* the points have no times */
     ZONAL_BAD_EVERY, /* not a whole number of the data's steps */
+    ZONAL_CUTS_STEP, /* the window, or a part of it */
     ZONAL_TOO_MANY,  /* numbers in one answer */
     ZONAL_CORRUPT,
     ZONAL_IO_ERROR,

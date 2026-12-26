@@ -9,6 +9,7 @@
 #include "area.h"
 #include "for64.h"
 #include "manifest.h"
+#include "wm.h"
 
 enum rows_place { ROWS_ALL, ROWS_BOX, ROWS_POLYGON };
 
@@ -29,8 +30,8 @@ struct rows_file {
     struct wm_interval *iv; /* the rows in the place: sorted, none empty */
     size_t n;
     uint64_t rows; /* in iv */
-    int by_time;   /* 1: of them only those in the time buckets lo..end - 1 count */
-    uint32_t lo, end;
+    int seconds;              /* 1: rows_times() has more to say than the bucket */
+    struct wm_time_filter in; /* in.active: of them only those in this window count */
 };
 
 struct rows_set {
@@ -84,18 +85,19 @@ struct rows_plan {
 enum area_status rows_make_plan(struct rows_plan *p);
 void rows_plan_free(struct rows_plan *p);
 
-/* The time buckets of all rows of chunks first..end - 1, which are of one piece: at once, because chunk by chunk takes many
- * times as long. One outside the time window gets a bucket outside it. With exact == 0, one inside gets any bucket inside. */
-enum area_status rows_times(const struct rows_plan *p, size_t first, size_t end, int exact, uint16_t *out);
+/* The times of all rows of chunks first..end - 1, which are of one piece: at once, because chunk by chunk takes many times as long. Their buckets go to
+ * when[0], when[1], ..., and their seconds within them to when[ROWS_PIECE], ... if the file knows them: then when[] has room for twice a piece. With
+ * exact == 0 only wm_inside() is right about them, not each number. */
+enum area_status rows_times(const struct rows_plan *p, size_t first, size_t end, int exact, uint16_t *when);
 
-/* The rows of one chunk that are in the time window. `when`: their buckets from rows_times(), or NULL if the file has no window
+/* The rows of one chunk that are in the time window. `when`: their times from rows_times(), or NULL if the file has no window
  * and the times aren't needed. With keys == 0 the points themselves aren't read, and key[] stays empty. */
 struct rows_block {
     uint32_t n;
     int keys;
     uint64_t key[FOR64_SUPER];    /* geo_split() */
     uint16_t place[FOR64_SUPER];  /* in the chunk: 0 is its first row */
-    uint16_t bucket[FOR64_SUPER]; /* from `when` */
+    uint16_t bucket[FOR64_SUPER], second[FOR64_SUPER]; /* from `when` */
 };
 enum area_status rows_read(const struct rows_plan *p, size_t chunk, const uint16_t *when, int keys, struct rows_block *out);
 

@@ -70,8 +70,7 @@ static unsigned char *read_entire_stream(FILE *f, size_t *len_out)
 }
 
 /* Builds a v1 .gpt or v2 .gpt2 (untimed or timed) in memory via the real build pipeline. */
-static unsigned char *build_mem_file(const uint64_t *codes, const int64_t *ts, size_t n, enum build_format fmt,
-                                     uint64_t pyr_thresh, uint32_t time_step, size_t *len_out)
+static unsigned char *build_mem(const uint64_t *codes, const int64_t *ts, size_t n, struct build_finish_opts opts, size_t *len_out)
 {
     FILE *in = tmpfile();
     FILE *runs = tmpfile();
@@ -115,14 +114,7 @@ static unsigned char *build_mem_file(const uint64_t *codes, const int64_t *ts, s
     struct build_header hdr;
     size_t runs_used = 0u;
     if (st == BUILD_OK) {
-        struct build_finish_opts opts = {
-            .format = fmt,
-            .pyr_thresh = pyr_thresh,
-            .time_step = time_step,
-            .min_time_step_out = NULL,
-            .open_tmp = test_open_tmp,
-            .tmp_ctx = NULL,
-        };
+        opts.open_tmp = test_open_tmp;
         st = build_finish_opts(b, out, &opts, &hdr, &runs_used);
     }
     build_free(b);
@@ -139,6 +131,12 @@ fail:
     fclose(runs);
     fclose(out);
     return NULL;
+}
+
+static unsigned char *build_mem_file(const uint64_t *codes, const int64_t *ts, size_t n, enum build_format fmt,
+                                     uint64_t pyr_thresh, uint32_t time_step, size_t *len_out)
+{
+    return build_mem(codes, ts, n, (struct build_finish_opts){.format = fmt, .pyr_thresh = pyr_thresh, .time_step = time_step}, len_out);
 }
 
 static void repair_v2_header_crc(unsigned char *buf)
@@ -560,6 +558,109 @@ static void verify_finds_equal_codes_out_of_time_order(void)
     free(ts);
 }
 
+/* Every bit of the points' seconds counts, also those that are no point's (FORMAT.md 4.9). */
+static void verify_notices_every_flipped_bit_of_the_seconds(void)
+{
+    enum { N = 300 };
+    uint64_t codes[N];
+    int64_t ts[N];
+    for (unsigned i = 0u; i < N; i++) {
+        codes[i] = check_rand();
+        ts[i] = INT64_C(1700000000) + (i == 0u ? 0 : (int64_t)(check_rand() % 7200u));
+    }
+    size_t size = 0u;
+    unsigned char *f = build_mem(codes, ts, N, (struct build_finish_opts){.format = BUILD_FORMAT_V2, .time_step = 60u, .seconds = 1}, &size);
+    struct verify_result r;
+    CHECK(f != NULL && tilefile_verify_buf(f, size, &r) == VERIFY_OK && r.has_seconds);
+    const size_t at = (size_t)le64(f + 416), wm = (size_t)le64(f + 344);
+    CHECK(memcmp(f + 408, GPT2_SECONDS, 4u) == 0 && le64(f + 424) == 4096u && wm == at + 4096u);
+    flip_range_check(f, size, 0u, GPT2_HEADER_SIZE, "header", NULL);
+    const size_t used = (N * 6u + 7u) / 8u;
+    flip_range_check(f, size, at, at + used + 8u, "seconds", NULL);
+    for (size_t b = at + used + 8u; b + 16u < wm; b += 19u) /* zeros behind the last point's second */
+        flip_range_check(f, size, b, b + 1u, "seconds", NULL);
+    flip_range_check(f, size, wm - 16u, wm, "seconds", NULL);
+    free(f);
+}
+
+/* The section SECS of a file: its offset, its size, and where the header has them. */
+static unsigned char *seconds_of(unsigned char *f, size_t *size)
+{
+    unsigned char *record = f + 408;
+    while (memcmp(record, GPT2_SECONDS, 4u) != 0)
+        record += 24;
+    *size = (size_t)le64(record + 16);
+    return record;
+}
+
+/* The right checksums for that section, after its numbers were changed here. */
+static void repair_seconds(unsigned char *f)
+{
+    size_t size;
+    unsigned char *record = seconds_of(f, &size), *from = f + le64(record + 8), word[8];
+    uint32_t all = 0u;
+    for (unsigned char *chunk = from; chunk < from + size; chunk += 4096) {
+        put32(word, (uint32_t)crc32(0u, chunk, 4092u));
+        all = (uint32_t)crc32(all, word, 4u);
+    }
+    put32(record + 4, all);
+    for (unsigned char *chunk = from; chunk < from + size; chunk += 4096) {
+        put32(word, all);
+        put32(word + 4, (uint32_t)((chunk - from) / 4096));
+        put32(chunk + 4092, (uint32_t)crc32(crc32(0u, chunk, 4092u), word, 8u));
+    }
+    repair_v2_header_crc(f);
+}
+
+/* The same as the test before the last one, but the points of one place are of one time step or of two, so that only their seconds tell the order of two
+ * neighbors. With two of them: steps 1 and 2 of four, and in the section step 2 comes before step 1 (their bits are reversed). */
+static void verify_finds_equal_codes_out_of_the_order_of_their_seconds(void)
+{
+    enum { N = 70000, FIRST = 700, SECOND = 30000, LAST = 69500 };
+    static const struct {
+        uint32_t step, bits;
+        int two, by_time;
+    } files[] = {{3600u, 12u, 0, 0}, {2u, 1u, 1, 0}, {4096u, 12u, 1, 1}, {65536u, 16u, 0, 1}, {65536u, 16u, 1, 0}};
+    uint64_t *codes = malloc(N * sizeof *codes);
+    int64_t *ts = malloc(N * sizeof *ts);
+    CHECK(codes != NULL && ts != NULL);
+    for (size_t k = 0u; k < 30u; k++) {
+        const uint32_t step = files[k % 5u].step, bits = files[k % 5u].bits, late = step == 3600u ? 3000u : step - 1u, each = 4092u * 8u / bits;
+        const int two = files[k % 5u].two;
+        const unsigned at[] = {FIRST + 1u, each < SECOND ? each : 2000u, 4096u, 61439u, 61440u + (unsigned)k / 15u, LAST};
+        const unsigned here = at[k / 5u];
+        for (unsigned i = 0u; i < N; i++) {
+            codes[i] = i < FIRST ? i : i <= LAST ? 5000u : i;
+            const uint32_t bucket = !two || i == 0u ? 0u : i < SECOND ? 1u : i + 1u < N ? 2u : 3u;
+            ts[i] = INT64_C(1700000000) + (int64_t)bucket * step + (i < here ? 0 : (int64_t)late);
+        }
+        size_t size = 0u, bytes = 0u;
+        const struct build_finish_opts opts = {.format = BUILD_FORMAT_V2, .time_step = step, .seconds = 1, .by_time = files[k % 5u].by_time};
+        unsigned char *f = build_mem(codes, ts, N, opts, &size);
+        struct verify_result r;
+        CHECK(f != NULL && tilefile_verify_buf(f, size, &r) == VERIFY_OK && r.has_seconds);
+        for (unsigned i = here - 1u; i <= here; i++) { /* the point before gets the later second, this one gets 0 */
+            const unsigned place = !two ? i : i >= SECOND ? 1u + i - SECOND : N - 1u - SECOND + i;
+            unsigned char *chunk = f + le64(seconds_of(f, &bytes) + 8) + place / each * 4096u;
+            for (unsigned b = 0u; b < bits; b++) {
+                const unsigned bit = place % each * bits + b;
+                CHECK(((unsigned)chunk[bit / 8u] >> (bit % 8u) & 1u) == (i == here ? late >> b & 1u : 0u));
+                chunk[bit / 8u] ^= (unsigned char)((late >> b & 1u) << (bit % 8u));
+            }
+        }
+        CHECK(bytes == ((size_t)N + each - 1u) / each * 4096u);
+        CHECK(tilefile_verify_buf(f, size, &r) == VERIFY_CORRUPT && strcmp(r.section, "header") != 0);
+        repair_seconds(f);
+        CHECK(tilefile_verify_buf(f, size, &r) == VERIFY_CORRUPT);
+        char want[32];
+        snprintf(want, sizeof want, "at index %u", here);
+        CHECK(strcmp(r.section, "seconds") == 0 && strstr(r.message, want) != NULL);
+        free(f);
+    }
+    free(codes);
+    free(ts);
+}
+
 static void verify_v1_order_stats_and_legacy_1pct_view_box(void)
 {
     /* 100 points: 3 outliers at each end so 1% trim (cut=1) != 5% trim (cut=5)! */
@@ -644,6 +745,12 @@ const struct check_case verify_cases[] = {
     {"verify_finds_equal_codes_out_of_time_order",
      "verify missing points of one place that aren't in time order (at a block's edge above all), or looking up each such point on its own, which takes minutes for a file of parked cars (step 41)",
      verify_finds_equal_codes_out_of_time_order},
+    {"verify_notices_every_flipped_bit_of_the_seconds",
+     "tilefile_verify_buf accepting damaged seconds, or bits behind the last point's second (step 49)",
+     verify_notices_every_flipped_bit_of_the_seconds},
+    {"verify_finds_equal_codes_out_of_the_order_of_their_seconds",
+     "tilefile_verify_buf accepting points at one place in the wrong order within a time step, at the edge of a block, of a batch or of a chunk of seconds (step 49)",
+     verify_finds_equal_codes_out_of_the_order_of_their_seconds},
     {"verify_v1_order_stats_and_legacy_1pct_view_box",
      "v1 verify missing unsorted points, forged stats, or breaking Step 11 legacy 1% view_box compatibility (step 29)",
      verify_v1_order_stats_and_legacy_1pct_view_box},

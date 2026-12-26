@@ -44,7 +44,7 @@ def make_site():
 
 def make_data(folder):
     """days.gpsm: four segments, two of them with their points by time, too (the reader has no use for these), and their rollup.
-    plain.gpt2: the same points without times. Most lie in a few places."""
+    exact.gpsm: two of these days, with steps of ten minutes and the points' seconds. plain.gpt2: all points without times. Most lie in a few places."""
     rng = random.Random(45)
     places = [(rng.uniform(-170, 170), rng.uniform(-60, 70), 10 ** rng.uniform(-4, 0)) for _ in range(12)]
     everything = bytearray()
@@ -60,7 +60,10 @@ def make_data(folder):
         everything += raw
         run(BIN, "import", "--raw", "24", "-o", folder / "day.pts", folder / "raw")
         run(BIN, "build", "--grid", f"{T0}:1", *(["--by-time"] if day % 2 else []), "-o", folder / f"day{day}.gpt2", folder / "day.pts")
+        if day < 2:
+            run(BIN, "build", "--grid", f"{T0}:600", "--seconds", *(["--by-time"] if day % 2 else []), "-o", folder / f"exact{day}.gpt2", folder / "day.pts")
     run(BIN, "manifest", "add", folder / "days.gpsm", *(folder / f"day{day}.gpt2" for day in range(4)))
+    run(BIN, "manifest", "add", folder / "exact.gpsm", *(folder / f"exact{day}.gpt2" for day in range(2)))
     run(BIN, "merge", "--rollup", folder / "days.gpsm")
     (folder / "raw").write_bytes(b"".join(everything[i : i + 16] for i in range(0, len(everything), 24)))
     run(BIN, "import", "--raw", "16", "-o", folder / "day.pts", folder / "raw")
@@ -100,7 +103,8 @@ def test_a_server_gives_the_same_answers_as_the_disk():
     """catches: an answer from made-up data, or with a piece missing; a page or piece whose damage isn't noticed, or a right one that
     is called wrong; one more round trip for every level of an index, or for each file of a dataset without a sidecar; what a given up
     question left behind, in the next answer; a sidecar that the independent reader of docs/FORMAT.md refuses; numbers of zones that are
-    in no table, or a round trip for each part of a table; zones that are gone when only the sidecar's pages are of no use (step 48)"""
+    in no table, or a round trip for each part of a table; zones that are gone when only the sidecar's pages are of no use (step 48); a
+    window that cuts a time step answered from seconds that aren't there yet, or one more round trip for them each time (step 49)"""
     n = 60 if SANITIZED else 400
     with tempfile.TemporaryDirectory(prefix="gpstiles_remote_") as t:
         work = pathlib.Path(t)
@@ -109,13 +113,14 @@ def test_a_server_gives_the_same_answers_as_the_disk():
         csv = subprocess.run([BIN.parent / "demo-gen"], capture_output=True, check=True, timeout=600).stdout
         (work / "flights.csv").write_bytes(csv)
         run(BIN, "import", "--lon-col", 1, "--lat-col", 2, "--time-col", 3, "-o", work / "flights.pts", work / "flights.csv")
-        run(BIN, "build", "--time-step", "60", "-o", work / "flights.gpt2", work / "flights.pts")
+        run(BIN, "build", "--time-step", "60", "--seconds", "-o", work / "flights.gpt2", work / "flights.pts")
         areas, few = make_zones(work)
-        for name in ("flights.gpt2", "days.gpsm", "plain.gpt2"):
+        names, points = ("flights.gpt2", "days.gpsm", "exact.gpsm", "plain.gpt2"), {"flights.gpt2": 2_000_000, "exact.gpsm": 90_000}
+        for name in names:
             run(BIN, "zones", work / name, areas)
         run(BIN, "zones", work / "days.gpsm", few)
         site, jobs = make_site(), []
-        for name in ("flights.gpt2", "days.gpsm", "plain.gpt2"):
+        for name in names:
             for pages, entries in (("large", None), ("small", (3, 1, 64))):
                 side = work / pages / f"{name}.gpri"
                 side.parent.mkdir(exist_ok=True)
@@ -129,7 +134,7 @@ def test_a_server_gives_the_same_answers_as_the_disk():
                     if not (side.parent / f.name).exists():
                         os.link(f, side.parent / f.name)
                 found = format_ref.decode_sidecar(data.sidecar)
-                assert found["files"] == (5 if name == "days.gpsm" else 1) and found["count"] == (2_000_000 if name == "flights.gpt2" else 180_000), found
+                assert (found["files"], found["count"]) == ({"days.gpsm": 5, "exact.gpsm": 2}.get(name, 1), points.get(name, 180_000)), found
                 wanted = [(p.stem, format_ref.decode_zones(p.read_bytes())["zv"], n, p.stat().st_size) for p, n in ((areas, 60), (few, 2))]
                 assert [tuple(z) for z in found["zones"]] == wanted[: 2 if name == "days.gpsm" else 1], (name, found["zones"])
                 assert pages == "large" or found["pages"] > (200 if name == "flights.gpt2" else 15), found
@@ -152,8 +157,8 @@ def test_a_server_gives_the_same_answers_as_the_disk():
                     assert 0 < got["for opening"] <= (2 if path.name == "plain.gpt2" else 3), what
                 if "--plain" not in mode:  # the headers of all tables, then their rows and names, then the blocks; without times there are none
                     assert got["waves for zones"] == (2 if path.name == "plain.gpt2" else 3), what
-                if len(mode) == 1 and not SANITIZED:  # the average of 60 questions says little
-                    assert got["waves"] < (3.0 if path.parent.name == "large" else 4.0), what
+                if len(mode) == 1 and not SANITIZED:  # the average of 60 questions says little; that of these 400 is 1.9 to 2.9, and 2.6 for exact.gpsm
+                    assert got["waves"] < (2.75 if path.name == "exact.gpsm" else 3.0), what
         # Before the second page of a level come more 1-bits than there are bits. (An example of the format for that would need two million points.)
         side = work / "small" / "flights.gpt2.gpri"
         b = bytearray(side.read_bytes())

@@ -44,8 +44,8 @@
  * south; both are at most 2^32 - 1. The map ends at the latitudes +-GPSTILES_MAX_LAT, which belong to its first and last row of
  * units: a box or polygon beyond them, also one to the pole, is refused. Longitude 180 is the last unit for a box or a polygon;
  * a point there is stored as -180, the first.
- * Times are Unix seconds (UTC), rounded down to the file's time step when it was made: "time" below always means the stored
- * time. Every one of them is time_min + k * time_step (gpstiles_info).
+ * Times are Unix seconds (UTC). A file made with --seconds keeps them as they are; any other one has them rounded down to its
+ * time step. "time" below always means the stored time. Every one of them is time_min + k * time_step (gpstiles_info).
  * For 64-bit POSIX systems. */
 #ifndef GPSTILES_H
 #define GPSTILES_H
@@ -110,7 +110,7 @@ typedef struct gpstiles_options {
     uint32_t struct_size;
     uint32_t reserved;
     /* Of the dataset's own cache; 0 = 64 MiB. Reading the times of many rows is up to ten times faster if it has 4 KiB for each
-     * time step from time_min to time_max; 256 MiB are always enough. */
+     * step of the time index from time_min to time_max; 256 MiB are always enough. */
     uint64_t cache_bytes;
     gpstiles_cache *cache; /* or this shared one; then cache_bytes must be 0 */
     /* To look for new data: a dataset that is open. If `path` still leads to its file, nothing is read, and *out is the same
@@ -134,7 +134,7 @@ typedef struct gpstiles_info {
     uint64_t bytes;        /* of its .gpt2 files together, also of a .gpsm's rollup */
     double west, south, east, north; /* the outermost points, as a scan gives them; all 0 without any */
     int64_t time_min, time_max;      /* the first and the last time; 0 without times */
-    uint32_t time_step;    /* seconds; 0 without times */
+    uint32_t time_step;    /* seconds; 1 if the file keeps every second, 0 without times */
     uint32_t segments;     /* of a .gpsm; 1 for a .gpt2 */
     uint64_t generation;   /* of a .gpsm: it grows with every change; 0 for a .gpt2 */
     /* 32 hexadecimal digits: other data has other ones. The only thing here that takes time, 5 ms for a billion points. You can
@@ -230,8 +230,8 @@ GPSTILES_API void gpstiles_scan_close(gpstiles_scan *scan);
 enum {
     GPSTILES_COLUMN_LON = 1,      /* lon: float64 */
     GPSTILES_COLUMN_LAT = 2,      /* lat: float64 */
-    GPSTILES_COLUMN_TIME = 4,     /* time: timestamp[s, UTC]. The field's metadata "gpstiles:time_step" is the step of the file's
-                                   * times in seconds */
+    GPSTILES_COLUMN_TIME = 4,     /* time: timestamp[s, UTC]. The field's metadata "gpstiles:time_step" is gpstiles_info's
+                                   * time_step */
     GPSTILES_COLUMN_X = 8,        /* x: uint32 */
     GPSTILES_COLUMN_Y = 16,       /* y: uint32 */
     GPSTILES_COLUMN_ROW = 32,     /* row: uint64 */

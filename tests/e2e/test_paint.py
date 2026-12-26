@@ -126,8 +126,8 @@ class Points:
 
 
 def window(first, last):
-    """The times of the buckets first..last, as the page asks for them"""
-    return EPOCH + STEP * first, EPOCH + STEP * last
+    """The first and the last second of the buckets first..last, as the page asks for them"""
+    return EPOCH + STEP * first, EPOCH + STEP * (last + 1) - 1
 
 
 def shade(stops, count, most):
@@ -396,11 +396,11 @@ def looks(chrome, points, zoom):
     chrome.click("#time-compare")
     before = chrome.js("state.compare")
     time_window(chrome, 20, 39)
-    width = max(20, before["aTo"] - before["aFrom"] + 1)
+    width = max(20, before["toIdx"] - before["fromIdx"] + 1)
     top = max(1, round(most * width / BUCKETS))
-    yield "compared", points.pixels(zoom, late), points.pixels(zoom, window(before["aFrom"], before["aTo"])), lambda b, a: v23.expected_diff_rgba(a, b, top)
+    yield "compared", points.pixels(zoom, late), points.pixels(zoom, window(before["fromIdx"], before["toIdx"])), lambda b, a: v23.expected_diff_rgba(a, b, top)
     slide(chrome, "paint-least", 1)
-    yield "compared, changes of 2 and more", points.pixels(zoom, late), points.pixels(zoom, window(before["aFrom"], before["aTo"])), \
+    yield "compared, changes of 2 and more", points.pixels(zoom, late), points.pixels(zoom, window(before["fromIdx"], before["toIdx"])), \
         lambda b, a: v23.expected_diff_rgba(a, b, top) if abs(a - b) >= 2 else (0, 0, 0, 0)
 
 
@@ -659,7 +659,7 @@ def test_the_legend_shows_the_colors_that_the_map_has():
                 assert near(color, left, most) and (low, high) == (f"{left:,}", f"{most:,}"), (most, least, color, low, high, shade(PALETTES["heat"], left, most))
             most = 2 ** 53 - 4  # times 40 and by 40 it is another number in a browser
             assert chrome.js(f"""state.current.max_pixel = Array(25).fill({most}); const all = {{ fromIdx: 0, toIdx: state.time.maxBucket }};
-                [topFor(3, all, true, null), topFor(3, null, true, null), topFor(3, all, false, {{ aFrom: 0, aTo: 1 }})]""") == [most] * 3
+                [topFor(3, all, true, null), topFor(3, null, true, null), topFor(3, all, false, {{ fromIdx: 0, toIdx: 1 }})]""") == [most] * 3
             # The sliders show their numbers, and a comparison's legend says which changes it hides.
             chrome.open("about:blank")
             chrome.open(f"http://127.0.0.1:{server.port}/#spots/{ZOOM}/{LAT}/{LON}")

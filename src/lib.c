@@ -72,7 +72,7 @@ struct gpstiles_scan {
     uint32_t at;              /* rows of the block that it has given */
     enum when known;
     uint32_t row;             /* of when[]: where the block's chunk begins */
-    uint16_t *when;           /* ROWS_PIECE buckets, once a piece has needed them */
+    uint16_t *when;           /* rows_times(), once a piece has needed them */
     struct rows_block block;  /* chunk - 1 */
 };
 
@@ -170,6 +170,13 @@ static int take(void *out, size_t known, const void *in, const char *name, gpsti
 static int has_time(const gpstiles_dataset *ds)
 {
     return ds->m != NULL || tilefile_has_time(&ds->tf);
+}
+
+/* The seconds from one time to the next that a point can have. */
+static uint32_t time_step(const gpstiles_dataset *ds)
+{
+    const struct wm_params *p = wm_get_params(tilefile_wm(ds->m != NULL ? &ds->m->segs[0].tf : &ds->tf));
+    return p->seconds ? 1u : p->t_step;
 }
 
 static int need_time(const gpstiles_dataset *ds, gpstiles_error *err)
@@ -571,14 +578,12 @@ int gpstiles_get_info(gpstiles_dataset *ds, gpstiles_info *info, gpstiles_error 
         out.south = geo_lat(h->max_y + 0.5);
     }
     if (has_time(ds)) {
-        uint32_t bits;
         out.has_time = 1u;
-        if ((ds->m != NULL ? manifest_time_info(ds->m, &out.time_min, &out.time_max, &out.time_step, &bits)
-                           : tilefile_time_info(&ds->tf, &out.time_min, &out.time_max, &out.time_step, &bits)) != 0)
-            return fail(err, GPSTILES_ERR_CORRUPT, 0, "damaged: no time range");
-        struct gpt2_epoch_slot slot;
-        if (ds->m == NULL && tilefile_epoch_slot_info(&ds->tf, &slot)) /* its time index begins before its first point */
-            out.time_min = slot.t_data_min_q;
+        out.time_step = time_step(ds);
+        if (ds->m != NULL)
+            manifest_time_limits(ds->m, &out.time_min, &out.time_max);
+        else
+            tilefile_time_limits(&ds->tf, &out.time_min, &out.time_max);
     }
     if (size == sizeof out) {
         uint64_t fp1, fp2;
@@ -604,16 +609,10 @@ static int count_points(const gpstiles_dataset *ds, struct rows_where *w, uint64
     if (w->place == ROWS_POLYGON) {
         const struct area_poly_request q = {.has_time = w->has_time, .t0 = w->t0, .t1 = w->t1, .effort = w->effort};
         const char *why = NULL;
-        enum area_status st;
-        if (ds->m != NULL) {
-            struct manifest_poly_result r;
-            st = manifest_poly_query_limits(ds->m, &w->poly, &q, NULL, &r, &why);
-            *count = r.total;
-        } else {
-            struct area_poly_result r;
-            st = area_poly_query_limits(&ds->tf, &w->poly, &q, NULL, &r, &why);
-            *count = r.total;
-        }
+        struct area_poly_result r;
+        const enum area_status st = ds->m != NULL ? manifest_poly_query_limits(ds->m, &w->poly, &q, NULL, &r, &why)
+                                                  : area_poly_query_limits(&ds->tf, &w->poly, &q, NULL, &r, &why);
+        *count = r.total;
         return st == AREA_OK ? GPSTILES_OK : area_fail(err, st, st != AREA_LIMIT ? why : NULL); /* not in the server's words */
     }
     if (w->place == ROWS_ALL && !w->has_time) {
@@ -876,7 +875,7 @@ static void give(gpstiles_scan *h, gpstiles_batch *b, uint32_t n)
     if (b->time != NULL) {
         const struct wm_params *p = wm_get_params(tilefile_wm(f->tf));
         for (uint32_t i = 0u; i < n; i++)
-            b->time[at + i] = (int64_t)((uint64_t)p->t_epoch + (uint64_t)h->block.bucket[h->at + i] * p->t_step);
+            b->time[at + i] = (int64_t)((uint64_t)p->t_epoch + (uint64_t)h->block.bucket[h->at + i] * p->t_step + h->block.second[h->at + i]);
     }
     h->at += n;
     h->left -= n;
@@ -888,9 +887,9 @@ static enum area_status read_chunk(gpstiles_scan *h, int want_time, int want_pla
 {
     const struct rows_plan *p = &h->all->plan;
     const size_t i = h->chunk - 1u;
-    const enum when need = want_time ? WHEN_EXACT : p->set.file[p->chunk[i].file].by_time ? WHEN_INSIDE : WHEN_UNKNOWN;
+    const enum when need = want_time ? WHEN_EXACT : p->set.file[p->chunk[i].file].in.active ? WHEN_INSIDE : WHEN_UNKNOWN;
     if (h->known < need) {
-        if (h->when == NULL && (h->when = sys_malloc(ROWS_PIECE * sizeof *h->when)) == NULL)
+        if (h->when == NULL && (h->when = sys_malloc((p->set.file[0].seconds ? 2u : 1u) * ROWS_PIECE * sizeof *h->when)) == NULL)
             return AREA_NO_MEMORY;
         const enum area_status st = rows_times(p, i, h->end, want_time, h->when);
         if (st != AREA_OK)
@@ -986,8 +985,7 @@ void gpstiles_scan_cancel(gpstiles_scan *scan)
 
 uint32_t lib_time_step(const gpstiles_scan *scan)
 {
-    const gpstiles_dataset *ds = scan->all->ds;
-    return !has_time(ds) ? 0u : ds->m != NULL ? ds->m->grid_step : wm_get_params(tilefile_wm(&ds->tf))->t_step;
+    return has_time(scan->all->ds) ? time_step(scan->all->ds) : 0u;
 }
 
 int lib_rows_left(const gpstiles_scan *scan, uint64_t *most, gpstiles_error *err)

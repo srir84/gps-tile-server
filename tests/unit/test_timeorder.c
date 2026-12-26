@@ -14,6 +14,7 @@
 #include "gpt2.h"
 #include "import.h"
 #include "suites.h"
+#include "threadctx.h"
 #include "tilefile.h"
 #include "unit_files.h"
 #include "verify.h"
@@ -26,6 +27,7 @@ struct set {
     size_t n;
     uint32_t step, buckets; /* the last bucket is buckets - 1 */
     int64_t first;          /* the first time: buckets are counted from it */
+    int seconds;            /* the file is to know the points' seconds, too */
 };
 
 static FILE *open_tmp(void *ctx)
@@ -50,7 +52,8 @@ static unsigned char *make(const struct set *s, int by_time, size_t chunk, size_
         }
         ok = fwrite(rec, 1u, sizeof rec, in) == sizeof rec;
     }
-    struct build_finish_opts opts = {.format = BUILD_FORMAT_V2, .pyr_thresh = 4096u, .time_step = s->step, .open_tmp = open_tmp, .by_time = by_time};
+    struct build_finish_opts opts = {.format = BUILD_FORMAT_V2, .pyr_thresh = 4096u, .time_step = s->step, .open_tmp = open_tmp, .by_time = by_time,
+                                     .seconds = s->seconds};
     struct build_header h;
     size_t used = 0u;
     ok = ok && fseeko(in, 0, SEEK_SET) == 0 && build_add_mode(b, in, 2) == BUILD_OK && build_finish_opts(b, out, &opts, &h, &used) == BUILD_OK;
@@ -78,11 +81,18 @@ static uint32_t bucket_of(const struct set *s, size_t i)
     return (uint32_t)((uint64_t)(s->p[i].ts - s->first) / s->step);
 }
 
+/* A point's time as the file knows it. */
+static int64_t time_of(const struct set *s, size_t i)
+{
+    return s->seconds ? s->p[i].ts : s->first + (int64_t)bucket_of(s, i) * s->step;
+}
+
 /* Points of many kinds: a few, or thousands of one bucket, exactly full blocks, all in one place, in towns, at the world's corners. */
 static void make_set(struct set *s, unsigned kind)
 {
     static const uint32_t buckets[] = {1u, 3u, 40u, 700u, 65536u};
     s->step = kind % 3u == 0u ? 1u : 3600u;
+    s->seconds = kind / 3u % 2u != 0u;
     s->buckets = buckets[check_rand() % 5u];
     s->first = -5000000 + (int64_t)(check_rand() % 9000000u);
     s->n = kind % 7u == 0u ? 1u + check_rand() % 70u : kind % 7u == 1u ? 12305u : 1u + check_rand() % MOST;
@@ -139,6 +149,17 @@ static void make_question(const struct set *s, struct area_box *q, uint32_t *lo,
         *hi = s->buckets - 1u + (uint32_t)(check_rand() % 3u) * 1000u;
 }
 
+/* A window for these steps. Returns 1 if each step is in it as a whole or not at all. */
+static int make_window(const struct set *s, uint32_t lo, uint32_t hi, int64_t *t0, int64_t *t1)
+{
+    const int whole = !s->seconds || check_rand() % 3u == 0u;
+    *t0 = s->first + (int64_t)lo * s->step + (whole ? 0 : (int64_t)(check_rand() % s->step));
+    *t1 = s->first + (int64_t)hi * s->step + (!s->seconds ? 0 : whole ? (int64_t)s->step - 1 : (int64_t)(check_rand() % s->step));
+    if (*t0 > *t1)
+        *t1 = *t0;
+    return whole || s->step == 1u;
+}
+
 static uint64_t blocks_by_time(const struct set *s)
 {
     uint64_t *in = calloc(s->buckets, sizeof *in), blocks = 0u;
@@ -156,7 +177,7 @@ static void both_orders_give_the_same_answers(void)
 {
     static struct set s;
     static uint64_t want[PIXELS], got[PIXELS];
-    uint64_t few = 0u, many = 0u;
+    uint64_t few = 0u, many = 0u, cut = 0u;
     for (unsigned kind = 0u; kind < 42u; kind++) {
         make_set(&s, kind);
         size_t size = 0u, size2 = 0u;
@@ -167,35 +188,44 @@ static void both_orders_give_the_same_answers(void)
         struct verify_result r;
         CHECK(tilefile_verify_buf(bytes, size, &r) == VERIFY_OK);
         CHECK_EQ_U64(blocks_by_time(&s), r.time_blocks);
+        CHECK(r.has_seconds == s.seconds);
         CHECK(gpt2_time_order_bytes(tf.v2) > r.time_blocks * 20u && gpt2_time_order_bytes(tf.v2) < size);
 
         for (unsigned ask = 0u; ask < 60u; ask++) {
             struct area_box q;
             uint32_t lo, hi;
             make_question(&s, &q, &lo, &hi);
+            int64_t t0, t1;
+            const int whole = make_window(&s, lo, hi, &t0, &t1);
+            struct wm_time_filter window;
+            wm_make_filter(wm_get_params(tilefile_wm(&tf)), t0, t1, &window);
+            const uint64_t walks = window.active && !window.empty; /* with all points in the window, or none, there is nothing to walk through */
             uint64_t n = 0u;
             for (size_t i = 0u; i < s.n; i++) {
                 uint32_t x, y;
                 geo_split(s.p[i].code, &x, &y);
-                n += x >= q.x0 && x <= q.x1 && y >= q.y0 && y <= q.y1 && bucket_of(&s, i) >= lo && bucket_of(&s, i) <= hi;
+                n += x >= q.x0 && x <= q.x1 && y >= q.y0 && y <= q.y1 && time_of(&s, i) >= t0 && time_of(&s, i) <= t1;
             }
             few += n > 0u && n < 50u;
             many += n > 4096u;
+            cut += n > 0u && !whole;
             for (int way = 0; way < 3; way++) {
                 uint64_t c = UINT64_MAX;
                 struct tilefile_explain ex;
                 gpt2_set_way_for_test(way);
                 tilefile_explain_reset();
-                CHECK(area_count_checked_time(&tf, &q, s.first + (int64_t)lo * s.step, s.first + (int64_t)hi * s.step, &c, NULL) == AREA_OK);
+                CHECK(area_count_checked_time(&tf, &q, t0, t1, &c, NULL) == AREA_OK);
                 tilefile_explain_get(&ex);
                 CHECK_EQ_U64(n, c);
-                CHECK(way != 2 || ex.ranks == 0u); /* the time index isn't asked */
+                CHECK(way != 2 || (ex.ranks == 0u && ex.by_time == walks)); /* the time index isn't asked, not even for a part of a step */
             }
         }
         for (unsigned ask = 0u; ask < 20u; ask++) {
             struct area_box q;
             uint32_t lo, hi, x, y;
             make_question(&s, &q, &lo, &hi);
+            int64_t t0, t1;
+            (void)make_window(&s, lo, hi, &t0, &t1);
             const unsigned zoom = (unsigned)(check_rand() % (GEO_MAX_ZOOM + 1u));
             geo_split(s.p[check_rand() % s.n].code, &x, &y);
             x = zoom == 0u ? 0u : x >> (32u - zoom);
@@ -205,7 +235,7 @@ static void both_orders_give_the_same_answers(void)
             for (size_t i = 0u; i < s.n; i++) {
                 uint32_t px, py;
                 geo_split(s.p[i].code, &px, &py);
-                if ((zoom != 0u && (px >> (32u - zoom) != x || py >> (32u - zoom) != y)) || bucket_of(&s, i) < lo || bucket_of(&s, i) > hi)
+                if ((zoom != 0u && (px >> (32u - zoom) != x || py >> (32u - zoom) != y)) || time_of(&s, i) < t0 || time_of(&s, i) > t1)
                     continue;
                 want[(py >> (24u - zoom) & 255u) * 256u + (px >> (24u - zoom) & 255u)]++;
                 n++;
@@ -213,7 +243,7 @@ static void both_orders_give_the_same_answers(void)
             for (int way = 0; way < 3; way++) {
                 uint64_t c = UINT64_MAX;
                 gpt2_set_way_for_test(way);
-                CHECK(tilefile_tile_counts_time(&tf, zoom, x, y, s.first + (int64_t)lo * s.step, s.first + (int64_t)hi * s.step, got, &c) == 0);
+                CHECK(tilefile_tile_counts_time(&tf, zoom, x, y, t0, t1, got, &c) == 0);
                 CHECK_EQ_U64(n, c);
                 CHECK(memcmp(want, got, sizeof want) == 0);
             }
@@ -223,7 +253,68 @@ static void both_orders_give_the_same_answers(void)
         free(bytes);
         free(little);
     }
-    CHECK(few > 100u && many > 50u); /* or the test shows nothing */
+    CHECK(few > 100u && many > 50u && cut > 100u); /* or the test shows nothing */
+}
+
+/* 20,000 points all over the world in two hours, nearly all of them in the first: far more pixels than the seconds of are read at once. */
+static void a_part_of_a_long_step(void)
+{
+    static struct set s;
+    static uint64_t want[PIXELS], got[2][PIXELS];
+    s = (struct set){.n = MOST, .step = 3600u, .buckets = 2u, .first = 1700000000, .seconds = 1};
+    for (size_t i = 0u; i < s.n; i++)
+        s.p[i] = (struct pt_rec){check_rand(), s.first + (int64_t)(i == 0u ? 0u : i < 9u ? 3600u + 400u * i : check_rand() % 3600u)};
+    size_t size;
+    struct tilefile tf;
+    unsigned char *bytes = make(&s, 1, 65536u, &size, &tf);
+    CHECK(bytes != NULL);
+    for (unsigned ask = 0u; ask < 12u; ask++) {
+        const int64_t t0 = s.first + (int64_t)(ask % 3u == 0u ? 0u : check_rand() % 1000u), t1 = s.first + (int64_t)(2600u + check_rand() % (ask % 2u == 0u ? 1000u : 4600u));
+        uint64_t n = 0u;
+        memset(want, 0, sizeof want);
+        for (size_t i = 0u; i < s.n; i++) {
+            uint32_t x, y;
+            geo_split(s.p[i].code, &x, &y);
+            if (s.p[i].ts >= t0 && s.p[i].ts <= t1) {
+                want[(y >> 24) * 256u + (x >> 24)]++;
+                n++;
+            }
+        }
+        threadctx_end(); /* so that the question by time doesn't find the larger room that one by place has left */
+        for (int way = 2; way > 0; way--) {
+            uint64_t c = 0u;
+            gpt2_set_way_for_test(way);
+            CHECK(tilefile_tile_counts_time(&tf, 0u, 0u, 0u, t0, t1, got[way - 1], &c) == 0);
+            CHECK_EQ_U64(n, c);
+            CHECK(n > 8000u && memcmp(want, got[way - 1], sizeof want) == 0);
+        }
+    }
+    gpt2_set_way_for_test(0);
+    tilefile_close(&tf);
+    free(bytes);
+}
+
+static int faster(const struct tilefile *tf, uint32_t lo, uint32_t hi, const struct gpt2_box *q)
+{
+    const struct wm_time_filter in = {.active = 1, .lo = lo, .hi = hi};
+    return gpt2_time_order_faster(tf->v2, &in, q);
+}
+
+/* A window from the middle of an hour, asked of a file that doesn't know its points' seconds or isn't to use them: the tile of the corner (x0, y0)
+ * says that this can't be, whichever way it takes. */
+static int refuses_a_part(const struct tilefile *tf, uint32_t x0, uint32_t y0)
+{
+    static uint64_t px[PIXELS];
+    const struct wm_time_filter part[2] = {{.active = 1, .lo = 500u, .hi = 501u, .from = 5u}, {.active = 1, .lo = 500u, .hi = 501u, .end = 5u}};
+    int right = 1;
+    for (int way = 0; way < 6; way++) {
+        uint64_t n;
+        enum gpt2_err_code err = GPT2_OK;
+        gpt2_set_way_for_test(way / 2);
+        right = right && gpt2_tile_counts_time(tf->v2, 12u, x0 >> 20, y0 >> 20, &part[way % 2], px, &n, &err) == -1 && err == GPT2_E_ARG;
+    }
+    gpt2_set_way_for_test(0);
+    return right;
 }
 
 /* 20,000 points of a town in 1,000 hours: an hour is read by time, all but one of them by place; in the file without the points
@@ -241,10 +332,10 @@ static void short_windows_are_read_by_time(void)
     uint32_t x0, y0;
     geo_split(UINT64_C(0x123) << 48 | UINT64_C(0x300000000000), &x0, &y0); /* the last quarter but a rim */
     const struct gpt2_box q = {geo_code(x0 + 999u, 0u), geo_code(x0 | 0x3FFFFFu, 0u), geo_code(0u, y0 + 999u), geo_code(0u, y0 | 0x3FFFFFu)};
-    CHECK(gpt2_time_order_faster(tf.v2, 500u, 500u, &q) == 1);
-    CHECK(gpt2_time_order_faster(tf.v2, 0u, 998u, &q) == 0);
-    CHECK(gpt2_time_order_faster(tf.v2, 1000u, 1000u, &q) == 0); /* no such bucket */
-    CHECK(gpt2_time_order_faster(plain.v2, 500u, 500u, &q) == 0 && gpt2_time_order_bytes(plain.v2) == 0u);
+    CHECK(faster(&tf, 500u, 500u, &q) == 1);
+    CHECK(faster(&tf, 0u, 998u, &q) == 0);
+    CHECK(faster(&tf, 1000u, 1000u, &q) == 0); /* no such bucket */
+    CHECK(faster(&plain, 500u, 500u, &q) == 0 && gpt2_time_order_bytes(plain.v2) == 0u);
     uint64_t n;
     for (int hour = 0; hour < 2; hour++) { /* the same for the tile with the town */
         static uint64_t px[PIXELS];
@@ -254,18 +345,24 @@ static void short_windows_are_read_by_time(void)
         tilefile_explain_get(&ex);
         CHECK_EQ_U64((uint64_t)hour, ex.by_time);
     }
-    struct gpt2_cursor *c = gpt2_cursor_new(plain.v2);
-    CHECK(c != NULL && gpt2_time_order_count(c, 0u, 0u, &q, &n) == -1 && gpt2_cursor_error(c)->code == GPT2_E_ARG);
-    gpt2_cursor_free(c);
+    /* An hour from a file without the order of times, and a part of one from a file that doesn't know its points' seconds. */
+    struct gpt2_cursor *c;
+    for (int part = 0; part < 2; part++) {
+        const struct wm_time_filter hour = {.active = 1, .from = part ? 5u : 0u};
+        c = gpt2_cursor_new(part ? tf.v2 : plain.v2);
+        CHECK(c != NULL && gpt2_time_order_count(c, &hour, &q, &n) == -1 && gpt2_cursor_error(c)->code == GPT2_E_ARG);
+        gpt2_cursor_free(c);
+    }
+    CHECK(refuses_a_part(&tf, x0, y0));
 
     /* A window that ends after the last hour is one up to the last hour. */
     c = gpt2_cursor_new(tf.v2);
-    CHECK(gpt2_time_order_faster(tf.v2, 999u, UINT32_MAX, &q) == 1 && gpt2_time_order_faster(tf.v2, 0u, UINT32_MAX, &q) == 0);
+    CHECK(faster(&tf, 999u, UINT32_MAX, &q) == 1 && faster(&tf, 0u, UINT32_MAX, &q) == 0);
     uint64_t last[2], pixels[2];
     for (int past = 0; past < 2; past++) {
         static uint64_t px[PIXELS];
         const struct wm_time_filter hours = {.active = 1, .lo = 990u, .hi = past ? UINT32_MAX : 999u};
-        CHECK(c != NULL && gpt2_time_order_count(c, hours.lo, hours.hi, &q, &last[past]) == 0);
+        CHECK(c != NULL && gpt2_time_order_count(c, &hours, &q, &last[past]) == 0);
         CHECK(gpt2_tile_counts_time(tf.v2, 8u, x0 >> 24, y0 >> 24, &hours, px, &pixels[past], NULL) == 0);
     }
     CHECK(last[0] > 0u && last[1] == last[0] && pixels[0] > last[0] && pixels[1] == pixels[0]);
@@ -274,6 +371,36 @@ static void short_windows_are_read_by_time(void)
     tilefile_close(&plain);
     free(bytes);
     free(without);
+
+    /* With the points' seconds, a window from the middle of an hour to the middle of the next one is read by time, too. One that ends after the last
+     * hour has all of it, whatever `end` says. */
+    s.seconds = 1;
+    CHECK((bytes = make(&s, 1, 65536u, &size, &tf)) != NULL);
+    for (int tile = 0; tile < 2; tile++) {
+        static uint64_t px[PIXELS];
+        struct tilefile_explain ex;
+        const struct area_box town = {.x0 = x0, .y0 = y0, .x1 = x0 | 0x3FFFFFu, .y1 = y0 | 0x3FFFFFu};
+        tilefile_explain_reset();
+        CHECK(tile ? tilefile_tile_counts_time(&tf, 8u, x0 >> 24, y0 >> 24, 500 * 3600 + 1700, 501 * 3600 + 1900, px, &n) == 0
+                   : area_count_checked_time(&tf, &town, 500 * 3600 + 1700, 501 * 3600 + 1900, &n, NULL) == AREA_OK);
+        tilefile_explain_get(&ex);
+        CHECK(n > 0u && ex.by_time == 1u);
+    }
+    c = gpt2_cursor_new(tf.v2);
+    for (int past = 0; past < 2; past++) {
+        const struct wm_time_filter hours = {.active = 1, .lo = 990u, .hi = past ? UINT32_MAX : 999u, .from = 1u, .end = past ? 1u : 0u};
+        CHECK(c != NULL && gpt2_time_order_count(c, &hours, &q, &last[past]) == 0);
+    }
+    CHECK(last[0] > 0u && last[1] == last[0]);
+    gpt2_cursor_free(c);
+    gpt2_use_seconds(tf.v2, 0); /* as in a manifest with other files that don't know them */
+    c = gpt2_cursor_new(tf.v2);
+    const struct wm_time_filter part = {.active = 1, .lo = 500u, .hi = 501u, .from = 5u};
+    CHECK(c != NULL && gpt2_time_order_count(c, &part, &q, &n) == -1 && gpt2_cursor_error(c)->code == GPT2_E_ARG);
+    gpt2_cursor_free(c);
+    CHECK(refuses_a_part(&tf, x0, y0));
+    tilefile_close(&tf);
+    free(bytes);
 }
 
 /* 16 days with points in 8 hours of each and none in the 16 before. The window begins with such 16, and what it takes is estimated
@@ -290,7 +417,7 @@ static void a_long_window_is_not_judged_by_one_time_of_day(void)
     unsigned char *bytes = make(&s, 1, 65536u, &size, &tf);
     CHECK(bytes != NULL);
     const struct gpt2_box q = {geo_code(1000u, 0u), geo_code(UINT32_MAX - 1000u, 0u), geo_code(0u, 1000u), geo_code(0u, UINT32_MAX - 1000u)};
-    CHECK(gpt2_time_order_faster(tf.v2, 1u, 384u, &q) == 0 && gpt2_time_order_faster(tf.v2, 1u, 16u, &q) == 1 && gpt2_time_order_faster(tf.v2, 17u, 17u, &q) == 1);
+    CHECK(faster(&tf, 1u, 384u, &q) == 0 && faster(&tf, 1u, 16u, &q) == 1 && faster(&tf, 17u, 17u, &q) == 1);
     tilefile_close(&tf);
     free(bytes);
 }
@@ -399,10 +526,13 @@ static void damage_is_noticed(void)
 
 const struct check_case timeorder_cases[] = {
     {"both_orders_give_the_same_answers",
-     "a count or a tile of a short window that is wrong because it was read from the points in the order of their times: a bucket's first or last block left out, points of the next bucket counted, a block that the box's edge cuts taken for one inside, a pixel at the tile's edge; or a file that depends on --mem (step 47)",
+     "a count or a tile of a short window that is wrong because it was read from the points in the order of their times: a bucket's first or last block left out, points of the next bucket counted, a block that the box's edge cuts taken for one inside, a pixel at the tile's edge; or, if the window has only a part of a step, the seconds of other points looked at; or a file that depends on --mem (steps 47 and 49)",
      both_orders_give_the_same_answers},
+    {"a_part_of_a_long_step",
+     "a tile whose pixels get the points of others, or a write behind the room for them, when a step has more points than the seconds of are read at once (step 49)",
+     a_part_of_a_long_step},
     {"short_windows_are_read_by_time",
-     "an hour of a year still read by place, or a whole year bucket by bucket; and a file without the points by time taken for one with them (step 47)",
+     "an hour of a year still read by place, or a whole year bucket by bucket; a file without the points by time taken for one with them (step 47); or a window that begins in the middle of an hour answered the slow way (step 49)",
      short_windows_are_read_by_time},
     {"a_long_window_is_not_judged_by_one_time_of_day",
      "weeks read hour by hour because the hours that the estimate looks at are all at night (step 47)",

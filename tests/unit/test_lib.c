@@ -56,7 +56,9 @@ __extension__ typedef __int128 wide;
 
 /* One world, five files: the points as one .gpt2, as a .gpsm of three segments, as one with a rollup too, without times, and
  * as a .gpt of version 1. `row` has them in the order of the files, by place and time, and for the .gpsm segment by segment: so
- * row[i] is the point with the number i. */
+ * row[i] is the point with the number i. There is a second such world, whose files know the points' seconds, and a third one, in which all segments
+ * but the first know them: its .gpsm answers by steps, like the first world's. */
+enum { STEPS, SECONDS, MIXED };
 struct row {
     uint32_t x, y;
     int64_t t;
@@ -94,9 +96,11 @@ static uint64_t below(uint64_t n)
     return check_rand() % n;
 }
 
-/* Points around a few places, some at the same place, their times in three parts with a gap in each. */
-static int make_world(struct world *w)
+/* Points around a few places, some at the same place, their times in three parts with a gap in each. A row's time is the one that
+ * the files know: the beginning of its step, or its second. */
+static int make_world_of(struct world *w, int kind)
 {
+    const int seconds = kind == SECONDS;
     memset(w, 0, sizeof *w);
     snprintf(w->dir, sizeof w->dir, "/tmp/gpstiles_lib_XXXXXX");
     w->row = malloc(N * sizeof *w->row);
@@ -115,7 +119,7 @@ static int make_world(struct world *w)
             r->y = r[-1].y;
         }
         /* the second day gets more points than its neighbors: two files with the same number of points couldn't be told apart by it */
-        r->t = BEGIN + (int64_t)((below(7u) + 1u) / 3u) * PART + STEP * (int64_t)(100u + below(140u) * below(140u));
+        r->t = BEGIN + (int64_t)((below(7u) + 1u) / 3u) * PART + STEP * (int64_t)(100u + below(140u) * below(140u)) + (seconds ? (int64_t)below(STEP) : 0);
         r->code = geo_code(r->x, r->y);
     }
     int ok = 1;
@@ -125,10 +129,11 @@ static int make_world(struct world *w)
     for (uint32_t s = 0u, at = 0u; ok && s < 3u; s++) {
         uint32_t n = 0u;
         for (; at < N && w->row[at].segment == s; at++, n++)
-            pts[n] = (struct pt_rec){w->row[at].code, w->row[at].t + (int64_t)below(STEP)}; /* the file rounds it down */
+            pts[n] = (struct pt_rec){w->row[at].code, w->row[at].t + (seconds ? 0 : (int64_t)below(STEP))}; /* the file rounds it down */
         snprintf(name[s], sizeof name[s], "%s/day%u.gpt2", w->dir, s);
         seg[s] = name[s];
-        ok = build_epoch_gpt2_file(name[s], pts, n, 1, ANCHOR, STEP, 0, 0, 4096u) == 0;
+        ok = (seconds || (kind == MIXED && s > 0u) ? build_seconds_file(name[s], pts, n, 1, ANCHOR, STEP)
+                                                   : build_epoch_gpt2_file(name[s], pts, n, 1, ANCHOR, STEP, 0, 0, 4096u)) == 0;
     }
     for (uint32_t i = 0u; i < N; i++)
         pts[i] = (struct pt_rec){w->row[i].code, w->row[i].t};
@@ -140,13 +145,18 @@ static int make_world(struct world *w)
     struct manifest_commit_info ci;
     const struct manifest_merge_opts opts = {.mem_bytes = 8u * 1024u * 1024u};
     char err[256];
-    ok = ok && build_epoch_gpt2_file(w->one, pts, N, 0, 0, STEP, 0, 0, 4096u) == 0 &&
+    ok = ok && (seconds ? build_seconds_file(w->one, pts, N, 0, 0, STEP) : build_epoch_gpt2_file(w->one, pts, N, 0, 0, STEP, 0, 0, 4096u)) == 0 &&
          build_plain_file(w->plain, pts, N, 2) == 0 && build_plain_file(w->old, pts, N, 1) == 0 &&
          manifest_cmd_add(w->many, seg, 3u, &ci, err, sizeof err) == 0 &&
          manifest_cmd_add(w->rolled, seg, 3u, &ci, err, sizeof err) == 0 &&
          manifest_cmd_rollup(w->rolled, &opts, &ci, err, sizeof err) == 0;
     free(pts);
     return ok ? 0 : -1;
+}
+
+static int make_world(struct world *w)
+{
+    return make_world_of(w, STEPS);
 }
 
 static void end_world(struct world *w)
@@ -424,15 +434,16 @@ static int compare_all(gpstiles_dataset *ds, const struct world *w, const struct
     return 0;
 }
 
-static void lib_answers_like_a_count_of_the_points(void)
+static void answers_like_a_count(int kind)
 {
+    const int seconds = kind == SECONDS;
     struct world w;
-    CHECK(make_world(&w) == 0);
+    CHECK(make_world_of(&w, kind) == 0);
     const struct {
         const char *path;
         int segments, timed;
     } file[] = {{w.one, 0, 1}, {w.many, 1, 1}, {w.rolled, 1, 1}, {w.plain, 0, 0}};
-    for (size_t f = 0u; f < sizeof file / sizeof file[0]; f++) {
+    for (size_t f = kind == MIXED; f < (kind == STEPS ? 4u : 3u); f++) { /* without what is the same in the first world */
         gpstiles_dataset *ds;
         CHECK(gpstiles_open(file[f].path, NULL, &ds, NULL) == GPSTILES_OK);
         sort_rows(&w, file[f].segments);
@@ -459,7 +470,7 @@ static void lib_answers_like_a_count_of_the_points(void)
         CHECK(info.west == middle_lon(x0) && info.east == middle_lon(x1) && info.north == middle_lat(y0) &&
               info.south == middle_lat(y1));
         CHECK(!file[f].timed ? info.time_step == 0u && info.time_min == 0 && info.time_max == 0
-                             : info.time_step == STEP && info.time_min == t0 && info.time_max == t1);
+                             : info.time_step == (seconds ? 1u : STEP) && info.time_min == t0 && info.time_max == t1);
         CHECK(info.segments == (file[f].segments ? 3u : 1u) && (info.generation > 0u) == file[f].segments &&
               strlen(info.fingerprint) == 32u);
         /* The box that the info gives holds all points. */
@@ -478,11 +489,18 @@ static void lib_answers_like_a_count_of_the_points(void)
     end_world(&w);
 }
 
+static void lib_answers_like_a_count_of_the_points(void)
+{
+    answers_like_a_count(STEPS);
+    answers_like_a_count(SECONDS);
+    answers_like_a_count(MIXED);
+}
+
 /* A segment of a .gpsm opened on its own: its time index begins where its slot does, but its first time is that of a point. */
-static void lib_opens_a_segment_alone(void)
+static void opens_a_segment_alone(int seconds)
 {
     struct world w;
-    CHECK(make_world(&w) == 0);
+    CHECK(make_world_of(&w, seconds) == 0);
     for (int64_t s = 0; s < 3; s++) {
         char path[96];
         snprintf(path, sizeof path, "%s/day%d.gpt2", w.dir, (int)s);
@@ -504,6 +522,12 @@ static void lib_opens_a_segment_alone(void)
         gpstiles_close(ds);
     }
     end_world(&w);
+}
+
+static void lib_opens_a_segment_alone(void)
+{
+    opens_a_segment_alone(STEPS);
+    opens_a_segment_alone(SECONDS);
 }
 
 static uint64_t points_of(gpstiles_dataset *ds)
@@ -788,6 +812,20 @@ static off_t time_spot(const char *path)
     return -1;
 }
 
+/* A place among the points' seconds; or -1. */
+static off_t seconds_spot(const char *path)
+{
+    unsigned char h[512];
+    uint64_t at = 0u;
+    const int fd = open(path, O_RDONLY);
+    const int ok = fd >= 0 && pread(fd, h, sizeof h, 0) == (ssize_t)sizeof h && memcmp(h + 408, "SECS", 4u) == 0;
+    if (fd >= 0)
+        close(fd);
+    for (unsigned k = 8u; ok && k-- > 0u;)
+        at = at << 8 | h[416u + k];
+    return ok ? (off_t)at + 100 : -1;
+}
+
 /* Sets a bit in a header field of a .gpt2 or .gpsm and makes its checksum right again. */
 static int patch_header(const char *path, size_t at, unsigned char with)
 {
@@ -970,10 +1008,10 @@ static void lib_verify_notices_a_changed_file(void)
 
 /* With more and more work allowed, a polygon's question about times is refused, and from some point on answered right. And
  * `effort` allows more work. */
-static void lib_answers_right_or_refuses(void)
+static void answers_right_or_refuses(int seconds)
 {
     struct world w;
-    CHECK(make_world(&w) == 0);
+    CHECK(make_world_of(&w, seconds) == 0);
     struct manifest *m;
     char err[192];
     const char *why = NULL;
@@ -1042,6 +1080,12 @@ static void lib_answers_right_or_refuses(void)
     }
     manifest_close(m);
     end_world(&w);
+}
+
+static void lib_answers_right_or_refuses(void)
+{
+    answers_right_or_refuses(0);
+    answers_right_or_refuses(1);
 }
 
 /* The runs of points that a box may cut out have one limit in all files. With any limit below what the box needs there is no
@@ -1320,10 +1364,11 @@ static int batch_is_right(const struct ArrowArray *a, uint32_t columns, const st
     return ok && n == a->n_children;
 }
 
-static void lib_streams_rows_to_arrow(void)
+static void streams_rows_to_arrow(int kind)
 {
+    const char *step = kind == SECONDS ? "1" : "60";
     struct world w;
-    CHECK(make_world(&w) == 0);
+    CHECK(make_world_of(&w, kind) == 0);
     sort_rows(&w, 1);
     gpstiles_dataset *ds, *plain;
     gpstiles_error e;
@@ -1343,7 +1388,7 @@ static void lib_streams_rows_to_arrow(void)
         const uint32_t size = sizes[columns % 8u], full = size == 0u ? 65536u : size;
         CHECK(gpstiles_scan_open(ds, NULL, &a, NULL, NULL) == GPSTILES_OK);
         CHECK(gpstiles_scan_to_arrow(a, columns, size, &s, NULL) == GPSTILES_OK && s.get_last_error(&s) == NULL);
-        CHECK(s.get_schema(&s, &schema) == 0 && schema_is_right(&schema, columns, "60"));
+        CHECK(s.get_schema(&s, &schema) == 0 && schema_is_right(&schema, columns, step));
         schema.release(&schema);
         CHECK(schema.release == NULL);
         uint32_t n = 0u;
@@ -1383,7 +1428,7 @@ static void lib_streams_rows_to_arrow(void)
     s.release(&s);
     t.release(&t);
     gpstiles_close(ds);
-    CHECK(schema_is_right(&schema, 127u, "60"));
+    CHECK(schema_is_right(&schema, 127u, step));
     struct ArrowSchema field = *schema.children[2]; /* taken out, as the specification says */
     schema.children[2]->release = NULL;
     schema.release(&schema);
@@ -1459,6 +1504,13 @@ struct handed {
     pthread_t thread;
     int right;
 };
+
+static void lib_streams_rows_to_arrow(void)
+{
+    streams_rows_to_arrow(STEPS);
+    streams_rows_to_arrow(SECONDS);
+    streams_rows_to_arrow(MIXED);
+}
 
 static void *read_and_release(void *arg)
 {
@@ -1572,10 +1624,10 @@ static void lib_leaves_arrow_batches_to_others(void)
 }
 
 /* Only the columns that somebody wants are read: a file with a damaged block of places still gives all numbers and times. */
-static void lib_reads_only_the_columns_asked_for(void)
+static void reads_only_the_columns_asked_for(int seconds)
 {
     struct world w;
-    CHECK(make_world(&w) == 0);
+    CHECK(make_world_of(&w, seconds) == 0);
     sort_rows(&w, 0);
     gpstiles_dataset *ds;
     CHECK(patch_file(w.one, 700, 0x10u) == 0 && gpstiles_open(w.one, NULL, &ds, NULL) == GPSTILES_OK);
@@ -1595,8 +1647,8 @@ static void lib_reads_only_the_columns_asked_for(void)
     }
     gpstiles_close(ds);
 
-    /* The same with a damaged block of the time index: only who wants times gets an error. */
-    CHECK(patch_file(w.one, 700, 0x10u) == 0 && patch_file(w.one, time_spot(w.one), 0x10u) == 0);
+    /* The same with a damaged block of the time index, or of the points' seconds: only who wants times gets an error. */
+    CHECK(patch_file(w.one, 700, 0x10u) == 0 && patch_file(w.one, seconds ? seconds_spot(w.one) : time_spot(w.one), 0x10u) == 0);
     CHECK(gpstiles_open(w.one, NULL, &ds, NULL) == GPSTILES_OK);
     for (uint32_t columns = 1u; columns < 128u; columns++) {
         const int times = (columns >> 2u & 1u) != 0u;
@@ -1611,7 +1663,49 @@ static void lib_reads_only_the_columns_asked_for(void)
         s.release(&s);
     }
     gpstiles_close(ds);
+
+    /* With all blocks of the seconds damaged: a window of whole minutes needs none of them, unless the times are asked for. One that cuts a minute does. */
+    off_t begin = seconds ? seconds_spot(w.one) : 0;
+    for (off_t at = begin + 4096; seconds && at < begin + N / 5000 * 4096; at += 4096)
+        CHECK(patch_file(w.one, at, 0x10u) == 0);
+    CHECK(gpstiles_open(w.one, NULL, &ds, NULL) == GPSTILES_OK);
+    int64_t first = INT64_MAX;
+    for (uint32_t i = 0u; i < N; i++)
+        first = w.row[i].t < first ? w.row[i].t : first;
+    const int64_t begins = first + 40 * STEP, ends = begins + 9000 * STEP - 1;
+    int64_t later = ends, earlier = begins; /* the first and the last point in this window that are in the middle of their minutes */
+    for (uint32_t i = 0u; i < N; i++) {
+        const int64_t t = w.row[i].t, within = (t - first) % STEP;
+        if (t >= begins && t <= ends && within != 0 && within != STEP - 1) {
+            later = t < later ? t : later;
+            earlier = t > earlier ? t : earlier;
+        }
+    }
+    for (int kind = 0; seconds && kind < 12; kind++) {
+        const int cut = kind % 3, times = kind % 2, places = kind / 6; /* no cut, one at the beginning, one at the end */
+        const gpstiles_where q = {.struct_size = sizeof q, .use = GPSTILES_WHERE_TIME, .t0 = cut == 1 ? later : begins, .t1 = cut == 2 ? earlier : ends};
+        const int refused = times || cut != 0;
+        static uint32_t x[N];
+        static int64_t t[N];
+        gpstiles_scan *scan;
+        gpstiles_batch b = {.struct_size = sizeof b, .capacity = N, .x = places ? x : NULL, .time = times ? t : NULL};
+        uint64_t want = 0u, got = 0u;
+        for (uint32_t i = 0u; i < N; i++)
+            want += w.row[i].t >= q.t0 && w.row[i].t <= q.t1;
+        int rc = gpstiles_scan_open(ds, &q, &scan, NULL, NULL);
+        while (rc == GPSTILES_OK && (rc = gpstiles_scan_next(scan, &b, NULL)) == GPSTILES_OK)
+            got += b.rows;
+        gpstiles_scan_close(scan);
+        CHECK(refused ? rc == GPSTILES_ERR_CORRUPT : rc == GPSTILES_DONE && got == want && want > N / 10u);
+    }
+    gpstiles_close(ds);
     end_world(&w);
+}
+
+static void lib_reads_only_the_columns_asked_for(void)
+{
+    reads_only_the_columns_asked_for(STEPS);
+    reads_only_the_columns_asked_for(SECONDS);
 }
 
 /* ---- Threads ---- */
@@ -1656,11 +1750,11 @@ static void *stream_main(void *arg)
     return NULL;
 }
 
-static void lib_streams_to_many_threads(void)
+static void streams_to_many_threads(int kind)
 {
     enum { STREAMS = 4 };
     struct world w;
-    CHECK(make_world(&w) == 0);
+    CHECK(make_world_of(&w, kind) == 0);
     sort_rows(&w, 1);
     gpstiles_dataset *ds;
     CHECK(gpstiles_open(w.many, NULL, &ds, NULL) == GPSTILES_OK);
@@ -1692,15 +1786,32 @@ static void lib_streams_to_many_threads(void)
     end_world(&w);
 }
 
+static void lib_streams_to_many_threads(void)
+{
+    streams_to_many_threads(STEPS);
+    streams_to_many_threads(SECONDS);
+}
+
 #define THREADS 6
 
 struct crew {
     struct world *w;
     gpstiles_dataset *one, *many;
     gpstiles_scan *scan;
-    _Atomic uint64_t rows, wrong;
+    _Atomic uint64_t rows, times, wrong;
     _Atomic int next;
 };
+
+/* The next rows of a scan that all threads share, and the sum of their times. */
+static int take_rows(struct crew *c, gpstiles_scan *mine, int64_t *time)
+{
+    gpstiles_batch b = {.struct_size = sizeof b, .capacity = 3000u, .time = time};
+    const int rc = gpstiles_scan_next(mine, &b, NULL);
+    for (uint32_t i = 0u; rc == GPSTILES_OK && i < b.rows; i++)
+        atomic_fetch_add(&c->times, (uint64_t)time[i]);
+    atomic_fetch_add(&c->rows, rc == GPSTILES_OK ? b.rows : 0u);
+    return rc;
+}
 
 static void *crew_main(void *arg)
 {
@@ -1708,9 +1819,9 @@ static void *crew_main(void *arg)
     const int me = atomic_fetch_add(&c->next, 1);
     static const int64_t edges[] = {BEGIN, BEGIN + PART, BEGIN + 2 * PART, BEGIN + 3 * PART};
     uint64_t *tile = malloc(65536u * sizeof *tile);
-    uint32_t *x = malloc(3000u * sizeof *x);
+    int64_t *time = malloc(3000u * sizeof *time);
     gpstiles_scan *mine = NULL;
-    int wrong = tile == NULL || x == NULL || gpstiles_scan_fork(c->scan, &mine, NULL) != GPSTILES_OK;
+    int wrong = tile == NULL || time == NULL || gpstiles_scan_fork(c->scan, &mine, NULL) != GPSTILES_OK;
     for (int i = 0; !wrong && i < 12; i++) {
         gpstiles_dataset *ds = (i + me) % 2 == 0 ? c->one : c->many;
         const gpstiles_where q = {.struct_size = sizeof q,
@@ -1727,28 +1838,29 @@ static void *crew_main(void *arg)
                 h[0] + h[1] + h[2] != N || total != N || t < q.t0 || t > q.t1;
         for (uint32_t k = 0u; !wrong && k < 65536u; k++)
             all += tile[k];
-        wrong = wrong || all != N || (i == 5 && me < 2 && gpstiles_verify(ds, NULL) != 0);
-        gpstiles_batch b = {.struct_size = sizeof b, .capacity = 3000u, .x = x};
-        const int rc = wrong ? GPSTILES_DONE : gpstiles_scan_next(mine, &b, NULL);
-        atomic_fetch_add(&c->rows, rc == GPSTILES_OK ? b.rows : 0u);
-        wrong |= rc != GPSTILES_OK && rc != GPSTILES_DONE;
+        /* And a window that begins and ends in the middle of a minute. */
+        const gpstiles_where cut = {.struct_size = sizeof cut, .use = GPSTILES_WHERE_TIME, .t0 = q.t0 + 600030, .t1 = q.t0 + 660089};
+        uint64_t want = 0u;
+        for (uint32_t k = 0u; k < N; k++)
+            want += c->w->row[k].t >= cut.t0 && c->w->row[k].t <= cut.t1;
+        wrong = wrong || gpstiles_count(ds, &cut, &n, NULL) != 0 || n != want || all != N || (i == 5 && me < 2 && gpstiles_verify(ds, NULL) != 0);
+        wrong = wrong || take_rows(c, mine, time) < 0;
     }
-    gpstiles_batch b = {.struct_size = sizeof b, .capacity = 3000u, .x = x};
-    int rc = GPSTILES_DONE;
-    while (!wrong && (rc = gpstiles_scan_next(mine, &b, NULL)) == GPSTILES_OK)
-        atomic_fetch_add(&c->rows, b.rows);
+    int rc = 0;
+    while (!wrong && (rc = take_rows(c, mine, time)) == GPSTILES_OK) {
+    }
     wrong |= rc != GPSTILES_DONE;
     gpstiles_scan_close(mine);
     atomic_fetch_add(&c->wrong, (uint64_t)wrong + (threadctx_peek() != NULL));
-    free(x);
+    free(time);
     free(tile);
     return NULL;
 }
 
-static void lib_serves_many_threads(void)
+static void serves_many_threads(int kind)
 {
     struct world w;
-    CHECK(make_world(&w) == 0);
+    CHECK(make_world_of(&w, kind) == 0);
     struct crew c = {.w = &w};
     gpstiles_cache *cache;
     CHECK(gpstiles_cache_create(1u << 20, &cache, NULL) == GPSTILES_OK); /* small: blocks go while others read them */
@@ -1766,7 +1878,17 @@ static void lib_serves_many_threads(void)
     gpstiles_close(c.one);
     CHECK_EQ_U64(0u, atomic_load(&c.wrong));
     CHECK_EQ_U64(N, atomic_load(&c.rows));
+    uint64_t times = 0u;
+    for (uint32_t i = 0u; i < N; i++)
+        times += (uint64_t)w.row[i].t;
+    CHECK_EQ_U64(times, atomic_load(&c.times));
     end_world(&w);
+}
+
+static void lib_serves_many_threads(void)
+{
+    serves_many_threads(STEPS);
+    serves_many_threads(SECONDS);
 }
 
 /* A handle is cancelled by another thread while it reads, again and again. */
@@ -1776,28 +1898,35 @@ static void *cancel_main(void *arg)
     return NULL;
 }
 
-static void lib_cancels_from_another_thread(void)
+static void cancels_from_another_thread(int kind)
 {
     struct world w;
-    CHECK(make_world(&w) == 0);
+    CHECK(make_world_of(&w, kind) == 0);
     gpstiles_dataset *ds;
     CHECK(gpstiles_open(w.one, NULL, &ds, NULL) == GPSTILES_OK);
     static uint32_t x[64];
+    static int64_t t[64];
     for (int i = 0; i < 30; i++) {
         gpstiles_scan *s;
         CHECK(gpstiles_scan_open(ds, NULL, &s, NULL, NULL) == GPSTILES_OK);
-        pthread_t t;
-        CHECK(pthread_create(&t, NULL, cancel_main, s) == 0);
-        gpstiles_batch b = {.struct_size = sizeof b, .capacity = 64u, .x = x};
+        pthread_t other;
+        CHECK(pthread_create(&other, NULL, cancel_main, s) == 0);
+        gpstiles_batch b = {.struct_size = sizeof b, .capacity = 64u, .x = x, .time = kind == SECONDS ? t : NULL};
         int rc;
         while ((rc = gpstiles_scan_next(s, &b, NULL)) == GPSTILES_OK) {
         }
-        CHECK(pthread_join(t, NULL) == 0 && (rc == GPSTILES_ERR_CANCELLED || rc == GPSTILES_DONE));
+        CHECK(pthread_join(other, NULL) == 0 && (rc == GPSTILES_ERR_CANCELLED || rc == GPSTILES_DONE));
         CHECK(gpstiles_scan_next(s, &b, NULL) == GPSTILES_ERR_CANCELLED);
         gpstiles_scan_close(s);
     }
     gpstiles_close(ds);
     end_world(&w);
+}
+
+static void lib_cancels_from_another_thread(void)
+{
+    cancels_from_another_thread(STEPS);
+    cancels_from_another_thread(SECONDS);
 }
 
 /* Everything the library can do, on a thread with the 128 KiB of stack that the header promises to be enough. */
@@ -1810,7 +1939,7 @@ static void *small_stack_main(void *arg)
     const double corners[] = {10, 40, 60, 40, 60, 80, 35, 60, 10, 80};
     double share[256];
     for (int i = 0; i < 4097; i++)
-        edges[i] = BEGIN + i * 900;
+        edges[i] = BEGIN + i * 900 + 7; /* within a minute */
     for (int i = 0; i < 256; i++)
         share[i] = i / 255.0;
     const char *path[] = {w->one, w->many, w->rolled};
@@ -1847,10 +1976,10 @@ static void *small_stack_main(void *arg)
     return bad ? arg : NULL;
 }
 
-static void lib_needs_little_stack_and_leaves_nothing_behind(void)
+static void needs_little_stack(int kind)
 {
     struct world w;
-    CHECK(make_world(&w) == 0);
+    CHECK(make_world_of(&w, kind) == 0);
     pthread_attr_t a;
     pthread_t t;
     void *bad = &w;
@@ -1858,6 +1987,74 @@ static void lib_needs_little_stack_and_leaves_nothing_behind(void)
     CHECK(pthread_create(&t, &a, small_stack_main, &w) == 0 && pthread_join(t, &bad) == 0 && bad == NULL);
     pthread_attr_destroy(&a);
     end_world(&w);
+}
+
+static void lib_needs_little_stack_and_leaves_nothing_behind(void)
+{
+    needs_little_stack(STEPS);
+    needs_little_stack(SECONDS);
+}
+
+/* ---- Rows of a large piece ---- */
+
+static int by_code_and_time(const void *a, const void *b)
+{
+    const struct pt_rec *p = a, *q = b;
+    return p->code != q->code ? (p->code > q->code) - (p->code < q->code) : (p->ts > q->ts) - (p->ts < q->ts);
+}
+
+/* In files of many millions of points a piece of a scan has up to 262,144 rows; here the pieces of a smaller file are taken as one. */
+static void lib_reads_the_rows_of_a_large_piece(void)
+{
+    enum { POINTS = 270000, HALF_AN_HOUR = 1800 };
+    char dir[64] = "/tmp/gpstiles_lib_XXXXXX", path[96];
+    struct pt_rec *pts = malloc(POINTS * sizeof *pts);
+    uint16_t *when = malloc(2u * ROWS_PIECE * sizeof *when);
+    struct rows_block *b = malloc(sizeof *b);
+    CHECK(pts != NULL && when != NULL && b != NULL && mkdtemp(dir) != NULL);
+    snprintf(path, sizeof path, "%s/large.gpt2", dir);
+    for (uint32_t i = 0u; i < POINTS; i++)
+        pts[i] = (struct pt_rec){geo_code(0x88000000u + (uint32_t)below(70000u), 0x55000000u + (uint32_t)below(3u)), ANCHOR + (int64_t)below(3000u * HALF_AN_HOUR)};
+    CHECK(build_seconds_file(path, pts, POINTS, 0, 0, HALF_AN_HOUR) == 0);
+    qsort(pts, POINTS, sizeof *pts, by_code_and_time);
+    struct tilefile tf;
+    CHECK(tilefile_open(path, &tf) == TILEFILE_OK);
+    const int64_t origin = wm_get_params(tilefile_wm(&tf))->t_epoch;
+    for (int round = 0; round < 2; round++) { /* all rows, and those in a window that leaves out half an hour's half at each end */
+        const struct rows_where w = {.place = ROWS_ALL, .has_time = round, .t0 = origin + 900, .t1 = origin + 2999 * HALF_AN_HOUR + 899};
+        struct rows_plan p;
+        const char *why = NULL;
+        CHECK(rows_find(&tf, NULL, &w, &p.set, &why) == AREA_OK && rows_make_plan(&p) == AREA_OK);
+        size_t rows = 0u, end = 0u;
+        while (end < p.chunks && rows + p.chunk[end].n <= ROWS_PIECE)
+            rows += p.chunk[end++].n;
+        CHECK(p.pieces > 5u && rows > ROWS_PIECE - FOR64_SUPER);
+        memset(when, 0xaa, 2u * ROWS_PIECE * sizeof *when);
+        CHECK(rows_times(&p, 0u, end, 1, when) == AREA_OK);
+        uint64_t wrong = 0u, given = 0u, wanted = 0u;
+        size_t row = 0u;
+        for (size_t c = 0u; c < end; row += p.chunk[c++].n) {
+            CHECK(rows_read(&p, c, when + row, 1, b) == AREA_OK);
+            for (uint32_t i = 0u; i < p.chunk[c].n; i++) {
+                const int64_t t = pts[p.chunk[c].at + i].ts;
+                wanted += !w.has_time || (t >= w.t0 && t <= w.t1);
+            }
+            for (uint32_t i = 0u; i < b->n; i++) {
+                const struct pt_rec *want = &pts[p.chunk[c].at + b->place[i]];
+                wrong += b->key[i] != want->code || origin + (int64_t)b->bucket[i] * HALF_AN_HOUR + b->second[i] != want->ts ||
+                         (w.has_time && (want->ts < w.t0 || want->ts > w.t1));
+            }
+            given += b->n;
+        }
+        CHECK_EQ_U64(0u, wrong);
+        CHECK_EQ_U64(wanted, given);
+        rows_plan_free(&p);
+    }
+    tilefile_close(&tf);
+    free(b);
+    free(when);
+    free(pts);
+    rm_tree_shallow(dir);
 }
 
 const struct check_case lib_cases[] = {
@@ -1921,5 +2118,8 @@ const struct check_case lib_cases[] = {
     {"lib_needs_little_stack_and_leaves_nothing_behind",
      "a stack overflow in a program's small worker threads, or memory left in them after dlclose() (step 43)",
      lib_needs_little_stack_and_leaves_nothing_behind},
+    {"lib_reads_the_rows_of_a_large_piece",
+     "rows of a scan of many millions of points getting another row's time, or being left out, because only the first rows of a piece were tried (step 49)",
+     lib_reads_the_rows_of_a_large_piece},
 };
 const size_t lib_cases_count = sizeof lib_cases / sizeof lib_cases[0];

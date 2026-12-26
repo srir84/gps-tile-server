@@ -1013,6 +1013,9 @@ static int build_failed(enum build_status status, int error, const char *file, c
         fputs("gpstiles build: --grid input must be non-empty timed .pts falling inside one 65536-bucket slot (matching --slot if given)\n",
               stderr);
         return 2;
+    case BUILD_STEP_TOO_LONG:
+        fputs("gpstiles build: --seconds wants a time step of at most 65536 s\n", stderr);
+        return 2;
     case BUILD_NO_MEMORY:
     case BUILD_OK:
         break;
@@ -1021,11 +1024,17 @@ static int build_failed(enum build_status status, int error, const char *file, c
     return 1;
 }
 
+static int no_times(void)
+{
+    fputs("gpstiles build: --time-step / --grid / --by-time / --seconds requires timed .pts input from import --time-col\n", stderr);
+    return 2;
+}
+
 /* Checks what can be checked before any work, so a long sort never ends in an error that was there
  * from the start. Sets *input_bytes to payload bytes (excluding 36-byte timed headers), or
  * UINT64_MAX if one input is a pipe. */
 static int check_build_files(char **files, int count, const char *out_path, enum build_format format,
-                             uint32_t time_step, uint64_t mem, uint64_t *input_bytes)
+                             int needs_times, uint64_t mem, uint64_t *input_bytes)
 {
     struct stat st;
     *input_bytes = UINT64_MAX;
@@ -1095,10 +1104,8 @@ static int check_build_files(char **files, int count, const char *out_path, enum
             return file_error("build", files[f], "not a .pts file (its size is not a multiple of 8 bytes)");
         }
     }
-    if (time_step != 0u && sized && !seen_timed) {
-        fputs("gpstiles build: --time-step requires timed .pts input from import --time-col\n", stderr);
-        return 2;
-    }
+    if (needs_times && sized && !seen_timed)
+        return no_times();
     uint64_t rec_size = seen_timed ? IMPORT_TIMED_RECORD_SIZE : sizeof(uint64_t);
     uint64_t chunk = (mem / rec_size) * rec_size; /* bytes sorted per run */
     if (chunk == 0 || (total + chunk - 1) / chunk > BUILD_MAX_RUNS) {
@@ -1131,7 +1138,7 @@ static int cmd_build(int argc, char **argv)
     enum build_format format = BUILD_FORMAT_V1;
     int format_explicit = 0;
     uint32_t time_step = 0u;
-    int has_grid = 0, has_slot = 0, by_time = 0;
+    int has_grid = 0, has_slot = 0, by_time = 0, seconds = 0;
     int64_t grid_anchor = 0, want_slot = 0;
     uint32_t grid_step = 0u;
     int i = 1;
@@ -1139,6 +1146,10 @@ static int cmd_build(int argc, char **argv)
         const char *option = argv[i];
         if (strcmp(option, "--by-time") == 0) {
             by_time = 1;
+            continue;
+        }
+        if (strcmp(option, "--seconds") == 0) {
+            seconds = 1;
             continue;
         }
         if (i + 1 >= argc)
@@ -1195,9 +1206,13 @@ static int cmd_build(int argc, char **argv)
         fputs("gpstiles build: --grid cannot be combined with --time-step\n", stderr);
         return 2;
     }
-    if (has_grid || by_time) {
+    const uint32_t step = has_grid ? grid_step : time_step;
+    const int needs_times = step != 0u || by_time || seconds;
+    if (seconds && step > WM_SECONDS_MOST_STEP)
+        return build_failed(BUILD_STEP_TOO_LONG, 0, NULL, NULL, NULL, 0);
+    if (has_grid || by_time || seconds) {
         if (format_explicit && format != BUILD_FORMAT_V2) {
-            fprintf(stderr, "gpstiles build: %s requires v2 .gpt2 format\n", has_grid ? "--grid" : "--by-time");
+            fprintf(stderr, "gpstiles build: %s requires v2 .gpt2 format\n", has_grid ? "--grid" : by_time ? "--by-time" : "--seconds");
             return 2;
         }
         format = BUILD_FORMAT_V2;
@@ -1232,7 +1247,7 @@ static int cmd_build(int argc, char **argv)
             goto done;
         }
     }
-    status = check_build_files(files, file_count, out_path, format, has_grid ? grid_step : time_step, mem, &input_bytes);
+    status = check_build_files(files, file_count, out_path, format, needs_times, mem, &input_bytes);
     if (status != 0)
         goto done;
     status = 1;
@@ -1287,9 +1302,8 @@ static int cmd_build(int argc, char **argv)
             goto done;
         }
     }
-    if ((time_step != 0u || has_grid || by_time) && !build_is_timed(b)) {
-        fputs("gpstiles build: --time-step / --grid / --by-time requires timed .pts input from import --time-col\n", stderr);
-        status = 2;
+    if (needs_times && !build_is_timed(b)) {
+        status = no_times();
         goto done;
     }
     errno = 0;
@@ -1298,7 +1312,7 @@ static int cmd_build(int argc, char **argv)
     struct build_finish_opts fopts = {
         .format = format,
         .pyr_thresh = 0,
-        .time_step = has_grid ? grid_step : time_step,
+        .time_step = step,
         .min_time_step_out = &min_step,
         .open_tmp = open_build_tmp,
         .tmp_ctx = &tctx,
@@ -1307,6 +1321,7 @@ static int cmd_build(int argc, char **argv)
         .has_slot = has_slot,
         .want_slot = want_slot,
         .by_time = by_time,
+        .seconds = seconds,
     };
     enum build_status result = build_finish_opts(b, tmp.fp, &fopts, &header, &runs_used);
     status = result == BUILD_OK ? 0 : build_failed(result, errno, NULL, out_path, tmp_folder, min_step);
@@ -1404,13 +1419,14 @@ static int cmd_info(int argc, char **argv)
         fputs("max_pixel=", stdout);
         for (unsigned z = 0; z <= GEO_MAX_ZOOM; z++)
             printf("%" PRIu64 "%s", h->max_pixel_count[z], z < GEO_MAX_ZOOM ? "," : "\n");
-        int64_t tmin = 0, tmax = 0;
-        uint32_t tstep = 0, tbits = 0;
-        (void)manifest_time_info(m, &tmin, &tmax, &tstep, &tbits);
+        struct shown_times t;
+        (void)manifest_shown_times(m, NULL, &t);
         printf("format=manifest\ngeneration=%" PRIu64 "\nsegments=%" PRIu32 "\ngrid_anchor=%" PRId64
                "\ngrid_step=%" PRIu32 "\ntime_min=%" PRId64 "\ntime_max=%" PRId64 "\ntime_step=%" PRIu32
                "\ntime_bits=%" PRIu32 "\n",
-               m->generation, m->seg_count, m->grid_anchor, m->grid_step, tmin, tmax, tstep, tbits);
+               m->generation, m->seg_count, m->grid_anchor, m->grid_step, t.min, t.max, t.step, t.bits);
+        if (t.seconds)
+            printf("seconds_bytes=%" PRIu64 "\n", t.seconds_bytes);
         uint32_t covered = 0u;
         const struct manifest_seg *rollup = manifest_rollup(m, &covered);
         if (rollup != NULL)
@@ -1434,13 +1450,9 @@ static int cmd_info(int argc, char **argv)
                tilefile_superblocks(&tf), tilefile_pyramid_tiles(&tf));
         struct gpt2_epoch_slot es;
         int has_es = tilefile_epoch_slot_info(&tf, &es) != 0;
-        int64_t tmin = 0, tmax = 0;
-        uint32_t tstep = 0, tbits = 0;
-        if (tilefile_time_info(&tf, &tmin, &tmax, &tstep, &tbits) == 0) {
-            if (has_es)
-                tmin = es.t_data_min_q;
-            printf("time_min=%" PRId64 "\ntime_max=%" PRId64 "\ntime_step=%" PRIu32 "\ntime_bits=%" PRIu32 "\n",
-                   tmin, tmax, tstep, tbits);
+        struct shown_times t;
+        if (manifest_shown_times(NULL, &tf, &t) == 0) {
+            printf("time_min=%" PRId64 "\ntime_max=%" PRId64 "\ntime_step=%" PRIu32 "\ntime_bits=%" PRIu32 "\n", t.min, t.max, t.step, t.bits);
         }
         if (has_es) {
             printf("grid_anchor=%" PRId64 "\nslot_index=%" PRId64 "\nt_data_min=%" PRId64 "\n", es.grid_anchor,
@@ -1448,6 +1460,8 @@ static int cmd_info(int argc, char **argv)
         }
         if (gpt2_time_order_bytes(tf.v2) != 0u)
             printf("by_time_bytes=%" PRIu64 "\n", gpt2_time_order_bytes(tf.v2));
+        if (t.seconds)
+            printf("seconds_bytes=%" PRIu64 "\n", t.seconds_bytes);
     }
     tilefile_close(&tf);
     return 0;
@@ -1561,6 +1575,8 @@ static int cmd_verify(int argc, char **argv)
                    r.count, r.file_size, r.superblocks, r.pyramid_tiles, r.wm_bits, r.wm_chunks);
             if (r.time_blocks != 0u)
                 printf(" by_time_superblocks=%" PRIu64, r.time_blocks);
+            if (r.has_seconds)
+                fputs(" seconds=yes", stdout);
             printf(" fp=%016" PRIx64 "%016" PRIx64 " checksums=verified\n", r.fp1, r.fp2);
         } else {
             printf("ok format=2 points=%" PRIu64 " bytes=%" PRIu64 " superblocks=%" PRIu64 " pyramid_tiles=%" PRIu64
@@ -1731,7 +1747,7 @@ static int cmd_count(int argc, char **argv)
             if (has_area) {
                 int arc;
                 if (poly_text != NULL) {
-                    struct manifest_poly_result result;
+                    struct area_poly_result result;
                     arc = manifest_poly_query_limits(m, &poly, &req, NULL, &result, &why);
                     pts = result.total;
                 } else {
@@ -1935,6 +1951,11 @@ static int cmd_zones(int argc, char **argv)
         snprintf(id, sizeof id, "%.*s", (int)strcspn(base, "."), base);
         if (!text_is_plain(id, strlen(id)))
             snprintf(id, sizeof id, "?");
+        struct shown_times times;
+        (void)manifest_shown_times(m, &tf, &times);
+        ask.seconds = times.seconds;
+        ask.first = times.min;
+        ask.last = times.max;
         const enum zonal_status answer = zonal_answer((const struct ztable *const *)tables->table, count, id, set, &ask, &out);
         status = answer != ZONAL_OK ? file_error("zones", path, zonal_reason(answer, NULL)) : 0;
         if (status == 0)

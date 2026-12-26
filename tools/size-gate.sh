@@ -96,7 +96,7 @@ max_delta = int(sys.argv[5]) if sys.argv[5] != "" else None
 min_arm64_gap = int(sys.argv[6]) if sys.argv[6] != "" else None
 label = sys.argv[7] or cand_in.name
 summary_path = pathlib.Path(sys.argv[8]) if sys.argv[8] else None
-ROOM_PLAN = {"macOS": 12288, "AArch64": 12288, "X86-64": 12288}
+ROOM_PLAN = {"macOS": 9216, "AArch64": 9216, "X86-64": 9216}
 min_gap = sys.argv[9] or None  # a number of bytes, or "plan"
 
 

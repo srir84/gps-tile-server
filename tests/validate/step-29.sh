@@ -478,7 +478,7 @@ fi
 echo "=== step-29: profile-gated FOR-64 / CRC-32 micro-kernel check ==="
 "${CC:-cc}" -std=c11 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror -O2 -D_FILE_OFFSET_BITS=64 -pthread -Isrc \
     -o "$TMPDIR_S29/bench_kernels" tests/bench/bench_kernels.c \
-    src/for64.c src/verify.c src/geo.c src/ahead.c src/tilefile.c src/threadctx.c src/gpt2.c src/wm.c src/cache.c src/import.c -lm -lz
+    src/verify.c $(cat tests/validate/area-sources.txt) -lm -lz
 if [ -f data/build/tdrive-timed.gpt2 ]; then
     BK_OUT="$("$TMPDIR_S29/bench_kernels" data/build/tdrive-timed.gpt2)"
     printf '%s\n' "$BK_OUT"

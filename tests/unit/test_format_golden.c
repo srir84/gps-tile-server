@@ -78,6 +78,17 @@ static size_t count_manifest_cases(void)
     return n;
 }
 
+/* The number in the field `key` of the file's entry in manifest.json; 0 if it has none. */
+static uint64_t number_of(const char *file, const char *key)
+{
+    char *s = read_list();
+    const char *at = s != NULL ? strstr(s, file) : NULL, *end = at != NULL ? strchr(at, '}') : NULL;
+    at = at != NULL ? strstr(at, key) : NULL;
+    const uint64_t v = at != NULL && end != NULL && at < end ? strtoull(at + strlen(key) + 2u, NULL, 10) : 0u; /* behind `": ` */
+    free(s);
+    return v;
+}
+
 static void golden_pts_vectors_match_format_spec(void)
 {
     static const uint64_t want_u3[3] = {
@@ -260,6 +271,7 @@ static void golden_gpt2_vectors_match_format_spec(void)
         {"gpt2_bad_wm_pad.gpt2", 0, 0u, 0u, 0, "padding"},
         {"gpt2_bad_wm_bits.gpt2", 0, 0u, 0u, 0, "wm_header"},
         {"gpt2_bad_wm_endpoint.gpt2", 0, 0u, 0u, 0, "wm_header"},
+        {"gpt2_bad_wm_last_step.gpt2", 0, 0u, 0u, 0, "wm_header"},
         {"gpt2_bad_wm_prefix.gpt2", 0, 0u, 0u, 0, "wm_chunk"},
         {"gpt2_epoch_slot_ok.gpt2", 1, 10u, 0u, 1, NULL},
         {"gpt2_unknown_flag_bit2.gpt2", 0, 0u, 0u, 0, "header"},
@@ -267,7 +279,7 @@ static void golden_gpt2_vectors_match_format_spec(void)
         {"gpt2_epoch_bad_min_bkt.gpt2", 0, 0u, 0u, 0, "wm_header"},
         {"gpt2_local_base_ok.gpt2", 1, 10u, 0u, 1, NULL},
         {"gpt2_epoch_slot_from_start_ok.gpt2", 1, 10u, 0u, 1, NULL},
-        {"gpt2_local_base_unknown_flag_bit4.gpt2", 0, 0u, 0u, 0, "header"},
+        {"gpt2_local_base_unknown_flag_bit5.gpt2", 0, 0u, 0u, 0, "header"},
         {"gpt2_local_base_without_slot.gpt2", 0, 0u, 0u, 0, "header"},
         {"gpt2_local_base_not_marked.gpt2", 0, 0u, 0u, 0, "header"},
         {"gpt2_local_base_is_slot_start.gpt2", 0, 0u, 0u, 0, "header"},
@@ -281,6 +293,7 @@ static void golden_gpt2_vectors_match_format_spec(void)
         {"gpt2_by_time_segment_ok.gpt2", 1, 4206u, 0u, 1, NULL},
         {"gpt2_section_unknown_ok.gpt2", 2, 4206u, 0u, 1, "header"},
         {"gpt2_section_untimed_ok.gpt2", 2, 65u, 0u, 0, "header"},
+        {"gpt2_section_of_no_points_ok.gpt2", 2, 0u, 0u, 0, "header"},
         {"gpt2_section_none.gpt2", 0, 0u, 0u, 0, "header"},
         {"gpt2_section_not_marked.gpt2", 0, 0u, 0u, 0, "header"},
         {"gpt2_section_bad_name.gpt2", 0, 0u, 0u, 0, "header"},
@@ -297,6 +310,7 @@ static void golden_gpt2_vectors_match_format_spec(void)
         {"gpt2_section_bad_pad.gpt2", 0, 0u, 0u, 0, "padding"},
         {"gpt2_section_bad_pad_behind.gpt2", 0, 0u, 0u, 0, "padding"},
         {"gpt2_section_bad_pad_untimed.gpt2", 0, 0u, 0u, 0, "padding"},
+        {"gpt2_section_bad_pad_of_no_points.gpt2", 0, 0u, 0u, 0, "padding"},
         {"gpt2_section_bad_tables.gpt2", 0, 0u, 0u, 0, "time_order"},
         {"gpt2_by_time_no_room_for_buckets.gpt2", 0, 0u, 0u, 0, "time_order"},
         {"gpt2_by_time_no_room_for_directory.gpt2", 0, 0u, 0u, 0, "time_order"},
@@ -311,6 +325,26 @@ static void golden_gpt2_vectors_match_format_spec(void)
         {"gpt2_by_time_bad_first_key.gpt2", 0, 0u, 0u, 0, "time_order"},
         {"gpt2_by_time_other_points.gpt2", 0, 0u, 0u, 0, "time_order"},
         {"gpt2_by_time_other_hour.gpt2", 0, 0u, 0u, 0, "time_order"},
+        {"gpt2_seconds_ok.gpt2", 1, 4206u, 0u, 1, NULL},
+        {"gpt2_seconds_segment_ok.gpt2", 1, 4206u, 0u, 1, NULL},
+        {"gpt2_seconds_step_of_one_ok.gpt2", 1, 4206u, 0u, 1, NULL},
+        {"gpt2_seconds_few_ok.gpt2", 1, 10u, 0u, 1, NULL},
+        {"gpt2_seconds_no_section.gpt2", 0, 0u, 0u, 0, "header"},
+        {"gpt2_seconds_not_marked.gpt2", 0, 0u, 0u, 0, "header"},
+        {"gpt2_seconds_without_times.gpt2", 0, 0u, 0u, 0, "header"},
+        {"gpt2_seconds_section_without_times.gpt2", 0, 0u, 0u, 0, "header"},
+        {"gpt2_seconds_section_of_a_step_of_one.gpt2", 0, 0u, 0u, 0, "header"},
+        {"gpt2_seconds_step_too_long.gpt2", 0, 0u, 0u, 0, "header"},
+        {"gpt2_seconds_a_chunk_more.gpt2", 0, 0u, 0u, 0, "header"},
+        {"gpt2_seconds_chunk_of_another_place.gpt2", 0, 0u, 0u, 0, "seconds"},
+        {"gpt2_seconds_bad_crc_of_all.gpt2", 0, 0u, 0u, 0, "seconds"},
+        {"gpt2_seconds_behind_the_last_point.gpt2", 0, 0u, 0u, 0, "seconds"},
+        {"gpt2_seconds_behind_the_numbers.gpt2", 0, 0u, 0u, 0, "seconds"},
+        {"gpt2_seconds_as_large_as_a_step.gpt2", 0, 0u, 0u, 0, "seconds"},
+        {"gpt2_seconds_not_at_the_first.gpt2", 0, 0u, 0u, 0, "seconds"},
+        {"gpt2_seconds_not_at_the_last.gpt2", 0, 0u, 0u, 0, "seconds"},
+        {"gpt2_seconds_not_at_the_first_of_a_slot.gpt2", 0, 0u, 0u, 0, "seconds"},
+        {"gpt2_seconds_out_of_order.gpt2", 0, 0u, 0u, 0, "seconds"},
         {"gpt2_two_chunks.gpt2", 1, 30000u, 0u, 1, NULL},
         {"gpt2_zone_points.gpt2", 1, 126u, 0u, 1, NULL},
         {"gpt2_segment_1.gpt2", 1, 10u, 0u, 1, NULL},
@@ -318,8 +352,8 @@ static void golden_gpt2_vectors_match_format_spec(void)
         {"gpt2_segment_3.gpt2", 1, 5u, 0u, 1, NULL},
         {"gpt2_rollup_of_1_and_3.gpt2", 1, 15u, 0u, 0, NULL},
     };
-    /* Total vectors across all 5 suites (12 + 6 + 79 + 17 + 56 = 170) MUST match manifest.json exactly. */
-    CHECK_EQ_U64(170u, (uint64_t)count_manifest_cases());
+    /* Total vectors across all 5 suites (12 + 6 + 102 + 17 + 56 = 193) MUST match manifest.json exactly. */
+    CHECK_EQ_U64(193u, (uint64_t)count_manifest_cases());
 
     for (size_t i = 0u; i < sizeof cases / sizeof cases[0]; i++) {
         size_t len = 0u;
@@ -334,12 +368,33 @@ static void golden_gpt2_vectors_match_format_spec(void)
                 CHECK_EQ_U64(cases[i].count, vr.count);
                 CHECK_EQ_U64(cases[i].pidx_count, vr.pyramid_tiles);
                 CHECK(vr.has_time == cases[i].has_time);
-                CHECK((vr.time_blocks != 0u) == (strstr(cases[i].file, "by_time") != NULL));
+                CHECK((vr.time_blocks != 0u) == (strstr(cases[i].file, "by_time") != NULL || strstr(cases[i].file, "seconds_segment") != NULL));
+                CHECK(vr.has_seconds == (strstr(cases[i].file, "seconds") != NULL));
             }
             struct tilefile tf;
             CHECK(tilefile_check(buf, len, &tf) == TILEFILE_OK);
+            if (strstr(cases[i].file, "seconds") != NULL) { /* all points' times, by place, are the generator's */
+                const struct wm_time_filter all = {.hi = UINT32_MAX};
+                static int64_t got[4096];
+                uint32_t crc = 0u;
+                struct wm_cursor *wc = wm_cursor_new(gpt2_wm(tf.v2));
+                CHECK(wc != NULL);
+                for (uint64_t p = 0u, n; p < cases[i].count; p += n) {
+                    n = cases[i].count - p < 4096u ? cases[i].count - p : 4096u;
+                    CHECK(wm_times(wc, p, p + n, &all, 1, got) == 0);
+                    for (uint64_t k = 0u; k < n; k++) {
+                        unsigned char b[8];
+                        for (unsigned j = 0u; j < 8u; j++)
+                            b[j] = (unsigned char)((uint64_t)got[k] >> (8u * j));
+                        crc = (uint32_t)crc32(crc, b, sizeof b);
+                    }
+                }
+                wm_cursor_free(wc);
+                CHECK_EQ_U64(number_of(cases[i].file, "times_crc32"), crc);
+            }
             CHECK_EQ_U64(cases[i].count, tf.header.count);
-            CHECK((gpt2_time_order_bytes(tf.v2) != 0u) == (strstr(cases[i].file, "by_time") != NULL || strstr(cases[i].file, "unknown_ok") != NULL));
+            CHECK((gpt2_time_order_bytes(tf.v2) != 0u) == (strstr(cases[i].file, "by_time") != NULL || strstr(cases[i].file, "unknown_ok") != NULL ||
+                                                         strstr(cases[i].file, "seconds_segment") != NULL));
             if (cases[i].count > 0u) {
                 struct gpt2_cursor *cur = gpt2_cursor_new(tf.v2);
                 CHECK(cur != NULL);
@@ -361,6 +416,19 @@ static void golden_gpt2_vectors_match_format_spec(void)
                         uint16_t b = 0u;
                         CHECK(wm_access(wc, p, &b) == 0);
                         CHECK_EQ_U64(want_wm_buckets[p], b);
+                    }
+                    wm_cursor_free(wc);
+                } else if (strcmp(cases[i].file, "gpt2_seconds_few_ok.gpt2") == 0) {
+                    /* The generator gave point p the second (7 p + 1) mod 60 of its minute, but the first and the last time are whole minutes. */
+                    const struct wm_time_filter all = {.hi = UINT32_MAX};
+                    int64_t got[10];
+                    struct wm_cursor *wc = wm_cursor_new(gpt2_wm(tf.v2));
+                    CHECK(wc != NULL && wm_times(wc, 0u, 10u, &all, 1, got) == 0);
+                    for (unsigned p = 0u, begun = 0u; p < 10u; p++) {
+                        const uint32_t minute = want_wm_buckets[p];
+                        const int whole = minute == 8u || (minute == 0u && !begun);
+                        begun |= minute == 0u;
+                        CHECK(got[p] == 1700000000 + (int64_t)(minute * 60u + (whole ? 0u : (7u * p + 1u) % 60u)));
                     }
                     wm_cursor_free(wc);
                 } else if (strstr(cases[i].file, "local_base_ok") != NULL || strstr(cases[i].file, "from_start_ok") != NULL) {

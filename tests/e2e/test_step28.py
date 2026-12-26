@@ -742,7 +742,7 @@ def test_chrome_sparkline_brush_play_contrast_abort_and_url_hash():
                 .filter((u) => u.pathname.startsWith('/tiles/u-timed/'))
                 .map((u) => u.search)""")
             assert first_tile_qs and all(
-                f"t0={epoch + 2 * step}" in q and f"t1={epoch + 4 * step}" in q
+                f"t0={epoch + 2 * step}" in q and f"t1={epoch + 5 * step - 1}" in q
                 for q in first_tile_qs
             ), first_tile_qs
 
@@ -1034,7 +1034,7 @@ def test_chrome_60fps_double_buffered_scrub_zero_blank_and_no_leaks():
                 toEl.value = '10';
                 toEl.dispatchEvent(new Event('change', {bubbles: true}));
                 let primed = await waitFrame(); // maybe one for the first of the two changes comes before it
-                while (primed.t1 - primed.t0 !== 10 * 60) primed = await waitFrame();
+                while (primed.t1 - primed.t0 !== 11 * 60 - 1) primed = await waitFrame();
                 const primedSpan = primed.t1 - primed.t0;
                 const playCommits = [];
                 let lastPlayAt = performance.now();
@@ -1115,7 +1115,7 @@ def test_chrome_60fps_double_buffered_scrub_zero_blank_and_no_leaks():
             assert stats["replaceDuringScrub"] <= scrub_replace_cap and stats["replaceDuringScrub"] < 30, stats
             assert stats["replaceTotal"] <= total_replace_cap and stats["replaceTotal"] < 45, stats
             assert stats["freshTileFetches"] >= 60 * 12, stats
-            assert stats["primedSpan"] == 10 * step and stats["playWindowSpan"] == 10 * step, stats
+            assert stats["primedSpan"] == stats["playWindowSpan"] == 11 * step - 1, stats
             assert stats["playPausedTo"] < 79, stats
             if not IS_SAN and not IS_CI:
                 assert stats["readyP95"] <= 16.7, f"60-frame scrub ready p95 {stats['readyP95']:.2f} ms > 16.7 ms ({stats})"

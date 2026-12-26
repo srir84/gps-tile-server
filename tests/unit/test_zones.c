@@ -231,16 +231,27 @@ static wide rounded_down(wide a, int64_t b)
     return a >= 0 ? a / b : -((-a + b - 1) / b);
 }
 
-/* The numbers of the points of column c (all, in any zone, in several, zone 0, ...) in each bin. */
-static void count_column(const struct data *d, uint32_t c, const int64_t *step_of, wide lo, wide hi, wide length, uint64_t *bins)
+/* The numbers of the points of column c (all, in any zone, in several, zone 0, ...) in each bin: of those whose steps begin in the window, or
+ * that are in it by their own seconds. */
+static void count_column(const struct data *d, const struct zonal_ask *ask, uint32_t c, const int64_t *step_of, wide lo, wide hi, wide length, uint64_t *bins)
 {
     for (size_t i = 0u; i < points; i++) {
         const uint64_t mask = in_zones[i];
-        if (d->timed && (step_of[i] < lo || step_of[i] > hi))
+        const int in_steps = step_of[i] >= lo && step_of[i] <= hi;
+        if (d->timed && !(ask->seconds && ask->has_time ? point[i].ts >= ask->t0 && point[i].ts <= ask->t1 : in_steps))
             continue;
         if (c == 0u || (c == 1u && mask != 0u) || (c == 2u && (mask & (mask - 1u)) != 0u) || (c > 2u && (mask >> (c - 3u) & 1u) != 0u))
-            bins[d->timed ? (step_of[i] - lo) / length : 0]++;
+            bins[d->timed && in_steps ? (step_of[i] - lo) / length : 0]++;
     }
+}
+
+/* Points that know their seconds, and a table that counts whole steps: a window that begins or ends within one is refused, unless none of the points
+ * is there on the other side. With bins it has to begin with a step in any case, like the first of them. */
+static int parts_a_step(const struct data *d, const struct zonal_ask *ask)
+{
+    const wide from = (wide)ask->t0 - d->epoch, to = (wide)ask->t1 + 1 - d->epoch;
+    const int none_before = ask->every == 0u && (ask->t0 > ask->last || ask->t0 <= ask->first), none_after = ask->t1 >= ask->last || ask->t1 < ask->first;
+    return d->timed && ask->has_time && ask->seconds && ((from % d->step != 0 && !none_before) || (to % d->step != 0 && !none_after));
 }
 
 static int the_right_answer(const struct data *d, const struct zonal_ask *ask, struct text *out)
@@ -254,8 +265,12 @@ static int the_right_answer(const struct data *d, const struct zonal_ask *ask, s
         last = step_of[i] > last ? step_of[i] : last;
     }
     if (d->timed) {
-        lo = ask->has_time ? -rounded_down((wide)d->epoch - ask->t0, d->step) : first;
-        hi = ask->has_time ? rounded_down((wide)ask->t1 - d->epoch, d->step) : last;
+        lo = !ask->has_time ? first : -rounded_down((wide)d->epoch - ask->t0, d->step); /* the steps that begin in the window */
+        hi = !ask->has_time ? last : rounded_down((wide)ask->t1 - d->epoch, d->step);
+        if (ask->has_time && ask->seconds && ask->t0 <= ask->first && lo > first)
+            lo = first; /* it begins within the first point's step, but before that point */
+        if (ask->has_time && ask->seconds && ask->t1 < ask->first && hi >= first)
+            hi = first - 1; /* it ends there */
     }
     const wide length = ask->every != 0u ? (wide)(ask->every / d->step) : (wide)1 << 100;
     const size_t bins = hi < lo ? 1u : (size_t)((hi - lo) / length) + 1u;
@@ -281,7 +296,7 @@ static int the_right_answer(const struct data *d, const struct zonal_ask *ask, s
         if (c >= 3u && ask->zone != NULL && strcmp(ask->zone, id) != 0)
             continue;
         memset(n, 0, bins * sizeof *n);
-        count_column(d, c, step_of, lo, hi, length, n);
+        count_column(d, ask, c, step_of, lo, hi, length, n);
         for (size_t i = 0u; ask->csv && i < bins; i++) {
             char time[40] = "";
             if (d->timed)
@@ -317,10 +332,17 @@ static enum zonal_status answer(const struct data *d, const struct zonal_ask *as
     return zonal_answer((const struct ztable *const *)d->set->table, d->set->n, "data", "areas", ask, out);
 }
 
+static unsigned seconds_refused, seconds_answered; /* questions by the points' seconds: refused, and answered */
+
 /* 1 if the program gives the right answer. */
 static int right(const struct data *d, const struct zonal_ask *ask)
 {
     struct text want = {0}, got = {0};
+    if (parts_a_step(d, ask)) {
+        seconds_refused++;
+        return answer(d, ask, &got) == ZONAL_CUTS_STEP && got.length == 0u;
+    }
+    seconds_answered += ask->has_time && ask->seconds;
     const int same = the_right_answer(d, ask, &want) == 0 && answer(d, ask, &got) == ZONAL_OK && want.length == got.length &&
                      memcmp(want.data, got.data, want.length) == 0;
     if (!same) {
@@ -334,6 +356,13 @@ static int right(const struct data *d, const struct zonal_ask *ask)
     free(want.data);
     free(got.data);
     return same;
+}
+
+/* The first second of the step that t is in; t itself at the end of all numbers. */
+static int64_t step_start(const struct data *d, int64_t t)
+{
+    const wide start = d->epoch + rounded_down((wide)t - d->epoch, d->step) * d->step;
+    return start <= INT64_MIN ? t : (int64_t)start;
 }
 
 /* Some window, some bins, all zones or one, JSON or CSV; not more than the limit of numbers. */
@@ -357,9 +386,22 @@ static struct zonal_ask some_question(const struct data *d)
         if (check_rand() % 2u == 0u)
             ask.t1 = (int64_t)(d->epoch + rounded_down(ask.t1 - d->epoch, d->step) * d->step + (int64_t)(check_rand() % 3u) - 1);
         if (check_rand() % 6u == 0u) /* from before all times to far after them */
-            ask.t0 = (int64_t)(check_rand() | UINT64_C(1) << 63);
+            ask.t0 = check_rand() % 3u == 0u ? INT64_MIN + (int64_t)(check_rand() % 2000u) : (int64_t)(check_rand() | UINT64_C(1) << 63);
         if (check_rand() % 6u == 0u)
-            ask.t1 = (int64_t)(check_rand() >> 1);
+            ask.t1 = check_rand() % 3u == 0u ? INT64_MAX - (int64_t)(check_rand() % 2000u) : (int64_t)(check_rand() >> 1);
+        if (check_rand() % 2u == 0u) { /* the points' seconds are known: windows of whole steps, and around the first and the last point */
+            ask = (struct zonal_ask){.csv = ask.csv, .zone = ask.zone, .has_time = 1, .t0 = ask.t0, .t1 = ask.t1, .seconds = 1, .first = INT64_MAX, .last = INT64_MIN};
+            for (size_t i = 0u; i < points; i++) {
+                ask.first = point[i].ts < ask.first ? point[i].ts : ask.first;
+                ask.last = point[i].ts > ask.last ? point[i].ts : ask.last;
+            }
+            const int64_t end = check_rand() % 5u == 0u ? ask.first : ask.last, begin = check_rand() % 5u == 0u ? ask.last : ask.first;
+            const uint64_t a = check_rand() % 4u, b = check_rand() % 4u;
+            if (a < 3u)
+                ask.t0 = a == 0u ? begin + (int64_t)(check_rand() % 3u) - 1 : step_start(d, ask.t0);
+            if (b < 3u)
+                ask.t1 = b == 0u ? end + (int64_t)(check_rand() % 3u) - 1 : step_start(d, ask.t1) - 1;
+        }
         if (ask.t1 < ask.t0)
             ask.t1 = ask.t0;
     }
@@ -450,19 +492,20 @@ static void counts_like_a_look_at_every_edge(void)
 {
     static const uint64_t sides[] = {8u, 16u, 64u, 1u << 20, UINT64_C(1) << 32};
     static struct data d;
-    uint64_t inside = 0u, several = 0u, levels = 0u;
+    uint64_t inside = 0u, several = 0u, levels = 0u, within = 0u;
     for (unsigned round = 0u; round < 60u; round++) {
         const uint64_t side = sides[round % 5u];
         const uint32_t end = (uint32_t)((UINT64_C(1) << 32) - side), corner_of_world = (uint32_t)(check_rand() % 6u);
         const uint32_t ox = side >> 32 ? 0u : corner_of_world < 2u ? 0u : corner_of_world < 4u ? end : (uint32_t)check_rand() % end;
         const uint32_t oy = side >> 32 ? 0u : corner_of_world % 2u == 0u ? 0u : corner_of_world < 5u ? end : (uint32_t)check_rand() % end;
         const int timed = round % 4u != 3u, grid = round % 4u == 1u;
-        const uint32_t step = round % 3u == 0u ? 1u : 1800u, slots = grid ? 1u + round % 3u : 1u;
+        const uint32_t step = round % 3u == 0u ? 1u : 1800u, slots = grid ? 1u + round / 12u % 3u : 1u;
         const uint32_t steps = round % 7u < 3u ? 65536u : 1u + (uint32_t)(check_rand() % (grid ? 20u : 1000u)); /* few of a slot: they begin far from it */
         const int64_t anchor = (int64_t)(check_rand() % 4000000000u) - 2000000000, whole = (int64_t)step * 65536 * slots;
         make_shapes(ox, oy, side);
-        make_points(ox, oy, side, grid && steps < 65536u && slots == 1u ? anchor + 100 * (int64_t)step : anchor,
-                    grid && (steps == 65536u || slots > 1u) ? whole : (int64_t)step * steps);
+        const int64_t late = grid ? (int64_t)(check_rand() % step) : 0; /* a grid's steps don't begin with its first point */
+        make_points(ox, oy, side, (grid && steps < 65536u && slots == 1u ? anchor + 100 * (int64_t)step : anchor) + late,
+                    (grid && (steps == 65536u || slots > 1u) ? whole : (int64_t)step * steps) - late);
         for (uint32_t s = 0u; slots > 1u && s < slots; s++) /* each slot has a file */
             point[2u + s].ts = anchor + ((int64_t)s * 65536 + 300) * step;
         char err[256] = "";
@@ -489,6 +532,25 @@ static void counts_like_a_look_at_every_edge(void)
             for (size_t k = 0u; !wrong && k < sizeof edge / sizeof edge[0]; k++)
                 wrong = !right(&d, &edge[k]);
         }
+        for (unsigned k = 0u; made && !wrong && timed && step > 1u && k < 9u; k++) { /* the seconds are known, and a window begins or ends in the first point's step, before that point */
+            struct zonal_ask ask = {.has_time = 1, .t0 = INT64_MIN, .t1 = INT64_MAX, .seconds = 1, .first = INT64_MAX, .last = INT64_MIN};
+            for (size_t i = 0u; i < points; i++) {
+                ask.first = point[i].ts < ask.first ? point[i].ts : ask.first;
+                ask.last = point[i].ts > ask.last ? point[i].ts : ask.last;
+            }
+            const int64_t begin = step_start(&d, ask.first), there = k % 3u == 0u ? begin : k % 3u == 1u ? ask.first - 1 : begin + (ask.first - begin) / 2;
+            if (k < 3u)
+                ask.t0 = there;
+            else
+                ask.t1 = there;
+            if (k >= 6u) { /* three bins without a point */
+                ask.t0 = begin - 3 * (int64_t)step;
+                ask.every = step;
+            }
+            if (ask.t1 >= ask.t0)
+                wrong = !right(&d, &ask);
+            within += ask.first > begin + 1;
+        }
         uint64_t in_any = 0u, in_several = 0u;
         for (size_t i = 0u; i < points; i++) {
             in_any += in_zones[i] != 0u;
@@ -505,6 +567,7 @@ static void counts_like_a_look_at_every_edge(void)
         levels |= UINT64_C(1) << (round % 5u);
     }
     CHECK(inside > 50000u && several > 20000u && levels == 31u); /* the shapes weren't all empty */
+    CHECK(seconds_refused > 50u && seconds_answered > 100u && within > 50u);
 }
 
 /* A comb of 512 teeth over 600,000 points: every second point is in it, so that a job has more pieces than fit into one batch. */
