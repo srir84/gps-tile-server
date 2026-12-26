@@ -241,10 +241,12 @@ $(B)/obj/%.o: %.c $(CONFIG_STAMP)
 	$(CC) $(ALL_CFLAGS) -c -o $@ $<
 
 check: $(BIN) $(UNIT_BIN) $(SELF_BIN) $(DEMO_GEN) $(FUZZ_REPLAY_BIN) $(FAULT_UNIT_BIN) $(FAULT_CLI_BIN) $(LIB_CONTRACT_BIN) $(LIB_UNLOAD_BIN) $(REMOTE_TEST_BIN) $(SIDECAR_REPLAY_BIN) lib
-	@$(UNIT_BIN)
-	@$(FUZZ_REPLAY_BIN) tests/fuzz/corpus tests/golden/format
-	@$(SIDECAR_REPLAY_BIN) tests/fuzz/corpus
-	@$(FAULT_UNIT_BIN)
+	@$(UNIT_BIN) > $(B)/check-unit.txt 2>&1 & unit=$$!; \
+	 { $(FUZZ_REPLAY_BIN) tests/fuzz/corpus tests/golden/format && $(SIDECAR_REPLAY_BIN) tests/fuzz/corpus; } > $(B)/check-replay.txt 2>&1 & replay=$$!; \
+	 $(FAULT_UNIT_BIN) > $(B)/check-fault.txt 2>&1 & fault=$$!; \
+	 trap 'kill $$unit $$replay $$fault 2>/dev/null; exit 130' INT TERM; \
+	 rc=0; for part in $$unit $$replay $$fault; do wait $$part || rc=1; done; \
+	 cat $(B)/check-unit.txt $(B)/check-replay.txt $(B)/check-fault.txt; exit $$rc
 	@GPSTILES_BIN=$(BIN) GPSTILES_FI_BIN=$(FAULT_CLI_BIN) GPSTILES_REMOTE_BIN=$(REMOTE_TEST_BIN) CHECK_SELFTEST_BIN=$(SELF_BIN) $(PYTHON) -I -B tests/e2e/run.py
 	@echo "ALL PASSED ($(B))"
 

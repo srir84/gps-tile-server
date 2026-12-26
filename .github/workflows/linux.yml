@@ -15,7 +15,7 @@ jobs:
   check:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60 # a hung job must end
+    timeout-minutes: 90 # a hung job must end. The longest needed 54 in step 49
     strategy:
       fail-fast: false
       matrix:
@@ -216,7 +216,7 @@ jobs:
   threads:
     name: ${{ matrix.name }}-tsan
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:

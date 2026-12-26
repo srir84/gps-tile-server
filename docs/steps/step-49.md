@@ -383,6 +383,20 @@ The second time was after 11 CPU-hours and 433 million inputs. It had moved poin
 
 </details>
 
+## After the push
+
+GitHub's run found three things that ours had not. No answer was wrong. All are repaired in a commit of their own.
+
+| What failed there | Why | Why it hadn't failed here |
+|---|---|---|
+| Step 45's check. An export without times fetched as many bytes from a web server as the same one with times: 531,077 | A window that begins before a file's first point needs no start. This step had given it one, the first point's time step, and so the time index looked for a border with nothing in front of it. Now the two exports fetch 522,245 and 524,613 bytes, exactly as before this step | It ran here with T-Drive's points. GitHub doesn't have them, and makes up its own |
+| `test_remote.py` under GCC's sanitizers. 3 of 60 questions were about zones, and it wanted 4 | The questions are drawn by lot, and the limit was too close. Now there are 150, and it wants 4 of them. In 768 runs with other lots the least were 6 | The test's flights are computed with the platform's own sine, so each platform draws other questions |
+| `make tsan` with GCC ran out of its 60 minutes. For step 48 it had needed 38 | This step has 14,000 more reads, writes and allocations that fail in turn, and on GitHub's machine that day all parts were slower: 19 minutes for the unit tests, 22 for the failing calls. `make check` and its two sanitizer runs now do these two side by side, and the limit is 90 minutes | A Mac with 16 processors has time to spare |
+
+`test_seconds.c` had even demanded the start that nobody needs. It now demands that there is none, and `test_timeorder.c` has a case for it: 20,000 points in the middle of a slot, and windows from before the first one. Four mistakes were planted at this place, and each is caught.
+
+After the repair: `make check` and `make sanitize` pass (unit 196, end-to-end 349 and 345, no report), and so do the tests on Linux with both compilers, plain and with sanitizers. Before a push, the checks that GitHub runs are now run here in the same way, in a copy without `data/`: steps 30 to 33, 35 to 38, 40 and 45 pass.
+
 ## Validate it yourself
 
 | Do this | Expected | Actual (agent's run) |
@@ -410,6 +424,7 @@ The others with time limits ran one after the other, with nothing else of ours b
 
 ## Not verified
 
+- **The long fuzz run** was on the sources before the last repair ("After the push"), which changed five lines of `src/wm.c` and `src/gpt2.c`. Step 50's run will cover them.
 - **Times are from one Mac**, with the files in memory and with other programs running. Cold disks and a machine of its own come with the bare-metal step.
 - **One older time limit**, step 16's, isn't met on this busy machine, with this program or with step 48's. Whether a quiet one meets it has to be measured there.
 - **The large files are checked here, not by CI:** it has neither the raw data nor the room for 20 GB.

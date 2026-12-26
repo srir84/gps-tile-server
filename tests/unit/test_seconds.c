@@ -243,6 +243,8 @@ static const char *one_window(const struct points *p, struct wm_cursor *c)
         return "a window with all points in it makes work";
     if ((t1 < p->first_time || t0 > p->last_time) != (in.empty != 0))
         return "a window before the first or after the last point isn't empty, or another one is";
+    if (!in.empty && (t0 <= p->first_time) != (in.lo == 0u && in.from == 0u))
+        return "a start is looked for although no point is before the window, or the other way round";
     if (!in.empty && (in.from >= p->step || in.end >= p->step))
         return "a whole step is looked at second by second";
     if (!in.empty && ((t0 <= p->first_time && in.from != 0u) || (t1 >= p->last_time && in.end != 0u)))
@@ -653,7 +655,7 @@ static void steps_only(void)
             CHECK((!in.empty && b >= in.lo && b <= in.hi) == (start >= t0 && start <= t1));
         }
         const int all = t0 <= EPOCH + (int64_t)first * p.step && t1 >= EPOCH + (int64_t)p.last_bucket * p.step;
-        CHECK(in.active == !all && (in.empty || in.lo >= first));
+        CHECK(in.active == !all && (in.empty || (in.lo == 0u) == (t0 <= EPOCH + (int64_t)first * p.step)));
     }
     wm_use_seconds(p.wm, 0);
     struct wm_cursor *c = wm_cursor_new(p.wm);

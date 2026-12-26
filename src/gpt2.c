@@ -4671,11 +4671,12 @@ struct times_query {
 /* So many runs are collected before their seconds are read. */
 #define TIMES_RUNS 8192u
 
-/* The question for a window, which may end after the file. */
+/* The question for a window, which may begin before the file's points and end after them. */
 static struct times_query times_in(const struct gpt2_file *g, const struct wm_time_filter *in, uint64_t low, uint64_t high)
 {
-    const uint32_t last = g->times.buckets - 1u;
-    return (struct times_query){.lo = in->lo, .hi = in->hi < last ? in->hi : last, .from = in->from, .end = in->hi <= last ? in->end : 0u,
+    const struct wm_params *p = wm_get_params(g->wm);
+    const uint32_t last = g->times.buckets - 1u, first = wm_bucket_of(p, p->t_min);
+    return (struct times_query){.lo = in->lo < first && first <= in->hi ? first : in->lo, .hi = in->hi < last ? in->hi : last, .from = in->from, .end = in->hi <= last ? in->end : 0u,
                                 .low = low, .high = high};
 }
 

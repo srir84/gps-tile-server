@@ -27,6 +27,7 @@ struct set {
     size_t n;
     uint32_t step, buckets; /* the last bucket is buckets - 1 */
     int64_t first;          /* the first time: buckets are counted from it */
+    int slot;               /* a slot of a grid begins there, and the first point comes later */
     int seconds;            /* the file is to know the points' seconds, too */
 };
 
@@ -53,7 +54,7 @@ static unsigned char *make(const struct set *s, int by_time, size_t chunk, size_
         ok = fwrite(rec, 1u, sizeof rec, in) == sizeof rec;
     }
     struct build_finish_opts opts = {.format = BUILD_FORMAT_V2, .pyr_thresh = 4096u, .time_step = s->step, .open_tmp = open_tmp, .by_time = by_time,
-                                     .seconds = s->seconds};
+                                     .seconds = s->seconds, .has_grid = s->slot, .grid_anchor = s->slot ? s->first : 0};
     struct build_header h;
     size_t used = 0u;
     ok = ok && fseeko(in, 0, SEEK_SET) == 0 && build_add_mode(b, in, 2) == BUILD_OK && build_finish_opts(b, out, &opts, &h, &used) == BUILD_OK;
@@ -403,6 +404,49 @@ static void short_windows_are_read_by_time(void)
     free(bytes);
 }
 
+/* A segment of a manifest whose points begin after 16,000 minutes of its slot and go on for 31,000 (its time index begins with the slot then). A window from
+ * long before them up to their first minute has one minute to be read, not the empty ones before it. */
+static void a_window_from_before_the_first_point(void)
+{
+    enum { BEFORE = 16000, MINUTES = 31000 };
+    static struct set s;
+    s = (struct set){.n = MOST, .step = 60u, .first = 0, .slot = 1};
+    for (size_t i = 0u; i < s.n; i++)
+        s.p[i] = (struct pt_rec){check_rand() << 32 | check_rand(), (BEFORE + (int64_t)(i < 2u ? i * (MINUTES - 1u) : check_rand() % (i % 10u == 0u ? 10u : MINUTES))) * 60};
+    size_t size;
+    struct tilefile tf;
+    unsigned char *bytes = make(&s, 1, 65536u, &size, &tf);
+    CHECK(bytes != NULL);
+    const struct area_box half = {.x1 = UINT32_MAX / 2u, .y1 = UINT32_MAX};
+    const struct gpt2_box q = {0u, geo_code(half.x1, 0u), 0u, geo_code(0u, half.y1)};
+    CHECK_EQ_U64(BEFORE, wm_bucket_of(wm_get_params(tilefile_wm(&tf)), BEFORE * 60));
+    CHECK(faster(&tf, 0u, BEFORE, &q) == 1 && faster(&tf, BEFORE, BEFORE, &q) == 1 && faster(&tf, 0u, BEFORE + MINUTES - 2u, &q) == 0);
+    CHECK(faster(&tf, 0u, BEFORE - 2u, &q) == 0); /* the empty ones only: no minute lies outside of the file */
+    struct gpt2_cursor *c = gpt2_cursor_new(tf.v2);
+    CHECK(c != NULL);
+    for (uint32_t last = BEFORE - 1u; last < BEFORE + 5u; last++) { /* the first of these windows has no points */
+        const struct wm_time_filter in = {.active = 1, .hi = last};
+        struct tilefile_explain ex;
+        uint64_t want = 0u, n = 1u;
+        for (size_t i = 0u; i < s.n; i++) {
+            uint32_t x, y;
+            geo_split(s.p[i].code, &x, &y);
+            want += s.p[i].ts <= (int64_t)last * 60 && x <= half.x1;
+        }
+        CHECK(gpt2_time_order_count(c, &in, &q, &n) == 0);
+        CHECK_EQ_U64(want, n);
+        CHECK((want == 0u) == (last < BEFORE));
+        tilefile_explain_reset();
+        CHECK(area_count_checked_time(&tf, &half, INT64_MIN, (int64_t)last * 60 + 59, &n, NULL) == AREA_OK);
+        tilefile_explain_get(&ex);
+        CHECK_EQ_U64(want, n);
+        CHECK_EQ_U64(last >= BEFORE, ex.by_time);
+    }
+    gpt2_cursor_free(c);
+    tilefile_close(&tf);
+    free(bytes);
+}
+
 /* 16 days with points in 8 hours of each and none in the 16 before. The window begins with such 16, and what it takes is estimated
  * from 16 of its hours: if they were the first ones, or all at the same time of day, reading 128 hours one by one would look like
  * nothing to do. */
@@ -534,6 +578,9 @@ const struct check_case timeorder_cases[] = {
     {"short_windows_are_read_by_time",
      "an hour of a year still read by place, or a whole year bucket by bucket; a file without the points by time taken for one with them (step 47); or a window that begins in the middle of an hour answered the slow way (step 49)",
      short_windows_are_read_by_time},
+    {"a_window_from_before_the_first_point",
+     "the last minutes of a window answered the slow way in the segment where it ends, or that segment's empty minutes read one by one, because the window begins before its points (step 49)",
+     a_window_from_before_the_first_point},
     {"a_long_window_is_not_judged_by_one_time_of_day",
      "weeks read hour by hour because the hours that the estimate looks at are all at night (step 47)",
      a_long_window_is_not_judged_by_one_time_of_day},

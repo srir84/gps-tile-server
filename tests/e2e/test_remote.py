@@ -105,7 +105,7 @@ def test_a_server_gives_the_same_answers_as_the_disk():
     question left behind, in the next answer; a sidecar that the independent reader of docs/FORMAT.md refuses; numbers of zones that are
     in no table, or a round trip for each part of a table; zones that are gone when only the sidecar's pages are of no use (step 48); a
     window that cuts a time step answered from seconds that aren't there yet, or one more round trip for them each time (step 49)"""
-    n = 60 if SANITIZED else 400
+    n = 150 if SANITIZED else 400
     with tempfile.TemporaryDirectory(prefix="gpstiles_remote_") as t:
         work = pathlib.Path(t)
         make_data(work)
@@ -149,7 +149,7 @@ def test_a_server_gives_the_same_answers_as_the_disk():
             path = path[0].parent / "several" if isinstance(path, list) else path
             what = f"{path.parent.name} {path.name} {mode}: {says}"
             assert got["empty"] < n * 0.5 and got["refused"] < n * 0.3, what
-            assert ("answers about zones" in got) == ("--plain" not in mode) and got.get("answers about zones", n) > n * 0.06, what
+            assert ("answers about zones" in got) == ("--plain" not in mode) and got.get("answers about zones", n) > n * 0.02, what  # drawn by lot, 5 to 30 % of all
             if "--damage" in mode:
                 assert got["wrong pieces"] > n / 40, what
             if "--steady" in mode:  # all that a run asks for comes at once
@@ -157,7 +157,7 @@ def test_a_server_gives_the_same_answers_as_the_disk():
                     assert 0 < got["for opening"] <= (2 if path.name == "plain.gpt2" else 3), what
                 if "--plain" not in mode:  # the headers of all tables, then their rows and names, then the blocks; without times there are none
                     assert got["waves for zones"] == (2 if path.name == "plain.gpt2" else 3), what
-                if len(mode) == 1 and not SANITIZED:  # the average of 60 questions says little; that of these 400 is 1.9 to 2.9, and 2.6 for exact.gpsm
+                if len(mode) == 1 and not SANITIZED:  # the average of a few questions says little; that of these 400 is 1.9 to 2.9, and 2.6 for exact.gpsm
                     assert got["waves"] < (2.75 if path.name == "exact.gpsm" else 3.0), what
         # Before the second page of a level come more 1-bits than there are bits. (An example of the format for that would need two million points.)
         side = work / "small" / "flights.gpt2.gpri"
@@ -203,9 +203,10 @@ def test_golden_sidecars():
                 says = run(READER, "--lasting", data, ok=False)
                 assert f"doesn't open: {'' if '.gpsm' in c['parent'] else reasons[number]}" in says and reasons[number] in says, (c["name"], says)
                 continue
-            says, got = read(data, 0 if c.get("reader") == "repeats" else n, "--lasting")
-            assert 0 < got["questions without"] < n if c.get("reader") == "use" else got["questions without"] == 0, (c["name"], says)
-            assert ("tables" in c) == (got.get("answers about zones", 0) > n / 20), (c["name"], says)
+            asked = 0 if c.get("reader") == "repeats" else 200 if number in (30, 40) else n  # few questions meet what is wrong in these two
+            says, got = read(data, asked, "--lasting")
+            assert 0 < got["questions without"] < asked if c.get("reader") == "use" else got["questions without"] == 0, (c["name"], says)
+            assert ("tables" in c) == (got.get("answers about zones", 0) > asked / 20), (c["name"], says)
             # 24: only the data's checksum shows it. 30, 40: two pages disagree, and as long as the reader knows one of them, it is the same.
             wrong, data = got["wrong pieces"], got["of them in the data"]
             assert data == wrong > 0 if number == 24 else 0 < data < wrong if number in (30, 40) else data == 0, (c["name"], says)

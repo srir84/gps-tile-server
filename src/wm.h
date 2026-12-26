@@ -51,7 +51,8 @@ struct wm_params {
 };
 
 /* A window of time: the points in the buckets lo..hi; of those in `lo` only the ones from its second `from` on, of those in `hi` only the ones before
- * its second `end`. 0: all of them, as always in a file that doesn't know the seconds. active=0: every point of the file. */
+ * its second `end`. 0: all of them, as always in a file that doesn't know the seconds. active=0: every point of the file. A window that begins with
+ * the first point or before it has no start: `lo` is 0 then, also if the first point is in a later bucket. */
 struct wm_time_filter {
     int active;
     int empty;

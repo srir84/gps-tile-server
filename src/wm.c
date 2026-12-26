@@ -228,9 +228,9 @@ SMALL int wm_make_filter(const struct wm_params *p, int64_t t0, int64_t t1, stru
     *out = (struct wm_time_filter){.active = 1, .empty = 1, .lo = 1u, .hi = 0u};
     if (t1 < first || t0 > last)
         return 0;
-    const uint64_t begin = (uint64_t)(t0 > first ? t0 : first) - (uint64_t)p->t_epoch;
+    const uint64_t begin = t0 > first ? (uint64_t)t0 - (uint64_t)p->t_epoch : 0u; /* 0: no start that anybody would have to look for */
     struct wm_time_filter f = {.active = t0 > first || t1 < last, .lo = (uint32_t)(begin / p->t_step), .hi = p->max_bucket};
-    if (t0 > first && begin % p->t_step != 0u) {
+    if (begin % p->t_step != 0u) {
         f.from = p->seconds ? (uint32_t)(begin % p->t_step) : 0u;
         f.lo += !p->seconds;
     }
