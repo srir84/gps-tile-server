@@ -335,13 +335,12 @@ int main(int argc, char **argv)
     // The bytes that the program holds show what is never given back: under a
     // sanitizer 72 more a round are too many, else 290, because the system's
     // allocator counts up to 160 KB that it keeps for the next caller.
-    // Resident memory is for the rest, such as a mapping that stays: one page
-    // a round is too much. The allocator spreads out by up to 5 MB, and the
-    // sanitizers keep records of every load and every address: up to 200 KB a
-    // round (ASan with GCC), 70 KB (TSan on macOS 15, which loads the library
-    // at a new address each time).
-    const uint64_t allowance = (SANITIZED ? 512 : held ? 8 : 2) * UINT64_C(1048576);
     REQUIRE(held_at_end <= held + (SANITIZED ? 65536 : 262144));
-    REQUIRE(end <= baseline + allowance);
+    // Resident memory is for the rest, such as a mapping that stays: one page
+    // a round is too much. The allocator spreads out by up to 5 MB. Under a
+    // sanitizer it says nothing: that keeps records of every address ever used,
+    // and macOS 15 puts the library and its large blocks at new ones each time
+    // (760 KB a round with TSan; the program itself grows by 1 KB).
+    REQUIRE(SANITIZED || end <= baseline + (held ? 8 : 2) * UINT64_C(1048576));
     return 0;
 }

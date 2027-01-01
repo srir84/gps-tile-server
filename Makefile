@@ -55,6 +55,9 @@ KERNELS     := gpt2 radix render cache geo threadctx $(if $(findstring Darwin,$(
 COLD_OBJ     = $(patsubst %,$(B)/obj/src/%.o,import area ahead countswire measure listing csv $(if $(CLANG),$(KERNELS)))
 OZ          := $(shell $(CC) -Oz -E -x c /dev/null > /dev/null 2>&1 && echo -Oz || echo -Os)
 TIGHT       := $(if $(CLANG),-fno-unroll-loops -fno-vectorize -fno-slp-vectorize)
+# A release's program (make RELEASE=1, as tools/release.sh does) is 4 to 21 KB smaller: GCC and Apple's clang go over the whole of it once more when they
+# link it. Clang on Linux would make it larger so. Not the library: its .a is for any compiler.
+WHOLE       := $(if $(filter 1,$(RELEASE)),$(if $(CLANG),$(if $(findstring Darwin,$(UNAME_S)),-flto),-flto -flto-partition=one))
 COLD_CFLAGS     = $(if $(findstring -fsanitize,$(MODE_FLAGS)),$(ALL_CFLAGS),$(ALL_CFLAGS) -Os)
 SMALLEST_CFLAGS = $(if $(findstring -fsanitize,$(MODE_FLAGS)),$(ALL_CFLAGS),$(ALL_CFLAGS) $(OZ))
 
@@ -113,7 +116,7 @@ endif
 
 # Everything is rebuilt when the compiler or its flags change, so `make sanitize` can never
 # reuse objects built without sanitizers. Stamps are skipped during `make -n` dry runs.
-BUILD_CONFIG := $(CC) $(ALL_CFLAGS) $(TIGHT) $(FAULT_CFLAGS) $(COLD_CFLAGS) $(COLD_OBJ) $(OZ) $(SMALLEST_OBJ) $(GC_LDFLAGS) $(SO_LDFLAGS) $(LDLIBS)
+BUILD_CONFIG := $(CC) $(ALL_CFLAGS) $(TIGHT) $(WHOLE) $(FAULT_CFLAGS) $(COLD_CFLAGS) $(COLD_OBJ) $(OZ) $(SMALLEST_OBJ) $(GC_LDFLAGS) $(SO_LDFLAGS) $(LDLIBS)
 CONFIG_STAMP := $(B)/.build-config
 VERSION_H    := $(B)/gen/version.h
 _DRY_RUN     := $(filter n -n,$(MAKEFLAGS))$(findstring n,$(firstword $(filter-out --% %=%,$(MAKEFLAGS))))
@@ -167,15 +170,15 @@ $(LIB_UNLOAD_BIN): tests/lib/unload.c include/gpstiles.h $(CONFIG_STAMP)
 
 $(BIN): $(call objects,$(SRC)) $(WWW_OBJ)
 	@mkdir -p $(dir $@)
-	$(CC) $(ALL_CFLAGS) $(GC_LDFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(ALL_CFLAGS) $(WHOLE) $(GC_LDFLAGS) -o $@ $^ $(LDLIBS)
 
 $(UNIT_BIN): $(call objects,$(LIB_SRC) $(UNIT_SRC)) $(WWW_OBJ)
 	@mkdir -p $(dir $@)
-	$(CC) $(ALL_CFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(ALL_CFLAGS) $(WHOLE) -o $@ $^ $(LDLIBS)
 
 $(SELF_BIN): $(call objects,tests/selftest/always_fails.c tests/check.c)
 	@mkdir -p $(dir $@)
-	$(CC) $(ALL_CFLAGS) -o $@ $^
+	$(CC) $(ALL_CFLAGS) $(WHOLE) -o $@ $^
 
 $(DEMO_GEN): tools/demo_gen.c $(CONFIG_STAMP)
 	@mkdir -p $(dir $@)
@@ -183,7 +186,7 @@ $(DEMO_GEN): tools/demo_gen.c $(CONFIG_STAMP)
 
 $(FUZZ_REPLAY_BIN): $(call objects,$(LIB_SRC) $(FUZZ_SRC) tests/fuzz/replay.c) $(WWW_OBJ)
 	@mkdir -p $(dir $@)
-	$(CC) $(ALL_CFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(ALL_CFLAGS) $(WHOLE) -o $@ $^ $(LDLIBS)
 
 $(B)/obj/wasm/%.o: %.c $(CONFIG_STAMP)
 	@mkdir -p $(dir $@)
@@ -237,16 +240,16 @@ $(B)/obj/so/%.o: %.c $(CONFIG_STAMP)
 
 $(SMALLEST_OBJ): $(B)/obj/%.o: %.c $(CONFIG_STAMP)
 	@mkdir -p $(dir $@)
-	$(CC) $(SMALLEST_CFLAGS) -c -o $@ $<
+	$(CC) $(SMALLEST_CFLAGS) $(WHOLE) -c -o $@ $<
 
 $(COLD_OBJ): $(B)/obj/%.o: %.c $(CONFIG_STAMP)
 	@mkdir -p $(dir $@)
-	$(CC) $(COLD_CFLAGS) -c -o $@ $<
+	$(CC) $(COLD_CFLAGS) $(WHOLE) -c -o $@ $<
 
 $(patsubst %,$(B)/obj/src/%.o,wm for64 values): ALL_CFLAGS += $(TIGHT)
 $(B)/obj/%.o: %.c $(CONFIG_STAMP)
 	@mkdir -p $(dir $@)
-	$(CC) $(ALL_CFLAGS) -c -o $@ $<
+	$(CC) $(ALL_CFLAGS) $(WHOLE) -c -o $@ $<
 
 check: $(BIN) $(UNIT_BIN) $(SELF_BIN) $(DEMO_GEN) $(FUZZ_REPLAY_BIN) $(FAULT_UNIT_BIN) $(FAULT_CLI_BIN) $(LIB_CONTRACT_BIN) $(LIB_UNLOAD_BIN) $(REMOTE_TEST_BIN) $(SIDECAR_REPLAY_BIN) lib
 	@$(UNIT_BIN) > $(B)/check-unit.txt 2>&1 & unit=$$!; \

@@ -145,11 +145,11 @@ The comparison about all ships needed four runs to get to its end, and each stop
 
 | Package | Size | Room left below 524,288 B |
 |---|---:|---:|
-| `macos-arm64` | 505,048 B | 9,681 B |
-| `linux-x86_64` | 492,384 B | 31,524 B |
-| `linux-arm64` | 488,376 B | 35,628 B |
+| `macos-arm64` | 488,376 B | 20,988 B |
+| `linux-x86_64` | 488,032 B | 35,876 B |
+| `linux-arm64` | 476,304 B | 47,700 B |
 
-"Room" is how much code can still be added before a package passes the limit. On macOS that is 18,805 B less than after step 49, three times this step's budget of 6,144 B. The 3,072 B that step 51 may add still fit into these three packages. Ubuntu's own clang makes a larger program for x86-64, though, which only CI builds: 8,578 B are left there, and CI fails below 8,192 B. Step 51 has to make room there first.
+"Room" is how much code can still be added before a package passes the limit. This step's code took 18,805 B of it on macOS, three times its budget of 6,144 B. A release is now put together more thoroughly (see "After the push"), and that gave 11,307 B of them back. The 3,072 B that step 51 may add fit into these three packages. Ubuntu's own clang makes a larger program for x86-64, though, which only CI builds: 8,578 B are left there, and CI fails below 8,192 B. Step 51 has to make room there first.
 
 **Questions without values** take as long as before. Step 47's questions about ships and taxis cost the processor 0.98 times the cycles that they cost with step 49's program (geometric mean of all classes; cycles, because other programs were at work on this Mac).
 
@@ -888,6 +888,21 @@ Two make no difference that anybody can see: leaving out one of the two looks at
 </details>
 
 </details>
+
+## After the push
+
+Three of GitHub's jobs failed. No answer was wrong, and nothing was left behind in memory. Both causes are repaired in a commit of their own.
+
+| What failed there | Why | Why it hadn't failed here |
+|---|---|---|
+| Step 31's check on Ubuntu for ARM and step 40's on the Mac: the package leaves too little room, 6,648 B and 5,231 B. They want 8,192 B | This step took more room than it was given. Ubuntu's own GCC makes a larger program than the one in the package that people download, and the Mac there has an older compiler than ours, which leaves 5,231 B where ours leaves 9,681 B | The checks ran on this Mac only. Ubuntu's sizes had been measured, but not held against these two checks |
+| `make tsan` on the Mac: after 1,000 times loading and unloading the library the process had grown by 684 MB, and 537 MB were allowed | ThreadSanitizer keeps records of every address ever used, and macOS 15 puts the library and its large blocks at new ones each time. The bytes that the program itself holds had stayed the same: 1.56 MB after 100 rounds, 1.58 MB after 1,000 | Newer versions of macOS use the same addresses again. If they are kept from that, the same thing happens here: 395 KB a round with this step's questions, 20 KB without them, and 1 to 2 KB without the sanitizer |
+
+**GCC and Apple's clang now go over the whole program once more when they link a release** (`make RELEASE=1`, which `tools/release.sh` uses; `make` alone builds as before). That makes the packages 4,352 B to 16,672 B smaller, and Ubuntu's own for ARM 20,912 B. Questions take as long as before: 0.99 times the cycles on the Mac (27 kinds of questions), 0.99 times the processor time on Linux for ARM (12 kinds). The end-to-end tests pass with these programs as well: on the Mac all 378 that can run there; in Ubuntu's image for ARM 299, and one more compares the program's version with the library's, which weren't built together in that trial. The other 81 need Chrome or another tool that the image doesn't have.
+
+**Under a sanitizer the unloading test looks only at the bytes that the program holds.** They may grow by 72 in each round. The plain build goes through the same rounds on the same machines, and there the whole process counts, as before: a single page that stays in each round makes the test fail.
+
+Before a push, GitHub's checks are now run in Ubuntu's image for ARM, too, and not on this Mac alone.
 
 ## Validate it yourself
 

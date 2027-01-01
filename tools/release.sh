@@ -198,7 +198,7 @@ fi
 env -u MAKEFLAGS -u MFLAGS -u GNUMAKEFLAGS -u MAKEFILES -u CFLAGS -u CPPFLAGS -u LDFLAGS -u LDLIBS \
     -u CC -u ALL_CFLAGS -u PYTHON -u CPATH -u C_INCLUDE_PATH -u LIBRARY_PATH -u LD_LIBRARY_PATH -u LD_RUN_PATH -u LD_PRELOAD \
     make -C "$src" --no-print-directory -s B="$work/obj" CC="$build_cc" LDLIBS="-lm -lz" \
-    GPSTILES_VERSION="$version" MODE_FLAGS="$mode_flags" GC_LDFLAGS="$gc_ldflags" all lib duckdb \
+    GPSTILES_VERSION="$version" MODE_FLAGS="$mode_flags" GC_LDFLAGS="$gc_ldflags" RELEASE=1 all lib duckdb \
     > "$work/make.log" 2>&1 || die "build failed: $work/make.log"
 
 # Check unstripped binary FIRST (before stripping staged copy) so static/local symbols cannot hide!
@@ -245,19 +245,18 @@ else
     elf_hdr=$(readelf -h "$unstripped") || die "readelf -h failed"
     if [ "$arch_tag" = x86_64 ]; then
         echo "$elf_hdr" | grep -q "X86-64" || die "expected x86-64 ELF binary"
-        # Strict x86-64 popcnt dispatch verification matching step-24.sh (hot functions + call + 0 __popcountdi2)
-        wm_obj="$work/obj/obj/src/wm.o"
-        [ -f "$wm_obj" ] || die "missing $wm_obj for x86-64 popcnt check"
-        wm_dis=$(objdump -dr "$wm_obj") || die "objdump -dr failed on $wm_obj"
-        wm_undef=$(nm -u "$wm_obj") || die "nm -u failed on $wm_obj"
-        nr=$(printf '%s\n' "$wm_dis" | awk '/<rank1_in_line_hw(\.[^>]*)?>:/{f=1} f&&/^$/{f=0} f&&/(^|[^[:alnum:]_])popcntq?([^[:alnum:]_]|$)/{c++} END{print c+0}')
-        nl=$(printf '%s\n' "$wm_dis" | awk '/<line_popcount7_hw(\.[^>]*)?>:/{f=1} f&&/^$/{f=0} f&&/(^|[^[:alnum:]_])popcntq?([^[:alnum:]_]|$)/{c++} END{print c+0}')
-        nc=$(printf '%s\n' "$wm_dis" | awk '/(call|jmp)q?[[:space:]].*<rank1_in_line_hw(\.[^>]*)?>/{c++; prev=0; next} /(call|jmp)q?[[:space:]]/{prev=1; next} prev && /R_X86_64_(PC32|PLT32)[[:space:]]+\.text\.rank1_in_line_hw/{c++} {prev=0} END{print c+0}')
-        [ "$nr" -gt 0 ] || die "x86-64 release wm.o missing popcnt in rank1_in_line_hw"
-        [ "$nl" -gt 0 ] || die "x86-64 release wm.o missing popcnt in line_popcount7_hw"
-        [ "$nc" -gt 0 ] || die "x86-64 release wm.o missing call/jmp to rank1_in_line_hw"
-        if printf '%s\n' "$wm_undef" | grep -q "__popcountdi2"; then
-            die "x86-64 release wm.o references software __popcountdi2"
+        # Strict x86-64 popcnt dispatch verification matching step-24.sh (hot functions + call + 0 __popcountdi2), in the program
+        # itself: the objects of a program that is optimized as a whole hold no machine code.
+        dis="$work/program.dis"
+        objdump -d "$unstripped" > "$dis" || die "objdump -d failed on $unstripped"
+        nr=$(awk '/<rank1_in_line_hw(\.[^>]*)?>:/{f=1} f&&/^$/{f=0} f&&/(^|[^[:alnum:]_])popcntq?([^[:alnum:]_]|$)/{c++} END{print c+0}' "$dis")
+        nl=$(awk '/<line_popcount7_hw(\.[^>]*)?>:/{f=1} f&&/^$/{f=0} f&&/(^|[^[:alnum:]_])popcntq?([^[:alnum:]_]|$)/{c++} END{print c+0}' "$dis")
+        nc=$(awk '/(call|jmp)q?[[:space:]].*<rank1_in_line_hw(\.[^>]*)?>/{c++} END{print c+0}' "$dis")
+        [ "$nr" -gt 0 ] || die "x86-64 release: missing popcnt in rank1_in_line_hw"
+        [ "$nl" -gt 0 ] || die "x86-64 release: missing popcnt in line_popcount7_hw"
+        [ "$nc" -gt 0 ] || die "x86-64 release: missing call/jmp to rank1_in_line_hw"
+        if grep -q "__popcountdi2" <<< "$nm_syms"; then
+            die "x86-64 release holds software __popcountdi2"
         fi
     elif [ "$arch_tag" = arm64 ]; then
         echo "$elf_hdr" | grep -q "AArch64" || die "expected AArch64 ELF binary"
