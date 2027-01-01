@@ -1,5 +1,5 @@
-/* fuzz_wm.c: libFuzzer target 3 — fuzzes Wavelet Matrix open + all 9 query APIs (range_count,
- * many, total, partition, histogram_many, access, select, extract, range_positions) with a
+/* fuzz_wm.c: libFuzzer target 3 — fuzzes Wavelet Matrix open + its query APIs (range_count, many, total,
+ * partition, histogram_window, access, select, extract, spans of time, range_positions) with a
  * CRC-repairing LLVMFuzzerCustomMutator AND a naive bit-by-bit reference oracle (DESIGN §12.9).
  * catches: WM header/table/chunk parser OOB/UB, CRC-mismatch bypasses, rank/select/range/histogram
  * divergence from naive bit-by-bit semantics, or corrupt chunks escaping wm_extract. */
@@ -480,6 +480,32 @@ static void exercise_wm_queries(const struct wm_index *wm, const uint8_t ctrl[FU
                     fuzz_abort();
             }
         }
+    }
+
+    /* 7. Spans of `every` seconds: each of those points gets a bucket in its own span, and so many of them lie in the first four spans. Here a point's time is its bucket's start. */
+    struct wm_time_filter in;
+    const int64_t epoch = p->t_epoch, step = p->t_step, begin = epoch + ((int64_t)ctrl[14] - 64) * step / 16, every = 1 + (int64_t)le16(ctrl) * step / 256;
+    if (n > 0u && wm_make_filter(p, epoch + lo * step, epoch + hi * step, &in) == 0 && !in.empty) {
+        int64_t edges[5];
+        uint64_t spans[4] = {0}, want_spans[4] = {0};
+        for (int i = 0; i < 5; i++)
+            edges[i] = begin + i * every;
+        const int r_x = wm_extract_spans(c, piece, 3u, &in, begin, (uint64_t)every, ex, NULL);
+        const int r_c = wm_count_spans(c, piece, 3u, &in, edges, 5u, spans);
+        if (oracle != NULL && (r_x != 0 || r_c != 0))
+            fuzz_abort();
+        for (unsigned i = 0u, at = 0u; oracle != NULL && i < 3u; i++) {
+            for (uint64_t at_pos = piece[i].a; at_pos < piece[i].b; at_pos++, at++) {
+                const int64_t from = epoch + oracle[at_pos] * step - begin, got = epoch + ex[at] * step - begin; /* before `begin` the numbers of the spans are negative */
+                const int inside = oracle[at_pos] >= lo && oracle[at_pos] <= hi;
+                if (wm_inside(&in, ex[at], 0u) != inside || (inside && (from < 0 ? -1 - (-1 - from) / every : from / every) != (got < 0 ? -1 - (-1 - got) / every : got / every)))
+                    fuzz_abort();
+                if (inside && from >= 0 && from / every < 4)
+                    want_spans[from / every]++;
+            }
+        }
+        if (oracle != NULL && memcmp(spans, want_spans, sizeof spans) != 0)
+            fuzz_abort();
     }
 
     struct range_pos_ctx rp = {

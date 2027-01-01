@@ -93,7 +93,7 @@ uint64_t render_count(const struct tilefile *tf, unsigned zoom, uint32_t x, uint
     return points;
 }
 
-void render_color(uint64_t count, uint64_t max, unsigned char rgba[4])
+SMALL void render_color(uint64_t count, uint64_t max, unsigned char rgba[4])
 {
     if (count == 0) {
         memset(rgba, 0, 4);
@@ -287,7 +287,7 @@ static unsigned char png_palette_assign(struct render_tls *w, uint32_t rgb, unsi
 /* Encodes prepared filter-0 scanlines into a complete PNG: color_type 3 (8-bit indexed with PLTE + 1-byte
  * zero tRNS) or color_type 6 (8-bit RGBA). Uses `w->zbuf` for compression and returns an exact-sized
  * malloc'd PNG buffer so callers hold only the compressed bytes. */
-static int png_encode(struct render_tls *w, size_t raw_size, unsigned char color_type, unsigned ncolors,
+static SMALL int png_encode(struct render_tls *w, size_t raw_size, unsigned char color_type, unsigned ncolors,
                       unsigned char **png, size_t *size)
 {
     tilefile_inc_png_encodes(1u);

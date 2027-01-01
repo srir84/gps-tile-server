@@ -19,6 +19,7 @@
 #include "gpt2.h"
 #include "lib.h"
 #include "manifest.h"
+#include "measure.h"
 #include "rows.h"
 #include "sys.h"
 #include "threadctx.h"
@@ -27,11 +28,18 @@
 #include "wm.h"
 
 #define CONTEXTS 8u /* that a dataset keeps for the next calls */
+#define WHY 240u    /* bytes for the reason why a question about values can't be answered */
 
-/* Part of the ABI: programs were built with these. */
-_Static_assert(sizeof(gpstiles_error) == 256 && sizeof(gpstiles_options) == 32 && sizeof(gpstiles_info) == 128 &&
-                   sizeof(gpstiles_where) == 72 && sizeof(gpstiles_batch) == 72,
+/* Part of the ABI: programs were built with these. Three structs were shorter in the first header. */
+_Static_assert(sizeof(gpstiles_error) == 256 && sizeof(gpstiles_options) == 32 && sizeof(gpstiles_info) == 136 && sizeof(gpstiles_column) == 72 &&
+                   sizeof(gpstiles_where) == 80 && sizeof(gpstiles_sums) == 40 && sizeof(gpstiles_measure) == 56 && sizeof(gpstiles_batch) == 80,
                "a struct of the header has another size than in ABI 1");
+#define FIRST_INFO 128u
+#define FIRST_WHERE 72u
+#define FIRST_BATCH 72u
+_Static_assert(offsetof(gpstiles_info, columns) == FIRST_INFO && offsetof(gpstiles_where, values) == FIRST_WHERE &&
+                   offsetof(gpstiles_batch, values) == FIRST_BATCH,
+               "a struct has grown in the middle");
 
 struct gpstiles_cache {
     _Atomic uint64_t users; /* the program, and every dataset with it */
@@ -74,6 +82,9 @@ struct gpstiles_scan {
     uint32_t row;             /* of when[]: where the block's chunk begins */
     uint16_t *when;           /* rows_times(), once a piece has needed them */
     struct rows_block block;  /* chunk - 1 */
+    struct rows_reader reader;
+    uint32_t have;            /* the columns whose numbers for the block are in */
+    uint64_t *value;          /* rows_values(), once a batch has wanted them */
 };
 
 /* ---- Errors ---- */
@@ -143,27 +154,34 @@ static int area_fail(gpstiles_error *err, enum area_status st, const char *why)
     }
 }
 
-/* For the functions of tilefile.h and manifest.h that return -1 (arguments), -2 (memory), -3 (damaged) or -4 (I/O). */
-static int tile_fail(gpstiles_error *err, int rc)
+/* For the functions of measure.h. Their limits are the server's, and so are the words for that: here an effort can help. */
+static int measure_fail(gpstiles_error *err, int st, const struct measure *ask, const char *why)
 {
-    return area_fail(err, rc == -2 ? AREA_NO_MEMORY : rc == -4 ? AREA_IO_ERROR : AREA_DATA_ERROR, NULL);
+    if (st == MEASURE_WRONG)
+        return fail(err, GPSTILES_ERR_ARGUMENT, 0, "%s", why);
+    if (st == AREA_LIMIT)
+        why = ask->where != NULL || ask->of != NULL || ask->by != NULL || ask->every != 0u
+                  ? "the question needs more work than allowed: a higher effort allows more, and a smaller area needs less"
+                  : NULL;
+    return area_fail(err, (enum area_status)st, st == AREA_LIMIT || st == AREA_BAD_POLY ? why : NULL);
 }
 
 /* ---- What the program hands over ---- */
 
 /* Copies a struct of the program, whose first member is its struct_size, into *out: `known` bytes here, but the program may
- * have been built with a later header, or an earlier one. */
-static int take(void *out, size_t known, const void *in, const char *name, gpstiles_error *err)
+ * have been built with a later header, or with the `first` one. What that hasn't got is 0. */
+static int take(void *out, size_t known, size_t first, const void *in, const char *name, gpstiles_error *err)
 {
     uint32_t size;
     memcpy(&size, in, sizeof size);
-    if (size < known || size > 4096u) /* no struct has grown yet: the first header's are the shortest */
+    if ((size < known && size != first) || size > 4096u)
         return fail(err, GPSTILES_ERR_ARGUMENT, 0, "%s.struct_size is %" PRIu32 ": set it to sizeof(%s)", name, size, name);
     for (size_t i = known; i < size; i++) {
         if (((const unsigned char *)in)[i] != 0u)
             return fail(err, GPSTILES_ERR_UNSUPPORTED, 0, "%s asks for something that only a newer libgpstiles knows", name);
     }
-    memcpy(out, in, known);
+    memset(out, 0, known);
+    memcpy(out, in, size < known ? size : known);
     return GPSTILES_OK;
 }
 
@@ -184,16 +202,27 @@ static int need_time(const gpstiles_dataset *ds, gpstiles_error *err)
     return has_time(ds) ? GPSTILES_OK : fail(err, GPSTILES_ERR_NO_TIME, 0, "the points have no times");
 }
 
+static const struct columns *columns_of(const gpstiles_dataset *ds)
+{
+    return measure_columns(&ds->tf, ds->m);
+}
+
+static int need_values(const gpstiles_dataset *ds, gpstiles_error *err)
+{
+    return columns_of(ds) != NULL ? GPSTILES_OK : fail(err, GPSTILES_ERR_NO_VALUES, 0, "the points have no values");
+}
+
 static int take_where(const gpstiles_dataset *ds, const gpstiles_where *in, struct rows_where *w, gpstiles_error *err)
 {
     memset(w, 0, sizeof *w);
     if (in == NULL)
         return GPSTILES_OK;
     gpstiles_where q;
-    int rc = take(&q, sizeof q, in, "gpstiles_where", err);
+    int rc = take(&q, sizeof q, FIRST_WHERE, in, "gpstiles_where", err);
     if (rc != GPSTILES_OK)
         return rc;
-    if ((q.use & ~(uint32_t)(GPSTILES_WHERE_BBOX | GPSTILES_WHERE_POLYGON | GPSTILES_WHERE_TIME)) != 0u)
+    const uint32_t values = in->struct_size > FIRST_WHERE ? GPSTILES_WHERE_VALUES : 0u; /* the first header had neither the bit nor room for them */
+    if ((q.use & ~(GPSTILES_WHERE_BBOX | GPSTILES_WHERE_POLYGON | GPSTILES_WHERE_TIME | values)) != 0u)
         return fail(err, GPSTILES_ERR_UNSUPPORTED, 0, "gpstiles_where.use has a bit that this libgpstiles doesn't know");
     if ((q.use & GPSTILES_WHERE_BBOX) != 0u && (q.use & GPSTILES_WHERE_POLYGON) != 0u)
         return fail(err, GPSTILES_ERR_ARGUMENT, 0, "either a box or a polygon, not both");
@@ -224,9 +253,28 @@ static int take_where(const gpstiles_dataset *ds, const gpstiles_where *in, stru
         w->has_time = 1;
         w->t0 = q.t0;
         w->t1 = q.t1;
-        return need_time(ds, err);
+        rc = need_time(ds, err);
     }
-    return GPSTILES_OK;
+    if (rc == GPSTILES_OK && (q.use & GPSTILES_WHERE_VALUES) != 0u) {
+        w->values = q.values;
+        rc = q.values != NULL ? need_values(ds, err) : fail(err, GPSTILES_ERR_ARGUMENT, 0, "gpstiles_where.values is NULL");
+    }
+    return rc;
+}
+
+/* The same question for measure.h, while `w` stays. */
+static struct measure ask_measure(struct rows_where *w)
+{
+    if (w->place == ROWS_ALL)
+        w->box = (struct area_box){
+            .x1 = UINT32_MAX, .y1 = UINT32_MAX, .west = -180.0, .south = -GEO_MAX_LAT, .east = 180.0, .north = GEO_MAX_LAT};
+    return (struct measure){.box = w->place != ROWS_POLYGON ? &w->box : NULL,
+                            .poly = w->place == ROWS_POLYGON ? &w->poly : NULL,
+                            .has_time = w->has_time,
+                            .t0 = w->t0,
+                            .t1 = w->t1,
+                            .where = w->values,
+                            .effort = w->effort};
 }
 
 /* ---- Contexts: one per call or scan handle ---- */
@@ -436,7 +484,7 @@ int gpstiles_open(const char *path, const gpstiles_options *options, gpstiles_da
     if (path == NULL || path[0] == '\0')
         return fail(err, GPSTILES_ERR_ARGUMENT, 0, "no path");
     gpstiles_options o = {.struct_size = sizeof o};
-    int rc = options != NULL ? take(&o, sizeof o, options, "gpstiles_options", err) : GPSTILES_OK;
+    int rc = options != NULL ? take(&o, sizeof o, sizeof o, options, "gpstiles_options", err) : GPSTILES_OK;
     if (rc != GPSTILES_OK)
         return rc;
     if (o.reserved != 0u)
@@ -559,8 +607,9 @@ int gpstiles_get_info(gpstiles_dataset *ds, gpstiles_info *info, gpstiles_error 
         return fail(err, GPSTILES_ERR_ARGUMENT, 0, ds == NULL ? "no dataset" : "info is NULL");
     gpstiles_info out;
     memcpy(&out.struct_size, info, sizeof out.struct_size);
-    const size_t size = out.struct_size == offsetof(gpstiles_info, fingerprint) ? out.struct_size : sizeof out;
-    int rc = take(&out, size, info, "gpstiles_info", err);
+    const size_t size =
+        out.struct_size == offsetof(gpstiles_info, fingerprint) || out.struct_size == FIRST_INFO ? out.struct_size : sizeof out;
+    int rc = take(&out, size, size, info, "gpstiles_info", err);
     if (rc != GPSTILES_OK)
         return rc;
     const struct build_header *h = ds->m != NULL ? &ds->m->header : &ds->tf.header;
@@ -585,7 +634,7 @@ int gpstiles_get_info(gpstiles_dataset *ds, gpstiles_info *info, gpstiles_error 
         else
             tilefile_time_limits(&ds->tf, &out.time_min, &out.time_max);
     }
-    if (size == sizeof out) {
+    if (size >= FIRST_INFO) {
         uint64_t fp1, fp2;
         if (ds->m != NULL) {
             fp1 = ds->m->fp1;
@@ -595,7 +644,52 @@ int gpstiles_get_info(gpstiles_dataset *ds, gpstiles_info *info, gpstiles_error 
         }
         snprintf(out.fingerprint, sizeof out.fingerprint, "%016" PRIx64 "%016" PRIx64, fp1, fp2);
     }
+    const struct columns *const cs = columns_of(ds);
+    out.columns = cs != NULL ? cs->n : 0u;
     memcpy(info, &out, size);
+    return GPSTILES_OK;
+}
+
+static const struct column *column_at(const gpstiles_dataset *ds, uint32_t index, gpstiles_error *err)
+{
+    const struct columns *const cs = columns_of(ds);
+    if (cs != NULL && index < cs->n)
+        return &cs->c[index];
+    (void)fail(err, GPSTILES_ERR_ARGUMENT, 0, "no column %" PRIu32 ": the points have %" PRIu32 " columns of values", index, cs != NULL ? cs->n : 0u);
+    return NULL;
+}
+
+int gpstiles_get_column(gpstiles_dataset *ds, uint32_t index, gpstiles_column *column, gpstiles_error *err)
+{
+    if (ds == NULL || column == NULL)
+        return fail(err, GPSTILES_ERR_ARGUMENT, 0, ds == NULL ? "no dataset" : "column is NULL");
+    gpstiles_column out;
+    const int rc = take(&out, sizeof out, sizeof out, column, "gpstiles_column", err);
+    const struct column *const c = rc == GPSTILES_OK ? column_at(ds, index, err) : NULL;
+    if (c == NULL)
+        return rc == GPSTILES_OK ? GPSTILES_ERR_ARGUMENT : rc;
+    out = (gpstiles_column){.struct_size = sizeof out, .kind = c->category ? GPSTILES_NAMES : GPSTILES_NUMBERS, .decimals = c->decimals, .names = c->names};
+    memcpy(out.name, c->name, sizeof c->name);
+    if (!c->category) {
+        out.lowest = c->lowest;
+        out.highest = c->lowest + (int64_t)c->most - 1;
+    }
+    *column = out;
+    return GPSTILES_OK;
+}
+
+int gpstiles_get_name(gpstiles_dataset *ds, uint32_t index, uint32_t number, const char **name, uint32_t *size, gpstiles_error *err)
+{
+    if (ds == NULL || name == NULL || size == NULL)
+        return fail(err, GPSTILES_ERR_ARGUMENT, 0, ds == NULL ? "no dataset" : name == NULL ? "name is NULL" : "size is NULL");
+    const struct column *const c = column_at(ds, index, err);
+    if (c == NULL)
+        return GPSTILES_ERR_ARGUMENT;
+    if (number == 0u || number > c->names)
+        return fail(err, GPSTILES_ERR_ARGUMENT, 0, "no name %" PRIu32 ": column %s has %" PRIu32, number, c->name, c->names);
+    size_t n;
+    *name = column_text(c, number, &n);
+    *size = (uint32_t)n;
     return GPSTILES_OK;
 }
 
@@ -603,29 +697,15 @@ int gpstiles_get_info(gpstiles_dataset *ds, gpstiles_info *info, gpstiles_error 
 
 static int count_points(const gpstiles_dataset *ds, struct rows_where *w, uint64_t *count, gpstiles_error *err)
 {
+    const struct measure ask = ask_measure(w);
+    char why[WHY] = "";
     *count = 0u;
-    if (w->has_time && w->t0 > w->t1)
-        return GPSTILES_OK;
-    if (w->place == ROWS_POLYGON) {
-        const struct area_poly_request q = {.has_time = w->has_time, .t0 = w->t0, .t1 = w->t1, .effort = w->effort};
-        const char *why = NULL;
-        struct area_poly_result r;
-        const enum area_status st = ds->m != NULL ? manifest_poly_query_limits(ds->m, &w->poly, &q, NULL, &r, &why)
-                                                  : area_poly_query_limits(&ds->tf, &w->poly, &q, NULL, &r, &why);
-        *count = r.total;
-        return st == AREA_OK ? GPSTILES_OK : area_fail(err, st, st != AREA_LIMIT ? why : NULL); /* not in the server's words */
-    }
-    if (w->place == ROWS_ALL && !w->has_time) {
+    if (w->values == NULL && w->place == ROWS_ALL && !w->has_time) {
         *count = ds->m != NULL ? ds->m->header.count : ds->tf.header.count;
         return GPSTILES_OK;
     }
-    if (w->place == ROWS_ALL)
-        w->box = (struct area_box){
-            .x1 = UINT32_MAX, .y1 = UINT32_MAX, .west = -180.0, .south = -GEO_MAX_LAT, .east = 180.0, .north = GEO_MAX_LAT};
-    const int st = ds->m != NULL ? manifest_area_count(ds->m, &w->box, w->has_time, w->t0, w->t1, count)
-                   : w->has_time ? area_count_checked_time(&ds->tf, &w->box, w->t0, w->t1, count, NULL)
-                                 : area_count_checked(&ds->tf, &w->box, count, NULL);
-    return st == AREA_OK ? GPSTILES_OK : area_fail(err, (enum area_status)st, NULL);
+    const int st = measure_points(&ds->tf, ds->m, &ask, count, why, sizeof why);
+    return st == AREA_OK ? GPSTILES_OK : measure_fail(err, st, &ask, why);
 }
 
 int gpstiles_count(gpstiles_dataset *ds, const gpstiles_where *where, uint64_t *count, gpstiles_error *err)
@@ -642,6 +722,66 @@ int gpstiles_count(gpstiles_dataset *ds, const gpstiles_where *where, uint64_t *
     if (rc == GPSTILES_OK)
         *count = n;
     return rc;
+}
+
+/* The questions about how the points lie along time are answered by the time index, which knows nothing of values. */
+static int no_conditions(const struct rows_where *w, gpstiles_error *err)
+{
+    return w->values == NULL ? GPSTILES_OK
+                             : fail(err, GPSTILES_ERR_UNSUPPORTED, 0, "not with GPSTILES_WHERE_VALUES: gpstiles_measure_points() counts such points by spans of time");
+}
+
+/* What values_sums say of a group, in units of the column's last decimal. */
+static gpstiles_sums tell(const struct measured *all, uint32_t group)
+{
+    const struct values_sums *const s = &all->sums;
+    gpstiles_sums out = {.points = s->points[group]};
+    if (all->of != NULL && s->with[group] != 0u) { /* a value is stored as one more than it is above the lowest */
+        const uint64_t below = (uint64_t)all->of->lowest - 1u, sum = below * s->with[group] + s->sum[group];
+        out.with_value = s->with[group];
+        memcpy(&out.sum, &sum, sizeof sum);
+        out.least = all->of->lowest + (int64_t)s->least[group] - 1;
+        out.most = all->of->lowest + (int64_t)s->most[group] - 1;
+    }
+    return out;
+}
+
+int gpstiles_measure_points(gpstiles_dataset *ds, const gpstiles_where *where, gpstiles_measure *measured, gpstiles_error *err)
+{
+    if (ds == NULL || measured == NULL)
+        return fail(err, GPSTILES_ERR_ARGUMENT, 0, ds == NULL ? "no dataset" : "measure is NULL");
+    gpstiles_measure q;
+    struct rows_where w;
+    struct visit v;
+    int rc = take(&q, sizeof q, sizeof q, measured, "gpstiles_measure", err);
+    if (rc != GPSTILES_OK || (rc = take_where(ds, where, &w, err)) != GPSTILES_OK)
+        return rc;
+    if (q.reserved != 0u)
+        return fail(err, GPSTILES_ERR_UNSUPPORTED, 0, "gpstiles_measure.reserved isn't 0");
+    if (q.sums == NULL || q.capacity == 0u)
+        return fail(err, GPSTILES_ERR_ARGUMENT, 0, q.sums == NULL ? "gpstiles_measure.sums is NULL" : "gpstiles_measure.capacity is 0");
+    if (((q.of != NULL || q.by != NULL) && (rc = need_values(ds, err)) != GPSTILES_OK) || (q.every != 0u && (rc = need_time(ds, err)) != GPSTILES_OK) ||
+        (rc = call_begin(ds, &v, err)) != GPSTILES_OK)
+        return rc;
+    struct measure ask = ask_measure(&w);
+    ask.of = q.of;
+    ask.by = q.by;
+    ask.every = q.every;
+    struct measured all;
+    char why[WHY] = "";
+    const int st = measure(&ds->tf, ds->m, &ask, &all, why, sizeof why);
+    if (st != AREA_OK)
+        return call_end(ds, &v, measure_fail(err, st, &ask, why));
+    if (all.groups > q.capacity) {
+        rc = fail(err, GPSTILES_ERR_ARGUMENT, 0, "gpstiles_measure.capacity is %" PRIu32 ", but there are %" PRIu32 " groups", q.capacity, all.groups);
+    } else {
+        for (uint32_t i = 0u; i < all.groups; i++)
+            q.sums[i] = tell(&all, i);
+        measured->groups = all.groups;
+        measured->begin = all.begin;
+    }
+    measured_free(&all);
+    return call_end(ds, &v, rc);
 }
 
 int gpstiles_time_histogram(gpstiles_dataset *ds, const gpstiles_where *where, const int64_t *edges, uint32_t edge_count,
@@ -663,6 +803,8 @@ int gpstiles_time_histogram(gpstiles_dataset *ds, const gpstiles_where *where, c
     int rc = take_where(ds, where, &w, err);
     if (rc != GPSTILES_OK || (rc = need_time(ds, err)) != GPSTILES_OK || (rc = call_begin(ds, &v, err)) != GPSTILES_OK)
         return rc;
+    if ((rc = no_conditions(&w, err)) != GPSTILES_OK)
+        return call_end(ds, &v, rc);
     uint64_t *n = sys_malloc((edge_count - 1u) * sizeof *n);
     if (n == NULL)
         return call_end(ds, &v, no_memory(err));
@@ -698,6 +840,8 @@ int gpstiles_time_quantiles(gpstiles_dataset *ds, const gpstiles_where *where, c
     int rc = take_where(ds, where, &w, err);
     if (rc != GPSTILES_OK || (rc = need_time(ds, err)) != GPSTILES_OK || (rc = call_begin(ds, &v, err)) != GPSTILES_OK)
         return rc;
+    if ((rc = no_conditions(&w, err)) != GPSTILES_OK)
+        return call_end(ds, &v, rc);
     struct rows_set set;
     const char *why;
     int64_t t[ROWS_MAX_SHARES];
@@ -714,31 +858,35 @@ int gpstiles_time_quantiles(gpstiles_dataset *ds, const gpstiles_where *where, c
     return call_end(ds, &v, st == AREA_OK ? GPSTILES_OK : area_fail(err, st, why));
 }
 
-static int count_tile(const gpstiles_dataset *ds, uint32_t zoom, uint32_t x, uint32_t y, const struct rows_where *w,
-                      uint64_t *counts, uint64_t *total, gpstiles_error *err)
+static int count_tile(const gpstiles_dataset *ds, const struct measure *ask, uint64_t *counts, int64_t *sums, uint64_t *total,
+                      gpstiles_error *err)
 {
-    int owned = 0, rc = 0;
+    int owned = 0, st = AREA_OK;
     uint64_t n = 0u, *c = tilefile_counts_acquire(&owned);
+    struct measured numbers = {0};
+    char why[WHY] = "";
     if (c == NULL)
         return no_memory(err);
-    if (w->has_time && w->t0 > w->t1)
+    if (ask->where == NULL && ask->of == NULL && ask->has_time && ask->t0 > ask->t1)
         memset(c, 0, 256u * 256u * sizeof *c);
-    else if (ds->m != NULL)
-        rc = w->has_time ? manifest_tile_counts_time(ds->m, zoom, x, y, w->t0, w->t1, c, &n)
-                         : manifest_tile_counts(ds->m, zoom, x, y, c, &n);
     else
-        rc = w->has_time ? tilefile_tile_counts_time(&ds->tf, zoom, x, y, w->t0, w->t1, c, &n)
-                         : tilefile_tile_counts_v2(&ds->tf, zoom, x, y, c, &n);
-    if (rc == 0) {
+        st = measure_tile(&ds->tf, ds->m, ask, c, &n, &numbers, why, sizeof why);
+    if (st == AREA_OK) {
         memcpy(counts, c, 256u * 256u * sizeof *c);
         *total = n;
+        for (uint32_t i = 0u; sums != NULL && i < 256u * 256u; i++) { /* measure_tile() counts them from the lowest value on */
+            const uint64_t sum = (uint64_t)numbers.of->lowest * c[i] + numbers.sums.sum[i];
+            memcpy(&sums[i], &sum, sizeof sum);
+        }
+        measured_free(&numbers);
     }
     tilefile_counts_release(c, owned);
-    return rc == 0 ? GPSTILES_OK : tile_fail(err, rc);
+    return st == AREA_OK ? GPSTILES_OK : measure_fail(err, st, ask, why);
 }
 
-int gpstiles_tile_counts(gpstiles_dataset *ds, uint32_t zoom, uint32_t x, uint32_t y, const gpstiles_where *where,
-                         uint64_t *counts, uint64_t *total, gpstiles_error *err)
+/* With sums, which has to do with `of`; or both are NULL. */
+static int ask_tile(gpstiles_dataset *ds, uint32_t zoom, uint32_t x, uint32_t y, const gpstiles_where *where, const char *of,
+                    uint64_t *counts, int64_t *sums, uint64_t *total, gpstiles_error *err)
 {
     if (ds == NULL || counts == NULL || total == NULL)
         return fail(err, GPSTILES_ERR_ARGUMENT, 0,
@@ -750,12 +898,32 @@ int gpstiles_tile_counts(gpstiles_dataset *ds, uint32_t zoom, uint32_t x, uint32
     struct rows_where w;
     struct visit v;
     int rc = take_where(ds, where, &w, err);
-    if (rc != GPSTILES_OK)
+    if (rc != GPSTILES_OK || (of != NULL && (rc = need_values(ds, err)) != GPSTILES_OK))
         return rc;
     if (w.place != ROWS_ALL)
         return fail(err, GPSTILES_ERR_ARGUMENT, 0, "a tile is a place already: no box or polygon");
+    struct measure ask = ask_measure(&w);
+    ask.box = NULL;
+    ask.zoom = zoom;
+    ask.x = x;
+    ask.y = y;
+    ask.of = of;
     rc = call_begin(ds, &v, err);
-    return rc != GPSTILES_OK ? rc : call_end(ds, &v, count_tile(ds, zoom, x, y, &w, counts, total, err));
+    return rc != GPSTILES_OK ? rc : call_end(ds, &v, count_tile(ds, &ask, counts, sums, total, err));
+}
+
+int gpstiles_tile_counts(gpstiles_dataset *ds, uint32_t zoom, uint32_t x, uint32_t y, const gpstiles_where *where,
+                         uint64_t *counts, uint64_t *total, gpstiles_error *err)
+{
+    return ask_tile(ds, zoom, x, y, where, NULL, counts, NULL, total, err);
+}
+
+int gpstiles_tile_sums(gpstiles_dataset *ds, uint32_t zoom, uint32_t x, uint32_t y, const gpstiles_where *where, const char *of,
+                       uint64_t *counts, int64_t *sums, uint64_t *total, gpstiles_error *err)
+{
+    if (of == NULL || sums == NULL)
+        return fail(err, GPSTILES_ERR_ARGUMENT, 0, of == NULL ? "of is NULL" : "sums is NULL");
+    return ask_tile(ds, zoom, x, y, where, of, counts, sums, total, err);
 }
 
 /* ---- Scans ---- */
@@ -817,11 +985,19 @@ int gpstiles_scan_open(gpstiles_dataset *ds, const gpstiles_where *where, gpstil
     atomic_fetch_add(&ds->users, 1u);
     s->ds = ds;
     atomic_store(&s->users, 1u);
-    const char *why;
-    enum area_status st = rows_find(&ds->tf, ds->m, &w, &s->plan.set, &why);
-    if (st == AREA_OK)
+    const char *why = NULL;
+    char text[WHY] = "";
+    const struct measure ask = ask_measure(&w);
+    enum area_status st = AREA_OK;
+    if (w.values != NULL && (rc = measure_check(&ds->tf, ds->m, &ask, text, sizeof text)) != AREA_OK)
+        rc = measure_fail(err, rc, &ask, text);
+    if (rc == GPSTILES_OK)
+        st = rows_find(&ds->tf, ds->m, &w, &s->plan.set, &why);
+    if (rc == GPSTILES_OK && st == AREA_OK)
         st = rows_make_plan(&s->plan);
-    rc = call_end(ds, &v, st == AREA_OK ? GPSTILES_OK : area_fail(err, st, why));
+    if (rc == GPSTILES_OK && st == AREA_OK)
+        st = rows_conditions(&s->plan, w.values);
+    rc = call_end(ds, &v, rc != GPSTILES_OK || st == AREA_OK ? rc : area_fail(err, st, why));
     gpstiles_scan *h = rc == GPSTILES_OK ? new_handle(s) : NULL;
     if (rc == GPSTILES_OK && h == NULL)
         rc = no_memory(err);
@@ -842,6 +1018,12 @@ int gpstiles_scan_fork(gpstiles_scan *scan, gpstiles_scan **out, gpstiles_error 
         return fail(err, GPSTILES_ERR_ARGUMENT, 0, "no scan");
     *out = new_handle(scan->all);
     return *out != NULL ? GPSTILES_OK : no_memory(err);
+}
+
+static uint32_t value_columns(const gpstiles_scan *h)
+{
+    const struct columns *const cs = lib_columns(h);
+    return cs != NULL ? cs->n : 0u;
 }
 
 /* Whether a batch wants to know where the points are. If not, they aren't read: count(*) and "how many each hour" are fast. */
@@ -872,6 +1054,10 @@ static void give(gpstiles_scan *h, gpstiles_batch *b, uint32_t n)
         b->lon[at + i] = geo_lon(x[i] + 0.5);
     for (uint32_t i = 0u; b->lat != NULL && i < n; i++)
         b->lat[at + i] = geo_lat(y[i] + 0.5);
+    for (uint32_t k = 0u; b->values != NULL && k < value_columns(h); k++) {
+        if (b->values[k] != NULL)
+            rows_numbers(f, k, h->value + h->at, n, b->values[k] + at);
+    }
     if (b->time != NULL) {
         const struct wm_params *p = wm_get_params(tilefile_wm(f->tf));
         for (uint32_t i = 0u; i < n; i++)
@@ -882,11 +1068,26 @@ static void give(gpstiles_scan *h, gpstiles_batch *b, uint32_t n)
     b->rows += n;
 }
 
+/* The columns of values that a batch wants: bit i for the dataset's column i. */
+static uint32_t wants_values(const gpstiles_scan *h, const gpstiles_batch *b)
+{
+    uint32_t want = 0u;
+    for (uint32_t i = 0u; b->values != NULL && i < value_columns(h); i++)
+        want |= b->values[i] != NULL ? 1u << i : 0u;
+    return want;
+}
+
 /* Reads the chunk before h->chunk, and first the times of the rest of its piece if they are needed. */
-static enum area_status read_chunk(gpstiles_scan *h, int want_time, int want_places)
+static enum area_status read_chunk(gpstiles_scan *h, int want_time, int want_places, uint32_t want_values)
 {
     const struct rows_plan *p = &h->all->plan;
     const size_t i = h->chunk - 1u;
+    if (p->where != NULL) { /* most of the work is saved where no row meets the conditions */
+        int any = 0;
+        const enum area_status st = rows_meet(&h->reader, p, i, &any);
+        if (st != AREA_OK || !any)
+            return st;
+    }
     const enum when need = want_time ? WHEN_EXACT : p->set.file[p->chunk[i].file].in.active ? WHEN_INSIDE : WHEN_UNKNOWN;
     if (h->known < need) {
         if (h->when == NULL && (h->when = sys_malloc((p->set.file[0].seconds ? 2u : 1u) * ROWS_PIECE * sizeof *h->when)) == NULL)
@@ -897,12 +1098,21 @@ static enum area_status read_chunk(gpstiles_scan *h, int want_time, int want_pla
         h->known = need;
         h->row = 0u;
     }
-    return rows_read(p, i, h->known != WHEN_UNKNOWN ? h->when + h->row : NULL, want_places, &h->block);
+    enum area_status st = rows_read(p, i, h->known != WHEN_UNKNOWN ? h->when + h->row : NULL, want_places, &h->block);
+    if (st == AREA_OK && p->where != NULL)
+        rows_keep(&h->reader, &h->block);
+    h->have = want_values;
+    if (st != AREA_OK || want_values == 0u)
+        return st;
+    if (h->value == NULL && (h->value = sys_malloc(FOR64_SUPER * sizeof *h->value)) == NULL)
+        return AREA_NO_MEMORY;
+    return rows_values(&h->reader, p, i, want_values, &h->block, h->value);
 }
 
 static int scan_fill(gpstiles_scan *h, gpstiles_batch *b, gpstiles_error *err)
 {
     struct scan *s = h->all;
+    const uint32_t want = wants_values(h, b);
     while (b->rows < b->capacity) {
         if (atomic_load(&s->ended) != 0)
             return scan_end(s, NULL, err); /* gives the reason that is there */
@@ -926,13 +1136,15 @@ static int scan_fill(gpstiles_scan *h, gpstiles_batch *b, gpstiles_error *err)
                 h->row += s->plan.chunk[h->chunk - 1u].n;
             }
             h->at = h->block.n = 0u;
-            h->chunk++;
-        } else if ((b->time == NULL || h->known == WHEN_EXACT) && (h->block.keys || !wants_places(b))) {
+            h->left -= s->plan.chunk[h->chunk++].hits; /* and its rows are added when they are here */
+        } else if ((b->time == NULL || h->known == WHEN_EXACT) && (h->block.keys || !wants_places(b)) && (want & ~h->have) == 0u) {
             const uint32_t left = h->block.n - h->at, room = b->capacity - b->rows, n = left < room ? left : room;
             give(h, b, n);
             continue;
-        } /* else the block is there, but not its times or places: once more */
-        const enum area_status st = read_chunk(h, b->time != NULL, wants_places(b));
+        } /* else the block is there, but not its times, places or values: once more */
+        const uint32_t before = h->block.n;
+        const enum area_status st = read_chunk(h, b->time != NULL, wants_places(b), want);
+        h->left += h->block.n - before;
         if (st != AREA_OK) {
             gpstiles_error why;
             (void)area_fail(&why, st, NULL);
@@ -947,7 +1159,7 @@ int gpstiles_scan_next(gpstiles_scan *scan, gpstiles_batch *batch, gpstiles_erro
     if (scan == NULL || batch == NULL)
         return fail(err, GPSTILES_ERR_ARGUMENT, 0, scan == NULL ? "no scan" : "batch is NULL");
     gpstiles_batch b;
-    int rc = take(&b, sizeof b, batch, "gpstiles_batch", err);
+    int rc = take(&b, sizeof b, FIRST_BATCH, batch, "gpstiles_batch", err);
     if (rc != GPSTILES_OK)
         return rc;
     if (b.reserved != 0u)
@@ -988,12 +1200,17 @@ uint32_t lib_time_step(const gpstiles_scan *scan)
     return has_time(scan->all->ds) ? time_step(scan->all->ds) : 0u;
 }
 
+const struct columns *lib_columns(const gpstiles_scan *scan)
+{
+    return columns_of(scan->all->ds);
+}
+
 int lib_rows_left(const gpstiles_scan *scan, uint64_t *most, gpstiles_error *err)
 {
     struct scan *s = scan->all;
     if (atomic_load(&s->ended) != 0)
         return scan_end(s, NULL, err);
-    *most = scan->left + atomic_load(&s->left); /* rows_read() gives as many as were planned, or an error */
+    *most = scan->left + atomic_load(&s->left); /* rows_read() gives as many as were planned, or an error, but conditions let fewer through */
     return GPSTILES_OK;
 }
 
@@ -1010,8 +1227,10 @@ void gpstiles_scan_close(gpstiles_scan *scan)
         return;
     if (scan->chunk < scan->end || scan->at < scan->block.n)
         cancel(scan->all);
+    rows_reader_end(&scan->reader); /* while the dataset is there */
     threadctx_free(scan->ctx);
     scan_drop(scan->all);
     free(scan->when);
+    free(scan->value);
     free(scan);
 }

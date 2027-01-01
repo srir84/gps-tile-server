@@ -10,26 +10,38 @@
 #include "gpt2.h"
 #include "mapstats.h"
 #include "import.h"
+#include "pts.h"
 #include "radix.h"
 #include "wm.h"
 #include "sys.h"
 
 #define OUT_CODES 8192
+#define SIGN (UINT64_C(1) << 63) /* a time XOR this: unsigned numbers in the order of the times */
+#define MOST_WORDS 3u
 
+/* A point's record is `words` numbers of 64 bits: its code; with times also the time ^ SIGN; with values also these. */
 struct build {
     FILE *runs;
-    void *buf;              /* chunk_bytes storage: uint64_t[] when untimed, radix_pair[] when timed */
+    uint64_t *buf;          /* the chunk */
     size_t chunk_bytes;
-    size_t chunk_codes;     /* max uint64_t codes per chunk */
-    size_t chunk_pairs;     /* max radix_pair records per chunk */
+    unsigned words;         /* 0: no input yet */
+    size_t chunk_records;   /* as many fit into the chunk */
     size_t filled;
-    int input_kind;         /* 0 = undecided, 1 = untimed 8B, 2 = timed 16B */
     int has_time_bounds;
     int64_t t_min;
     int64_t t_max;
     uint64_t run_start[BUILD_MAX_RUNS], run_length[BUILD_MAX_RUNS]; /* in records */
     size_t run_count;
     uint64_t total;         /* records written to the run file so far */
+    struct wm_params time;  /* choose_times() */
+    int64_t slot;
+    const struct columns *columns; /* of the points' values, or NULL */
+    int64_t first, last;           /* with values: the inputs' heads promise these times, */
+    int exact;                     /* and the file will know their seconds */
+    const struct columns *its;     /* the columns of the input that is being read, */
+    const struct columns_map *map; /* what its names are in `columns`, */
+    int64_t from, to;              /* the times that its own head promises, */
+    unsigned ends;                 /* and whether they have come: bit 0 the first one, bit 1 the last */
 };
 
 static uint64_t load_le64(const unsigned char *p)
@@ -59,18 +71,14 @@ struct build *build_start(size_t chunk_codes, FILE *runs)
     struct build *b = sys_calloc(1, sizeof *b);
     if (b == NULL)
         return NULL;
-    size_t chunk_bytes = chunk_codes * sizeof(uint64_t);
-    size_t alloc_bytes = chunk_bytes < sizeof(struct radix_pair) ? sizeof(struct radix_pair) : chunk_bytes;
+    b->runs = runs;
+    b->chunk_bytes = chunk_codes * sizeof(uint64_t);
     /* cmd_build asks for no more than the input when its size is known (a large --mem, a small file). */
-    b->buf = sys_malloc(alloc_bytes);
+    b->buf = sys_malloc(chunk_codes < MOST_WORDS ? MOST_WORDS * sizeof(uint64_t) : b->chunk_bytes);
     if (b->buf == NULL) {
         free(b);
         return NULL;
     }
-    b->runs = runs;
-    b->chunk_bytes = chunk_bytes;
-    b->chunk_codes = chunk_codes;
-    b->chunk_pairs = alloc_bytes / sizeof(struct radix_pair);
     return b;
 }
 
@@ -84,7 +92,18 @@ void build_free(struct build *b)
 
 int build_is_timed(const struct build *b)
 {
-    return b != NULL && b->input_kind == 2;
+    return b != NULL && b->words > 1u;
+}
+
+/* The first input decides what a record is. Returns 0, or -1 if this one has other ones. */
+static int set_words(struct build *b, unsigned words)
+{
+    if (b->words == 0u) {
+        const size_t fit = b->chunk_bytes / (words * sizeof(uint64_t));
+        b->words = words;
+        b->chunk_records = fit != 0u ? fit : 1u;
+    }
+    return b->words == words ? 0 : -1;
 }
 
 /* Sorts the records in the chunk with parallel in-place radix sort and appends them as one run. */
@@ -94,17 +113,9 @@ static enum build_status flush_run(struct build *b)
         return BUILD_OK;
     if (b->run_count == BUILD_MAX_RUNS)
         return BUILD_TOO_MANY_RUNS;
-    if (b->input_kind == 2) {
-        struct radix_pair *pairs = b->buf;
-        radix_sort_pairs(pairs, b->filled, 0);
-        if (sys_fwrite(pairs, sizeof *pairs, b->filled, b->runs) != b->filled)
-            return BUILD_TEMP_ERROR;
-    } else {
-        uint64_t *codes = b->buf;
-        radix_sort_u64(codes, b->filled, 0);
-        if (sys_fwrite(codes, sizeof *codes, b->filled, b->runs) != b->filled)
-            return BUILD_TEMP_ERROR;
-    }
+    radix_sort_records(b->buf, b->filled, b->words, 0);
+    if (sys_fwrite(b->buf, b->words * sizeof *b->buf, b->filled, b->runs) != b->filled)
+        return BUILD_TEMP_ERROR;
     b->run_start[b->run_count] = b->total;
     b->run_length[b->run_count] = b->filled;
     b->run_count++;
@@ -126,146 +137,87 @@ int build_is_gpt(const unsigned char head[16])
     return 0;
 }
 
-/* Adds one code to the untimed chunk, writing a run first if full. */
-static enum build_status add_code(struct build *b, uint64_t code)
+/* Reads `left` records into the chunk, or all up to the input's end if that is UINT64_MAX; full chunks become runs. The input's first bytes,
+ * head[0..got), have been read already. */
+static enum build_status add_records(struct build *b, FILE *in, uint64_t left, const unsigned char *head, size_t got)
 {
-    if (b->filled == b->chunk_codes) {
-        enum build_status status = flush_run(b);
-        if (status != BUILD_OK)
-            return status;
+    const size_t size = b->words * sizeof(uint64_t);
+    while (left > 0u) {
+        if (b->filled == b->chunk_records) {
+            const enum build_status status = flush_run(b);
+            if (status != BUILD_OK)
+                return status;
+        }
+        uint64_t *record = b->buf + b->filled * b->words;
+        unsigned char *const space = (unsigned char *)record;
+        const size_t room = b->chunk_records - b->filled, want = (left < room ? (size_t)left : room) * size, begun = got < want ? got : want;
+        memcpy(space, head, begun);
+        const size_t have = begun + (want > begun ? sys_fread(space + begun, 1, want - begun, in) : 0u), n = have / size;
+        head += begun;
+        got -= begun;
+        for (size_t i = 0u; i < n; i++, record += b->words) {
+            for (unsigned w = 0u; w < b->words; w++) /* .pts is little-endian; the chunk is in this machine's order */
+                record[w] = load_le64((const unsigned char *)(record + w));
+            if (b->words == 1u)
+                continue;
+            const int64_t ts = (int64_t)record[1];
+            if (ts < IMPORT_TIME_MIN || ts > IMPORT_TIME_MAX)
+                return BUILD_BAD_TIME;
+            if (!b->has_time_bounds)
+                b->t_min = b->t_max = ts;
+            b->has_time_bounds = 1;
+            b->t_min = ts < b->t_min ? ts : b->t_min;
+            b->t_max = ts > b->t_max ? ts : b->t_max;
+            if (b->words == MOST_WORDS) {
+                if (ts < b->from || ts > b->to)
+                    return BUILD_BAD_TIME;
+                b->ends |= (unsigned)(ts == b->from) | (unsigned)(ts == b->to) << 1;
+                if (columns_translate(b->its, b->map, &record[2]) != 0)
+                    return BUILD_BAD_VALUE;
+                if (!b->exact) /* the file knows only its step, so points of the same place and step are in the order of their values */
+                    record[1] = (uint64_t)(ts - (ts - b->time.t_epoch) % b->time.t_step);
+            }
+            record[1] ^= SIGN;
+        }
+        b->filled += n;
+        if (have < want) { /* fread stops short only at the end of the file or on an error */
+            if (sys_ferror(in))
+                return BUILD_READ_ERROR;
+            return left != UINT64_MAX ? BUILD_BAD_TIME : have % size == 0u ? BUILD_OK : BUILD_BAD_INPUT;
+        }
+        left -= left != UINT64_MAX ? n : 0u;
     }
-    uint64_t *codes = b->buf;
-    codes[b->filled++] = code;
-    return BUILD_OK;
-}
-
-static enum build_status add_pair(struct build *b, uint64_t code, int64_t ts)
-{
-    if (ts < IMPORT_TIME_MIN || ts > IMPORT_TIME_MAX)
-        return BUILD_BAD_TIME;
-    if (!b->has_time_bounds) {
-        b->t_min = ts;
-        b->t_max = ts;
-        b->has_time_bounds = 1;
-    } else {
-        if (ts < b->t_min)
-            b->t_min = ts;
-        if (ts > b->t_max)
-            b->t_max = ts;
-    }
-    if (b->filled == b->chunk_pairs) {
-        enum build_status status = flush_run(b);
-        if (status != BUILD_OK)
-            return status;
-    }
-    struct radix_pair *pairs = b->buf;
-    pairs[b->filled++] = (struct radix_pair){.code = code, .tkey = (uint64_t)ts ^ (UINT64_C(1) << 63)};
-    return BUILD_OK;
+    unsigned char extra = 0;
+    if (b->words < MOST_WORDS && (got > 0u || sys_fread(&extra, 1, 1, in) != 0))
+        return BUILD_BAD_TIME; /* trailing bytes past header count */
+    return sys_ferror(in) ? BUILD_READ_ERROR : BUILD_OK;
 }
 
 enum build_status build_add_mode(struct build *b, FILE *in, int mode)
 {
-    /* Read up to 40 bytes (multiple of 8, >= 36-byte timed header) so .gpt/.gpt2 headers (16B),
+    /* Read up to 64 bytes (multiple of 8, >= the 60-byte head with values and the 36-byte timed header) so .gpt/.gpt2 headers (16B),
      * valid timed .pts headers (36B, total length ≡ 4 mod 8), and untimed legacy .pts (8*N) —
      * even one whose first 36 bytes happen to spell a 0-count timed header — are unambiguously
      * distinguished. */
-    unsigned char head[40];
+    unsigned char head[64];
     size_t got = sys_fread(head, 1, sizeof head, in);
     if (got >= 16u && build_is_gpt(head))
         return BUILD_GPT_INPUT;
-    uint64_t expected_count = 0;
-    int is_timed = 0;
-    if (mode == 2) {
-        if (got < IMPORT_TIMED_HEADER_SIZE || import_decode_timed_header(head, &expected_count) != 0)
-            return sys_ferror(in) ? BUILD_READ_ERROR : BUILD_BAD_TIME;
-        is_timed = 1;
-    } else if (mode == 0 && got >= IMPORT_TIMED_HEADER_SIZE &&
-               import_decode_timed_header(head, &expected_count) == 0) {
-        /* A valid 0-count timed stream is exactly 36 bytes; extra bytes in a 40-byte probe belong
-         * to a legacy 8*N stream (or if total length ≡ 4 mod 8, fail as BUILD_BAD_INPUT at EOF). */
-        if (expected_count > 0u || got == IMPORT_TIMED_HEADER_SIZE)
-            is_timed = 1;
-    }
-    if (is_timed) {
-        if (b->input_kind == 1)
-            return BUILD_MIXED_INPUT;
-        b->input_kind = 2;
-
-        size_t carry = got - IMPORT_TIMED_HEADER_SIZE;
-        if (expected_count == 0u) {
-            if (carry > 0u)
-                return BUILD_BAD_TIME;
-            unsigned char extra = 0;
-            if (sys_fread(&extra, 1, 1, in) != 0)
-                return BUILD_BAD_TIME;
-            return sys_ferror(in) ? BUILD_READ_ERROR : BUILD_OK;
-        }
-
-        unsigned char rbuf[8192]; /* 512 timed records per read */
-        if (carry > 0u)
-            memcpy(rbuf, head + IMPORT_TIMED_HEADER_SIZE, carry);
-        uint64_t rem = expected_count;
-        while (rem > 0) {
-            size_t want_recs = rem > (sizeof rbuf / IMPORT_TIMED_RECORD_SIZE)
-                                   ? (sizeof rbuf / IMPORT_TIMED_RECORD_SIZE)
-                                   : (size_t)rem;
-            size_t want_bytes = want_recs * IMPORT_TIMED_RECORD_SIZE;
-            size_t need = want_bytes - carry;
-            size_t nread = carry + (need > 0u ? sys_fread(rbuf + carry, 1, need, in) : 0u);
-            carry = 0u;
-            if (nread != want_bytes)
-                return sys_ferror(in) ? BUILD_READ_ERROR : BUILD_BAD_TIME;
-            for (size_t i = 0; i < want_recs; i++) {
-                uint64_t code = load_le64(rbuf + IMPORT_TIMED_RECORD_SIZE * i);
-                int64_t ts = (int64_t)load_le64(rbuf + IMPORT_TIMED_RECORD_SIZE * i + 8u);
-                enum build_status st = add_pair(b, code, ts);
-                if (st != BUILD_OK)
-                    return st;
-            }
-            rem -= (uint64_t)want_recs;
-        }
-        unsigned char extra = 0;
-        if (sys_fread(&extra, 1, 1, in) != 0)
-            return BUILD_BAD_TIME; /* trailing bytes past header count */
-        return sys_ferror(in) ? BUILD_READ_ERROR : BUILD_OK;
-    }
-
+    if (mode != 1 && pts_has_values(head, got))
+        return BUILD_VALUES_NEED_FILE;
+    uint64_t count = 0;
+    const int timed = got >= IMPORT_TIMED_HEADER_SIZE && import_decode_timed_header(head, &count) == 0;
+    if (mode == 2 && !timed)
+        return sys_ferror(in) ? BUILD_READ_ERROR : BUILD_BAD_TIME;
+    if (timed && mode != 1 && count > UINT64_MAX / IMPORT_TIMED_RECORD_SIZE) /* for add_records() the largest number means all that come */
+        return BUILD_BAD_TIME;
+    /* A valid 0-count timed stream is exactly 36 bytes; extra bytes in a 64-byte probe belong
+     * to a legacy 8*N stream (or if total length ≡ 4 mod 8, fail as BUILD_BAD_INPUT at EOF). */
+    if (timed && (mode == 2 || (mode == 0 && (count > 0u || got == IMPORT_TIMED_HEADER_SIZE))))
+        return set_words(b, 2u) != 0 ? BUILD_MIXED_INPUT : add_records(b, in, count, head + IMPORT_TIMED_HEADER_SIZE, got - IMPORT_TIMED_HEADER_SIZE);
     if (got == 0u)
         return sys_ferror(in) ? BUILD_READ_ERROR : BUILD_OK;
-    if (b->input_kind == 2)
-        return BUILD_MIXED_INPUT;
-    b->input_kind = 1;
-
-    for (size_t i = 0; i + sizeof(uint64_t) <= got; i += sizeof(uint64_t)) {
-        enum build_status status = add_code(b, load_le64(head + i));
-        if (status != BUILD_OK)
-            return status;
-    }
-    if (got < sizeof head) {
-        if (sys_ferror(in))
-            return BUILD_READ_ERROR;
-        return got % sizeof(uint64_t) == 0 ? BUILD_OK : BUILD_BAD_INPUT;
-    }
-    uint64_t *codes = b->buf;
-    for (;;) {
-        if (b->filled == b->chunk_codes) {
-            enum build_status status = flush_run(b);
-            if (status != BUILD_OK)
-                return status;
-        }
-        unsigned char *space = (unsigned char *)(codes + b->filled);
-        size_t want = (b->chunk_codes - b->filled) * sizeof(uint64_t);
-        got = sys_fread(space, 1, want, in);
-        size_t ncodes = got / sizeof(uint64_t);
-        for (size_t i = 0; i < ncodes; i++) /* .pts is little-endian; the chunk is in this machine's order */
-            codes[b->filled + i] = load_le64(space + sizeof(uint64_t) * i);
-        b->filled += ncodes;
-        if (got < want) { /* fread stops short only at the end of the file or on an error */
-            if (sys_ferror(in))
-                return BUILD_READ_ERROR;
-            return got % sizeof(uint64_t) == 0 ? BUILD_OK : BUILD_BAD_INPUT;
-        }
-    }
+    return set_words(b, 1u) != 0 ? BUILD_MIXED_INPUT : add_records(b, in, UINT64_MAX, head, got);
 }
 
 enum build_status build_add(struct build *b, FILE *in)
@@ -273,41 +225,97 @@ enum build_status build_add(struct build *b, FILE *in)
     return build_add_mode(b, in, 0);
 }
 
-/* One run during the merge: a window of up to `window` codes, refilled from the run file. */
+/* The time steps for points whose times are from first to last. */
+static enum build_status choose_times(struct build *b, const struct build_finish_opts *opts, int64_t first, int64_t last)
+{
+    const uint32_t step = opts != NULL ? opts->time_step : 0u;
+    if (opts != NULL && opts->has_grid)
+        return step == 0u || gpt2_compute_epoch_slot(opts->grid_anchor, step, first, &b->slot, NULL) != 0 ||
+                       (opts->has_slot && b->slot != opts->want_slot) || gpt2_slot_wm_params(opts->grid_anchor, step, b->slot, first, last, &b->time) != 0
+                   ? BUILD_BAD_GRID_SLOT
+                   : BUILD_OK;
+    if (wm_choose_params(first, last, step, &b->time, opts != NULL ? opts->min_time_step_out : NULL) != 0)
+        return BUILD_TIME_STEP_TOO_SMALL;
+    if (opts != NULL && opts->seconds && step == 0u && b->time.t_step > WM_SECONDS_MOST_STEP) /* the longest one may be enough */
+        (void)wm_choose_params(first, last, WM_SECONDS_MOST_STEP, &b->time, NULL);
+    return BUILD_OK;
+}
+
+enum build_status build_set_values(struct build *b, const struct columns *cs, int64_t first, int64_t last, const struct build_finish_opts *opts)
+{
+    b->columns = cs;
+    b->first = first;
+    b->last = last;
+    b->exact = opts->seconds;
+    (void)set_words(b, MOST_WORDS);
+    return choose_times(b, opts, first, last);
+}
+
+enum build_status build_add_values(struct build *b, FILE *in, uint64_t size, const struct columns *its, const struct columns_map *map)
+{
+    unsigned char head[PTS_HEAD];
+    struct pts_head h;
+    if (sys_fread(head, 1u, sizeof head, in) != sizeof head)
+        return sys_ferror(in) ? BUILD_READ_ERROR : BUILD_BAD_TIME;
+    if (pts_decode_head(head, size, &h) != 0)
+        return BUILD_BAD_TIME;
+    b->its = its;
+    b->map = map;
+    b->from = h.first;
+    b->to = h.last;
+    b->ends = 0u;
+    const enum build_status st = add_records(b, in, h.points, head, 0u);
+    if (st != BUILD_OK)
+        return st;
+    if (h.points != 0u && b->ends != 3u) /* its earliest and latest points must be there */
+        return BUILD_BAD_TIME;
+    /* The points' names were taken for those of the list that was read before. If another file is in its place by now, the list's checksum is another one. */
+    unsigned char sum[4];
+    const int same = sys_fread(sum, 1u, sizeof sum, in) == sizeof sum && memcmp(sum, its->bytes, sizeof sum) == 0;
+    return same && sys_fseeko(in, (off_t)(h.list - sizeof sum), SEEK_CUR) == 0 ? BUILD_OK : BUILD_READ_ERROR;
+}
+
+/* One run during the merge: a window of its records, refilled from the run file. */
 struct run {
-    uint64_t pos, left; /* next code to load from the file, and how many are still there */
+    uint64_t pos, left; /* next record to load from the file, and how many are still there */
     uint64_t *buf;
-    size_t window, have, next;
+    size_t have, next;
 };
 
-static int run_load(struct run *r, FILE *runs)
+static int run_load(struct run *r, FILE *runs, size_t window, unsigned words)
 {
-    size_t n = r->left < r->window ? (size_t)r->left : r->window;
+    const size_t n = r->left < window ? (size_t)r->left : window;
     r->next = 0;
     r->have = n;
     if (n == 0)
         return 0;
-    if (sys_fseeko(runs, (off_t)(r->pos * sizeof(uint64_t)), SEEK_SET) != 0 ||
-        sys_fread(r->buf, sizeof(uint64_t), n, runs) != n)
+    if (sys_fseeko(runs, (off_t)(r->pos * words * sizeof(uint64_t)), SEEK_SET) != 0 ||
+        sys_fread(r->buf, words * sizeof(uint64_t), n, runs) != n)
         return -1;
     r->pos += n;
     r->left -= n;
     return 0;
 }
 
-static uint64_t front(const struct run *runs, size_t i)
+/* 1 if run a's next record comes before run b's. */
+static int comes_first(const struct run *a, const struct run *b, unsigned words)
 {
-    return runs[i].buf[runs[i].next];
+    const uint64_t *const x = a->buf + a->next * words, *const y = b->buf + b->next * words;
+    for (unsigned w = 0u; w < words; w++) {
+        if (x[w] != y[w])
+            return x[w] < y[w];
+    }
+    return 0;
 }
 
-/* Min-heap of run numbers, ordered by each run's next code. */
-static void sift_down(size_t *heap, size_t n, const struct run *runs, size_t i)
+/* Min-heap of run numbers, ordered by each run's next record. */
+static void sift_down(size_t *heap, size_t n, const struct run *runs, size_t i, unsigned words)
 {
     for (;;) {
         size_t smallest = i, left = 2 * i + 1, right = left + 1;
-        if (left < n && front(runs, heap[left]) < front(runs, heap[smallest]))
+        if (left < n && comes_first(&runs[heap[left]], &runs[heap[smallest]], words))
             smallest = left;
-        if (right < n && front(runs, heap[right]) < front(runs, heap[smallest]))
+        if (right < n && comes_first(&runs[heap[right]], &runs[heap[smallest]], words))
             smallest = right;
         if (smallest == i)
             return;
@@ -318,74 +326,65 @@ static void sift_down(size_t *heap, size_t n, const struct run *runs, size_t i)
     }
 }
 
-/* Merges every run into `out` (v1 flat codes) or `v2` (streaming .gpt2 superblocks), counting stats. */
-static enum build_status merge(struct build *b, FILE *out, struct gpt2_writer *v2, uint64_t pyr_thresh,
-                               struct mapstats_count *s, struct build_header *h)
+/* Merges every run into `out` (v1 flat codes) or `v2` (streaming .gpt2 superblocks; meta: the memory for its lists), counting stats. */
+static enum build_status merge(struct build *b, FILE *out, struct gpt2_writer *v2, uint64_t meta, struct mapstats_count *s, struct build_header *h)
 {
     enum build_status status = BUILD_NO_MEMORY;
-    size_t n = b->run_count;
+    const unsigned words = b->words;
+    size_t n = b->run_count, used = 0;
     struct run *runs = sys_calloc(n, sizeof *runs);
     size_t *heap = sys_calloc(n, sizeof *heap);
     unsigned char *out_buf = v2 == NULL ? sys_malloc(OUT_CODES * sizeof(uint64_t)) : NULL;
     if (runs == NULL || heap == NULL || (v2 == NULL && out_buf == NULL))
         goto done;
     /* The sort buffer is freed by now: windows share its size (minus v2 directory metadata) to stay near --mem. */
-    size_t budget_codes = b->chunk_codes;
-    if (v2 != NULL) {
-        uint64_t meta_codes = gpt2_writer_meta_bytes(b->total, pyr_thresh) / sizeof(uint64_t);
-        budget_codes = meta_codes < budget_codes ? (size_t)(budget_codes - meta_codes) : 0u;
-    }
-    size_t window = budget_codes / n;
-    window = window < BUILD_MERGE_MIN ? BUILD_MERGE_MIN : window > BUILD_MERGE_CODES ? BUILD_MERGE_CODES : window;
+    uint64_t window = (meta < b->chunk_bytes ? b->chunk_bytes - meta : 0u) / n;
+    window = window < BUILD_MERGE_MIN ? BUILD_MERGE_MIN : window > BUILD_MERGE_MOST ? BUILD_MERGE_MOST : window;
+    window /= words * sizeof(uint64_t);
     for (size_t i = 0; i < n; i++) {
-        runs[i].window = window;
-        runs[i].buf = sys_malloc(window * sizeof(uint64_t));
+        runs[i].buf = sys_malloc((size_t)window * words * sizeof(uint64_t));
         if (runs[i].buf == NULL)
             goto done;
         runs[i].pos = b->run_start[i];
         runs[i].left = b->run_length[i];
-        if (run_load(&runs[i], b->runs) != 0) {
+        if (run_load(&runs[i], b->runs, (size_t)window, words) != 0) {
             status = BUILD_TEMP_ERROR;
             goto done;
         }
         heap[i] = i;
     }
     for (size_t i = n / 2; i-- > 0;)
-        sift_down(heap, n, runs, i);
+        sift_down(heap, n, runs, i, words);
 
-    size_t used = 0;
     while (n > 0) {
         struct run *r = &runs[heap[0]];
-        uint64_t code = r->buf[r->next];
-        mapstats_count_point(s, h, code);
-        if (v2 != NULL) {
-            status = gpt2_writer_push(v2, code);
-            if (status != BUILD_OK)
-                goto done;
-        } else {
-            store_le64(out_buf + sizeof(uint64_t) * used++, code);
+        const uint64_t *const record = r->buf + r->next * words;
+        mapstats_count_point(s, h, record[0]);
+        status = BUILD_OK;
+        if (v2 == NULL) {
+            store_le64(out_buf + sizeof(uint64_t) * used++, record[0]);
             if (used == OUT_CODES) {
-                if (sys_fwrite(out_buf, sizeof(uint64_t), used, out) != used) {
-                    status = BUILD_WRITE_ERROR;
-                    goto done;
-                }
+                status = sys_fwrite(out_buf, sizeof(uint64_t), used, out) == used ? BUILD_OK : BUILD_WRITE_ERROR;
                 used = 0;
             }
+        } else if (words == 1u) {
+            status = gpt2_writer_push(v2, record[0]);
+        } else {
+            status = gpt2_writer_push_values(v2, record[0], (int64_t)(record[1] ^ SIGN), words > 2u ? record[2] : 0u);
         }
+        if (status != BUILD_OK)
+            goto done;
         if (++r->next == r->have) {
-            if (run_load(r, b->runs) != 0) {
+            if (run_load(r, b->runs, (size_t)window, words) != 0) {
                 status = BUILD_TEMP_ERROR;
                 goto done;
             }
             if (r->have == 0) /* this run is used up */
                 heap[0] = heap[--n];
         }
-        sift_down(heap, n, runs, 0);
+        sift_down(heap, n, runs, 0, words);
     }
-    if (v2 != NULL)
-        status = BUILD_OK;
-    else
-        status = sys_fwrite(out_buf, sizeof(uint64_t), used, out) == used ? BUILD_OK : BUILD_WRITE_ERROR;
+    status = used == 0u || sys_fwrite(out_buf, sizeof(uint64_t), used, out) == used ? BUILD_OK : BUILD_WRITE_ERROR;
 done:
     if (runs != NULL) {
         for (size_t i = 0; i < b->run_count; i++)
@@ -394,114 +393,6 @@ done:
     free(runs);
     free(heap);
     free(out_buf);
-    return status;
-}
-
-/* Timed merge: k-way merge of 16-byte radix_pair runs in deterministic (code, tkey) order. */
-struct pair_run {
-    uint64_t pos, left;
-    struct radix_pair *buf;
-    size_t window, have, next;
-};
-
-static int pair_run_load(struct pair_run *r, FILE *runs)
-{
-    size_t n = r->left < r->window ? (size_t)r->left : r->window;
-    r->next = 0;
-    r->have = n;
-    if (n == 0)
-        return 0;
-    if (sys_fseeko(runs, (off_t)(r->pos * sizeof(struct radix_pair)), SEEK_SET) != 0 ||
-        sys_fread(r->buf, sizeof(struct radix_pair), n, runs) != n)
-        return -1;
-    r->pos += n;
-    r->left -= n;
-    return 0;
-}
-
-static int pair_run_lt(const struct pair_run *runs, size_t a, size_t b)
-{
-    struct radix_pair pa = runs[a].buf[runs[a].next];
-    struct radix_pair pb = runs[b].buf[runs[b].next];
-    return pa.code < pb.code || (pa.code == pb.code && pa.tkey < pb.tkey);
-}
-
-static void pair_sift_down(size_t *heap, size_t n, const struct pair_run *runs, size_t i)
-{
-    for (;;) {
-        size_t smallest = i, left = 2u * i + 1u, right = left + 1u;
-        if (left < n && pair_run_lt(runs, heap[left], heap[smallest]))
-            smallest = left;
-        if (right < n && pair_run_lt(runs, heap[right], heap[smallest]))
-            smallest = right;
-        if (smallest == i)
-            return;
-        size_t swap = heap[i];
-        heap[i] = heap[smallest];
-        heap[smallest] = swap;
-        i = smallest;
-    }
-}
-
-static enum build_status merge_timed(struct build *b, struct gpt2_writer *v2, uint64_t pyr_thresh,
-                                     const struct wm_params *wm_p, struct mapstats_count *s, struct build_header *h)
-{
-    enum build_status status = BUILD_NO_MEMORY;
-    size_t n = b->run_count;
-    struct pair_run *runs = sys_calloc(n, sizeof *runs);
-    size_t *heap = sys_calloc(n, sizeof *heap);
-    if (runs == NULL || heap == NULL)
-        goto done;
-
-    uint64_t meta_bytes = gpt2_writer_meta_bytes_timed(b->total, pyr_thresh, wm_p->wm_bits);
-    uint64_t budget_bytes = b->chunk_bytes > meta_bytes ? b->chunk_bytes - meta_bytes : 0u;
-    size_t window = (size_t)(budget_bytes / ((uint64_t)n * sizeof(struct radix_pair)));
-    size_t min_w = BUILD_MERGE_MIN / 2u;   /* 256 pairs = 4 KiB */
-    size_t max_w = BUILD_MERGE_CODES / 2u; /* 4096 pairs = 64 KiB */
-    window = window < min_w ? min_w : window > max_w ? max_w : window;
-
-    for (size_t i = 0; i < n; i++) {
-        runs[i].window = window;
-        runs[i].buf = sys_malloc(window * sizeof *runs[i].buf);
-        if (runs[i].buf == NULL)
-            goto done;
-        runs[i].pos = b->run_start[i];
-        runs[i].left = b->run_length[i];
-        if (pair_run_load(&runs[i], b->runs) != 0) {
-            status = BUILD_TEMP_ERROR;
-            goto done;
-        }
-        heap[i] = i;
-    }
-    for (size_t i = n / 2u; i-- > 0;)
-        pair_sift_down(heap, n, runs, i);
-
-    while (n > 0) {
-        struct pair_run *r = &runs[heap[0]];
-        struct radix_pair rec = r->buf[r->next];
-        int64_t ts = (int64_t)(rec.tkey ^ (UINT64_C(1) << 63));
-        mapstats_count_point(s, h, rec.code);
-        status = gpt2_writer_push_timed(v2, rec.code, ts);
-        if (status != BUILD_OK)
-            goto done;
-        if (++r->next == r->have) {
-            if (pair_run_load(r, b->runs) != 0) {
-                status = BUILD_TEMP_ERROR;
-                goto done;
-            }
-            if (r->have == 0)
-                heap[0] = heap[--n];
-        }
-        pair_sift_down(heap, n, runs, 0);
-    }
-    status = BUILD_OK;
-done:
-    if (runs != NULL) {
-        for (size_t i = 0; i < b->run_count; i++)
-            free(runs[i].buf);
-    }
-    free(runs);
-    free(heap);
     return status;
 }
 
@@ -528,61 +419,49 @@ enum build_status build_finish_opts(struct build *b, FILE *out, const struct bui
     if (sys_fflush(b->runs) != 0)
         return BUILD_TEMP_ERROR;
 
-    if (b->input_kind == 2 && format != BUILD_FORMAT_V2)
+    if (b->words > 1u && format != BUILD_FORMAT_V2)
         return BUILD_TIME_NEEDS_V2;
 
     if (opts != NULL && opts->has_grid) {
         if (format != BUILD_FORMAT_V2)
             return BUILD_TIME_NEEDS_V2;
-        if (b->input_kind != 2 || b->total == 0u || user_step == 0u)
+        if (b->words < 2u || b->total == 0u || user_step == 0u)
             return BUILD_BAD_GRID_SLOT;
     }
 
     if (format == BUILD_FORMAT_V2) {
-        struct wm_params wm_p;
         const struct wm_params *wm_ptr = NULL;
-        int set_slot = 0;
-        int64_t slot_k = 0;
         struct wm_tmp_factory tmp = {
             .open = (opts != NULL && opts->open_tmp != NULL) ? opts->open_tmp : default_open_tmp,
             .ctx = opts != NULL ? opts->tmp_ctx : NULL,
         };
-        if (b->input_kind == 2 && b->total > 0u) {
-            if (opts != NULL && opts->has_grid) {
-                if (gpt2_compute_epoch_slot(opts->grid_anchor, user_step, b->t_min, &slot_k, NULL) != 0 ||
-                    (opts->has_slot && slot_k != opts->want_slot) ||
-                    gpt2_slot_wm_params(opts->grid_anchor, user_step, slot_k, b->t_min, b->t_max, &wm_p) != 0)
-                    return BUILD_BAD_GRID_SLOT;
-                wm_ptr = &wm_p;
-                set_slot = 1;
-            } else {
-                if (wm_choose_params(b->t_min, b->t_max, user_step, &wm_p,
-                                     opts != NULL ? opts->min_time_step_out : NULL) != 0)
-                    return BUILD_TIME_STEP_TOO_SMALL;
-                if (opts != NULL && opts->seconds && user_step == 0u && wm_p.t_step > WM_SECONDS_MOST_STEP) /* the longest one may be enough */
-                    (void)wm_choose_params(b->t_min, b->t_max, WM_SECONDS_MOST_STEP, &wm_p, NULL);
-                wm_ptr = &wm_p;
-            }
+        if (b->words > 1u && b->total > 0u) {
+            if (b->columns == NULL)
+                status = choose_times(b, opts, b->t_min, b->t_max);
+            else if (b->t_min != b->first || b->t_max != b->last)
+                status = BUILD_BAD_TIME;
+            if (status != BUILD_OK)
+                return status;
+            wm_ptr = &b->time;
         }
 
         struct gpt2_writer *v2 = NULL;
         status = gpt2_writer_start_timed(out, b->total, pyr_thresh, wm_ptr, &tmp, (uint64_t)b->chunk_bytes, &v2);
         if (status != BUILD_OK)
             return status;
-        if (set_slot)
-            gpt2_writer_set_epoch_slot(v2, opts->grid_anchor, slot_k, b->t_min);
+        if (opts != NULL && opts->has_grid)
+            gpt2_writer_set_epoch_slot(v2, opts->grid_anchor, b->slot, b->t_min);
         if (opts != NULL && opts->by_time)
             status = gpt2_writer_set_time_order(v2);
         if (status == BUILD_OK && opts != NULL && opts->seconds)
             status = gpt2_writer_set_seconds(v2);
+        if (status == BUILD_OK && b->columns != NULL && b->total > 0u)
+            status = gpt2_writer_set_values(v2, b->columns);
         if (status == BUILD_OK && b->run_count > 0) {
             struct mapstats_count s;
-            if (mapstats_count_start(&s) != 0)
-                status = BUILD_NO_MEMORY;
-            else if (wm_ptr != NULL)
-                status = merge_timed(b, v2, pyr_thresh, wm_ptr, &s, header);
-            else
-                status = merge(b, out, v2, pyr_thresh, &s, header);
+            const uint64_t meta = wm_ptr != NULL ? gpt2_writer_meta_bytes_timed(b->total, pyr_thresh, wm_ptr->wm_bits)
+                                                 : gpt2_writer_meta_bytes(b->total, pyr_thresh);
+            status = mapstats_count_start(&s) == 0 ? merge(b, out, v2, meta, &s, header) : BUILD_NO_MEMORY;
             mapstats_count_end(&s, header);
         }
         if (status == BUILD_OK)

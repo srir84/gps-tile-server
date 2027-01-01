@@ -144,7 +144,7 @@ def test_cli_version_flag():
         lines = r.stdout.splitlines()
         assert len(lines) == 1 and lines[0].startswith("gpstiles ") and len(lines[0].split()) == 2, r.stdout
         bad = gpstiles(flag, "extra")
-        assert bad.returncode == 2 and "unexpected argument" in bad.stderr, bad
+        assert bad.returncode == 2 and "bad argument 'extra'" in bad.stderr, bad
     h = gpstiles("help")
     assert h.returncode == 0 and "--version" in h.stdout, h.stdout
 

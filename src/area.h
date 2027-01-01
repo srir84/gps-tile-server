@@ -7,6 +7,7 @@
 
 #include <stdint.h>
 
+#include "gpt2.h"
 #include "tilefile.h"
 
 /* A box in world units, edges included: a point (x, y) is inside if x0 ≤ x ≤ x1 and y0 ≤ y ≤ y1. The
@@ -15,6 +16,9 @@ struct area_box {
     uint32_t x0, y0, x1, y1;
     double west, south, east, north;
 };
+
+/* The box's sides, their bits lying as in a code. */
+struct gpt2_box area_sides(const struct area_box *b);
 
 /* Turns bbox=w,s,e,n text into a box (DESIGN §9.2): four plain decimal numbers, each in the valid input
  * range (§9.4), w ≤ e and s ≤ n. Returns 0, or -1 with *why saying what is wrong. */
@@ -37,34 +41,18 @@ enum area_status {
     AREA_BAD_POLY = -5
 };
 
-enum area_points_status {
-    AREA_POINTS_OK = 0,          /* finished all matching points or reached limit */
-    AREA_POINTS_STOPPED = 1,     /* emit callback returned non-zero */
-    AREA_POINTS_NO_MEMORY = -1,  /* out of memory */
-    AREA_POINTS_IO_ERROR = -2,   /* pread I/O error */
-    AREA_POINTS_DATA_ERROR = -3  /* corrupt .gpt2 superblock */
-};
+/* What went wrong in one of these cursors. */
+enum area_status area_gpt2_status(const struct gpt2_cursor *c);
+enum area_status area_wm_status(const struct wm_cursor *c);
 
 /* Checked box count: writes exact count to *count_out (and *stats if non-NULL). Returns AREA_OK (0),
  * or a negative enum area_status on OOM, I/O, or corrupt .gpt2 error. */
 int area_count_checked(const struct tilefile *tf, const struct area_box *box, uint64_t *count_out,
                        struct area_stats *stats);
 
-/* Checked box export: calls `emit` for points inside `box` in file order (up to `limit`). Writes
- * emitted count to *emitted_out if non-NULL. Distinguishes normal completion/limit from callback
- * stop and dataset OOM/I/O/corruption errors. */
-enum area_points_status area_points_checked(const struct tilefile *tf, const struct area_box *box, uint64_t limit,
-                                            int (*emit)(uint32_t x, uint32_t y, void *context), void *context,
-                                            uint64_t *emitted_out);
-
 /* Of timed data: the points from t0 to t1, both included. A point's time is what the file knows of it: its second, or the start of its time step. */
 int area_count_checked_time(const struct tilefile *tf, const struct area_box *box, int64_t t0, int64_t t1,
                             uint64_t *count_out, struct area_stats *stats);
-/* All points, or with has_time those from t0 to t1; `time` says something only with include_time. */
-enum area_points_status area_points_checked_time(const struct tilefile *tf, const struct area_box *box, int has_time, int64_t t0, int64_t t1,
-                                                 int include_time, uint64_t limit, int (*emit)(uint32_t x, uint32_t y, int64_t time, void *context),
-                                                 void *context, uint64_t *emitted_out);
-
 /* Wavelet-Matrix time histogram for a spatial box (Step 28): req_bins must be 64, 128, or 256.
  * Always emits exact `bins == req_bins` entries, each `bin_buckets` (a power of two) time steps long. Bins begin at
  * multiples of their length on the file's time grid, so a file, its segments and their merge give the same bins. The
@@ -189,9 +177,18 @@ struct area_polygon {
     uint32_t n;
 };
 
-struct area_poly_row {
+/* For struct gpt2_where: a polygon in the box `bounds`. ctx is a struct area_shape. */
+struct area_shape {
+    const struct area_polygon *poly;
+    uint64_t geom_left; /* so many looks at a side are left. If they aren't enough, */
+    int too_much;       /* this is set, and nothing more lies in the polygon */
+};
+enum gpt2_square area_shape_square(void *ctx, uint64_t low, uint64_t high);
+
+struct area_row {
     uint32_t x, y;
-    int64_t time; /* if asked for */
+    int64_t time;    /* if asked for, */
+    uint64_t values; /* and all columns' numbers in one, as in struct column */
 };
 
 struct area_poly_request {
@@ -205,7 +202,7 @@ struct area_poly_request {
 struct area_poly_result {
     uint64_t total;
     struct area_histogram hist;
-    struct area_poly_row *rows;
+    struct area_row *rows;
     uint32_t nrows;
 };
 
@@ -222,6 +219,7 @@ struct area_poly_limits {
 };
 
 void area_poly_default_limits(struct area_poly_limits *out);
+#define AREA_POLY_ROWS_WHY "polygon export exceeded budget; pass a smaller limit"
 /* The limits for a polygon asked of `files` files together, `effort` times as high as usual. A walk stops at squares of a few
  * points. K files of N/K points stop earlier than one file of N points, and need about sqrt(K) times its work in all: with
  * limits that grow like this, they answer the same polygons. The limit on exported rows stays. */
@@ -239,6 +237,13 @@ enum area_status area_poly_query_limits(const struct tilefile *tf, const struct 
                                         const struct area_poly_request *req,
                                         const struct area_poly_limits *limits,
                                         struct area_poly_result *out, const char **why_out);
+/* 0: no dataset can answer this, whatever its points are. */
+int area_poly_request_ok(const struct area_polygon *poly, const struct area_poly_request *req);
+/* The same for n files (1 to AREA_FILES_MOST) whose points belong together, in the order of their times, which don't overlap. A file without times counts whole. `limits` is for all of
+ * them together. For a histogram out->hist has its shape already, and map[i] says where file i's points go in it. */
+#define AREA_FILES_MOST 65u
+enum area_status area_poly_query_files(const struct tilefile *const *tf, const struct area_hist_map *map, uint32_t n, const struct area_polygon *poly,
+                                       const struct area_poly_request *req, const struct area_poly_limits *limits, struct area_poly_result *out, const char **why_out);
 /* Runs Phase 1 polygon spatial walk on one tilefile against an in-out request-wide budget (shared across
  * manifest segments in step 38). On AREA_OK, caller frees *iv_out. Validation pairs are NOT debited here. */
 enum area_status area_poly_walk_budget(const struct tilefile *tf, const struct area_polygon *poly,
@@ -248,7 +253,5 @@ enum area_status area_poly_walk_budget(const struct tilefile *tf, const struct a
 /* Unchecked v1-compatible wrappers. */
 uint64_t area_count(const struct tilefile *tf, const struct area_box *box);
 uint64_t area_count_stats(const struct tilefile *tf, const struct area_box *box, struct area_stats *stats);
-uint64_t area_points(const struct tilefile *tf, const struct area_box *box, uint64_t limit,
-                     int (*emit)(uint32_t x, uint32_t y, void *context), void *context);
 
 #endif

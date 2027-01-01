@@ -10,6 +10,7 @@
 
 #include "area.h"
 #include "build.h"
+#include "columns.h"
 #include "gpt2.h"
 #include "mapstats.h"
 #include "tilefile.h"
@@ -88,7 +89,9 @@ struct manifest {
     unsigned char open_hdr[MANIFEST_HEADER_SIZE];
     int has_notes; /* no: written by step 38 */
     struct mapstats_notes notes;
-    struct manifest_seg *segs; /* [file_count]; a rollup has no slot and no times */
+    struct manifest_seg *segs; /* [file_count]; a rollup has no slot, no times and no values */
+    struct columns columns;    /* of the points' values: n is 0 if they have none. Categories have the names of all segments, ... */
+    struct columns_map *names; /* ... and this says for each segment which of its names is which of them; or NULL */
 };
 
 /* ---- Pure Wire Parsing & Validation (fuzzed directly by fuzz_manifest) ---- */
@@ -143,12 +146,6 @@ int manifest_refuses_output(int dir_fd, const char *name, char *err, size_t err_
 
 void manifest_close(struct manifest *m);
 void manifest_set_cache(struct manifest *m, struct blkcache *cache);
-void manifest_set_bypass_cache(const struct manifest *m, int bypass);
-/* The ids its files have in the block cache. Returns how many. */
-uint32_t manifest_cache_ids(const struct manifest *m, uint64_t ids[MANIFEST_MAX_FILES]);
-void manifest_rotate_cache_epoch(const struct manifest *m, uint64_t prev_ids_out[MANIFEST_MAX_FILES],
-                                 uint32_t *n_out);
-void manifest_purge_cache_ids(const struct manifest *m, const uint64_t *ids, uint32_t n);
 /* The rollup, or NULL; and how many segments it covers. */
 const struct manifest_seg *manifest_rollup(const struct manifest *m, uint32_t *segments_out);
 /* The files that together hold the points of a time window (or of all time), each point once. The rollup stands in for the
@@ -189,11 +186,6 @@ int manifest_histogram_bins(const struct manifest *m, uint32_t req_bins, struct 
 #endif
 int manifest_area_hotspots(const struct manifest *m, const struct area_box *box, int has_time, int64_t t0, int64_t t1,
                            int has_diff, int64_t t0b, int64_t t1b, uint32_t max_k, struct area_hotspots_result *out);
-/* Rows in the order of their places, and of their times at one place. Without include_time a row's ts_sec means nothing. */
-enum area_points_status manifest_area_points_export(const struct manifest *m, const struct area_box *box, int has_time,
-                                                    int64_t t0, int64_t t1, int include_time, uint64_t limit,
-                                                    int (*emit)(uint32_t x, uint32_t y, int64_t ts_sec, void *ctx),
-                                                    void *ctx, uint64_t *emitted_out);
 enum area_status manifest_poly_query_limits(const struct manifest *m, const struct area_polygon *poly,
                                             const struct area_poly_request *req, const struct area_poly_limits *limits,
                                             struct area_poly_result *out, const char **why_out);

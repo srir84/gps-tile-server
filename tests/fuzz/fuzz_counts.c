@@ -25,7 +25,7 @@ static void fuzz_abort(void)
 int fuzz_counts_one(const uint8_t *data, size_t size)
 {
     unsigned char *exact = malloc(size > 0u ? size : 1u);
-    uint64_t *grid = malloc(COUNTSWIRE_PIXELS * sizeof *grid);
+    uint64_t *grid = malloc(COUNTSWIRE_PIXELS * 2u * sizeof *grid); /* the counts, then the sums */
     if (exact == NULL || grid == NULL) {
         free(exact);
         free(grid);
@@ -36,24 +36,26 @@ int fuzz_counts_one(const uint8_t *data, size_t size)
 
     struct countswire_header hdr;
     memset(&hdr, 0, sizeof hdr);
-    int rc = counts_wire_decode(exact, size, &hdr, grid);
+    int rc = counts_wire_decode_sums(exact, size, &hdr, grid, grid + COUNTSWIRE_PIXELS);
     if (rc == 0) {
         g_counts_ok_hits++;
+        const struct countswire_sums sums = {grid + COUNTSWIRE_PIXELS, hdr.base, hdr.decimals};
         unsigned char *re = NULL;
         size_t re_len = 0u;
-        if (counts_wire_encode(grid, hdr.z, hdr.x, hdr.y, (hdr.flags & COUNTSWIRE_FLAG_TIME) != 0u, hdr.t0, hdr.t1,
-                               &re, &re_len) != 0)
+        if (counts_wire_encode_sums(grid, (hdr.flags & COUNTSWIRE_FLAG_SUMS) != 0u ? &sums : NULL, hdr.z, hdr.x, hdr.y, (hdr.flags & COUNTSWIRE_FLAG_TIME) != 0u, hdr.t0, hdr.t1,
+                                    &re, &re_len) != 0)
             fuzz_abort();
         if (hdr.codec == COUNTSWIRE_CODEC_RAW) {
             if (re_len != size || memcmp(re, exact, size) != 0)
                 fuzz_abort();
         } else {
-            uint64_t *grid2 = malloc(COUNTSWIRE_PIXELS * sizeof *grid2);
+            uint64_t *grid2 = malloc(COUNTSWIRE_PIXELS * 2u * sizeof *grid2);
             if (grid2 != NULL) {
                 struct countswire_header hdr2;
-                if (counts_wire_decode(re, re_len, &hdr2, grid2) != 0 || hdr2.raw_len != hdr.raw_len ||
+                if (counts_wire_decode_sums(re, re_len, &hdr2, grid2, grid2 + COUNTSWIRE_PIXELS) != 0 || hdr2.raw_len != hdr.raw_len ||
                     hdr2.raw_crc32 != hdr.raw_crc32 || hdr2.points != hdr.points || hdr2.max_cell != hdr.max_cell ||
-                    memcmp(grid, grid2, COUNTSWIRE_PIXELS * sizeof *grid) != 0)
+                    hdr2.flags != hdr.flags || hdr2.base != hdr.base || hdr2.decimals != hdr.decimals ||
+                    memcmp(grid, grid2, COUNTSWIRE_PIXELS * 2u * sizeof *grid) != 0)
                     fuzz_abort();
                 free(grid2);
             }
@@ -91,7 +93,7 @@ size_t LLVMFuzzerCustomMutator(uint8_t *Data, size_t Size, size_t MaxSize, unsig
         memcmp(Data, COUNTSWIRE_MAGIC, 8u) == 0 && Data[11] == COUNTSWIRE_CODEC_ZLIB) {
         uint32_t raw_len = load_le32_f(Data + 56u);
         uint32_t body_len = load_le32_f(Data + 64u);
-        if (raw_len >= COUNTSWIRE_MIN_RAW && raw_len <= COUNTSWIRE_MAX_RAW &&
+        if (raw_len >= COUNTSWIRE_MIN_RAW && raw_len <= COUNTSWIRE_MAX_RAW * 2u &&
             (size_t)body_len == Size - COUNTSWIRE_HEADER_SIZE) {
             size_t rcap = raw_len + 64u;
             uint8_t *raw = malloc(rcap);

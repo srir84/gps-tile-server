@@ -10,7 +10,7 @@
 #include "countswire.h"
 #include "server.h"
 
-static char g_poly_text[SERVER_POLY_BUF]; /* where server_route() puts a decoded ?poly= */
+static char g_poly_text[SERVER_TEXTS]; /* where server_route() puts a decoded ?poly= and ?where= */
 
 static void put_le32_t(unsigned char *p, uint32_t v)
 {
@@ -165,7 +165,7 @@ static void countswire_decode_rejects_all_invalid_wire_cases(void)
     free(w);
 
     /* 3. Unknown flag bits, untimed non-zero t0/t1, timed t0 > t1 */
-    w = make_custom_wire(0u, 0u, 0u, 0u, 2u, 0, 0, 0u, 0u, empty_tok, 3u, empty_tok, 3u, &wlen);
+    w = make_custom_wire(0u, 0u, 0u, 0u, 4u, 0, 0, 0u, 0u, empty_tok, 3u, empty_tok, 3u, &wlen);
     CHECK(w != NULL && counts_wire_decode(w, wlen, &hdr, NULL) == -1);
     free(w);
     w = make_custom_wire(0u, 0u, 0u, 0u, 0u, 1, 0, 0u, 0u, empty_tok, 3u, empty_tok, 3u, &wlen);
@@ -255,6 +255,196 @@ static void countswire_decode_rejects_all_invalid_wire_cases(void)
     free(w);
 }
 
+/* Pixels with sums: every fourth has points, or all; many points and large sums among them. */
+static void sums_come_back(void)
+{
+    enum { LAST = COUNTSWIRE_PIXELS };
+    uint64_t *counts = calloc(LAST, 8u), *sums = calloc(LAST, 8u), *counts2 = calloc(LAST, 8u), *sums2 = calloc(LAST, 8u);
+    CHECK(counts != NULL && sums != NULL && counts2 != NULL && sums2 != NULL);
+    for (unsigned round = 0u; round < 40u; round++) {
+        const unsigned sparse = round % 4u; /* 0: every pixel has points, 3: none */
+        uint64_t points = 0u;
+        for (size_t i = 0u; i < LAST; i++) {
+            const uint64_t r = check_rand(), n = 1u + (r >> 8 & ((UINT64_C(1) << (r % 24u)) - 1u));
+            counts[i] = sparse == 3u || (sparse != 0u && (r >> 40) % (sparse == 1u ? 4u : 5000u) != 0u) ? 0u : n;
+            const uint64_t most = n * COUNTSWIRE_MAX_VALUE;
+            sums[i] = (r >> 60) == 0u ? most : (r >> 60) == 1u ? 0u : check_rand() % (most >> (r >> 32 & 31u)); /* also where there are no points: nobody may read it */
+            points += counts[i];
+        }
+        const struct countswire_sums with = {sums, round % 8u == 0u ? COUNTSWIRE_MAX_BASE : round % 8u == 1u ? -COUNTSWIRE_MAX_BASE : (int64_t)(check_rand() >> (1u + round % 3u * 31u)) - (INT64_C(1) << (62u - round % 3u * 31u)),
+                                             (uint32_t)(check_rand() % 10u)};
+        const int timed = (int)(round / 4u % 2u);
+        unsigned char *file = NULL;
+        size_t size = 0u;
+        struct countswire_header h;
+        CHECK(counts_wire_encode_sums(counts, &with, 7u, 100u, 27u, timed, timed ? -5 : 0, timed ? 99 : 0, &file, &size) == 0);
+        CHECK(counts_wire_decode_sums(file, size, &h, counts2, sums2) == 0);
+        CHECK(h.flags == (COUNTSWIRE_FLAG_SUMS | (timed ? COUNTSWIRE_FLAG_TIME : 0u)) && h.points == points && h.base == with.base && h.decimals == with.decimals);
+        for (size_t i = 0u; i < LAST; i++)
+            CHECK(counts2[i] == counts[i] && sums2[i] == (counts[i] != 0u ? sums[i] : 0u));
+        CHECK(counts_wire_decode(file, size, &h, counts2) == 0 && counts_wire_decode_sums(file, size, NULL, NULL, NULL) == 0);
+        CHECK(counts_wire_decode_sums(file, size - 1u, &h, counts2, sums2) == -1);
+        free(file);
+        /* The same counts without sums: they are said to be zero. */
+        CHECK(counts_wire_encode(counts, 7u, 100u, 27u, 0, 0, 0, &file, &size) == 0);
+        CHECK(counts_wire_decode_sums(file, size, &h, counts2, sums2) == 0 && h.flags == 0u && h.base == 0 && h.decimals == 0u);
+        for (size_t i = 0u; i < LAST; i++)
+            CHECK(counts2[i] == counts[i] && sums2[i] == 0u);
+        free(file);
+    }
+    /* The largest numbers: counts of 47 bits and sums of 64. That takes more bytes than counts alone may have. */
+    uint64_t points = 0u;
+    for (size_t i = 0u; i < LAST; i++) {
+        counts[i] = (UINT64_C(1) << 46) + (check_rand() >> 18);
+        sums[i] = check_rand() | UINT64_C(1) << 63;
+        points += counts[i];
+    }
+    unsigned char *file = NULL;
+    size_t size = 0u;
+    struct countswire_header h;
+    const struct countswire_sums with = {sums, -1, 9u};
+    CHECK(counts_wire_encode_sums(counts, &with, 0u, 0u, 0u, 0, 0, 0, &file, &size) == 0);
+    CHECK(counts_wire_decode_sums(file, size, &h, counts2, sums2) == 0 && h.points == points && h.raw_len == LAST * 17u && h.raw_len > COUNTSWIRE_MAX_RAW);
+    CHECK(memcmp(counts, counts2, LAST * 8u) == 0 && memcmp(sums, sums2, LAST * 8u) == 0);
+    free(file);
+    /* No file says what can't be: more than its points can add up to. */
+    counts[5] = 3u;
+    sums[5] = UINT64_C(3) * COUNTSWIRE_MAX_VALUE + 1u;
+    CHECK(counts_wire_encode_sums(counts, &with, 0u, 0u, 0u, 0, 0, 0, &file, &size) == -1);
+    sums[5]--;
+    CHECK(counts_wire_encode_sums(counts, &with, 0u, 0u, 0u, 0, 0, 0, &file, &size) == 0 && counts_wire_decode_sums(file, size, &h, counts2, sums2) == 0 && sums2[5] == sums[5]);
+    free(file);
+    free(counts);
+    free(sums);
+    free(counts2);
+    free(sums2);
+}
+
+/* A small file with sums, with a base and decimals. */
+static int says_of_sums(const unsigned char *raw, uint32_t size, uint8_t flags, uint8_t decimals, uint64_t base, uint64_t points, uint64_t most)
+{
+    size_t n = 0u;
+    unsigned char *w = make_custom_wire(0u, 0u, 0u, 0u, flags, 0, 0, points, most, raw, size, raw, size, &n);
+    if (w == NULL)
+        return -9;
+    w[14] = decimals;
+    put_le32_t(w + 68u, (uint32_t)base);
+    put_le32_t(w + 72u, (uint32_t)(base >> 32));
+    repair_hdr_crc_t(w);
+    const int rc = counts_wire_decode_sums(w, n, NULL, NULL, NULL);
+    free(w);
+    return rc;
+}
+
+static void wrong_sums_are_refused(void)
+{
+    /* Pixel 0 has one point, pixel 1 two, all others none: 02 04, then 65,534 zeros as 131,069 = fd ff 07. */
+    static const unsigned char none[] = {0x02, 0x04, 0xfd, 0xff, 0x07}, one[] = {0x02, 0x04, 0xfd, 0xff, 0x07, 0x05},
+        right[] = {0x02, 0x04, 0xfd, 0xff, 0x07, 0x05, 0x00}, three[] = {0x02, 0x04, 0xfd, 0xff, 0x07, 0x05, 0x00, 0x00},
+        overlong[] = {0x02, 0x04, 0xfd, 0xff, 0x07, 0x85, 0x00, 0x00}, most[] = {0x02, 0x04, 0xfd, 0xff, 0x07, 0xfe, 0xff, 0xff, 0xff, 0x0f, 0xfc, 0xff, 0xff, 0xff, 0x1f},
+        more1[] = {0x02, 0x04, 0xfd, 0xff, 0x07, 0xff, 0xff, 0xff, 0xff, 0x0f, 0x00}, more2[] = {0x02, 0x04, 0xfd, 0xff, 0x07, 0x00, 0xfd, 0xff, 0xff, 0xff, 0x1f},
+        endless[] = {0x02, 0x04, 0xfd, 0xff, 0x07, 0x00, 0x80}, empty[] = {0x81, 0x80, 0x08}, empty1[] = {0x81, 0x80, 0x08, 0x00};
+    CHECK(says_of_sums(right, sizeof right, 2u, 0u, 0u, 3u, 2u) == 0);
+    CHECK(says_of_sums(right, sizeof right, 2u, 9u, (uint64_t)-COUNTSWIRE_MAX_BASE, 3u, 2u) == 0);
+    CHECK(says_of_sums(most, sizeof most, 2u, 0u, (uint64_t)COUNTSWIRE_MAX_BASE, 3u, 2u) == 0);
+    CHECK(says_of_sums(empty, sizeof empty, 2u, 1u, 5u, 0u, 0u) == 0);
+    /* a sum too few or too many, or written in too many bytes; more than so many points can have */
+    CHECK(says_of_sums(none, sizeof none, 2u, 0u, 0u, 3u, 2u) == -1 && says_of_sums(one, sizeof one, 2u, 0u, 0u, 3u, 2u) == -1);
+    CHECK(says_of_sums(three, sizeof three, 2u, 0u, 0u, 3u, 2u) == -1 && says_of_sums(empty1, sizeof empty1, 2u, 0u, 0u, 0u, 0u) == -1);
+    CHECK(says_of_sums(overlong, sizeof overlong, 2u, 0u, 0u, 3u, 2u) == -1 && says_of_sums(endless, sizeof endless, 2u, 0u, 0u, 3u, 2u) == -1);
+    CHECK(says_of_sums(more1, sizeof more1, 2u, 0u, 0u, 3u, 2u) == -1 && says_of_sums(more2, sizeof more2, 2u, 0u, 0u, 3u, 2u) == -1);
+    /* what stands in the header: the points, the largest pixel, decimals, base; and all of it without the flag */
+    CHECK(says_of_sums(right, sizeof right, 2u, 0u, 0u, 4u, 2u) == -1 && says_of_sums(right, sizeof right, 2u, 0u, 0u, 3u, 1u) == -1);
+    CHECK(says_of_sums(right, sizeof right, 2u, 10u, 0u, 3u, 2u) == -1 && says_of_sums(right, sizeof right, 2u, 0u, (uint64_t)COUNTSWIRE_MAX_BASE + 1u, 3u, 2u) == -1 &&
+          says_of_sums(right, sizeof right, 2u, 0u, (uint64_t)-COUNTSWIRE_MAX_BASE - 1u, 3u, 2u) == -1);
+    CHECK(says_of_sums(right, sizeof right, 0u, 0u, 0u, 3u, 2u) == -1 && says_of_sums(none, sizeof none, 0u, 0u, 0u, 3u, 2u) == 0);
+    CHECK(says_of_sums(none, sizeof none, 0u, 1u, 0u, 3u, 2u) == -1 && says_of_sums(none, sizeof none, 0u, 0u, 1u, 3u, 2u) == -1 && says_of_sums(none, sizeof none, 0u, 0u, UINT64_C(1) << 40, 3u, 2u) == -1);
+    /* the reserved byte stays zero, with sums and without */
+    for (uint8_t flags = 0u; flags <= 2u; flags = (uint8_t)(flags + 2u)) {
+        const unsigned char *const raw = flags != 0u ? right : none;
+        const uint32_t size = flags != 0u ? sizeof right : sizeof none;
+        size_t n = 0u;
+        unsigned char *w = make_custom_wire(0u, 0u, 0u, 0u, flags, 0, 0, 3u, 2u, raw, size, raw, size, &n);
+        CHECK(w != NULL && counts_wire_decode_sums(w, n, NULL, NULL, NULL) == 0);
+        w[15] = 1u;
+        repair_hdr_crc_t(w);
+        CHECK(counts_wire_decode_sums(w, n, NULL, NULL, NULL) == -1);
+        free(w);
+    }
+    /* So many points could have sums of more than 64 bits. None is written, and none is read: 2^32 + 5 points in pixel 0, then 65,535 zeros, then the sum. */
+    unsigned char wide_sum[] = {0x8a, 0x80, 0x80, 0x80, 0x20, 0xff, 0xff, 0x07, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01};
+    const uint64_t many = (UINT64_C(1) << 32) + 5u;
+    CHECK(says_of_sums(wide_sum, sizeof wide_sum, 2u, 0u, 0u, many, many) == 0);
+    memset(wide_sum + 8, 0x80, 9u);
+    wide_sum[17] = 0x02;
+    CHECK(says_of_sums(wide_sum, sizeof wide_sum, 2u, 0u, 0u, many, many) == -1);
+    /* Only a file with sums may have twice as many bytes: all pixels 1 point, their sums written in ten bytes each would be one, but no sum is so large. */
+    for (uint8_t flags = 0u; flags <= 2u; flags = (uint8_t)(flags + 2u)) {
+        const uint32_t bytes = COUNTSWIRE_MAX_RAW + 1u;
+        unsigned char *raw = malloc(bytes), *z = malloc(compressBound(bytes));
+        CHECK(raw != NULL && z != NULL);
+        memset(raw, 0x02, bytes); /* 65,536 pixels with a point, then sums of 2: far too many of them */
+        uLongf size = compressBound(bytes);
+        CHECK(compress2(z, &size, raw, bytes, 1) == Z_OK);
+        size_t n = 0u;
+        unsigned char *w = make_custom_wire(1u, 0u, 0u, 0u, flags, 0, 0, COUNTSWIRE_PIXELS, 1u, raw, bytes, z, (uint32_t)size, &n);
+        CHECK(w != NULL && counts_wire_decode_sums(w, n, NULL, NULL, NULL) == -1);
+        free(w);
+        size = compressBound(bytes);
+        CHECK(compress2(z, &size, raw, COUNTSWIRE_PIXELS * 2u, 1) == Z_OK);
+        w = make_custom_wire(1u, 0u, 0u, 0u, flags, 0, 0, COUNTSWIRE_PIXELS, 1u, raw, COUNTSWIRE_PIXELS * 2u, z, (uint32_t)size, &n);
+        CHECK(w != NULL && counts_wire_decode_sums(w, n, NULL, NULL, NULL) == (flags == 2u ? 0 : -1));
+        free(w);
+        free(raw);
+        free(z);
+    }
+}
+
+/* A right tile whose body was made longer by empty blocks, five bytes each: up to 1 MiB, or 2 MiB with sums. */
+static void bodies_have_a_limit(void)
+{
+    static const unsigned char empty_block[5] = {0x00u, 0x00u, 0x00u, 0xffu, 0xffu};
+    for (uint8_t flags = 0u; flags <= COUNTSWIRE_FLAG_SUMS; flags = (uint8_t)(flags + COUNTSWIRE_FLAG_SUMS)) {
+        const uint32_t most = COUNTSWIRE_MAX_BODY * (flags != 0u ? 2u : 1u);
+        for (uint32_t body = most - 1u; body <= most + 1u; body++) {
+            unsigned char raw[200];
+            uint32_t points = 64u, n = 0u; /* so many pixels with one point, then none, then a 1 for each sum */
+            do {
+                points++;
+                n = points * (flags != 0u ? 2u : 1u) + 3u;
+            } while ((body - 11u - n) % 5u != 0u);
+            const uint32_t gap = 2u * (COUNTSWIRE_PIXELS - points) + 1u;
+            memset(raw, 0x02, sizeof raw);
+            raw[points] = (unsigned char)(gap | 0x80u);
+            raw[points + 1u] = (unsigned char)(gap >> 7 | 0x80u);
+            raw[points + 2u] = (unsigned char)(gap >> 14);
+            if (flags != 0u)
+                memset(raw + points + 3u, 0x01, points);
+            unsigned char *const z = malloc(body);
+            CHECK(z != NULL && gap >> 14 != 0u && gap >> 21 == 0u);
+            const uint32_t adler = (uint32_t)adler32(1u, raw, (uInt)n);
+            uint32_t at = 2u;
+            z[0] = 0x78u;
+            z[1] = 0x01u;
+            for (; at + 9u + n < body; at += 5u)
+                memcpy(z + at, empty_block, 5u);
+            const unsigned char last[5] = {0x01u, (unsigned char)n, 0x00u, (unsigned char)~n, 0xffu};
+            memcpy(z + at, last, 5u);
+            memcpy(z + at + 5u, raw, n);
+            for (uint32_t k = 0u; k < 4u; k++)
+                z[at + 5u + n + k] = (unsigned char)(adler >> (24u - 8u * k));
+            CHECK_EQ_U64(body, at + 9u + n);
+            size_t size = 0u;
+            unsigned char *const w = make_custom_wire(1u, 0u, 0u, 0u, flags, 0, 0, points, 1u, raw, n, z, body, &size);
+            free(z);
+            struct countswire_header h;
+            CHECK(w != NULL && counts_wire_decode_sums(w, size, &h, NULL, NULL) == (body <= most ? 0 : -1));
+            CHECK(body > most || (h.points == points && h.body_len == body));
+            free(w);
+        }
+    }
+}
+
 static void counts_tilejson_routing_etag_and_frame_origin(void)
 {
     struct dataset ds[1];
@@ -286,12 +476,21 @@ static void counts_tilejson_routing_etag_and_frame_origin(void)
     char et_old[SERVER_ETAG_SIZE], et_png[SERVER_ETAG_SIZE], et_cnt[SERVER_ETAG_SIZE];
     uint64_t h1a = 0u, h2a = 0u, h1b = 0u, h2b = 0u, h1c = 0u, h2c = 0u;
     server_tile_etag_ex("demo", 0x1111u, 0x2222u, 0x3333u, 0x4444u, 4u, 7u, 9u, 1, 100, 200, 0, 0u, et_old, &h1a, &h2a);
-    server_tile_etag_fmt("demo", 0x1111u, 0x2222u, 0x3333u, 0x4444u, 0u, 4u, 7u, 9u, 1, 100, 200, 0, 0u, et_png, &h1b,
-                         &h2b);
-    server_tile_etag_fmt("demo", 0x1111u, 0x2222u, 0x3333u, 0x4444u, 1u, 4u, 7u, 9u, 1, 100, 200, 0, 0u, et_cnt, &h1c,
-                         &h2c);
+    server_tile_etag_fmt("demo", 0x1111u, 0x2222u, 0x3333u, 0x4444u, 0u, 4u, 7u, 9u, 1, 100, 200, 0, 0u, NULL, NULL,
+                         et_png, &h1b, &h2b);
+    server_tile_etag_fmt("demo", 0x1111u, 0x2222u, 0x3333u, 0x4444u, 1u, 4u, 7u, 9u, 1, 100, 200, 0, 0u, NULL, "",
+                         et_cnt, &h1c, &h2c);
     CHECK(strcmp(et_old, et_png) == 0 && h1a == h1b && h2a == h2b);
     CHECK(strcmp(et_png, et_cnt) != 0 && (h1b != h1c || h2b != h2c));
+
+    /* Tiles of other conditions or another column are other tiles, and a column's name isn't a condition */
+    static const char *const asked[][2] = {{NULL, NULL}, {"", NULL}, {"a", NULL}, {"b", NULL}, {NULL, "a"}, {"a", "a"}, {"a", "b"}, {"aa", NULL}};
+    char tags[sizeof asked / sizeof *asked][SERVER_ETAG_SIZE];
+    for (size_t i = 0u; i < sizeof asked / sizeof *asked; i++) {
+        server_tile_etag_fmt("demo", 0x1111u, 0x2222u, 0x3333u, 0x4444u, 1u, 4u, 7u, 9u, 1, 100, 200, 0, 0u, asked[i][0], asked[i][1], tags[i], NULL, NULL);
+        for (size_t k = 0u; k < i; k++)
+            CHECK(strcmp(tags[i], tags[k]) != 0);
+    }
 
     /* --allow-frame-origin strict CSP3 host-source validation (no bracketed IPv6, no leading-zero ports) */
     CHECK(server_valid_frame_origin("http://127.0.0.1:8888") == 1);
@@ -331,22 +530,29 @@ static void counts_tilejson_routing_etag_and_frame_origin(void)
     /* Mid-render ctime downgrade preserves .counts Content-Type on 200 and downgrades Cache-Control on 200 & 304 */
     {
         char out[1024];
-        size_t n200 = server_tile_downgrade_headers_ct(200, "application/vnd.gpstiles.counts",
-                                                       "Thu, 01 Jan 1970 00:00:00 GMT", "Connection: keep-alive\r\n",
-                                                       42u, 128u, "\"abc-def\"", out, sizeof out);
-        CHECK(n200 > 0u);
+        const int n = snprintf(out, sizeof out,
+                               "HTTP/1.1 200 OK\r\nDate: Thu, 01 Jan 1970 00:00:00 GMT\r\nContent-Type: application/vnd.gpstiles.counts\r\nContent-Length: 128\r\n"
+                               "X-Points: 42\r\nETag: \"abc-def\"\r\nCache-Control: private, max-age=31536000, immutable\r\n\r\n");
+        CHECK(n > 0 && n < (int)sizeof out);
+        const size_t n200 = server_head_downgrade(out, (size_t)n);
+        CHECK(n200 > 0u && n200 < (size_t)n);
+        out[n200] = '\0';
         CHECK(strstr(out, "Content-Type: application/vnd.gpstiles.counts\r\n") != NULL);
         CHECK(strstr(out, "Cache-Control: private, no-cache\r\n") != NULL);
         CHECK(strstr(out, "X-Points: 42\r\n") != NULL);
         CHECK(strstr(out, "Content-Length: 128\r\n") != NULL);
+        CHECK(strstr(out, "immutable") == NULL);
 
-        size_t n304 = server_tile_downgrade_headers_ct(304, "application/vnd.gpstiles.counts",
-                                                       "Thu, 01 Jan 1970 00:00:00 GMT", "Connection: keep-alive\r\n",
-                                                       42u, 128u, "\"abc-def\"", out, sizeof out);
-        CHECK(n304 > 0u);
+        const int m = snprintf(out, sizeof out,
+                               "HTTP/1.1 304 Not Modified\r\nDate: Thu, 01 Jan 1970 00:00:00 GMT\r\nETag: \"abc-def\"\r\nCache-Control: public, max-age=31536000, immutable\r\n\r\n");
+        CHECK(m > 0 && m < (int)sizeof out);
+        const size_t n304 = server_head_downgrade(out, (size_t)m);
+        CHECK(n304 > 0u && n304 < (size_t)m);
+        out[n304] = '\0';
         CHECK(strstr(out, "HTTP/1.1 304 Not Modified\r\n") != NULL);
         CHECK(strstr(out, "Cache-Control: private, no-cache\r\n") != NULL);
         CHECK(strstr(out, "ETag: \"abc-def\"\r\n") != NULL);
+        CHECK(strstr(out, "immutable") == NULL);
     }
 }
 
@@ -357,8 +563,11 @@ const struct check_case countswire_cases[] = {
     {"countswire_decode_rejects_all_invalid_wire_cases",
      "counts_wire_decode accepting points/max mismatches, bad geometry/flags/time, LEB128/zrun/cell overflows, raw/body caps, or non-canonical tokens inside zlib (step 33)",
      countswire_decode_rejects_all_invalid_wire_cases},
+    {"sums_come_back", "the sums of values in .counts put behind the wrong pixels, cut off, given for pixels without points, or lost in the largest file (step 50)", sums_come_back},
+    {"wrong_sums_are_refused", "a .counts file believed that has a sum too few or too many, one that so many points can't have, or fields of sums without the flag (step 50)", wrong_sums_are_refused},
+    {"bodies_have_a_limit", "a .counts file with a body of more than 1 MiB (with sums 2 MiB) read, or one of just that size refused (step 50)", bodies_have_a_limit},
     {"counts_tilejson_routing_etag_and_frame_origin",
-     "server_route accepting max/diff on .counts or query params on tilejson.json, PNG vs counts ETag colliding, Host port >65535 passing, ctime downgrade losing .counts MIME, or --allow-frame-origin accepting CSP injection (step 33)",
+     "server_route accepting max/diff on .counts or query params on tilejson.json, ETags of PNG and counts or of different conditions colliding, Host port >65535 passing, ctime downgrade losing .counts MIME, or --allow-frame-origin accepting CSP injection (step 33)",
      counts_tilejson_routing_etag_and_frame_origin},
 };
 const size_t countswire_cases_count = sizeof countswire_cases / sizeof countswire_cases[0];

@@ -2,8 +2,8 @@
 // conformance.mjs: Node conformance suite for Step 36 browser-local WASM reader.
 // Runs the exact wasm/dist/gpstiles.{js,wasm} artifact against:
 //  1) All reader golden vectors in tests/golden/format/ (gpt, gpt2, GPSCNT1 counts, .gpsm)
-//  2) 2,000 seeded live queries plus polygons vs native `gpstiles serve` (tiles PNG/diff, .counts tokens,
-//     /count, /histogram, /hotspots, /export.csv, /tilejson.json, /api/datasets), and points in zones (/zonal, step 48)
+//  2) 2,400 seeded requests plus polygons vs native `gpstiles serve` (tiles PNG/diff, .counts tokens, /count, /histogram,
+//     /hotspots, /export.csv, /values, /tilejson.json, /api/datasets), and points in zones (/zonal, step 48)
 //  3) 100-flip fail-closed corruption parity vs native `gpstiles verify` + sticky latches
 //  4) Simulated NotReadableError (-EIO) fail-closed mutation latch.
 "use strict";
@@ -139,18 +139,18 @@ function unpackCountsTokens(buf) {
   const maxCell = buf.readBigUInt64LE(48);
   const rawLen = buf.readUInt32LE(56);
   const rawCrc = buf.readUInt32LE(60);
-  const bodyLen = buf.readUInt32LE(64);
+  const bodyLen = buf.readUInt32LE(64), decimals = buf[14], base = buf.readBigInt64LE(68); // of a column's sums, step 50
   assert.equal(buf.length, 80 + bodyLen);
   const body = buf.subarray(80);
   const tokens = codec === 1 ? zlib.inflateSync(body) : Buffer.from(body);
   assert.equal(tokens.length, rawLen);
   assert.equal(zlib.crc32(tokens) >>> 0, rawCrc);
-  return { codec, z, flags, x, y, t0, t1, points, maxCell, rawLen, rawCrc, bodyLen, tokens };
+  return { codec, z, flags, x, y, t0, t1, points, maxCell, rawLen, rawCrc, decimals, base, tokens }; // not bodyLen: another zlib makes another one
 }
 
-function httpGet(port, reqPath) {
+function httpGet(port, reqPath, method = "GET", headers = {}) {
   return new Promise((resolve, reject) => {
-    const req = http.request({ host: "127.0.0.1", port, path: reqPath, method: "GET" }, (res) => {
+    const req = http.request({ host: "127.0.0.1", port, path: reqPath, method, headers }, (res) => {
       const chunks = [];
       res.on("data", (c) => chunks.push(c));
       res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
@@ -254,18 +254,25 @@ async function main() {
       mod._gpsw_free(p);
     }
   }
+  // The bytes that the last call has made
   function takeOut() {
-    const ptr = mod._gpsw_out_ptr() >>> 0;
-    const len = mod._gpsw_out_len() >>> 0;
-    const u0 = mod._gpsw_out_u64(0);
-    const u1 = mod._gpsw_out_u64(1);
-    const u2 = mod._gpsw_out_u64(2);
-    const copy = Buffer.from(mod.HEAPU8.subarray(ptr, ptr + len));
+    const ptr = mod._gpsw_out_ptr() >>> 0, copy = Buffer.from(mod.HEAPU8.subarray(ptr, ptr + (mod._gpsw_out_len() >>> 0)));
     mod._gpsw_out_clear();
-    return { buf: copy, u0, u1, u2 };
+    return copy;
   }
   function lastErr() {
     return mod.UTF8ToString(mod._gpsw_last_error() >>> 0);
+  }
+  // One whole request to one dataset, asked as wasm/worker.js does it
+  function askWasm(ds, target, { method = "GET", tags = "", scheme = "http", host = "localhost" } = {}) {
+    const texts = [method, target, tags, scheme, host], headers = {};
+    const call = (...p) => (p.length < texts.length ? withCString(texts[p.length], (next) => call(...p, next)) : mod._gpsw_ask(ds, ...p));
+    const status = call(), why = lastErr();
+    for (const line of mod.UTF8ToString(mod._gpsw_head()).split("\r\n")) {
+      const at = line.indexOf(": ");
+      if (at > 0) headers[line.slice(0, at).toLowerCase()] = line.slice(at + 2);
+    }
+    return { status, why, headers, body: takeOut() };
   }
 
   // ---- 1. All golden vectors of the formats that the reader reads ----
@@ -284,9 +291,9 @@ async function main() {
       try {
         const vrc = mod._gpsw_verify_handle(handle, BigInt(size));
         if (c.expect === "ok") {
-          if ((c.sections || []).every((name) => ["TORD", "SECS"].includes(name))) {
+          if ((c.sections || []).every((name) => ["TORD", "SECS", "VALS"].includes(name))) {
             assert.equal(vrc, 0, `golden ${c.name} failed verify: ${lastErr()}`);
-            const info = JSON.parse(takeOut().buf.toString("utf8"));
+            const info = JSON.parse(takeOut().toString("utf8"));
             assert.equal(info.points, c.count, `golden ${c.name} count`);
           } else { // a newer program's: it can be read, but not all of it can be checked
             assert.notEqual(vrc, 0, `golden ${c.name}: verify says nothing about a part that it can't check`);
@@ -295,14 +302,16 @@ async function main() {
           const ds = withCString("g", (idp) => mod._gpsw_open(handle, BigInt(size), idp, 0));
           assert.ok(ds !== 0, `golden ${c.name} open failed: ${lastErr()}`);
           assert.equal(mod._gpsw_info_json(ds), 0);
-          const dsInfo = JSON.parse(takeOut().buf.toString("utf8"));
+          const dsInfo = JSON.parse(takeOut().toString("utf8"));
           assert.equal(dsInfo.points, c.count);
           mod._gpsw_close(ds);
         } else {
           assert.notEqual(vrc, 0, `negative golden ${c.name} was accepted by WASM verify!`);
-          // Open-time rejections (header/magic/version/dir/pidx/wm-meta) must also be rejected by gpsw_open!
-          const openErr = c.error_match || "";
-          if (/magic|version|flag|reserved|later bucket|the one for buckets|outside the epoch slot|grid_anchor|header CRC|directory CRC|pyramid index|alignment padding|wm_bits|max_pixel|gap or overlap/i.test(openErr)) {
+          // Some of these must not even be opened (as in tests/unit/test_format_golden.c); the rest is found when its bytes are used, or by verify alone.
+          const openErr = c.error_match || "", atOnce = c.name.startsWith("gpt2_values_")
+            ? /head of the list|wrong name|can't be what|too long, or empty|don't fill their room|behind the last name|out of order$|isn't UTF-8|control character|more than 64 bits|sum of all points|chunk 0 CRC-32|no room for the pages|without times/.test(openErr) && !openErr.startsWith("points 0")
+            : /magic|version|flag|reserved|later bucket|the one for buckets|outside the epoch slot|grid_anchor|header CRC|directory CRC|pyramid index|alignment padding|wm_bits|max_pixel|gap or overlap/i.test(openErr);
+          if (atOnce) {
             const badDs = withCString("bad", (idp) => mod._gpsw_open(handle, BigInt(size), idp, 0));
             assert.equal(badDs, 0, `negative golden ${c.name} (${openErr}) unexpectedly opened!`);
           }
@@ -316,7 +325,7 @@ async function main() {
       const rc = withBytes(raw, (p, n) => mod._gpsw_verify_counts_wire(p, n, 0));
       if (c.expect === "ok") {
         assert.equal(rc, 0, `golden counts ${c.name} failed: ${lastErr()}`);
-        const hdr = JSON.parse(takeOut().buf.toString("utf8"));
+        const hdr = JSON.parse(takeOut().toString("utf8"));
         assert.equal(hdr.z, c.z);
         assert.equal(hdr.x, c.x);
         assert.equal(hdr.y, c.y);
@@ -328,7 +337,7 @@ async function main() {
         if (c.nz_sample) {
           const crc = withBytes(raw, (p, n) => mod._gpsw_verify_counts_wire(p, n, 1));
           assert.equal(crc, 0);
-          const cellsBuf = takeOut().buf;
+          const cellsBuf = takeOut();
           assert.equal(cellsBuf.length, 65536 * 8);
           const dv = new DataView(cellsBuf.buffer, cellsBuf.byteOffset, cellsBuf.byteLength);
           const mortonToRowMajor = (m) => {
@@ -356,7 +365,7 @@ async function main() {
       const rc = withBytes(raw, (p, n) => mod._gpsw_manifest_filenames(p, n));
       if (c.expect === "ok") {
         assert.equal(rc, 0, `golden manifest ${c.name} failed: ${lastErr()}`);
-        const names = JSON.parse(takeOut().buf.toString("utf8"));
+        const names = JSON.parse(takeOut().toString("utf8"));
         assert.ok(Array.isArray(names) && names.length === c.seg_count + (c.rollup_covers ? 1 : 0), `golden manifest ${c.name} files`);
       } else {
         assert.notEqual(rc, 0, `negative golden manifest ${c.name} accepted by WASM!`);
@@ -369,7 +378,7 @@ async function main() {
       if (/^sidecar_n(0[1-8]|1[01]|4[89]|50|8[6-8]|10[0-3])_/.test(c.name)) assert.notEqual(rc, 0, `golden sidecar ${c.name} accepted by WASM!`);
       else {
         assert.equal(rc, 0, `golden sidecar ${c.name} failed: ${lastErr()}`);
-        assert.equal(JSON.parse(takeOut().buf.toString("utf8")).bytes, raw.length + (c.name === "sidecar_n09_cut_off" ? 1 : 0));
+        assert.equal(JSON.parse(takeOut().toString("utf8")).bytes, raw.length + (c.name === "sidecar_n09_cut_off" ? 1 : 0));
       }
     } else if (c.kind === "zone_table") {
       // As tests/unit/test_format_golden.c does it with the native program. The reader never counts again, so it can't see what only that finds.
@@ -377,7 +386,7 @@ async function main() {
       const data = openFsHandle(path.join(gdir, c.parent)), table = openFsHandle(fpath), what = c.name.split("_")[1];
       const ds = withCString("d", (p) => mod._gpsw_open(data.handle, BigInt(data.size), p, 0));
       assert.ok(ds, c.parent);
-      const step = JSON.parse((mod._gpsw_info_json(ds), takeOut()).buf).time?.step || 0;
+      const step = JSON.parse((mod._gpsw_info_json(ds), takeOut())).time?.step || 0;
       assert.equal(mod._gpsw_zone_files(ds), c.parent.endsWith(".gpt2") ? 1 : 0);
       // Which data a table belongs to is asked without reading its zones' names: opening it does that.
       assert.equal(mod._gpsw_zone_file(ds, table.handle, BigInt(table.size)), what === "open" && !/_zones_name(s_crc)?$/.test(c.name) ? -1 : 0, c.name);
@@ -385,20 +394,20 @@ async function main() {
         withBytes(Buffer.from(new BigUint64Array([BigInt(table.size)]).buffer), (s) => mod._gpsw_zone_open(ds, n, h, s))));
       assert.equal(opened, what === "open" ? 404 : 0, `${c.name}: ${lastErr()}`);
       if (opened === 0) {
-        const ask = (every, format) => withCString("s", (n) => mod._gpsw_zonal(ds, n, 0, 0, 0n, 0n, BigInt(every), format));
-        assert.equal(ask(step, 0), what === "use" ? 500 : 0, `${c.name}: ${lastErr()}`);
-        if (what === "of") assert.equal(zlib.crc32(takeOut().buf) >>> 0, c.answer_crc32, c.name); // the text that tools/format_ref.py gives
-        assert.equal(ask(0, 2), what === "shapes" ? 500 : 0, c.name);
+        const all = askWasm(ds, `/api/datasets/d/zonal?zones=s${step ? `&every=${step}` : ""}`);
+        assert.equal(all.status, what === "use" ? 500 : 200, `${c.name}: ${all.why}`);
+        if (what === "of") assert.equal(zlib.crc32(all.body) >>> 0, c.answer_crc32, c.name); // the text that tools/format_ref.py gives
+        assert.equal(askWasm(ds, "/api/datasets/d/zonal?zones=s&format=gpzone").status, what === "shapes" ? 500 : 200, c.name);
       }
       mod._gpsw_close(ds);
       closeFsHandle(data.handle);
       if (opened !== 0) closeFsHandle(table.handle);
     }
   }
-  assert.equal(goldenGpt, 108, "expected 108 gpt/gpt2 golden vectors");
+  assert.equal(goldenGpt, 183, "expected 183 gpt/gpt2 golden vectors");
   assert.equal(goldenSidecars, 113, "expected 113 sidecar golden vectors");
   assert.equal(goldenTables, 95, "expected 95 golden tables of zones");
-  assert.equal(goldenCounts, 17, "expected 17 counts golden vectors");
+  assert.equal(goldenCounts, 40, "expected 40 counts golden vectors");
   assert.equal(goldenManifest, 56, "expected 56 manifest golden vectors");
   console.log(`  ok  WASM verified all ${goldenGpt + goldenCounts + goldenManifest + goldenSidecars + goldenTables} reader golden vectors (${goldenGpt} gpt/gpt2 + ${goldenCounts} GPSCNT1 + ${goldenManifest} .gpsm + ${goldenSidecars} .gpri + ${goldenTables} .gpzt, ${goldenPtsSkipped} pts skipped)`);
 
@@ -445,6 +454,15 @@ async function main() {
     fs.writeFileSync(path.join(tmp, "dense_exact.bin"), bufTimed);
     execFileSync(BIN, ["import", "--raw", "24", "--strict", "-o", path.join(tmp, "dense_exact.pts"), path.join(tmp, "dense_exact.bin")]);
     execFileSync(BIN, ["build", "--time-step", String(tStep), "--seconds", "--by-time", "-o", fGpt2Exact, path.join(tmp, "dense_exact.pts")]);
+
+    // 30,000 ships with a speed and a kind, some without one (step 50)
+    const fGpt2Cargo = path.join(tmp, "cargo.gpt2"), kinds = ["Cargo", "Tanker", "a, b", "Tug; 50% off", "Fähre"];
+    fs.writeFileSync(path.join(tmp, "cargo.csv"), ["lon,lat,time,speed,kind", ...Array.from({ length: 30000 }, () => [
+      rng.float(-74.05, -73.90).toFixed(6), rng.float(40.68, 40.82).toFixed(6), tBase + rng.int(0, 100 * tStep - 1),
+      rng.int(0, 5) ? (rng.int(0, 450) / 10).toFixed(1) : "", `"${kinds[rng.int(0, kinds.length)] ?? ""}"`].join(","))].join("\n") + "\n");
+    execFileSync(BIN, ["import", "--lon-col", "lon", "--lat-col", "lat", "--time-col", "time", "--value", "speed=speed:1:0..60", "--category", "kind=kind",
+      "-o", path.join(tmp, "cargo.pts"), path.join(tmp, "cargo.csv")]);
+    execFileSync(BIN, ["build", "--time-step", String(tStep), "-o", fGpt2Cargo, path.join(tmp, "cargo.pts")]);
 
     // 8,000 untimed points for v1 .gpt & untimed v2 .gpt2
     const N_PLAIN = 8000;
@@ -504,6 +522,7 @@ async function main() {
       { id: "dense-timed", path: fGpt2Timed, timed: true, tMin: tBase, tStep, tBuckets: 100, bounds: [-74.05, 40.68, -73.90, 40.82] },
       { id: "dense-both", path: fGpt2Both, timed: true, tMin: tBase, tStep, tBuckets: 100, bounds: [-74.05, 40.68, -73.90, 40.82] },
       { id: "dense-exact", path: fGpt2Exact, timed: true, bounds: [-74.05, 40.68, -73.90, 40.82] },
+      { id: "cargo", path: fGpt2Cargo, timed: true, bounds: [-74.05, 40.68, -73.90, 40.82] },
       { id: "multi-seg", path: fManGpsm, timed: true, isManifest: true, manDir, files: 2, bounds: [-74.05, 40.68, -73.90, 40.82] },
       { id: "multi-rolled", path: fRolledGpsm, timed: true, isManifest: true, manDir: rolledDir, files: 3, bounds: [-74.05, 40.68, -73.90, 40.82] },
     ];
@@ -524,7 +543,7 @@ async function main() {
           const manBytes = fs.readFileSync(d.path);
           const fnRc = withBytes(manBytes, (p, n) => mod._gpsw_manifest_filenames(p, n));
           assert.equal(fnRc, 0, `manifest_filenames failed for ${d.id}: ${lastErr()}`);
-          const names = JSON.parse(takeOut().buf.toString("utf8"));
+          const names = JSON.parse(takeOut().toString("utf8"));
           assert.equal(names.length, d.files);
           const segSizes = [];
           for (const nm of names) {
@@ -556,7 +575,7 @@ async function main() {
           assert.ok(dsPtr !== 0, `WASM failed to open ${d.id}: ${lastErr()}`);
         }
         assert.equal(mod._gpsw_info_json(dsPtr), 0);
-        const info = JSON.parse(takeOut().buf.toString("utf8"));
+        const info = JSON.parse(takeOut().toString("utf8"));
         if (info.time) {
           d.tMin = info.time.min;
           d.tMax = info.time.max;
@@ -577,24 +596,29 @@ async function main() {
       const zlibExactMatch = denseNat.v === denseWasm.v;
       console.log(`  ok  WASM zlibVersion=${wasmZlib} (${zlibExactMatch ? "byte-exact zlib match with native" : "different zlib build from host: verifying byte-exact token streams + decoded RGBA pixels"})`);
 
-      // Compare /api/datasets & /tilejson.json for EVERY dataset
+      // Asks both sides the same; the status, the body and what the head says about it must be the same. Each has its own version (v) of the data, and
+      // makes other bytes of the same picture or tokens, if the zlib inside differs.
+      const about = ["content-type", "content-disposition", "x-points", "x-points-a", "x-points-b", "x-total-points", "x-rows"];
+      async function compare(d, target) {
+        const nat = await httpGet(srv.port, target), got = askWasm(d.dsPtr, target, { host: `127.0.0.1:${srv.port}` });
+        assert.deepEqual([nat.status, got.status], [200, 200], `${target}: native ${nat.body.toString("utf8", 0, 200)}, wasm ${got.why}`);
+        for (const name of about) assert.equal(got.headers[name], nat.headers[name], `${name} of ${target}`);
+        const { v } = natById.get(d.id), read = target.startsWith("/tiles/") ? (/\.counts/.test(target) ? unpackCountsTokens : decodePngRgba)
+          : (body) => [v, d.info.v].reduce((said, version) => (version ? said.replaceAll(version, "V") : said), body.toString("utf8"));
+        if (zlibExactMatch) {
+          assert.ok(got.body.equals(nat.body), `another body: ${target}`);
+          assert.equal(got.headers.etag, nat.headers.etag, target);
+        } else assert.deepEqual(read(got.body), read(nat.body), target);
+      }
+
+      // Compare /api/datasets, /api/datasets/ID & /tilejson.json for EVERY dataset
       for (const d of opened.values()) {
         const natMeta = structuredClone(natById.get(d.id));
         const wasmMeta = structuredClone(d.info);
         if (!zlibExactMatch) { delete natMeta.v; delete wasmMeta.v; }
         assert.deepEqual(wasmMeta, natMeta, `metadata mismatch for ${d.id}`);
 
-        const natTjResp = await httpGet(srv.port, `/api/datasets/${d.id}/tilejson.json`);
-        assert.equal(natTjResp.status, 200);
-        const rc = withCString("http", (sp) => withCString(`127.0.0.1:${srv.port}`, (hp) => mod._gpsw_tilejson(d.dsPtr, sp, hp)));
-        assert.equal(rc, 0, `tilejson failed for ${d.id}`);
-        const wasmTjRaw = takeOut().buf.toString("utf8");
-        if (zlibExactMatch) {
-          assert.equal(wasmTjRaw, natTjResp.body.toString("utf8"), `TileJSON byte mismatch for ${d.id}`);
-        } else {
-          const norm = (s) => s.replace(/\?v=[0-9a-f]{32}/g, "?v=V").replace(/"v":"[0-9a-f]{32}"/g, '"v":"V"');
-          assert.equal(norm(wasmTjRaw), norm(natTjResp.body.toString("utf8")), `TileJSON mismatch for ${d.id}`);
-        }
+        for (const target of [`/api/datasets/${d.id}/tilejson.json`, `/api/datasets/${d.id}`]) await compare(d, target);
       }
 
       // Helper: pick a tile covering dataset bounds at zoom z
@@ -641,22 +665,7 @@ async function main() {
         const useTime = d.timed && !oneIn(3);
         const [t0, t1] = useTime ? randWindow(d) : [0n, 0n];
         const q = useTime ? `?t0=${t0}&t1=${t1}` : "";
-        const nat = await httpGet(srv.port, `/tiles/${d.id}/${z}/${x}/${y}.counts${q}`);
-        assert.equal(nat.status, 200, `native .counts ${d.id} ${z}/${x}/${y}${q}`);
-        const rc = mod._gpsw_tile_counts(d.dsPtr, z, x, y, useTime ? 1 : 0, t0, t1);
-        assert.equal(rc, 0, `wasm .counts failed: ${lastErr()}`);
-        const w = takeOut();
-        assert.equal(w.u0.toString(), nat.headers["x-points"], `X-Points mismatch on .counts ${d.id} ${z}/${x}/${y}`);
-        if (zlibExactMatch) {
-          assert.ok(w.buf.equals(nat.body), `raw .counts byte mismatch on ${d.id} ${z}/${x}/${y}`);
-        } else {
-          const nu = unpackCountsTokens(nat.body);
-          const wu = unpackCountsTokens(w.buf);
-          assert.equal(wu.points, nu.points);
-          assert.equal(wu.maxCell, nu.maxCell);
-          assert.equal(wu.rawCrc, nu.rawCrc);
-          assert.ok(wu.tokens.equals(nu.tokens), `.counts token stream mismatch on ${d.id} ${z}/${x}/${y}`);
-        }
+        await compare(d, `/tiles/${d.id}/${z}/${x}/${y}.counts${q}`);
         checked.counts++;
         note("counts", d, useTime);
       }
@@ -678,27 +687,9 @@ async function main() {
         if (isDiff) qp.push(`t0b=${t0b}`, `t1b=${t1b}`);
         if (maxOv > 0n) qp.push(`max=${maxOv}`);
         const q = qp.length ? `?${qp.join("&")}` : "";
-        const nat = await httpGet(srv.port, `/tiles/${d.id}/${z}/${x}/${y}.png${q}`);
-        assert.equal(nat.status, 200, `native .png ${d.id} ${z}/${x}/${y}${q}`);
-        const rc = mod._gpsw_tile_png(d.dsPtr, z, x, y, useTime ? 1 : 0, t0, t1, isDiff ? 1 : 0, t0b, t1b, maxOv);
-        assert.equal(rc, 0, `wasm .png failed: ${lastErr()}`);
-        const w = takeOut();
-        assert.equal(w.u0.toString(), nat.headers["x-points"], `X-Points mismatch on .png ${d.id} ${z}/${x}/${y}`);
+        await compare(d, `/tiles/${d.id}/${z}/${x}/${y}.png${q}`);
         note("png", d, isDiff ? "two" : useTime);
-        if (isDiff) {
-          assert.equal(w.u1.toString(), nat.headers["x-points-a"]);
-          assert.equal(w.u2.toString(), nat.headers["x-points-b"]);
-          checked.diffPng++;
-        } else {
-          checked.png++;
-        }
-        if (zlibExactMatch) {
-          assert.ok(w.buf.equals(nat.body), `raw PNG byte mismatch on ${d.id} ${z}/${x}/${y}${q}`);
-        } else {
-          const nRgba = decodePngRgba(nat.body);
-          const wRgba = decodePngRgba(w.buf);
-          assert.ok(wRgba.equals(nRgba), `decoded PNG RGBA mismatch on ${d.id} ${z}/${x}/${y}${q}`);
-        }
+        checked[isDiff ? "diffPng" : "png"]++;
       }
 
       // 2c. 400 seeded /count queries (byte-identical JSON)
@@ -708,11 +699,7 @@ async function main() {
         const useTime = d.timed && oneIn(2);
         const [t0, t1] = useTime ? randWindow(d) : [0n, 0n];
         const q = `bbox=${bbox}` + (useTime ? `&t0=${t0}&t1=${t1}` : "");
-        const nat = await httpGet(srv.port, `/api/datasets/${d.id}/count?${q}`);
-        assert.equal(nat.status, 200);
-        const rc = withCString(bbox, (bp) => mod._gpsw_count(d.dsPtr, bp, useTime ? 1 : 0, t0, t1));
-        assert.equal(rc, 0, `wasm count failed: ${lastErr()}`);
-        assert.equal(takeOut().buf.toString("utf8"), nat.body.toString("utf8"), `/count mismatch ${d.id} ${q}`);
+        await compare(d, `/api/datasets/${d.id}/count?${q}`);
         checked.countApi++;
         note("count", d, useTime);
       }
@@ -723,16 +710,12 @@ async function main() {
         const d = timedList[i % timedList.length];
         const bbox = randBox(d);
         const bins = binChoices[rng.int(0, binChoices.length - 1)];
-        const nat = await httpGet(srv.port, `/api/datasets/${d.id}/histogram?bbox=${bbox}&bins=${bins}`);
-        assert.equal(nat.status, 200);
-        const rc = withCString(bbox, (bp) => mod._gpsw_histogram(d.dsPtr, bp, bins));
-        assert.equal(rc, 0, `wasm histogram failed: ${lastErr()}`);
-        assert.equal(takeOut().buf.toString("utf8"), nat.body.toString("utf8"), `/histogram mismatch ${d.id}`);
+        await compare(d, `/api/datasets/${d.id}/histogram?bbox=${bbox}&bins=${bins}`);
         checked.hist++;
       }
 
-      // 2e. 100 seeded /hotspots queries (normal, timed, diff — byte-identical JSON)
-      for (let i = 0; i < 100; i++) {
+      // 2e. 200 seeded /hotspots queries (normal, timed, diff — byte-identical JSON)
+      for (let i = 0; i < 200; i++) {
         const d = dsList[i % dsList.length];
         const bbox = oneIn(10) ? "" : randBox(d);
         const k = rng.int(1, 8);
@@ -744,11 +727,7 @@ async function main() {
         if (bbox) qp.push(`bbox=${bbox}`);
         if (useTime) qp.push(`t0=${t0}`, `t1=${t1}`);
         if (isDiff) qp.push(`t0b=${t0b}`, `t1b=${t1b}`);
-        const nat = await httpGet(srv.port, `/api/datasets/${d.id}/hotspots?${qp.join("&")}`);
-        assert.equal(nat.status, 200);
-        const rc = withCString(bbox, (bp) => mod._gpsw_hotspots(d.dsPtr, bbox ? bp : 0, useTime ? 1 : 0, t0, t1, isDiff ? 1 : 0, t0b, t1b, k));
-        assert.equal(rc, 0, `wasm hotspots failed: ${lastErr()}`);
-        assert.equal(takeOut().buf.toString("utf8"), nat.body.toString("utf8"), `/hotspots mismatch ${d.id}`);
+        await compare(d, `/api/datasets/${d.id}/hotspots?${qp.join("&")}`);
         checked.hotspots++;
         note("hotspots", d, isDiff ? "two" : useTime);
       }
@@ -764,20 +743,27 @@ async function main() {
         const qp = [`bbox=${bbox}`, `limit=${limit}`];
         if (useTime) qp.push(`t0=${t0}`, `t1=${t1}`);
         if (incTime) qp.push("include_time=1");
-        const nat = await httpGet(srv.port, `/api/datasets/${d.id}/export.csv?${qp.join("&")}`);
-        assert.equal(nat.status, 200);
-        const rc = withCString(bbox, (bp) => mod._gpsw_export_csv(d.dsPtr, bp, useTime ? 1 : 0, t0, t1, limit, incTime ? 1 : 0));
-        assert.equal(rc, 0, `wasm export failed: ${lastErr()}`);
-        const w = takeOut();
-        assert.equal(w.u0.toString(), nat.headers["x-total-points"]);
-        assert.equal(w.u1.toString(), nat.headers["x-rows"]);
-        assert.equal(w.buf.toString("utf8"), nat.body.toString("utf8"), `/export.csv mismatch ${d.id}`);
+        await compare(d, `/api/datasets/${d.id}/export.csv?${qp.join("&")}`);
         checked.exportCsv++;
         note("export", d, useTime);
       }
 
+      // 2h. 300 questions about values: of all points, by name or by time; counts, rows, pictures and sums of a tile's pixels, with and without conditions
+      const cargo = opened.get("cargo"), escape = (name) => encodeURIComponent(name.replace(/[%,;]/g, (c) => `%${c.charCodeAt(0).toString(16)}`));
+      for (let i = 0; i < 300; i++) {
+        const low = rng.int(0, 30), named = kinds.filter(() => oneIn(2)), query = (...parts) => `?${parts.filter(Boolean).join("&")}`;
+        const speed = ["speed:any", "speed:", `speed:${low}..${low + rng.int(0, 15)}`, `speed:${low}.5,40..`][rng.int(0, 3)], kind = `kind:${named.map(escape).join()}`;
+        const where = oneIn(4) ? "" : `where=${[speed, kind, `${speed};${kind}`][rng.int(0, 2)]}`, of = oneIn(2) ? "of=speed" : "";
+        const [t0, t1] = randWindow(cargo), time = oneIn(2) ? `t0=${t0}&t1=${t1}` : "", box = `bbox=${randBox(cargo)}`, split = ["by=kind", `every=${oneIn(2) ? tStep * rng.int(1, 30) : rng.int(50, 5000)}`, ""][rng.int(0, 2)];
+        const { z, x, y } = tileForLonLat(rng.float(cargo.bounds[0], cargo.bounds[2]), rng.float(cargo.bounds[1], cargo.bounds[3]), rng.int(8, 16));
+        await compare(cargo, [`/api/datasets/cargo/values${query(oneIn(4) ? "" : box, time, where, of, split, oneIn(3) && "format=csv")}`, `/api/datasets/cargo/count${query(box, time, where)}`,
+          `/api/datasets/cargo/export.csv${query(box, time, where, "include_values=1", oneIn(2) && "include_time=1", `limit=${rng.int(1, 500)}`)}`,
+          `/tiles/cargo/${z}/${x}/${y}.counts${query(time, where, of)}`, `/tiles/cargo/${z}/${x}/${y}.png${query(time, where)}`][i % 5]);
+        checked.values = (checked.values || 0) + 1;
+      }
+
       const totalQueries = Object.values(checked).reduce((a, b) => a + b, 0);
-      assert.equal(totalQueries, 2000);
+      assert.equal(totalQueries, 2400);
       for (const d of dsList) {
         for (const kind of ["counts", "png", "count", "hotspots", "export"]) {
           for (const useTime of d.timed ? [true, false, ...(["png", "hotspots"].includes(kind) ? ["two"] : [])] : [false]) {
@@ -785,24 +771,17 @@ async function main() {
           }
         }
       }
-      console.log(`  ok  2,000 seeded native-vs-WASM queries matched 100% (${JSON.stringify(checked)}, datasets=${dsFiles.map((d) => d.id).join(",")})`);
+      console.log(`  ok  2,400 seeded native-vs-WASM requests matched 100% (${JSON.stringify(checked)}, datasets=${dsFiles.map((d) => d.id).join(",")})`);
 
-      // 2g. Direct gpsw_tile_etag verification (exact native parity when zlib matches; structural + distinctness always)
-      const denseW = opened.get("dense-timed");
-      const etagPng = (() => { assert.equal(mod._gpsw_tile_etag(denseW.dsPtr, 0, 4, 4, 6, 0, 0n, 0n, 0, 0n), 0); return takeOut().buf.toString("utf8"); })();
-      const etagCnt = (() => { assert.equal(mod._gpsw_tile_etag(denseW.dsPtr, 1, 4, 4, 6, 0, 0n, 0n, 0, 0n), 0); return takeOut().buf.toString("utf8"); })();
-      const etagTime = (() => { assert.equal(mod._gpsw_tile_etag(denseW.dsPtr, 0, 4, 4, 6, 1, BigInt(tBase), BigInt(tBase + tStep), 0, 0n), 0); return takeOut().buf.toString("utf8"); })();
-      const etagMax = (() => { assert.equal(mod._gpsw_tile_etag(denseW.dsPtr, 0, 4, 4, 6, 0, 0n, 0n, 1, 500n), 0); return takeOut().buf.toString("utf8"); })();
-      const etagRe = /^"[0-9a-f]{16}-[0-9a-f]{16}"$/;
-      for (const et of [etagPng, etagCnt, etagTime, etagMax]) assert.match(et, etagRe);
-      assert.equal(new Set([etagPng, etagCnt, etagTime, etagMax]).size, 4, "ETags must be distinct across fmt/time/max");
-      if (zlibExactMatch) {
-        const np = await httpGet(srv.port, "/tiles/dense-timed/4/4/6.png");
-        const nc = await httpGet(srv.port, "/tiles/dense-timed/4/4/6.counts");
-        assert.equal(etagPng, np.headers.etag);
-        assert.equal(etagCnt, nc.headers.etag);
-      }
-      console.log("  ok  gpsw_tile_etag verified (strong format, distinct fmt/time/max, deterministic)");
+      // 2g. The tags of a tile's answers: one for each thing that can be asked, the same each time, and what a client has isn't sent again
+      const dense = opened.get("dense-timed").dsPtr, tagOf = (query, more) => askWasm(dense, `/tiles/dense-timed/4/4/6${query}`, more).headers.etag;
+      const tags = [".png", ".counts", `.png?t0=${tBase}&t1=${tBase + tStep}`, ".png?max=500"].map((query) => tagOf(query));
+      for (const tag of tags) assert.match(tag, /^"[0-9a-f]{16}-[0-9a-f]{16}"$/);
+      assert.equal(new Set(tags).size, 4, "ETags must be distinct across fmt/time/max");
+      assert.equal(tagOf(".png"), tags[0]);
+      const known = askWasm(dense, "/tiles/dense-timed/4/4/6.png", { tags: `"x", ${tags[0]}` });
+      assert.deepEqual([known.status, known.body.length, known.headers.etag], [304, 0, tags[0]]);
+      console.log("  ok  ETags of tiles verified (strong format, distinct fmt/time/max, deterministic, 304)");
     } finally {
       for (const d of opened.values()) {
         mod._gpsw_close(d.dsPtr);
@@ -850,11 +829,11 @@ async function main() {
     const dsSb = withCString("sbflip", (idp) => mod._gpsw_open(fhSb.handle, BigInt(fhSb.size), idp, 0));
     assert.ok(dsSb !== 0, "expected open to succeed before lazy superblock CRC check");
     // Query a deep sparse tile or bbox touching superblock 0 -> MUST fail closed & latch corrupt!
-    const badRc = withCString("-180,-85,180,85", (bp) => mod._gpsw_export_csv(dsSb, bp, 0, 0n, 0n, 10, 0));
-    assert.equal(badRc, -3, `expected GPSW_E_CORRUPT (-3) on flipped superblock, got ${badRc}`);
+    const told = ({ status, why, body }) => [status, why, body.length];
+    assert.deepEqual(told(askWasm(dsSb, "/api/datasets/sbflip/export.csv?bbox=-180,-85,180,85&limit=10")), [500, "corrupt dataset", 0]);
     assert.equal(mod._gpsw_is_bad(dsSb), 1, "expected corrupt latch == 1");
     // Subsequent tile query on any tile MUST stay latched fail-closed!
-    assert.equal(mod._gpsw_tile_png(dsSb, 0, 0, 0, 0, 0n, 0n, 0, 0n, 0n, 0n), -3);
+    assert.deepEqual(told(askWasm(dsSb, "/tiles/sbflip/0/0/0.png")), [500, "corrupt dataset", 0]);
     mod._gpsw_close(dsSb);
     closeFsHandle(fhSb.handle);
     console.log(`  ok  100/100 single-bit flips rejected identically by native & WASM verify + runtime corrupt latch proven`);
@@ -864,16 +843,14 @@ async function main() {
     const dsMut = withCString("muttest", (idp) => mod._gpsw_open(fhMut.handle, BigInt(fhMut.size), idp, 0));
     assert.ok(dsMut !== 0);
     // Healthy query succeeds
-    assert.equal(mod._gpsw_tile_png(dsMut, 0, 0, 0, 0, 0n, 0n, 0, 0n, 0n, 0n), 0);
-    mod._gpsw_out_clear();
+    assert.equal(askWasm(dsMut, "/tiles/muttest/0/0/0.png").status, 200);
     // Inject -EIO (simulating FileReaderSync NotReadableError after on-disk swap)
     fds.get(fhMut.handle).failIo = true;
-    const ioRc = mod._gpsw_tile_png(dsMut, 1, 0, 0, 0, 0n, 0n, 0, 0n, 0n, 0n);
-    assert.equal(ioRc, -4, `expected GPSW_E_IO (-4), got ${ioRc}`);
+    assert.equal(askWasm(dsMut, "/tiles/muttest/1/0/0.png").status, 500);
     assert.equal(mod._gpsw_is_bad(dsMut), 2, "expected mutated latch == 2");
     // Even if subsequent reads would work, handle MUST remain latched fail-closed!
     fds.get(fhMut.handle).failIo = false;
-    assert.equal(mod._gpsw_tile_png(dsMut, 0, 0, 0, 0, 0n, 0n, 0, 0n, 0n, 0n), -4);
+    assert.deepEqual(told(askWasm(dsMut, "/tiles/muttest/0/0/0.png")), [500, "mutated dataset", 0]);
     mod._gpsw_close(dsMut);
     closeFsHandle(fhMut.handle);
     console.log("  ok  NotReadableError (-EIO) fail-closed sticky mutation latch proven");
@@ -1067,9 +1044,9 @@ async function main() {
       const triangle = "poly=0,0,1,0,0,1";
       const square = "poly=-74.1,40.6,-73.8,40.6,-73.8,40.9,-74.1,40.9";
       const routes = [
-        ["count", "", "count takes bbox or poly and optional t0, t1, snapshot"],
+        ["count", "", "count takes bbox or poly and optional t0, t1, where, snapshot"],
         ["histogram", "&bins=64", "histogram takes bbox or poly, bins and optional snapshot"],
-        ["export.csv", "&limit=5", "export takes bbox or poly, optional limit, t0, t1, include_time, snapshot"],
+        ["export.csv", "&limit=5", "export takes bbox or poly, optional limit, t0, t1, where, include_time, include_values, snapshot"],
       ];
       try {
         const mock = (p) => new MockFile(path.basename(p), fs.readFileSync(p));
@@ -1233,7 +1210,7 @@ async function main() {
           const { min, max, step, grid } = d.timed ? JSON.parse(dec.decode(httpCall({ pathname: "/api/datasets" }).body)).datasets.find((x) => x.id === d.id).time : {};
           assert.equal(grid !== undefined, d.id === "dense-exact"); // then a part of a step can't be counted: that is refused (422)
           const answers = { 200: 0, 422: 0 };
-          for (let i = 0; i < 60; i++) {
+          for (let i = 0; i < 60 || (i < 600 && grid !== undefined && answers[422] < 5); i++) { // which are refused is drawn by lot
             let query = `?zones=${rng.int(0, 3) ? "areas" : "a-0_z"}`;
             if (rng.int(0, 2) === 0) query += `&zone=${["0", "1%C3%A9", "2", "12", "7+%2B", "7%20%2b", "7++", "nobody", ""][rng.int(0, 8)]}`;
             if (d.timed && rng.int(0, 2)) {
@@ -1318,24 +1295,36 @@ async function main() {
       }
       console.log("  ok  worker.js snapshots and parameter precedence");
 
-      // Bad query / input validation matrix
-      assert.equal(httpCall({ method: "GET", pathname: "/tiles/my-drop/-0/0/0.png", search: "" }).status, 404);
-      assert.equal(httpCall({ method: "GET", pathname: "/tiles/my-drop/0/00/0.png", search: "" }).status, 404);
-      assert.equal(httpCall({ method: "GET", pathname: "/tiles/my-drop/0/0/0.png", search: "?v=bad!tag" }).status, 400);
-      assert.equal(httpCall({ method: "GET", pathname: "/tiles/my-drop/0/0/0.png", search: "?foo=1" }).status, 400);
-      assert.equal(httpCall({ method: "GET", pathname: "/tiles/my-drop/0/0/0.counts", search: "?max=10" }).status, 400);
-      assert.equal(httpCall({ method: "GET", pathname: "/tiles/untimed/0/0/0.png", search: "?t0=1&t1=2" }).status, 400);
-      assert.equal(httpCall({ method: "GET", pathname: "/tiles/my-drop/0/0/0.png", search: "?t0=2&t1=1" }).status, 400);
-      assert.equal(httpCall({ method: "GET", pathname: "/tiles/my-drop/0/0/0.png", search: "?t0b=1&t1b=2" }).status, 400);
-      assert.equal(httpCall({ method: "GET", pathname: "/api/datasets/my-drop/count", search: "?bbox=-1,-1,1,1%00x" }).status, 400);
-      assert.equal(httpCall({ method: "GET", pathname: "/api/datasets/my-drop/count", search: "?bbox=-1,-1,1,1&bbox=-1,-1,1,1" }).status, 400);
-      assert.equal(httpCall({ method: "GET", pathname: "/api/datasets/my-drop/histogram", search: "?bbox=-1,-1,1,1" }).status, 400);
-      assert.equal(httpCall({ method: "GET", pathname: "/api/datasets/my-drop/histogram", search: "?bbox=-1,-1,1,1&bins=99" }).status, 400);
-      assert.equal(httpCall({ method: "GET", pathname: "/api/datasets/my-drop/hotspots", search: "?bbox=" }).status, 400);
-      assert.equal(httpCall({ method: "GET", pathname: "/api/datasets/my-drop/hotspots", search: "?k=9" }).status, 400);
-      assert.equal(httpCall({ method: "GET", pathname: "/api/datasets/my-drop/export.csv", search: "?bbox=-1,-1,1,1&limit=0" }).status, 400);
-      assert.equal(httpCall({ method: "GET", pathname: "/api/datasets/my-drop/export.csv", search: "?bbox=-1,-1,1,1&include_time=2" }).status, 400);
-      assert.equal(httpCall({ method: "HEAD", pathname: "/api/datasets/untimed/export.csv", search: "?bbox=-1,-1,1,1&include_time=1" }).status, 400);
+      // catches: a wrong request that is answered, or refused with another status or other words than by the native server
+      for (const [id, file] of [["my-drop", fGpt2Timed], ["untimed", fGpt2Untimed]]) fs.copyFileSync(file, path.join(tmp, `${id}.gpt2`));
+      const strict = await startServer(["my-drop.gpt2", "untimed.gpt2", "cargo.gpt2"].map((name) => path.join(tmp, name)));
+      try {
+        assert.equal((await callWorker({ type: "open-file", file: new MockFile("cargo.gpt2", fs.readFileSync(fGpt2Cargo)) })).ok, true);
+        const wrong = [["/tiles/my-drop/", ["-0/0/0.png", "0/+0/0.png", "0/0/0", "0/0/0.gif", "0/1/0.png", "26/0/0.png", "0/0/0.png?v=bad!tag", "0/0/0.png?foo=1", "0/0/0.png?t0=2&t1=1", "0/0/0.png?t0b=1&t1b=2", "0/0/0.png?t0=1",
+            "0/0/0.png?max=0", "0/0/0.png?max=1&max=2", "0/0/0.png?max=x", "0/0/0.counts?max=10", "0/0/0.counts?t0=1&t1=2&t0b=1&t1b=2", "0/0/0.png?where=speed:1", "0/0/0.counts?of=speed"]],
+          ["/tiles/untimed/", ["0/0/0.png?t0=1&t1=2"]], ["/tiles/", ["", "nobody/0/0/0.png", "UP/0/0/0.png"]], ["/api/", ["", "datasets/", "datasets/nobody", "datasets/my-drop/", "datasets/my-drop/nothing", "datasets/nobody/count?bbox=0,0,1,1"]],
+          ["/api/datasets/my-drop/", ["count", "count?bbox=-1,-1,1,1%00x", "count?bbox=-1,-1,1,1&bbox=-1,-1,1,1", "histogram?bbox=-1,-1,1,1", "histogram?bbox=-1,-1,1,1&bins=99", "histogram?bbox=-1,-1,1,1&bins=64&t0=1&t1=2", "hotspots?bbox=",
+            "hotspots?k=9", "hotspots?k=0", "hotspots?snapshot=1", "export.csv", "export.csv?bbox=-1,-1,1,1&limit=0", "export.csv?bbox=-1,-1,1,1&include_time=2", "export.csv?bbox=-1,-1,1,1&include_values=1", "values?of=speed", "values?by=kind", "count?bbox=-1,-1,1,1&where=speed:1"]],
+          ["/api/datasets/untimed/", ["export.csv?bbox=-1,-1,1,1&include_time=1", "values?every=300", "histogram?bbox=0,0,1,1&bins=64"]],
+          ["/api/datasets/cargo/", ["values?of=kind", "values?by=speed", "values?of=none", "values?of=UP", "values?of=", "values?by=kind&every=300", "values?every=0", "values?every=x", "values?format=xml", "values?bbox=0,0,1", "values?t0=1",
+            "values?snapshot=old", "values?other=1", "values?of=speed&of=speed", "values?where=", "values?where=speed", "values?where=speed:x", "values?where=speed:5..1", "values?where=kind:Nobody", "values?where=kind:Cargo;kind:Tanker", "values?where=size:1", "values?where=%",
+            `values?where=${"a".repeat(1001)}`, "values?where=speed:1&where=speed:2", "count?bbox=0,0,1,1&where=kind:Nobody", "export.csv?bbox=0,0,1,1&include_values=2", "export.csv?bbox=0,0,1,1&include_values=%", "histogram?bbox=0,0,1,1&bins=64&where=speed:1", "zonal?zones=other"]],
+          ["/tiles/cargo/", ["0/0/0.png?where=speed", "0/0/0.png?of=speed", "0/0/0.counts?of=kind", "0/0/0.counts?where=kind:Nobody"]]].flatMap(([begin, those]) => those.map((rest) => begin + rest));
+        for (const target of wrong) for (const method of ["GET", "HEAD"]) {
+          const [pathname, search = ""] = target.split(/(?=\?)/), nat = await httpGet(strict.port, target, method), got = httpCall({ method, pathname, search });
+          const text = (body) => Buffer.from(body).toString().replace(/version is now [0-9a-f]{32}/, "version is now V");
+          assert.ok(nat.status >= 400 && nat.status < 500, `native ${method} ${target}: ${nat.status}`);
+          assert.deepEqual([got.status, text(got.body), got.headers["Cache-Control"]], [nat.status, text(nat.body), nat.headers["cache-control"]], `${method} ${target}`);
+          // Whoever has the answer already, whatever it is, hasn't got one to a question that has none.
+          const any = { "If-None-Match": "*" }, natAny = await httpGet(strict.port, target, method, any), gotAny = httpCall({ method, pathname, search, ifNoneMatch: "*" });
+          assert.deepEqual([gotAny.status, natAny.status, text(gotAny.body)], [nat.status, nat.status, text(nat.body)], `${method} ${target}, If-None-Match: *`);
+        }
+        for (const method of ["POST", "PUT", "OPTIONS2"]) assert.deepEqual([httpCall({ method, pathname: "/api/datasets/cargo/count", search: "?bbox=0,0,1,1" })].map((r) => [r.status, r.headers.Allow])[0], [405, "GET, HEAD"], method);
+        await callWorker({ type: "remove", datasetId: "cargo" });
+        console.log(`  ok  ${wrong.length} wrong requests refused with the native server's words`);
+      } finally {
+        await strict.stop();
+      }
 
       // Strict RFC 9110 If-None-Match (incl. comma-adjacent wildcard rejection) + HEAD/If-None-Match:* on /export.csv
       const etagRe = /^"[0-9a-f]{16}-[0-9a-f]{16}"$/;

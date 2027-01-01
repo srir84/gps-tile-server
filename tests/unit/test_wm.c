@@ -21,9 +21,10 @@
 #include "geo.h"
 #include "gpt2.h"
 #include "import.h"
-#include "radix.h"
+#include "radix_pair.h"
 #include "read_batch.h"
 #include "render.h"
+#include "rows_in_box.h"
 #include "tilefile.h"
 #include "wm.h"
 
@@ -1184,11 +1185,11 @@ struct export_check_ctx {
     int mismatch;
 };
 
-static int export_check_cb(uint32_t x, uint32_t y, int64_t time, void *ctx)
+static int export_check_cb(const struct area_row *row, void *ctx)
 {
     struct export_check_ctx *c = ctx;
-    uint64_t code = geo_code(x, y);
-    if (c->got_n >= c->want_n || c->want_codes[c->got_n] != code || (c->want_times != NULL && c->want_times[c->got_n] != time)) {
+    uint64_t code = geo_code(row->x, row->y);
+    if (c->got_n >= c->want_n || c->want_codes[c->got_n] != code || (c->want_times != NULL && c->want_times[c->got_n] != row->time)) {
         c->mismatch = 1;
         return 1;
     }
@@ -1200,7 +1201,7 @@ static void timed_gpt2_render_area_and_export_match_brute_force_oracle(void)
 {
     /* 1. Multi-run (--mem 1 MiB) vs single-run (--mem 16 MiB) timed .gpt2 build byte parity +
      *    exact pixel-for-pixel render_count_checked_time, area_count_checked_time, and
-     *    area_points_checked_time vs brute-force C oracle over 120,000 points. */
+     *    rows_in_box() vs brute-force C oracle over 120,000 points. */
     const size_t n = 120000u; /* 120k * 16B = 1.92 MiB -> forces >= 2 sorted runs at --mem 1 MiB */
     uint64_t *codes = malloc(n * sizeof *codes);
     int64_t *ts = malloc(n * sizeof *ts);
@@ -1338,7 +1339,7 @@ static void timed_gpt2_render_area_and_export_match_brute_force_oracle(void)
         }
         struct export_check_ctx fctx = {want_exp, want_times, full_n, 0, 0, 0};
         uint64_t f_emitted = 0;
-        CHECK(area_points_checked_time(&tf, &boxes[bi], 0, 0, 0, 1, UINT64_MAX, export_check_cb, &fctx, &f_emitted) == AREA_POINTS_OK);
+        CHECK(rows_in_box(&tf, NULL, &boxes[bi], 0, 0, 0, 1, UINT64_MAX, export_check_cb, &fctx, &f_emitted) == AREA_OK);
         CHECK(fctx.mismatch == 0);
         CHECK_EQ_U64(full_n, fctx.got_n);
         CHECK_EQ_U64(full_n, f_emitted);
@@ -1346,8 +1347,8 @@ static void timed_gpt2_render_area_and_export_match_brute_force_oracle(void)
         /* limit == 0 must emit 0 points. */
         struct export_check_ctx zctx = {want_exp, want_times, full_n, 0, 0, 0};
         uint64_t z_emitted = 99u;
-        CHECK(area_points_checked_time(&tf, &boxes[bi], 0, 0, 0, 1, 0u, export_check_cb, &zctx, &z_emitted) ==
-              AREA_POINTS_OK);
+        CHECK(rows_in_box(&tf, NULL, &boxes[bi], 0, 0, 0, 1, 0u, export_check_cb, &zctx, &z_emitted) ==
+              AREA_OK);
         CHECK(zctx.got_n == 0u && z_emitted == 0u);
 
         for (size_t wi = 0; wi < sizeof windows / sizeof windows[0]; wi++) {
@@ -1374,15 +1375,15 @@ static void timed_gpt2_render_area_and_export_match_brute_force_oracle(void)
 
             struct export_check_ctx ectx = {want_exp, NULL, wn, 0, 0, 0};
             uint64_t emitted = 0;
-            CHECK(area_points_checked_time(&tf, &boxes[bi], 1, t0, t1, 0, UINT64_MAX, export_check_cb, &ectx, &emitted) ==
-                  AREA_POINTS_OK);
+            CHECK(rows_in_box(&tf, NULL, &boxes[bi], 1, t0, t1, 0, UINT64_MAX, export_check_cb, &ectx, &emitted) ==
+                  AREA_OK);
             CHECK(ectx.mismatch == 0);
             CHECK_EQ_U64(wn, ectx.got_n);
             CHECK_EQ_U64(wn, emitted);
 
             struct export_check_ctx bctx = {want_exp, want_times, wn, 0, 0, 0};
             uint64_t b_emitted = 0;
-            CHECK(area_points_checked_time(&tf, &boxes[bi], 1, t0, t1, 1, UINT64_MAX, export_check_cb, &bctx, &b_emitted) == AREA_POINTS_OK);
+            CHECK(rows_in_box(&tf, NULL, &boxes[bi], 1, t0, t1, 1, UINT64_MAX, export_check_cb, &bctx, &b_emitted) == AREA_OK);
             CHECK(bctx.mismatch == 0);
             CHECK_EQ_U64(wn, bctx.got_n);
             CHECK_EQ_U64(wn, b_emitted);
@@ -1390,15 +1391,15 @@ static void timed_gpt2_render_area_and_export_match_brute_force_oracle(void)
             if (wn >= 5u) {
                 struct export_check_ctx lim = {want_exp, NULL, wn, 0, 0, 0};
                 uint64_t lim_emitted = 0;
-                CHECK(area_points_checked_time(&tf, &boxes[bi], 1, t0, t1, 0, 5u, export_check_cb, &lim, &lim_emitted) ==
-                      AREA_POINTS_OK);
+                CHECK(rows_in_box(&tf, NULL, &boxes[bi], 1, t0, t1, 0, 5u, export_check_cb, &lim, &lim_emitted) ==
+                      AREA_OK);
                 CHECK(lim.mismatch == 0);
                 CHECK_EQ_U64(5u, lim.got_n);
                 CHECK_EQ_U64(5u, lim_emitted);
 
                 struct export_check_ctx blim = {want_exp, want_times, wn, 0, 0, 0};
                 uint64_t blim_emitted = 0;
-                CHECK(area_points_checked_time(&tf, &boxes[bi], 1, t0, t1, 1, 5u, export_check_cb, &blim, &blim_emitted) == AREA_POINTS_OK);
+                CHECK(rows_in_box(&tf, NULL, &boxes[bi], 1, t0, t1, 1, 5u, export_check_cb, &blim, &blim_emitted) == AREA_OK);
                 CHECK(blim.mismatch == 0);
                 CHECK_EQ_U64(5u, blim.got_n);
                 CHECK_EQ_U64(5u, blim_emitted);
@@ -3393,6 +3394,88 @@ static void wm_window_up_to_the_last_bucket_has_one_border(void)
     free(sec);
 }
 
+/* 65,536 answers fit in one walk: 65 pieces with 1,000 questions each. More pieces do if all their points together are no more than that. */
+static void wm_walks_go_by_the_pieces_sizes(void)
+{
+    static struct wm_interval iv[1000];
+    for (size_t i = 0u; i < 1000u; i++)
+        iv[i] = (struct wm_interval){i * 1000u, i * 1000u + 1000u};
+    CHECK_EQ_U64(0u, wm_walks(iv, 0u, 1000u));
+    CHECK_EQ_U64(1u, wm_walks(iv, 65u, 1000u));
+    CHECK_EQ_U64(2u, wm_walks(iv, 66u, 1000u));
+    CHECK_EQ_U64(16u, wm_walks(iv, 1000u, 4000u)); /* 65 have 65,000 points */
+    iv[0] = (struct wm_interval){0u, 1000000u};    /* now nearly all points lie in one piece: that one and 15 small ones, then the others */
+    for (size_t i = 1u; i < 1000u; i++)
+        iv[i] = (struct wm_interval){1000000u + 20u * i, 1000010u + 20u * i};
+    CHECK_EQ_U64(2u, wm_walks(iv, 1000u, 4000u));
+}
+
+/* Which span of time a point lies in is known after a few levels, if the spans are long; and what a question says it costs goes by the chunks that it reads. */
+static void wm_extract_spans_reads_little_and_says_how_much(void)
+{
+    enum { N = 6000000, BITS = 16, ASKED = 3000 };
+    uint16_t *const b = malloc(N * sizeof *b);
+    static uint16_t got[ASKED];
+    static struct wm_interval iv[ASKED];
+    CHECK(b != NULL);
+    for (size_t i = 0u; i < N; i++)
+        b[i] = (uint16_t)check_rand();
+    b[5] = 0xffffu;
+    struct wm_index *wm = NULL;
+    unsigned char *sec = build_raw_wm_index(b, N, BITS, 0xffffu, 0, 60u, &wm, NULL);
+    CHECK(sec != NULL && wm != NULL);
+    struct wm_cursor *c = wm_cursor_new(wm);
+    CHECK(c != NULL);
+    for (size_t i = 0u; i < ASKED; i++) /* lone points, far from each other */
+        iv[i] = (struct wm_interval){i * 2000u, i * 2000u + 1u};
+    const struct wm_time_filter all = {.lo = 0u, .hi = UINT32_MAX}, some = {.active = 1, .lo = 10000u, .hi = 10999u};
+    static const struct {
+        uint64_t every; /* seconds */
+        int64_t begin;
+        unsigned levels; /* after so many of them it is known */
+    } asks[] = {{1u, 0, BITS}, {60u, 0, BITS}, {120u, 60, BITS}, {120u, 120, BITS - 1u}, {60u << 8, 0, 8u}, {60u << 8, -(INT64_C(60) << 9), 8u}, {60u << 13, 0, 3u},
+                {86400u, 0, BITS - 5u}, {UINT64_C(60) << 16, 0, 0u}, {UINT64_C(1) << 62, -(INT64_C(1) << 61), 0u}, {0u, 0, 0u}};
+    uint64_t before = UINT64_MAX;
+    for (size_t i = 0u; i < sizeof asks / sizeof *asks; i++) {
+        struct tilefile_explain ex;
+        tilefile_explain_reset();
+        CHECK(wm_extract_spans(c, iv, ASKED, &all, asks[i].begin, asks[i].every, got, NULL) == 0);
+        tilefile_explain_get(&ex);
+        const uint64_t most = asks[i].levels * (N / 28672u + 1u), chunks = ex.bytes_crc / 4096u; /* most: the chunks of so many levels */
+        const uint64_t says = wm_walk_ns(wm, &all, asks[i].begin, asks[i].every, ASKED, ASKED, N, 0);
+        if (chunks > most || (asks[i].levels > 0u && chunks == 0u) || says < chunks * 700u || says > chunks * 1500u + ASKED * 150u)
+            printf("  spans of %llu s: %llu chunks read, at most %llu wanted, says %llu ns\n", (unsigned long long)asks[i].every, (unsigned long long)chunks, (unsigned long long)most, (unsigned long long)says);
+        CHECK(chunks <= most && (asks[i].levels == 0u) == (chunks == 0u));
+        CHECK(says >= chunks * 700u && says <= chunks * 1500u + ASKED * 150u);
+        CHECK(says <= before || asks[i].every == 86400u);
+        before = says;
+        for (size_t j = 0u; j < ASKED && asks[i].every != 0u; j++)
+            CHECK(((uint64_t)(got[j] * INT64_C(60) - asks[i].begin)) / asks[i].every == ((uint64_t)(b[iv[j].a] * INT64_C(60) - asks[i].begin)) / asks[i].every);
+    }
+    /* A window: only its points go on, and those near its ends for longer. */
+    struct tilefile_explain ex;
+    tilefile_explain_reset();
+    CHECK(wm_extract_spans(c, iv, ASKED, &some, 0, 0u, got, NULL) == 0);
+    tilefile_explain_get(&ex);
+    const uint64_t window = wm_walk_ns(wm, &some, 0, 0u, ASKED, ASKED, N, 0);
+    CHECK(ex.bytes_crc > 0u && window >= ex.bytes_crc / 4096u * 700u && window <= ex.bytes_crc / 4096u * 1500u + ASKED * 150u);
+    /* With a cache that holds the whole index a chunk costs less; twice as many points take more, and as many in fewer pieces take less. */
+    struct blkcache *const cache = blkcache_new(64u);
+    CHECK(cache != NULL);
+    const uint64_t read = wm_walk_ns(wm, &all, 0, 1u, ASKED, ASKED, N, 0);
+    wm_set_cache(wm, cache, 1u);
+    const uint64_t kept = wm_walk_ns(wm, &all, 0, 1u, ASKED, ASKED, N, 0);
+    const uint64_t twice = wm_walk_ns(wm, &all, 0, 1u, 2u * ASKED, 2u * ASKED, N, 0), close = wm_walk_ns(wm, &all, 0, 1u, ASKED, 1u, ASKED, 0);
+    CHECK(kept < read / 2u && twice > kept * 6u / 5u && close < kept);
+    CHECK(wm_walk_ns(wm, &all, 0, 1u, 0u, 0u, 0u, 0) == 0u);
+    wm_set_cache(wm, NULL, 0u);
+    blkcache_free(cache);
+    wm_cursor_free(c);
+    wm_close(wm);
+    free(sec);
+    free(b);
+}
+
 /* More points than WM_EXTRACT_MOST at once are refused, and that many are not. */
 static void wm_extract_many_has_a_limit(void)
 {
@@ -4365,6 +4448,12 @@ const struct check_case wm_cases[] = {
     {"wm_window_up_to_the_last_bucket_has_one_border",
      "the last seven days counted without the last bucket's points, or their end looked for in every level though nothing is later: a request each in the browser reader (step 45)",
      wm_window_up_to_the_last_bucket_has_one_border},
+    {"wm_walks_go_by_the_pieces_sizes",
+     "a price for counting spans by the index that goes by the average piece: with one large one and many small ones it was 8 times too high, and the slower way was taken (step 50)",
+     wm_walks_go_by_the_pieces_sizes},
+    {"wm_extract_spans_reads_little_and_says_how_much",
+     "a question about weeks that follows each point down to its minute, spans that begin elsewhere counted as if they began with the file, or an estimate that lets a question run for minutes (step 50)",
+     wm_extract_spans_reads_little_and_says_how_much},
     {"wm_extract_many_has_a_limit",
      "more points than there is room for (step 43)",
      wm_extract_many_has_a_limit},

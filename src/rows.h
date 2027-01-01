@@ -7,8 +7,10 @@
 #include <stdint.h>
 
 #include "area.h"
+#include "columns.h"
 #include "for64.h"
 #include "manifest.h"
+#include "values.h"
 #include "wm.h"
 
 enum rows_place { ROWS_ALL, ROWS_BOX, ROWS_POLYGON };
@@ -20,12 +22,14 @@ struct rows_where {
     uint32_t effort; /* for a polygon: area_poly_grow_limits() */
     int has_time;
     int64_t t0, t1; /* with t0 > t1: no rows */
+    const char *values; /* conditions_read(), or NULL: only rows_conditions() looks at it */
     size_t most;    /* intervals, in all files; 0 is ROWS_MAX_INTERVALS (tests set less) */
 };
 #define ROWS_MAX_INTERVALS 4194304u /* 64 MiB; and quantiles need 72 bytes for each while they look for them */
 
 struct rows_file {
     const struct tilefile *tf;
+    const struct columns_map *map; /* the numbers that its names have in a manifest, or NULL: the same */
     uint64_t before;        /* points of the dataset in the files before it */
     struct wm_interval *iv; /* the rows in the place: sorted, none empty */
     size_t n;
@@ -78,11 +82,14 @@ struct rows_plan {
     struct rows_chunk *chunk;
     size_t *piece; /* what a thread takes at a time: chunk[piece[i]] .. chunk[piece[i + 1] - 1], of one file */
     size_t chunks, pieces;
-    uint64_t rows; /* the scan gives exactly this many */
+    uint64_t rows; /* the scan gives exactly this many, or with conditions no more */
+    struct conditions *where; /* [set.n], or NULL */
 };
 
 /* Makes the plan for p->set, which stays the plan's. Call rows_plan_free() also after an error. */
 enum area_status rows_make_plan(struct rows_plan *p);
+/* Then: only rows whose values meet these conditions, which measure_check() has let through. */
+enum area_status rows_conditions(struct rows_plan *p, const char *values);
 void rows_plan_free(struct rows_plan *p);
 
 /* The times of all rows of chunks first..end - 1, which are of one piece: at once, because chunk by chunk takes many times as long. Their buckets go to
@@ -100,5 +107,23 @@ struct rows_block {
     uint16_t bucket[FOR64_SUPER], second[FOR64_SUPER]; /* from `when` */
 };
 enum area_status rows_read(const struct rows_plan *p, size_t chunk, const uint16_t *when, int keys, struct rows_block *out);
+
+/* What a thread keeps of the values that it is reading, for one file at a time. All 0 at first; rows_reader_end(). */
+struct rows_reader {
+    struct gpt2_cursor *cur; /* NULL: for no file */
+    uint32_t file, columns;  /* `read` is for these */
+    struct values_ask pass, read;
+    unsigned char met[FOR64_SUPER];
+};
+void rows_reader_end(struct rows_reader *r);
+/* met[i] = whether the values of the chunk's row i meet the conditions; *any: whether there is such a row. */
+enum area_status rows_meet(struct rows_reader *r, const struct rows_plan *p, size_t chunk, int *any);
+/* Then leaves only such rows in the chunk's block. */
+void rows_keep(const struct rows_reader *r, struct rows_block *b);
+/* value[i] = the numbers of the block's row i in some columns (bit k for the file's columns.c[k]), one beside the other. */
+enum area_status rows_values(struct rows_reader *r, const struct rows_plan *p, size_t chunk, uint32_t columns, const struct rows_block *b,
+                             uint64_t value[FOR64_SUPER]);
+/* out[i] = the number in one of them, as the dataset has it. */
+void rows_numbers(const struct rows_file *f, uint32_t column, const uint64_t *value, uint32_t n, uint32_t *out);
 
 #endif

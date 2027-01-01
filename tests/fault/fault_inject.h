@@ -51,6 +51,8 @@ size_t fi_most_bytes(void);
 /* From fi_watch_memory() on: the most bytes that the program held at a time, besides those that it held before. */
 void fi_watch_memory(void);
 size_t fi_most_held(void);
+/* What it still holds of that. Less than 0: it has given back more than it took since then. */
+int64_t fi_still_held(void);
 void fi_free(void *ptr); /* what free() is in the files that are built for faults (Makefile), so that what is given back is counted, too */
 /* Manifests (*.gpsm) renamed into place while the folder's names, those of their segments among them, weren't synced. */
 uint64_t fi_unsafe_commits(void);

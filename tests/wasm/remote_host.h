@@ -36,23 +36,12 @@ uint32_t gpsw_remote_missing(void);
 int gpsw_remote_damaged(void);
 void gpsw_close(struct gpsw_ds *ds);
 int gpsw_info_json(const struct gpsw_ds *ds);
-int gpsw_tilejson(const struct gpsw_ds *ds, const char *scheme, const char *host);
-int gpsw_tile_png(struct gpsw_ds *ds, unsigned z, uint32_t x, uint32_t y, int has_time, int64_t t0, int64_t t1, int has_diff,
-                  int64_t t0b, int64_t t1b, uint64_t max_override);
-int gpsw_tile_counts(struct gpsw_ds *ds, unsigned z, uint32_t x, uint32_t y, int has_time, int64_t t0, int64_t t1);
-int gpsw_count(struct gpsw_ds *ds, const char *bbox_str, int has_time, int64_t t0, int64_t t1);
-int gpsw_histogram(struct gpsw_ds *ds, const char *bbox_str, uint32_t bins);
-int gpsw_hotspots(struct gpsw_ds *ds, const char *bbox_str, int has_time, int64_t t0, int64_t t1, int has_diff, int64_t t0b,
-                  int64_t t1b, uint32_t max_k);
-int gpsw_poly(struct gpsw_ds *ds, const char *s, int has_time, int64_t t0, int64_t t1, uint32_t bins, uint32_t limit,
-              int include_time, int headers_only);
-int gpsw_export_csv(struct gpsw_ds *ds, const char *bbox_str, int has_time, int64_t t0, int64_t t1, uint32_t limit,
-                    int include_time);
+int gpsw_ask(struct gpsw_ds *ds, const char *method, const char *target, const char *tags, const char *scheme, const char *host);
+const char *gpsw_head(void);
 uint32_t gpsw_zone_files(const struct gpsw_ds *ds);
 int gpsw_zone_file(const struct gpsw_ds *ds, int handle, uint64_t size);
 int gpsw_zone_open(struct gpsw_ds *ds, const char *name, const int *handles, const uint64_t *sizes);
-int gpsw_zone_sets(const struct gpsw_ds *ds);
-int gpsw_zonal(struct gpsw_ds *ds, const char *name, const char *zone, int has_time, int64_t t0, int64_t t1, uint64_t every, int format);
+#define ASK_ZONES_FIRST 1 /* gpsw_ask(): the question is about a set of zones that isn't open */
 
 /* ---- The host: files, of which some lie "on a server" ---- */
 struct host_file {
@@ -206,6 +195,28 @@ static int is_piece_of_zones(const struct host_file *f, uint64_t off, uint64_t l
     return 0;
 }
 
+/* And for the points' values (docs/FORMAT.md, 4.10), which begin at `from`: their list of columns, a page, or a block. */
+static int is_piece_of_values(const struct host_file *f, uint64_t from, uint64_t off, uint64_t len)
+{
+    const unsigned char *const p = f->data;
+    const uint64_t pages = from + get32(p + from + 8u);
+    if (off < pages)
+        return off == from; /* how long the list is, it says itself */
+    const uint64_t blocks = get64(p + pages); /* they begin where the pages end */
+    if (off < blocks)
+        return (off - pages) % 4096u == 0u && len == 4096u;
+    for (uint64_t page = pages; page < blocks; page += 4096u) {
+        uint64_t at = get64(p + page);
+        for (const unsigned char *entry = p + page + 8u; entry < p + page + 8u + 170u * 24u && at <= off; entry += 24) {
+            const uint64_t size = get32(entry) & 0xFFFFu;
+            if (at == off && len == size)
+                return 1;
+            at += size;
+        }
+    }
+    return 0;
+}
+
 /* Whether these bytes, all of which are in the file, came wrong, and have a checksum of their own (docs/FORMAT.md, 4 and 7): only
  * then can anybody say so. */
 static int is_piece(const struct host_file *f, uint64_t off, uint64_t len)
@@ -260,8 +271,8 @@ static int is_piece(const struct host_file *f, uint64_t off, uint64_t len)
             const uint64_t from = get64(s + 8), size = get64(s + 16);
             if (off < from)
                 return off == end && len == from - end;
-            if (off < from + size) /* of the points' seconds each chunk has a checksum. The reader has no use for the other sections. */
-                return memcmp(s, "SECS", 4u) == 0 && (off - from) % 4096u == 0u && len == 4096u;
+            if (off < from + size) /* of the points' seconds each chunk has a checksum. The reader has no use for the points by time. */
+                return memcmp(s, "VALS", 4u) == 0 ? is_piece_of_values(f, from, off, len) : memcmp(s, "SECS", 4u) == 0 && (off - from) % 4096u == 0u && len == 4096u;
             end = from + size;
         }
         return times != 0u && off == end && len == times - end;
@@ -349,6 +360,11 @@ struct zones { /* a set of zones: a table for each file with points, once here a
     uint64_t sizes[MAX_FILES / 2];
     int open; /* there: nothing of their beginnings is missing any more */
 };
+struct asked_column { /* of the points' values: names, or numbers with some decimals */
+    char name[33], names[8][40];
+    int is_names, decimals, count; /* count: of the names below that are known */
+    double low, high;
+};
 struct data {
     struct gpsw_ds *here, *there;
     const unsigned char *head; /* the .gpsm, or the start of the .gpt2 */
@@ -361,6 +377,9 @@ struct data {
         int64_t ts;
     } place[PLACES]; /* of points in the file */
     int places, has_time, exact; /* exact: it knows the points' seconds */
+    char v[17]; /* its version */
+    struct asked_column columns[8];
+    int column_count;
     int64_t t_min, t_max, t_step, grid; /* grid: where its first time step begins */
     struct zones zones[MAX_SETS];
     int sets;
@@ -386,7 +405,6 @@ static struct gpsw_ds *open_with(const struct data *d, uint32_t len, uint32_t pa
 static const char *open_there(struct data *d)
 {
     const struct host_file *side = d->side < 0 ? NULL : &files[d->side];
-    const int at_once = side != NULL && !d->no_pages; /* all that it needs is in the sidecar's start */
     if (d->there != NULL)
         gpsw_close(d->there);
     d->there = NULL;
@@ -411,7 +429,7 @@ static const char *open_there(struct data *d)
         const int done = d->there != NULL, missing = gpsw_remote_missing() != 0u, damaged = gpsw_remote_damaged();
         if (done && (missing || damaged))
             die("a dataset is open although its index isn't all here, and right");
-        if (done || at_once || (!missing && !damaged) || (lasting && wrong_total - wrong_before >= 3u)) {
+        if (done || (!missing && !damaged) || (lasting && wrong_total - wrong_before >= 3u)) {
             opening = tries > opening ? tries : opening;
             return done ? NULL : gpsw_last_error();
         }
@@ -447,15 +465,30 @@ static int64_t time_in(const char *line)
     return (year * 365 + year / 4 - year / 100 + year / 400 + of_year - 719468) * 86400 + h * 3600 + mi * 60 + s;
 }
 
+/* The reader's answer as a text of its own, with a zero at its end. */
+static char *answer_text(void)
+{
+    const uint32_t n = gpsw_out_len();
+    char *const text = malloc((size_t)n + 1u);
+    if (text == NULL)
+        die("out of memory");
+    if (n != 0u)
+        memcpy(text, gpsw_out_ptr(), n);
+    text[n] = '\0';
+    return text;
+}
+
 /* What the dataset says about itself. */
 static void describe(struct data *d, struct gpsw_ds *ds)
 {
     if (gpsw_info_json(ds) != 0)
         die("%s", gpsw_last_error());
-    const char *info = (const char *)gpsw_out_ptr();
+    char *const info = answer_text();
     const int empty = strstr(info, "\"bounds\":null") != NULL;
     for (int i = 0; i < 4; i++)
         d->box[i] = empty ? (i % 2 == 0 ? 180.0 : 85.0) * (i < 2 ? -1.0 : 1.0) : number_after(info, "\"bounds\":[", i);
+    const char *const v = strstr(info, "\"v\":\"");
+    snprintf(d->v, sizeof d->v, "%s", v != NULL ? v + 5 : "");
     d->has_time = strstr(info, "\"time\":") != NULL;
     if (d->has_time) {
         d->t_min = (int64_t)number_after(info, "\"time\":{\"min\":", 0);
@@ -464,19 +497,68 @@ static void describe(struct data *d, struct gpsw_ds *ds)
         d->exact = strstr(info, "\"grid\":") != NULL;
         d->grid = d->exact ? (int64_t)number_after(info, "\"grid\":", 0) : d->t_min;
     }
+    d->column_count = 0;
+    for (const char *at = strstr(info, "\"columns\":["); at != NULL && (at = strstr(at, "{\"name\":\"")) != NULL && d->column_count < 8; at++) {
+        struct asked_column *const c = &d->columns[d->column_count++];
+        const char *const end = at + strcspn(at, "}"), *const names = strstr(at, "\"names\":");
+        *c = (struct asked_column){.is_names = names != NULL && names < end};
+        snprintf(c->name, sizeof c->name, "%.*s", (int)strcspn(at + 9, "\""), at + 9);
+        if (!c->is_names) {
+            c->decimals = (int)number_after(at, "\"decimals\":", 0);
+            c->low = number_after(at, "\"from\":", 0);
+            c->high = number_after(at, "\"to\":", 0);
+        }
+    }
+    free(info);
+}
+
+/* Texts between quotes behind `name` in a JSON answer, but none that has anything to escape. */
+static int texts_after(const char *name, char *out, size_t size, int most)
+{
+    char *const text = answer_text();
+    int found = 0;
+    for (const char *at = text; found < most && (at = strstr(at, name)) != NULL;) {
+        at += strlen(name);
+        const size_t n = strcspn(at, "\"\\");
+        if (at[n] == '"' && n > 0u && n < size)
+            snprintf(out + size * (size_t)found++, size, "%.*s", (int)n, at);
+    }
+    free(text);
+    return found;
+}
+
+/* A question about the dataset that is here, whose answer is needed for others. */
+static int ask_here(const struct data *d, const char *target)
+{
+    return gpsw_ask(d->here, "GET", target, "", "https", "maps.example") == 200;
 }
 
 /* Questions that aren't about nothing need places and times of points. This takes some from a box. */
 static void add_places(struct data *d, const char *box, int upto, uint32_t rows)
 {
-    if (gpsw_export_csv(d->here, box, 0, 0, 0, rows, d->has_time) != 0)
+    char target[400];
+    const int n = snprintf(target, sizeof target, "/api/datasets/x/export.csv?bbox=%s&limit=%" PRIu32 "%s", box, rows, d->has_time ? "&include_time=1" : "");
+    if (n < 0 || (size_t)n >= sizeof target || !ask_here(d, target))
         return;
-    const char *line = (const char *)gpsw_out_ptr();
+    char *const text = answer_text();
+    const char *line = text;
     while ((line = strchr(line, '\n')) != NULL && line[1] != '\0' && d->places < upto) {
         d->place[d->places].lon = number_after(line, "\n", 0);
         d->place[d->places].lat = number_after(line, "\n", 1);
         d->place[d->places++].ts = d->has_time ? time_in(line + 1) : 0;
         line++;
+    }
+    free(text);
+}
+
+/* Which names the points have in columns of names. */
+static void find_names(struct data *d)
+{
+    for (int i = 0; i < d->column_count; i++) {
+        char target[100];
+        snprintf(target, sizeof target, "/api/datasets/x/values?by=%s", d->columns[i].name);
+        if (d->columns[i].is_names && ask_here(d, target))
+            d->columns[i].count = texts_after("{\"name\":\"", d->columns[i].names[0], sizeof d->columns[i].names[0], 8);
     }
 }
 
@@ -485,33 +567,89 @@ static const char *open_zones(struct data *d, struct gpsw_ds *ds)
 {
     for (int i = 0; i < d->sets; i++) {
         struct zones *z = &d->zones[i];
+        char target[100];
+        snprintf(target, sizeof target, "/api/datasets/x/zonal?zones=%s", z->name);
         z->ids = 0;
-        if (gpsw_zone_open(ds, z->name, z->here, z->sizes) != 0 || gpsw_zonal(ds, z->name, NULL, 0, 0, 0, 0u, 0) != 0)
+        if (gpsw_zone_open(ds, z->name, z->here, z->sizes) != 0 || gpsw_ask(ds, "GET", target, "", "https", "maps.example") != 200)
             return gpsw_last_error();
-        const char *at = (const char *)gpsw_out_ptr(), *const end = at + gpsw_out_len(); /* no zero follows this text */
-        for (; z->ids < 16 && end - at > 7; at++) {
-            if (memcmp(at, "{\"id\":\"", 7u) != 0)
-                continue;
-            size_t n = 7u;
-            while (at + n < end && at[n] != '"' && at[n] != '\\')
-                n++;
-            if (at + n < end && at[n] == '"' && n - 7u <= 64u)
-                snprintf(z->id[z->ids++], sizeof z->id[0], "%.*s", (int)n - 7, at + 7);
-        }
+        z->ids = texts_after("{\"id\":\"", z->id[0], sizeof z->id[0], 16);
     }
     return NULL;
 }
 
 /* ---- Questions ---- */
+enum kind { TILE, COUNT, HISTOGRAM, HOTSPOTS, EXPORT, ZONAL, VALUES, DESCRIPTION, TILEJSON };
 struct question {
-    int kind, has_time, has_diff, include_time, headers_only, set, format;
+    enum kind kind;
+    int png, poly, has_time, has_diff, include_time, include_values, set, version; /* version: 1 the right one, 2 another */
     unsigned z;
-    uint32_t x, y, bins, limit, k;
+    uint32_t x, y, bins, limit, k, max;
     int64_t t0, t1, t0b, t1b;
     uint64_t every;
-    char zone[65];
-    char shape[2048], says[2400];
+    const char *format;
+    char shape[2048], zone[200], where[600], of[33], by[33];
+    const char *method;
+    char tags[80]; /* the answer that the client has already */
+    char target[4096];
 };
+
+/* One more parameter: a ? comes before the first one, an & before the others. */
+static void add(struct question *q, const char *format, ...)
+{
+    const size_t n = strlen(q->target);
+    va_list ap;
+    q->target[n] = strchr(q->target, '?') == NULL ? '?' : '&';
+    va_start(ap, format);
+    const int more = vsnprintf(q->target + n + 1u, sizeof q->target - n - 1u, format, ap);
+    va_end(ap);
+    if (more < 0 || (size_t)more >= sizeof q->target - n - 1u)
+        die("a question is too long");
+}
+
+/* The question as a request. */
+static void write_down(const struct data *d, struct question *q)
+{
+    static const char *const PATH[] = {"", "/count", "/histogram", "/hotspots", "/export.csv", "/zonal", "/values", "", "/tilejson.json"};
+    const int times = q->has_time && q->kind != HISTOGRAM && q->kind != DESCRIPTION && q->kind != TILEJSON;
+    if (q->kind == TILE)
+        snprintf(q->target, sizeof q->target, "/tiles/x/%u/%" PRIu32 "/%" PRIu32 ".%s", q->z, q->x, q->y, q->png ? "png" : "counts");
+    else
+        snprintf(q->target, sizeof q->target, "/api/datasets/x%s", PATH[q->kind]);
+    if (q->shape[0] != '\0')
+        add(q, "%s=%s", q->poly ? "poly" : "bbox", q->shape);
+    if (q->kind == ZONAL)
+        add(q, "zones=%s", d->zones[q->set].name);
+    if (q->zone[0] != '\0')
+        add(q, "zone=%s", q->zone);
+    if (times)
+        add(q, "t0=%" PRId64 "&t1=%" PRId64, q->t0, q->t1);
+    if (times && q->has_diff && (q->kind == HOTSPOTS || (q->kind == TILE && q->png)))
+        add(q, "t0b=%" PRId64 "&t1b=%" PRId64, q->t0b, q->t1b);
+    if (q->bins != 0u)
+        add(q, "bins=%" PRIu32, q->bins);
+    if (q->limit != 0u)
+        add(q, "limit=%" PRIu32, q->limit);
+    if (q->k != 0u)
+        add(q, "k=%" PRIu32, q->k);
+    if (q->max != 0u)
+        add(q, "max=%" PRIu32, q->max);
+    if (q->include_time)
+        add(q, "include_time=1");
+    if (q->include_values)
+        add(q, "include_values=1");
+    if (q->every != 0u)
+        add(q, "every=%" PRIu64, q->every);
+    if (q->of[0] != '\0')
+        add(q, "of=%s", q->of);
+    if (q->by[0] != '\0')
+        add(q, "by=%s", q->by);
+    if (q->where[0] != '\0')
+        add(q, "where=%s", q->where);
+    if (q->format != NULL)
+        add(q, "format=%s", q->format);
+    if (q->version != 0 && q->kind != DESCRIPTION && q->kind != TILEJSON && q->kind != HOTSPOTS)
+        add(q, "%s=%s", q->kind == TILE ? "v" : "snapshot", q->version == 1 ? d->v : "0123456789abcdef");
+}
 
 static int64_t near_ts; /* of the point that the question is about */
 
@@ -595,13 +733,22 @@ static void random_box(const struct data *d, double lon, double lat, char *out, 
                  fmin(180.0, lon + w * unit()), fmin(85.05, lat + h * unit()));
 }
 
+/* A text as part of a parameter's value. */
+static void escaped(char *out, size_t size, const char *text)
+{
+    size_t n = strlen(out);
+    for (; *text != '\0' && n + 4u < size; text++)
+        n += (size_t)snprintf(out + n, size - n, strchr("-_.", *text) != NULL || (*text >= '0' && *text <= '9') || (*text >= 'a' && *text <= 'z') ? "%c" : "%%%02X",
+                              (unsigned char)*text);
+}
+
 static void random_zones(const struct data *d, struct question *q)
 {
     const struct zones *z = &d->zones[q->set = (int)below((uint64_t)d->sets)];
     const uint64_t steps = d->has_time ? (uint64_t)((d->t_max - d->t_min) / d->t_step) + 1u : 1u;
-    q->format = below(10u) == 0u ? 2 : (int)below(2u);
+    q->format = below(10u) == 0u ? "gpzone" : below(2u) == 0u ? "json" : "csv";
     if (below(3u) == 0u && z->ids > 0)
-        snprintf(q->zone, sizeof q->zone, "%s", below(20u) == 0u ? "nobody" : z->id[below((uint64_t)z->ids)]);
+        escaped(q->zone, sizeof q->zone, below(20u) == 0u ? "nobody" : z->id[below((uint64_t)z->ids)]);
     if (below(3u) != 0u) /* from a few numbers for each zone to more than there may be */
         q->every = d->has_time ? (uint64_t)d->t_step * (1u + steps / (1u + below(below(9u) == 0u ? steps : 100u))) : below(3u);
     if (below(30u) == 0u)
@@ -610,14 +757,58 @@ static void random_zones(const struct data *d, struct question *q)
         q->t0 -= q->t0 > d->grid && q->t0 <= d->t_max ? (q->t0 - d->grid) % d->t_step : 0;
         q->t1 += q->t1 > d->grid && q->t1 <= d->t_max ? d->t_step - 1 - (q->t1 - d->grid) % d->t_step : 0;
     }
-    snprintf(q->says, sizeof q->says, "zonal %s zone='%s' every=%" PRIu64 " format=%d", z->name, q->zone, q->every, q->format);
+}
+
+/* One or two conditions on the points' values: some names, or numbers from one to another. */
+static void random_conditions(const struct data *d, struct question *q)
+{
+    const int first = (int)below((uint64_t)d->column_count), n = d->column_count > 1 && below(3u) == 0u ? 2 : 1;
+    char text[400] = "";
+    for (int i = 0; i < n; i++) {
+        const struct asked_column *c = &d->columns[(first + i) % d->column_count];
+        size_t at = strlen(text);
+        at += (size_t)snprintf(text + at, sizeof text - at, "%s%s:", i > 0 ? ";" : "", c->name);
+        if (below(12u) == 0u) {
+            snprintf(text + at, sizeof text - at, "%s", c->is_names || below(2u) == 0u ? "" : "any"); /* those without a value, or with any */
+        } else if (c->is_names && c->count > 0) {
+            for (int left = 1 + (int)below(3u), k = (int)below((uint64_t)c->count); left > 0 && k < c->count; left--, k += 1 + (int)below(3u)) {
+                for (const char *s = c->names[k]; *s != '\0' && at + 5u < sizeof text; s++) /* in this language, too, %XX is a byte of a name */
+                    at += (size_t)snprintf(text + at, sizeof text - at, strchr(",;:%.", *s) != NULL ? "%%%02X" : "%c", (unsigned char)*s);
+                at += (size_t)snprintf(text + at, sizeof text - at, ",");
+            }
+            text[at - 1u] = '\0'; /* the last comma */
+        } else if (!c->is_names) {
+            const double from = c->low + pow(unit(), 3.0) * (c->high - c->low), to = from + pow(unit(), 2.0) * (c->high - from);
+            if (below(4u) != 0u)
+                at += (size_t)snprintf(text + at, sizeof text - at, "%.*f", c->decimals, from);
+            at += (size_t)snprintf(text + at, sizeof text - at, "..");
+            if (below(4u) != 0u)
+                snprintf(text + at, sizeof text - at, "%.*f", c->decimals, to);
+        }
+    }
+    escaped(q->where, sizeof q->where, text);
+}
+
+static void random_values(const struct data *d, struct question *q)
+{
+    for (int tries = 0; tries < 3 && q->of[0] == '\0'; tries++) {
+        const struct asked_column *c = &d->columns[below((uint64_t)d->column_count)];
+        snprintf(c->is_names ? q->by : q->of, sizeof q->of, "%s", c->name);
+    }
+    if (q->by[0] == '\0' && below(2u) == 0u) /* up to more spans of time than there may be */
+        q->every = 1u + (uint64_t)((double)(d->t_max - d->t_min + 1) * pow(10.0, -5.5 * unit()));
+    q->format = below(3u) == 0u ? "csv" : NULL;
 }
 
 static void random_question(const struct data *d, struct question *q)
 {
     static const uint32_t BINS[3] = {64u, 128u, 256u};
+    static const enum kind KIND[20] = {TILE, TILE, TILE, TILE, TILE, TILE, TILE, TILE, TILE, COUNT, COUNT, COUNT, HISTOGRAM, HOTSPOTS, HOTSPOTS, EXPORT, COUNT, COUNT, HISTOGRAM, EXPORT};
+    const int which = (int)below(20u);
     memset(q, 0, sizeof *q);
-    q->kind = d->sets > 0 && below(5u) == 0u ? 20 : (int)below(20u);
+    q->kind = d->sets > 0 && below(5u) == 0u ? ZONAL : d->column_count > 0 && below(6u) == 0u ? VALUES : below(100u) == 0u ? (below(2u) == 0u ? DESCRIPTION : TILEJSON) : KIND[which];
+    q->method = below(25u) == 0u ? "HEAD" : "GET";
+    q->version = d->v[0] == '\0' || below(8u) != 0u ? 0 : below(8u) == 0u ? 2 : 1;
     double lon, lat;
     random_place(d, &lon, &lat);
     q->has_time = d->has_time && below(3u) != 0u;
@@ -626,25 +817,34 @@ static void random_question(const struct data *d, struct question *q)
     q->has_diff = q->has_time && below(4u) == 0u;
     if (q->has_diff)
         random_times(d, &q->t0b, &q->t1b);
-    if (q->kind < 9) { /* a tile */
+    if (q->kind == TILE) {
         q->z = (unsigned)below(25u);
         const double n = (double)(UINT32_C(1) << q->z), rad = lat * PI / 180.0;
         q->x = (uint32_t)fmin(n - 1.0, fmax(0.0, (lon + 180.0) / 360.0 * n));
         q->y = (uint32_t)fmin(n - 1.0, fmax(0.0, (1.0 - log(tan(rad) + 1.0 / cos(rad)) / PI) / 2.0 * n));
-        q->limit = below(3u) == 0u ? 1u + (uint32_t)below(1000u) : 0u; /* max= */
-        snprintf(q->says, sizeof q->says, "tile %u/%" PRIu32 "/%" PRIu32 " %s", q->z, q->x, q->y, q->kind < 5 ? "counts" : "png");
-        return;
+        q->png = which >= 5;
+        q->max = q->png && below(3u) == 0u ? 1u + (uint32_t)below(1000u) : 0u;
+        if (!q->png && d->column_count > 0 && below(3u) == 0u)
+            for (int i = 0; i < d->column_count; i++)
+                if (!d->columns[i].is_names && q->of[0] == '\0')
+                    snprintf(q->of, sizeof q->of, "%s", d->columns[i].name);
     }
-    if (q->kind == 20) {
+    if (d->column_count > 0 && below(q->kind == VALUES ? 2u : 5u) == 0u && (q->kind == TILE || q->kind == COUNT || q->kind == EXPORT || q->kind == VALUES))
+        random_conditions(d, q);
+    if (q->kind == ZONAL)
         random_zones(d, q);
+    if (q->kind == VALUES)
+        random_values(d, q);
+    if (q->kind == TILE || q->kind == ZONAL || q->kind == DESCRIPTION || q->kind == TILEJSON || (q->kind == VALUES && below(4u) == 0u))
         return;
-    }
+    q->poly = q->kind == VALUES ? below(3u) == 0u : which >= 16;
     random_box(d, lon, lat, q->shape, sizeof q->shape);
-    q->bins = BINS[below(3u)];
-    q->k = 1u + (uint32_t)below(8u);
-    q->limit = 1u + (uint32_t)below(below(4u) == 0u ? 20000u : 200u);
-    q->include_time = d->has_time && below(2u) == 0u;
-    if (q->kind >= 16) { /* a star, whose rays never cross */
+    q->bins = q->kind == HISTOGRAM ? BINS[below(3u)] : 0u;
+    q->k = q->kind == HOTSPOTS ? 1u + (uint32_t)below(8u) : 0u;
+    q->limit = q->kind == EXPORT ? 1u + (uint32_t)below(below(4u) == 0u ? 20000u : 200u) : 0u;
+    q->include_time = q->kind == EXPORT && d->has_time && below(2u) == 0u;
+    q->include_values = q->kind == EXPORT && d->column_count > 0 && below(2u) == 0u;
+    if (q->poly) { /* a star, whose rays never cross */
         const double r = 60.0 * pow(10.0, -5.0 * unit());
         const int corners = 3 + (int)below(9u);
         size_t at = 0u;
@@ -653,25 +853,20 @@ static void random_question(const struct data *d, struct question *q)
             at += (size_t)snprintf(q->shape + at, sizeof q->shape - at, "%s%.6f,%.6f", i > 0 ? "," : "",
                                    fmin(180.0, fmax(-180.0, lon + ray * cos(angle))), fmin(85.05, fmax(-85.05, lat + ray * sin(angle))));
         }
-        q->headers_only = below(8u) == 0u;
-        q->bins = below(3u) == 0u && d->has_time ? q->bins : 0u;
-        q->limit = q->bins == 0u && below(2u) == 0u ? q->limit : 0u;
-        q->has_time = q->has_time && q->bins == 0u;
     }
-    static const char *const KIND[11] = {"count", "count", "count", "histogram", "hotspots", "hotspots", "export", "poly", "poly", "poly", "poly"};
-    snprintf(q->says, sizeof q->says, "%s %s bins=%" PRIu32 " limit=%" PRIu32 " k=%" PRIu32 " times=%d head=%d", KIND[q->kind - 9], q->shape,
-             q->bins, q->limit, q->k, q->include_time, q->headers_only);
 }
 
 /* The question before, about another time: as a page asks when somebody drags one end of its timeline. */
 static void next_question(const struct data *d, struct question *q)
 {
-    if (q->says[0] == '\0' || !d->has_time || q->kind == 12 || (q->kind >= 16 && q->bins != 0u) || below(3u) != 0u) {
+    if (q->target[0] == '\0' || !d->has_time || q->kind == HISTOGRAM || q->kind == DESCRIPTION || q->kind == TILEJSON || below(3u) != 0u) {
         random_question(d, q);
+        write_down(d, q);
         return;
     }
     const struct question was = *q;
     random_times(d, &q->t0, &q->t1);
+    q->tags[0] = '\0';
     q->has_time = 1;
     if (was.has_time && below(4u) == 0u)
         q->has_time = q->has_diff = 0;
@@ -679,77 +874,67 @@ static void next_question(const struct data *d, struct question *q)
         q->t0 = was.t0 < q->t1 ? was.t0 : q->t1;
     else if (was.has_time)
         q->t1 = was.t1 > q->t0 ? was.t1 : q->t0;
+    write_down(d, q);
 }
 
 #define WRONG_TABLE (-99)
 
-/* As the page's worker does it: the first question about a set of zones on the server opens its tables, in each of its runs, until nothing of
- * their beginnings is missing. */
-static int ask_zones(struct data *d, struct gpsw_ds *ds, const struct question *q)
+static int request(struct gpsw_ds *ds, const struct question *q)
 {
-    struct zones *z = &d->zones[q->set];
-    if (ds == d->there && !z->open) {
-        const int rc = gpsw_zone_open(ds, z->name, z->there, NULL);
-        if (gpsw_remote_missing() == 0u && !gpsw_remote_damaged()) {
-            if (rc != 0)
-                return WRONG_TABLE;
-            z->open = 1;
-        }
-    }
-    return gpsw_zonal(ds, z->name, q->zone[0] != '\0' ? q->zone : NULL, q->has_time, q->t0, q->t1, q->every, q->format);
+    return gpsw_ask(ds, q->method, q->target, q->tags, "https", "maps.example");
 }
 
+/* As the page's worker does it: the first question about a set of zones on the server opens its tables, in each of its runs, until nothing of
+ * their beginnings is missing. */
 static int ask(struct data *d, struct gpsw_ds *ds, const struct question *q)
 {
-    if (q->kind == 20)
-        return ask_zones(d, ds, q);
-    if (q->kind < 5)
-        return gpsw_tile_counts(ds, q->z, q->x, q->y, q->has_time, q->t0, q->t1);
-    if (q->kind < 9)
-        return gpsw_tile_png(ds, q->z, q->x, q->y, q->has_time, q->t0, q->t1, q->has_diff, q->t0b, q->t1b, q->limit);
-    if (q->kind < 12)
-        return gpsw_count(ds, q->shape, q->has_time, q->t0, q->t1);
-    if (q->kind == 12)
-        return gpsw_histogram(ds, q->shape, q->bins);
-    if (q->kind < 15)
-        return gpsw_hotspots(ds, q->shape, q->has_time, q->t0, q->t1, q->has_diff, q->t0b, q->t1b, q->k);
-    if (q->kind == 15)
-        return gpsw_export_csv(ds, q->shape, q->has_time, q->t0, q->t1, q->limit, q->include_time);
-    return gpsw_poly(ds, q->shape, q->has_time, q->t0, q->t1, q->bins, q->limit, q->include_time, q->headers_only);
+    const int status = request(ds, q);
+    if (status != ASK_ZONES_FIRST || ds != d->there)
+        return status;
+    const struct zones *z = &d->zones[q->set];
+    if (strcmp(gpsw_last_error(), z->name) != 0)
+        die("%s: the reader wants the zones '%s'", q->target, gpsw_last_error());
+    const int rc = gpsw_zone_open(ds, z->name, z->there, NULL);
+    if (rc != 0 && gpsw_remote_missing() == 0u && !gpsw_remote_damaged())
+        return WRONG_TABLE;
+    return rc == 0 ? request(ds, q) : ASK_ZONES_FIRST;
 }
 
 struct answer {
-    int rc;
+    int status;
     uint32_t len;
-    uint64_t u[3];
-    unsigned char *bytes;
-    char error[256];
+    char *bytes;
+    char head[640], error[330]; /* the lines about it, or what was wrong */
 };
 
-static void take_answer(struct answer *a, int rc)
+static void take_answer(struct answer *a, const struct question *q, int status)
 {
-    a->rc = rc;
-    a->len = rc == 0 ? gpsw_out_len() : 0u;
-    for (int i = 0; i < 3; i++)
-        a->u[i] = rc == 0 ? gpsw_out_u64(i) : 0u;
-    a->bytes = malloc((size_t)a->len + 1u);
-    if (a->bytes == NULL)
-        die("out of memory");
-    if (a->len != 0u)
-        memcpy(a->bytes, gpsw_out_ptr(), a->len);
-    a->bytes[a->len] = '\0';
-    snprintf(a->error, sizeof a->error, "%s", rc != 0 ? gpsw_last_error() : "");
+    const int is_error = status != 200 && status != 304;
+    a->status = status;
+    a->len = gpsw_out_len();
+    a->bytes = answer_text();
+    snprintf(a->head, sizeof a->head, "%s", gpsw_head());
+    snprintf(a->error, sizeof a->error, "%s", is_error ? gpsw_last_error() : "");
+    if ((a->len != 0u) != (status == 200 && strcmp(q->method, "HEAD") != 0) || (a->head[0] == '\0') != is_error || (is_error && ((status < 400 && status != ASK_ZONES_FIRST) || a->error[0] == '\0')))
+        die("%s %s: %d with %" PRIu32 " bytes, '%s', '%s'", q->method, q->target, status, a->len, a->head, a->error);
 }
 
 static const char *text_of(const struct answer *a)
 {
-    return a->bytes[0] >= ' ' && a->bytes[0] < 127u ? (const char *)a->bytes : "(not text)";
+    return a->bytes[0] >= ' ' && a->bytes[0] < 127 ? a->bytes : "(not text)";
 }
 
 static int same_answer(const struct answer *a, const struct answer *b)
 {
-    return a->rc == b->rc && a->len == b->len && memcmp(a->bytes, b->bytes, a->len) == 0 && memcmp(a->u, b->u, sizeof a->u) == 0 &&
+    return a->status == b->status && a->len == b->len && memcmp(a->bytes, b->bytes, a->len) == 0 && strcmp(a->head, b->head) == 0 &&
            strcmp(a->error, b->error) == 0;
+}
+
+static void must_be_the_same(const char *data, const struct question *q, const struct answer *here, const struct answer *there)
+{
+    if (!same_answer(here, there))
+        die("%s: %s %s %s: other answers\nhere:  %d, %" PRIu32 " bytes %s%s%.300s\nthere: %d, %" PRIu32 " bytes %s%s%.300s", data, q->method, q->target, q->tags,
+            here->status, here->len, here->head, here->error, text_of(here), there->status, there->len, there->head, there->error, text_of(there));
 }
 
 enum outcome { ANSWERED, SPOILED, GIVEN_UP };
@@ -768,23 +953,23 @@ static enum outcome ask_there(struct data *d, const struct question *q, struct a
             if (rc == WRONG_TABLE && lasting)
                 return SPOILED;
             if (rc == WRONG_TABLE)
-                die("%s: %s", q->says, gpsw_last_error());
-            take_answer(got, rc);
+                die("%s: %s", q->target, gpsw_last_error());
+            take_answer(got, q, rc);
             return ANSWERED;
         }
         if (gpsw_remote_damaged() && wrong_total == wrong) {
             if (lying)
                 return SPOILED;
-            die("%s: something is wrong, but the reader doesn't say what: %s", q->says, gpsw_last_error());
+            die("%s: something is wrong, but the reader doesn't say what: %s", q->target, gpsw_last_error());
         }
         if (want_count == 0u && wrong_total == wrong)
-            die("%s: something is missing, but nothing is asked for", q->says);
+            die("%s: something is missing, but nothing is asked for", q->target);
         if (lasting && wrong_total - wrong_before >= 3u)
             return SPOILED;
         if (below(50u) == 0u)
             return GIVEN_UP;
         if (round == 5000u)
-            die("%s: no answer after %" PRIu64 " rounds", q->says, round);
+            die("%s: no answer after %" PRIu64 " rounds", q->target, round);
         deliver();
     }
 }

@@ -196,9 +196,9 @@ def test_every_snapshot_refusal_with_its_status_and_text():
                         assert h["cache-control"] == "no-store", (what, poly[:9], snap, h)
                 assert server.get(f"/api/datasets/two/{what}?poly={'&bins=64' if what == 'histogram' else ''}&snapshot={other}")[::2] == (
                     400, f"400 {limit}\n".encode())  # no text at all is a missing parameter
-            for what, text in [("count", "count takes bbox or poly and optional t0, t1, snapshot"),
+            for what, text in [("count", "count takes bbox or poly and optional t0, t1, where, snapshot"),
                                ("histogram", "histogram takes bbox or poly, bins and optional snapshot"),
-                               ("export.csv", "export takes bbox or poly, optional limit, t0, t1, include_time, snapshot")]:
+                               ("export.csv", "export takes bbox or poly, optional limit, t0, t1, where, include_time, include_values, snapshot")]:
                 st, _, body = server.get(f"/api/datasets/two/{what}?bbox={box}&snap=1")
                 assert (st, body) == (400, f"400 unknown parameter: {text}\n".encode()), (what, st, body)
 

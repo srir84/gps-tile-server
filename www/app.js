@@ -2,8 +2,8 @@
 // human dataset cards, auto-discovered Hotspots & map rings, wide bottom Timeline Dock with Peak Finder,
 // exact C diverging Time Diff (Compare A vs B), Area A vs Area B comparison, opacity & cursor tooltip,
 // 60 fps tile scrubbing, and collapsible Engine Inspector (/metrics + /healthz + Prove it).
-// The map is painted here, from the exact number of points of each pixel or each zone: hovering, the points on the screen, other colors
-// and the difference of two times need no request.
+// The map is painted here, from the exact number of points of each pixel or each zone, or from what a column's numbers add up to in it:
+// hovering, the points on the screen, other colors and the difference of two times need no request.
 "use strict";
 if (performance && typeof performance.setResourceTimingBufferSize === "function") {
   try { performance.setResourceTimingBufferSize(2000); } catch {}
@@ -17,8 +17,11 @@ const state = {
   hotspots: [],      // last /hotspots response items
   peaks: [],         // top local maxima bins on current sparkline
   viewCount: null,   // last exact points-in-view integer
+  view: null,        // the same with what its values add up to, see inWords()
+  noHist: "",        // why there is no chart over time,
+  noBoxHist: "",     // and why there is none of the selected area
   heatOpacity: 0.9,
-  committedQ: "", committedWin: null, committedContrast: false, committedCompare: null, // what the map shows
+  committedQ: "", committedWin: null, committedContrast: false, committedCompare: null, committedValues: null, // what the map shows
   behind: "", // or why the map doesn't show the time that is set
 };
 const MAX_LAT = 85.05112877980659; // Web Mercator's edge (DESIGN §9.4)
@@ -149,12 +152,61 @@ function compareWindowA(cmp = state.compare) {
 function compareWindowB(cmp = state.compare, t = state.time) {
   return t && cmp ? windowOf(t.fromIdx, t.toIdx, t) : null;
 }
-// The queries of a tile's numbers: "?t0=&t1=&v=", or to compare two of them: first that of window B, then that of A.
-function tileQueries(win = timeFilter(), cmp = state.compare, ds = state.current) {
+// ---- Values: numbers and names that points have besides their place and time, such as a ship's speed and type. One can choose by them which
+// points the page counts, and that the map shows a column's average or sum. Then all numbers on the page are about these points. What the
+// page's address says of it, and in part each question to the server: &where=type:Tanker,Cargo;speed:0.5..12&of=speed&sum=1 ----
+const isNumber = (column) => "decimals" in column; // the others have names
+const itemOf = (name) => (name === null ? "" : name === "any" ? "%61ny" : name.replace(/[%,;]/g, encodeURIComponent)); // a name in where=
+function nameOf(item) { try { return decodeURIComponent(item); } catch { return item; } }
+// The choice as far as these data have such columns. of: the column whose average is shown, or with `sum` its sum; null for the number of
+// points. only: for each column that matters what stands behind its name in where=.
+function choiceFor(ds, { of, sum, only = {} }) {
+  const columns = ds.columns || [], number = columns.find((c) => of && isNumber(c) && c.name === (of.name || of)) || null;
+  const tidy = (items) => items.split(",").map((item) => (item === "any" ? item : itemOf(nameOf(item)))).join(","); // each name written in one way
+  const kept = columns.filter((c) => Object.hasOwn(only, c.name)).map((c) => [c.name, tidy(only[c.name])]);
+  const where = encodeURIComponent(kept.map((one) => one.join(":")).join(";")).replace(/%(3A|2C|3B)/g, decodeURIComponent);
+  const query = (where && `&where=${where}`) + (number ? `&of=${number.name}` : "");
+  return { of: number, sum: !!number && !!sum && number.from >= 0, only: Object.fromEntries(kept), query, on: !!query };
+}
+state.values = state.committedValues = choiceFor({}, {});
+const readWhere = (where) => Object.fromEntries((where || "").split(";").map((one) => [one.split(":")[0], one.slice(one.indexOf(":") + 1)]));
+// What is said of some points is {count, sum, by}: how many there are, what the column's numbers add up to, in units of its last decimal, and
+// for which choice. And `weight`, if it isn't just the sum: what was added up without the signs, or for the map's view with those of whole tiles.
+const weightOf = ({ sum, weight = Math.abs(sum) }) => weight;
+const about = (...all) => (all.some((one) => one.count && weightOf(one) > 2 ** 51) ? "≈ " : ""); // beyond that a digit may be lost
+const amountOf = ({ count, sum, by }) => (by.of ? (by.sum ? sum : sum / count) / 10 ** by.of.decimals : count);
+// The same as a fraction: so each digit that is shown is right. An average gets one more than the column's numbers have, and halves are rounded
+// away from zero, as the server does it.
+const fractionOf = ({ count, sum, by }) => (by.of ? [BigInt(sum), BigInt(by.sum ? 1 : count)] : [BigInt(count), 1n]);
+function changeOf(now, before) {
+  const [a, m] = fractionOf(now), [b, n] = fractionOf(before);
+  return [a * n - b * m, m * n];
+}
+function amountText([a, m], { of, sum }) {
+  if (!m) return "–"; // the average of nothing
+  const digits = of ? of.decimals + !sum : 0, units = ((a < 0n ? -a : a) * (of && !sum ? 20n : 2n) + m) / (2n * m);
+  const text = String(units).padStart(digits + 1, "0"), point = text.length - digits;
+  return (a < 0n && units ? "-" : "") + format(BigInt(text.slice(0, point))) + (digits ? `.${text.slice(point)}` : "");
+}
+const amount = (one) => about(one) + amountText(fractionOf(one), one.by);
+function changeText(now, before) {
+  const change = changeOf(now, before);
+  return (change[1] ? about(now, before) + (change[0] >= 0n ? "+" : "") : "") + amountText(change, now.by);
+}
+const nameFor = ({ of, sum }) => (of ? `${sum ? "sum of" : "average"} ${of.name}` : "");
+// "45 points", "average speed 10.32 · 45 points", or of two times "average speed 10.32 → 11.20 (+0.88)"
+function inWords(now, before) {
+  const { by } = now, what = by.of ? `${nameFor(by)} ` : "", points = `${format(now.count)} point${now.count === 1 ? "" : "s"}`;
+  if (!before) return what ? `${what}${amount(now)} · ${points}` : points;
+  return `${what}${amount(before)} → ${amount(now)} (${changeText(now, before)})`;
+}
+
+// The queries of a tile's numbers: "?t0=&t1=&where=&of=&v=", or to compare two of them: first that of window B, then that of A.
+function tileQueries(win = timeFilter(), cmp = state.compare, values = state.values) {
+  const { v } = state.current;
   const one = (w) => {
-    const parts = w ? [`t0=${w.t0}`, `t1=${w.t1}`] : [];
-    if (ds.v) parts.push(`v=${ds.v}`);
-    return parts.length ? `?${parts.join("&")}` : "";
+    const query = (w ? `&t0=${w.t0}&t1=${w.t1}` : "") + values.query + (v ? `&v=${v}` : "");
+    return query && `?${query.slice(1)}`;
   };
   return cmp && state.time ? [one(win), one(compareWindowA(cmp))] : [one(win)];
 }
@@ -168,9 +220,66 @@ const PALETTES = { // from few points to many, evenly spaced on a log scale; the
 };
 const FEWER = [0x1d4ed8, 0x38bdf8, 0xe0f2fe], MORE = [0xb91c1c, 0xf97316, 0xfef08a];
 const paint = { palette: "heat", top: 1, least: 1 };
+function nice(n, down) { // the next of 1, 2, 5, 10, 20 ...
+  const ten = 10 ** Math.floor(Math.log10(n));
+  return ten * (down ? [5, 2].find((k) => k * ten <= n) || 1 : [1, 2, 5].find((k) => k * ten >= n) || 10);
+}
+// A pixel's average or sum in units of the column's last decimal, or how much it has changed. NaN: it has too few points to be shown.
+function valueAt(now, before, i, sum) {
+  const n = now.counts[i], m = before ? before.counts[i] : n;
+  if ((sum ? Math.max(n, m) : Math.min(n, m)) < paint.least) return NaN; // of two times an average needs points in both, a sum in one
+  const value = sum ? now.sums[i] : now.sums[i] / n;
+  return before ? value - (sum ? before.sums[i] : before.sums[i] / m) : value;
+}
+// Under a choice of values the colors go by the tiles on the screen: measured is [low, top] for them. Averages: from the one that a 20th of the
+// pixels are below to the one that a 20th are above. Sums: from the one that a tenth are below, or a 10,000th of the largest, but at least from
+// one unit. Points: from 1.
+let measured = null;
+function measure() {
+  const { of, sum } = state.committedValues, cmp = !!state.committedCompare;
+  const tiles = collectCurrentTiles(map.getZoom()).map(({ el }) => el.dataset.q === state.committedQ && el.parts).filter(Boolean);
+  if (!tiles.length) return null;
+  if (!of) return [1, nice(Math.max(1, ...tiles.flat().map((part) => part.max)))];
+  let some = [], every = 1, seen = 0, most = 1; // at most 40,000 of the pixels, evenly spread
+  for (const [now, before] of tiles) {
+    for (let i = 0; i < now.counts.length; i++) {
+      let v = valueAt(now, before, i, sum);
+      if (Number.isNaN(v)) continue;
+      if (cmp) v = Math.abs(v);
+      if (v > most) most = v;
+      if (seen++ % every) continue;
+      some.push(v);
+      if (some.length === 40000) { some = some.filter((_, k) => k % 2 === 0); every *= 2; }
+    }
+  }
+  if (!some.length) some = [0];
+  some.sort((a, b) => a - b);
+  const at = (share) => some[Math.round(share * (some.length - 1))];
+  if (sum) return [Math.max(cmp ? 0 : nice(at(0.1), true), nice(most) / 1e4, 1), nice(most)];
+  // In steps of 5, 0.5 and so on. In numbers so large that a browser has no such digits for them, in larger ones.
+  const low = cmp ? 0 : at(0.05), top = at(0.95), step = Math.max(10 ** Math.floor(Math.log10(top - low || 1)) / 2, Math.abs(low) / 2 ** 50);
+  const from = Math.floor(low / step) * step;
+  return [from, Math.max(Math.ceil(top / step) * step, from + step)];
+}
+// Once the time stands still, the colors and the lists of names go by what is on the screen now. While it plays or a slider moves, the colors
+// stay the same, so that the pictures can be compared.
+function settle() {
+  if (playing || brushDrag || timeTimer) return;
+  if (state.committedValues.on) {
+    const before = String(measured);
+    measured = measure();
+    if (String(measured) !== before) repaint(); else updateLegend();
+  }
+  listNames();
+}
 // Up to and from how many points the color is the darkest and the brightest. For a pixel 1, and the most there are at this zoom. With
 // "Scale", and to compare, the share of that for the length of the window. The slider under the legend lowers the upper one.
 function scaleFor(z, win, contrastOn, cmp) {
+  const { on, of, sum } = state.committedValues;
+  if (on) {
+    const [low, top] = (measured = measured || measure()) || [1, 1];
+    return [low, of && !sum ? low + (top - low) * paint.top : Math.max(Math.round(low * (top / low) ** paint.top), low)];
+  }
   const t = state.time, w = win || { fromIdx: 0, toIdx: t && t.maxBucket };
   let most = zonesFilled() ? zones.top : state.current.max_pixel[Math.min(z, 24)] || 1;
   if (t && (cmp || (contrastOn && win))) {
@@ -188,24 +297,29 @@ const committedTop = () => committedScale()[1];
 const shareOf = (n, top, low = 1) => (top > low ? Math.min(Math.log(n / low) / Math.log(top / low), 1) : 1); // where between the two a number is
 function updateLegend() {
   if (!state.current) return;
-  const [low, top] = committedScale(), diffOn = !!state.committedCompare, least = Math.min(Math.max(paint.least, low), top);
-  const from = least < top ? Math.min(shareOf(least, top, low), 0.9999) : 0.9999; // where on the palette the bar begins
-  const filled = zonesFilled(), per = filled ? (zones.perKm2 ? "KM²" : "ZONE") : "PIXEL", show = filled ? fmtDensity : format;
+  const { on, of, sum } = state.committedValues, average = of && !sum;
+  const [low, top] = committedScale(), diffOn = !!state.committedCompare, least = of ? low : Math.min(Math.max(paint.least, low), top);
+  const from = of ? 0 : least < top ? Math.min(shareOf(least, top, low), 0.9999) : 0.9999; // where on the palette the bar begins
+  const filled = zonesFilled(), per = filled ? (zones.perKm2 ? "KM²" : "ZONE") : "PIXEL";
+  const show = of ? (n) => (n / 10 ** of.decimals).toLocaleString("en-US", { maximumFractionDigits: of.decimals + 1 }) : filled ? fmtDensity : format;
+  const mid = average ? (low + top) / 2 : top >= 100 * least ? Math.sqrt(top * least) : null, short = of ? show : fmtCompact;
   document.body.classList.toggle("compare-map", diffOn);
   $("legend-bar").classList.toggle("diff-bar", diffOn);
   $("palette").disabled = diffOn;
   $("legend-bar").style.background = diffOn ? ""
     : `linear-gradient(90deg, ${PALETTES[paint.palette].map((c, i) => `#${c.toString(16).padStart(6, "0")} ${(100 * (i / 4 - from)) / (1 - from)}%`).join(", ")})`;
-  $("legend-title").textContent = diffOn ? `CHANGE (B − A PER ${per})` : `POINTS PER ${per}`;
-  $("legend-note").textContent = (paint.least > 1 ? `Hidden: ${diffOn ? "changes under" : "fewer than"} ${format(paint.least)}. ` : "") + (diffOn
-    ? `Blue = fewer · transparent = unchanged${paint.least > 1 ? " or hidden" : ""} · Red/Yellow = surge.`
+  $("legend-title").textContent = of ? `${nameFor(state.committedValues).toUpperCase()}${diffOn ? " (B − A)" : sum ? " PER PIXEL" : ""}`
+    : diffOn ? `CHANGE (B − A PER ${per})` : `POINTS PER ${per}`;
+  $("legend-note").textContent = (paint.least > 1 ? `Hidden: ${diffOn && !of ? "changes under" : "fewer than"} ${format(paint.least)}${of ? " points" : ""}. ` : "") + (diffOn
+    ? `Blue = ${of ? "less" : "fewer"} · transparent = unchanged${paint.least > 1 ? " or hidden" : ""} · Red/Yellow = ${of ? "more" : "surge"}.`
+    : average ? "From the lowest averages on the screen to the highest." : on ? "Log scale · up to the most on the screen."
     : filled ? "Log scale · the same at every zoom." : "Log scale · identical across all tiles at this zoom.");
-  $("legend-min").textContent = diffOn ? `-${fmtCompact(top)}` : (low < least || !filled ? "" : "≤ ") + show(least);
-  $("legend-mid").textContent = diffOn ? "0" : top >= 100 * least ? show(filled ? Math.sqrt(top * least) : Math.round(Math.sqrt(top * least))) : "";
-  $("legend-max").textContent = diffOn ? `+${fmtCompact(top)}` : show(top);
-  for (const [id, n] of [["paint-least", paint.least], ["paint-top", top]]) {
-    $(`${id}-val`).textContent = fmtCompact(n);
-    $(id).setAttribute("aria-valuetext", `${show(n)} points`);
+  $("legend-min").textContent = diffOn ? `-${short(top)}` : (of || (filled && low >= least) ? "≤ " : "") + show(least);
+  $("legend-mid").textContent = diffOn ? "0" : mid === null ? "" : show(filled || of ? mid : Math.round(mid));
+  $("legend-max").textContent = diffOn ? `+${short(top)}` : (average ? "≥ " : "") + show(top);
+  for (const [id, n, text] of [["paint-least", paint.least, `${format(paint.least)} points`], ["paint-top", top, show(top) + (of ? "" : " points")]]) {
+    $(`${id}-val`).textContent = (id === "paint-top" ? short : fmtCompact)(n);
+    $(id).setAttribute("aria-valuetext", text);
   }
 }
 
@@ -239,6 +353,16 @@ function mixColors(top, diff) {
     let n = Math.max(Math.floor(top ** ((k + 0.5 - HALF_UP) / 31)) - 2, 1);
     while (n < 2 ** 32 - 1 && shade(n) <= k) n++;
     edges[k] = Math.min(n, 2 ** 32 - 1);
+  }
+}
+// For averages 1,024 colors, evenly from low to top. For sums, which go by a log scale, 256 for each doubling above low.
+const ONE = 32512, SHADES = 4096; // where 1 stands among the upper bits of 32-bit floats
+function mixShades(low, top, diff, sum) {
+  for (let i = 0; i < SHADES; i++) {
+    asBits[0] = ((i + ONE) << 15) + 16384;
+    const share = sum ? shareOf(asFloat[0], top / low) : Math.min(i / 1023, 1);
+    colors[i] = colorOf(diff ? MORE : PALETTES[paint.palette], share);
+    colors[SLOTS + i] = colorOf(FEWER, share);
   }
 }
 const VERTEX = `#version 300 es
@@ -300,6 +424,20 @@ function toCard(unit, numbers) {
   gl.texImage2D(gl.TEXTURE_2D, 0, gl[inside], side, side, 0, gl.RED_INTEGER, gl[type], numbers);
 }
 let picture = null;
+function paintValues(el, low, top, sum) { // averages or sums: the processor is fast enough for them
+  const [now, before] = el.parts, each = 1023 / (top - low || 1), last = sum ? SHADES - 1 : 1023;
+  picture = picture || new ImageData(256, 256);
+  const pixels = new Uint32Array(picture.data.buffer);
+  for (let i = 0; i < pixels.length; i++) {
+    const v = valueAt(now, before, i, sum), less = before !== undefined && v < 0, size = less ? -v : v;
+    if (Number.isNaN(v) || (before && v === 0)) { pixels[i] = 0; continue; }
+    let at = (size - low) * each + 0.5;
+    if (sum) { asFloat[0] = size / low; at = (asBits[0] >>> 15) - ONE; }
+    at = at < 0 ? 0 : at > last ? last : Math.floor(at);
+    pixels[i] = colors[less ? SLOTS + at : at];
+  }
+  el.firstChild.getContext("2d").putImageData(picture, 0, 0);
+}
 function paintTile(el) {
   const [now, before] = el.parts.map((part) => part.counts), to = el.firstChild.getContext("2d");
   if (gl && el.parts.every((part) => part.max < 2 ** 32 - 1)) {
@@ -320,21 +458,21 @@ function paintTile(el) {
   to.putImageData(picture, 0, 0);
 }
 // Paints those of the tiles whose numbers or colors are new.
-function draw(tiles, top, diff) {
-  const wanted = `${top} ${diff} ${paint.palette}`, look = `${wanted} ${paint.least}`;
+function draw(tiles, top, diff, low = 1) {
+  const { of, sum } = state.committedValues, wanted = `${of ? `${sum} ${low} ` : ""}${top} ${diff} ${paint.palette}`, look = `${wanted} ${paint.least}`;
   for (const el of tiles) {
     if (!el.parts || el.look === look) continue;
-    if (gl === undefined) startPainter();
+    if (gl === undefined && !of) startPainter();
     if (colorsFor !== wanted) {
       colorsFor = wanted;
-      mixColors(top, diff);
-      if (gl) {
+      if (of) mixShades(low, top, diff, sum); else mixColors(top, diff);
+      if (gl && !of) {
         gl.activeTexture(gl.TEXTURE2);
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1024, 2 * SLOTS / 1024, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(colors.buffer));
         gl.uniform1uiv(gl.edges, edges);
       }
     }
-    paintTile(el);
+    if (of) paintValues(el, low, top, sum); else paintTile(el);
     el.look = look;
     el.classList.remove("failed");
   }
@@ -353,14 +491,17 @@ function repaint() { // in other colors
   });
 }
 function paintMap() {
-  draw(shownTiles(), committedTop(), !!state.committedCompare);
+  const [low, top] = committedScale();
+  draw(shownTiles(), top, !!state.committedCompare, low);
   if (zones) { zones._redraw(); listZones(); }
 }
 const leastAt = (i) => [1, 2, 3, 5][i % 4] * 10 ** (i >> 2); // 1, 2, 3, 5, 10, 20 ...
 function readPaint() {
   paint.palette = $("palette").value;
   paint.top = $("paint-top").value / 100;
-  paint.least = leastAt(Number($("paint-least").value));
+  const least = leastAt(Number($("paint-least").value));
+  if (least !== paint.least) measured = null; // the colors go by the pixels that are left
+  paint.least = least;
 }
 function setPaint(asked) { // what the address says; whatever makes no sense there is as if it weren't there
   const number = (name, other) => (/^\d{1,9}$/.test(asked.get(name)) ? Number(asked.get(name)) : other);
@@ -423,6 +564,8 @@ function showVersion(fresh) {
   }
   invalidateScrub();
   state.current = fresh;
+  state.values = choiceFor(fresh, state.values);
+  buildValues(fresh);
   $("points").textContent = format(fresh.points);
   titleButtons();
   updateStorageMeta(fresh);
@@ -438,6 +581,8 @@ function showVersion(fresh) {
 
 // ---- Tiles: www/unpack.js unpacks them, and the last 32 MiB of them stay here ----
 const KEEP_BYTES = 32 << 20, kept = new Map(); // address -> tile, the one used last at the end
+const bytesOf = ({ counts, sums }) => counts.byteLength + (sums ? sums.byteLength : 0);
+const reasonOf = (text) => text.trim().replace(/^\d+ /, ""); // "422 that is too much work ..." without its number
 let keptBytes = 0;
 const unpackAt = new URL("unpack.js", document.currentScript.src), unpackers = []; // two of {worker, jobs}
 let lastUnpacked = 0, patience = 60000; // ms for a tile, from the request to its numbers
@@ -469,7 +614,7 @@ async function fetchNumbers(ds, path, signal, told) {
   if (!response.ok) {
     if (told) logRequest(response.status, path, "");
     if (response.status === 409) await sameVersion(ds, true); // only zones are asked for by version
-    throw new Error(`HTTP ${response.status}`);
+    throw new Error([400, 422].includes(response.status) ? reasonOf(await response.text()) : `HTTP ${response.status}`); // the server says what is wrong with the choice, or that it is too much work
   }
   const tile = path.startsWith("/api/") ? numbersOfZones(await response.json()) : await unpack(await response.arrayBuffer(), path, signal);
   const { headers } = response;
@@ -477,16 +622,16 @@ async function fetchNumbers(ds, path, signal, told) {
   if (told) told(tile, path, performance.now() - asked, wasServedFromBrowserCache(url, asked, seen));
   if (ds.v && !kept.has(path)) {
     kept.set(path, tile);
-    keptBytes += tile.counts.byteLength;
-    for (const [old, { counts }] of kept) {
+    keptBytes += bytesOf(tile);
+    for (const [old, one] of kept) {
       if (keptBytes <= KEEP_BYTES) break;
       kept.delete(old);
-      keptBytes -= counts.byteLength;
+      keptBytes -= bytesOf(one);
     }
   }
   return tile;
 }
-// The numbers of a tile: {counts, points, max, path, headers}. Who asks for the same tile at the same time shares one request; it ends when
+// The numbers of a tile: {counts, points, max, path, headers}, with a column's also {sums, decimals}. Who asks for the same tile at the same time shares one request; it ends when
 // nobody waits for it any more. `told` hears of the request, if it is a new one.
 const coming = new Map(); // address -> {tile, users, over, stop}
 function numbersOf(ds, path, signal, told) {
@@ -557,7 +702,7 @@ const Heat = L.GridLayer.extend({
     tile.append(canvas);
     // A new tile is of the time that the map shows, even if another one is set by now: that comes with a frame, for all tiles at once.
     const ds = state.current, key = `${coords.z}/${coords.x}/${coords.y}`;
-    const queries = tileQueries(state.committedWin, state.committedCompare), q = queries.join(" ");
+    const queries = tileQueries(state.committedWin, state.committedCompare, state.committedValues), q = queries.join(" ");
     tile.dataset.tile = key;
     tile.dataset.q = "";
     tile.dataset.pendingQ = q;
@@ -580,7 +725,10 @@ const Heat = L.GridLayer.extend({
     Promise.all(queries.map((query) => numbersOf(ds, tilePath(ds, key, query), tile.abort.signal, told))).then((parts) => {
       if (tile.dataset.pendingQ !== q) return;
       fillTile(tile, q, parts);
-      if (q === state.committedQ) draw([tile], topFor(coords.z, state.committedWin, state.committedContrast, state.committedCompare), !!state.committedCompare);
+      if (q === state.committedQ) {
+        const [low, top] = scaleFor(coords.z, state.committedWin, state.committedContrast, state.committedCompare);
+        draw([tile], top, !!state.committedCompare, low);
+      }
       hideError();
       refreshMortonIfVisible(key);
       tile.ready();
@@ -609,7 +757,7 @@ let heat = null;
 // borders are drawn. ----
 let zones = null, zoneSets = [], zonesAsked = 0; // the set that is shown, those there are, and how often one was asked for
 let zonesComing = null; // what openZones() is to open, until it has
-const wantedZones = () => zonesComing || (zones ? zones.wanted() : {});
+const wantedZones = () => zonesComing || (zones ? zones.wanted() : {}); // while there are some, no values can be chosen: zones count all points
 const zonesFilled = () => !!zones && !heatOn();
 const numbersOfZones = ({ points, counts }) => ({ points: points[0], counts: Float64Array.from(counts, (zone) => zone.points[0]) });
 function readZones(file) { // docs/FORMAT.md §8: names, then corners in units of a 2^32nd of the world, each as the way from the one before
@@ -763,6 +911,7 @@ function closeZones() {
   zones = null;
   hideMapTip();
   titleHotspots();
+  syncValues();
 }
 // Looks which sets of zones there are, and opens the one that is wanted, if any: {name, zone, areaA, heat, perKm2}.
 async function findZones(ds, wanted) {
@@ -780,10 +929,12 @@ async function findZones(ds, wanted) {
   $("zones-row").hidden = !zoneSets.length;
   if (wanted.name) return openZones(ds, wanted);
   zonesComing = null;
+  syncValues();
 }
 async function openZones(ds, wanted) {
   const ask = ++zonesAsked, set = zoneSets.find(({ name }) => name === wanted.name), signal = AbortSignal.timeout(patience);
   zonesComing = wanted;
+  syncValues();
   $("zones").value = set ? set.name : "";
   let next = null;
   try {
@@ -826,6 +977,7 @@ async function openZones(ds, wanted) {
   } else $("zones").value = "";
   setHeat(!zones || !!wanted.heat);
   titleHotspots();
+  syncValues();
   const [areaA, zone] = [wanted.areaA, wanted.zone].map((id) => zones && zones.list.find((one) => one.id === id && one.polygons.length)); // one without an area is nowhere
   if (areaA) {
     pinAreaA(...drawZone(areaA));
@@ -851,13 +1003,11 @@ function selectZone(zone, at) {
   countBox(boxBounds, true);
   writeAddress(true);
 }
-const changeText = (now, before) => `${format(before)} → ${format(now)} (${now >= before ? "+" : ""}${format(now - before)})`;
 function zoneText(zone) { // "Midtown Center: 25,012,332 points", or null if its numbers aren't here
   const numbers = zones.numbers();
   if (!numbers) return null;
-  const [now, before] = numbers.map((counts) => counts[zone.i]);
-  return `${zone.name}: ${before === undefined ? `${format(now)} point${now === 1 ? "" : "s"}` : changeText(now, before)}` +
-    (zones.perKm2 && before === undefined ? ` · ${fmtDensity(zones.value(zone, now))}/km²` : "");
+  const [now, before] = numbers.map((counts) => ({ count: counts[zone.i], by: state.values }));
+  return `${zone.name}: ${inWords(now, before)}${zones.perKm2 && !before ? ` · ${fmtDensity(zones.value(zone, now.count))}/km²` : ""}`;
 }
 function titleHotspots() {
   document.body.classList.toggle("zones-on", !!zones);
@@ -906,6 +1056,117 @@ $("zones-km2").addEventListener("input", (e) => {
   askHover();
   writeAddress(true);
 });
+
+// ---- The panel's section VALUES: what the map shows, and for each column which points count ----
+const make = (tag, properties, ...inside) => { const el = Object.assign(document.createElement(tag), properties); el.append(...inside); return el; };
+const RANGE = /^(?:any|none|-?\d+(?:\.\d+)?|(-?\d+(?:\.\d+)?)?\.\.(-?\d+(?:\.\d+)?)?)$/; // "5", "0.5..12", "3..", "..3"
+let builtFor = "";
+function buildValues(ds) { // anew only for other columns: an open list, or a field one is writing into, stays when the data grow
+  const columns = ds.columns || [], numbers = columns.filter(isNumber), are = JSON.stringify(columns, ["name", "decimals", "from", "to"]);
+  if (are === builtFor) { syncValues(); return; }
+  builtFor = are;
+  $("values-section").hidden = !columns.length;
+  $("values-of").replaceChildren(new Option("Number of points", ""), ...numbers.map((c) => new Option(`Average ${c.name}`, c.name)),
+    ...numbers.filter((c) => c.from >= 0).map((c) => new Option(`Sum of ${c.name}`, `${c.name} sum`)));
+  $("values-only").replaceChildren(...columns.map((column) => {
+    const { name } = column;
+    if (isNumber(column)) {
+      const input = make("input", { type: "text", placeholder: `${column.from}..${column.to}`,
+        title: `From..to, such as 5..12, 5.. or ..12; several with commas between them; "none" for points without a ${name}` });
+      input.addEventListener("change", () => {
+        const items = input.value.replace(/\s/g, "").split(",").filter(Boolean);
+        const right = items.every((item) => { const m = RANGE.exec(item); return m && !(Number(m[1]) > Number(m[2])); });
+        input.classList.toggle("invalid", !right);
+        if (right) chooseOnly(name, items.map((item) => (item === "none" ? "" : item)));
+      });
+      return Object.assign(make("label", { className: "row" }, name, input), { column });
+    }
+    const list = make("div", { className: "hs-list" });
+    list.addEventListener("change", () => chooseOnly(name, [...list.querySelectorAll("input:checked")].map((input) => input.value)));
+    const details = make("details", { className: "names", column }, make("summary", {}, name, make("b")), list);
+    details.addEventListener("toggle", listNames);
+    return details;
+  }));
+  syncValues();
+}
+function syncValues() { // the controls show the choice
+  const { of, sum, only, on } = state.values, off = !!wantedZones().name;
+  $("values-of").value = of ? of.name + (sum ? " sum" : "") : "";
+  $("values-clear").hidden = !on;
+  $("values-set").disabled = off;
+  $("values-section").title = off ? "Zones count all points: choose no zones first" : "";
+  document.body.classList.toggle("values-on", on);
+  $("zones").disabled = on;
+  $("zones-row").title = on ? "Zones count all points: clear the choice of values first" : "";
+  for (const el of $("values-only").children) {
+    const items = Object.hasOwn(only, el.column.name) ? only[el.column.name].split(",") : null, input = el.querySelector("input[type=text]");
+    if (input) {
+      input.value = items ? items.map((item) => item || "none").join(", ") : "";
+      input.classList.remove("invalid");
+    } else {
+      el.querySelector("b").textContent = items ? items.map((item) => nameOf(item) || "none").join(", ") : "all";
+      for (const check of el.querySelectorAll("input")) check.checked = !!items && items.includes(check.value);
+    }
+  }
+}
+function choose(values) { // from now on everything is counted by this
+  stopPlay(false);
+  state.values = choiceFor(state.current, values);
+  syncValues();
+  invalidateCounts();
+  applyTimeFilter(true, true);
+  loadHistogram();
+  if (box && boxBounds) loadBoxHistogram(boxesOf(boxBounds));
+}
+function chooseOnly(name, items) {
+  const only = { ...state.values.only, [name]: items.join(",") };
+  if (!items.length) delete only[name];
+  choose({ ...state.values, only });
+}
+$("values-of").addEventListener("input", () => {
+  const [of, sum] = $("values-of").value.split(" ");
+  choose({ ...state.values, of, sum });
+});
+$("values-clear").addEventListener("click", () => choose({}));
+// The names of the columns whose lists are open, those with the most points on the screen first. The other columns' conditions count, but not the
+// list's own: so it says what each name would bring.
+const NAMES_MOST = 100;
+function listNames() {
+  const ds = state.current;
+  for (const el of $("values-only").querySelectorAll("details[open]")) {
+    const { name } = el.column, only = { ...state.values.only }, list = el.querySelector(".hs-list");
+    delete only[name];
+    const by = choiceFor(ds, { ...state.values, only });
+    const paths = viewBoxes().map((area) => pathOf(ds, area, "values", `&by=${name}${timeQuery("&")}${by.query}`)), question = `${ds.v} ${by.sum} ${paths}`;
+    if (el.question === question) continue;
+    if (el.stop) el.stop.abort();
+    const stop = (el.stop = new AbortController());
+    el.question = question;
+    list.classList.add("old");
+    Promise.all(paths.map((path) => askFor(ds, path, stop.signal))).then((answers) => {
+      const names = new Map();
+      for (const group of answers.flatMap(({ answer }) => answer.groups)) {
+        const item = itemOf(group.name), one = names.get(item) || { count: 0, sum: 0, by };
+        names.set(item, addTo(one, said(group, by)));
+      }
+      const chosen = Object.hasOwn(state.values.only, name) ? state.values.only[name].split(",") : [];
+      for (const item of chosen) if (!names.has(item)) names.set(item, { count: 0, sum: 0, by });
+      const rows = [...names].sort(([, a], [, b]) => b.count - a.count), shown = rows.filter(([item], i) => i < NAMES_MOST || chosen.includes(item));
+      list.replaceChildren(...shown.map(([item, one]) => {
+        const label = nameOf(item) || `no ${name}`, check = make("input", { type: "checkbox", value: item, checked: chosen.includes(item) });
+        const number = `${by.of ? `${amount(one)} · ` : ""}${fmtCompact(one.count)}`;
+        return make("label", { className: "hs-item", title: `${label}: ${inWords(one)}` }, check, make("span", { className: "hs-name" }, label), make("span", { className: "hs-val" }, number));
+      }));
+      if (rows.length > shown.length) list.append(make("div", { className: "note" }, `and ${format(rows.length - shown.length)} more names`));
+      list.classList.remove("old");
+    }, (error) => {
+      if (error.name === "AbortError") return;
+      el.question = "";
+      list.replaceChildren(make("div", { className: "note" }, error.why ? reasonOf(error.why) : "No answer from the server."));
+      list.classList.remove("old");
+    });
+  }
+}
 
 function updateLatency(ms, label = "Last tile", src = "") {
   const el = $("latency"), lbl = $("latency-label"), srcEl = $("latency-src");
@@ -968,6 +1229,7 @@ function buildAddress() {
     else if (bb.length === 1) q.push(bb[0].replace("bbox", "box"));
   }
   if (zones) q.push(`zones=${zones.name}${heatOn() ? "&heat=1" : ""}${zones.perKm2 ? "&km2=1" : ""}`);
+  if (state.values.on) q.push(state.values.query.slice(1) + (state.values.sum ? "&sum=1" : ""));
   if (paint.palette !== "heat") q.push(`palette=${paint.palette}`);
   if (paint.top < 1) q.push(`top=${Math.round(paint.top * 100)}`);
   if (paint.least > 1) q.push(`least=${paint.least}`);
@@ -1127,7 +1389,7 @@ function updateInsightLine() {
   }
   if (state.compare && state.time) {
     const wa = compareWindowA(), wb = compareWindowB();
-    el.textContent = `Compare A (${fmtCompactSpan(wa)}) → B (${fmtCompactSpan(wb)}) · Red = surge, Blue = drop`;
+    el.textContent = `Compare A (${fmtCompactSpan(wa)}) → B (${fmtCompactSpan(wb)}) · ${state.values.of ? "Red = more, Blue = less" : "Red = surge, Blue = drop"}`;
     el.title = `Window A: ${formatUtc(wa.t0)} → ${formatUtc(wa.t1)}\nWindow B: ${formatUtc(wb.t0)} → ${formatUtc(wb.t1)}`;
     el.classList.add("diff-on");
     el.hidden = false;
@@ -1139,11 +1401,13 @@ function updateInsightLine() {
   if (Number.isFinite(state.viewCount)) {
     const pct = d.points > 0 ? Math.min(100, (state.viewCount / d.points) * 100) : 0;
     const pctStr = pct >= 1 ? `${Math.round(pct)}%` : `${pct.toFixed(1)}%`;
-    parts.push(`${fmtCompact(state.viewCount)} in view (${pctStr})`);
+    parts.push(`${fmtCompact(state.viewCount)}${state.view.by.of ? ` with ${state.view.by.of.name}` : ""} in view (${pctStr})`);
+    if (state.view.by.of) parts.push(`${nameFor(state.view.by)} ${amount(state.view)}`);
   }
+  for (const [name, where] of Object.entries(state.values.only)) parts.push(`${name}: ${where.split(",").map((item) => nameOf(item) || "none").join(", ")}`);
   if (state.peaks.length > 0) {
     const pk = state.peaks[0];
-    parts.push(`Peak ${formatShortUtc(pk.t0, pk.showSec)}`);
+    parts.push(`Peak ${formatShortUtc(pk.t0, pk.showSec)}${d.remote && !state.boxHist ? " (all points)" : ""}`); // see loadHistogram()
   }
   el.textContent = parts.join(" · ") || "…";
   el.hidden = false;
@@ -1208,7 +1472,7 @@ function whatIsShown(z) {
 function scheduleScrubFrame() {
   if (!state.current) return;
   const nothing = !heatOn() && !zones;
-  if (nothing) commitWindow(timeFilter(), state.contrast, state.compare && { ...state.compare });
+  if (nothing) commitWindow(timeFilter(), state.contrast, state.compare && { ...state.compare }, state.values);
   watchBehind();
   if (nothing) {
     if (playing) noViewCount("…"); // the server isn't asked for each step
@@ -1226,8 +1490,11 @@ function scheduleScrubFrame() {
   }, scrub.q === state.committedQ ? 0 : scrub.since + 1000 - performance.now());
 }
 // What the map shows from now on: the numbers of this window, or of two.
-function commitWindow(win, contrastOn, cmp) {
-  state.committedQ = tileQueries(win, cmp).join(" ");
+function commitWindow(win, contrastOn, cmp, values) {
+  const { query, sum } = state.committedValues;
+  if (values.query !== query || values.sum !== sum) measured = null; // another choice has another scale
+  state.committedValues = values;
+  state.committedQ = tileQueries(win, cmp, values).join(" ");
   state.committedWin = win;
   state.committedContrast = contrastOn;
   state.committedCompare = cmp;
@@ -1237,7 +1504,7 @@ async function runScrubFrame() {
   clearTimeout(scrub.timer);
   scrub.pending = false;
   const ds = state.current, z = map.getZoom(), win = timeFilter(), contrastOn = state.contrast;
-  const cmp = state.compare && { ...state.compare }, queries = tileQueries(win, cmp), q = queries.join(" ");
+  const { values } = state, cmp = state.compare && { ...state.compare }, queries = tileQueries(win, cmp, values), q = queries.join(" ");
   const tiles = whatIsShown(z), missing = ({ el }) => !el.parts || el.dataset.q !== q, need = tiles.filter(missing);
   const run = new AbortController(), { signal } = run, start = performance.now();
   Object.assign(scrub, { run, q, since: start });
@@ -1256,7 +1523,8 @@ async function runScrubFrame() {
       need.forEach((tile, i) => { if (missing(tile)) { fetched++; fillTile(tile.el, q, all[i]); } });
     }
     committed = true;
-    commitWindow(win, contrastOn, cmp);
+    commitWindow(win, contrastOn, cmp, values);
+    settle();
     // Tiles beside the screen that are of another time go: moving the map would show them.
     for (const [key, { el }] of Object.entries(heatTiles())) if (el.dataset.q !== q && el.dataset.pendingQ !== q) heat._removeTile(key);
     paintMap();
@@ -1320,12 +1588,11 @@ function formatShortUtc(sec, showSec = false) {
   if (showSec) return s;
   return s.length >= 16 ? s.slice(0, 16) + "Z" : s;
 }
-function formatStep(step) {
-  if (step % 86400 === 0) return `${step / 86400}d`;
-  if (step % 3600 === 0) return `${step / 3600}h`;
-  if (step % 60 === 0) return `${step / 60}m`;
-  return `${step}s`;
-}
+const formatStep = (step) => [[86400, "d"], [3600, "h"], [60, "m"], [1, "s"]].map(([size, unit]) => { // like 21h 20m
+  const n = Math.floor(step / size);
+  step %= size;
+  return n ? `${n}${unit}` : "";
+}).filter(Boolean).join(" ");
 function timeFilter() {
   const t = state.time;
   if (!t || (!t.linked && t.fromIdx === 0 && t.toIdx === t.maxBucket)) return null;
@@ -1358,9 +1625,16 @@ function syncBrush(fromIdx, toIdx) {
 function defaultTimeMeta() {
   const t = state.time;
   if (!t) return "";
+  if (lateCharts) return "Working out the chart…";
+  if (!state.boxHist && (state.noBoxHist || state.noHist)) return state.noBoxHist || state.noHist;
+  const h = state.boxHist || state.hist, { of, sum } = h && h.said ? h.said[0].by : {};
+  if (of && !sum) { // the line of averages goes from the lowest to the highest
+    const all = h.said.filter(({ count }) => count).sort((a, b) => amountOf(a) - amountOf(b));
+    if (all.length) return `Average ${of.name} per ${formatStep(h.bin_seconds)}: ${amount(all[0])} to ${amount(all[all.length - 1])}`;
+  }
   if (state.peaks.length > 0) {
     const pk = state.peaks[0];
-    return `Peak: ${formatShortUtc(pk.t0, pk.showSec)} (${fmtCompact(pk.count)} pts)${state.boxHist ? ` · ${state.histMode}` : ""}`;
+    return `Peak: ${formatShortUtc(pk.t0, pk.showSec)} (${of ? "sum " : ""}${fmtCompact(pk.count)}${of ? "" : " pts"})${state.boxHist ? ` · ${state.histMode}` : ""}`;
   }
   return `${format(t.maxBucket + 1)} intervals · ${formatStep(t.step)} step`;
 }
@@ -1369,7 +1643,7 @@ function syncTimeScope() {
   if (!el) return;
   const hasBox = !!state.boxHist;
   const all = !!(state.current && state.current.remote), seen = all ? "all points" : "viewport"; // see loadHistogram()
-  el.textContent = (!hasBox ? "" : boxBounds && boxBounds.zone ? "ZONE + " : "BOX + ") + (all ? "ALL" : "VIEW");
+  el.textContent = [hasBox && (boxBounds && boxBounds.zone ? "ZONE" : "BOX"), (!hasBox || state.hist) && (all ? "ALL" : "VIEW")].filter(Boolean).join(" + ");
   el.classList.toggle("box-scope", hasBox);
   el.title = hasBox
     ? (state.histMode === "shape" ? `Amber: box shape; Teal: ${seen} shape (each scaled to its own peak)`
@@ -1472,6 +1746,19 @@ function drawHistBars(ctx, h, w, ht, dpr, fillStyle, sharedMax = 0) {
     ctx.fillRect(x0, ht - bh, Math.max(dpr, x1 - x0 - (x1 - x0 > 2 * dpr ? 0.5 * dpr : 0)), bh);
   }
 }
+function drawAverages(ctx, h, w, ht, dpr) { // a line from the lowest average of a column to the highest
+  const places = [];
+  h.said.forEach((one, i) => {
+    const [b0, b1] = binSteps(h, i);
+    if (one.count && b1 >= b0) places.push([((b0 + b1 + 1) / 2 / (state.time.maxBucket + 1)) * w, amountOf(one)]);
+  });
+  const all = places.map(([, n]) => n), low = Math.min(...all), high = Math.max(...all);
+  ctx.beginPath();
+  for (const [x, n] of places) ctx.lineTo(x, ht - 3 * dpr - ((n - low) / (high - low || 1)) * (ht - 10 * dpr));
+  ctx.strokeStyle = "#fff";
+  ctx.lineWidth = 1.5 * dpr;
+  ctx.stroke();
+}
 function drawSparkline() {
   const canvas = $("time-spark"), h = state.hist, bh = state.boxHist, t = state.time;
   if (!canvas) return;
@@ -1489,6 +1776,8 @@ function drawSparkline() {
   }
   if (h) drawHistBars(ctx, h, w, ht, dpr, bh ? "rgba(79, 209, 181, 0.28)" : "rgba(79, 209, 181, 0.72)", sharedMax);
   if (bh) drawHistBars(ctx, bh, w, ht, dpr, "rgba(251, 191, 36, 0.92)", sharedMax);
+  const one = bh || h, by = one && one.said && one.said[0].by;
+  if (by && by.of && !by.sum) drawAverages(ctx, one, w, ht, dpr);
 
   // Subtle peak triangles along top edge of sparkline.
   const active = bh || h;
@@ -1516,32 +1805,41 @@ function drawSparkline() {
   }
 }
 
-function fetchMergedHistogram(boxes, signal) {
+let lateCharts = 0; // so many are asked for and take long: adding up the values of many points can
+function fetchMergedHistogram(boxes, signal, by = state.values) {
   const ds = state.current;
   const bins = window.innerWidth > 700 ? 256 : 128;
-  const ask = async (path) => {
-    const r = await fetch(path + pinned(ds), { signal });
-    if (r.status === 409) recount(ds);
-    if (!r.ok) throw r.status;
-    return { part: await r.json(), st: parseServerTiming(r.headers.get("Server-Timing")) };
-  };
+  let late = 0;
+  const timer = setTimeout(() => { late = 1; lateCharts++; syncTimeScope(); }, 700);
   return Promise.all(boxes.map(async (area) => {
-    const histogram = (of) => ask(pathOf(ds, of, "histogram", `&bins=${bins}`));
-    if (!area.startsWith("zones=")) return histogram(area);
-    // A zone's bins are to be those of the other histograms, which are the same for every area.
-    const shape = state.hist || (await histogram(unitBox(0, 0, 0, 0))).part, { t_epoch: t0, bin_seconds: every } = shape;
-    const { part, st } = await ask(pathOf(ds, area, "", `&t0=${t0}&t1=${t0 + shape.counts.length * every - 1}&every=${every}`));
-    const counts = part.counts[0].points;
-    return { part: { ...shape, counts, total: counts.reduce((a, b) => a + b, 0) }, st };
+    const histogram = (of) => askFor(ds, pathOf(ds, of, "histogram", `&bins=${bins}`), signal);
+    if (!area.startsWith("zones=") && !by.on) return histogram(area);
+    // The bins of a zone, or of the points of a choice, are to be those of the other histograms, which are the same for every area.
+    const shape = state.hist || (await histogram(unitBox(0, 0, 0, 0))).answer, { t_epoch: t0, bin_seconds: every } = shape;
+    const { answer, st } = await askFor(ds, pathOf(ds, area, "values", `&t0=${t0}&t1=${t0 + shape.counts.length * every - 1}&every=${every}${by.query}`), signal);
+    if (by.on) return { answer: { ...shape, said: shape.counts.map((_, i) => said(answer.groups[i], by)) }, st }; // the last ones may be missing
+    const counts = answer.counts[0].points;
+    return { answer: { ...shape, counts, total: counts.reduce((a, b) => a + b, 0) }, st };
   })).then((items) => {
-    const merged = { ...items[0].part, counts: items[0].part.counts.slice() };
-    for (let p = 1; p < items.length; p++) {
-      merged.total += items[p].part.total;
-      for (let i = 0; i < merged.counts.length; i++) merged.counts[i] += items[p].part.counts[i] || 0;
+    const merged = { ...items[0].answer };
+    if (by.on) {
+      merged.said = merged.said.map((one, i) => items.slice(1).reduce((all, { answer }) => addTo(all, answer.said[i]), one));
+      merged.counts = merged.said.map((one) => (by.sum ? amountOf(one) : one.count)); // the bars
+      merged.total = merged.counts.reduce((a, b) => a + b, 0);
+    } else {
+      merged.counts = merged.counts.slice();
+      for (const { answer } of items.slice(1)) {
+        merged.total += answer.total;
+        for (let i = 0; i < merged.counts.length; i++) merged.counts[i] += answer.counts[i] || 0;
+      }
     }
     const mergedSt = mergeServerTimings(items.map((it) => it.st));
     if (mergedSt) recordServerTiming(mergedSt);
     return merged;
+  }).finally(() => {
+    clearTimeout(timer);
+    lateCharts -= late;
+    if (late) syncTimeScope();
   });
 }
 function updateSparkHoverText() {
@@ -1556,30 +1854,36 @@ function updateSparkHoverText() {
   const [b0, b1] = binSteps(active, sparkHoverBin);
   const t0 = state.time.min + b0 * active.t_step, t1 = state.time.min + (b1 + 1) * active.t_step - 1;
   const showSec = active.bin_buckets * active.t_step < 60;
-  const tag = state.boxHist ? " in box" : "";
-  $("time-meta").textContent = `${format(active.counts[sparkHoverBin] || 0)} pts${tag} · ${formatShortUtc(t0, showSec)} – ${formatShortUtc(t1, showSec)}`;
+  const tag = state.boxHist ? " in box" : "", text = active.said ? inWords(active.said[sparkHoverBin]) : `${format(active.counts[sparkHoverBin] || 0)} pts`;
+  $("time-meta").textContent = `${text}${tag} · ${formatShortUtc(t0, showSec)} – ${formatShortUtc(t1, showSec)}`;
 }
 function loadHistogram() {
   if (histCtrl) { histCtrl.abort(); histCtrl = null; }
-  if (!state.current || !state.time) { state.hist = null; refreshPeaks(); drawSparkline(); return; }
+  state.noHist = "";
+  const take = (merged) => {
+    state.hist = merged;
+    syncTimeScope();
+    refreshPeaks();
+    if (merged && sparkHoverBin >= 0) updateSparkHoverText();
+    drawSparkline();
+  };
+  if (!state.current || !state.time) { take(null); return; }
   // Of files on a web server, the histogram of a view that moves would be a lot to fetch; that of all points comes with them.
   const boxes = state.current.remote ? [unitBox(0, 0, WORLD - 1, WORLD - 1)] : viewBoxes(), ask = ++histAsked;
-  if (boxes.length === 0) { state.hist = null; refreshPeaks(); drawSparkline(); return; }
+  if (boxes.length === 0) { take(null); return; }
   const ctrl = new AbortController();
   histCtrl = ctrl;
-  fetchMergedHistogram(boxes, ctrl.signal).then((merged) => {
-    if (ask !== histAsked) return;
-    state.hist = merged;
-    refreshPeaks();
-    if (sparkHoverBin >= 0) updateSparkHoverText();
-    drawSparkline();
+  fetchMergedHistogram(boxes, ctrl.signal, state.current.remote ? choiceFor({}, {}) : state.values).then((merged) => {
+    if (ask === histAsked) take(merged);
   }).catch((e) => {
-    if (e && e.name === "AbortError") return;
-    if (ask === histAsked) { state.hist = null; refreshPeaks(); drawSparkline(); }
+    if ((e && e.name === "AbortError") || ask !== histAsked) return;
+    if (e && e.status === 422) state.noHist = `No chart: ${reasonOf(e.why)}`;
+    take(null);
   });
 }
 function loadBoxHistogram(boxes) {
   if (boxHistCtrl) { boxHistCtrl.abort(); boxHistCtrl = null; }
+  state.noBoxHist = "";
   if (!state.current || !state.time || !boxes || boxes.length === 0) {
     state.boxHist = null;
     syncTimeScope();
@@ -1598,7 +1902,13 @@ function loadBoxHistogram(boxes) {
     drawSparkline();
   }).catch((e) => {
     if (e && e.name === "AbortError") return;
-    if (ask === boxHistAsked) { state.boxHist = null; syncTimeScope(); refreshPeaks(); drawSparkline(); }
+    if (ask === boxHistAsked) {
+      if (e && e.status === 422) state.noBoxHist = `No chart of the selected area: ${reasonOf(e.why)}`;
+      state.boxHist = null;
+      syncTimeScope();
+      refreshPeaks();
+      drawSparkline();
+    }
   });
 }
 
@@ -1630,7 +1940,7 @@ function syncCompareUI() {
   $("time-compare").classList.toggle("on", on);
   $("time-compare").setAttribute("aria-pressed", String(on));
   $("compare-bar").hidden = !on;
-  $("in-view-label").textContent = on ? "Points on screen (B)" : "Points on screen";
+  labelView();
   if (on) {
     const wa = compareWindowA(), t = state.time, showSec = byTheSecond();
     const lbl = $("compare-a-lbl");
@@ -1706,7 +2016,7 @@ function syncTimeUI() {
   $("time-loop").classList.toggle("on", playLoop);
   $("time-loop").setAttribute("aria-pressed", String(playLoop));
   $("time-contrast").checked = state.contrast;
-  $("time-contrast").disabled = t.maxBucket === 0 || !!state.compare;
+  $("time-contrast").disabled = t.maxBucket === 0 || !!state.compare || state.values.on; // the colors go by what is on the screen
   syncBrush(fromIdx, toIdx);
   if (!playing && state.compare) syncCompareUI();
   const f25 = Math.floor(t.maxBucket / 4), l25 = Math.ceil((t.maxBucket * 3) / 4);
@@ -1900,6 +2210,7 @@ function initTime(dataset, hashTime = null) {
   boxHistAsked++;
   state.hist = null;
   state.boxHist = null;
+  state.noBoxHist = "";
   state.peaks = [];
   state.compare = null;
   syncTimeScope();
@@ -2016,6 +2327,7 @@ function endBrushDrag(e) {
   try { $("time-spark-wrap").releasePointerCapture(e.pointerId); } catch {}
   applyTimeFilter(true);
   if (hotspotsDirty) loadHotspots();
+  settle();
 }
 $("time-spark-wrap").addEventListener("pointerup", endBrushDrag);
 $("time-spark-wrap").addEventListener("pointercancel", endBrushDrag);
@@ -2227,6 +2539,11 @@ function loadHotspots() {
   hsTimer = null;
   if (hsCtrl) { hsCtrl.abort(); hsCtrl = null; }
   if (!state.current || zones || playing || brushDrag) { hotspotsDirty = !zones; return; }
+  if (state.values.on) {
+    hotspotsDirty = false;
+    renderHotspotsMessage("Hotspots are found among all points. They come back when the choice of values is cleared.");
+    return;
+  }
   const boxes = viewBoxes();
   if (boxes.length === 0) { hotspotsDirty = false; renderHotspots(null); return; }
   const ds = state.current, ask = ++hsAsked, ctrl = new AbortController();
@@ -2290,26 +2607,30 @@ $("jump-form").addEventListener("submit", (e) => {
 });
 
 // ---- Count helpers, View count, Hover & Floating Cursor Tooltip ----
+async function askFor(ds, path, signal) { // {answer, st} about the version that the page shows; otherwise {status, why} is thrown
+  const r = await fetch(path + pinned(ds), { signal });
+  if (r.status === 409) recount(ds);
+  if (!r.ok) throw { status: r.status, why: (await r.text()).trim() };
+  return { answer: await r.json(), st: parseServerTiming(r.headers.get("Server-Timing")) };
+}
+// What /values says, or one of its groups; undefined: it has no points.
+function said(group = { points: 0, with_value: 0, sum: 0 }, by) {
+  return { count: by.of ? group.with_value : group.points, sum: by.of ? Math.round(group.sum * 10 ** by.of.decimals) : 0, by };
+}
+const addTo = (all, one) => ({ count: all.count + one.count, sum: all.sum + one.sum, weight: weightOf(all) + weightOf(one), by: all.by });
+// How many points are in these areas together, and under a choice of values what is said of them: see inWords().
 function countBoxes(boxes, tq = timeQuery("&"), signal = undefined) {
-  const ds = state.current;
-  return Promise.all(boxes.map((area) => fetch(pathOf(ds, area, "count", tq) + pinned(ds), { signal })
-    .then(async (r) => {
-      if (r.status === 409) recount(ds);
-      if (!r.ok) throw { status: r.status, why: (await r.text()).trim() };
-      const st = parseServerTiming(r.headers.get("Server-Timing"));
-      const answer = await r.json();
-      refusals = 0;
-      return { count: "count" in answer ? answer.count : answer.counts[0].points[0], st };
-    }))).then((items) => {
-      let count = 0;
-      for (const it of items) count += it.count;
-      return { count, st: mergeServerTimings(items.map((it) => it.st)) };
-    });
+  const ds = state.current, by = state.values;
+  return Promise.all(boxes.map(async (area) => {
+    const { answer, st } = await askFor(ds, pathOf(ds, area, by.of ? "values" : "count", tq + by.query), signal);
+    refusals = 0;
+    return { ...said(by.of ? answer : { points: "count" in answer ? answer.count : answer.counts[0].points[0] }, by), st };
+  })).then((items) => ({ ...items.reduce(addTo, { count: 0, sum: 0, by }), st: mergeServerTimings(items.map((it) => it.st)) }));
 }
 
-// The points on the screen, from the pixels of the tiles that the map shows: the same number that the server counts. undefined: some
-// tiles are still coming; null: there is one that can't be had.
-function sumOnScreen() {
+// The points on the screen, from the pixels of the tiles that the map shows: the same number that the server counts. With of = "sums" what a
+// column's numbers add up to there, with "weight" the weights of these tiles. undefined: some are still coming; null: there is one that can't be had.
+function sumOnScreen(of = "counts") {
   const z = map.getZoom(), b = pixelsOnScreen(), across = 256 * 2 ** z;
   const top = Math.max(b.min.y, 0), bottom = Math.min(b.max.y, across), left = b.min.x, right = Math.min(b.max.x, left + across);
   let sum = 0, coming = false;
@@ -2319,10 +2640,11 @@ function sumOnScreen() {
       const tile = heat._tiles[`${x}:${y}:${z}`], el = tile && tile.el;
       if (el && !el.parts && el.dataset.pendingQ === undefined) return null;
       if (!el || !el.parts || el.dataset.q !== state.committedQ) { coming = true; continue; }
-      const { points, counts } = el.parts[0], x0 = Math.max(left - x * 256, 0), x1 = Math.min(right - x * 256, 256);
+      const { points, [of]: numbers } = el.parts[0], x0 = Math.max(left - x * 256, 0), x1 = Math.min(right - x * 256, 256);
       const y0 = Math.max(top - y * 256, 0), y1 = Math.min(bottom - y * 256, 256);
-      if (points === 0 || (x1 - x0) * (y1 - y0) === 65536) sum += points;
-      else for (let row = y0 * 256; row < y1 * 256; row += 256) for (let i = row + x0; i < row + x1; i++) sum += counts[i];
+      if (points === 0 || (of === "counts" && (x1 - x0) * (y1 - y0) === 65536)) sum += points;
+      else if (of === "weight") sum += numbers;
+      else for (let row = y0 * 256; row < y1 * 256; row += 256) for (let i = row + x0; i < row + x1; i++) sum += numbers[i];
     }
   }
   return coming ? undefined : sum;
@@ -2335,28 +2657,39 @@ function forgetView() {
   state.viewCount = null;
   if (state.behind) noViewCount("…"); // beside a pale map, the number before would be that of neither time
 }
-function showViewCount(count, ms) {
-  state.viewCount = count;
-  $("in-view").textContent = format(count);
+function labelView() {
+  const { of, sum } = state.values, which = state.compare && state.time ? " (B)" : "";
+  $("in-view-label").textContent = `Points ${of ? `with ${of.name}` : "on screen"}${which}`; // those without a number count for nothing here
+  $("in-view-of-row").hidden = !of;
+  if (of) $("in-view-of-label").textContent = `${sum ? "Sum of" : "Average"} ${of.name}${which}`;
+}
+function showViewCount(view, ms) {
+  state.viewCount = view.count;
+  state.view = view;
+  labelView();
+  $("in-view").textContent = format(view.count);
+  $("in-view-of").textContent = view.by.of ? amount(view) : "";
   $("in-view-ms").textContent = ms;
   updateInsightLine();
   updateBoxStats();
 }
 function addUpView() {
-  const t0 = performance.now(), sum = sumOnScreen();
-  if (!Number.isFinite(sum)) return false;
+  const t0 = performance.now(), count = sumOnScreen(), by = state.committedValues;
+  if (!Number.isFinite(count)) return false;
   if (upToDate()) forgetView();
-  showViewCount(sum, fmtMs(performance.now() - t0));
+  const [sum, weight] = by.of ? ["sums", "weight"].map(sumOnScreen) : [0];
+  showViewCount({ count, sum, weight, by }, fmtMs(performance.now() - t0));
   return true;
 }
 function noViewCount(text) {
-  $("in-view").textContent = text;
+  $("in-view").textContent = $("in-view-of").textContent = text;
   $("in-view-ms").textContent = "";
   updateInsightLine();
 }
 // The server is asked only if the tiles can't tell, or if they take more than a second. Then the map shows that it is behind, too.
 function countView() {
   countsDirty = false;
+  settle();
   forgetView();
   if (upToDate() && addUpView()) return;
   if (sumOnScreen() === null) { askView(); return; }
@@ -2371,10 +2704,10 @@ function askView() {
   const ask = viewAsked, ctrl = new AbortController();
   viewCtrl = ctrl;
   countBoxes(viewBoxes(), timeQuery("&"), ctrl.signal)
-    .then(({ count, st }) => {
+    .then((view) => {
       if (ask !== viewAsked) return;
-      if (st) recordServerTiming(st);
-      showViewCount(count, st ? fmtMs(st.durMs) : "");
+      if (view.st) recordServerTiming(view.st);
+      showViewCount(view, view.st ? fmtMs(view.st.durMs) : "");
     })
     .catch((e) => {
       if (e && e.name === "AbortError") return;
@@ -2409,20 +2742,21 @@ function stopHover() {
   hoverAsked++;
 }
 // The numbers of the pixel under the mouse in the tile that is shown there, or those of the zone, [now] or [now, before]; null if there is none.
-function numbersUnder(point) {
+// With of = "sums" what a column's numbers add up to there.
+function numbersUnder(point, of = "counts") {
   const zone = zonesFilled() && !state.behind && zones.numbers() && zones.at(point);
   if (zone) return zones.numbers().map((counts) => counts[zone.i]);
   if (!heatOn() || state.behind) return null;
   const p = map.getPixelOrigin().add(map.containerPointToLayerPoint(point)).floor(), x = Math.floor(p.x / 256), y = Math.floor(p.y / 256);
   const tile = heat._tiles[`${x}:${y}:${map.getZoom()}`];
-  return tile && tile.el.parts && tile.el.dataset.q === state.committedQ ? tile.el.parts.map((part) => part.counts[(p.y - y * 256) * 256 + p.x - x * 256]) : null;
+  return tile && tile.el.parts && tile.el.dataset.q === state.committedQ ? tile.el.parts.map((part) => part[of][(p.y - y * 256) * 256 + p.x - x * 256]) : null;
 }
 function showHover([now, before], ms) {
-  const txt = before === undefined ? `${format(now)} point${now === 1 ? "" : "s"}` : changeText(now, before);
+  const some = now.count || (before && before.count), txt = some || !now.by.of ? inWords(now, before) : "–";
   const zone = zones && mouseAt && zones.at(mouseAt), named = zone && !state.behind && zoneText(zone);
   $("hover").textContent = txt;
   $("hover-ms").textContent = ms;
-  if ((!now && !before && !zone) || !mouseClient || drawing) { hideMapTip(); return; }
+  if ((!some && !zone) || !mouseClient || drawing) { hideMapTip(); return; }
   $("map-tip").textContent = !zone ? txt : zonesFilled() ? named || `${zone.name}: ${txt}` : `${txt}\n${named || zone.name}`;
   $("map-tip").hidden = false;
   positionMapTip(mouseClient.x, mouseClient.y);
@@ -2430,7 +2764,12 @@ function showHover([now, before], ms) {
 function askHover() {
   const known = mouseAt && !drawing && !moving && state.current && numbersUnder(mouseAt);
   if (zones) zones.point(mouseAt && !drawing && !moving ? zones.at(mouseAt) : null);
-  if (known) { stopHover(); showHover(known, ""); return; }
+  if (known) {
+    const by = state.committedValues, sums = by.of && numbersUnder(mouseAt, "sums");
+    stopHover();
+    showHover(known.map((count, i) => ({ count, sum: sums ? sums[i] : 0, by })), "");
+    return;
+  }
   forgetHover();
   if (!mouseAt || drawing || moving || !state.current) return;
   hoverTimer = setTimeout(() => {
@@ -2444,7 +2783,7 @@ function askHover() {
       if (ask !== hoverAsked) return;
       const st = mergeServerTimings(answers.map((a) => a.st));
       if (st) recordServerTiming(st);
-      showHover(answers.map((a) => a.count), st ? fmtMs(st.durMs) : "");
+      showHover(answers, st ? fmtMs(st.durMs) : "");
     }).catch((e) => { if ((!e || e.name !== "AbortError") && ask === hoverAsked) forgetHover(); });
   }, 100);
 }
@@ -2477,7 +2816,7 @@ map.on("moveend", () => {
 // ---- Box tool, live drag count, Area A vs Area B comparison, and CSV export ----
 let drawing = false, corner = null, box = null, boxBounds = null, pressedAt = null, justDrewBox = false, drawPointerId = null;
 let boxAsked = 0, boxCtrl = null, dragCtrl = null, lastDragCountAt = 0, lastExport = null, lastBoxCount = null, lastBoxWinKey = "";
-let areaACtrl = null, areaAAsked = 0;
+let areaACtrl = null, areaAAsked = 0, lastBox = null; // what is said of the box
 let ring = null, ringClickedAt = 0; // the corners set so far while the polygon tool is on, and when the last click was
 
 function areaWindowKey() {
@@ -2539,13 +2878,13 @@ function clearAreaA() {
   $("ab-card").hidden = true;
   $("ab-body").textContent = "";
 }
-function pinAreaA(bounds, shape, count = null, winKey = "") {
+function pinAreaA(bounds, shape, one = null, winKey = "") { // one: what is said of it
   clearAreaA();
   const rect = shape.setStyle({ color: "#fbbf24", weight: 2, dashArray: "5 4", fillOpacity: 0.08 });
-  state.areaA = { bounds, boxes: boxesOf(bounds), rect, count, km2: boxAreaKm2(bounds), status: "ok", winKey };
+  state.areaA = { bounds, boxes: boxesOf(bounds), rect, one, count: one && one.count, km2: boxAreaKm2(bounds), status: "ok", winKey };
 }
-const areaLine = (label, { zone }, count, km2) =>
-  `${label}: ${zone ? `${zone.name} · ` : ""}${format(count)} pts · ${fmtArea(km2)} · ${fmtDensity(km2 > 0 ? count / km2 : 0)}/km²\n`;
+const areaLine = (label, { zone }, one, km2) => `${label}: ${zone ? `${zone.name} · ` : ""}${one.by.of ? `${amount(one)} ${nameFor(one.by)} · ` : ""}${format(one.count)} pts · ` +
+  `${fmtArea(km2)}${one.by.of ? "" : ` · ${fmtDensity(km2 > 0 ? one.count / km2 : 0)}/km²`}\n`;
 function renderAreaComparison() {
   const a = state.areaA;
   if (!a) { $("ab-card").hidden = true; return; }
@@ -2561,16 +2900,21 @@ function renderAreaComparison() {
   }
   const aDens = a.km2 > 0 ? a.count / a.km2 : 0;
   if (!boxBounds) {
-    $("ab-body").textContent = `${areaLine("Area A", a.bounds, a.count, a.km2)}${a.bounds.zone ? "Click another zone" : "Draw a second box"} to compare as Area B.`;
+    $("ab-body").textContent = `${areaLine("Area A", a.bounds, a.one, a.km2)}${a.bounds.zone ? "Click another zone" : "Draw a second box"} to compare as Area B.`;
     return;
   }
   if (lastBoxCount === null || lastBoxWinKey !== curKey) {
-    $("ab-body").textContent = `${areaLine("A", a.bounds, a.count, a.km2)}B: ${lastBoxWinKey === null ? "no count" : "updating…"}`;
+    $("ab-body").textContent = `${areaLine("A", a.bounds, a.one, a.km2)}B: ${lastBoxWinKey === null ? "no count" : "updating…"}`;
     return;
   }
   const bKm2 = boxAreaKm2(boxBounds), bCount = lastBoxCount, bDens = bKm2 > 0 ? bCount / bKm2 : 0;
   let summary = "Area A and Area B both have 0 points in this window.";
-  if (aDens > 0 && bDens > 0) {
+  if (a.one.by.of && a.count && bCount) {
+    const [x, y] = [a.one, lastBox].map(amountOf), { by } = a.one, [change, parts] = changeOf(a.one, lastBox), more = change > 0n ? "A" : "B";
+    const near = about(a.one, lastBox);
+    summary = !change ? `The ${nameFor(by)} is ${near && "about "}the same.` : by.sum && x * y > 0 ? `The ${nameFor(by)} is ${fmtDensity(Math.max(x / y, y / x))}× as large in Area ${more}.`
+      : `The ${nameFor(by)} is ${near}${amountText([change > 0n ? change : -change, parts], by)} higher in Area ${more}.`;
+  } else if (aDens > 0 && bDens > 0) {
     const ratio = aDens >= bDens ? aDens / bDens : bDens / aDens;
     const winner = aDens >= bDens ? "Area A" : "Area B";
     summary = ratio < 1.03 ? "Area A and Area B have nearly equal density."
@@ -2578,7 +2922,7 @@ function renderAreaComparison() {
   } else if (a.count !== bCount) {
     summary = a.count > bCount ? "Only Area A has points in this window." : "Only Area B has points in this window.";
   }
-  $("ab-body").textContent = areaLine("A", a.bounds, a.count, a.km2) + areaLine("B", boxBounds, bCount, bKm2) + summary;
+  $("ab-body").textContent = areaLine("A", a.bounds, a.one, a.km2) + areaLine("B", boxBounds, lastBox, bKm2) + summary;
 }
 function refreshAreaA() {
   const a = state.areaA;
@@ -2590,9 +2934,10 @@ function refreshAreaA() {
   a.status = "loading";
   a.winKey = key;
   renderAreaComparison();
-  countBoxes(a.boxes, timeQuery("&"), ctrl.signal).then(({ count }) => {
+  countBoxes(a.boxes, timeQuery("&"), ctrl.signal).then((one) => {
     if (ask !== areaAAsked || !state.areaA || key !== areaWindowKey()) return;
-    state.areaA.count = count;
+    state.areaA.one = one;
+    state.areaA.count = one.count;
     state.areaA.status = "ok";
     state.areaA.winKey = key;
     renderAreaComparison();
@@ -2619,6 +2964,7 @@ function clearBox(updateHash = false) {
   boxDirty = false;
   lastExport = null;
   state.boxHist = null;
+  state.noBoxHist = "";
   if (sparkHoverBin >= 0) {
     sparkHoverBin = -1;
     if (state.time) $("time-meta").textContent = defaultTimeMeta();
@@ -2651,7 +2997,7 @@ $("box-clear").addEventListener("click", () => clearBox(true));
 $("ab-clear").addEventListener("click", clearAreaA);
 $("box-pin-a").addEventListener("click", () => {
   if (!boxBounds || lastBoxCount === null || lastBoxWinKey !== areaWindowKey()) return;
-  pinAreaA(boxBounds, box, lastBoxCount, lastBoxWinKey); // the drawn shape itself becomes Area A, whatever its shape
+  pinAreaA(boxBounds, box, lastBox, lastBoxWinKey); // the drawn shape itself becomes Area A, whatever its shape
   box = null;
   clearBox(true);
 });
@@ -2773,10 +3119,10 @@ mapEl.addEventListener("pointermove", (e) => {
       if (dragCtrl) dragCtrl.abort();
       const ctrl = new AbortController();
       dragCtrl = ctrl;
-      countBoxes(boxes, timeQuery("&"), ctrl.signal).then(({ count, st }) => {
+      countBoxes(boxes, timeQuery("&"), ctrl.signal).then((one) => {
         if (!drawing || dragCtrl !== ctrl) return;
-        $("box-count").textContent = `${format(count)} point${count === 1 ? "" : "s"}`;
-        $("box-ms").textContent = st ? fmtMs(st.durMs) : "";
+        $("box-count").textContent = inWords(one);
+        $("box-ms").textContent = one.st ? fmtMs(one.st.durMs) : "";
       }).catch(() => {}).finally(() => { if (dragCtrl === ctrl) dragCtrl = null; });
     }
   }
@@ -2829,18 +3175,19 @@ function countBox(bounds, refreshHist = true) {
     : Promise.resolve(null);
 
   Promise.all([reqB, reqA])
-    .then(([{ count, st }, resA]) => {
+    .then(([one, resA]) => {
       if (ask !== boxAsked) return;
+      const { count, st } = one;
+      lastBox = one;
       lastBoxCount = count;
       lastBoxWinKey = winKey;
-      $("box-count").textContent = `${format(count)} point${count === 1 ? "" : "s"}`;
+      $("box-count").textContent = inWords(one);
       $("box-ms").textContent = st ? fmtMs(st.durMs) : "";
       if (st) recordServerTiming(st);
       if (resA !== null) {
-        const delta = count - resA.count;
-        const sign = delta >= 0 ? "+" : "";
-        const pct = resA.count > 0 ? ` (${sign}${((delta / resA.count) * 100).toFixed(1)}%)` : "";
-        $("box-diff").textContent = `A → B: ${format(resA.count)} → ${format(count)} (${sign}${format(delta)}${pct})`;
+        const before = amountOf(resA), delta = amountOf(one) - before;
+        const pct = before > 0 && Number.isFinite(delta) ? ` (${delta >= 0 ? "+" : ""}${((delta / before) * 100).toFixed(1)}%)` : "";
+        $("box-diff").textContent = `A → B: ${amount(resA)} → ${amount(one)} (${changeText(one, resA)}${pct})`;
         $("box-diff").hidden = false;
       } else {
         $("box-diff").hidden = true;
@@ -2863,17 +3210,20 @@ function countBox(bounds, refreshHist = true) {
         $("box-diff").hidden = true;
         syncBoxActions();
         $("box-count").textContent = status.status ? `error ${status.status}` : "unavailable";
-        if (bounds.poly && status.why) $("box-text").textContent = status.why; // the server says what is wrong with the polygon
+        if ((bounds.poly || state.values.on) && status.why) $("box-text").textContent = status.why; // the server says what is wrong with the polygon, or that it is too much work
         renderAreaComparison();
       }
     });
 }
 
 const maxRows = (boxes) => (boxes[0] && boxes[0].startsWith("poly") ? 65536 : 1000000); // the server's limits
-// Without a version, and with the server's limit instead of the count: it gives the rows there are when it is clicked.
+// Without a version, and with the server's limit instead of the count: it gives the rows there are when it is clicked. They are the points that
+// are counted: for an average or a sum those with a number in that column.
 function exportHref(id, boxes, tq) {
-  const it = state.time && $("export-time").checked ? "&include_time=1" : "";
-  return `/api/datasets/${id}/export.csv?${boxes[0]}&limit=${maxRows(boxes)}${tq}${it}`;
+  const { of, only } = state.values, { columns } = state.current;
+  const it = state.time && $("export-time").checked ? `&include_time=1${columns ? "&include_values=1" : ""}` : "";
+  const numbers = of && { [of.name]: (Object.hasOwn(only, of.name) ? only[of.name] : "any").split(",").filter(Boolean).join(",") };
+  return `/api/datasets/${id}/export.csv?${boxes[0]}&limit=${maxRows(boxes)}${tq}${choiceFor(state.current, { only: { ...only, ...numbers } }).query}${it}`;
 }
 function exportLink(id, boxes, n, tq) {
   const link = $("export"), copyBtn = $("box-copy"), rows = Math.min(n, maxRows(boxes));
@@ -2884,7 +3234,7 @@ function exportLink(id, boxes, n, tq) {
   syncBoxActions();
   if (boxes.length === 2) $("box-text").textContent += " · across the 180° line: draw one box on each side to export";
   if (boxes.length === 1) {
-    copyBtn.dataset.url = link.hidden ? pathOf({ id }, boxes[0].replace(/&zv=\w+/, ""), "count", tq) : exportHref(id, boxes, tq);
+    copyBtn.dataset.url = link.hidden ? pathOf({ id }, boxes[0].replace(/&zv=\w+/, ""), state.values.of ? "values" : "count", tq + state.values.query) : exportHref(id, boxes, tq);
   }
   if (link.hidden) return;
   link.href = exportHref(id, boxes, tq);
@@ -3243,7 +3593,7 @@ function updateStorageMeta(d) {
 }
 
 // Show a dataset: restore optional hash time/diff/contrast/box BEFORE emitting URL/counts so first fetches match.
-function show(dataset, view, hashTime = null, hashBox = null, wanted = wantedZones()) { // hashBox: [w, s, e, n], or a polygon's "lon,lat,..."
+function show(dataset, view, hashTime = null, hashBox = null, wanted = wantedZones(), values = state.values) { // hashBox: [w, s, e, n], or a polygon's "lon,lat,..."
   invalidateScrub();
   if (wanted.name || wantedZones().name) $("show-heat").checked = !wanted.name || !!wanted.heat;
   void findZones(dataset, { ...wanted, areaA: null });
@@ -3251,16 +3601,19 @@ function show(dataset, view, hashTime = null, hashBox = null, wanted = wantedZon
   clearTimeout(hashTimer);
   hashTimer = null;
   state.current = dataset;
+  state.values = choiceFor(dataset, wanted.name ? {} : values);
+  buildValues(dataset);
   forgetView();
   noViewCount("…");
   $("export-time").checked = false;
+  $("export-time").nextSibling.textContent = dataset.columns ? " Include times (UTC) and values" : " Include timestamps (UTC)";
   clearMortonInspector();
   invalidateHotspots(true);
   clearAreaA();
   $("bench-out").hidden = true;
   $("bench-btn").textContent = dataset.format === 2 ? "Prove it (warm + 304)" : "Prove it (v1 reload)";
   initTime(dataset, hashTime);
-  commitWindow(timeFilter(), state.contrast, state.compare && { ...state.compare });
+  commitWindow(timeFilter(), state.contrast, state.compare && { ...state.compare }, state.values);
   setBehind("");
   clearBox(false);
   setDrawing(false);
@@ -3286,7 +3639,7 @@ function show(dataset, view, hashTime = null, hashBox = null, wanted = wantedZon
   }
   heat = new Heat({ maxZoom: 24, maxNativeZoom: 24, tileSize: 256, zIndex: 2, className: "heat-layer", opacity: state.heatOpacity });
   heat.on("tileunload", (e) => e.tile.abort.abort());
-  heat.on("load", () => { if (!addUpView()) countView(); askHover(); });
+  heat.on("load", () => { if (!addUpView()) countView(); settle(); askHover(); });
   if ($("show-heat").checked) heat.addTo(map);
   if (typeof hashBox === "string") selectPoly(hashBox);
   else if (hashBox) {
@@ -3346,7 +3699,9 @@ function parseHash() {
       hashBox = ps[0];
     }
   }
-  return { id, view, hashTime, hashBox, query: p, zones: { name: p.get("zones"), zone: p.get("zone"), heat: p.has("heat"), perKm2: p.has("km2") } };
+  const yes = (name) => p.get(name) === "1";
+  return { id, view, hashTime, hashBox, query: p, values: { of: p.get("of"), sum: yes("sum"), only: readWhere(p.get("where")) },
+    zones: { name: p.get("zones"), zone: p.get("zone"), heat: yes("heat"), perKm2: yes("km2") } };
 }
 
 function syncBase() {
@@ -3403,7 +3758,7 @@ window.addEventListener("hashchange", () => {
   const wanted = parseHash(), dataset = state.datasets.find((d) => d.id === wanted.id);
   setPaint(wanted.query);
   repaint();
-  if (dataset) show(dataset, wanted.view, wanted.hashTime, wanted.hashBox, wanted.zones);
+  if (dataset) show(dataset, wanted.view, wanted.hashTime, wanted.hashBox, wanted.zones, wanted.values);
 });
 
 function titleButtons() {
@@ -3431,7 +3786,7 @@ function start(datasets) {
   if (!first) { showError("No datasets loaded."); return; }
   const same = first.id === wanted.id;
   setPaint(wanted.query);
-  show(first, same ? wanted.view : null, same ? wanted.hashTime : null, same ? wanted.hashBox : null, same ? wanted.zones : {});
+  show(first, same ? wanted.view : null, same ? wanted.hashTime : null, same ? wanted.hashBox : null, same ? wanted.zones : {}, same ? wanted.values : {});
   refreshEngine();
 }
 if (!window.DecompressionStream) showError("This browser is too old for this map. Chrome 103, Firefox 113 and Safari 16.4 can show it.");

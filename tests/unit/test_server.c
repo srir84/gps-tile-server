@@ -14,7 +14,7 @@
 #include "unpack.h"
 #include "wm.h"
 
-static char g_poly_text[SERVER_POLY_BUF]; /* where server_route() puts a decoded ?poly= */
+static char g_poly_text[SERVER_TEXTS]; /* where server_route() puts a decoded ?poly= and ?where= */
 
 static void etag_compute_is_deterministic_and_sensitive_to_bytes_and_points(void)
 {
@@ -215,8 +215,8 @@ static void api_wait_queue_skips_capped_counts_preserves_fifo_and_enforces_wait_
 {
     struct server_api_queue q;
     memset(&q, 0, sizeof q);
-    int slots[32];
-    for (int i = 0; i < 32; i++)
+    int slots[32 + SERVER_TILE_WAIT_CAP];
+    for (int i = 0; i < 32 + SERVER_TILE_WAIT_CAP; i++)
         slots[i] = i;
 
     /* 1. Enqueue [cnt0, cnt1, tile0, cnt2, tile1]: with allow_count=0 (4 counts busy), tiles MUST
@@ -255,6 +255,30 @@ static void api_wait_queue_skips_capped_counts_preserves_fifo_and_enforces_wait_
     CHECK(server_apiq_push(&q, &slots[21], 0) == 0);
     CHECK(server_apiq_pop(&q, 0) == &slots[21]);
     CHECK_EQ_U64((uint64_t)SERVER_COUNT_WAIT_CAP, q.waiting_counts);
+
+    /* 5. Tiles of chosen points wait for the counts' workers, too, but more of them may, and they take no count's place in the queue. Neither do they take all places: with as many
+     * of both as may wait, others still find one. */
+    for (int i = 0; i < SERVER_TILE_WAIT_CAP; i++)
+        CHECK(server_apiq_push(&q, &slots[32 + i], 2) == 0);
+    CHECK(q.waiting_counts == SERVER_COUNT_WAIT_CAP && q.waiting_tiles == SERVER_TILE_WAIT_CAP && q.count == SERVER_COUNT_WAIT_CAP + SERVER_TILE_WAIT_CAP);
+    CHECK(server_apiq_push(&q, &slots[22], 2) == -1 && server_apiq_push(&q, &slots[20], 1) == -1);
+    CHECK(server_apiq_pop(&q, 0) == NULL);
+    CHECK(server_apiq_push(&q, &slots[21], 0) == 0 && server_apiq_pop(&q, 0) == &slots[21]);
+    server_apiq_remove(&q, &slots[32]); /* one that nobody waits for any more */
+    CHECK(q.waiting_counts == SERVER_COUNT_WAIT_CAP && q.waiting_tiles == SERVER_TILE_WAIT_CAP - 1u);
+    CHECK(server_apiq_push(&q, &slots[22], 2) == 0 && server_apiq_push(&q, &slots[23], 2) == -1);
+    CHECK(server_apiq_pop(&q, 1) == &slots[0]);
+    CHECK(q.waiting_counts == SERVER_COUNT_WAIT_CAP - 1u && q.waiting_tiles == SERVER_TILE_WAIT_CAP);
+    CHECK(server_apiq_push(&q, &slots[20], 1) == 0 && server_apiq_push(&q, &slots[0], 1) == -1);
+    for (int i = 1; i < SERVER_COUNT_WAIT_CAP; i++)
+        CHECK(server_apiq_pop(&q, 1) == &slots[i]);
+    CHECK_EQ_U64(1u, q.waiting_counts);
+    for (int i = 33; i < 32 + SERVER_TILE_WAIT_CAP; i++)
+        CHECK(server_apiq_pop(&q, 1) == &slots[i]);
+    CHECK(q.waiting_counts == 1u && q.waiting_tiles == 1u);
+    CHECK(server_apiq_pop(&q, 1) == &slots[22] && q.waiting_counts == 1u && q.waiting_tiles == 0u);
+    CHECK(server_apiq_pop(&q, 1) == &slots[20] && q.waiting_counts == 0u && q.count == 0u);
+    CHECK(SERVER_COUNT_WAIT_CAP + SERVER_TILE_WAIT_CAP + SERVER_MAX_COUNTS + SERVER_MAX_EXPORTS + SERVER_EXPORT_QUEUE < SERVER_MAX_CONNECTIONS);
 }
 
 static FILE *srv_open_tmp(void *ctx)
@@ -510,7 +534,7 @@ static void tile_etag_ex_and_dataset_vtag_fold_max_and_rotate_deterministically(
     server_dataset_vtag(fp1, fp2, rfp1, rfp2 ^ 1u, vd);
     CHECK(strcmp(v0, vd) != 0);
 
-    /* 4. server_tile_should_downgrade & server_tile_downgrade_headers: mid-render ctime-only downgrade. */
+    /* 4. server_tile_should_downgrade & server_head_downgrade: mid-render ctime-only downgrade. */
     CHECK(server_tile_should_downgrade(1, 200, 1u, 2u, 0, 0) == 1);
     CHECK(server_tile_should_downgrade(1, 304, 1u, 2u, 0, 0) == 1);
     CHECK(server_tile_should_downgrade(0, 200, 1u, 2u, 0, 0) == 0); /* not immutable */
@@ -519,35 +543,39 @@ static void tile_etag_ex_and_dataset_vtag_fold_max_and_rotate_deterministically(
     CHECK(server_tile_should_downgrade(1, 200, 1u, 2u, 1, 0) == 0); /* corrupt fails closed to 500 instead */
     CHECK(server_tile_should_downgrade(1, 200, 1u, 2u, 0, 1) == 0); /* mutated fails closed to 500 instead */
 
-    char hdr[512];
-    const char *date = "Fri, 18 Dec 2026 12:00:00 GMT";
-    const char *conn = "Connection: keep-alive\r\nKeep-Alive: timeout=2, max=99\r\n";
-    const char *etag = "\"0123456789abcdef-fedcba9876543210\"";
+    /* Of a head that is taken back, only Cache-Control changes: every other byte stays, wherever that line is. */
+    static const char *const firsts[] = {"HTTP/1.1 304 Not Modified\r\nDate: Fri, 18 Dec 2026 12:00:00 GMT\r\n",
+                                         "HTTP/1.1 200 OK\r\nDate: Fri, 18 Dec 2026 12:00:00 GMT\r\nContent-Type: image/png\r\nContent-Length: 4321\r\n"
+                                         "Connection: keep-alive\r\nKeep-Alive: timeout=2, max=99\r\nX-Points: 98765\r\n"
+                                         "ETag: \"0123456789abcdef-fedcba9876543210\"\r\n"};
+    static const char *const lasts[] = {"\r\n", "Server-Timing: q;dur=0.123, reads;desc=\"7\"\r\nX-Snapshot: 0123\r\n\r\n"};
+    static const char *const kept[] = {"private, max-age=31536000, immutable", "public, max-age=31536000, immutable"};
+    for (unsigned i = 0u; i < 8u; i++) {
+        const char *const first = firsts[i & 1u], *const last = lasts[i >> 1 & 1u];
+        char hdr[512], want[512];
+        const int before = snprintf(hdr, sizeof hdr, "%sCache-Control: %s\r\n%s", first, kept[i >> 2], last);
+        const int after = snprintf(want, sizeof want, "%sCache-Control: private, no-cache\r\n%s", first, last);
+        CHECK(before > 0 && before < (int)sizeof hdr && after > 0 && after < before);
+        CHECK_EQ_U64((uint64_t)after, server_head_downgrade(hdr, (size_t)before));
+        CHECK(memcmp(hdr, want, (size_t)after) == 0);
+        /* What is short already isn't made longer: the head is changed where it lies. */
+        CHECK_EQ_U64((uint64_t)after, server_head_downgrade(hdr, (size_t)after));
+        CHECK(memcmp(hdr, want, (size_t)after) == 0);
+    }
 
-    size_t n304 = server_tile_downgrade_headers(304, date, conn, 42u, 1234u, etag, hdr, sizeof hdr);
-    CHECK(n304 > 0u && n304 < sizeof hdr);
-    CHECK(strncmp(hdr, "HTTP/1.1 304 Not Modified\r\n", 27) == 0);
-    CHECK(strstr(hdr, "ETag: \"0123456789abcdef-fedcba9876543210\"\r\n") != NULL);
-    CHECK(strstr(hdr, "Cache-Control: private, no-cache\r\n") != NULL);
-    CHECK(strstr(hdr, "immutable") == NULL);
-    CHECK(strstr(hdr, "Content-Length:") == NULL);
-    CHECK(n304 >= 4u && memcmp(hdr + n304 - 4u, "\r\n\r\n", 4) == 0);
-
-    size_t n200 = server_tile_downgrade_headers(200, date, conn, 98765u, 4321u, etag, hdr, sizeof hdr);
-    CHECK(n200 > 0u && n200 < sizeof hdr);
-    CHECK(strncmp(hdr, "HTTP/1.1 200 OK\r\n", 17) == 0);
-    CHECK(strstr(hdr, "Content-Type: image/png\r\n") != NULL);
-    CHECK(strstr(hdr, "Content-Length: 4321\r\n") != NULL);
-    CHECK(strstr(hdr, "X-Points: 98765\r\n") != NULL);
-    CHECK(strstr(hdr, "ETag: \"0123456789abcdef-fedcba9876543210\"\r\n") != NULL);
-    CHECK(strstr(hdr, "Cache-Control: private, no-cache\r\n") != NULL);
-    CHECK(strstr(hdr, "immutable") == NULL);
-    CHECK(n200 >= 4u && memcmp(hdr + n200 - 4u, "\r\n\r\n", 4) == 0);
-
-    /* Reject unsupported status, NULL args, and too-small buffer cleanly. */
-    CHECK_EQ_U64(0u, server_tile_downgrade_headers(500, date, conn, 1u, 1u, etag, hdr, sizeof hdr));
-    CHECK_EQ_U64(0u, server_tile_downgrade_headers(200, NULL, conn, 1u, 1u, etag, hdr, sizeof hdr));
-    CHECK_EQ_U64(0u, server_tile_downgrade_headers(200, date, conn, 1u, 1u, etag, hdr, 16u));
+    /* A head without such a line stays as it is, also one that ends in the middle of it. */
+    static const char *const others[] = {"HTTP/1.1 200 OK\r\nX-Points: 1\r\n\r\n", "HTTP/1.1 409 Conflict\r\nCache-Control: no-store\r\n\r\n", "HTTP/1.1 200 OK\r\nCache-Control: ",
+                                         "HTTP/1.1 200 OK\r\nCache-Control: private, max-age=31536000, immutable", "\r\n", ""};
+    for (size_t i = 0u; i < sizeof others / sizeof others[0]; i++) {
+        const size_t n = strlen(others[i]);
+        char *const hdr = malloc(n + 1u); /* exactly as large, so that ASan sees a look beyond its end */
+        CHECK(hdr != NULL);
+        memcpy(hdr, others[i], n);
+        const size_t left = server_head_downgrade(hdr, n);
+        const int same = left == n && memcmp(hdr, others[i], n) == 0;
+        free(hdr);
+        CHECK(same);
+    }
 }
 
 static void the_page_and_the_help_come_out_of_the_program(void)
@@ -578,9 +606,13 @@ static void the_page_and_the_help_come_out_of_the_program(void)
     memcpy(wrong, www_packed, www_packed_size);
     wrong[10] ^= 1u;
     for (size_t size = 0u; size <= www_packed_size; size = size * 40u + 3u) {
-        char *text = unpack(wrong, size, 20000u);
+        unsigned char *cut = malloc(size + 1u); /* nothing behind its last byte is ours, so that a sanitizer sees who reads on */
+        CHECK(cut != NULL);
+        memcpy(cut + 1, wrong, size);
+        char *text = unpack(cut + 1, size, 20000u);
         CHECK(text != NULL && text[20000] == '\0' && memcmp(text, all, 20000u) != 0);
         free(text);
+        free(cut);
     }
     free(wrong);
     free(all);
@@ -692,6 +724,112 @@ static void server_route_poly_selection_and_422_size_cap(void)
     free(v2buf);
 }
 
+/* ?where=, ?of=, ?by=, ?every= and ?include_values=: what a route holds of them, and what is wrong with a request. */
+static void server_route_reads_questions_about_values(void)
+{
+    size_t size = 0u;
+    unsigned char *const bytes = srv_make_timed_ds(&size);
+    CHECK(bytes != NULL);
+    struct dataset ds[2];
+    memset(ds, 0, sizeof ds);
+    strcpy(ds[0].id, "timed");
+    CHECK(tilefile_check(bytes, size, &ds[0].file) == TILEFILE_OK);
+    unsigned char v1[BUILD_HEADER_SIZE + 8] = {0};
+    struct build_header h;
+    memset(&h, 0, sizeof h);
+    h.count = 1u;
+    h.max_x = h.max_y = h.view_max_x = h.view_max_y = UINT32_MAX;
+    for (unsigned z = 0u; z <= GEO_MAX_ZOOM; z++)
+        h.max_pixel_count[z] = 1u;
+    build_encode_header(&h, v1);
+    strcpy(ds[1].id, "untimed");
+    CHECK(tilefile_check(v1, sizeof v1, &ds[1].file) == TILEFILE_OK);
+
+#define API "/api/datasets/timed/"
+    static const struct {
+        const char *target;
+        enum route_kind kind;
+        const char *where, *of, *by;
+        uint64_t every;
+        int csv, everywhere;
+    } good[] = {
+        {API "values", ROUTE_VALUES, NULL, "", "", 0u, 0, 1},
+        {API "values?of=speed", ROUTE_VALUES, NULL, "speed", "", 0u, 0, 1},
+        {API "values?of=speed&by=type&format=csv", ROUTE_VALUES, NULL, "speed", "type", 0u, 1, 1},
+        {API "values?every=86400&t0=1&t1=2&format=json", ROUTE_VALUES, NULL, "", "", 86400u, 0, 1},
+        {API "values?bbox=0,0,1,1&where=type:Tanker,Cargo%3Bspeed:0.5..12", ROUTE_VALUES, "type:Tanker,Cargo;speed:0.5..12", "", "", 0u, 0, 0},
+        {API "count?bbox=0,0,1,1&where=type:Pilot%2C+small%2B", ROUTE_COUNT, "type:Pilot, small+", "", "", 0u, 0, 0},
+        {API "count?bbox=0,0,1,1&where=", ROUTE_COUNT, "", "", "", 0u, 0, 0},
+        {API "export.csv?bbox=0,0,1,1&where=a:1&include_values=1", ROUTE_EXPORT, "a:1", "", "", 0u, 0, 0},
+        {"/tiles/timed/0/0/0.png?where=a:1&max=9", ROUTE_TILE, "a:1", "", "", 0u, 0, 0},
+        {"/tiles/timed/0/0/0.counts?where=a:1&of=an_average_name_of_32_characters", ROUTE_TILE, "a:1", "an_average_name_of_32_characters", "", 0u, 0, 0},
+    };
+    for (size_t i = 0u; i < sizeof good / sizeof *good; i++) {
+        const struct route r = server_route("GET", good[i].target, ds, 2, g_poly_text);
+        CHECK(r.kind == good[i].kind && r.dataset == &ds[0]);
+        CHECK((r.where == NULL) == (good[i].where == NULL) && (r.where == NULL || strcmp(r.where, good[i].where) == 0));
+        CHECK(strcmp(r.of, good[i].of) == 0 && strcmp(r.by, good[i].by) == 0 && r.every == good[i].every);
+        CHECK((r.format == ZONAL_CSV) == good[i].csv && r.include_values == (r.kind == ROUTE_EXPORT));
+        CHECK(!good[i].everywhere || (r.has_poly == 0 && r.box.x0 == 0u && r.box.y0 == 0u && r.box.x1 == UINT32_MAX && r.box.y1 == UINT32_MAX));
+    }
+
+    /* A polygon and conditions don't take each other's room. */
+    struct route r = server_route("GET", API "count?where=type:Tanker&poly=-1,0,1,0,0,1", ds, 2, g_poly_text);
+    CHECK(r.kind == ROUTE_COUNT && r.has_poly == 1 && strcmp(r.poly_text, "-1,0,1,0,0,1") == 0 && strcmp(r.where, "type:Tanker") == 0);
+
+    static const struct {
+        const char *target, *message;
+    } bad[] = {
+        {API "values?bins=64", "unknown parameter: values takes bbox or poly, of, by or every, where, t0, t1, format, snapshot"},
+        {API "values?of=", "of and by must each be one column's name"},
+        {API "values?by=", "of and by must each be one column's name"},
+        {API "values?of=a&of=b", "of and by must each be one column's name"},
+        {API "values?by=a&by=b", "of and by must each be one column's name"},
+        {API "values?of=an_average_name_of_33_characters_", "of and by must each be one column's name"},
+        {API "values?by=an_average_name_of_33_characters_", "of and by must each be one column's name"},
+        {API "values?every=0", "every must be a whole number of seconds"},
+        {API "values?every=1&every=1", "every must be a whole number of seconds"},
+        {API "values?format=gpzone", "format must be json or csv"},
+        {API "values?format=csv&format=csv", "format must be json or csv"},
+        {API "values?bbox=0,0,1,1&poly=0,0,1,0,0,1", "specify only one of bbox or poly"},
+        {API "values?t0=1", "t0 and t1 must both be set"},
+        {API "values?snapshot=", "snapshot must be a version (v) from /api/datasets"},
+        {API "count?bbox=0,0,1,1&where=a:1&where=a:1", "where is given more than once"},
+        {API "count?bbox=0,0,1,1&where=%4", "where has a bad %-escape"},
+        {API "count?bbox=0,0,1,1&of=a", "unknown parameter: count takes bbox or poly and optional t0, t1, where, snapshot"},
+        {API "export.csv?bbox=0,0,1,1&include_values=2", "include_values must be 0 or 1"},
+        {API "export.csv?bbox=0,0,1,1&include_values=1&include_values=1", "include_values is given more than once"},
+        {API "export.csv?bbox=0,0,1,1&include_values=%1", "include_values has a bad %-escape"},
+        {"/tiles/timed/0/0/0.png?of=a", "unknown parameter: tile takes optional t0, t1, t0b, t1b, max, where, v"},
+        {"/tiles/timed/0/0/0.counts?by=a", "counts tiles take optional t0, t1, where, of, v"},
+        {"/tiles/timed/0/0/0.counts?of=", "of and by must each be one column's name"},
+        {"/api/datasets/untimed/values?every=60", "dataset has no time index"},
+        {"/api/datasets/untimed/values?snapshot=1", "dataset has no version (v)"},
+    };
+    for (size_t i = 0u; i < sizeof bad / sizeof *bad; i++) {
+        r = server_route("GET", bad[i].target, ds, 2, g_poly_text);
+        CHECK(r.kind == ROUTE_BAD_REQUEST && strcmp(r.message, bad[i].message) == 0);
+    }
+    CHECK(server_route("GET", API "histogram?bbox=0,0,1,1&bins=64&where=a:1", ds, 2, g_poly_text).kind == ROUTE_BAD_REQUEST);
+    CHECK(server_route("GET", API "count?bbox=0,0,1,1&where=a:1", ds, 2, NULL).kind == ROUTE_BAD_REQUEST);
+    CHECK(server_route("POST", API "values", ds, 2, g_poly_text).kind == ROUTE_BAD_METHOD);
+
+    /* 1000 bytes, decoded, are taken, and one more isn't. */
+    static char url[4096];
+    const size_t at = (size_t)snprintf(url, sizeof url, API "count?bbox=0,0,1,1&where=");
+    for (size_t i = 0u; i < 1000u; i++)
+        memcpy(url + at + 3u * i, "%61", 4u);
+    r = server_route("GET", url, ds, 2, g_poly_text);
+    CHECK(r.kind == ROUTE_COUNT && strlen(r.where) == 1000u && strspn(r.where, "a") == 1000u);
+    memcpy(url + at + 3000u, "a", 2u);
+    r = server_route("GET", url, ds, 2, g_poly_text);
+    CHECK(r.kind == ROUTE_BAD_REQUEST && strcmp(r.message, "where is too long (1000 bytes at most)") == 0);
+#undef API
+    tilefile_close(&ds[0].file);
+    tilefile_close(&ds[1].file);
+    free(bytes);
+}
+
 const struct check_case server_cases[] = {
     {"etag_compute_is_deterministic_and_sensitive_to_bytes_and_points",
      "non-deterministic ETag, missing byte sensitivity, or identical PNG bytes with different X-Points sharing an ETag (step 22)",
@@ -726,5 +864,8 @@ const struct check_case server_cases[] = {
     {"server_route_poly_selection_and_422_size_cap",
      "?poly= accepted with bbox, duplicate poly, encoded NUL, >3199B returning 400 instead of 422, poly accepted on hotspots/tiles, or POST bypassing 405 (step 37)",
      server_route_poly_selection_and_422_size_cap},
+    {"server_route_reads_questions_about_values",
+     "a condition cut off, mixed up with the polygon's text, or left out without a word; a column's name that is taken for another one; /values that means only a part of the world (step 50)",
+     server_route_reads_questions_about_values},
 };
 const size_t server_cases_count = sizeof server_cases / sizeof server_cases[0];

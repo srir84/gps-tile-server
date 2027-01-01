@@ -34,8 +34,10 @@
 #include "gpt2.h"
 #include "import.h"
 #include "manifest.h"
-#include "radix.h"
+#include "radix_pair.h"
 #include "render.h"
+#include "rows_in_box.h"
+#include "sweeps.h"
 #include "sys.h"
 #include "threadctx.h"
 #include "tilefile.h"
@@ -45,16 +47,6 @@
 #include "www.h"
 #include "zones.h"
 #include "ztable.h"
-
-static uint64_t g_total_sweeps;
-static uint64_t g_total_faults_injected;
-
-static void failf(const char *what, uint64_t n, int sticky, const char *detail)
-{
-    fi_disarm();
-    fprintf(stderr, "FAIL test_fault [%s N=%" PRIu64 " sticky=%d]: %s\n", what, n, sticky, detail);
-    exit(1);
-}
 
 static void put64(unsigned char *p, uint64_t v)
 {
@@ -73,24 +65,6 @@ static FILE *counted_open_tmp(void *ctx)
     if (f != NULL && tc != NULL)
         tc->opened++;
     return f;
-}
-
-static unsigned char *read_stream_all(FILE *f, size_t *len_out)
-{
-    if (fseeko(f, 0, SEEK_END) != 0)
-        return NULL;
-    off_t sz = ftello(f);
-    if (sz < 0 || fseeko(f, 0, SEEK_SET) != 0)
-        return NULL;
-    unsigned char *buf = malloc((size_t)sz + 1u);
-    if (buf == NULL)
-        return NULL;
-    if (sz > 0 && fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
-        free(buf);
-        return NULL;
-    }
-    *len_out = (size_t)sz;
-    return buf;
 }
 
 static int write_temp_fd(const unsigned char *buf, size_t len)
@@ -363,11 +337,11 @@ struct emit_seq {
     uint64_t hash; /* FNV-1a over exact emitted (x, y) sequence in file order */
 };
 
-static int seq_emit_cb(uint32_t x, uint32_t y, int64_t time, void *ctx)
+static int seq_emit_cb(const struct area_row *row, void *ctx)
 {
     struct emit_seq *s = ctx;
-    uint64_t v = ((uint64_t)x << 32) | (uint64_t)y;
-    s->hash ^= v ^ (uint64_t)time;
+    uint64_t v = ((uint64_t)row->x << 32) | (uint64_t)row->y;
+    s->hash ^= v ^ (uint64_t)row->time;
     s->hash *= UINT64_C(1099511628211);
     s->count++;
     return 0;
@@ -569,7 +543,7 @@ static void sweep_queries_render_cache(const unsigned char *v2_buf, size_t v2_le
     if (area_count_checked(&tf, &box, &want_cnt, NULL) != AREA_OK ||
         area_count_checked_time(&tf, &box, tmin, tmid, &want_tcnt, NULL) != AREA_OK ||
         area_histogram_checked(&tf, &box, 64u, &want_hist, NULL) != AREA_OK ||
-        area_points_checked_time(&tf, &box, 1, tmin, tmid, 1, 100000u, seq_emit_cb, &want_seq, NULL) != AREA_POINTS_OK ||
+        rows_in_box(&tf, NULL, &box, 1, tmin, tmid, 1, 100000u, seq_emit_cb, &want_seq, NULL) != AREA_OK ||
         want_seq.count != want_tcnt || render_tile(&tf, 0u, 0u, 0u, &want_png, &want_png_len, &want_tpts) != RENDER_OK ||
         render_tile_time(&tf, 0u, 0u, 0u, tmin, tmid, &want_tpng, &want_tpng_len, &want_ttpts) != RENDER_OK)
         failf("query_setup", 0, 0, "oracle queries failed");
@@ -748,17 +722,17 @@ static void sweep_queries_render_cache(const unsigned char *v2_buf, size_t v2_le
                     }
                 } else if (op == 3) {
                     struct emit_seq got_s = {0u, UINT64_C(14695981039346656037)};
-                    enum area_points_status pst =
-                        area_points_checked_time(&tf, &box, 1, tmin, tmid, 1, 100000u, seq_emit_cb, &got_s, NULL);
-                    if (pst == AREA_POINTS_OK) {
+                    const int pst =
+                        rows_in_box(&tf, NULL, &box, 1, tmin, tmid, 1, 100000u, seq_emit_cb, &got_s, NULL);
+                    if (pst == AREA_OK) {
                         if (got_s.count != want_seq.count || got_s.hash != want_seq.hash)
                             failf("area_points_time", n, sticky, "returned wrong emitted coordinates on fault");
                         ok = 1;
-                    } else if (cls == FI_ALLOC && pst != AREA_POINTS_NO_MEMORY) {
+                    } else if (cls == FI_ALLOC && pst != AREA_NO_MEMORY) {
                         bad_err = 1;
-                    } else if (cls == FI_PREAD && act == FI_ACT_EIO && pst != AREA_POINTS_IO_ERROR) {
+                    } else if (cls == FI_PREAD && act == FI_ACT_EIO && pst != AREA_IO_ERROR) {
                         bad_err = 1;
-                    } else if (cls == FI_PREAD && act == FI_ACT_EOF && pst != AREA_POINTS_DATA_ERROR) {
+                    } else if (cls == FI_PREAD && act == FI_ACT_EOF && pst != AREA_DATA_ERROR) {
                         bad_err = 1;
                     }
                 } else if (op == 4) {
@@ -823,8 +797,8 @@ static void sweep_queries_render_cache(const unsigned char *v2_buf, size_t v2_le
                     area_count_checked_time(&tf, &box, tmin, tmid, &rc_tcnt, NULL) != AREA_OK || rc_tcnt != want_tcnt ||
                     area_histogram_checked(&tf, &box, 64u, &rc_h, NULL) != AREA_OK || rc_h.total != want_hist.total ||
                     memcmp(rc_h.counts, want_hist.counts, 64u * sizeof(uint64_t)) != 0 ||
-                    area_points_checked_time(&tf, &box, 1, tmin, tmid, 1, 100000u, seq_emit_cb, &rc_seq, NULL) !=
-                        AREA_POINTS_OK ||
+                    rows_in_box(&tf, NULL, &box, 1, tmin, tmid, 1, 100000u, seq_emit_cb, &rc_seq, NULL) !=
+                        AREA_OK ||
                     rc_seq.count != want_seq.count || rc_seq.hash != want_seq.hash ||
                     render_tile(&tf, 0u, 0u, 0u, &rp1, &rpl1, &rpt1) != RENDER_OK || rpt1 != want_tpts ||
                     rpl1 != want_png_len || memcmp(rp1, want_png, rpl1) != 0 ||
@@ -1066,7 +1040,7 @@ static void test_pthread_create_fallback(void)
         p_ref[i].code = k;
         p_ref[i].tkey = (uint64_t)(INT64_C(1700000000) + (int64_t)(i % 3600u)) ^ (UINT64_C(1) << 63);
     }
-    radix_sort_u64(u_ref, n, 1u);
+    radix_sort_records(u_ref, n, 1u, 1u);
     radix_sort_pairs(p_ref, n, 1u);
 
     const struct {
@@ -1078,14 +1052,14 @@ static void test_pthread_create_fallback(void)
             u_buf[i] = (uint64_t)((i * 2654435761u) ^ (i >> 3)) * UINT64_C(0x9E3779B97F4A7C15);
         fi_reset_all();
         fi_arm(FI_THREAD, cases[ci].fail_at, cases[ci].sticky, FI_ACT_ENOMEM);
-        radix_sort_u64(u_buf, n, 4u);
+        radix_sort_records(u_buf, n, 1u, 4u);
         uint64_t inj = fi_injected(FI_THREAD);
         fi_disarm();
         g_total_sweeps++;
         g_total_faults_injected += inj;
         if (inj == 0u || memcmp(u_buf, u_ref, n * sizeof *u_ref) != 0)
             failf("pthread_create_fallback_u64", cases[ci].fail_at, cases[ci].sticky,
-                  "radix_sort_u64 thread-fallback mismatch or zero injections");
+                  "radix_sort_records thread-fallback mismatch or zero injections");
 
         for (size_t i = 0u; i < n; i++) {
             p_buf[i].code = (uint64_t)((i * 2654435761u) ^ (i >> 3)) * UINT64_C(0x9E3779B97F4A7C15);
@@ -1751,40 +1725,6 @@ static void sweep_poly_queries(const unsigned char *v2_timed, size_t v2_len)
 
 /* ---- 11. Step 38 Manifest Atomic Commit (>= 1,000 runs) & Manifest Query Fault Sweeps ---- */
 
-static void fi_rm_tree_shallow(const char *dir)
-{
-    DIR *d = opendir(dir);
-    if (d != NULL) {
-        struct dirent *de;
-        while ((de = readdir(d)) != NULL) {
-            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
-                continue;
-            char p[512];
-            int n = snprintf(p, sizeof p, "%s/%s", dir, de->d_name);
-            if (n > 0 && (size_t)n < sizeof p)
-                (void)unlink(p);
-        }
-        closedir(d);
-    }
-    (void)rmdir(dir);
-}
-
-static void fi_assert_no_tmp(const char *dir, const char *label, uint64_t n)
-{
-    DIR *d = opendir(dir);
-    if (d == NULL)
-        failf(label, n, 0, "opendir failed during temp-file check");
-    struct dirent *de;
-    while ((de = readdir(d)) != NULL) {
-        if (strstr(de->d_name, ".mtmp-") != NULL || strstr(de->d_name, ".tmp-") != NULL ||
-            strstr(de->d_name, ".tmp.") != NULL || strstr(de->d_name, ".old-") != NULL) {
-            closedir(d);
-            failf(label, n, 0, "leaked temp file in manifest directory after fault");
-        }
-    }
-    closedir(d);
-}
-
 /* A segment whose points have the first `steps` times from `day_base` on, by turns. `timed`: as for build_ref(). */
 static int fi_build_steps(const char *path, int64_t anchor, uint32_t step, int64_t slot, int64_t day_base, size_t npts, uint32_t steps, int timed)
 {
@@ -1861,32 +1801,6 @@ static int fi_build_seg(const char *path, int64_t anchor, uint32_t step, int64_t
 static int fi_build_slot_seg(const char *path, int64_t anchor, uint32_t step, int64_t day_base, size_t npts)
 {
     return fi_build_seg(path, anchor, step, 0, day_base, npts);
-}
-
-static unsigned char *fi_read_file_bytes(const char *path, size_t *len_out)
-{
-    FILE *f = fopen(path, "rb");
-    if (f == NULL)
-        return NULL;
-    unsigned char *buf = read_stream_all(f, len_out);
-    fclose(f);
-    return buf;
-}
-
-static void fi_write_file_bytes(const char *path, const unsigned char *buf, size_t len)
-{
-    FILE *f = fopen(path, "wb");
-    if (f == NULL || (len > 0u && fwrite(buf, 1u, len, f) != len) || fclose(f) != 0)
-        failf("man_restore", 0, 0, "failed restoring baseline manifest");
-}
-
-/* Open descriptors. All are counted: the lowest free number alone would hide a leak above it. */
-static int fi_open_fds(void)
-{
-    int open_fds = 0;
-    for (int fd = 0; fd < 256; fd++)
-        open_fds += fcntl(fd, F_GETFD) >= 0;
-    return open_fds;
 }
 
 /* What the manifest's first segment has: `timed` as for build_ref(). */
@@ -3851,6 +3765,8 @@ int main(int argc, char **argv)
     /* 0. A thread that can't get its context */
     test_thread_without_context();
     test_slow_reads_are_noticed();
+    if (threadctx_hold() != 0) /* or the library's last drop would forget this thread's context */
+        return 1;
 
     /* 1. Open & Verify sweeps */
     sweep_open_and_verify(v2_timed, v2_len, v1_untimed, v1_len);
@@ -3932,6 +3848,9 @@ int main(int argc, char **argv)
     sweep_zones();
     sweep_page();
     test_a_block_is_no_longer_than_its_numbers();
+
+    /* 14. Step 50: points with values */
+    sweep_values();
 
     free(v2_seconds);
     free(v2_both);

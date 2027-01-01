@@ -97,6 +97,22 @@ static int gather(const struct seconds_in *in, uint64_t *next, uint64_t from, ui
     return sum == in->sum ? 0 : -1;
 }
 
+int seal_chunks(FILE *out, uint64_t first, uint64_t rest, const uint32_t *crcs, uint64_t n, uint32_t *crc)
+{
+    unsigned char four[4];
+    *crc = 0u;
+    for (uint64_t c = 0u; c < n; c++) {
+        store_le32(four, crcs[c]);
+        *crc = (uint32_t)crc32(*crc, four, sizeof four);
+    }
+    for (uint64_t c = 0u; c < n; c++) {
+        store_le32(four, wm_seconds_crc(crcs[c], *crc, c));
+        if (sys_fseeko(out, (off_t)(c == 0u ? first : rest + (c - 1u) * CHUNK), SEEK_SET) != 0 || sys_fwrite(four, 1u, sizeof four, out) != sizeof four)
+            return -1;
+    }
+    return 0;
+}
+
 enum build_status seconds_write(FILE *out, uint64_t at, const struct seconds_in *in, uint64_t room, uint32_t *crc)
 {
     struct packer p = {.out = out};
@@ -134,22 +150,8 @@ enum build_status seconds_write(FILE *out, uint64_t at, const struct seconds_in 
         if (pack(&p, v, n) != 0)
             goto done;
     }
-    if (p.n != 0u && end_chunk(&p) != 0)
-        goto done;
-
-    /* A chunk's checksum goes on with the one of all chunks', which is known only now. */
-    unsigned char four[4];
-    *crc = 0u;
-    for (uint64_t c = 0u; c < chunks; c++) {
-        store_le32(four, p.crcs[c]);
-        *crc = (uint32_t)crc32(*crc, four, sizeof four);
-    }
-    for (uint64_t c = 0u; c < chunks; c++) {
-        store_le32(four, wm_seconds_crc(p.crcs[c], *crc, c));
-        if (sys_fseeko(out, (off_t)(at + c * CHUNK + NUMBERS), SEEK_SET) != 0 || sys_fwrite(four, 1u, sizeof four, out) != sizeof four)
-            goto done;
-    }
-    st = BUILD_OK; /* and `out` stands at its end again */
+    if ((p.n == 0u || end_chunk(&p) == 0) && seal_chunks(out, at + NUMBERS, at + CHUNK + NUMBERS, p.crcs, chunks, crc) == 0)
+        st = BUILD_OK; /* and `out` stands at its end again */
 done:;
     const int why = errno;
     free(p.crcs);

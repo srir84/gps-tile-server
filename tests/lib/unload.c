@@ -15,6 +15,9 @@
 #include <unistd.h>
 #ifdef __APPLE__
 #include <mach/mach.h>
+#include <malloc/malloc.h>
+#elif defined(__GLIBC__)
+#include <malloc.h>
 #endif
 
 enum { WORKERS = 4, ROUNDS = 1000, ROWS = 100, SECONDS = 100 };
@@ -49,6 +52,7 @@ typedef struct {
     int (*open)(const char *, const gpstiles_options *, gpstiles_dataset **, gpstiles_error *);
     void (*close)(gpstiles_dataset *);
     int (*count)(gpstiles_dataset *, const gpstiles_where *, uint64_t *, gpstiles_error *);
+    int (*measure_points)(gpstiles_dataset *, const gpstiles_where *, gpstiles_measure *, gpstiles_error *);
     int (*time_quantiles)(gpstiles_dataset *, const gpstiles_where *, const double *, uint32_t, int64_t *, uint64_t *,
                           gpstiles_error *);
     int (*scan_open)(gpstiles_dataset *, const gpstiles_where *, gpstiles_scan **, uint64_t *, gpstiles_error *);
@@ -76,6 +80,7 @@ static void *load(const char *path)
     BIND(open);
     BIND(close);
     BIND(count);
+    BIND(measure_points);
     BIND(time_quantiles);
     BIND(scan_open);
     BIND(scan_fork);
@@ -85,7 +90,7 @@ static void *load(const char *path)
     return lib;
 }
 
-static gpstiles_dataset *dataset;
+static gpstiles_dataset *dataset, *ships; // these have values
 static gpstiles_scan *scans[WORKERS];
 static unsigned seen[WORKERS][SECONDS], expected[SECONDS];
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -94,8 +99,36 @@ static unsigned generation, remaining;
 static size_t available_keys(void);
 static unsigned descriptors(void);
 
+// The same points three times: counted, added up by their kind, and one by one, by a scan that ends in the middle.
+static void query_values(unsigned id)
+{
+    static uint64_t first[WORKERS];
+    gpstiles_error err;
+    const gpstiles_where w = {.struct_size = sizeof w, .use = GPSTILES_WHERE_VALUES, .values = id % 2 ? "speed:any" : "depth:-300..;speed:1.."};
+    uint64_t n, sum = 0;
+    REQUIRE(api.count(ships, &w, &n, &err) == 0 && n > 100 && (round_no == 1 || n == first[id]));
+    first[id] = n;
+    gpstiles_sums groups[64];
+    gpstiles_measure m = {.struct_size = sizeof m, .capacity = 64, .of = "speed", .by = "kind", .sums = groups};
+    REQUIRE(api.measure_points(ships, &w, &m, &err) == 0);
+    for (unsigned i = 0; i < m.groups; i++) {
+        REQUIRE(groups[i].points == groups[i].with_value);
+        sum += groups[i].points;
+    }
+    REQUIRE(sum == n);
+    gpstiles_scan *scan;
+    uint32_t speed[7];
+    uint32_t *const values[8] = {speed, speed, speed}; // there are three columns; the last one stays
+    gpstiles_batch batch = {.struct_size = sizeof batch, .capacity = 7, .values = values};
+    REQUIRE(api.scan_open(ships, &w, &scan, NULL, &err) == 0);
+    for (sum = 0; sum < n / 2; sum += batch.rows)
+        REQUIRE(api.scan_next(scan, &batch, &err) == 0 && batch.rows >= 1 && batch.rows <= 7);
+    api.scan_close(scan);
+}
+
 static void query(unsigned id)
 {
+    query_values(id);
     gpstiles_error err;
     uint64_t n;
     gpstiles_where w = {.struct_size = sizeof w, .use = GPSTILES_WHERE_TIME, .t0 = 42, .t1 = 42};
@@ -141,12 +174,12 @@ static void *worker(void *arg)
     return NULL;
 }
 
-static void cycle(const char *library, const char *path, size_t keys, unsigned fds)
+static void cycle(const char *library, const char *path, const char *with_values, size_t keys, unsigned fds)
 {
     void *lib = load(library);
     gpstiles_error err;
     gpstiles_options opts = {.struct_size = sizeof opts, .cache_bytes = 1048576};
-    REQUIRE(api.open(path, &opts, &dataset, &err) == 0);
+    REQUIRE(api.open(path, &opts, &dataset, &err) == 0 && api.open(with_values, &opts, &ships, &err) == 0);
     REQUIRE(api.scan_open(dataset, NULL, &scans[0], NULL, &err) == 0);
     for (unsigned i = 1; i < WORKERS; i++)
         REQUIRE(api.scan_fork(scans[0], &scans[i], &err) == 0);
@@ -164,6 +197,7 @@ static void cycle(const char *library, const char *path, size_t keys, unsigned f
         REQUIRE(sum == expected[i]);
     }
     api.close(dataset);
+    api.close(ships);
     if (round_no == 100 || round_no == ROUNDS) {
         REQUIRE(available_keys() == keys);
         REQUIRE(descriptors() == fds);
@@ -225,17 +259,24 @@ static uint64_t resident(void)
 #endif
 }
 
-// The bytes that the program itself holds, without the sanitizer's records.
+// The bytes that the program itself holds, without the sanitizer's records and what the system keeps for later.
 static uint64_t allocated(void)
 {
 #if SANITIZED
     return __sanitizer_get_current_allocated_bytes();
+#elif defined(__APPLE__)
+    malloc_statistics_t all;
+    malloc_zone_statistics(NULL, &all);
+    return all.size_in_use;
+#elif defined(__GLIBC__) && (__GLIBC__ > 2 || __GLIBC_MINOR__ >= 33)
+    const struct mallinfo2 all = mallinfo2();
+    return all.uordblks + all.hblkhd;
 #else
-    return 0; // there resident() is exact enough
+    return 0; // resident() has to do
 #endif
 }
 
-static void fixture(char *path, size_t size, const char *folder)
+static void fixture(char *path, char *with_values, size_t size, const char *folder)
 {
     int len = snprintf(path, size, "%s/tiny.txt", folder);
     REQUIRE(len > 0 && (size_t)len < size);
@@ -249,6 +290,8 @@ static void fixture(char *path, size_t size, const char *folder)
     REQUIRE(!fclose(f));
     len = snprintf(path, size, "%s/tiny.gpt2", folder);
     REQUIRE(len > 0 && (size_t)len < size);
+    len = snprintf(with_values, size, "%s/ships0.gpt2", folder);
+    REQUIRE(len > 0 && (size_t)len < size);
 }
 
 int main(int argc, char **argv)
@@ -257,8 +300,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "usage: unload LIBRARY FOLDER\n");
         return 2;
     }
-    char path[4096];
-    fixture(path, sizeof path, argv[2]);
+    char path[4096], with_values[4096];
+    fixture(path, with_values, sizeof path, argv[2]);
     pthread_t threads[WORKERS];
     unsigned ids[WORKERS];
     for (unsigned i = 0; i < WORKERS; i++) {
@@ -269,7 +312,7 @@ int main(int argc, char **argv)
     unsigned fds = descriptors();
     uint64_t baseline = 0, end = 0, held = 0, held_at_end = 0;
     for (round_no = 1; round_no <= ROUNDS; round_no++) {
-        cycle(argv[1], path, keys, fds);
+        cycle(argv[1], path, with_values, keys, fds);
         if (round_no == 100 || round_no == ROUNDS) {
             size_t free_keys = available_keys();
             unsigned open_fds = descriptors();
@@ -289,13 +332,16 @@ int main(int argc, char **argv)
     pthread_mutex_unlock(&lock);
     for (unsigned i = 0; i < WORKERS; i++)
         REQUIRE(!pthread_join(threads[i], NULL));
-    // Allow some allocator and loader high-water variation. The sanitizers keep
-    // records of every load and every address: up to 200 KB a round (ASan with
-    // GCC), 70 KB (TSan on macOS 15, which loads the library at a new address
-    // each time). There the bytes that the program holds do the work: 72 more
-    // a round are too many.
-    const uint64_t allowance = (SANITIZED ? 512 : 2) * UINT64_C(1048576);
+    // The bytes that the program holds show what is never given back: under a
+    // sanitizer 72 more a round are too many, else 290, because the system's
+    // allocator counts up to 160 KB that it keeps for the next caller.
+    // Resident memory is for the rest, such as a mapping that stays: one page
+    // a round is too much. The allocator spreads out by up to 5 MB, and the
+    // sanitizers keep records of every load and every address: up to 200 KB a
+    // round (ASan with GCC), 70 KB (TSan on macOS 15, which loads the library
+    // at a new address each time).
+    const uint64_t allowance = (SANITIZED ? 512 : held ? 8 : 2) * UINT64_C(1048576);
+    REQUIRE(held_at_end <= held + (SANITIZED ? 65536 : 262144));
     REQUIRE(end <= baseline + allowance);
-    REQUIRE(held_at_end <= held + 65536);
     return 0;
 }

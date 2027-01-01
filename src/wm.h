@@ -117,6 +117,12 @@ static inline int64_t wm_last_time(const struct wm_params *p)
     return p->seconds ? p->t_max : wm_time_max(p);
 }
 
+/* The first bucket with a point: a file with a slot may have empty ones before it. */
+static inline uint32_t wm_first_bucket(const struct wm_params *p)
+{
+    return wm_bucket_of(p, p->t_min);
+}
+
 /* The points from t0 to t1 (Unix seconds, both included). What counts is a point's time as the file knows it: its second, or else the start of its
  * bucket. Returns -1 if t0 > t1, else 0. */
 int wm_make_filter(const struct wm_params *p, int64_t t0, int64_t t1, struct wm_time_filter *out);
@@ -243,6 +249,26 @@ struct wm_order {
 };
 int wm_order_many(struct wm_cursor *c, const struct wm_interval *iv, size_t k, struct wm_order *ask, size_t m, int by_rank);
 
+/* The times that count in a window: from *first to before *end, in seconds after the file's epoch. */
+static inline void wm_window_limits(const struct wm_params *p, const struct wm_time_filter *in, uint64_t *first, uint64_t *end)
+{
+    const uint64_t step = p->t_step;
+    *first = in->active ? in->lo * step + in->from : 0u;
+    *end = in->active ? in->hi * step + (in->end != 0u ? in->end : step) : (p->max_bucket + UINT64_C(1)) * step;
+}
+
+/* Asks wm_order_many() how many points are earlier than so many seconds after the epoch. (A point whose second isn't known has the time at which its step starts: all of a
+ * step are earlier than its middle.) */
+static inline struct wm_order wm_earlier(const struct wm_params *p, uint64_t when)
+{
+    const uint64_t past = when % p->t_step;
+    return (struct wm_order){.bucket = (uint32_t)(when / p->t_step) + (past != 0u && !p->seconds), .second = p->seconds ? (uint32_t)past : 0u};
+}
+
+/* counts[i] += how many points of the k intervals are in the window and lie at edges[i] or later, but before edges[i + 1], for all i below m - 1. The edges are seconds
+ * since 1970 and ascend. Returns 0 or -1. */
+int wm_count_spans(struct wm_cursor *c, const struct wm_interval *iv, size_t k, const struct wm_time_filter *in, const int64_t *edges, size_t m, uint64_t *counts);
+
 /* Recovers bucket[pos] for a single position pos < n. Returns 0 or -1 on error. */
 int wm_access(struct wm_cursor *c, uint64_t pos, uint16_t *bucket_out);
 
@@ -261,10 +287,22 @@ int wm_extract(struct wm_cursor *c, uint64_t a, uint64_t b, uint16_t *out);
 int wm_extract_many(struct wm_cursor *c, const struct wm_interval *iv, size_t k, uint32_t lo, uint32_t hi, int exact,
                     uint16_t *out);
 
-/* The same for a window that may begin and end within a bucket. seconds[], if it isn't NULL, gets the second within its bucket of each point that counts
- * (0 if the file doesn't know it); with exact == 0 only wm_inside() is right about the two numbers, not each of them. */
-int wm_extract_times(struct wm_cursor *c, const struct wm_interval *iv, size_t k, const struct wm_time_filter *in, int exact,
+/* The same for a window that may begin and end within a bucket, and for spans of `every` seconds, of which one begins at `begin`: a point that counts gets a
+ * bucket and a second in the same span, not always its own. The longer the spans, the earlier that is known, and the less of the index is read. every = 0: only
+ * wm_inside() is right about the two numbers. seconds[] may be NULL if neither the window nor a span begins within a bucket. */
+int wm_extract_spans(struct wm_cursor *c, const struct wm_interval *iv, size_t k, const struct wm_time_filter *in, int64_t begin, uint64_t every,
                      uint16_t *out, uint16_t *seconds);
+/* What that takes for so many points in so many pieces of a stretch of `extent` points, in nanoseconds. walks != 0: what it takes only to count each span's points, in so many. */
+uint64_t wm_walk_ns(const struct wm_index *wm, const struct wm_time_filter *in, int64_t begin, uint64_t every, uint64_t points, uint64_t pieces, uint64_t extent, uint64_t walks);
+/* How often wm_order_many() walks through the index to say for m times how many points of k intervals are earlier: it takes few intervals at once, or many small ones. */
+uint64_t wm_walks(const struct wm_interval *iv, size_t k, size_t m);
+
+/* And with exact != 0 each point's own bucket, and its own second (0 if the file doesn't know it) */
+static inline int wm_extract_times(struct wm_cursor *c, const struct wm_interval *iv, size_t k, const struct wm_time_filter *in, int exact,
+                                   uint16_t *out, uint16_t *seconds)
+{
+    return wm_extract_spans(c, iv, k, in, 0, exact != 0, out, seconds);
+}
 
 /* The times of the points a..b-1, at most WM_EXTRACT_MAX, as the file knows them: their seconds, or else the starts of their buckets. One outside of the
  * window gets WM_NEVER; with exact == 0, one inside gets any other number. */

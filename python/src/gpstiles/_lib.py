@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator, Sequence
 import concurrent.futures
 import ctypes as C
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import datetime
 import errno
 import math
@@ -13,28 +13,32 @@ import os
 import pathlib
 import sys
 import threading
-from typing import Any
+from typing import Any, NamedTuple
 import weakref
 
 import numpy as np
 
 from ._binary import GpstilesError, built_here
+from ._values import Where, average, conditions
 
 Time = int | datetime.datetime | np.datetime64
 Shares = float | Sequence[float]
 
-_BBOX, _POLYGON, _TIME = 1, 2, 4
+_BBOX, _POLYGON, _TIME, _VALUES = 1, 2, 4, 8
+_NUMBERS = 1  # what kind of column; the others have names
 _DONE = 1
 _NO_TIME, _LIMIT = -7, -6
 _PIECE = 262_144  # rows that a scan gives at once at most: arrays of this length never cut a piece
 _CACHE_MIB = 256  # enough to read the times of many rows without reading a part of the file twice (gpstiles.h); the library's own 64 aren't
 _COLUMNS = {"lon": (1, np.float64), "lat": (2, np.float64), "time": (4, np.int64), "x": (8, np.uint32), "y": (16, np.uint32),
             "row": (32, np.uint64), "geometry": (64, None)}
+_FIRST_COLUMN = 128  # and so on, for those of values
 
 
 class LimitError(GpstilesError):
-    """The exact answer needs more work than allowed. For a polygon, a higher `effort` allows more. A box is refused only if its
-    edges cut the points into millions of runs: ask for its parts."""
+    """The exact answer needs more work than allowed. A higher `effort` allows more for a polygon, for `measure()`, and for
+    `count()` and `tile()` with `where` or `of`. `histogram()`, `quantiles()` and `rows()` refuse a box only if its edges cut the
+    points into millions of runs: ask for its parts."""
 
 
 class SnapshotChanged(GpstilesError):
@@ -53,20 +57,33 @@ class _Options(C.Structure):
 class _Where(C.Structure):
     _fields_ = [("struct_size", C.c_uint32), ("use", C.c_uint32), ("west", C.c_double), ("south", C.c_double), ("east", C.c_double),
                 ("north", C.c_double), ("corners", C.POINTER(C.c_double)), ("corner_count", C.c_uint32), ("effort", C.c_uint32),
-                ("t0", C.c_int64), ("t1", C.c_int64)]
+                ("t0", C.c_int64), ("t1", C.c_int64), ("values", C.c_char_p)]
 
 
 class _Info(C.Structure):
     _fields_ = [("struct_size", C.c_uint32), ("has_time", C.c_uint32), ("points", C.c_uint64), ("bytes", C.c_uint64),
                 ("west", C.c_double), ("south", C.c_double), ("east", C.c_double), ("north", C.c_double), ("time_min", C.c_int64),
                 ("time_max", C.c_int64), ("time_step", C.c_uint32), ("segments", C.c_uint32), ("generation", C.c_uint64),
-                ("fingerprint", C.c_char * 40)]
+                ("fingerprint", C.c_char * 40), ("columns", C.c_uint32), ("reserved", C.c_uint32)]
+
+
+class _Column(C.Structure):
+    _fields_ = [("struct_size", C.c_uint32), ("kind", C.c_uint32), ("name", C.c_char * 40), ("decimals", C.c_uint32), ("names", C.c_uint32),
+                ("lowest", C.c_int64), ("highest", C.c_int64)]
+
+
+class _Measure(C.Structure):
+    _fields_ = [("struct_size", C.c_uint32), ("capacity", C.c_uint32), ("of", C.c_char_p), ("by", C.c_char_p), ("every", C.c_uint64),
+                ("sums", C.c_void_p), ("groups", C.c_uint32), ("reserved", C.c_uint32), ("begin", C.c_int64)]
+
+
+_SUMS = np.dtype([("points", "u8"), ("with_value", "u8"), ("sum", "i8"), ("least", "i8"), ("most", "i8")])
 
 
 class _Batch(C.Structure):
     _fields_ = [("struct_size", C.c_uint32), ("capacity", C.c_uint32), ("lon", C.c_void_p), ("lat", C.c_void_p), ("x", C.c_void_p),
                 ("y", C.c_void_p), ("time", C.c_void_p), ("row", C.c_void_p), ("rows", C.c_uint32), ("reserved", C.c_uint32),
-                ("first_row", C.c_uint64)]
+                ("first_row", C.c_uint64), ("values", C.c_void_p)]
 
 
 class _ArrowStream(C.Structure):
@@ -91,6 +108,38 @@ class Info:
     segments: int
     generation: int
     fingerprint: str
+
+
+@dataclass(frozen=True)
+class Column:
+    """A column of values: numbers from `lowest` to `highest` with so many decimals, or one of `names`."""
+
+    name: str
+    decimals: int | None  # None: it has names
+    lowest: float | None  # an int without decimals
+    highest: float | None
+    names: tuple[str, ...] | None  # in the order of their bytes in UTF-8
+    _lowest: int = field(default=0, repr=False)  # in units of the last decimal
+
+
+class Measure(NamedTuple):
+    """What is told of a group of points, or of several: then each of these is an array, and pandas.DataFrame(m._asdict()) a table."""
+
+    group: Any  # of `by`, its name, None at the end for points without one; of `every`, when it begins: datetime64[s], UTC
+    points: Any
+    with_value: Any  # so many of the points have a number in the column. The rest is about these numbers, None without `of`
+    sum: Any  # exact: int64 without decimals, else the float64 nearest to it
+    avg: Any  # the float64 nearest to the exact average; as least and most, NaN if no point has a number
+    least: Any
+    most: Any
+
+
+class Cells(NamedTuple):
+    """The numbers in a map tile's 256 x 256 cells, [row from the north, column]."""
+
+    with_value: np.ndarray  # so many points in the cell have one
+    sum: np.ndarray  # as in Measure
+    avg: np.ndarray
 
 
 # ---- The library ----
@@ -127,14 +176,18 @@ def _load() -> C.CDLL:
                 raise GpstilesError(f"libgpstiles has ABI {lib.gpstiles_abi_version()}, and this package needs 1")
             handle, handle_out, err = C.c_void_p, C.POINTER(C.c_void_p), C.POINTER(_Error)
             where = C.POINTER(_Where)
-            u64_out, i64_out = C.POINTER(C.c_uint64), C.POINTER(C.c_int64)
+            u64_out, i64_out, u32 = C.POINTER(C.c_uint64), C.POINTER(C.c_int64), C.c_uint32
             wanted: tuple[tuple[Any, ...], ...] = (
                     ("open", C.c_char_p, C.POINTER(_Options), handle_out, err),
                     ("get_info", handle, C.POINTER(_Info), err),
+                    ("get_column", handle, u32, C.POINTER(_Column), err),
+                    ("get_name", handle, u32, u32, C.POINTER(C.c_void_p), C.POINTER(u32), err),
                     ("count", handle, where, u64_out, err),
                     ("time_histogram", handle, where, i64_out, C.c_uint32, u64_out, err),
                     ("time_quantiles", handle, where, C.POINTER(C.c_double), C.c_uint32, i64_out, u64_out, err),
-                    ("tile_counts", handle, C.c_uint32, C.c_uint32, C.c_uint32, where, u64_out, u64_out, err),
+                    ("tile_counts", handle, u32, u32, u32, where, u64_out, u64_out, err),
+                    ("tile_sums", handle, u32, u32, u32, where, C.c_char_p, u64_out, i64_out, u64_out, err),
+                    ("measure_points", handle, where, C.POINTER(_Measure), err),
                     ("scan_open", handle, where, handle_out, u64_out, err),
                     ("scan_fork", handle, handle_out, err),
                     ("scan_next", handle, C.POINTER(_Batch), err),
@@ -218,7 +271,14 @@ def _ring(poly: Any) -> list[float]:
     return [float(x) for x in poly]
 
 
-def make_where(bbox: Sequence[float] | None, poly: Any, t0: Time | None, t1: Time | None, effort: int) -> _Where:
+def _word(s: str) -> bytes:
+    """For the library, which reads up to the first zero."""
+    if "\0" in s:
+        raise ValueError(f"{s!r} has a zero character in it")
+    return s.encode()
+
+
+def make_where(bbox: Sequence[float] | None, poly: Any, t0: Time | None, t1: Time | None, effort: int, where: Where | None = None) -> _Where:
     if bbox is not None and poly is not None:
         raise ValueError("supply bbox or poly, not both")
     if not 0 <= effort <= 1000:
@@ -239,6 +299,9 @@ def make_where(bbox: Sequence[float] | None, poly: Any, t0: Time | None, t1: Tim
         w.t0 = -2 ** 63 if t0 is None else max(-2 ** 63, min(2 ** 63 - 1, _seconds(t0, up=True)))
         w.t1 = 2 ** 63 - 1 if t1 is None else max(-2 ** 63, min(2 ** 63 - 1, _seconds(t1, up=False)))
         w.use |= _TIME
+    if where is not None and where != {}:
+        w.values = _word(conditions(where))
+        w.use |= _VALUES
     return w
 
 
@@ -249,6 +312,7 @@ _readers: weakref.WeakSet[Reader] = weakref.WeakSet()
 
 class _File(_Handle):
     _closed_by = "gpstiles_close"
+    columns = 0
 
 
 class Reader:
@@ -260,6 +324,7 @@ class Reader:
         self._now: tuple[_File, Info] | None = None  # from the first question on
         self._before: Info | None = None  # in a child process: what its parent had open
         self._closed = False
+        self._columns: dict[str, Column] | None = None  # data that change are no longer this reader's
         _readers.add(self)
 
     def _open(self, known: _File | None = None) -> tuple[_File, Info]:
@@ -268,7 +333,7 @@ class Reader:
         options = _Options(struct_size=C.sizeof(_Options), cache_bytes=(self._cache_mib or _CACHE_MIB) << 20, known=known)
         _call("open", os.fsencode(self._path), C.byref(options), C.byref(file))
         _call("get_info", file, C.byref(i))
-        timed = i.has_time != 0
+        timed, file.columns = i.has_time != 0, i.columns
         return file, Info(i.points, i.bytes, (i.west, i.south, i.east, i.north) if i.points else None, i.time_min if timed else None,
                           i.time_max if timed else None, i.time_step if timed else None, i.segments, i.generation,
                           i.fingerprint.decode())
@@ -308,6 +373,13 @@ class Reader:
     def info(self) -> Info:
         return self._opened()[1]
 
+    @property
+    def columns(self) -> dict[str, Column]:
+        file = self.file
+        if self._columns is None:
+            self._columns = {c.name: c for c in (_column(file, i) for i in range(file.columns))}
+        return self._columns
+
     def close(self) -> None:
         with self._lock:
             self._closed, self._now = True, None
@@ -324,6 +396,33 @@ def _forget_after_fork() -> None:
 
 
 os.register_at_fork(after_in_child=_forget_after_fork)
+
+
+def _in_whole(c: Column, units: np.ndarray) -> np.ndarray:
+    """What so many units of a column's last decimal are."""
+    return average(units, 1, c.decimals) if c.decimals else units
+
+
+def _column(file: _File, index: int) -> Column:
+    c, at, size = _Column(struct_size=C.sizeof(_Column)), C.c_void_p(), C.c_uint32()
+    _call("get_column", file, index, C.byref(c))
+    name = c.name.decode()
+    if c.kind == _NUMBERS:
+        low, high = (u / 10 ** c.decimals if c.decimals else u for u in (c.lowest, c.highest))
+        return Column(name, c.decimals, low, high, None, c.lowest)
+    names = []
+    for k in range(1, c.names + 1):
+        _call("get_name", file, index, k, C.byref(at), C.byref(size))
+        names.append(C.string_at(at, size.value).decode())
+    return Column(name, None, None, None, tuple(names))
+
+
+def _numbers(r: Reader, of: str) -> Column:
+    c = r.columns.get(of)
+    if c is None or c.decimals is None:
+        some = [name for name, known in r.columns.items() if known.decimals is not None]
+        raise ValueError(f"of: the points have no column of numbers {of!r}, only {', '.join(some) or 'no numbers at all'}")
+    return c
 
 
 def count(r: Reader, w: _Where) -> int:
@@ -369,12 +468,58 @@ def quantiles(r: Reader, w: _Where, q: Shares) -> tuple[np.ndarray, int]:
     return times, n.value
 
 
-def tile(r: Reader, w: _Where, z: int, x: int, y: int) -> tuple[np.ndarray, int]:
+def _tile_exists(z: int, x: int, y: int) -> None:
     if not 0 <= z <= 24 or not 0 <= x < 1 << z or not 0 <= y < 1 << z:
         raise ValueError(f"no such tile: {z}/{x}/{y}")
+
+
+def tile(r: Reader, w: _Where, z: int, x: int, y: int) -> tuple[np.ndarray, int]:
+    _tile_exists(z, x, y)
     grid, total = np.empty((256, 256), dtype=np.uint64), C.c_uint64()
     _call("tile_counts", r.file, z, x, y, C.byref(w), grid.ctypes.data_as(C.POINTER(C.c_uint64)), C.byref(total))
     return grid, total.value
+
+
+def tile_sums(r: Reader, w: _Where, z: int, x: int, y: int, of: str) -> Cells:
+    _tile_exists(z, x, y)
+    c, n, sums = _numbers(r, of), np.empty((256, 256), dtype=np.uint64), np.empty((256, 256), dtype=np.int64)
+    _call("tile_sums", r.file, z, x, y, C.byref(w), _word(of), n.ctypes.data_as(C.POINTER(C.c_uint64)), sums.ctypes.data_as(C.POINTER(C.c_int64)),
+          C.byref(C.c_uint64()))
+    return Cells(n, _in_whole(c, sums), average(sums, n, c.decimals))
+
+
+def measure(r: Reader, w: _Where, of: str | None, by: str | None, every: int | datetime.timedelta | None) -> Measure:
+    c = _numbers(r, of) if of is not None else None
+    if by is not None and every is not None:
+        raise ValueError("ask for by or every, not both")
+    names = r.columns[by].names if by is not None and by in r.columns else None
+    if by is not None and names is None:
+        some = [name for name, known in r.columns.items() if known.names is not None]
+        raise ValueError(f"by: the points have no column of names {by!r}, only {', '.join(some) or 'no names at all'}")
+    got = np.empty(len(names) + 1 if names is not None else 65_536 if every is not None else 1, dtype=_SUMS)
+    m = _Measure(struct_size=C.sizeof(_Measure), capacity=got.size, of=_word(of) if of is not None else None, by=_word(by) if by is not None else None,
+                 every=whole_seconds(every) if every is not None else 0, sums=got.ctypes.data)
+    _call("measure_points", r.file, C.byref(w), C.byref(m))
+    got, group = got[:m.groups], None
+    if names is not None:  # those that have points, the ones without a name last
+        some = np.flatnonzero(np.roll(got["points"], -1))
+        group = np.array([*names, None], dtype=object)[some]
+        got = np.roll(got, -1)[some]
+    elif every is not None:
+        group = (m.begin + np.arange(m.groups) * whole_seconds(every)).astype("datetime64[s]")
+    told: list[np.ndarray | None] = [got["points"], None, None, None, None, None]
+    if c is not None:
+        n = got["with_value"]
+        least, most = (np.where(n == 0, math.nan, average(got[end], 1, c.decimals)) for end in ("least", "most"))
+        told[1:] = n, _in_whole(c, got["sum"]), average(got["sum"], n, c.decimals), least, most
+    return Measure(group, *(a if a is None or group is not None else a[0].item() for a in told))
+
+
+def whole_seconds(every: int | datetime.timedelta) -> int:
+    step, rest = divmod(every / datetime.timedelta(seconds=1) if isinstance(every, datetime.timedelta) else every, 1)
+    if not 1 <= step < 2 ** 63 or rest != 0:
+        raise ValueError("every is a whole number of seconds")
+    return int(step)
 
 
 def edges_every(every: str | int | datetime.timedelta, first: int, last: int) -> np.ndarray:
@@ -391,10 +536,7 @@ def edges_every(every: str | int | datetime.timedelta, first: int, last: int) ->
         if steps > 4097:
             raise ValueError(f"{steps - 1:,} bins, but 4,096 at most: choose longer ones, or a shorter time")
         return (a + np.arange(steps)).astype("datetime64[s]").astype(np.int64) + shift
-    step, rest = divmod(every / datetime.timedelta(seconds=1) if isinstance(every, datetime.timedelta) else every, 1)
-    if step < 1 or rest != 0:
-        raise ValueError("every is a whole number of seconds")
-    step = int(step)
+    step = whole_seconds(every)
     a, steps = first // step, last // step - first // step + 2
     if steps > 4097:
         raise ValueError(f"{steps - 1:,} bins, but 4,096 at most: choose longer ones, or a shorter time")
@@ -428,18 +570,21 @@ class Rows:
     - `to_numpy()`, `to_arrow()`, `to_pandas()`: everything at once, read by several threads
 
     Each of them reads from the beginning. `time` is in UTC, rounded down to `info().time_step`. The columns are always in the
-    order lon, lat, time, x, y, row, geometry. A stream or a loop that began before a fork() belongs to the parent process.
+    order lon, lat, time, x, y, row, geometry and those of values. A point without a value has null there in Arrow, NaN or None in
+    NumPy, and a missing value in pandas. A stream or a loop that began before a fork() belongs to the parent process.
     """
 
     def __init__(self, reader: Reader, where: _Where, columns: Sequence[str] | None) -> None:
         self._time_step = reader.info.time_step
         timed = self._time_step is not None
         names = tuple(("lon", "lat", "time") if timed else ("lon", "lat")) if columns is None else tuple(columns)
-        if isinstance(columns, str) or not names or len(set(names)) != len(names) or not set(names) <= set(_COLUMNS):
-            raise ValueError(f"columns are a choice of {', '.join(_COLUMNS)}, not {columns!r}")
+        self._values = {} if set(names) <= set(_COLUMNS) else reader.columns  # all that there are
+        there = (*_COLUMNS, *self._values)
+        if isinstance(columns, str) or not names or len(set(names)) != len(names) or not set(names) <= set(there):
+            raise ValueError(f"columns are a choice of {', '.join(there)}, not {columns!r}")
         if "time" in names and not timed:
             raise GpstilesError("the points have no times")
-        self.columns = tuple(c for c in _COLUMNS if c in names)
+        self.columns = tuple(c for c in there if c in names)
         self._reader, self._where = reader, where
         self._count: int | None = None
 
@@ -467,8 +612,10 @@ class Rows:
         try:
             while True:
                 if room is None:
-                    room = {c: np.empty(capacity, _COLUMNS[c][1]) for c in self._read_columns()}
-                b = _Batch(struct_size=C.sizeof(_Batch), capacity=capacity, **{c: a.ctypes.data for c, a in room.items()})
+                    room = {c: np.empty(capacity, kind) for c, kind in self._read_columns().items()}
+                    values = (C.c_void_p * len(self._values))(*(room[c].ctypes.data if c in room else None for c in self._values))
+                b = _Batch(struct_size=C.sizeof(_Batch), capacity=capacity, values=C.addressof(values) if len(values) else None,
+                           **{c: a.ctypes.data for c, a in room.items() if c in _COLUMNS})
                 if scan.next(b) == _DONE:
                     return
                 if b.rows > capacity // 2:
@@ -481,14 +628,24 @@ class Rows:
         finally:
             scan.close()
 
-    def _read_columns(self) -> set[str]:
-        return set(self.columns) - {"geometry"} | ({"lon", "lat"} if "geometry" in self.columns else set())
+    def _read_columns(self) -> dict[str, Any]:
+        """What the library is asked for: for a value, it gives a number that stands for it, 0 for none."""
+        wanted = set(self.columns) | ({"lon", "lat"} if "geometry" in self.columns else set())
+        return {c: _COLUMNS[c][1] if c in _COLUMNS else np.uint32 for c in wanted - {"geometry"}}
 
-    def _present(self, got: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    def _units(self, name: str, got: np.ndarray) -> np.ndarray:
+        """A column's numbers in units of their last decimal. What stands for a point without one has no meaning."""
+        return got.astype(np.int64) + (self._values[name]._lowest - 1)
+
+    def _present(self, got: dict[str, np.ndarray], named: Any = lambda names, k: np.array([None, *names], dtype=object)[k]) -> dict[str, Any]:
         out = {}
         for c in self.columns:
             if c == "geometry":
                 out[c] = np.column_stack((got["lon"], got["lat"]))
+            elif c in self._values:
+                v = self._values[c]
+                out[c] = (named(v.names, got[c]) if v.names is not None else
+                          np.where(got[c] == 0, math.nan, average(self._units(c, got[c]), 1, v.decimals)))
             else:
                 out[c] = got[c].view("datetime64[s]") if c == "time" else got[c]
         return out
@@ -499,7 +656,8 @@ class Rows:
 
     def to_numpy(self, threads: int | None = None) -> dict[str, np.ndarray]:
         """A dict with an array for each column: lon, lat float64, time datetime64[s], x, y uint32, row uint64, geometry
-        float64 of shape (n, 2). `threads`: by default up to 8, fewer for few rows."""
+        float64 of shape (n, 2), values float64 or objects (texts). Whole numbers above 2**53 are rounded: to_arrow() has them
+        as they are. `threads`: by default up to 8, fewer for few rows."""
         return self._present(self._read_all(threads))
 
     def _read_all(self, threads: int | None) -> dict[str, np.ndarray]:
@@ -518,8 +676,8 @@ class Rows:
                     cancel(stop)
         parts.sort(key=lambda p: p[0])
         # A column's pieces go as soon as it is put together: at most one column is in memory twice.
-        return {c: np.concatenate([got.pop(c) for _, got in parts]) if parts else np.empty(0, _COLUMNS[c][1])
-                for c in self._read_columns()}
+        return {c: np.concatenate([got.pop(c) for _, got in parts]) if parts else np.empty(0, kind)
+                for c, kind in self._read_columns().items()}
 
     # ---- As Arrow ----
 
@@ -527,7 +685,8 @@ class Rows:
         scan = self._open()[0]
         capsule, stream = _new_stream()
         stream.scan = scan
-        _call("scan_to_arrow", scan, sum(_COLUMNS[c][0] for c in self.columns), 0, C.byref(stream))
+        bits = {c: bit for c, (bit, _) in _COLUMNS.items()} | {c: _FIRST_COLUMN << i for i, c in enumerate(self._values)}
+        _call("scan_to_arrow", scan, sum(bits[c] for c in self.columns), 0, C.byref(stream))
         scan.value = None  # now it is the stream's
         return capsule
 
@@ -550,19 +709,23 @@ class Rows:
             elif c == "time":
                 a = column(c, pa.timestamp("s", tz="UTC"))
                 said = {"gpstiles:time_step": str(self._time_step)}
+            elif c in self._values:
+                v, none = self._values[c], got[c] == 0
+                a = (pa.DictionaryArray.from_arrays(pa.array(got[c].astype(np.int32) - 1, mask=none), pa.array(v.names, pa.string()))
+                     if v.names is not None else pa.array(_in_whole(v, self._units(c, got[c])), mask=none))
             else:
                 a = column(c, pa.from_numpy_dtype(_COLUMNS[c][1]))
             arrays.append(a)
-            fields.append(pa.field(c, a.type, nullable=False, metadata=said))
+            fields.append(pa.field(c, a.type, nullable=c in self._values, metadata=said))
         return pa.Table.from_arrays(arrays, schema=pa.schema(fields))
 
     def to_pandas(self, threads: int | None = None) -> Any:
-        """A pandas.DataFrame (needs pandas). `threads` as in to_numpy(). Times are in UTC."""
+        """A pandas.DataFrame (needs pandas). `threads` as in to_numpy(). Times are in UTC, and names are categories."""
         import pandas as pd
 
         if "geometry" in self.columns:
             raise ValueError("pandas has no points: ask for lon and lat, or give the rows to geopandas.GeoDataFrame.from_arrow()")
-        got = self.to_numpy(threads)
+        got = self._present(self._read_all(threads), lambda names, k: pd.Categorical.from_codes(k.astype(np.int32) - 1, list(names)))
         if "time" in got:
             got["time"] = pd.DatetimeIndex(got["time"], tz="UTC")
         return pd.DataFrame(got, copy=False)

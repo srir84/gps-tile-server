@@ -29,7 +29,8 @@
   <text x="534" y="84" font-size="16" font-weight="700" fill="#1d2840" text-anchor="middle">.pts stream</text>
   <text x="534" y="110" font-size="13" fill="#4b5263" text-anchor="middle">8 B/pt untimed</text>
   <text x="534" y="130" font-size="13" fill="#4b5263" text-anchor="middle">16 B/pt timed</text>
-  <text x="534" y="152" font-size="12.5" fill="#4b5263" text-anchor="middle">unsorted</text>
+  <text x="534" y="150" font-size="13" fill="#4b5263" text-anchor="middle">24 B/pt with values</text>
+  <text x="534" y="172" font-size="12.5" fill="#4b5263" text-anchor="middle">unsorted</text>
 
   <rect x="632" y="56" width="212" height="132" rx="12" fill="#d4ebe6" stroke="#138a7e" stroke-width="2"/>
   <text x="738" y="84" font-size="16" font-weight="700" fill="#1d2840" text-anchor="middle">gpstiles build</text>
@@ -59,7 +60,7 @@
 
   <rect x="24" y="264" width="1152" height="142" rx="12" fill="#d4ebe6" stroke="#138a7e" stroke-width="2"/>
   <text x="48" y="294" font-size="18" font-weight="700" fill="#1d2840">gpstiles serve</text>
-  <text x="196" y="294" font-size="13.5" fill="#4b5263">one ~400 KB C11 + zlib binary · up to 32 datasets · 127.0.0.1 by default</text>
+  <text x="196" y="294" font-size="13.5" fill="#4b5263">one C11 + zlib binary under 512 KiB · up to 32 datasets · 127.0.0.1 by default</text>
   <text x="48" y="324" font-size="14" fill="#1d2840">• HTTP/1.1 keep-alive poll() reactor with inline ETag / 304, /healthz, and Prometheus /metrics</text>
   <text x="48" y="348" font-size="14" fill="#1d2840">• 8 tile/API workers (/count capped at 4) + 4 isolated CSV export workers with a slow-client byte-rate floor</text>
   <text x="48" y="372" font-size="14" fill="#1d2840">• Time filtering (?t0=&amp;t1=) &amp; /histogram via embedded 16-level Wavelet Matrix; --cors, --allow-host, --public-cache</text>
@@ -90,7 +91,7 @@
 
   <!-- legend -->
   <rect x="28" y="610" width="24" height="15" rx="4" fill="#d4ebe6" stroke="#138a7e" stroke-width="1.5"/>
-  <text x="60" y="622" font-size="12.5" fill="#4b5263">gpstiles (~400 KB stripped C11 + zlib)</text>
+  <text x="60" y="622" font-size="12.5" fill="#4b5263">gpstiles (C11 + zlib, under 512 KiB)</text>
   <rect x="336" y="610" width="24" height="15" rx="3" fill="#f7e8cb" stroke="#b87a1e" stroke-width="1.5"/>
   <text x="368" y="622" font-size="12.5" fill="#4b5263">immutable file on disk</text>
   <rect x="546" y="610" width="24" height="15" rx="3" fill="#f0f0f0" stroke="#6a7080" stroke-width="1.5" stroke-dasharray="4 3"/>

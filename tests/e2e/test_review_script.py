@@ -200,7 +200,8 @@ def test_the_real_docs_give_each_step_only_its_step_table_rows():
                             ("44", "Arrow, Python"), ("45", "object storage"), ("46", "paints from numbers"),
                             ("47", "Fair race"),
                             ("48", "Compiled multipolygons with holes"),
-                            ("49", "The remainder below the time step")]:
+                            ("49", "The remainder below the time step"),
+                            ("50", "Row-aligned categories and measures")]:
             assert repo.review(step).returncode == 0, step
             prompt = (repo.fake / "prompt.txt").read_text()
             design_rows = prompt.split("(DESIGN §12):\n")[1].split("\n\nTests this step")[0].splitlines()

@@ -4,6 +4,7 @@
 
 #include <errno.h>
 #include <inttypes.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -435,12 +436,12 @@ void text_put(struct text *t, const void *data, size_t size)
     t->length += size;
 }
 
-static void put(struct text *t, const char *s)
+void text_cat(struct text *t, const char *s)
 {
     text_put(t, s, strlen(s));
 }
 
-static void put_number(struct text *t, uint64_t v)
+void text_number(struct text *t, uint64_t v)
 {
     char digits[20];
     size_t at = sizeof digits;
@@ -451,16 +452,60 @@ static void put_number(struct text *t, uint64_t v)
     text_put(t, digits + at, sizeof digits - at);
 }
 
-/* In quotes, with `escape` before each quote and, in JSON, before each backslash. */
-static void put_quoted(struct text *t, const char *s, size_t size, char escape)
+void text_add(struct text *t, const char *format, ...)
 {
-    put(t, "\"");
+    for (int attempt = 0; attempt < 2 && !t->failed; attempt++) {
+        va_list args;
+        va_start(args, format);
+        const int n = vsnprintf(t->data == NULL ? NULL : t->data + t->length, t->capacity - t->length, format, args);
+        va_end(args);
+        if (n >= 0 && (size_t)n < t->capacity - t->length) {
+            t->length += (size_t)n;
+            return;
+        }
+        const size_t capacity = (t->capacity + (size_t)n + 1u) * 2u;
+        char *const data = n < 0 ? NULL : sys_realloc(t->data, capacity);
+        if (data == NULL) {
+            t->failed = 1;
+            return;
+        }
+        t->data = data;
+        t->capacity = capacity;
+    }
+}
+
+int text_to_number(const char *s, size_t n, uint64_t most, uint64_t *out)
+{
+    uint64_t v = 0u;
+    for (size_t i = 0u; i < n; i++) {
+        const uint64_t digit = (uint64_t)(unsigned char)s[i] - '0'; /* of anything else a large number */
+        if (digit > 9u || digit > most || v > (most - digit) / 10u)
+            return -1;
+        v = v * 10u + digit;
+    }
+    *out = v;
+    return n != 0u ? 0 : -1;
+}
+
+int text_to_whole(const char *s, size_t n, int64_t *out)
+{
+    const size_t minus = n != 0u && s[0] == '-';
+    uint64_t v;
+    if (text_to_number(s + minus, n - minus, (uint64_t)INT64_MAX + minus, &v) != 0)
+        return -1;
+    *out = v > (uint64_t)INT64_MAX ? INT64_MIN : minus != 0u ? -(int64_t)v : (int64_t)v;
+    return 0;
+}
+
+void text_quoted(struct text *t, const char *s, size_t size, char escape)
+{
+    text_cat(t, "\"");
     for (size_t i = 0u; i < size; i++) {
         if (s[i] == '"' || (s[i] == '\\' && escape == '\\'))
             text_put(t, &escape, 1u);
         text_put(t, s + i, 1u);
     }
-    put(t, "\"");
+    text_cat(t, "\"");
 }
 
 /* time = quotient * step + rest, with a rest from 0 on. */
@@ -520,13 +565,13 @@ enum zonal_status ztable_zones(const struct ztable *t, struct text *out)
 
 static void put_list(struct text *out, const char *before, const uint64_t *sum, uint64_t bins)
 {
-    put(out, before);
+    text_cat(out, before);
     for (uint64_t i = 0u; i < bins; i++) {
         if (i > 0u)
             text_put(out, ",", 1u);
-        put_number(out, sum[i + 1u] - sum[i]);
+        text_number(out, sum[i + 1u] - sum[i]);
     }
-    put(out, "]");
+    text_cat(out, "]");
 }
 
 enum zonal_status zonal_answer(const struct ztable *const *tables, size_t n, const char *dataset, const char *set, const struct zonal_ask *ask,
@@ -596,51 +641,51 @@ enum zonal_status zonal_answer(const struct ztable *const *tables, size_t n, con
         char text[160];
         const uint64_t start = hi < lo ? (uint64_t)ask->t0 : (uint64_t)late + (uint64_t)lo * (uint64_t)step;
         if (ask->csv) {
-            put(out, "zone,name,start,points\n");
+            text_cat(out, "zone,name,start,points\n");
         } else {
             snprintf(text, sizeof text, "\",\"zv\":\"%016" PRIx64 "%016" PRIx64 "\",\"bins\":%" PRIu64, t->zones.fp1, t->zones.fp2, bins);
-            put(out, "{\"id\":");
-            put_quoted(out, dataset, strlen(dataset), '\\');
-            put(out, ",\"zones\":\"");
-            put(out, set);
-            put(out, text);
+            text_cat(out, "{\"id\":");
+            text_quoted(out, dataset, strlen(dataset), '\\');
+            text_cat(out, ",\"zones\":\"");
+            text_cat(out, set);
+            text_cat(out, text);
             if (t->step != 0u) {
                 const uint64_t all = hi < lo ? 0u : steps >= UINT64_MAX / (uint64_t)step ? UINT64_MAX : (steps + 1u) * (uint64_t)step;
                 snprintf(text, sizeof text, ",\"start\":%" PRId64 ",\"every\":%" PRIu64, (int64_t)start, ask->every != 0u ? ask->every : all);
-                put(out, text);
+                text_cat(out, text);
             }
             put_list(out, ",\"points\":[", sum, bins);
             put_list(out, ",\"in_any_zone\":[", sum + stride, bins);
             put_list(out, ",\"in_several_zones\":[", sum + 2u * stride, bins);
-            put(out, ",\"counts\":[");
+            text_cat(out, ",\"counts\":[");
         }
         for (uint32_t z = 0u; z < zones; z++) {
             const struct zone_label *name = &t->names[zone + z];
             const uint64_t *s = sum + (ZTABLE_EXTRA + z) * stride;
             if (!ask->csv) {
-                put(out, z > 0u ? ",{\"id\":" : "{\"id\":");
-                put_quoted(out, name->id, name->id_size, '\\');
-                put(out, ",\"name\":");
-                put_quoted(out, name->name, name->name_size, '\\');
+                text_cat(out, z > 0u ? ",{\"id\":" : "{\"id\":");
+                text_quoted(out, name->id, name->id_size, '\\');
+                text_cat(out, ",\"name\":");
+                text_quoted(out, name->name, name->name_size, '\\');
                 put_list(out, ",\"points\":[", s, bins);
-                put(out, "}");
+                text_cat(out, "}");
             }
             for (uint64_t i = 0u; ask->csv && i < bins; i++) {
-                put_quoted(out, name->id, name->id_size, '"');
-                put(out, ",");
-                put_quoted(out, name->name, name->name_size, '"');
-                put(out, ",");
+                text_quoted(out, name->id, name->id_size, '"');
+                text_cat(out, ",");
+                text_quoted(out, name->name, name->name_size, '"');
+                text_cat(out, ",");
                 if (t->step != 0u) {
                     text_utc((int64_t)(start + i * ask->every), text, sizeof text);
-                    put(out, text);
+                    text_cat(out, text);
                 }
-                put(out, ",");
-                put_number(out, s[i + 1u] - s[i]);
-                put(out, "\n");
+                text_cat(out, ",");
+                text_number(out, s[i + 1u] - s[i]);
+                text_cat(out, "\n");
             }
         }
         if (!ask->csv)
-            put(out, "]}\n");
+            text_cat(out, "]}\n");
         if (out->failed)
             status = ZONAL_NO_MEMORY;
     }

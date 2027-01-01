@@ -3,8 +3,8 @@
  * blobs -> dir -> pidx -> WM chunks/tables -> header LAST) plus a verify-vs-query brute-force
  * cross-oracle (DESIGN §12.9, TESTING §9).
  * catches: .gpt2 parser crashes/UB/OOB, verify-vs-open divergence, transposed tile pixels, shifted
- * histogram bins, wrong counts of a window that begins and ends within time steps, a point with another time than its own, or corrupt
- * superblocks, WM chunks or seconds escaping full scans. */
+ * histogram bins, wrong counts of a window that begins and ends within time steps, a point with another time than its own, corrupt
+ * superblocks, WM chunks or seconds escaping full scans, and wrong answers about the points' values (ask_values.h). */
 #define _POSIX_C_SOURCE 200809L
 
 #include "fuzz_targets.h"
@@ -16,11 +16,13 @@
 
 #include "ahead.h"
 #include "area.h"
+#include "ask_values.h"
 #include "build.h"
 #include "for64.h"
 #include "geo.h"
 #include "gpt2.h"
 #include "import.h"
+#include "rows_in_box.h"
 #include "threadctx.h"
 #include "tilefile.h"
 #include "verify.h"
@@ -32,7 +34,7 @@
 static uint64_t g_tile_counts[GPT2_TILE_PIXELS];
 static uint64_t g_tile_counts_t[GPT2_TILE_PIXELS];
 
-static uint64_t g_gpt2_verified_hits, g_gpt2_by_time_hits, g_gpt2_seconds_hits;
+static uint64_t g_gpt2_verified_hits, g_gpt2_by_time_hits, g_gpt2_seconds_hits, g_gpt2_values_hits;
 
 uint64_t fuzz_gpt2_verified_hits(void)
 {
@@ -47,6 +49,11 @@ uint64_t fuzz_gpt2_by_time_hits(void)
 uint64_t fuzz_gpt2_seconds_hits(void)
 {
     return g_gpt2_seconds_hits;
+}
+
+uint64_t fuzz_gpt2_values_hits(void)
+{
+    return g_gpt2_values_hits;
 }
 
 static void fuzz_abort(void)
@@ -87,6 +94,12 @@ static uint32_t le32(const uint8_t *p)
 static uint64_t le64(const uint8_t *p)
 {
     return (uint64_t)le32(p) | ((uint64_t)le32(p + 4) << 32);
+}
+
+/* The questions about values follow from the control bytes, too. */
+static uint64_t seed_of(const uint8_t ctrl[FUZZ_GPT2_CTRL_LEN])
+{
+    return le64(ctrl) * UINT64_C(0x9E3779B97F4A7C15) ^ le64(ctrl + 8);
 }
 
 #ifdef GPSTILES_LIBFUZZER
@@ -134,6 +147,68 @@ static uint8_t *section_record(uint8_t *buf, const char *name)
         if (memcmp(buf + at, name, 4u) == 0)
             return buf + at;
     return NULL;
+}
+
+/* The points' values: each block's CRC-32 in the entry of its page. The pages' and the list's own make the section's, and that one goes into each of them. With `sums` an
+ * entry also gets what its block's numbers lead to, if they are packed as they must be: then the file has other values, and without the points by time it is right again.
+ * by_place, by_time: blocks; those by time have in_block[] points. */
+static void repair_values(uint8_t *buf, size_t size, uint8_t *rec, uint64_t by_place, uint64_t by_time, const uint16_t *in_block, int sums)
+{
+    static uint32_t v[VALUES_BLOCK];
+    static uint8_t block[VALUES_BLOCK_BYTES + 8u], again[VALUES_BLOCK_BYTES + 8u];
+    const uint64_t off = le64(rec + 8), len = le64(rec + 16), n = le64(buf + 24);
+    if (!range_ok(size, off, len) || len <= COLUMNS_HEAD || by_place > size || by_time > size)
+        return;
+    const uint32_t columns = le32(buf + off + 4), list = le32(buf + off + 8);
+    if (columns == 0u || columns > COLUMNS_MOST || list < COLUMNS_HEAD + columns * COLUMNS_RECORD || list > len)
+        return;
+    const uint64_t first_pages = values_pages(by_place, columns), pages = first_pages + values_pages(by_time, columns);
+    if (pages > (len - list) / VALUES_PAGE)
+        return;
+    uint8_t *const page = buf + off + list;
+    for (uint64_t j = 0u; j < pages; j++) {
+        uint64_t at = le64(page + j * VALUES_PAGE);
+        const int timed = j >= first_pages;
+        const uint64_t blocks = (j - (timed ? first_pages : 0u)) / columns * VALUES_PAGE_BLOCKS;
+        for (uint32_t i = 0u; i < VALUES_PAGE_BLOCKS; i++) {
+            uint8_t *const entry = page + j * VALUES_PAGE + 8u + i * VALUES_ENTRY;
+            const uint32_t head = le32(entry), bytes = head & 0xFFFFu;
+            if (bytes == 0u || !range_ok(size, at, bytes))
+                continue;
+            struct values_entry e = {bytes, head >> 16, 0u, le32(entry + 8), le32(entry + 12), le64(entry + 16)}, want;
+            const uint64_t b = blocks + i, before = b * VALUES_BLOCK, points = timed ? (b < by_time ? in_block[b] : 0u) : before < n ? n - before : 0u;
+            if (sums && points != 0u && bytes <= VALUES_BLOCK_BYTES && e.least <= e.most) {
+                const size_t in = points < VALUES_BLOCK ? (size_t)points : VALUES_BLOCK;
+                memset(block, 0, sizeof block);
+                memcpy(block, buf + at, bytes);
+                if (values_block_ok(block, &e, in)) {
+                    values_unpack(block, &e, in, v);
+                    values_pack(v, in, buf[off + COLUMNS_HEAD + j % columns * COLUMNS_RECORD + 52u] == 2u, again, &want);
+                    if (want.size == bytes && memcmp(again, block, bytes) == 0) {
+                        put32(entry, bytes | want.none << 16);
+                        put32(entry + 8, want.least);
+                        put32(entry + 12, want.most);
+                        put64(entry + 16, want.sum);
+                    }
+                }
+            }
+            put32(entry + 4, (uint32_t)crc32(0u, buf + at, bytes));
+            at += bytes;
+        }
+    }
+    for (int all_known = 0; all_known < 2; all_known++) {
+        uint32_t all = 0u;
+        for (uint64_t j = 0u; j <= pages; j++) {
+            uint8_t *const chunk = j == 0u ? buf + off + 4u : page + (j - 1u) * VALUES_PAGE, *const stored = j == 0u ? buf + off : chunk + VALUES_PAGE - 4u;
+            const uint32_t payload = (uint32_t)crc32(0u, chunk, j == 0u ? list - 4u : VALUES_PAGE - 4u);
+            uint8_t one[4];
+            put32(one, payload);
+            all = (uint32_t)crc32(all, one, sizeof one);
+            if (all_known)
+                put32(stored, wm_seconds_crc(payload, le32(rec + 4), j));
+        }
+        put32(rec + 4, all);
+    }
 }
 
 /* Bottom-up bounds-checked CRC repair for a .gpt2 payload (superblocks -> pyramid blobs -> dir ->
@@ -278,8 +353,10 @@ static int repair_gpt2_crcs(uint8_t *buf, size_t size, int fix_wm_struct, int sk
     }
 
     /* 5. The points by time: each block's CRC, then that of the tables. */
+    uint64_t by_time = 0u; /* blocks */
+    static uint16_t in_block[65536];
     rec = section_record(buf, GPT2_TIME_ORDER);
-    if (rec != NULL && skip_section != 7) {
+    if (rec != NULL) {
         const uint64_t off = le64(rec + 8), len = le64(rec + 16), wm_off = le64(buf + 344);
         const uint64_t buckets = range_ok(size, wm_off, WM_HEADER_SIZE) ? (uint64_t)le32(buf + wm_off + 48u) + 1u : 0u;
         if (range_ok(size, off, len) && buckets > 0u && buckets <= len / 8u) {
@@ -289,10 +366,15 @@ static int repair_gpt2_crcs(uint8_t *buf, size_t size, int fix_wm_struct, int sk
                 const uint64_t end = le64(buf + ends + 8u * k);
                 if (end < sum || end - sum > size)
                     return 1;
-                blocks += (end - sum + 4095u) / 4096u;
-                sum = end;
+                for (; sum < end; blocks++) {
+                    const uint64_t in = end - sum < FOR64_SUPER ? end - sum : FOR64_SUPER;
+                    if (blocks < sizeof in_block / sizeof *in_block)
+                        in_block[blocks] = (uint16_t)in;
+                    sum += in;
+                }
             }
-            if (blocks * 20u + 8u <= ends - off) {
+            by_time = blocks;
+            if (skip_section != 7 && blocks * 20u + 8u <= ends - off) {
                 const uint64_t dir = ends - blocks * 20u - 8u;
                 for (uint64_t b = 0u; b < blocks; b++) {
                     const uint64_t from = le64(buf + dir + (blocks + b) * 8u), to = le64(buf + dir + (blocks + b + 1u) * 8u);
@@ -304,7 +386,12 @@ static int repair_gpt2_crcs(uint8_t *buf, size_t size, int fix_wm_struct, int sk
         }
     }
 
-    /* 6. Header CRC-32 LAST. */
+    /* 6. The points' values. */
+    rec = section_record(buf, GPT2_VALUES);
+    if (rec != NULL && skip_section != 9)
+        repair_values(buf, size, rec, B, by_time, in_block, fix_wm_struct && by_time <= sizeof in_block / sizeof *in_block);
+
+    /* 7. Header CRC-32 LAST. */
     if (skip_section != 6) {
         uint8_t hcopy[GPT2_HEADER_SIZE];
         memcpy(hcopy, buf, GPT2_HEADER_SIZE);
@@ -347,7 +434,7 @@ size_t LLVMFuzzerCustomMutator(uint8_t *Data, size_t Size, size_t MaxSize, unsig
             else
                 Data[pos] = 0xFFu;
         }
-        int skip = (roll >= 60u) ? (int)(1u + (prng_next(&rng) % 8u)) : 0;
+        int skip = (roll >= 60u) ? (int)(1u + (prng_next(&rng) % 9u)) : 0;
         int fix_wm = (prng_next(&rng) & 1u) != 0u;
         (void)repair_gpt2_crcs(Data + base, plen, fix_wm, skip);
         return Size;
@@ -610,7 +697,21 @@ static void run_verified_cross_oracle(const struct tilefile *tf, const struct ve
             area_count_checked_time(tf, &box, cut + 1, INT64_MAX, &p2, NULL) != AREA_OK || p1 + p2 != brute_box)
             fuzz_abort();
 
-        /* 3d. How many points has each second of one bucket? (Of a bucket of one second nobody asks that: the file has no list for it.) */
+        /* 3d. What the points' values add up to. */
+        const struct values *const vs = gpt2_values(tf->v2);
+        uint64_t *const all_values = vs != NULL ? malloc((size_t)n * sizeof *all_values) : NULL;
+        if (all_values != NULL) {
+            struct values_ask each_value = {.c = cur};
+            if (values_read(&each_value, UINT32_MAX, 0u, (size_t)n, all_values) != 0)
+                fuzz_abort();
+            values_done(&each_value);
+            const struct all_points all = {.n = n, .codes = all_keys, .values = all_values, .times = all_times, .first = first_t, .last = last_t, .columns = &vs->columns};
+            ask_about_values(tf, &all, &box, tile.zoom, tile.x, tile.y, t_lo, t_hi, seed_of(ctrl));
+            g_gpt2_values_hits++;
+            free(all_values);
+        }
+
+        /* 3e. How many points has each second of one bucket? (Of a bucket of one second nobody asks that: the file has no list for it.) */
         if (wp->seconds && wp->t_step > 1u && wp->t_step <= FUZZ_GPT2_ORACLE_MAX_N) {
             static uint64_t each[FUZZ_GPT2_ORACLE_MAX_N];
             const struct wm_interval every = {0u, n};
@@ -633,10 +734,9 @@ static void run_verified_cross_oracle(const struct tilefile *tf, const struct ve
     gpt2_cursor_free(cur);
 }
 
-static int noop_emit(uint32_t x, uint32_t y, void *ctx)
+static int noop_emit(const struct area_row *row, void *ctx)
 {
-    (void)x;
-    (void)y;
+    (void)row;
     (void)ctx;
     return 0;
 }
@@ -704,9 +804,9 @@ int fuzz_gpt2_one(const uint8_t *data, size_t size)
             tf.header.count > 0u && tf.header.count <= FUZZ_GPT2_ORACLE_MAX_N) {
             struct area_box world = {.x0 = 0u, .y0 = 0u, .x1 = UINT32_MAX, .y1 = UINT32_MAX};
             uint64_t em = 0u;
-            enum area_points_status aps =
-                area_points_checked(&tf, &world, tf.header.count + 1u, noop_emit, NULL, &em);
-            if (aps == AREA_POINTS_OK)
+            const int aps =
+                rows_in_box(&tf, NULL, &world, 0, 0, 0, 0, tf.header.count + 1u, noop_emit, NULL, &em);
+            if (aps == AREA_OK)
                 fuzz_abort(); /* full scan decoded every superblock yet missed verify's superblock error! */
         }
         /* The index can be read and say something that breaks a rule: a time after the last one, or two at one place out of order. */
@@ -783,6 +883,11 @@ int fuzz_gpt2_one(const uint8_t *data, size_t size)
                         (void)tilefile_tile_counts_time(&tf, z, tx, ty, tmin + (mid > tmin), mid, g_tile_counts_t, &ttp);
                     }
                     gpt2_set_way_for_test(0);
+                    if (gpt2_values(tf.v2) != NULL) {
+                        struct all_points all = {.n = tf.header.count, .columns = &gpt2_values(tf.v2)->columns};
+                        tilefile_time_limits(&tf, &all.first, &all.last);
+                        ask_about_values(&tf, &all, &box, z, tx, ty, tmin + (mid > tmin), mid, seed_of(ctrl));
+                    }
                 }
             }
         }

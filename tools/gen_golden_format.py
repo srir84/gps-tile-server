@@ -4,9 +4,11 @@ Builds valid .pts/.gpt/.gpt2 fixtures using build/gpstiles and applies single-de
 mutations (recomputing outer CRCs where needed so each negative vector reaches its
 exact target validation check, never failing on an accidental earlier CRC check).
 """
+import decimal
 import importlib.util
 import json
 import pathlib
+import random
 import struct
 import subprocess
 import tempfile
@@ -132,6 +134,40 @@ def points_seconds(buckets: list, seconds: list, step: int, bits: int, change=la
     change(payloads)
     crc = crc_of_all(crc32(b"".join(struct.pack("<I", crc32(p)) for p in payloads)))
     return b"".join(p + struct.pack("<I", crc32(p + struct.pack("<II", crc, number(k)))) for k, p in enumerate(payloads)), crc
+
+
+def columns_list(columns) -> bytes:
+    """FORMAT.md 4.10.1: the list of columns, with zeros for its CRC-32. A column is (name, kind, lowest, most, decimals, names)."""
+    records, texts = b"", b""
+    for name, kind, lowest, most, decimals, names in columns:
+        packed = names_of(*names)
+        records += struct.pack("<32sqIIIBB10x", name.encode(), lowest, most, len(names), len(packed), kind, decimals)
+        texts += packed
+    data = records + texts
+    data += bytes(-len(data) % 8)
+    return struct.pack("<4xIII", len(columns), 16 + len(data), 0) + data
+
+
+def points_values(columns, orders, start: int, head=lambda first: None, blocks=lambda page, made: None, pages=lambda payloads: None, number=lambda k: k,
+                  crc_of_all=lambda crc: crc, gap=b"", behind=b""):
+    """FORMAT.md 4.10: the section VALS that begins at `start`, and its CRC-32. `orders`: the superblocks by place and those by time, each a list of its
+    points' numbers (a tuple with one for each column). The rest may spoil it: the list of columns, a page's blocks (pairs of an entry and bytes), the
+    pages, or bytes before the first block and behind the last one."""
+    first = bytearray(columns_list(columns))
+    head(first)
+    parts = [(order[at : at + 170], c) for order in orders for at in range(0, len(order), 170) for c in range(len(columns))]
+    at, payloads, data = start + len(first) + 4096 * len(parts) + len(gap), [], gap
+    for page, (some, c) in enumerate(parts):
+        made = [format_ref.pack_values([point[c] for point in block], columns[c][1] == 2) for block in some]
+        blocks(page, made)
+        payloads.append(bytearray((struct.pack("<Q", at) + b"".join(entry for entry, _ in made)).ljust(4092, b"\0")))
+        data += b"".join(block for _, block in made)
+        at += sum(len(block) for _, block in made)
+    pages(payloads)
+    chunks = [bytes(first[4:]), *map(bytes, payloads)]
+    crc = crc_of_all(crc32(b"".join(struct.pack("<I", crc32(c)) for c in chunks)))
+    stored = [struct.pack("<I", crc32(c + struct.pack("<II", crc, number(k)))) for k, c in enumerate(chunks)]
+    return stored[0] + chunks[0] + b"".join(c + end for c, end in zip(chunks[1:], stored[1:])) + data + behind, crc
 
 
 def set_bits_of(buckets: list, point: int, second: int):
@@ -428,7 +464,7 @@ def main() -> int:
         b = bytearray(t0_bytes); b[0] = ord("X")
         add("pts_bad_magic", "pts_bad_magic.pts", "pts_timed", "err", bytes(b), error_match="magic")
 
-        b = bytearray(t0_bytes); struct.pack_into("<I", b, 8, 2); struct.pack_into("<I", b, 24, crc32(bytes(b[:24])))
+        b = bytearray(t0_bytes); struct.pack_into("<I", b, 8, 9); struct.pack_into("<I", b, 24, crc32(bytes(b[:24])))
         add("pts_bad_version", "pts_bad_version.pts", "pts_timed", "err", bytes(b), error_match="version")
 
         b = bytearray(t3_bytes); b[24] ^= 0xFF
@@ -717,7 +753,7 @@ def main() -> int:
         repair_gpt2_wm_meta_and_hdr(b)
         add("gpt2_bad_wm_prefix", "gpt2_bad_wm_prefix.gpt2", "gpt2", "err", bytes(b), error_match="prefix1 discontinuity")
 
-        # ---- 5. Numerical .counts tiles (GPSCNT1: 6 positive C1-C6 + 11 negative N1-N11) ----
+        # ---- 5. Numerical .counts tiles (GPSCNT1: C1-C6 and N1-N11; with sums of values C7-C13 and N12-N27) ----
         def pack_counts(z, x, y, flags, t0, t1, points, max_cell, raw_tokens, codec=None, body=None,
                         raw_crc_ov=None, raw_len_ov=None, res14=b"\x00\x00", res68=b"\x00" * 8, bad_hcrc=False):
             rlen = len(raw_tokens) if raw_len_ov is None else raw_len_ov
@@ -837,6 +873,60 @@ def main() -> int:
         n11_tok = encode_leb128(3 << 1) + encode_leb128((0 << 1) | 1) + encode_leb128(4 << 1) + encode_leb128((65534 << 1) | 1)
         add("counts_n11_empty_zrun", "counts_n11_empty_zrun.counts", "counts", "err",
             pack_counts(0, 0, 0, 0, 0, 0, 7, 4, n11_tok), error_match="invalid or adjacent zero-run")
+
+        # With what the points' values add up to (FORMAT.md 5.3): one more number for each cell with points, behind all cells.
+        def sums_tile(cells, sums, base, decimals, z=6, x=33, y=21, times=None, raw=None, flags=2, res15=0, **lies):
+            """`cells` {cell: points}; `raw` instead of the bytes that belong to `sums`; `lies` for pack_counts()."""
+            tokens, at = b"", 0
+            for cell, n in sorted(cells.items()):
+                tokens += (encode_leb128((cell - at) << 1 | 1) if cell > at else b"") + encode_leb128(n << 1)
+                at = cell + 1
+            tokens += encode_leb128((65536 - at) << 1 | 1) if at < 65536 else b""
+            tokens += b"".join(map(encode_leb128, sums)) if raw is None else raw
+            t0, t1 = times or lies.pop("times_without_flag", (0, 0))
+            return pack_counts(z, x, y, flags | (times is not None), t0, t1, sum(cells.values()), max(cells.values(), default=0), tokens,
+                               res14=bytes((decimals, res15)), res68=struct.pack("<q", base), **lies)
+
+        def sums_ok(name, cells, sums, base, decimals, codec=0, times=None):
+            t0, t1 = times or (0, 0)
+            add(f"counts_{name}", f"counts_{name}.counts", "counts", "ok", sums_tile(cells, sums, base, decimals, times=times), format="counts", z=6, x=33, y=21, t0=t0, t1=t1,
+                count=sum(cells.values()), max_cell=max(cells.values(), default=0), codec=codec, base=base, decimals=decimals,
+                nz_sample={str(c): cells[c] for c in list(cells)[:5]}, sums_sample={str(c): s for c, s in list(zip(sorted(cells), sums))[:5]})
+
+        most = 0xFFFFFFFE  # a value is at most so much more than the base
+        sums_ok("c7_sums", {0: 1, 1: 2}, [0, 5], -50, 1)
+        sums_ok("c8_sums_largest", {65535: 3}, [3 * most], -(1 << 62), 9, times=(-5, 1704067200))
+        sums_ok("c9_sums_zlib", {7 * i: i % 5 + 1 for i in range(100)}, [i * 1000 % (most * (i % 5 + 1)) for i in range(100)], 1 << 62, 0, codec=1)
+        sums_ok("c10_sums_of_no_points", {}, [], 12345, 2)
+        # Points in every cell, whose numbers take 983,040 bytes: more than a tile without sums may have. And tokens and sums of 64 bytes together, and of 65.
+        sums_ok("c11_sums_everywhere", {c: (1 << 40) + c % 7 for c in range(65536)}, [(1 << 62) + c % 11 * 3 for c in range(65536)], -1, 3, codec=1)
+        sums_ok("c12_sums_of_64_bytes", {c: 1 for c in range(30)}, [128, *range(29)], 0, 0)
+        sums_ok("c13_sums_of_65_bytes", {c: 1 for c in range(31)}, list(range(31)), 0, 0, codec=1)
+        two = {0: 1, 1: 2}
+        for name, match, wrong in (
+            ("n12_sum_missing", "fewer than cells with points", dict(sums=[0])),
+            ("n13_sum_more", "more than cells with points", dict(sums=[0, 5, 0])),
+            ("n14_sum_overlong", "isn't canonical", dict(sums=[], raw=b"\x00\x85\x00")),
+            ("n15_sum_too_large", "can't add up to", dict(sums=[most + 1, 5])),
+            ("n16_sum_cut", "end within a number", dict(sums=[], raw=b"\x00\x85")),
+            ("n17_sums_decimals", "sums with 10 decimals", dict(sums=[0, 5], decimals=10)),
+            ("n18_sums_base", "counted from 4611686018427387905", dict(sums=[0, 5], base=(1 << 62) + 1)),
+            ("n19_base_without_sums", "reserved", dict(sums=[], base=-50, decimals=0, flags=0)),
+            ("n20_sums_reserved", "reserved", dict(sums=[0, 5], res15=1)),
+            ("n21_unknown_flag", "unknown GPSCNT1 flag", dict(sums=[0, 5], flags=6)),
+            ("n22_sums_times", "non-zero t0/t1", dict(sums=[0, 5], times_without_flag=(0, 60))),
+            ("n23_sums_crc", "raw_crc32 mismatch", dict(sums=[0, 5], raw_crc_ov=1)),
+            ("n24_sums_too_long", "raw_len 1310721 out of bounds", dict(sums=[], raw=bytes(1310721 - 5))),
+        ):
+            add(f"counts_{name}", f"counts_{name}.counts", "counts", "err", sums_tile(two, **{"base": -50, "decimals": 1, **wrong}), error_match=match)
+        # Nothing but the beginning of one number, where the cells' tokens should be: a reader mustn't collect it up to its end.
+        add("counts_n25_sums_endless_token", "counts_n25_sums_endless_token.counts", "counts", "err",
+            pack_counts(6, 33, 21, 2, 0, 0, 3, 2, b"\x81" * 1310720, res14=bytes((1, 0)), res68=struct.pack("<q", -50)), error_match="GPSCNT1 tokens have a LEB128 number that isn't canonical")
+        # Packed or not goes by the bytes of tokens and sums together.
+        add("counts_n26_sums_not_packed", "counts_n26_sums_not_packed.counts", "counts", "err", sums_tile({c: 1 for c in range(31)}, list(range(31)), 0, 0, codec=0),
+            error_match="non-deterministic codec")
+        add("counts_n27_sums_packed", "counts_n27_sums_packed.counts", "counts", "err", sums_tile({c: 1 for c in range(30)}, [128, *range(29)], 0, 0, codec=1),
+            error_match="non-deterministic codec")
 
         # ---- 6. Epoch-slot .gpt2 vectors (Step 38: 1 positive + 3 negative) ----
         # Build a 10-pt segment aligned to grid 1700000000:60 with timestamps starting at +120s (min_bucket=2 > 0!)
@@ -1112,6 +1202,281 @@ def main() -> int:
         seconds_bad("not_at_the_first_of_a_slot", "first or last time", data=bytes(b), times=slot_times, bits=struct.unpack_from("<I", slot_few, 376)[0], epoch=struct.unpack_from("<q", slot_few, 360)[0])
         same, _ = ten("--time-step", "60", points=[(-74.0, 40.7, 1700000000 + s) for s in (0, 30, 59)])
         seconds_bad("out_of_order", "out of time order", data=same, times=[1700000000, 1700000059, 1700000030], bits=1)
+
+        # ---- 6e. The points' values (Step 50) ----
+        rng, epoch = random.Random("gpstiles step 50"), 1700000000
+        kinds = ["Tanker", "Cargo", "Pilot boat", "Fähre", 'Tug, or "push boat"', "Cargo 2"]
+
+        def rows_with_values(n, places, seconds):
+            """n rows: lon, lat, time, speed, kind and delta, the last three as text."""
+            return [(-74.0 + 0.01 * rng.randrange(places), 40.7, epoch + seconds * i // (n - 1), rng.choice(("", "0", str(rng.randrange(1500) / 10))),
+                     rng.choice(("", *kinds)), str(rng.randrange(-120, 121) / 100)) for i in range(n)]
+
+        def rows_pts(name, rows, *options):
+            table, out = tmp / f"{name}.csv", tmp / f"{name}.pts"
+            lines = (",".join('"' + str(f).replace('"', '""') + '"' if "," in str(f) else str(f) for f in row) + "\n" for row in rows)
+            table.write_text("lon,lat,time,speed,kind,delta\n" + "".join(lines), encoding="utf-8")
+            subprocess.run([str(BIN), "import", "--lon-col", "lon", "--lat-col", "lat", "--time-col", "time", *options, "-o", str(out), str(table)], check=True, stdout=subprocess.DEVNULL)
+            return out
+
+        def rows_gpt2(name, rows, options, *build):
+            out = tmp / f"{name}.gpt2"
+            subprocess.run([str(BIN), "build", "--time-step", "60", *build, "-o", str(out), str(rows_pts(name, rows, *options))], check=True, stdout=subprocess.DEVNULL)
+            return out.read_bytes()
+
+        def numbers_of(row, columns):
+            """FORMAT.md 4.10: what stands for a row's texts. A column is (name, kind, lowest, most, decimals, names) and which text it takes. A number
+            outside a column's range is none, like an empty field."""
+            out = []
+            for (_, kind, lowest, most, decimals, names), text in ((c, row[i]) for c, i in columns):
+                if kind == 2:
+                    out.append(names.index(text) + 1 if text else 0)
+                else:
+                    x = int(decimal.Decimal(text).scaleb(decimals)) - lowest + 1 if text else 0
+                    out.append(x if 1 <= x <= most else 0)
+            return tuple(out)
+
+        def points_of(rows, columns, seconds=False):
+            """The points in their order by place: code, time step, second in it (0 if the file doesn't know it) and numbers."""
+            codes = format_ref.decode_pts(rows_pts("codes", rows).read_bytes())["codes"]
+            return sorted((code, (row[2] - epoch) // 60, (row[2] - epoch) % 60 if seconds else 0, numbers_of(row, columns)) for code, row in zip(codes, rows))
+
+        def values_of(columns, points, by_time=None, **wrong):
+            """The section for up to 4,096 points. by_time: the points once more, for a file that has them by time, too."""
+            orders = [[[p[3] for p in points]], [[p[3] for p in by_time if p[1] == b] for b in sorted({p[1] for p in by_time or ()})]]
+            return b"VALS", lambda start: points_values([c for c, _ in columns], orders, start, **wrong)
+
+        def values_ok(name, data, want, columns, points, **more):
+            if data is not None and data != want:
+                raise SystemExit(f"{name}: gpstiles build and FORMAT.md 4.10 disagree")
+            data = want
+            all_numbers = [x for p in points for x in p[3]]
+            add(f"gpt2_values_{name}", f"gpt2_values_{name}.gpt2", "gpt2", "ok", data, format="gpt2", count=len(points),
+                columns=[{"name": n, "kind": "names" if k == 2 else "numbers", "lowest": low, "most": most, "decimals": d, "names": texts} for (n, k, low, most, d, texts), _ in columns],
+                values_crc32=crc32(struct.pack(f"<{len(all_numbers)}I", *all_numbers)),
+                times_crc32=crc32(struct.pack(f"<{len(points)}q", *(epoch + 60 * p[1] + p[2] for p in points))), **more)
+
+        sorted_kinds = sorted(kinds, key=str.encode)
+        speed, kind, delta = (("speed", 1, 0, 1023, 1, []), 3), (("kind", 2, 1, 9, 0, sorted_kinds), 4), (("delta", 1, -100, 201, 2, []), 5)
+        three = ["--value", "speed=speed:1:0..102.2", "--category", "kind=kind:9", "--value", "delta=delta:2:-1..1"]
+        rows = rows_with_values(300, 24, 5 * 3600)
+        points = points_of(rows, [speed, kind, delta])
+        values_ok("ok", rows_gpt2("values_ok", rows, three), with_sections(rows_gpt2("values_no", rows, []), values_of([speed, kind, delta], points)), [speed, kind, delta], points,
+                  sections=["VALS"])
+        good_pts = (tmp / "values_ok.pts").read_bytes()
+        add("pts_values_ok", "pts_values_ok.pts", "pts", "ok", good_pts, format="pts_values", count=300)
+
+        # More than 170 time steps with points: two pages for each column by time. And the points' seconds.
+        rows = rows_with_values(300, 9, 4 * 3600 - 1)
+        points = points_of(rows, [speed, kind, delta], seconds=True)
+        steps, last = [p[1] for p in points], 239
+        assert len(set(steps)) > 170
+        by_step = [[p[0] for p in points if p[1] == b] for b in range(last + 1)]
+        want = with_sections(rows_gpt2("values_no", rows, []), tord(points=by_step), (b"SECS", lambda start: points_seconds(steps, [p[2] for p in points], 60, last.bit_length())),
+                             values_of([speed, kind, delta], points, by_time=points))
+        values_ok("both_ok", rows_gpt2("both", rows, three, "--by-time", "--seconds"), with_flag(want, 16), [speed, kind, delta], points, sections=["SECS", "TORD", "VALS"], without_times=True)
+
+        # Eight columns that fill all 64 bits, several of them from one column of the table
+        eight = [(("a", 1, 0, 255, 1, []), 3), (("b", 1, 200, 255, 1, []), 3), (("c", 1, 400, 255, 1, []), 3), (("d", 1, -100, 255, 2, []), 5), (("e", 1, -120, 255, 2, []), 5),
+                 (("f_1", 1, 0, 1023, 1, []), 3), (("kind", 2, 1, 15, 0, sorted_kinds), 4), (("z" * 32, 1, 5, 1023, 1, []), 3)]
+        assert sum(c[3].bit_length() for c, _ in eight) == 64
+        given = ["--value", "a=speed:1:0..25.4", "--value", "b=speed:1:20..45.4", "--value", "c=speed:1:40..65.4", "--value", "d=delta:2:-1..1.54", "--value", "e=delta:2:-1.2..1.34",
+                 "--value", "f_1=speed:1:0..102.2", "--category", "kind=kind:15", "--value", "z" * 32 + "=speed:1:0.5..102.7"]
+        rows = rows_with_values(70, 5, 3600)
+        points = points_of(rows, eight)
+        few_bytes = rows_gpt2("values_no", rows, [])
+        values_ok("eight_ok", rows_gpt2("eight", rows, given), with_sections(few_bytes, values_of(eight, points)), eight, points, sections=["VALS"])
+
+        # As large as 70 points' values may be, so that their sum has room in 64 bits: up to `large`
+        large = ((1 << 63) - 1) // 70
+        far, low = (("speed", 1, large - 1022, 1023, 0, []), 3), large - 1022
+        far_rows = [(*row[:3], str(rng.choice((low, large, low + rng.randrange(1023)))), "", "") for row in rows]
+        far_points = points_of(far_rows, [far])
+        values_ok("large_ok", rows_gpt2("large", far_rows, ["--value", f"speed=speed:0:{low}..{large}"]), with_sections(few_bytes, values_of([far], far_points)), [far], far_points, sections=["VALS"])
+
+        # Blocks without bytes: no point has a speed or a kind, and all have the same delta.
+        no_kind = ("kind", 2, 1, 9, 0, []), 4
+        same_rows = [(*row[:3], "", "", "0.5") for row in rows]
+        same_points = points_of(same_rows, [speed, no_kind, delta])
+        values_ok("same_ok", rows_gpt2("same", same_rows, three), with_sections(few_bytes, values_of([speed, no_kind, delta], same_points)), [speed, no_kind, delta], same_points, sections=["VALS"])
+
+        # One point whose numbers begin as far from 0 as they may, on both sides (`gpstiles import` itself takes only smaller ones).
+        edges = [(("high", 1, 1 << 62, 2, 0, []), 3), (("low", 1, -(1 << 62), 2, 9, []), 4)]
+        edge_rows = [(-74.0, 40.7, epoch, str((1 << 62) + 1), "-4611686018.427387904", "")]
+        edge_points = points_of(edge_rows, edges)
+        values_ok("edges_ok", None, with_sections(rows_gpt2("values_no", edge_rows, []), values_of(edges, edge_points)), edges, edge_points, sections=["VALS"])
+
+        # 70 names: the set of those in a block has 64 bits, so the 65th name shares one with the first. The points have only some of them, the last one, too.
+        ship_types = [str(code) for code in range(100, 170)]
+        many = ("type", 2, 1, 70, 0, ship_types), 4
+        many_rows = [(*row[:3], "", rng.choice(("", "102", "165", "169")), "") for row in rows]
+        many_points = points_of(many_rows, [many])
+        assert {p[3][0] for p in many_points} == {0, 3, 66, 70}
+        values_ok("many_names_ok", None, with_sections(few_bytes, values_of([many], many_points)), [many], many_points, sections=["VALS"])
+
+        # ---- Wrong ones: these 70 points, in two frames, with a speed, a kind and a delta ----
+        few = points_of(rows, [speed, kind, delta])
+
+        def values_bad(name, match, section):
+            add(f"gpt2_values_{name}", f"gpt2_values_{name}.gpt2", "gpt2", "err", with_sections(few_bytes, section), error_match=match)
+
+        def put(at, form, *new):
+            return lambda raw: struct.pack_into(form, raw, at, *new)
+
+        # The list of columns. The three records begin at 16, 80 and 144.
+        kind_names = struct.unpack_from("<I", columns_list([kind[0]]), 16 + 48)[0]
+        for name, match, spoil in (
+            ("no_columns", "head of the list", put(4, "<I", 0)),
+            ("list_reserved", "head of the list", put(12, "<I", 1)),
+            ("list_too_long", "head of the list", put(8, "<I", 1 << 20)),
+            ("list_of_more_than_16_mib", "head of the list", put(8, "<I", (1 << 24) + 8)),
+            ("list_not_of_8_bytes", "head of the list", lambda raw: (raw.extend(bytes(4)), put(8, "<I", len(raw))(raw))),
+            ("name_with_a_capital", "wrong name", put(16, "<5s", b"Speed")),
+            ("name_begins_with_a_digit", "wrong name", put(16, "<5s", b"5peed")),
+            ("name_goes_on_after_its_end", "wrong name", put(16 + 6, "<1s", b"d")),
+            ("name_twice", "wrong name", put(144, "<5s", b"speed")),
+            ("name_that_all_points_have", "wrong name", put(16, "<5s", b"time\0")),
+            ("kind_3", "can't be what", put(16 + 52, "<B", 3)),
+            ("numbers_with_names", "can't be what", put(16 + 44, "<I", 1)),
+            ("numbers_with_10_decimals", "can't be what", put(16 + 53, "<B", 10)),
+            ("numbers_that_begin_too_low", "can't be what", put(16 + 32, "<q", -(1 << 62) - 1)),
+            ("numbers_that_begin_too_high", "can't be what", put(16 + 32, "<q", (1 << 62) + 1)),
+            ("numbers_without_any", "can't be what", put(16 + 40, "<I", 0)),
+            ("sums_too_large", "sum of all points", put(16 + 32, "<q", large - 1022 + 1)),
+            ("sums_too_low", "sum of all points", put(16 + 32, "<q", -large - 1)),
+            ("category_that_begins_with_2", "can't be what", put(80 + 32, "<q", 2)),
+            ("category_with_decimals", "can't be what", put(80 + 53, "<B", 1)),
+            ("category_of_65536", "can't be what", put(80 + 40, "<I", 65536)),
+            ("more_names_than_room", "can't be what", put(80 + 40, "<I", 5)),
+            ("record_reserved", "can't be what", put(80 - 1, "<B", 1)),
+            ("names_longer_than_their_room", "too long, or empty", put(80 + 48, "<I", kind_names - 1)),
+            ("names_shorter_than_their_room", "don't fill their room", put(80 + 48, "<I", kind_names + 1)),
+            ("list_padding", "behind the last name", lambda raw: put(len(raw) - 1, "<B", 1)(raw)),
+            ("list_with_8_bytes_more", "behind the last name", lambda raw: (raw.extend(bytes(8)), put(8, "<I", len(raw))(raw))),
+        ):
+            values_bad(name, match, values_of([speed, kind, delta], few, head=spoil))
+        for name, match, names in (
+            ("names_out_of_order", "out of order", [*sorted_kinds[1::-1], *sorted_kinds[2:]]),
+            ("a_name_twice", "out of order", [*sorted_kinds[:5], sorted_kinds[4]]),
+            ("name_empty", "too long, or empty", ["", *sorted_kinds[1:]]),
+            ("name_of_201_bytes", "too long, or empty", [*sorted_kinds[:5], "z" * 201]),
+            ("name_not_utf_8", "isn't UTF-8", [*sorted_kinds[:5], b"\xff"]),
+            ("name_with_a_line_break", "control character", [*sorted_kinds[:5], "a\nb"]),
+        ):
+            values_bad(name, match, values_of([speed, ((*kind[0][:5], names), 4), delta], few))
+        nine = [((f"c{i}", 1, 0, 1, 0, []), 0) for i in range(9)]
+        values_bad("nine_columns", "head of the list", values_of(nine, [(*p[:3], (0,) * 9) for p in few]))
+        wide = [((name, 1, 0, most, 0, []), 0) for name, most in (("a", 2**32 - 1), ("b", 2**32 - 1), ("c", 1))]
+        values_bad("more_than_64_bits", "more than 64 bits", values_of(wide, few))
+
+        # Checksums, and what the pages say. Page 0 is about the speeds, page 1 about the kinds, page 2 about the deltas.
+        all_three = [speed, kind, delta]
+        values_bad("list_crc", "chunk 0 CRC-32", values_of(all_three, few, number=lambda k: k + 1))
+        values_bad("page_of_another_place", "chunk 2 CRC-32", values_of(all_three, few, number=lambda k: k + (k == 2)))
+        values_bad("crc_of_all", "CRC-32 of all chunks", values_of(all_three, few, crc_of_all=lambda crc: crc ^ 1))
+        name, make = values_of(all_three, few)
+        values_bad("no_room_for_the_pages", "no room for the pages", (name, lambda start: (make(start)[0][: len(columns_list([c for c, _ in all_three])) + 3 * 4096 - 1], make(start)[1])))
+
+        def on_page(k, at, form, *new):
+            return lambda payloads: struct.pack_into(form, payloads[k], at, *new)
+
+        def in_entry(k, at, form, *new):
+            return on_page(k, 8 + at, form, *new)
+
+        right = [format_ref.pack_values([p[3][i] for p in few], i == 1) for i in range(3)]
+        entries = [struct.unpack("<HHIIIQ", entry) for entry, _ in right]
+        assert all(e[0] for e in entries) and entries[0][1] and entries[1][1]
+        for name, match, spoil in (
+            ("page_for_blocks_elsewhere", "don't begin where", lambda payloads: put(0, "<Q", struct.unpack_from("<Q", payloads[1])[0] + 1)(payloads[1])),
+            ("page_with_a_block_more", "more behind its last block", on_page(0, 8 + 24 + 16, "<Q", 1)),
+            ("page_reserved", "more behind its last block", on_page(0, 4088, "<I", 1)),
+            ("more_without_a_value_than_points", "a block that can't be", in_entry(0, 2, "<H", 71)),
+            ("least_above_most", "a block that can't be", in_entry(0, 8, "<I", entries[0][3] + 1024)),
+            ("a_number_above_the_columns", "a block that can't be", in_entry(2, 12, "<I", 202)),
+            ("a_number_without_a_name", "a block that can't be", in_entry(1, 12, "<I", 7)),
+            ("another_none", "isn't what its numbers make", in_entry(0, 2, "<H", entries[0][1] + 1)),
+            ("another_sum", "isn't what its numbers make", in_entry(0, 16, "<Q", entries[0][5] + 1)),
+            ("another_set", "isn't what its numbers make", in_entry(1, 16, "<Q", entries[1][5] ^ 1)),
+            ("another_most", "isn't what its numbers make", in_entry(2, 12, "<I", entries[2][4] - 1)),
+            ("block_crc", "CRC-32 mismatch, or is outside", in_entry(0, 4, "<I", entries[0][2] ^ 1)),
+        ):
+            values_bad(name, match, values_of(all_three, few, pages=spoil))
+        values_bad("gap_before_the_blocks", "don't begin where", values_of(all_three, few, gap=b"\0"))
+        values_bad("a_page_too_many", "don't begin where", values_of(all_three, few, gap=bytes(4096)))
+        values_bad("a_byte_behind_the_blocks", "goes on behind the last block", values_of(all_three, few, behind=b"\0"))
+
+        def other_block(page, change, points=few, columns=all_three):
+            """One block with other bytes, and the entry that belongs to them."""
+            def blocks(k, made):
+                if k == page:
+                    entry, block = made[0]
+                    block = change(bytearray(block))
+                    made[0] = struct.pack("<HHIIIQ", len(block), *struct.unpack_from("<H", entry, 2), crc32(block), *struct.unpack_from("<IIQ", entry, 8)), block
+            return values_of(columns, points, blocks=blocks)
+
+        def flip(at, bit):
+            return lambda block: (block.__setitem__(at, block[at] ^ 1 << bit), bytes(block))[1]
+
+        # The speeds' block: two bytes for the widths, then 2 * 10 bits for the bases in 3 bytes, then the words: 8 bytes each for the first 64 points, 1 for the other 6
+        assert (entries[0][4] - entries[0][3]).bit_length() == 10
+        width = right[0][1][1] & 127
+        for name, match, change in (
+            ("width_of_33_bits", "shorter than its frames", lambda block: (block.__setitem__(1, block[1] & 128 | 33), bytes(block) + bytes(33 - width))[1]),
+            ("width_with_bit_6", "shorter than its frames", flip(1, 6)),
+            ("width_a_bit_more_than_needed", "isn't what its numbers make", lambda block: (block.__setitem__(1, block[1] + 1), bytes(block) + b"\0")[1]),
+            ("bases_padding", "isn't what its numbers make", flip(4, 7)),
+            ("bits_behind_the_last_point", "isn't what its numbers make", flip(-1, 6)),
+            ("block_with_a_byte_more", "longer than its frames", lambda block: bytes(block) + b"\0"),
+            ("block_with_a_byte_less", "shorter than its frames", lambda block: bytes(block[:-1])),
+        ):
+            values_bad(name, match, other_block(0, change))
+        # A frame that is marked as one with points without a value, and has none: as if there were a 71st point.
+        full = sorted((*p[:3], (p[3][0], p[3][1], p[3][2] or 1)) for p in few)
+        values_bad("mixed_without_one", "isn't what its numbers make", other_block(2, lambda block: format_ref.pack_values([p[3][2] for p in full] + [0], False)[1], points=full))
+        values_bad("the_same_and_stored", "isn't what its numbers make", other_block(2, lambda block: bytes(2), points=same_points, columns=[speed, no_kind, delta]))
+        values_bad("different_and_not_stored", "isn't what its numbers make", other_block(0, lambda block: b""))
+
+        # Points in a wrong order, and other values by time
+        twins = [(-74.0, 40.7, epoch, "1", "Cargo", "0"), (-74.0, 40.7, epoch, "1", "Tanker", "0"), (-74.0, 40.7, epoch + 60, "1", "Cargo", "0")]
+        twin_points, twin_bytes = points_of(twins, all_three), rows_gpt2("values_no", twins, [])
+        add("gpt2_values_out_of_order", "gpt2_values_out_of_order.gpt2", "gpt2", "err", with_sections(twin_bytes, values_of(all_three, [twin_points[i] for i in (1, 0, 2)])), error_match="points 0 and 1 are out of order")
+        by_minute = tord(points=[[p[0] for p in twin_points if p[1] == b] for b in (0, 1)])
+        swapped = [(*p[:3], q[3]) for p, q in zip(twin_points, (twin_points[i] for i in (0, 2, 1)))]
+        add("gpt2_values_others_by_time", "gpt2_values_others_by_time.gpt2", "gpt2", "err", with_sections(twin_bytes, by_minute, values_of(all_three, twin_points, by_time=swapped)),
+            error_match="have others than by place")
+
+        def begins_outside(payloads):  # the kinds by time: their second block is where it was, but the first one would lie before the file
+            place, size = struct.unpack_from("<QH", payloads[4])
+            struct.pack_into("<QH", payloads[4], 0, (place + size - 65535) % 2 ** 64, 65535)
+
+        add("gpt2_values_page_begins_outside", "gpt2_values_page_begins_outside.gpt2", "gpt2", "err",
+            with_sections(twin_bytes, by_minute, values_of(all_three, twin_points, by_time=twin_points, pages=begins_outside)), error_match="don't begin where")
+        add("gpt2_values_without_times", "gpt2_values_without_times.gpt2", "gpt2", "err", with_sections(g2_65_bytes, values_of(all_three, few[:65])), error_match="without times")
+
+        # ---- .pts with values: a right one with other bytes, and the header's and the list's checksums made anew ----
+        head_size, record, list_at = 60, 24, 60 + 24 * 300
+        empty_pts = rows_pts("values_empty", [], *three).read_bytes()
+        add("pts_values_empty", "pts_values_empty.pts", "pts", "ok", empty_pts, format="pts_values", count=0, codes=[])
+        first, last_time = struct.unpack_from("<qq", good_pts, 24)
+        for name, match, spoil in (
+            ("version_3", "version 3", put(8, "<I", 3)),
+            ("records_of_16_bytes", "with records of 16", put(12, "<I", 16)),
+            ("a_point_more", "don't match the file's size", put(16, "<Q", 301)),
+            ("reserved", "reserved bytes", put(48, "<Q", 1)),
+            ("first_time", "aren't those of the points", put(24, "<q", first - 1)),
+            ("last_time", "aren't those of the points", put(32, "<q", last_time - 1)),
+            ("a_wrong_list", "can't be what its record says", put(list_at + 16 + 52, "<B", 3)),
+            ("a_number_without_a_name", "column kind doesn't have", put(head_size + 16, "<Q", 7 << 8)),
+            ("a_number_above_the_columns", "column delta doesn't have", put(head_size + 16, "<Q", 202)),
+            ("bits_above_the_columns", "bits above", put(head_size + 16, "<Q", 1 << 63)),
+        ):
+            b = bytearray(good_pts)
+            spoil(b)
+            struct.pack_into("<I", b, list_at, crc32(bytes(b[list_at + 4 :])))
+            struct.pack_into("<I", b, 56, crc32(bytes(b[:56])))
+            add(f"pts_values_{name}", f"pts_values_{name}.pts", "pts_timed", "err", bytes(b), error_match=match)
+        for name, match, at in (("header_crc", "header CRC-32", 56), ("list_crc", "list of columns has a CRC-32", list_at)):
+            add(f"pts_values_{name}", f"pts_values_{name}.pts", "pts_timed", "err", good_pts[:at] + bytes([good_pts[at] ^ 1]) + good_pts[at + 1 :], error_match=match)
 
         # ---- 7. Binary .gpsm manifests (steps 38 and 41) ----
         def repair_man_crcs(buf: bytearray, repair_entries: bool = True) -> bytes:
@@ -2013,7 +2378,7 @@ def main() -> int:
             at = struct.unpack_from("<Q", lies, 64 + 2 * 24 + 8)[0] + 8 * bins
             here, there = struct.unpack_from("<2Q", lies, at)
             struct.pack_into("<2Q", lies, at, here - 1, there + 1)
-        seed("histogram_lies", repair_sidecar(lies), OUT / "gpt2_timed_wm.gpt2", start=524)
+        seed("histogram_lies", repair_sidecar(lies), OUT / "gpt2_timed_wm.gpt2", start=225)
         table = table_of("gpt2_zone_points")
         for name, other in ("cut_short", table[:-250]), ("longer", table + bytes(100)):  # than it says itself. The first question is about all points.
             (zone_dir / name).write_bytes(other)
@@ -2030,6 +2395,19 @@ def main() -> int:
             seed(name, sidecar_of(two, 1, 1, 64), *(man_dir / e["filename"] for e in [*named["entries"], named["rollup"]]), how=how)
         for name in "ok", "segment_ok", "step_of_one_ok":  # files that know their points' seconds
             seed(f"seconds_{name.removesuffix('_ok')}", sidecar_of(OUT / f"gpt2_seconds_{name}.gpt2", 1, 1, 64), OUT / f"gpt2_seconds_{name}.gpt2")
+        for name in "ok", "both_ok", "eight_ok":  # and points with values
+            seed(f"values_{name}", sidecar_of(OUT / f"gpt2_values_{name}.gpt2", 1, 1, 64), OUT / f"gpt2_values_{name}.gpt2")
+        seed("values_plain", b"", OUT / "gpt2_values_both_ok.gpt2", how=1)
+
+        # Files with values as seeds for tests/fuzz/fuzz_gpt2.c, too, behind 16 bytes that choose its questions.
+        rng = random.Random("gpstiles step 50: seeds")
+        many = rows_with_values(5000, 300, 5 * 3600)
+        one_kind = [(*row[:4], "Cargo", row[5]) for row in many[:900]]
+        files = {name: (OUT / f"gpt2_values_{name}.gpt2").read_bytes() for name in ("ok", "both_ok", "eight_ok", "large_ok", "same_ok")}
+        files |= {"one_name": rows_gpt2("one_kind", one_kind, three), "two_blocks": rows_gpt2("many", many, three), "two_blocks_by_time": rows_gpt2("many_t", many[:4200], three, "--time-step", "1800", "--by-time", "--seconds")}
+        for name, data in files.items():
+            for turn in range(2):
+                (ROOT / "tests/fuzz/corpus/gpt2" / f"seed_values_{name}_{turn}.bin").write_bytes(bytes([0, 5 + 4 * turn, turn]) + rng.randbytes(13) + data)
 
     (OUT / "manifest.json").write_text(json.dumps({"cases": cases}, indent=2) + "\n", encoding="utf-8")
     print(f"gen_golden_format: wrote {len(cases)} vectors to {OUT}")

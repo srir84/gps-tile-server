@@ -56,6 +56,7 @@ gpstiles is being built in small, reviewed steps across ten stages (v1 in stages
 | | [47](step-47.md) | A second race against ClickHouse, with the tables that suit it best, and an option that stores the points once more in the order of time: a city within one hour reads only that hour |
 | | [48](step-48.md) | Zones: districts, regions or any areas from GeoJSON, with holes and islands. Their points are counted once, for each time step; then the map, HTTP and the browser reader know every zone's number for any window at once |
 | | [49](step-49.md) | Exact to the second: a file can keep each point's second, so a window from 12:10:17 to 13:44:03 is no longer one of whole half hours |
+| | [50](step-50.md) | What the points say: up to eight numbers and names for each point, like a speed or a type of ship. Exact sums and averages, and conditions like "only tankers under way", on the map and everywhere else |
 
 ## Where the evidence is
 

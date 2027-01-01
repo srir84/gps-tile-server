@@ -8,4 +8,8 @@
  * when all have returned. Where no thread can be made, this one does the work alone. */
 void parallel_run(size_t jobs, void (*job)(void *ctx, size_t i), void *ctx);
 
+/* The same for a question that others may be waiting beside. It gets threads only as long as all such calls together, themselves counted, have fewer than half of the processors.
+ * So there are always some for short questions. */
+void parallel_answer(size_t jobs, void (*job)(void *ctx, size_t i), void *ctx);
+
 #endif

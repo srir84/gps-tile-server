@@ -1,32 +1,30 @@
 /* pixels.c: see pixels.h. */
-#include <stdlib.h>
-#include <string.h>
-
 #include "pixels.h"
+
+#include <stdlib.h>
+
 #include "remote.h"
+#include "render.h"
 
 #define KEPT 96u        /* tiles, of 256 KB each: a window of 2560 x 1440 pixels has 77 at most */
 #define MOST_TILES 200u /* for one box */
 
 struct kept_tile {
-    const void *owner;
+    const struct source *src;
+    struct measure ask;
     uint32_t *counts;
     uint64_t points, used;
-    int64_t t0, t1;
-    uint32_t x, y;
-    unsigned z;
-    int has_time;
 };
 
 static struct kept_tile kept[KEPT];
 static uint64_t now;
 
-static struct kept_tile *find(const void *owner, unsigned z, uint32_t x, uint32_t y, int has_time, int64_t t0, int64_t t1)
+static struct kept_tile *find(const struct source *src, const struct measure *ask)
 {
     for (size_t i = 0u; i < KEPT; i++) {
-        struct kept_tile *k = &kept[i];
-        if (k->owner == owner && k->z == z && k->x == x && k->y == y && k->has_time == has_time &&
-            (!has_time || (k->t0 == t0 && k->t1 == t1))) {
+        struct kept_tile *const k = &kept[i];
+        if (k->src == src && k->ask.zoom == ask->zoom && k->ask.x == ask->x && k->ask.y == ask->y && k->ask.has_time == ask->has_time &&
+            (!ask->has_time || (k->ask.t0 == ask->t0 && k->ask.t1 == ask->t1))) {
             k->used = ++now;
             return k;
         }
@@ -34,8 +32,7 @@ static struct kept_tile *find(const void *owner, unsigned z, uint32_t x, uint32_
     return NULL;
 }
 
-static void keep(const void *owner, unsigned z, uint32_t x, uint32_t y, int has_time, int64_t t0, int64_t t1,
-                 const uint64_t counts[RENDER_PIXELS], uint64_t points)
+static void keep(const struct source *src, const struct measure *ask, const uint64_t counts[RENDER_PIXELS], uint64_t points)
 {
     if (remote_noted() != 0u || points > UINT32_MAX)
         return; /* something in it is made up, or a pixel may not fit */
@@ -43,38 +40,39 @@ static void keep(const void *owner, unsigned z, uint32_t x, uint32_t y, int has_
     for (size_t i = 1u; i < KEPT; i++)
         if (kept[i].used < k->used)
             k = &kept[i];
-    uint32_t *mem = k->counts != NULL ? k->counts : malloc(RENDER_PIXELS * sizeof *mem);
+    uint32_t *const mem = k->counts != NULL ? k->counts : malloc(RENDER_PIXELS * sizeof *mem);
     if (mem == NULL)
         return;
     for (size_t i = 0u; i < RENDER_PIXELS; i++)
         mem[i] = (uint32_t)counts[i];
-    *k = (struct kept_tile){.owner = owner, .counts = mem, .points = points, .used = ++now, .t0 = t0, .t1 = t1, .x = x, .y = y,
-                            .z = z, .has_time = has_time};
+    *k = (struct kept_tile){.src = src, .ask = *ask, .counts = mem, .points = points, .used = ++now};
 }
 
-void pixels_forget(const void *owner)
+void pixels_forget(const struct source *src)
 {
     for (size_t i = 0u; i < KEPT; i++) {
-        if (kept[i].owner == owner) {
-            kept[i].owner = NULL;
+        if (kept[i].src == src) {
+            kept[i].src = NULL;
             kept[i].used = 0u;
         }
     }
 }
 
-int pixels_tile(const struct pixels_source *s, unsigned z, uint32_t x, uint32_t y, int has_time, int64_t t0, int64_t t1,
-                uint64_t counts[RENDER_PIXELS], uint64_t *points)
+int remote_tile(const struct source *src, const struct measure *ask, uint64_t *counts, uint64_t *points)
 {
-    const struct kept_tile *k = find(s->owner, z, x, y, has_time, t0, t1);
+    const struct kept_tile *const k = find(src, ask);
     if (k != NULL) {
         for (size_t i = 0u; i < RENDER_PIXELS; i++)
             counts[i] = k->counts[i];
         *points = k->points;
-        return 0;
+        return AREA_OK;
     }
-    const int rc = s->tile(s->owner, z, x, y, has_time, t0, t1, counts, points);
-    if (rc == 0)
-        keep(s->owner, z, x, y, has_time, t0, t1, counts, *points);
+    struct measured unused = {0};
+    char why[ANSWER_WHY];
+    const int rc = measure_tile(src->file, src->man, ask, counts, points, &unused, why, sizeof why);
+    measured_free(&unused);
+    if (rc == AREA_OK)
+        keep(src, ask, counts, *points);
     return rc;
 }
 
@@ -94,65 +92,71 @@ static struct cover cover_of(const struct area_box *b, unsigned z)
     return c;
 }
 
-static int all_kept(const void *owner, const struct cover *c, unsigned z, int has_time, int64_t t0, int64_t t1)
+static int all_kept(const struct source *src, const struct cover *c, struct measure tile)
 {
-    for (uint32_t y = c->y0; y <= c->y1; y++)
-        for (uint32_t x = c->x0; x <= c->x1; x++)
-            if (find(owner, z, x, y, has_time, t0, t1) == NULL)
+    for (tile.y = c->y0; tile.y <= c->y1; tile.y++)
+        for (tile.x = c->x0; tile.x <= c->x1; tile.x++)
+            if (find(src, &tile) == NULL)
                 return 0;
     return 1;
 }
 
-int pixels_count(const struct pixels_source *s, const struct area_box *box, int has_time, int64_t t0, int64_t t1,
-                 uint64_t *found, int *err)
+/* How many of the points in a tile are in the box, whose edges lie between pixels of it. */
+static uint64_t inside(const struct area_box *box, const struct measure *tile, const struct kept_tile *k, const uint64_t *counts)
 {
+    const unsigned pixel = 24u - tile->zoom;
+    const uint64_t left = (uint64_t)tile->x << (pixel + 8u), top = (uint64_t)tile->y << (pixel + 8u), side = UINT64_C(256) << pixel;
+    const uint64_t px0 = box->x0 > left ? (box->x0 - left) >> pixel : 0u, py0 = box->y0 > top ? (box->y0 - top) >> pixel : 0u;
+    const uint64_t px1 = box->x1 < left + side ? (box->x1 - left) >> pixel : 255u, py1 = box->y1 < top + side ? (box->y1 - top) >> pixel : 255u;
+    uint64_t sum = 0u;
+    for (uint64_t py = py0; py <= py1; py++)
+        for (uint64_t px = px0; px <= px1; px++)
+            sum += k != NULL ? k->counts[py << 8 | px] : counts[py << 8 | px];
+    return sum;
+}
+
+int remote_count(const struct source *src, const struct measure *ask, uint64_t *points)
+{
+    const struct area_box *const box = ask->box;
+    if (box == NULL || ask->where != NULL)
+        return REMOTE_ASK;
     /* The largest pixels that the box consists of, 2^a units wide, are those of the tiles of zoom 24 - a. Any smaller ones will do
      * as well, so rather take tiles that are here. */
     const uint64_t edges = (uint64_t)box->x0 | box->y0 | ((uint64_t)box->x1 + 1u) | ((uint64_t)box->y1 + 1u);
     unsigned a = 0u;
     while (a < 24u && ((edges >> a) & 1u) == 0u)
         a++;
-    unsigned z = 24u - a;
-    struct cover c = cover_of(box, z);
+    struct measure tile = {.zoom = 24u - a, .has_time = ask->has_time, .t0 = ask->t0, .t1 = ask->t1};
+    struct cover c = cover_of(box, tile.zoom);
     if (c.n > MOST_TILES)
-        return 0;
-    for (unsigned finer = z; finer <= 24u && finer <= z + 6u; finer++) {
-        const struct cover f = cover_of(box, finer);
-        if (f.n > MOST_TILES)
+        return REMOTE_ASK;
+    for (unsigned z = 24u - a; z <= 24u && z <= 30u - a; z++) {
+        const struct cover finer = cover_of(box, z);
+        if (finer.n > MOST_TILES)
             break;
-        if (all_kept(s->owner, &f, finer, has_time, t0, t1)) {
-            z = finer;
-            c = f;
+        struct measure there = tile;
+        there.zoom = z;
+        if (all_kept(src, &finer, there)) {
+            tile.zoom = z;
+            c = finer;
             break;
         }
     }
-    const unsigned pixel = 24u - z;
     uint64_t *counts = NULL, sum = 0u;
-    *err = 0;
-    for (uint32_t y = c.y0; y <= c.y1; y++) {
-        for (uint32_t x = c.x0; x <= c.x1; x++) {
-            uint64_t points = 0u;
-            const struct kept_tile *k = find(s->owner, z, x, y, has_time, t0, t1);
-            if (k == NULL) {
-                if (counts == NULL && (counts = malloc(RENDER_PIXELS * sizeof *counts)) == NULL)
-                    *err = -2;
-                else
-                    *err = pixels_tile(s, z, x, y, has_time, t0, t1, counts, &points);
-                if (*err != 0) {
-                    free(counts);
-                    return -1;
-                }
-            }
-            const uint64_t left = (uint64_t)x << (pixel + 8u), top = (uint64_t)y << (pixel + 8u), side = UINT64_C(256) << pixel;
-            const uint64_t px0 = box->x0 > left ? (box->x0 - left) >> pixel : 0u, py0 = box->y0 > top ? (box->y0 - top) >> pixel : 0u;
-            const uint64_t px1 = box->x1 < left + side ? (box->x1 - left) >> pixel : 255u;
-            const uint64_t py1 = box->y1 < top + side ? (box->y1 - top) >> pixel : 255u;
-            for (uint64_t py = py0; py <= py1; py++)
-                for (uint64_t px = px0; px <= px1; px++)
-                    sum += k != NULL ? k->counts[py << 8 | px] : counts[py << 8 | px];
+    int rc = AREA_OK;
+    for (tile.y = c.y0; tile.y <= c.y1 && rc == AREA_OK; tile.y++) {
+        for (tile.x = c.x0; tile.x <= c.x1 && rc == AREA_OK; tile.x++) {
+            uint64_t unused = 0u;
+            const struct kept_tile *const k = find(src, &tile);
+            if (k == NULL && counts == NULL && (counts = malloc(RENDER_PIXELS * sizeof *counts)) == NULL)
+                rc = AREA_NO_MEMORY;
+            else if (k == NULL)
+                rc = remote_tile(src, &tile, counts, &unused);
+            if (rc == AREA_OK)
+                sum += inside(box, &tile, k, counts);
         }
     }
     free(counts);
-    *found = sum;
-    return 1;
+    *points = sum;
+    return rc;
 }

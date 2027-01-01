@@ -16,6 +16,7 @@
 #include "geo.h"
 #include "gpt2.h"
 #include "import.h"
+#include "rows_in_box.h"
 #include "wm.h"
 
 #define POINTS 4000
@@ -70,13 +71,19 @@ struct collected {
 };
 
 /* Keeps an emitted point. More points than exist (a broken walk) stop the walk, for the counts to show it. */
-static int collect(uint32_t x, uint32_t y, void *context)
+static int collect(const struct area_row *row, void *context)
 {
     struct collected *c = context;
     if (c->n == POINTS)
         return 1;
-    c->codes[c->n++] = geo_code(x, y);
+    c->codes[c->n++] = geo_code(row->x, row->y);
     return c->n == c->stop_after;
+}
+
+static uint64_t area_points(const struct tilefile *tf, const struct area_box *box, uint64_t limit, int (*row)(const struct area_row *row, void *ctx), void *ctx)
+{
+    uint64_t n = 0u;
+    return rows_in_box(tf, NULL, box, 0, 0, 0, 0, limit, row, ctx, &n) == AREA_OK ? n : UINT64_MAX;
 }
 
 static uint32_t add_clamped(uint32_t a, uint32_t b)

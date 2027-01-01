@@ -278,6 +278,11 @@ size_t fi_most_held(void)
     return (size_t)atomic_load(&g_most_held);
 }
 
+int64_t fi_still_held(void)
+{
+    return atomic_load(&g_held);
+}
+
 static enum fi_action fi_step(enum fi_class cls)
 {
     uint64_t n = atomic_fetch_add(&g_fi[cls].calls, 1u) + 1u;

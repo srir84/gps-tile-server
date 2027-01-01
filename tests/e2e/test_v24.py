@@ -227,7 +227,7 @@ def test_counts_tiles_v1_v2_timed_oracle_and_split_additivity():
             # 4. Forbidden query params on .counts -> 400
             for bad_q in ("?max=10", f"?t0={a_t}&t1={m_t}&t0b={m1_t}&t1b={b_t}", "?bogus=1"):
                 st, _, body = srv.req("GET", f"/tiles/ds_tm/0/0/0.counts{bad_q}")
-                assert st == 400 and b"counts tiles take optional t0, t1, v" in body, (bad_q, st, body)
+                assert st == 400 and b"counts tiles take optional t0, t1, where, of, v" in body, (bad_q, st, body)
 
 
 def test_counts_vs_png_cache_etag_inline304_corrupt_and_ctime_parity():

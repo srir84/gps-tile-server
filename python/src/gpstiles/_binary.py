@@ -1,7 +1,7 @@
 """Locates and invokes the bundled stripped gpstiles binary and parses CLI summaries."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
 import pathlib
 import re
@@ -37,6 +37,8 @@ class ImportStats:
     skipped_zero: int
     skipped_out_of_range: int
     skipped_malformed: int
+    # For each column of values, how many of the imported points have none, or one that was "unreadable", "outside" of the range or "rounded"
+    columns: dict[str, dict[str, int]] = field(default_factory=dict, hash=False)
 
 
 _STATS_RE = re.compile(
@@ -113,4 +115,8 @@ def parse_import_stats(stdout: str) -> ImportStats:
         skipped_zero=int(m.group(3)),
         skipped_out_of_range=int(m.group(4)),
         skipped_malformed=int(m.group(5)),
+        columns={
+            name: {what: int(n) for what, n in re.findall(r"(\w+)=(\d+)", rest)}
+            for name, rest in re.findall(r"^column=(\w+) (.*)$", stdout, re.MULTILINE)
+        },
     )

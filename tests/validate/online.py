@@ -127,8 +127,9 @@ def plain(body):
             at += 12 + n
         return parts, zlib.decompress(pixels)
     if body[:8] == b"GPSCNT1\0":
-        assert struct.unpack_from("<IQI", body, 64) == (len(body) - 80, 0, zlib.crc32(body[:76])), body[:80]
-        return body[8:64], zlib.decompress(body[80:]) if body[11] == 1 else body[80:]
+        size, base, crc = struct.unpack_from("<IqI", body, 64)
+        assert (size, crc) == (len(body) - 80, zlib.crc32(body[:76])) and (base == 0 or body[13] & 2), body[:80]  # (2: with sums of a column's numbers)
+        return body[8:64], base, zlib.decompress(body[80:]) if body[11] == 1 else body[80:]
     return body
 
 
@@ -172,7 +173,7 @@ class Questions:
     def __init__(self, native, name, seed, area=WORLD):
         self.rng, self.name, self.places = random.Random(seed), name, []
         info = next(d for d in native.json("/api/datasets")["datasets"] if d["id"] == name)
-        self.first, self.last = (info["time"]["min"], info["time"]["max"]) if info.get("time") else (None, None)
+        self.first, self.last, self.step = (info["time"]["min"], info["time"]["max"], info["time"]["step"]) if info.get("time") else (None, None, None)
         boxes = [area]
         for depth in range(3):  # the busiest places of the world, then those of each of them, ...
             found = []
@@ -248,6 +249,60 @@ class Questions:
         what = rng.choice(["count", "count", "export.csv"] + (["histogram"] if self.first is not None else []))
         tail = {"count": times, "export.csv": f"&limit=200{times}", "histogram": "&bins=64"}[what]
         return f"{api}/{what}?poly={self.polygon()}{tail}"
+
+
+class Values(Questions):
+    """Random questions about the points' values: sums and averages of all points, by name or by time; map tiles, counts and lists of the points that meet conditions."""
+
+    def __init__(self, native, name, seed, area=WORLD):
+        super().__init__(native, name, seed, area)
+        api = f"/api/datasets/{name}"
+        self.columns = {c["name"]: c for c in next(d for d in native.json("/api/datasets")["datasets"] if d["id"] == name)["columns"]}
+        self.names = {k: [g["name"] for g in native.json(f"{api}/values?by={k}")["groups"] if g["name"] is not None] for k, c in self.columns.items() if "names" in c}
+        self.numbers = {k: (g["least"], g["most"]) for k in self.columns if k not in self.names for g in [native.json(f"{api}/values?of={k}")]}
+
+    def condition(self, column):
+        rng = self.rng
+        if rng.random() < 0.1:
+            return rng.choice(["", "any"])
+        if column in self.names:
+            return ",".join(re.sub("[%,;]", lambda m: f"%{ord(m[0]):02X}", n) for n in rng.sample(self.names[column], min(rng.choice([1, 1, 2, 5]), len(self.names[column]))))
+        (least, most), d = self.numbers[column], self.columns[column]["decimals"]
+        low, high = sorted(least + (most - least) * rng.random() ** 2 for _ in "ab")
+        return rng.choice([f"{low:.{d}f}..{high:.{d}f}", f"{low:.{d}f}..", f"..{high:.{d}f}", f"{low:.{d}f}"])
+
+    def one(self):
+        rng, api = self.rng, f"/api/datasets/{self.name}"
+        ask = {}
+        if some := rng.sample(list(self.columns), rng.choice([0, 1, 1, 2, 3])):
+            ask["where"] = ";".join(f"{c}:{self.condition(c)}" for c in some)
+        if self.first is not None and rng.random() < 0.6:
+            ask["t0"], ask["t1"] = self.window()
+        number = rng.choice([*self.numbers, *self.numbers, None])
+        kind = rng.choice(["values"] * 5 + ["tile"] * 4 + ["count", "list"])
+        if kind == "tile":
+            z, x, y = self.tile()
+            if number and rng.random() < 0.7:
+                ask["of"] = number
+            return f"/tiles/{self.name}/{z}/{x}/{y}.{'counts' if 'of' in ask or rng.random() < 0.5 else 'png'}?{urllib.parse.urlencode(ask)}".rstrip("?")
+        place = rng.choice(["box", "box", "view", "poly"] + ["world"] * (kind == "values"))
+        if place != "world":
+            ask["poly" if place == "poly" else "bbox"] = self.polygon() if place == "poly" else self.view() if place == "view" else self.box(largest=-1 if kind == "list" else 0.7)
+        if kind == "list":
+            return f"{api}/export.csv?{urllib.parse.urlencode({**ask, 'limit': rng.choice([1, 20, 500]), 'include_values': 1, **({'include_time': 1} if rng.random() < 0.5 else {})})}"
+        if kind == "values":
+            if number:
+                ask["of"] = number
+            how = rng.random()
+            if how < 0.35 and self.names:
+                ask["by"] = rng.choice(list(self.names))
+            elif how < 0.7 and self.first is not None:
+                ask["every"] = max(1, ((ask["t1"] - ask["t0"]) if "t0" in ask else self.last - self.first) // rng.randint(1, 300))
+                if rng.random() < 0.7:  # whole time steps: a file that doesn't know the seconds refuses others
+                    ask["every"] = -(-ask["every"] // self.step) * self.step
+            if rng.random() < 0.3:
+                ask["format"] = "csv"
+        return f"{api}/{kind}?{urllib.parse.urlencode(ask)}"
 
 
 class Zonal:

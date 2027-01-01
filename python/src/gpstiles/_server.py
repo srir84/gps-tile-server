@@ -28,6 +28,7 @@ from . import _lib
 from ._binary import GpstilesError, ImportStats, find_binary, run_cli
 from ._lib import SnapshotChanged
 from ._counts import CountsTile, decode_counts
+from ._values import Where, conditions
 
 # Race-free, multithread-safe Linux parent-death wrapper: spawned via posix_spawn (NO preexec_fn!),
 # arms PR_SET_PDEATHSIG=SIGTERM in a fresh single-threaded process, verifies parent PID, then execv()s
@@ -148,6 +149,17 @@ def _area_params(bbox: Sequence[float] | None, poly: _Polygon | None, snapshot: 
         params = {"poly": ",".join(_coordinate(x, polygon=True) for x in coords)}
     if snapshot is not None:
         params["snapshot"] = snapshot
+    return params
+
+
+def _more_params(t0: int | None, t1: int | None, where: Where | None, of: str | None = None) -> dict[str, str]:
+    if (t0 is None) != (t1 is None):
+        raise ValueError("t0 and t1 must both be provided or both omitted")
+    params = {} if t0 is None or t1 is None else {"t0": str(int(t0)), "t1": str(int(t1))}
+    if where is not None and where != {}:
+        params["where"] = conditions(where)
+    if of is not None:
+        params["of"] = of
     return params
 
 
@@ -358,18 +370,15 @@ class Server:
         snapshot: str | None = None,
         t0: int | None = None,
         t1: int | None = None,
+        where: Where | None = None,
         dataset_id: str | None = None,
     ) -> int:
         """Count points in bbox or poly. Supply poly as lon, lat pairs or flat coordinates.
         Pass dataset()["v"] as snapshot to raise SnapshotChanged if the version changes.
+        `where`: only points with these values, as in Dataset.
         """
-        params = _area_params(bbox, poly, snapshot)
+        params = _area_params(bbox, poly, snapshot) | _more_params(t0, t1, where)
         ds_id = self._resolve_id(dataset_id)
-        if (t0 is None) != (t1 is None):
-            raise ValueError("t0 and t1 must both be provided or both omitted")
-        if t0 is not None and t1 is not None:
-            params["t0"] = str(int(t0))
-            params["t1"] = str(int(t1))
         q = urllib.parse.urlencode(params)
         return int(self._get_json(f"/api/datasets/{urllib.parse.quote(ds_id, safe='')}/count?{q}")["count"])
 
@@ -391,6 +400,34 @@ class Server:
         q = urllib.parse.urlencode(params)
         return dict(self._get_json(f"/api/datasets/{urllib.parse.quote(ds_id, safe='')}/histogram?{q}"))
 
+    def values(
+        self,
+        bbox: Sequence[float] | None = None,
+        *,
+        poly: _Polygon | None = None,
+        of: str | None = None,
+        by: str | None = None,
+        every: int | datetime.timedelta | None = None,
+        where: Where | None = None,
+        t0: int | None = None,
+        t1: int | None = None,
+        snapshot: str | None = None,
+        dataset_id: str | None = None,
+    ) -> dict[str, Any]:
+        """What Dataset.measure() tells, as the server's JSON (`/values`): "points", "with_value", "sum", "avg", "least" and "most",
+        or "groups" of them with a "name" or a "start"."""
+        params = _more_params(t0, t1, where, of)
+        if bbox is not None or poly is not None:
+            params |= _area_params(bbox, poly, None)
+        if snapshot is not None:
+            params["snapshot"] = snapshot
+        if by is not None:
+            params["by"] = by
+        if every is not None:
+            params["every"] = str(_lib.whole_seconds(every))
+        ds_id = self._resolve_id(dataset_id)
+        return dict(self._get_json(f"/api/datasets/{urllib.parse.quote(ds_id, safe='')}/values?{urllib.parse.urlencode(params)}"))
+
     def counts_tile(
         self,
         z: int,
@@ -399,16 +436,14 @@ class Server:
         *,
         t0: int | None = None,
         t1: int | None = None,
+        where: Where | None = None,
+        of: str | None = None,
         v: str | None = None,
         dataset_id: str | None = None,
     ) -> CountsTile:
+        """The points in each of a map tile's cells. With `of`, a column of numbers: those that have one, and what they add up to."""
         ds_id = self._resolve_id(dataset_id)
-        if (t0 is None) != (t1 is None):
-            raise ValueError("t0 and t1 must both be provided or both omitted")
-        params: dict[str, str] = {}
-        if t0 is not None and t1 is not None:
-            params["t0"] = str(int(t0))
-            params["t1"] = str(int(t1))
+        params = _more_params(t0, t1, where, of)
         if v is not None:
             params["v"] = v
         qs = ("?" + urllib.parse.urlencode(params)) if params else ""
@@ -427,22 +462,21 @@ class Server:
         limit: int = 100000,
         t0: int | None = None,
         t1: int | None = None,
+        where: Where | None = None,
         include_time: bool = False,
+        include_values: bool = False,
         dataset_id: str | None = None,
     ) -> str:
         """Export points as CSV in bbox or poly. Supply poly as lon, lat pairs or flat coordinates.
         Pass dataset()["v"] as snapshot to raise SnapshotChanged if the version changes.
         """
-        params = _area_params(bbox, poly, snapshot)
-        if (t0 is None) != (t1 is None):
-            raise ValueError("t0 and t1 must both be provided or both omitted")
+        params = _area_params(bbox, poly, snapshot) | _more_params(t0, t1, where)
         ds_id = self._resolve_id(dataset_id)
         params["limit"] = str(int(limit))
-        if t0 is not None and t1 is not None:
-            params["t0"] = str(int(t0))
-            params["t1"] = str(int(t1))
         if include_time:
             params["include_time"] = "1"
+        if include_values:
+            params["include_values"] = "1"
         q = urllib.parse.urlencode(params)
         path = f"/api/datasets/{urllib.parse.quote(ds_id, safe='')}/export.csv?{q}"
         st, _, body = self._request(path)
@@ -461,12 +495,18 @@ class Histogram(NamedTuple):
 class Dataset:
     """A `.gpt2` or `.gpsm` file (`.gpt`, version 1: only serve(), show() and verify()).
 
-    count(), histogram(), quantiles(), tile() and rows() are answered in this process, exactly, by any number of threads at
-    once. They see the file as it was at the first question; after a fork(), a child process gets SnapshotChanged if those data
-    aren't there any more. A place is `bbox` (west, south, east, north) or `poly` (3 to 64 corners as lon, lat pairs, closed or
+    count(), measure(), histogram(), quantiles(), tile() and rows() are answered in this process, exactly, by any number of
+    threads at once. They see the file as it was at the first question; after a fork(), a child process gets SnapshotChanged if
+    those data aren't there any more. A place is `bbox` (west, south, east, north) or `poly` (3 to 64 corners as lon, lat pairs, closed or
     not), and without one it is everywhere. `t0` and `t1`, both included, are Unix seconds, datetime or datetime64 objects;
-    without a zone they are in UTC, and a datetime64 that is only a day is that day's first second, also as `t1`. A polygon that
-    needs too much work raises LimitError: `effort`, up to 1000, allows so many times more.
+    without a zone they are in UTC, and a datetime64 that is only a day is that day's first second, also as `t1`.
+
+    If the points have values (`columns`), `where` says which ones count: {"type": ["Tanker", "Cargo"], "speed": (0.5, None)}. For
+    each of these columns that is a name, a number, a range (low, high) in which None is an open end, None for the points that have no
+    value, or a list of these. Or a text, as on the command line and in a map's address: "type:Tanker,Cargo;speed:0.5..".
+
+    A polygon or a question about values that needs too much work raises LimitError: `effort`, up to 1000, allows so many times
+    more.
     """
 
     def __init__(
@@ -494,6 +534,11 @@ class Dataset:
         """How many points, where and when, and the fingerprint of the data."""
         return self._reader.info
 
+    @property
+    def columns(self) -> dict[str, _lib.Column]:
+        """The values that points have, by their column's name; empty if they have none."""
+        return dict(self._reader.columns)
+
     def count(
         self,
         bbox: Sequence[float] | None = None,
@@ -501,10 +546,29 @@ class Dataset:
         poly: _Polygon | None = None,
         t0: _lib.Time | None = None,
         t1: _lib.Time | None = None,
+        where: Where | None = None,
         effort: int = 1,
     ) -> int:
         """How many points are there."""
-        return _lib.count(self._reader, _lib.make_where(bbox, poly, t0, t1, effort))
+        return _lib.count(self._reader, _lib.make_where(bbox, poly, t0, t1, effort, where))
+
+    def measure(
+        self,
+        bbox: Sequence[float] | None = None,
+        *,
+        poly: _Polygon | None = None,
+        of: str | None = None,
+        by: str | None = None,
+        every: int | datetime.timedelta | None = None,
+        t0: _lib.Time | None = None,
+        t1: _lib.Time | None = None,
+        where: Where | None = None,
+        effort: int = 1,
+    ) -> _lib.Measure:
+        """The number of points, and the sum, average, least and most of the column of numbers `of`: over all points of the
+        question, or in groups. `by`: a column of names, for each name that some of these points have. `every`: so many seconds or a
+        timedelta; the first group begins at `t0`, or without it at a multiple of `every` since 1970, so that days begin at midnight in UTC."""
+        return _lib.measure(self._reader, _lib.make_where(bbox, poly, t0, t1, effort, where), of, by, every)
 
     def histogram(
         self,
@@ -518,7 +582,7 @@ class Dataset:
         effort: int = 1,
     ) -> Histogram:
         """The points along time, in up to 4,096 bins: `every` "hour", "day", "week" (from Monday), "month", "year", so many
-        seconds or a timedelta, all in UTC; or between `edges` of your own."""
+        seconds or a timedelta, all in UTC; or between `edges` of your own. Of points with certain values: measure(every=...)."""
         if (every is None) == (edges is None):
             raise ValueError("supply either every or edges")
         w = _lib.make_where(bbox, poly, t0, t1, effort)
@@ -542,9 +606,22 @@ class Dataset:
         out = times.view("datetime64[s]") if n else np.full(times.size, "NaT", dtype="datetime64[s]")
         return out[0] if np.ndim(q) == 0 else out
 
-    def tile(self, z: int, x: int, y: int, *, t0: _lib.Time | None = None, t1: _lib.Time | None = None) -> np.ndarray:
-        """The points in each of the 256 x 256 cells of a map tile: a uint64 array [row from the north, column]."""
-        return _lib.tile(self._reader, _lib.make_where(None, None, t0, t1, 1), z, x, y)[0]
+    def tile(
+        self,
+        z: int,
+        x: int,
+        y: int,
+        *,
+        t0: _lib.Time | None = None,
+        t1: _lib.Time | None = None,
+        where: Where | None = None,
+        of: str | None = None,
+        effort: int = 1,
+    ) -> Any:
+        """The points in each of the 256 x 256 cells of a map tile: a uint64 array [row from the north, column]. With `of`, a column
+        of numbers: a gpstiles.Cells, whose `avg` is what the numbers in each cell are on average."""
+        w = _lib.make_where(None, None, t0, t1, effort, where)
+        return _lib.tile(self._reader, w, z, x, y)[0] if of is None else _lib.tile_sums(self._reader, w, z, x, y, of)
 
     def rows(
         self,
@@ -554,12 +631,13 @@ class Dataset:
         t0: _lib.Time | None = None,
         t1: _lib.Time | None = None,
         columns: Sequence[str] | None = None,
+        where: Where | None = None,
         effort: int = 1,
     ) -> _lib.Rows:
         """The points themselves, for Arrow, NumPy, pandas, Polars, DuckDB: see Rows. `columns`: some of "lon", "lat", "time",
-        "x", "y" (32-bit positions on the map), "row" (the point's number) and "geometry" (GeoArrow points); by default lon,
-        lat and time."""
-        return _lib.Rows(self._reader, _lib.make_where(bbox, poly, t0, t1, effort), columns)
+        "x", "y" (32-bit positions on the map), "row" (the point's number), "geometry" (GeoArrow points) and those of the points'
+        values; by default lon, lat and time."""
+        return _lib.Rows(self._reader, _lib.make_where(bbox, poly, t0, t1, effort, where), columns)
 
     def verify(self) -> str:
         """Run `gpstiles verify` on the file and return its summary line, or raise GpstilesError. If other data have taken its

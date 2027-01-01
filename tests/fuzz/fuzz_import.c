@@ -11,11 +11,137 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "columns.h"
 #include "import.h"
+#include "names.h"
+#include "pts.h"
 
 static void fuzz_abort(void)
 {
     abort();
+}
+
+static uint64_t whole(const uint8_t *p)
+{
+    uint64_t v = 0u;
+    for (unsigned k = 8u; k-- > 0u;)
+        v = v << 8 | p[k];
+    return v;
+}
+
+/* 6. Rows of text or raw records with a column of numbers and one of names, and for raw records the list of names behind them. What lies in the points' numbers must be
+ * the columns' own, and the two ways must agree about each: a value is there or counted as missing, unreadable or outside. */
+static void fuzz_values(const uint8_t *data, size_t size)
+{
+    static const struct import_options rows = {.lon_col = 1u, .lat_col = 2u, .delim = ',', .time_col = 3u}, records = {.raw_bytes = 40u};
+    const uint8_t how = data[0];
+    const int raw = (how & 1u) != 0u;
+    const size_t list = raw && size > 2u ? 2u + data[1] % (size - 1u) : 1u, slen = size - list; /* the names, then the records */
+    unsigned char out_buf[4096];
+    struct import_values v = {.columns = {.n = 2u,
+                                          .c = {{.name = "speed", .decimals = how >> 1 & 7u, .lowest = how & 16u ? -1000 : 0, .most = how & 32u ? 1u << 20 : 1023u},
+                                                {.name = "type", .category = 1, .lowest = 1, .most = 1u + (how >> 6)}}},
+                              .col = {4u, 5u}};
+    struct import_counts c = {0};
+    struct import_diag diag = {0};
+    char why[200] = "";
+    const uint32_t bits = columns_lay_out(&v.columns);
+    if (slen == 0u || slen > sizeof out_buf)
+        return;
+    unsigned char *const sb = malloc(slen);
+    if (sb == NULL)
+        return;
+    memcpy(sb, data + list, slen);
+    FILE *const in = fmemopen(sb, slen, "rb"), *const out = fmemopen(out_buf, sizeof out_buf, "wb");
+    if (in != NULL && out != NULL && import_stream_values(in, out, raw ? &records : &rows, &v, &c, &diag) == 0) {
+        if (c.rows != c.imported + c.skipped_zero + c.skipped_out_of_range + c.skipped_malformed || fflush(out) != 0 || (uint64_t)ftello(out) != c.imported * PTS_RECORD)
+            fuzz_abort();
+        int names = 1;
+        if (raw && list > 2u) {
+            FILE *const f = fmemopen((void *)(uintptr_t)(data + 2u), list - 2u, "rb");
+            names = f != NULL && import_read_names(f, &v, why, sizeof why) == 0;
+            if (f != NULL && !names && why[0] == '\0')
+                fuzz_abort();
+            if (f != NULL)
+                fclose(f);
+        }
+        uint64_t none[2] = {0u, 0u}, highest = 0u;
+        for (uint64_t i = 0u; i < c.imported; i++) {
+            const uint64_t values = whole(out_buf + i * PTS_RECORD + 16u);
+            for (unsigned k = 0u; k < 2u; k++) {
+                const uint32_t n = column_number(&v.columns.c[k], values);
+                if (n > v.columns.c[k].most)
+                    fuzz_abort();
+                none[k] += n == 0u;
+                highest = k == 1u && n > highest ? n : highest;
+            }
+            if (values >> bits != 0u)
+                fuzz_abort();
+        }
+        for (unsigned k = 0u; k < 2u; k++) {
+            if (none[k] != v.counts[k].none + v.counts[k].unreadable + v.counts[k].outside)
+                fuzz_abort();
+        }
+        if ((!raw || (list > 2u && names)) && highest > v.names[1].count)
+            fuzz_abort();
+    }
+    import_values_free(&v);
+    if (out != NULL)
+        fclose(out);
+    if (in != NULL)
+        fclose(in);
+    free(sb);
+}
+
+/* 7. The options that describe a column, and conditions on three of them: whatever is accepted makes sense. */
+static void fuzz_words(const uint8_t *data, size_t size)
+{
+    static const unsigned char *const names[] = {(const unsigned char *)"\6Tanker", (const unsigned char *)"\4a, b", (const unsigned char *)"\3any"};
+    struct columns cs = {.n = 3u,
+                         .c = {{.name = "speed", .decimals = 1u, .lowest = -5, .most = 1023u},
+                               {.name = "type", .category = 1, .lowest = 1, .most = 9u, .names = 3u, .name_at = (const unsigned char **)(uintptr_t)names},
+                               {.name = "far", .lowest = -INT64_C(2147483647), .most = UINT32_MAX}}};
+    struct columns more = {0};
+    struct conditions where = {0};
+    char why[256] = "";
+    const char *unknown = NULL, *source = NULL;
+    size_t n = size < 600u ? size : 600u, source_size = 0u;
+    char *const text = malloc(n + 1u);
+    if (text == NULL)
+        return;
+    memcpy(text, data, n);
+    text[n] = '\0';
+    (void)columns_lay_out(&cs);
+    if (conditions_read(&cs, text, &where, &unknown, why, sizeof why) == 0) {
+        for (uint32_t i = 0u; i < where.n; i++) { /* one column after the other, each once; its ranges in order, with a gap between two of them, and none above its last number */
+            const struct column *const c = where.at[i].column;
+            for (uint32_t k = 0u; k < i; k++) {
+                if (where.at[k].column == c)
+                    fuzz_abort();
+            }
+            for (uint32_t k = 0u; k < where.at[i].ranges; k++) {
+                const struct number_range *const r = &where.range[where.at[i].first + k];
+                if (r->lo > r->hi || r->hi > c->most || (k > 0u && r->lo <= (uint64_t)r[-1].hi + 1u))
+                    fuzz_abort();
+            }
+        }
+        conditions_free(&where);
+    } else if (why[0] == '\0') {
+        fuzz_abort();
+    }
+    for (int category = 0; category < 2; category++) {
+        const uint32_t before = more.n;
+        if (column_read_option(&more, category, text, &source, &source_size, why, sizeof why) != 0) {
+            if (more.n != before)
+                fuzz_abort();
+            continue;
+        }
+        const struct column *const c = &more.c[before];
+        if (more.n != before + 1u || source < text || source + source_size > text + n || source_size == 0u || c->most == 0u || c->decimals > COLUMN_DECIMALS ||
+            c->category != category || strlen(c->name) > COLUMN_NAME || columns_named(&more, c->name, strlen(c->name)) != c || (category && c->most > COLUMN_NAMES))
+            fuzz_abort();
+    }
+    free(text);
 }
 
 int fuzz_import_one(const uint8_t *data, size_t size)
@@ -216,6 +342,8 @@ int fuzz_import_one(const uint8_t *data, size_t size)
         free(out_buf);
     }
 
+    fuzz_values(data, size);
+    fuzz_words(pay, pay_len);
     return 0;
 }
 

@@ -10,6 +10,8 @@ int main(void)
         return status;
 
     check_suite(threadctx_cases, threadctx_cases_count); /* first: its threads race to make the key */
+    if (threadctx_hold() != 0) /* or the library's last drop would forget this thread's context, which other suites made */
+        return 1;
     check_suite(runner_cases, runner_cases_count);
     check_suite(geo_cases, geo_cases_count);
     check_suite(import_cases, import_cases_count);
@@ -25,6 +27,8 @@ int main(void)
     check_suite(timeorder_cases, timeorder_cases_count);
     check_suite(zones_cases, zones_cases_count);
     check_suite(seconds_cases, seconds_cases_count);
+    check_suite(values_cases, values_cases_count);
+    check_suite(import_values_cases, import_values_cases_count);
     check_suite(ahead_cases, ahead_cases_count);
     check_suite(server_cases, server_cases_count);
     check_suite(verify_cases, verify_cases_count);
@@ -32,8 +36,6 @@ int main(void)
     check_suite(countswire_cases, countswire_cases_count);
     check_suite(mapstats_cases, mapstats_cases_count);
     check_suite(manifest_cases, manifest_cases_count);
-    if (threadctx_hold() != 0) /* or the library's last drop would forget this thread's context, which other suites made */
-        return 1;
     check_suite(lib_cases, lib_cases_count);
     return check_report("unit");
 }

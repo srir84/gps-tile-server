@@ -265,12 +265,12 @@ with gt.serve(f_a, f_b, cors="*") as srv:
                 assert st2["mode"] == "share" and st2["hasNonEmptyPixel"] is True and st2["hasDatasetBLoaded"] is True, (page, st2)
                 assert st2["networkFetches"] > fetches_before, (page, "share mode did not fetch dataset B", st0, st2)
 
-                # Also verify browser JS GpstilesCounts.decodeCounts() against ALL 17 golden .counts vectors + zip-bomb + BigInt 2^62!
+                # Also verify browser JS GpstilesCounts.decodeCounts() against all golden .counts vectors + zip-bomb + BigInt 2^62!
                 if page == "maplibre.html":
                     gdir = examples_d.parent / "tests" / "golden" / "format"
                     manifest = json.loads((gdir / "manifest.json").read_text())
                     g_cases = [c for c in manifest["cases"] if c["kind"] == "counts"]
-                    assert len(g_cases) == 17
+                    assert len(g_cases) == 40
                     for gc in g_cases:
                         b64 = base64.b64encode((gdir / gc["file"]).read_bytes()).decode()
                         res = cdp.eval(f"""(async () => {{
@@ -282,13 +282,13 @@ with gt.serve(f_a, f_b, cors="*") as srv:
                                 return {{ ok: false, err: String(e) }};
                             }}
                         }})()""")
-                        if gc["expect"] == "ok":
+                        if gc["expect"] == "ok" and "base" not in gc:  # (a tile with sums of values, step 50, has a flag that this decoder doesn't know)
                             assert res["ok"] is True, (gc["name"], res)
                             assert (res["z"], res["x"], res["y"], res["codec"]) == (gc["z"], gc["x"], gc["y"], gc["codec"]), (gc["name"], res)
                             assert int(res["points"]) == gc["count"] and int(res["maxCell"]) == gc["max_cell"], (gc["name"], res)
                             assert int(res["t0"]) == gc["t0"] and int(res["t1"]) == gc["t1"], (gc["name"], res)
                         else:
-                            assert res["ok"] is False, (gc["name"], "JS decoder accepted negative vector!", res)
+                            assert res["ok"] is False, (gc["name"], "JS decoder accepted a tile that it must refuse!", res)
 
                     # Verify JS DecompressionStream zip-bomb rejection (1 MiB zeros declared raw_len=65)!
                     import zlib as _zlib

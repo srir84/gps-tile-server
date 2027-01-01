@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #endif
 #include <limits.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -21,19 +22,18 @@
 #include "cache.h"
 #include "geo.h"
 #include "import.h"
-#include "read_batch.h"
+#include "lanes.h"
 #include "remote.h"
 #include "seconds.h"
 #include "sys.h"
 #include "threadctx.h"
+#include "values.h"
 
 #define GPT2_CRC_CHUNK (16u * 1024u * 1024u)
 #ifndef GPT2_STAGE_SIZE
 #define GPT2_STAGE_SIZE (256u * 1024u)
 #endif
 #define GPT2_WRITE_STAGE (GPT2_STAGE_SIZE > FOR64_MAX_SUPER_BYTES ? GPT2_STAGE_SIZE : FOR64_MAX_SUPER_BYTES) /* it takes a block, too */
-#define GPT2_IO_MIN_CAP (256u * 1024u)
-#define GPT2_CACHE_SLOTS 4u
 #define GPT2_PREAD_MAX (1024u * 1024u * 1024u) /* 1 GiB cap: macOS EINVAL above INT_MAX */
 
 /* ---- Explicit Little-Endian & Chunked CRC-32 ---- */
@@ -126,7 +126,7 @@ int gpt2_decode_leb128(const unsigned char **pp, const unsigned char *end, uint6
 
 /* ---- Exact Positioned pread() Helper ---- */
 
-static int pread_exact_fd(int fd, unsigned char *dst, size_t len, uint64_t off, uint64_t file_size,
+static SMALL int pread_exact_fd(int fd, unsigned char *dst, size_t len, uint64_t off, uint64_t file_size,
                           int *eof_out, int *err_out)
 {
     if (eof_out != NULL)
@@ -514,7 +514,8 @@ static enum tilefile_status decode_gpt2_header(const unsigned char in[GPT2_HEADE
     const struct gpt2_section *seconds = find_section(m, GPT2_SECONDS);
     if ((flags & GPT2_FLAG_WM_TIME) == 0u) {
         if (m->wm_off != 0u || m->wm_bytes != 0u || m->t_epoch_bits != 0u || m->t_step != 0u ||
-            m->wm_crc32 != 0u || m->wm_bits != 0u || find_section(m, GPT2_TIME_ORDER) != NULL || seconds != NULL)
+            m->wm_crc32 != 0u || m->wm_bits != 0u || find_section(m, GPT2_TIME_ORDER) != NULL || seconds != NULL ||
+            find_section(m, GPT2_VALUES) != NULL)
             return TILEFILE_BAD_HEADER;
         if (end != m->file_size)
             return TILEFILE_SIZE_MISMATCH;
@@ -584,7 +585,8 @@ struct spool {
     FILE *file;
     unsigned char *buf; /* [GPT2_WRITE_STAGE] */
     size_t used;
-    uint64_t sum; /* of all numbers */
+    unsigned bytes; /* that a number takes */
+    uint64_t sum;   /* of all numbers */
 };
 
 struct gpt2_writer {
@@ -613,11 +615,14 @@ struct gpt2_writer {
     struct wm_tmp_factory wm_tmp;
     uint64_t wm_mem_budget;
     struct spool buckets, in_bucket; /* the points' buckets, and their seconds within them */
+    const struct columns *columns;   /* or NULL: the points have no values */
+    struct spool values;
     int has_epoch_slot;
     int64_t grid_anchor;
     int64_t slot_index;
     int64_t t_data_min;
-    int64_t prev_ts, first_ts, last_ts; /* of the points so far: the time of the one before, the earliest, and the latest */
+    uint64_t prev_when, prev_values; /* of the point before */
+    int64_t first_ts, last_ts;       /* the earliest and the latest time so far */
 };
 
 void gpt2_writer_set_epoch_slot(struct gpt2_writer *w, int64_t grid_anchor, int64_t slot_index, int64_t t_data_min)
@@ -643,8 +648,9 @@ enum build_status gpt2_writer_set_time_order(struct gpt2_writer *w)
     return w->has_wm ? count_buckets(w) : BUILD_OK;
 }
 
-static SELDOM enum build_status spool_open(struct spool *s, const struct wm_tmp_factory *tmp)
+static SELDOM enum build_status spool_open(struct spool *s, unsigned bytes, const struct wm_tmp_factory *tmp)
 {
+    s->bytes = bytes;
     s->buf = sys_malloc(GPT2_WRITE_STAGE);
     if (s->buf == NULL)
         return BUILD_NO_MEMORY;
@@ -674,7 +680,17 @@ enum build_status gpt2_writer_set_seconds(struct gpt2_writer *w)
     if (w->wm_params.t_step == 1u)
         return BUILD_OK;
     const enum build_status st = count_buckets(w);
-    return st != BUILD_OK ? st : spool_open(&w->in_bucket, &w->wm_tmp);
+    return st != BUILD_OK ? st : spool_open(&w->in_bucket, 2u, &w->wm_tmp);
+}
+
+enum build_status gpt2_writer_set_values(struct gpt2_writer *w, const struct columns *cs)
+{
+    if (!w->has_wm)
+        return BUILD_OK;
+    if (!columns_sums_fit(cs, w->total_points))
+        return BUILD_SUMS_TOO_LARGE;
+    w->columns = cs;
+    return spool_open(&w->values, (cs->c[0].shift + cs->c[0].bits + 7u) / 8u, &w->wm_tmp);
 }
 
 static int dense_push(struct dense_list *list, uint64_t prefix, uint64_t first, uint64_t count)
@@ -723,7 +739,7 @@ SELDOM enum build_status gpt2_writer_start_timed(FILE *out, uint64_t total_point
         errno = EIO;
         return BUILD_TEMP_ERROR;
     }
-    st = spool_open(&w->buckets, tmp);
+    st = spool_open(&w->buckets, 2u, tmp);
     if (st != BUILD_OK) {
         const int why = errno;
         gpt2_writer_free(w);
@@ -870,17 +886,37 @@ static int spool_flush(struct spool *s)
     return 0;
 }
 
-static int spool_add(struct spool *s, uint32_t number)
+static int spool_add(struct spool *s, uint64_t number)
 {
-    if (s->used + 2u > GPT2_STAGE_SIZE && spool_flush(s) != 0)
+    if (s->used + s->bytes > GPT2_STAGE_SIZE && spool_flush(s) != 0)
         return -1;
     s->sum += number;
-    s->buf[s->used++] = (unsigned char)number;
-    s->buf[s->used++] = (unsigned char)(number >> 8);
+    for (unsigned i = 0u; i < s->bytes; i++, number >>= 8)
+        s->buf[s->used++] = (unsigned char)number;
+    return 0;
+}
+
+/* The next n numbers of the file (at most FOR64_SUPER). */
+static int spool_take(struct spool *s, uint64_t *numbers, size_t n)
+{
+    errno = 0;
+    if (sys_fread(s->buf, s->bytes, n, s->file) != n)
+        return -1;
+    const unsigned char *p = s->buf + n * s->bytes;
+    while (n-- > 0u) {
+        numbers[n] = 0u;
+        for (unsigned i = 0u; i < s->bytes; i++)
+            numbers[n] = numbers[n] << 8 | *--p;
+    }
     return 0;
 }
 
 enum build_status gpt2_writer_push_timed(struct gpt2_writer *w, uint64_t code, int64_t ts)
+{
+    return gpt2_writer_push_values(w, code, ts, 0u);
+}
+
+enum build_status gpt2_writer_push_values(struct gpt2_writer *w, uint64_t code, int64_t ts, uint64_t values)
 {
     if (!w->has_wm)
         return gpt2_writer_push(w, code);
@@ -889,18 +925,20 @@ enum build_status gpt2_writer_push_timed(struct gpt2_writer *w, uint64_t code, i
     const uint64_t bucket = after / step;
     if (bucket > w->wm_params.max_bucket)
         return BUILD_BAD_TIME;
-    if (w->pushed > 0u && code == w->prev_code && ts < w->prev_ts)
+    const uint64_t when = w->columns != NULL && !w->seconds ? bucket : after; /* with values, the order goes by what the file knows of the time */
+    if (w->pushed > 0u && code == w->prev_code && (when < w->prev_when || (when == w->prev_when && values < w->prev_values)))
         return BUILD_WRITE_ERROR;
     enum build_status st = gpt2_writer_push(w, code);
     if (st != BUILD_OK)
         return st;
-    w->prev_ts = ts;
+    w->prev_when = when;
+    w->prev_values = values;
     w->first_ts = w->pushed == 1u || ts < w->first_ts ? ts : w->first_ts;
     w->last_ts = w->pushed == 1u || ts > w->last_ts ? ts : w->last_ts;
     if (w->bucket_points != NULL)
         w->bucket_points[bucket]++;
-    if (spool_add(&w->buckets, (uint32_t)bucket) != 0 ||
-        (w->in_bucket.file != NULL && spool_add(&w->in_bucket, (uint32_t)(after - bucket * step)) != 0))
+    if (spool_add(&w->buckets, bucket) != 0 || (w->in_bucket.file != NULL && spool_add(&w->in_bucket, after - bucket * step) != 0) ||
+        (w->columns != NULL && spool_add(&w->values, values) != 0))
         return BUILD_TEMP_ERROR;
     return BUILD_OK;
 }
@@ -1161,23 +1199,63 @@ static int pad_to_64(struct gpt2_writer *w)
     return 0;
 }
 
-/* What is left of the memory that the build may take, beside the directories. */
-static uint64_t writer_room(const struct gpt2_writer *w)
+/* What is left of the memory that the build may take, beside the directories and so many bytes more. */
+static uint64_t writer_room(const struct gpt2_writer *w, uint64_t more)
 {
-    const uint64_t used = gpt2_writer_meta_bytes_timed(w->total_points, w->pyr_thresh, w->wm_params.wm_bits);
+    const uint64_t used = gpt2_writer_meta_bytes_timed(w->total_points, w->pyr_thresh, w->wm_params.wm_bits) + more;
     return w->wm_mem_budget > used ? w->wm_mem_budget - used : 0u;
 }
 
-/* Goes through all points by place and puts the keys of those in the buckets from..to-1 at keys[at[bucket]++], for points[bucket]
- * of each. A single bucket's keys come in order: whenever `room` of them are together, they are written as blocks. */
-static NOINLINE enum build_status gather_buckets(struct gpt2_writer *w, struct build_sb_memo *memo, uint32_t from, uint32_t to, uint64_t *keys,
-                                                 uint64_t *at, uint64_t *left, uint64_t room, struct block_list *l, unsigned char *buf)
+/* What goes from the order by place into the order by time: the points' keys, as blocks of the list l, or their values, to `lanes`. */
+struct ordering {
+    struct gpt2_writer *w;
+    struct build_sb_memo *memo; /* keys[0..blk_n) are the numbers of the points in the last block that was asked for */
+    struct block_list *l;
+    unsigned char *buf; /* [FOR64_MAX_SUPER_BYTES] */
+    struct lanes *lanes;
+    uint64_t room;              /* so many numbers fit into v */
+    uint64_t *v, *at, *left;    /* [room], [buckets]: where the bucket's next number goes in v, and how many are still to come */
+};
+
+/* The numbers of block b by place. Values are read from the first block to the last. */
+static enum build_status numbers_of(struct ordering *o, uint64_t b)
 {
+    struct build_sb_memo *const memo = o->memo;
+    if (o->lanes == NULL)
+        return build_load_sb(o->w, memo, b) == 0 ? BUILD_OK : BUILD_WRITE_ERROR;
+    if (b == 0u && sys_fseeko(o->w->values.file, 0, SEEK_SET) != 0)
+        return BUILD_TEMP_ERROR;
+    const uint64_t rest = o->w->total_points - b * FOR64_SUPER;
+    memo->blk_id = UINT64_MAX; /* these aren't keys */
+    memo->blk_n = rest < FOR64_SUPER ? (size_t)rest : FOR64_SUPER;
+    return spool_take(&o->w->values, memo->keys, memo->blk_n) == 0 ? BUILD_OK : BUILD_TEMP_ERROR;
+}
+
+/* Writes the numbers v[from..to), which are all of one bucket. */
+static enum build_status put_blocks(struct ordering *o, uint64_t from, uint64_t to)
+{
+    enum build_status st = BUILD_OK;
+    for (; st == BUILD_OK && from < to; from += FOR64_SUPER) {
+        const size_t n = to - from < FOR64_SUPER ? (size_t)(to - from) : FOR64_SUPER;
+        st = o->lanes != NULL ? lanes_block(o->lanes, o->v + from, n) : write_block(o->w, o->l, o->v + from, n, o->buf);
+    }
+    return st;
+}
+
+/* Goes through all points by place and puts the numbers of those in the buckets from..to-1 at v[at[bucket]++], for left[bucket]
+ * of each. A single bucket's numbers come in order: whenever `room` of them are together, they are written as blocks. */
+static NOINLINE enum build_status gather_buckets(struct ordering *o, uint32_t from, uint32_t to)
+{
+    struct gpt2_writer *const w = o->w;
+    const struct build_sb_memo *const memo = o->memo;
+    uint64_t *const keys = o->v, *const at = o->at, *const left = o->left;
+    const uint64_t room = o->room;
     if (sys_fflush(w->buckets.file) != 0 || sys_fseeko(w->buckets.file, 0, SEEK_SET) != 0)
         return BUILD_TEMP_ERROR;
     for (uint64_t b = 0u; b < w->by_place.blocks; b++) {
-        if (build_load_sb(w, memo, b) != 0)
-            return BUILD_WRITE_ERROR;
+        const enum build_status got = numbers_of(o, b);
+        if (got != BUILD_OK)
+            return got;
         errno = 0;
         if (sys_fread(w->buckets.buf, 2u, memo->blk_n, w->buckets.file) != memo->blk_n)
             return BUILD_TEMP_ERROR;
@@ -1192,11 +1270,9 @@ static NOINLINE enum build_status gather_buckets(struct gpt2_writer *w, struct b
             left[k]--;
             keys[at[k]++] = memo->keys[i];
             if (at[k] == room && to - from == 1u) {
-                for (uint64_t j = 0u; j < room; j += FOR64_SUPER) {
-                    const enum build_status st = write_block(w, l, keys + j, FOR64_SUPER, buf);
-                    if (st != BUILD_OK)
-                        return st;
-                }
+                const enum build_status st = put_blocks(o, 0u, room);
+                if (st != BUILD_OK)
+                    return st;
                 at[k] = 0u;
             }
         }
@@ -1204,29 +1280,32 @@ static NOINLINE enum build_status gather_buckets(struct gpt2_writer *w, struct b
     return BUILD_OK;
 }
 
-/* Writes the points once more, in the order of (bucket, key): blocks that never hold points of two buckets, their directory, and
- * for each bucket how many points it and all before it have. Reads the points by place again for as many buckets at a time as
- * fit into the memory; for a 256th of the points at least, or little memory would mean reading them thousands of times. */
-static SELDOM enum build_status write_time_order(struct gpt2_writer *w, struct build_sb_memo *memo, unsigned char *buf, struct gpt2_section *out)
+/* So many blocks the points in the order of their times take. */
+static uint64_t blocks_by_time(const struct gpt2_writer *w)
 {
-    const uint32_t buckets = w->wm_params.max_bucket + 1u;
     uint64_t blocks = 0u;
-    for (uint32_t k = 0u; k < buckets; k++)
+    for (uint32_t k = 0u; k <= w->wm_params.max_bucket; k++)
         blocks += blocks_for(w->bucket_points[k]);
-    const uint64_t have = writer_room(w), lists = blocks * 20u + buckets * 24u;
+    return blocks;
+}
+
+/* Writes one number for each point in the order of (bucket, place), in blocks that never hold points of two buckets. Reads what it needs by place, for as
+ * many buckets at a time as fit into the memory beside `used` bytes; for a 256th of the points at least, or little memory would mean reading them
+ * thousands of times. */
+static SELDOM enum build_status order_by_time(struct ordering *o, uint64_t used)
+{
+    struct gpt2_writer *const w = o->w;
+    const uint32_t buckets = w->wm_params.max_bucket + 1u;
     const uint64_t least = w->by_place.blocks / 256u + 1u;
-    uint64_t room = have > lists ? (have - lists) / (FOR64_SUPER * sizeof(uint64_t)) : 0u; /* blocks, then points */
-    room = (room < least ? least : room > w->by_place.blocks ? w->by_place.blocks : room) * FOR64_SUPER;
+    uint64_t room = writer_room(w, used + buckets * 16u) / (FOR64_SUPER * sizeof(uint64_t)); /* blocks, then points */
+    o->room = room = (room < least ? least : room > w->by_place.blocks ? w->by_place.blocks : room) * FOR64_SUPER;
 
     enum build_status st = BUILD_NO_MEMORY;
-    struct block_list l = {0};
-    uint64_t *at = sys_malloc(buckets * sizeof *at), *left = sys_malloc(buckets * sizeof *left);
-    uint64_t *keys = room <= SIZE_MAX / sizeof *keys ? sys_malloc((size_t)room * sizeof *keys) : NULL;
-    if (at == NULL || left == NULL || keys == NULL)
+    uint64_t *const at = o->at = sys_malloc(buckets * sizeof *at), *const left = o->left = sys_malloc(buckets * sizeof *left);
+    o->v = room <= SIZE_MAX / sizeof *o->v ? sys_malloc((size_t)room * sizeof *o->v) : NULL;
+    if (at == NULL || left == NULL || o->v == NULL)
         goto done;
-    st = pad_to_64(w) != 0 ? BUILD_WRITE_ERROR : BUILD_OK;
-    if (st == BUILD_OK && block_list_make(&l, blocks, w->out_pos) != 0)
-        st = BUILD_NO_MEMORY;
+    st = BUILD_OK;
     memcpy(left, w->bucket_points, buckets * sizeof *left);
     for (uint32_t from = 0u, to; st == BUILD_OK && from < buckets; from = to) {
         uint64_t n = 0u;
@@ -1236,16 +1315,36 @@ static SELDOM enum build_status write_time_order(struct gpt2_writer *w, struct b
             n += w->bucket_points[to++];
         } while (to < buckets && n + w->bucket_points[to] <= room);
         if (n != 0u)
-            st = gather_buckets(w, memo, from, to, keys, at, left, room, &l, buf);
+            st = gather_buckets(o, from, to);
         for (uint32_t k = from; st == BUILD_OK && k < to; k++) {
             if (left[k] != 0u) {
                 errno = EIO;
                 st = BUILD_TEMP_ERROR;
+            } else {
+                st = put_blocks(o, to - from == 1u ? 0u : at[k] - w->bucket_points[k], at[k]);
             }
-            for (uint64_t i = to - from == 1u ? 0u : at[k] - w->bucket_points[k]; st == BUILD_OK && i < at[k]; i += FOR64_SUPER)
-                st = write_block(w, &l, keys + i, at[k] - i < FOR64_SUPER ? (size_t)(at[k] - i) : FOR64_SUPER, buf);
         }
     }
+done:;
+    const int why = errno;
+    free(o->v);
+    free(left);
+    free(at);
+    errno = why;
+    return st;
+}
+
+/* Writes the points once more, in the order of their times: their blocks, the directory of these, and for each bucket how many points it and all before it
+ * have. */
+static SELDOM enum build_status write_time_order(struct gpt2_writer *w, struct build_sb_memo *memo, unsigned char *buf, struct gpt2_section *out)
+{
+    const uint32_t buckets = w->wm_params.max_bucket + 1u;
+    const uint64_t blocks = blocks_by_time(w);
+    struct block_list l = {0};
+    struct ordering o = {.w = w, .memo = memo, .l = &l, .buf = buf};
+    enum build_status st = pad_to_64(w) != 0 ? BUILD_WRITE_ERROR : block_list_make(&l, blocks, w->out_pos) != 0 ? BUILD_NO_MEMORY : BUILD_OK;
+    if (st == BUILD_OK)
+        st = order_by_time(&o, blocks * 20u + buckets * 8u);
     if (st != BUILD_OK)
         goto done;
 
@@ -1265,10 +1364,33 @@ static SELDOM enum build_status write_time_order(struct gpt2_writer *w, struct b
     w->out_pos += s.written;
     *out = (struct gpt2_section){{'T', 'O', 'R', 'D'}, s.crc, l.offs[0], w->out_pos - l.offs[0]};
 done:
-    free(keys);
-    free(left);
-    free(at);
     block_list_free(&l);
+    return st;
+}
+
+/* Writes the points' values: by place, and if the points are there by time, once more in that order. */
+static SELDOM enum build_status write_values(struct gpt2_writer *w, struct build_sb_memo *memo, struct gpt2_section *out)
+{
+    if (spool_flush(&w->values) != 0 || sys_fflush(w->values.file) != 0)
+        return BUILD_TEMP_ERROR;
+    if (pad_to_64(w) != 0)
+        return BUILD_WRITE_ERROR;
+    const uint64_t blocks[2] = {w->by_place.blocks, w->by_time ? blocks_by_time(w) : 0u};
+    struct ordering o = {.w = w, .memo = memo};
+    *out = (struct gpt2_section){{'V', 'A', 'L', 'S'}, 0u, w->out_pos, 0u};
+    enum build_status st = lanes_begin(w->out, w->out_pos, w->columns, blocks, &o.lanes);
+    for (uint64_t b = 0u; st == BUILD_OK && b < blocks[0]; b++) {
+        st = numbers_of(&o, b);
+        if (st == BUILD_OK)
+            st = lanes_block(o.lanes, memo->keys, memo->blk_n);
+    }
+    if (st == BUILD_OK && w->by_time)
+        st = order_by_time(&o, lanes_bytes(w->columns, blocks));
+    if (st == BUILD_OK)
+        st = lanes_end(o.lanes, w->values.sum, &out->size, &out->crc32);
+    lanes_free(o.lanes);
+    w->out_pos += out->size;
+    spool_close(&w->values);
     return st;
 }
 
@@ -1286,7 +1408,7 @@ static SELDOM enum build_status write_seconds(struct gpt2_writer *w, struct gpt2
                                   .sum = w->in_bucket.sum,
                                   .each = w->bucket_points,
                                   .time = &w->wm_params};
-    const enum build_status st = seconds_write(w->out, w->out_pos, &in, writer_room(w), &out->crc32);
+    const enum build_status st = seconds_write(w->out, w->out_pos, &in, writer_room(w, 0u), &out->crc32);
     w->out_pos += out->size;
     spool_close(&w->in_bucket);
     return st;
@@ -1439,7 +1561,7 @@ SELDOM enum build_status gpt2_writer_finish(struct gpt2_writer *w, const struct 
     }
     w->out_pos += pidx_out.written;
 
-    struct gpt2_section sections[2] = {{{0}, 0u, 0u, 0u}, {{0}, 0u, 0u, 0u}};
+    struct gpt2_section sections[3] = {{{0}, 0u, 0u, 0u}, {{0}, 0u, 0u, 0u}, {{0}, 0u, 0u, 0u}};
     size_t section_n = 0u;
     if (w->has_wm && spool_flush(&w->buckets) != 0) {
         status = BUILD_TEMP_ERROR;
@@ -1452,6 +1574,11 @@ SELDOM enum build_status gpt2_writer_finish(struct gpt2_writer *w, const struct 
     }
     if (w->in_bucket.file != NULL) {
         status = write_seconds(w, &sections[section_n++]);
+        if (status != BUILD_OK)
+            goto done;
+    }
+    if (w->columns != NULL) {
+        status = write_values(w, &memo, &sections[section_n++]);
         if (status != BUILD_OK)
             goto done;
     }
@@ -1473,7 +1600,7 @@ SELDOM enum build_status gpt2_writer_finish(struct gpt2_writer *w, const struct 
             goto done;
         }
         wm_off = w->out_pos;
-        status = wm_write_section(w->out, w->buckets.file, w->total_points, &w->wm_params, &w->wm_tmp, writer_room(w),
+        status = wm_write_section(w->out, w->buckets.file, w->total_points, &w->wm_params, &w->wm_tmp, writer_room(w, 0u),
                                   &w->buckets.sum, &wm_bytes, &wm_crc32);
         int wm_errno = errno;
         spool_close(&w->buckets);
@@ -1515,7 +1642,7 @@ SELDOM enum build_status gpt2_writer_finish(struct gpt2_writer *w, const struct 
         .grid_anchor = w->has_epoch_slot ? w->grid_anchor : 0,
         .slot_index = w->has_epoch_slot ? w->slot_index : 0,
         .t_data_min = w->has_epoch_slot ? w->t_data_min : 0,
-        .sections = {sections[0], sections[1]},
+        .sections = {sections[0], sections[1], sections[2]},
     };
     unsigned char hbuf[GPT2_HEADER_SIZE];
     encode_gpt2_header(stats, &meta, hbuf);
@@ -1542,6 +1669,7 @@ SELDOM void gpt2_writer_free(struct gpt2_writer *w)
     free(w->sb_buf);
     spool_close(&w->buckets);
     spool_close(&w->in_bucket);
+    spool_close(&w->values);
     for (unsigned z = 0; z <= GEO_MAX_ZOOM; z++)
         free(w->dense[z].items);
     free(w);
@@ -1582,7 +1710,6 @@ struct gpt2_file {
     uint64_t pidx_count;
     uint64_t pyr_off;
     uint64_t dir_off;
-    uint32_t max_comp;
 
     unsigned char *dir_buf;      /* single contiguous backing allocation when loaded via fast LE path */
     uint64_t *first_keys;        /* [block_count] */
@@ -1590,6 +1717,7 @@ struct gpt2_file {
     uint32_t *block_crcs;        /* [block_count] */
     struct gpt2_pentry *pidx;    /* [pidx_count], sorted ascending by tile_key */
     struct time_order times;
+    struct values values;        /* no columns: the points have none */
     _Atomic uint32_t *sb_verified;        /* 1 bit per superblock: verified keys[0] and cross-block order */
     _Atomic uint32_t *pidx_verified;      /* 1 bit per pidx entry: verified exact tile_points vs superblocks */
     _Atomic uint32_t *pidx_cuts_verified; /* 1 bit per pidx entry: verified exact per-pixel start/end keys */
@@ -1623,7 +1751,8 @@ static int tile_ends_absent(const struct gpt2_file *g, uint64_t low, uint64_t hi
 static int block_absent(const struct gpt2_file *g, uint64_t b);
 static int blocks_absent(const struct gpt2_file *g, uint64_t first, uint64_t last);
 static int blob_absent(const struct gpt2_file *g, const struct gpt2_pentry *pe);
-static int make_up_block(struct gpt2_cursor *c, uint64_t b, size_t bn, const unsigned char **raw_out, size_t *len_out, size_t *bn_out);
+struct block;
+static int make_up_block(struct gpt2_cursor *c, uint64_t b, struct block *k);
 #else
 #define SET_REMOTE(g, ix) ((void)0)
 #define ON_SERVER(g) 0
@@ -1637,7 +1766,7 @@ static int make_up_block(struct gpt2_cursor *c, uint64_t b, size_t bn, const uns
 #define block_absent(g, b) 0
 #define blocks_absent(g, first, last) 0
 #define blob_absent(g, pe) 0
-#define make_up_block(c, b, bn, raw_out, len_out, bn_out) (-1)
+#define make_up_block(c, b, k) (-1)
 #endif
 
 static struct blkcache *gpt2_active_cache(const struct gpt2_file *g)
@@ -1786,7 +1915,7 @@ static int gpt2_verified_test(const struct gpt2_file *g, const _Atomic uint32_t 
     return bitset_test(bits, idx);
 }
 
-static int gpt2_read_source(const struct gpt2_file *g, unsigned char *dst, size_t len, uint64_t off,
+static SMALL int gpt2_read_source(const struct gpt2_file *g, unsigned char *dst, size_t len, uint64_t off,
                             struct gpt2_error *err, uint64_t where, const char *what)
 {
     if (off > g->file_size || len > g->file_size - off) {
@@ -1819,7 +1948,7 @@ static int gpt2_read_source(const struct gpt2_file *g, unsigned char *dst, size_
     return 0;
 }
 
-static const struct gpt2_pentry *find_pidx(const struct gpt2_file *g, uint64_t tile_key, size_t *idx_out)
+static SMALL const struct gpt2_pentry *find_pidx(const struct gpt2_file *g, uint64_t tile_key, size_t *idx_out)
 {
     size_t lo = 0, hi = (size_t)g->pidx_count;
     if (!remote_tile_page(g, tile_key, &lo, &hi)) {
@@ -2367,8 +2496,6 @@ static enum tilefile_status load_and_validate_pidx(struct gpt2_file *g, const st
             st = TILEFILE_CORRUPT;
             goto done;
         }
-        if (e->comp_len > g->max_comp)
-            g->max_comp = e->comp_len;
 
         if (z_end[z] == z_start[z])
             z_start[z] = i;
@@ -2459,7 +2586,6 @@ static enum tilefile_status remote_tables(struct gpt2_file *g)
         if (p == 0u ? remote_page_start(tiles, 0u) != 0u : remote_page_start(tiles, p) <= remote_page_start(tiles, p - 1u))
             return TILEFILE_CORRUPT;
     }
-    g->max_comp = GPT2_MAX_PYR_BLOB;
     return TILEFILE_OK;
 }
 
@@ -2742,6 +2868,51 @@ static SELDOM enum tilefile_status load_time_order(struct gpt2_file *g, const st
     return TILEFILE_OK;
 }
 
+/* The points' values: which columns there are, and where their blocks lie. */
+static SELDOM enum tilefile_status load_values(struct gpt2_file *g, const struct gpt2_section *s)
+{
+    struct values *const vs = &g->values;
+    const size_t first = s->size < 8192u ? (size_t)s->size : 8192u; /* few lists are longer: from a server they come in one go */
+    struct gpt2_error err = {0};
+    if (first < COLUMNS_HEAD)
+        return TILEFILE_CORRUPT;
+    unsigned char *list = sys_malloc(first), *all = NULL;
+    size_t size = 0u;
+    enum tilefile_status st = list != NULL ? TILEFILE_CORRUPT : TILEFILE_NO_MEMORY;
+    if (list == NULL)
+        return st;
+    if (gpt2_read_source(g, list, first, s->off, &err, 0, "the values' columns can't be read") != 0)
+        st = open_read_status(&err);
+    else if ((size = columns_size(list)) == 0u || size > s->size)
+        remote_wrong(g->fd, s->off, first);
+    else if ((all = sys_realloc(list, size)) == NULL)
+        st = TILEFILE_NO_MEMORY;
+    list = all != NULL ? all : list;
+    if (all == NULL)
+        ; /* that's it */
+    else if (size > first && gpt2_read_source(g, list + first, size - first, s->off + first, &err, 0, "the values' columns can't be read") != 0)
+        st = open_read_status(&err);
+    else if (wm_seconds_crc(crc32_chunked(0u, list + 4, size - 4u), s->crc32, 0u) != load_le32(list))
+        remote_wrong(g->fd, s->off, size);
+    else
+        st = columns_decode(list, size, 1, &vs->columns) == -2 ? TILEFILE_NO_MEMORY : vs->columns.n != 0u ? TILEFILE_OK : TILEFILE_CORRUPT;
+    if (st != TILEFILE_OK) {
+        free(list);
+        return st;
+    }
+    vs->columns.bytes = list;
+    vs->crc = s->crc32;
+    vs->blocks[0] = g->block_count;
+    vs->blocks[1] = g->times.buckets != 0u ? g->times.blocks_at[g->times.buckets] : 0u;
+    vs->pages = s->off + size;
+    vs->end = s->off + s->size;
+    const uint64_t pages = values_pages(vs->blocks[0], vs->columns.n) + values_pages(vs->blocks[1], vs->columns.n);
+    if (pages > (s->size - size) / VALUES_PAGE)
+        return TILEFILE_CORRUPT;
+    vs->data = vs->pages + pages * VALUES_PAGE;
+    return columns_sums_fit(&vs->columns, g->header.count) ? TILEFILE_OK : TILEFILE_CORRUPT;
+}
+
 static SELDOM enum tilefile_status gpt2_open_common(int fd, const unsigned char *buf, uint64_t file_size,
                                              struct gpt2_file **out, struct build_header *header_out)
 {
@@ -2813,7 +2984,6 @@ static SELDOM enum tilefile_status gpt2_open_common(int fd, const unsigned char 
     g->pidx_count = meta.pidx_count;
     g->pyr_off = meta.pyr_off;
     g->dir_off = meta.dir_off;
-    g->max_comp = 0;
     atomic_store_explicit(&g->dataset_id, blkcache_next_dataset_id(), memory_order_relaxed);
     memcpy(g->open_hdr, hbuf, GPT2_HEADER_SIZE);
     SET_REMOTE(g, remote);
@@ -2900,6 +3070,9 @@ static SELDOM enum tilefile_status gpt2_open_common(int fd, const unsigned char 
     const struct gpt2_section *times = find_section(&meta, GPT2_TIME_ORDER);
     if (st == TILEFILE_OK && times != NULL && !ON_SERVER(g)) /* of a file on a server, the blocks by place answer everything */
         st = load_time_order(g, times);
+    const struct gpt2_section *values = find_section(&meta, GPT2_VALUES);
+    if (st == TILEFILE_OK && values != NULL)
+        st = load_values(g, values);
 
     if (st == TILEFILE_OK && g->block_count > 0u) {
         size_t words = (size_t)((g->block_count + 31u) / 32u);
@@ -2944,6 +3117,7 @@ void gpt2_drop_time_order(struct gpt2_file *g)
     free(g->times.blocks_at);
     free(g->times.first_keys);
     g->times = (struct time_order){0};
+    g->values.blocks[1] = 0u;
 }
 
 void gpt2_use_seconds(struct gpt2_file *g, int use)
@@ -2973,6 +3147,7 @@ SELDOM void gpt2_close(struct gpt2_file *g)
     }
     free(g->pidx);
     gpt2_drop_time_order(g);
+    columns_free(&g->values.columns);
     free(g->sb_verified);
     free(g->pidx_verified);
     free(g->pidx_cuts_verified);
@@ -3047,12 +3222,6 @@ void gpt2_purge_cache(const struct gpt2_file *g)
         blkcache_purge(g->cache, atomic_load_explicit(&g->dataset_id, memory_order_acquire));
 }
 
-void gpt2_purge_cache_id(const struct gpt2_file *g, uint64_t dataset_id)
-{
-    if (g != NULL && g->cache != NULL && dataset_id != 0u)
-        blkcache_purge(g->cache, dataset_id);
-}
-
 int gpt2_verify_open_header(const struct gpt2_file *g)
 {
     if (g == NULL)
@@ -3114,38 +3283,31 @@ SELDOM int gpt2_epoch_slot_info(const struct gpt2_file *g, struct gpt2_epoch_slo
 }
 
 /* ============================================================================
- * Per-Query Heap Cursor & Pure-pread() Query Engine
+ * Reading: a cursor for each question, and pieces of the file that have been checked
  * ============================================================================ */
 
-struct time_tile_scratch;
-static void time_sc_free_sparse(struct time_tile_scratch *sc);
+struct pixels;
+static void drop_few(struct pixels *px);
+static void drop_pixels(struct pixels *px);
 
-struct sb_slot {
-    uint64_t blk_id;
-    uint64_t stamp;
-    uint32_t n;
-    uint32_t raw_len;
-    unsigned char *raw; /* validated canonical compressed FOR-64 superblock */
+/* A block of points. */
+struct block {
+    struct blkcache_entry *entry; /* where its bytes are; NULL: no block */
+    const unsigned char *raw;     /* the packed keys, */
+    size_t len;                   /* so many bytes, */
+    size_t n;                     /* and so many keys */
+    uint64_t b;                   /* its number, as in place_of() */
 };
 
-#define GPT2_CURSOR_PINS 2u
-#define GPT2_PIN_MIN_CACHE (2u * 1024u * 1024u)
+#define GPT2_HELD 4u
 
 struct gpt2_cursor {
     const struct gpt2_file *g;
     uint64_t dataset_id;
-    struct sb_slot slot[GPT2_CACHE_SLOTS];
-    /* Per-request pinned superblock handles (up to 2, only when cache >= 2 MiB); ALWAYS released
-     * in gpt2_cursor_release / gpt2_cursor_free so zero cache pins ever outlive a query. */
-    struct blkcache_entry *pin_ent[GPT2_CURSOR_PINS];
-    uint64_t pin_blk[GPT2_CURSOR_PINS];
-    uint64_t pin_stamp[GPT2_CURSOR_PINS];
-    unsigned char *raw_pool;           /* lazily allocated when g->cache == NULL */
-    uint64_t *tmp_keys;                /* lazily allocated FOR64_SUPER keys for sparse tile decode */
-    struct time_tile_scratch *time_sc; /* lazily allocated whole-tile scratch for timed tile render */
-    unsigned char *io;                 /* max(GPT2_IO_MIN_CAP, g->max_comp) bytes on heap */
-    size_t io_cap;
+    struct block held[GPT2_HELD]; /* the blocks that it was asked for last, */
+    uint64_t asked[GPT2_HELD];    /* and when: `clock` counts */
     uint64_t clock;
+    struct pixels *pixels; /* of the tile in question; kept for the next one */
     struct gpt2_error err; /* first error sticks */
     int tls_pooled;
     int in_use;
@@ -3156,15 +3318,12 @@ struct gpt2_cursor {
     uint64_t expected_from, expected_to;
 };
 
-static void gpt2_cursor_unpin_all(struct gpt2_cursor *c)
+static void drop_blocks(struct gpt2_cursor *c)
 {
-    for (unsigned i = 0; i < GPT2_CURSOR_PINS; i++) {
-        if (c->pin_ent[i] != NULL) {
-            blkcache_release(c->pin_ent[i]);
-            c->pin_ent[i] = NULL;
-            c->pin_blk[i] = UINT64_MAX;
-            c->pin_stamp[i] = 0u;
-        }
+    for (unsigned i = 0u; i < GPT2_HELD; i++) {
+        blkcache_release(c->held[i].entry);
+        c->held[i].entry = NULL;
+        c->asked[i] = 0u;
     }
 }
 
@@ -3183,36 +3342,20 @@ struct gpt2_cursor *gpt2_cursor_new(const struct gpt2_file *g)
         return NULL;
     }
     c->g = g;
-    c->dataset_id = atomic_load_explicit(&g->dataset_id, memory_order_acquire);
-    c->io_cap = 0u;
-    c->io = NULL;
-    for (unsigned i = 0; i < GPT2_CACHE_SLOTS; i++) {
-        c->slot[i].blk_id = UINT64_MAX;
-        c->slot[i].stamp = 0;
-        c->slot[i].n = 0;
-        c->slot[i].raw_len = 0;
-        c->slot[i].raw = NULL;
-    }
-    for (unsigned i = 0; i < GPT2_CURSOR_PINS; i++)
-        c->pin_blk[i] = UINT64_MAX;
+    c->dataset_id = gpt2_dataset_id(g);
     return c;
 }
 
-static void time_sc_free(struct time_tile_scratch *sc);
-
-void gpt2_cursor_free(struct gpt2_cursor *c)
+SMALL void gpt2_cursor_free(struct gpt2_cursor *c)
 {
     if (c == NULL)
         return;
-    gpt2_cursor_unpin_all(c);
-    free(c->raw_pool);
-    free(c->tmp_keys);
-    time_sc_free(c->time_sc);
-    free(c->io);
+    drop_blocks(c);
+    drop_pixels(c->pixels);
     free(c);
 }
 
-struct gpt2_cursor *gpt2_cursor_acquire(const struct gpt2_file *g)
+SMALL struct gpt2_cursor *gpt2_cursor_acquire(const struct gpt2_file *g)
 {
     if (g == NULL)
         return NULL;
@@ -3228,35 +3371,26 @@ struct gpt2_cursor *gpt2_cursor_acquire(const struct gpt2_file *g)
     if (c->in_use)
         return gpt2_cursor_new(g);
     c->g = g;
-    c->dataset_id = atomic_load_explicit(&g->dataset_id, memory_order_acquire);
+    c->dataset_id = gpt2_dataset_id(g);
     memset(&c->err, 0, sizeof c->err);
-    c->clock = 0;
-    for (unsigned i = 0; i < GPT2_CACHE_SLOTS; i++) {
-        c->slot[i].blk_id = UINT64_MAX;
-        c->slot[i].stamp = 0;
-        c->slot[i].n = 0;
-        c->slot[i].raw_len = 0;
-    }
-    c->budget = NULL;
     c->expects = EXPECTS_NOTHING;
     c->in_use = 1;
     return c;
 }
 
-void gpt2_cursor_release(struct gpt2_cursor *c)
+SMALL void gpt2_cursor_release(struct gpt2_cursor *c)
 {
     if (c == NULL)
         return;
-    c->budget = NULL;
-    gpt2_cursor_unpin_all(c);
-    if (c->tls_pooled) {
-        time_sc_free_sparse(c->time_sc);
-        c->g = NULL;
-        c->dataset_id = 0u;
-        c->in_use = 0;
+    if (!c->tls_pooled) {
+        gpt2_cursor_free(c);
         return;
     }
-    gpt2_cursor_free(c);
+    drop_blocks(c);
+    drop_few(c->pixels);
+    c->budget = NULL;
+    c->g = NULL;
+    c->in_use = 0;
 }
 
 void gpt2_cursor_set_budget(struct gpt2_cursor *c, struct wm_work_budget *budget)
@@ -3265,73 +3399,99 @@ void gpt2_cursor_set_budget(struct gpt2_cursor *c, struct wm_work_budget *budget
         c->budget = budget;
 }
 
+const struct gpt2_file *gpt2_cursor_file(const struct gpt2_cursor *c)
+{
+    return c->g;
+}
+
 const struct gpt2_error *gpt2_cursor_error(const struct gpt2_cursor *c)
 {
     return c != NULL ? &c->err : NULL;
 }
 
-static void cursor_set_err(struct gpt2_cursor *c, enum gpt2_err_code code, int sys_errno, const char *what,
-                           uint64_t where)
+int gpt2_cursor_fail(struct gpt2_cursor *c, enum gpt2_err_code code, int sys_errno, const char *what, uint64_t where)
 {
     if (c->err.code == GPT2_OK) {
         c->err = (struct gpt2_error){code, sys_errno, what, where};
         if (code != GPT2_E_LIMIT)
             tilefile_record_error("gpt2", what, where, 1, sys_errno);
     }
+    return -1;
 }
 
-static int gpt2_charge_payload(struct gpt2_cursor *c, uint64_t bytes, uint64_t where)
+static int corrupt(struct gpt2_cursor *c, const char *what, uint64_t where)
 {
-    if (c->budget == NULL)
-        return 0;
-    if (bytes > c->budget->payload_bytes_left) {
-        cursor_set_err(c, GPT2_E_LIMIT, 0, "superblock payload read budget exceeded", where);
-        return -1;
-    }
-    c->budget->payload_bytes_left -= bytes;
-    return 0;
+    return gpt2_cursor_fail(c, GPT2_E_CORRUPT, 0, what, where);
 }
 
-static int cursor_ensure_raw_pool(struct gpt2_cursor *c)
+/* ---- Pieces */
+
+#define ZEROS 8u /* behind the bytes of a piece */
+
+static struct blkcache_key piece_key(uint64_t dataset_id, unsigned section, uint64_t id)
 {
-    if (c->raw_pool != NULL)
-        return 0;
-    c->raw_pool = sys_malloc((size_t)GPT2_CACHE_SLOTS * FOR64_MAX_SUPER_BYTES);
-    if (c->raw_pool == NULL) {
-        cursor_set_err(c, GPT2_E_NOMEM, ENOMEM, "out of memory allocating superblock slot buffer", 0);
-        return -1;
-    }
-    for (unsigned i = 0; i < GPT2_CACHE_SLOTS; i++)
-        c->slot[i].raw = c->raw_pool + (size_t)i * FOR64_MAX_SUPER_BYTES;
-    return 0;
+    return (struct blkcache_key){.dataset_id = dataset_id, .chunk_id = id, .section = (uint16_t)section, .level = 0u};
 }
 
-static int cursor_ensure_io(struct gpt2_cursor *c)
+#ifdef GPSTILES_WASM
+int gpt2_absent(const struct gpt2_cursor *c, const struct gpt2_piece *p)
 {
-    size_t want = c->g->max_comp > GPT2_IO_MIN_CAP ? (size_t)c->g->max_comp : GPT2_IO_MIN_CAP;
-    if (c->io != NULL && c->io_cap >= want)
-        return 0;
-    unsigned char *nio = sys_realloc(c->io, want);
-    if (nio == NULL) {
-        cursor_set_err(c, GPT2_E_NOMEM, ENOMEM, "out of memory allocating cursor I/O buffer", 0);
-        return -1;
+    return ON_SERVER(c->g) && !remote_have(c->g->remote, c->g->fd, p->off, p->size, 1);
+}
+#endif
+
+SMALL struct blkcache_entry *gpt2_fetch(struct gpt2_cursor *c, const struct gpt2_piece *p, int *fresh)
+{
+    struct blkcache_entry *e = blkcache_get(gpt2_active_cache(c->g), piece_key(c->dataset_id, p->section, p->id));
+    *fresh = e == NULL;
+    if (e != NULL) {
+        tilefile_explain_inc_cache_hits(1u);
+        if (blkcache_payload_bytes(e) == p->size + ZEROS)
+            return e;
+        (void)gpt2_wrong(c, p, e, 0, "a piece in the cache has another length");
+        return NULL;
     }
-    c->io = nio;
-    c->io_cap = want;
-    return 0;
+    if (c->budget != NULL) {
+        if (p->size > c->budget->payload_bytes_left) {
+            (void)gpt2_cursor_fail(c, GPT2_E_LIMIT, 0, "more to read than one question may", p->id);
+            return NULL;
+        }
+        c->budget->payload_bytes_left -= p->size;
+    }
+    e = blkcache_alloc(p->size + ZEROS);
+    if (e == NULL) {
+        (void)gpt2_cursor_fail(c, GPT2_E_NOMEM, ENOMEM, "out of memory for a piece of the file", p->id);
+        return NULL;
+    }
+    unsigned char *const bytes = blkcache_data_mut(e);
+    memset(bytes + p->size, 0, ZEROS);
+    if (gpt2_read_source(c->g, bytes, p->size, p->off, &c->err, p->id, "a piece of the file can't be read") != 0) {
+        blkcache_release(e);
+        return NULL;
+    }
+    tilefile_explain_inc_chunk_reads(1u);
+    tilefile_explain_inc_bytes_crc(p->size);
+    return e;
 }
 
-static int cursor_ensure_tmp_keys(struct gpt2_cursor *c)
+SMALL struct blkcache_entry *gpt2_keep(struct gpt2_cursor *c, const struct gpt2_piece *p, struct blkcache_entry *e)
 {
-    if (c->tmp_keys != NULL)
-        return 0;
-    c->tmp_keys = sys_malloc(FOR64_SUPER * sizeof *c->tmp_keys);
-    if (c->tmp_keys == NULL) {
-        cursor_set_err(c, GPT2_E_NOMEM, ENOMEM, "out of memory allocating superblock decode buffer", 0);
-        return -1;
-    }
-    return 0;
+    int admitted = 0;
+    e = blkcache_put(gpt2_active_cache(c->g), piece_key(c->dataset_id, p->section, p->id), e, 1, &admitted);
+    if (admitted)
+        gpt2_fadvise_dontneed(c->g, p->off, p->size);
+    return e;
 }
+
+SMALL int gpt2_wrong(struct gpt2_cursor *c, const struct gpt2_piece *p, struct blkcache_entry *e, int damaged, const char *what)
+{
+    if (damaged)
+        remote_wrong(c->g->fd, p->off, p->size);
+    blkcache_release(e);
+    return corrupt(c, what, p->id);
+}
+
+/* ---- Blocks of points */
 
 static size_t sb_point_count(const struct gpt2_file *g, uint64_t b)
 {
@@ -3347,7 +3507,7 @@ struct block_place {
     size_t n;
 };
 
-static struct block_place place_of(const struct gpt2_file *g, uint64_t b)
+static SMALL struct block_place place_of(const struct gpt2_file *g, uint64_t b)
 {
     if (b < g->block_count)
         return (struct block_place){g->block_offs[b], g->block_offs[b + 1u] - g->block_offs[b], g->first_keys[b],
@@ -3368,448 +3528,202 @@ static struct block_place place_of(const struct gpt2_file *g, uint64_t b)
                                 t->crcs[i], more ? FOR64_SUPER : (size_t)(points - (i - t->blocks_at[lo]) * FOR64_SUPER)};
 }
 
-static unsigned pick_lru_slot(const struct gpt2_cursor *c)
-{
-    unsigned victim = 0;
-    for (unsigned i = 0; i < GPT2_CACHE_SLOTS; i++) {
-        if (c->slot[i].blk_id == UINT64_MAX)
-            return i;
-        if (c->slot[i].stamp < c->slot[victim].stamp)
-            victim = i;
-    }
-    return victim;
-}
-
-static struct blkcache_key sb_cache_key_id(uint64_t dataset_id, uint64_t b)
-{
-    return (struct blkcache_key){
-        .dataset_id = dataset_id,
-        .chunk_id = b,
-        .section = BLKCACHE_GPT2_SB,
-        .level = 0u,
-    };
-}
-
-static struct blkcache_key sb_cache_key(const struct gpt2_file *g, uint64_t b)
-{
-    return sb_cache_key_id(atomic_load_explicit(&g->dataset_id, memory_order_acquire), b);
-}
-
-static struct blkcache_key pyr_cache_key(const struct gpt2_file *g, size_t pe_idx)
-{
-    return (struct blkcache_key){
-        .dataset_id = atomic_load_explicit(&g->dataset_id, memory_order_acquire),
-        .chunk_id = (uint64_t)pe_idx,
-        .section = BLKCACHE_GPT2_PYR,
-        .level = 0u,
-    };
-}
-
 #ifdef GPSTILES_WASM
-/* Stands in for superblock b, which isn't here: as many keys, spread evenly from its first one to the next block's. It stays in
- * its slot until the cursor is given back, so in one run a block is always the same one. */
-static int make_up_block(struct gpt2_cursor *c, uint64_t b, size_t bn, const unsigned char **raw_out, size_t *len_out, size_t *bn_out)
+/* Stands in for block b, which isn't here: as many keys, spread evenly from its first one to the next block's. In one run it is always the same. */
+static int make_up_block(struct gpt2_cursor *c, uint64_t b, struct block *k)
 {
-    const struct gpt2_file *g = c->g;
-    if (remote_enough) {
-        cursor_set_err(c, GPT2_E_IO, EAGAIN, "superblock isn't here yet", b);
-        return -1;
+    const struct gpt2_file *const g = c->g;
+    if (remote_enough)
+        return gpt2_cursor_fail(c, GPT2_E_IO, EAGAIN, "superblock isn't here yet", b);
+    const uint64_t from = g->first_keys[b], next = b + 1u < g->block_count ? g->first_keys[b + 1u] : largest_code(g);
+    const size_t n = sb_point_count(g, b);
+    uint64_t *const keys = sys_malloc(FOR64_SUPER * sizeof *keys);
+    struct blkcache_entry *const e = blkcache_alloc(FOR64_MAX_SUPER_BYTES);
+    size_t len = 0u;
+    for (size_t i = 0u; keys != NULL && i < n; i++)
+        keys[i] = from + (next > from ? (next - from) / n * i : 0u);
+    const int made = keys != NULL && e != NULL && for64_encode_super(keys, n, blkcache_data_mut(e), FOR64_MAX_SUPER_BYTES, &len) == 0;
+    free(keys);
+    if (!made) {
+        blkcache_release(e);
+        return gpt2_cursor_fail(c, GPT2_E_NOMEM, ENOMEM, "superblock can't be made up", b);
     }
-    struct sb_slot *s = NULL;
-    for (unsigned i = 0; i < GPT2_CACHE_SLOTS; i++) {
-        if (c->slot[i].blk_id == b)
-            s = &c->slot[i];
-    }
-    if (s == NULL) {
-        if (cursor_ensure_raw_pool(c) != 0 || cursor_ensure_tmp_keys(c) != 0)
-            return -1;
-        const uint64_t from = g->first_keys[b], next = b + 1u < g->block_count ? g->first_keys[b + 1u] : largest_code(g);
-        for (size_t i = 0u; i < bn; i++)
-            c->tmp_keys[i] = from + (next > from ? (next - from) / bn * i : 0u);
-        s = &c->slot[pick_lru_slot(c)];
-        s->blk_id = UINT64_MAX;
-        size_t len = 0u;
-        if (for64_encode_super(c->tmp_keys, bn, s->raw, FOR64_MAX_SUPER_BYTES, &len) != 0) {
-            cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock can't be made up", b);
-            return -1;
-        }
-        s->blk_id = b;
-        s->n = (uint32_t)bn;
-        s->raw_len = (uint32_t)len;
-    }
-    s->stamp = ++c->clock;
-    if (raw_out != NULL)
-        *raw_out = s->raw;
-    if (len_out != NULL)
-        *len_out = s->raw_len;
-    if (bn_out != NULL)
-        *bn_out = bn;
+    *k = (struct block){.entry = e, .raw = blkcache_data(e), .len = len, .n = n, .b = b};
     return 0;
 }
 #endif
 
-/* Fetches verified canonical compressed FOR-64 bytes for superblock `b`.
- * Lifetime contract:
- * - When `allow_cursor_pin != 0` and `g->cache != NULL` (>= 2 MiB), `*raw_out` may be borrowed
- *   from `c->pin_ent[]` (`*pin_out == NULL`); it stays valid ONLY until the next
- *   `sb_fetch_verified()` or `gpt2_cursor_release()` on `c`.
- * - When `allow_cursor_pin == 0` and `g->cache != NULL`, `*pin_out` ALWAYS returns an independent
- *   refcounted cache handle safe across arbitrary re-entrant callbacks until `blkcache_release()`.
- * - When `g->cache == NULL`, `*raw_out` points into `c->slot[]` and is invalidated if another
- *   `sb_fetch_verified()` on `c` displaces that slot. */
 static void tell_expected(struct gpt2_cursor *c);
 
-static int sb_fetch_verified(struct gpt2_cursor *c, uint64_t b, int allow_cursor_pin,
-                             const unsigned char **raw_out, size_t *len_out, size_t *bn_out,
-                             struct blkcache_entry **pin_out)
+static SMALL int load_block(struct gpt2_cursor *c, uint64_t b, struct block *k)
 {
-    *pin_out = NULL;
-    const struct gpt2_file *g = c->g;
-    if (b >= g->block_count + (g->times.buckets != 0u ? g->times.blocks_at[g->times.buckets] : 0u)) {
-        cursor_set_err(c, GPT2_E_ARG, 0, "superblock index out of range", b);
-        return -1;
-    }
+    const struct gpt2_file *const g = c->g;
     if (block_absent(g, b))
-        return make_up_block(c, b, sb_point_count(g, b), raw_out, len_out, bn_out);
-    const struct block_place place = place_of(g, b);
-    const uint64_t off = place.off, clen = place.len;
-    const size_t bn = place.n;
-
-    struct blkcache *cache = gpt2_active_cache(g);
-    if (cache != NULL) {
-        int use_pins = allow_cursor_pin && blkcache_capacity_bytes(cache) >= GPT2_PIN_MIN_CACHE;
-        if (use_pins) {
-            for (unsigned i = 0; i < GPT2_CURSOR_PINS; i++) {
-                if (c->pin_ent[i] != NULL && c->pin_blk[i] == b) {
-                    if (blkcache_payload_bytes(c->pin_ent[i]) != (size_t)clen) {
-                        cursor_set_err(c, GPT2_E_CORRUPT, 0, "cached superblock length mismatch", b);
-                        return -1;
-                    }
-                    c->pin_stamp[i] = ++c->clock;
-                    tilefile_explain_inc_cache_hits(1u);
-                    if (raw_out != NULL)
-                        *raw_out = (const unsigned char *)blkcache_data(c->pin_ent[i]);
-                    if (len_out != NULL)
-                        *len_out = blkcache_payload_bytes(c->pin_ent[i]);
-                    if (bn_out != NULL)
-                        *bn_out = bn;
-                    *pin_out = NULL; /* borrowed from cursor's request pin slot */
-                    return 0;
-                }
-            }
-        }
-        struct blkcache_key key = sb_cache_key(g, b);
-        struct blkcache_entry *ent = blkcache_get(cache, key);
-        if (ent != NULL) {
-            if (blkcache_payload_bytes(ent) != (size_t)clen) {
-                blkcache_release(ent);
-                cursor_set_err(c, GPT2_E_CORRUPT, 0, "cached superblock length mismatch", b);
-                return -1;
-            }
-            tilefile_explain_inc_cache_hits(1u);
-            if (raw_out != NULL)
-                *raw_out = (const unsigned char *)blkcache_data(ent);
-            if (len_out != NULL)
-                *len_out = blkcache_payload_bytes(ent);
-            if (bn_out != NULL)
-                *bn_out = bn;
-            if (use_pins) {
-                unsigned victim = (c->pin_ent[0] == NULL || c->pin_stamp[0] <= c->pin_stamp[1]) ? 0u : 1u;
-                blkcache_release(c->pin_ent[victim]);
-                c->pin_ent[victim] = ent;
-                c->pin_blk[victim] = b;
-                c->pin_stamp[victim] = ++c->clock;
-                *pin_out = NULL;
-            } else {
-                *pin_out = ent;
-            }
-            return 0;
-        }
-        if (clen == 0u || clen > FOR64_MAX_SUPER_BYTES) {
-            cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock length out of bounds", b);
-            return -1;
-        }
-        if (gpt2_charge_payload(c, clen, b) != 0)
-            return -1;
-        ent = blkcache_alloc((size_t)clen);
-        if (ent == NULL) {
-            cursor_set_err(c, GPT2_E_NOMEM, ENOMEM, "out of memory allocating superblock cache entry", b);
-            return -1;
-        }
-        unsigned char *dst = (unsigned char *)blkcache_data_mut(ent);
-        if (gpt2_read_source(g, dst, (size_t)clen, off, &c->err, b, "superblock read failed") != 0) {
-            blkcache_release(ent);
-            return -1;
-        }
-        tilefile_explain_inc_chunk_reads(1u);
-        tilefile_explain_inc_bytes_crc(clen);
-        if (crc32_chunked(0, dst, (size_t)clen) != place.crc) {
-            remote_wrong(g->fd, off, clen);
-            blkcache_release(ent);
-            cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock CRC-32 mismatch", b);
-            return -1;
-        }
-        uint64_t first_k = 0, last_k = 0;
-        if (for64_validate_super(dst, (size_t)clen, bn, &first_k, &last_k) != 0) {
-            blkcache_release(ent);
-            cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock FOR-64 decode failed", b);
-            return -1;
-        }
-        if (first_k != place.first || last_k > place.last) {
-            blkcache_release(ent);
-            cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock directory boundary mismatch", b);
-            return -1;
-        }
+        return make_up_block(c, b, k);
+    const struct block_place at = place_of(g, b);
+    const struct gpt2_piece p = {BLKCACHE_GPT2_SB, b, at.off, (size_t)at.len};
+    int fresh = 0;
+    struct blkcache_entry *e = gpt2_fetch(c, &p, &fresh);
+    if (e == NULL)
+        return -1;
+    if (fresh) {
+        uint64_t first = 0u, last = 0u;
+        if (crc32_chunked(0u, blkcache_data(e), p.size) != at.crc)
+            return gpt2_wrong(c, &p, e, 1, "superblock CRC-32 mismatch");
+        if (for64_validate_super(blkcache_data(e), p.size, at.n, &first, &last) != 0)
+            return gpt2_wrong(c, &p, e, 0, "superblock FOR-64 decode failed");
+        if (first != at.first || last > at.last)
+            return gpt2_wrong(c, &p, e, 0, "superblock directory boundary mismatch");
         if (b < g->block_count)
             bitset_set(g->sb_verified, b);
-        int admitted = 0;
-        ent = blkcache_put(cache, key, ent, 1, &admitted);
-        if (admitted)
-            gpt2_fadvise_dontneed(g, off, (size_t)clen);
+        e = gpt2_keep(c, &p, e);
         tell_expected(c);
-        if (raw_out != NULL)
-            *raw_out = (const unsigned char *)blkcache_data(ent);
-        if (len_out != NULL)
-            *len_out = blkcache_payload_bytes(ent);
-        if (bn_out != NULL)
-            *bn_out = bn;
-        if (use_pins) {
-            unsigned victim = (c->pin_ent[0] == NULL || c->pin_stamp[0] <= c->pin_stamp[1]) ? 0u : 1u;
-            blkcache_release(c->pin_ent[victim]);
-            c->pin_ent[victim] = ent;
-            c->pin_blk[victim] = b;
-            c->pin_stamp[victim] = ++c->clock;
-            *pin_out = NULL;
-        } else {
-            *pin_out = ent;
-        }
-        return 0;
     }
-
-    for (unsigned i = 0; i < GPT2_CACHE_SLOTS; i++) {
-        if (c->slot[i].blk_id == b) {
-            c->slot[i].stamp = ++c->clock;
-            if (raw_out != NULL)
-                *raw_out = c->slot[i].raw;
-            if (len_out != NULL)
-                *len_out = c->slot[i].raw_len;
-            if (bn_out != NULL)
-                *bn_out = c->slot[i].n;
-            return 0;
-        }
-    }
-    if (clen == 0u || clen > FOR64_MAX_SUPER_BYTES) {
-        cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock length out of bounds", b);
-        return -1;
-    }
-    if (gpt2_charge_payload(c, clen, b) != 0)
-        return -1;
-    if (cursor_ensure_raw_pool(c) != 0)
-        return -1;
-    unsigned victim = pick_lru_slot(c);
-    struct sb_slot *s = &c->slot[victim];
-    ++c->clock; /* bump before clobbering slot so re-entrant gpt2_scan detects even a failed fetch */
-    s->blk_id = UINT64_MAX;
-    if (gpt2_read_source(g, s->raw, (size_t)clen, off, &c->err, b, "superblock read failed") != 0)
-        return -1;
-    tilefile_explain_inc_chunk_reads(1u);
-    tilefile_explain_inc_bytes_crc(clen);
-    if (crc32_chunked(0, s->raw, (size_t)clen) != place.crc) {
-        remote_wrong(g->fd, off, clen);
-        cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock CRC-32 mismatch", b);
-        return -1;
-    }
-    uint64_t first_k = 0, last_k = 0;
-    if (for64_validate_super(s->raw, (size_t)clen, bn, &first_k, &last_k) != 0) {
-        cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock FOR-64 decode failed", b);
-        return -1;
-    }
-    if (first_k != place.first || last_k > place.last) {
-        cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock directory boundary mismatch", b);
-        return -1;
-    }
-    if (b < g->block_count)
-        bitset_set(g->sb_verified, b);
-    s->blk_id = b;
-    s->n = (uint32_t)bn;
-    s->raw_len = (uint32_t)clen;
-    s->stamp = ++c->clock;
-    tell_expected(c);
-    if (raw_out != NULL)
-        *raw_out = s->raw;
-    if (len_out != NULL)
-        *len_out = (size_t)clen;
-    if (bn_out != NULL)
-        *bn_out = bn;
+    *k = (struct block){.entry = e, .raw = blkcache_data(e), .len = p.size, .n = at.n, .b = b};
     return 0;
 }
 
-int gpt2_read_code(struct gpt2_cursor *c, uint64_t i, uint64_t *code_out)
+/* Block b. Its bytes stay until the cursor has been asked for GPT2_HELD - 1 others, or for longer with blkcache_retain(). */
+static SMALL int get_block(struct gpt2_cursor *c, uint64_t b, struct block *k)
 {
-    if (c == NULL || code_out == NULL || i >= c->g->header.count) {
-        if (c != NULL)
-            cursor_set_err(c, GPT2_E_ARG, 0, "point index out of range", i);
-        return -1;
+    unsigned at = 0u;
+    for (unsigned i = 0u; i < GPT2_HELD; i++) {
+        if (c->held[i].entry != NULL && c->held[i].b == b) {
+            at = i;
+            break;
+        }
+        if (c->asked[i] < c->asked[at])
+            at = i;
     }
-    uint64_t b = i / FOR64_SUPER;
-    const unsigned char *raw = NULL;
-    size_t clen = 0, bn = 0;
-    struct blkcache_entry *pin = NULL;
-    if (sb_fetch_verified(c, b, 1, &raw, &clen, &bn, &pin) != 0)
-        return -1;
-    size_t off = (size_t)(i - b * FOR64_SUPER);
-    if (off >= bn) {
-        blkcache_release(pin);
-        return -1;
+    struct block *const h = &c->held[at];
+    if (h->entry == NULL || h->b != b) {
+        blkcache_release(h->entry);
+        h->entry = NULL;
+        if (load_block(c, b, h) != 0)
+            return -1;
     }
-    uint64_t sb_keys[FOR64_BLOCK];
-    size_t m = 0;
-    int rc = for64_decode_subblock(raw, clen, bn, off / FOR64_BLOCK, sb_keys, &m);
-    blkcache_release(pin);
-    if (rc != 0 || (off % FOR64_BLOCK) >= m) {
-        cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock FOR-64 sub-block decode failed", b);
-        return -1;
-    }
-    *code_out = sb_keys[off % FOR64_BLOCK];
+    c->asked[at] = ++c->clock;
+    *k = *h;
     return 0;
 }
 
-int gpt2_lower_bound(struct gpt2_cursor *c, uint64_t lo, uint64_t hi, uint64_t value,
+/* The i-th 64 keys of a block, or fewer if they are its last ones. Returns how many, or 0 and the cursor's error. */
+static size_t block_keys(struct gpt2_cursor *c, const struct block *k, size_t i, uint64_t keys[FOR64_BLOCK])
+{
+    size_t m = 0u;
+    if (for64_decode_subblock(k->raw, k->len, k->n, i, keys, &m) == 0)
+        return m;
+    (void)corrupt(c, "superblock FOR-64 sub-block decode failed", k->b);
+    return 0u;
+}
+
+/* Makes sure once that what the directory says of the first key of block b, if there is one, is right: else points could be missed. */
+static SMALL int know_block(struct gpt2_cursor *c, uint64_t b)
+{
+    struct block k;
+    return b >= c->g->block_count || gpt2_verified_test(c->g, c->g->sb_verified, b) ? 0 : get_block(c, b, &k);
+}
+
+/* The first of the ascending keys a..b-1 that is `key` or more, or b. */
+static uint64_t first_from(const uint64_t *keys, uint64_t a, uint64_t b, uint64_t key)
+{
+    while (a < b) {
+        const uint64_t mid = a + (b - a) / 2u;
+        if (keys[mid] < key)
+            a = mid + 1u;
+        else
+            b = mid;
+    }
+    return a;
+}
+
+SMALL int gpt2_read_code(struct gpt2_cursor *c, uint64_t i, uint64_t *code_out)
+{
+    if (c == NULL || code_out == NULL || i >= c->g->header.count)
+        return c != NULL ? gpt2_cursor_fail(c, GPT2_E_ARG, 0, "point index out of range", i) : -1;
+    struct block k;
+    uint64_t keys[FOR64_BLOCK];
+    if (get_block(c, i / FOR64_SUPER, &k) != 0 || block_keys(c, &k, (size_t)(i % FOR64_SUPER / FOR64_BLOCK), keys) == 0u)
+        return -1;
+    *code_out = keys[i % FOR64_BLOCK];
+    return 0;
+}
+
+SMALL int gpt2_lower_bound(struct gpt2_cursor *c, uint64_t lo, uint64_t hi, uint64_t value,
                      uint64_t *out_idx, uint64_t *comparisons)
 {
     if (c == NULL || out_idx == NULL)
         return -1;
-    const struct gpt2_file *g = c->g;
+    const struct gpt2_file *const g = c->g;
     if (hi > g->header.count)
         hi = g->header.count;
     if (lo >= hi) {
         *out_idx = hi;
         return 0;
     }
-
-    uint64_t probes = 0;
-    uint64_t s_lo = lo / FOR64_SUPER;
-    uint64_t s_hi = (hi - 1u) / FOR64_SUPER;
-
+    const uint64_t a = lo / FOR64_SUPER, end = (hi - 1u) / FOR64_SUPER + 1u;
     if (value > 0u)
-        need_first_keys(g, s_lo, s_hi, value - 1u);
-
-    /* Find first superblock j in [s_lo, s_hi] with first_keys[j] >= value (pure RAM, 0 I/O). */
-    uint64_t sl = s_lo, sr = s_hi + 1u;
-    while (sl < sr) {
-        uint64_t mid = sl + (sr - sl) / 2u;
-        probes++;
-        if (g->first_keys[mid] < value)
-            sl = mid + 1u;
-        else
-            sr = mid;
-    }
-    if (sl == s_lo) {
-        /* Verify first_keys[s_lo] against superblock s_lo once (cached in sb_verified) so a
-         * forged directory key cannot silently hide points strictly below first_keys[s_lo]. */
-        if (!gpt2_verified_test(g, g->sb_verified, s_lo)) {
-            struct blkcache_entry *pin = NULL;
-            if (sb_fetch_verified(c, s_lo, 1, NULL, NULL, NULL, &pin) != 0)
-                return -1;
-            blkcache_release(pin);
-        }
-        if (comparisons != NULL)
-            *comparisons += probes;
-        *out_idx = lo;
-        return 0;
-    }
-
-    /* Candidate lies in superblock b = sl - 1 (handles duplicate runs crossing boundary). */
-    uint64_t b = sl - 1u;
-    const unsigned char *raw = NULL;
-    size_t clen = 0, bn = 0;
-    struct blkcache_entry *pin = NULL;
-    if (sb_fetch_verified(c, b, 1, &raw, &clen, &bn, &pin) != 0)
-        return -1;
-
-    uint64_t b_start = b * FOR64_SUPER;
-    uint64_t b_end = b_start + bn;
-    size_t l = lo > b_start ? (size_t)(lo - b_start) : 0u;
-    size_t r = hi < b_end ? (size_t)(hi - b_start) : bn;
-    size_t local_idx = r;
-    int rc = for64_lower_bound(raw, clen, bn, l, r, value, &local_idx, &probes);
-    blkcache_release(pin);
-    if (rc != 0) {
-        cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock FOR-64 lower_bound failed", b);
-        return -1;
-    }
+        need_first_keys(g, a, end - 1u, value - 1u);
+    const uint64_t next = first_from(g->first_keys, a, end, value); /* the first block that begins with `value` or more */
     if (comparisons != NULL)
-        *comparisons += probes;
-    if (b_start + local_idx < b_end) {
-        *out_idx = b_start + local_idx;
-    } else {
-        if (sl <= s_hi && !gpt2_verified_test(g, g->sb_verified, sl)) {
-            struct blkcache_entry *spin = NULL;
-            if (sb_fetch_verified(c, sl, 1, NULL, NULL, NULL, &spin) != 0)
-                return -1;
-            blkcache_release(spin);
+        *comparisons += 64u - (unsigned)__builtin_clzll(end - a);
+    *out_idx = next > a ? next * FOR64_SUPER : lo;
+    if (next > a) { /* what is looked for may still lie in the block before it */
+        const uint64_t start = (next - 1u) * FOR64_SUPER;
+        struct block k;
+        if (get_block(c, next - 1u, &k) != 0)
+            return -1;
+        const size_t from = lo > start ? (size_t)(lo - start) : 0u, to = hi - start < k.n ? (size_t)(hi - start) : k.n;
+        size_t at = to;
+        if (for64_lower_bound(k.raw, k.len, k.n, from, to, value, &at, comparisons) != 0)
+            return corrupt(c, "superblock FOR-64 lower_bound failed", k.b);
+        if (at < k.n || next == end) {
+            *out_idx = start + at;
+            return 0;
         }
-        *out_idx = sl <= s_hi ? sl * FOR64_SUPER : hi;
     }
-    return 0;
+    return know_block(c, next);
 }
 
-int gpt2_scan(struct gpt2_cursor *c, uint64_t first, uint64_t end,
+SMALL int gpt2_scan(struct gpt2_cursor *c, uint64_t first, uint64_t end,
               int (*fn)(const uint64_t *keys, size_t n, void *ctx), void *ctx)
 {
     if (c == NULL || fn == NULL)
         return -1;
-    const struct gpt2_file *g = c->g;
-    if (end > g->header.count)
-        end = g->header.count;
-    if (first >= end)
-        return 0;
-
-    uint64_t pos = first;
-    while (pos < end) {
-        uint64_t b = pos / FOR64_SUPER;
-        const unsigned char *raw = NULL;
-        size_t clen = 0, bn = 0;
-        struct blkcache_entry *pin = NULL;
-        /* allow_cursor_pin=0: always hold an independent refcounted cache pin across fn(). */
-        if (sb_fetch_verified(c, b, 0, &raw, &clen, &bn, &pin) != 0)
+    if (end > c->g->header.count)
+        end = c->g->header.count;
+    int rc = 0;
+    while (first < end && rc == 0) {
+        const uint64_t start = first - first % FOR64_SUPER;
+        struct block k;
+        if (get_block(c, start / FOR64_SUPER, &k) != 0)
             return -1;
-        uint64_t sb_start = b * FOR64_SUPER;
-        size_t off = (size_t)(pos - sb_start);
-        size_t avail = bn - off;
-        uint64_t rem = end - pos;
-        size_t take = rem < avail ? (size_t)rem : avail;
-        size_t end_off = off + take;
-
-        /* Decode ONLY the 64-key sub-blocks overlapping [off, end_off) on the stack. */
-        size_t cur_off = off;
-        while (cur_off < end_off) {
-            size_t sub_idx = cur_off / FOR64_BLOCK;
-            size_t in_sub = cur_off % FOR64_BLOCK;
-            uint64_t sb_keys[FOR64_BLOCK];
-            size_t m = 0;
-            if (for64_decode_subblock(raw, clen, bn, sub_idx, sb_keys, &m) != 0 || in_sub >= m) {
-                blkcache_release(pin);
-                cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock FOR-64 sub-block decode failed", b);
-                return -1;
-            }
-            size_t sub_avail = m - in_sub;
-            size_t sub_take = (end_off - cur_off) < sub_avail ? (end_off - cur_off) : sub_avail;
-            uint64_t clk_before = c->clock;
-            if (fn(sb_keys + in_sub, sub_take, ctx) != 0) {
-                blkcache_release(pin);
-                return 1;
-            }
-            cur_off += sub_take;
-            /* On uncached mode (or cache bypass), if a re-entrant callback used this cursor, re-acquire slot `b`. */
-            if (cur_off < end_off && pin == NULL && c->clock != clk_before) {
-                if (sb_fetch_verified(c, b, 0, &raw, &clen, &bn, &pin) != 0)
-                    return -1;
-            }
+        blkcache_retain(k.entry); /* fn() may ask the cursor for others */
+        const size_t stop = end - start < k.n ? (size_t)(end - start) : k.n;
+        for (size_t in = (size_t)(first - start); in < stop && rc == 0;) {
+            uint64_t keys[FOR64_BLOCK];
+            const size_t skip = in % FOR64_BLOCK, m = block_keys(c, &k, in / FOR64_BLOCK, keys);
+            const size_t left = stop - in, take = m <= skip ? 0u : m - skip < left ? m - skip : left;
+            rc = take == 0u ? -1 : fn(keys + skip, take, ctx) != 0;
+            in += take;
         }
-        blkcache_release(pin);
-        pos += (uint64_t)take;
+        blkcache_release(k.entry);
+        first = start + stop;
     }
+    return rc;
+}
+
+SMALL int gpt2_read_block_keys(struct gpt2_cursor *c, uint64_t blk_idx, uint64_t keys_out[FOR64_SUPER], size_t *n_out)
+{
+    if (c == NULL || c->g == NULL || keys_out == NULL || n_out == NULL || blk_idx >= c->g->block_count)
+        return -1;
+    c->err = (struct gpt2_error){GPT2_OK, 0, NULL, 0u};
+    struct block k;
+    if (get_block(c, blk_idx, &k) != 0)
+        return -1;
+    if (for64_decode_super(k.raw, k.len, k.n, keys_out) != 0)
+        return corrupt(c, "superblock FOR-64 decode failed", blk_idx);
+    *n_out = k.n;
     return 0;
 }
 
@@ -3842,629 +3756,224 @@ static inline uint16_t morton_cell_to_rowidx(uint16_t cell)
     return (uint16_t)((py << 8) | px);
 }
 
-/* Lazily allocated ONLY if an ultra-sparse tile (tile_total < 2 * nb4) runs 4x4 -> 1x1 pruning. */
-struct time_tile_sparse {
-    struct wm_interval iv[GPT2_TILE_PIXELS];
-    uint64_t wm_cnt[GPT2_TILE_PIXELS];
-    struct wm_interval b4_iv[4096];
-    uint64_t b4_cnt[4096];
-    uint32_t b4_start[4096];
-    uint32_t b4_end[4096];
+/* ---- Tiles */
+
+/* For a window with few points of a tile: they are looked for in squares of 4 x 4 pixels first, then in the pixels of those that have some. */
+struct few {
+    uint32_t start[GPT2_TILE_PIXELS / 16u + 1u]; /* square j has the pixels from start[j] to before start[j + 1] */
+    uint32_t which[GPT2_TILE_PIXELS];            /* the pixels that are asked for */
+    struct wm_interval ask[GPT2_TILE_PIXELS];
+    uint64_t found[GPT2_TILE_PIXELS];
 };
 
-struct time_tile_scratch {
-    uint16_t cells[GPT2_TILE_PIXELS];            /* non-empty Morton cells [0..ne) */
-    uint16_t row_idx[GPT2_TILE_PIXELS];          /* row-major (py << 8) | px per occupied cell */
-    uint64_t raw_cnt[GPT2_TILE_PIXELS];          /* unfiltered point counts per occupied cell */
-    uint64_t pts[GPT2_TILE_PIXELS + 1u];         /* contiguous partition endpoints (direct 1x1 path) */
-    struct time_tile_sparse *sparse;             /* NULL until first ultra-sparse 4x4 -> 1x1 tile */
+/* The pixels of a tile that have points at any time, in the order of the keys. */
+struct pixels {
+    size_t n;
+    uint16_t cell[GPT2_TILE_PIXELS];   /* which ones */
+    uint64_t points[GPT2_TILE_PIXELS]; /* how many points they have: */
+    uint64_t at[GPT2_TILE_PIXELS + 1u]; /* those from at[i] to before at[i + 1] */
+    size_t squares;                     /* so many squares of 4 x 4 pixels have some */
+    struct few *few; /* or NULL; goes with the question, because few need it */
 };
 
-static void time_sc_free_sparse(struct time_tile_scratch *sc)
+static void drop_few(struct pixels *px)
 {
-    if (sc == NULL)
+    if (px == NULL)
         return;
-    free(sc->sparse);
-    sc->sparse = NULL;
+    free(px->few);
+    px->few = NULL;
 }
 
-static void time_sc_free(struct time_tile_scratch *sc)
+static void drop_pixels(struct pixels *px)
 {
-    if (sc == NULL)
-        return;
-    free(sc->sparse);
-    free(sc);
+    drop_few(px);
+    free(px);
 }
 
-/* Shared canonical pyramid blob decoder (preserves all 7 structural & CRC-32 invariants).
- * - When row_counts != NULL: scatters directly into row-major counts[256*256] (untimed render).
- * - When row_counts == NULL: populates compact Morton pairs, row_idx, prefix pts[], and nb4 in 1 pass. */
-static int decode_pyr_blob(struct gpt2_cursor *c, unsigned zoom, const struct gpt2_pentry *e,
-                           const unsigned char *blob, uint64_t *row_counts, struct time_tile_scratch *sc,
-                           uint64_t tile_lo, size_t *ne_out, size_t *nb4_out, int check_crc)
-{
-    if (check_crc) {
-        tilefile_explain_inc_bytes_crc((uint64_t)e->comp_len);
-        if (crc32_chunked(0, blob, e->comp_len) != e->crc32) {
-            remote_wrong(c->g->fd, e->file_off, e->comp_len);
-            cursor_set_err(c, GPT2_E_CORRUPT, 0, "pyramid tile CRC-32 mismatch", e->tile_key);
-            return -1;
-        }
-    }
-    uint64_t max_pix = c->g->header.max_pixel_count[zoom];
-    const unsigned char *p = blob;
-    const unsigned char *end = blob + e->comp_len;
-    uint32_t cell = 0;
-    uint64_t sum = 0;
-    size_t ne = 0;
-    size_t nb4 = 0;
-    uint16_t prev_b4 = UINT16_MAX;
-    int prev_zero = 0;
-    if (sc != NULL)
-        sc->pts[0] = tile_lo;
+/* A tile as keys: it has the points from `low` to `high`. */
+struct tile {
+    uint64_t low, high;
+    uint64_t name;  /* in the pyramid's index */
+    unsigned zoom;
+    unsigned shift; /* the last 16 bits of key >> shift are the pixel's cell */
+};
 
-    while (cell < GPT2_TILE_PIXELS) {
-        uint64_t tok = 0;
-        if (decode_leb128(&p, end, &tok) != 0 || tok < 2u) {
-            cursor_set_err(c, GPT2_E_CORRUPT, 0, "pyramid blob corrupt LEB128", e->tile_key);
-            return -1;
+static int tile_of(unsigned zoom, uint32_t x, uint32_t y, struct tile *t)
+{
+    if (zoom > GEO_MAX_ZOOM || (uint64_t)x >> zoom != 0u || (uint64_t)y >> zoom != 0u)
+        return -1;
+    const uint64_t low = zoom == 0u ? 0u : geo_code((uint32_t)((uint64_t)x << (32u - zoom)), (uint32_t)((uint64_t)y << (32u - zoom)));
+    *t = (struct tile){.low = low, .high = zoom == 0u ? UINT64_MAX : low | UINT64_MAX >> 2u * zoom, .zoom = zoom, .shift = 48u - 2u * zoom,
+                       .name = (uint64_t)zoom << 48 | (zoom == 0u ? 0u : low >> (64u - 2u * zoom))};
+    return 0;
+}
+
+/* The tile's points are those from *from to before *to. */
+static SMALL int tile_ends(struct gpt2_cursor *c, const struct tile *t, uint64_t *from, uint64_t *to)
+{
+    const uint64_t all = c->g->header.count;
+    *from = 0u;
+    *to = all;
+    if ((t->low > 0u && gpt2_lower_bound(c, 0u, all, t->low, from, NULL) != 0) || (t->high < UINT64_MAX && gpt2_lower_bound(c, *from, all, t->high + 1u, to, NULL) != 0))
+        return -1;
+    return 0;
+}
+
+/* Reads what the pyramid says about a tile, into counts[], row by row, or if that is NULL into *px, but for its at[]. Returns NULL, or what is wrong. */
+static HOT const char *decode_tile(const struct gpt2_file *g, const struct tile *t, const struct gpt2_pentry *e, const unsigned char *p,
+                               uint64_t *counts, struct pixels *px)
+{
+    const uint64_t most = g->header.max_pixel_count[t->zoom];
+    const unsigned char *const end = p + e->comp_len;
+    uint64_t sum = 0u;
+    size_t n = 0u;
+    int gap = 0;
+    for (uint32_t cell = 0u; cell < GPT2_TILE_PIXELS;) {
+        uint64_t token = 0u;
+        if (decode_leb128(&p, end, &token) != 0 || token < 2u)
+            return "pyramid blob corrupt LEB128";
+        const uint64_t v = token >> 1;
+        if ((token & 1u) != 0u) {
+            if (gap || v > GPT2_TILE_PIXELS - cell)
+                return "pyramid blob consecutive zero runs or zero run overflow";
+            cell += (uint32_t)v;
+            gap = 1;
+            continue;
         }
-        if (tok & 1u) {
-            if (prev_zero) {
-                cursor_set_err(c, GPT2_E_CORRUPT, 0, "pyramid blob consecutive zero runs", e->tile_key);
-                return -1;
-            }
-            uint64_t run = tok >> 1;
-            if (run == 0 || run > (uint64_t)(GPT2_TILE_PIXELS - cell)) {
-                cursor_set_err(c, GPT2_E_CORRUPT, 0, "pyramid blob zero run overflow", e->tile_key);
-                return -1;
-            }
-            cell += (uint32_t)run;
-            prev_zero = 1;
+        if (v > most || v > e->tile_points - sum)
+            return "pyramid blob count out of bounds";
+        sum += v;
+        if (counts != NULL) {
+            counts[morton_cell_to_rowidx((uint16_t)cell)] = v;
         } else {
-            uint64_t val = tok >> 1;
-            if (val == 0 || val > max_pix || val > e->tile_points - sum) {
-                cursor_set_err(c, GPT2_E_CORRUPT, 0, "pyramid blob count out of bounds", e->tile_key);
-                return -1;
-            }
-            sum += val;
-            if (row_counts != NULL) {
-                row_counts[morton_cell_to_rowidx((uint16_t)cell)] = val;
-            } else {
-                uint16_t c16 = (uint16_t)cell;
-                sc->cells[ne] = c16;
-                sc->row_idx[ne] = morton_cell_to_rowidx(c16);
-                sc->raw_cnt[ne] = val;
-                sc->pts[ne + 1u] = tile_lo + sum;
-                ne++;
-                uint16_t b4 = (uint16_t)(c16 >> 4);
-                if (b4 != prev_b4) {
-                    nb4++;
-                    prev_b4 = b4;
-                }
-            }
-            cell++;
-            prev_zero = 0;
+            px->cell[n] = (uint16_t)cell;
+            px->points[n++] = v;
         }
+        cell++;
+        gap = 0;
     }
-    if (p != end || sum != e->tile_points) {
-        cursor_set_err(c, GPT2_E_CORRUPT, 0, "pyramid blob size or total mismatch", e->tile_key);
+    if (p != end || sum != e->tile_points)
+        return "pyramid blob size or total mismatch";
+    if (counts == NULL)
+        px->n = n;
+    return NULL;
+}
+
+/* The same, wherever it is: entry i of the pyramid's index. */
+static SMALL int load_tile(struct gpt2_cursor *c, const struct tile *t, size_t i, uint64_t *counts, struct pixels *px)
+{
+    const struct gpt2_pentry *const e = &c->g->pidx[i];
+    const struct gpt2_piece p = {BLKCACHE_GPT2_PYR, i, e->file_off, e->comp_len};
+    int fresh = 0;
+    struct blkcache_entry *entry = gpt2_fetch(c, &p, &fresh);
+    if (entry == NULL)
         return -1;
-    }
-    if (ne_out != NULL)
-        *ne_out = ne;
-    if (nb4_out != NULL)
-        *nb4_out = nb4;
+    if (fresh && crc32_chunked(0u, blkcache_data(entry), p.size) != e->crc32)
+        return gpt2_wrong(c, &p, entry, 1, "pyramid tile CRC-32 mismatch");
+    const char *const wrong = decode_tile(c->g, t, e, blkcache_data(entry), counts, px);
+    if (wrong != NULL)
+        return gpt2_wrong(c, &p, entry, 0, wrong);
+    blkcache_release(fresh ? gpt2_keep(c, &p, entry) : entry);
     return 0;
 }
 
-/* Shared checked-data cache / pread() pyramid blob loader used by both untimed and timed renders. */
-static int gpt2_load_pyr_blob(struct gpt2_cursor *c, unsigned zoom, size_t pe_idx, const struct gpt2_pentry *pe,
-                              uint64_t tile_key, uint64_t *row_counts, struct time_tile_scratch *sc,
-                              uint64_t tile_lo, size_t *ne_out, size_t *nb4_out)
+struct sparse {
+    const struct tile *t;
+    uint64_t *counts, total;
+};
+
+static HOT int count_pixels(const uint64_t *keys, size_t n, void *ctx)
 {
-    const struct gpt2_file *g = c->g;
-    struct blkcache *cache = gpt2_active_cache(g);
-    if (cache != NULL && blkcache_entry_bytes(pe->comp_len) <= blkcache_shard_cap_bytes(cache)) {
-        struct blkcache_key pkey = pyr_cache_key(g, pe_idx);
-        struct blkcache_entry *ent = blkcache_get(cache, pkey);
-        if (ent != NULL) {
-            if (blkcache_payload_bytes(ent) != pe->comp_len) {
-                blkcache_release(ent);
-                cursor_set_err(c, GPT2_E_CORRUPT, 0, "cached pyramid blob length mismatch", tile_key);
+    struct sparse *const s = ctx;
+    size_t i = 0u;
+    for (; i < n && keys[i] <= s->t->high; i++)
+        s->counts[morton_cell_to_rowidx((uint16_t)(keys[i] >> s->t->shift))]++;
+    s->total += i;
+    return i < n;
+}
+
+/* The next to be read are the blocks a..b-1: gpt2_scan(). */
+static SMALL int scan_blocks(struct gpt2_cursor *c, uint64_t from, uint64_t to, int (*fn)(const uint64_t *, size_t, void *), void *ctx)
+{
+    c->expects = EXPECTS_BLOCKS;
+    c->expected_from = from / FOR64_SUPER;
+    c->expected_to = (to - 1u) / FOR64_SUPER + 1u;
+    tell_expected(c); /* the first one has been read already */
+    const int rc = gpt2_scan(c, from, to, fn, ctx);
+    c->expects = EXPECTS_NOTHING;
+    return rc < 0 ? -1 : 0;
+}
+
+static SMALL int all_points(struct gpt2_cursor *c, const struct tile *t, uint64_t *counts, uint64_t *points)
+{
+    const struct gpt2_file *const g = c->g;
+    size_t i = 0u;
+    uint64_t from = 0u, to = 0u;
+    const struct gpt2_pentry *const e = find_pidx(g, t->name, &i);
+    if (e != NULL) {
+        if (!gpt2_verified_test(g, g->pidx_verified, i)) { /* are there so many points? */
+            if (tile_ends(c, t, &from, &to) != 0)
                 return -1;
-            }
-            tilefile_explain_inc_cache_hits(1u);
-            int drc = decode_pyr_blob(c, zoom, pe, (const unsigned char *)blkcache_data(ent), row_counts, sc,
-                                      tile_lo, ne_out, nb4_out, 0);
-            blkcache_release(ent);
-            return drc;
+            if (to - from != e->tile_points)
+                return corrupt(c, "pyramid tile point count disagrees with superblocks", t->name);
+            bitset_set(g->pidx_verified, i);
         }
-        ent = blkcache_alloc(pe->comp_len);
-        if (ent == NULL) {
-            cursor_set_err(c, GPT2_E_NOMEM, ENOMEM, "out of memory allocating pyramid cache entry", tile_key);
-            return -1;
-        }
-        unsigned char *dst = (unsigned char *)blkcache_data_mut(ent);
-        if (gpt2_read_source(g, dst, pe->comp_len, pe->file_off, &c->err, tile_key,
-                             "pyramid tile read failed") != 0) {
-            blkcache_release(ent);
-            return -1;
-        }
-        tilefile_explain_inc_chunk_reads(1u);
-        if (decode_pyr_blob(c, zoom, pe, dst, row_counts, sc, tile_lo, ne_out, nb4_out, 1) != 0) {
-            blkcache_release(ent);
-            return -1;
-        }
-        int admitted = 0;
-        (void)blkcache_put(cache, pkey, ent, 0, &admitted);
-        if (admitted)
-            gpt2_fadvise_dontneed(g, pe->file_off, pe->comp_len);
+        if (blob_absent(g, e))
+            return 0;
+        *points = e->tile_points;
+        return load_tile(c, t, i, counts, NULL);
+    }
+
+    /* The blocks a..b-1 can have points of it. If they are more than fewer than pyr_thresh points can lie in, the tile should be in the pyramid. */
+    if (tile_ends_absent(g, t->low, t->high) || TILE_UNKNOWN(i))
         return 0;
-    }
-    if (cursor_ensure_io(c) != 0)
+    const uint64_t nb = g->block_count, first = first_from(g->first_keys, 0u, nb, t->low), a = first > 0u ? first - 1u : 0u;
+    const uint64_t b = t->high < UINT64_MAX ? first_from(g->first_keys, a, nb, t->high + 1u) : nb;
+    if (b == a) /* all points lie behind it */
+        return know_block(c, a);
+    if (b - a > (g->pyr_thresh - 2u) / FOR64_SUPER + 2u)
+        return corrupt(c, "dense tile missing from pyramid", t->name);
+    if (blocks_absent(g, a, b - 1u))
+        return 0;
+    struct sparse s = {.t = t, .counts = counts};
+    to = b * FOR64_SUPER;
+    if (gpt2_lower_bound(c, a * FOR64_SUPER, to, t->low, &from, NULL) != 0 || scan_blocks(c, from, to, count_pixels, &s) != 0 || know_block(c, b) != 0)
         return -1;
-    if (pe->comp_len > c->io_cap) {
-        cursor_set_err(c, GPT2_E_CORRUPT, 0, "pyramid blob exceeds cursor capacity", tile_key);
-        return -1;
-    }
-    if (gpt2_read_source(g, c->io, pe->comp_len, pe->file_off, &c->err, tile_key,
-                         "pyramid tile read failed") != 0)
-        return -1;
-    tilefile_explain_inc_chunk_reads(1u);
-    return decode_pyr_blob(c, zoom, pe, c->io, row_counts, sc, tile_lo, ne_out, nb4_out, 1);
+    *points = s.total;
+    return s.total < g->pyr_thresh ? 0 : corrupt(c, "dense tile missing from pyramid", t->name);
 }
 
-static int verify_and_decode_sb_keys(struct gpt2_cursor *c, uint64_t k, const unsigned char *raw, size_t clen,
-                                     size_t *bn_out)
-{
-    const struct gpt2_file *g = c->g;
-    size_t bn = sb_point_count(g, k);
-    tilefile_explain_inc_bytes_crc((uint64_t)clen);
-    if (crc32_chunked(0, raw, clen) != g->block_crcs[k]) {
-        remote_wrong(g->fd, g->block_offs[k], clen);
-        cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock CRC-32 mismatch", k);
-        return -1;
-    }
-    if (for64_decode_super(raw, clen, bn, c->tmp_keys) != 0) {
-        cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock FOR-64 decode failed", k);
-        return -1;
-    }
-    if (c->tmp_keys[0] != g->first_keys[k] ||
-        (k + 1u < g->block_count && c->tmp_keys[bn - 1u] > g->first_keys[k + 1u])) {
-        cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock directory boundary mismatch", k);
-        return -1;
-    }
-    bitset_set(g->sb_verified, k);
-    *bn_out = bn;
-    return 0;
-}
-
-int gpt2_tile_counts(struct gpt2_cursor *c, unsigned zoom, uint32_t x, uint32_t y,
+SMALL int gpt2_tile_counts(struct gpt2_cursor *c, unsigned zoom, uint32_t x, uint32_t y,
                      uint64_t counts[GPT2_TILE_PIXELS], uint64_t *points_out)
 {
-    if (c == NULL || counts == NULL || points_out == NULL || zoom > GEO_MAX_ZOOM ||
-        ((uint64_t)x >> zoom) != 0u || ((uint64_t)y >> zoom) != 0u) {
-        if (c != NULL)
-            cursor_set_err(c, GPT2_E_ARG, 0, "invalid tile address", zoom);
-        return -1;
-    }
+    struct tile t;
+    if (c == NULL || counts == NULL || points_out == NULL || tile_of(zoom, x, y, &t) != 0)
+        return c != NULL ? gpt2_cursor_fail(c, GPT2_E_ARG, 0, "invalid tile address", zoom) : -1;
     memset(counts, 0, GPT2_TILE_PIXELS * sizeof counts[0]);
-    *points_out = 0;
-    const struct gpt2_file *g = c->g;
-    if (g->header.count == 0)
+    *points_out = 0u;
+    if (c->g->header.count == 0u || all_points(c, &t, counts, points_out) == 0)
         return 0;
-
-    uint64_t low = zoom == 0u ? 0u : geo_code((uint32_t)((uint64_t)x << (32u - zoom)),
-                                              (uint32_t)((uint64_t)y << (32u - zoom)));
-    uint64_t high = zoom == 0u ? UINT64_MAX : (low | (UINT64_MAX >> (2u * zoom)));
-    uint64_t prefix = zoom == 0u ? 0u : (low >> (64u - 2u * zoom));
-    uint64_t tile_key = ((uint64_t)zoom << 48) | prefix;
-
-    /* Fast path 1: dense tile hit in sparse pyramid -> exact boundary count verified & cached on
-     * first use (so render X-Points can never disagree with count), then cache hit or 1 pread(). */
-    size_t pe_idx = 0;
-    const struct gpt2_pentry *pe = find_pidx(g, tile_key, &pe_idx);
-    if (pe != NULL) {
-        if (!gpt2_verified_test(g, g->pidx_verified, pe_idx)) {
-            uint64_t exact = g->header.count;
-            if (zoom > 0u) {
-                uint64_t idx_lo = 0, idx_hi = g->header.count;
-                if (gpt2_lower_bound(c, 0u, g->header.count, low, &idx_lo, NULL) != 0)
-                    return -1;
-                if (high < UINT64_MAX &&
-                    gpt2_lower_bound(c, idx_lo, g->header.count, high + 1u, &idx_hi, NULL) != 0)
-                    return -1;
-                exact = idx_hi - idx_lo;
-            }
-            if (exact != pe->tile_points) {
-                cursor_set_err(c, GPT2_E_CORRUPT, 0, "pyramid tile point count disagrees with superblocks",
-                               tile_key);
-                return -1;
-            }
-            bitset_set(g->pidx_verified, pe_idx);
-        }
-        if (blob_absent(g, pe))
-            return 0;
-        if (gpt2_load_pyr_blob(c, zoom, pe_idx, pe, tile_key, counts, NULL, 0u, NULL, NULL) != 0) {
-            memset(counts, 0, GPT2_TILE_PIXELS * sizeof counts[0]);
-            return -1;
-        }
-        *points_out = pe->tile_points;
-        return 0;
-    }
-
-    /* Fast path 2: sparse tile (< pyr_thresh pts) -> find overlapping superblocks via first_keys[]. */
-    if (tile_ends_absent(g, low, high) || TILE_UNKNOWN(pe_idx))
-        return 0;
-    uint64_t nb = g->block_count;
-    uint64_t bl = 0, br = nb;
-    while (bl < br) {
-        uint64_t mid = bl + (br - bl) / 2u;
-        if (g->first_keys[mid] < low)
-            bl = mid + 1u;
-        else
-            br = mid;
-    }
-    uint64_t s_lo = bl > 0 ? bl - 1u : 0u;
-
-    uint64_t ul = s_lo, ur = nb;
-    while (ul < ur) {
-        uint64_t mid = ul + (ur - ul) / 2u;
-        if (g->first_keys[mid] <= high)
-            ul = mid + 1u;
-        else
-            ur = mid;
-    }
-    if (ul == 0u) {
-        if (!gpt2_verified_test(g, g->sb_verified, 0u)) {
-            struct blkcache_entry *pin = NULL;
-            if (sb_fetch_verified(c, 0u, 1, NULL, NULL, NULL, &pin) != 0)
-                return -1;
-            blkcache_release(pin);
-        }
-        return 0; /* all points lie strictly after this tile */
-    }
-    uint64_t s_hi = ul - 1u;
-    if (s_hi < s_lo) {
-        if (!gpt2_verified_test(g, g->sb_verified, s_lo)) {
-            struct blkcache_entry *pin = NULL;
-            if (sb_fetch_verified(c, s_lo, 1, NULL, NULL, NULL, &pin) != 0)
-                return -1;
-            blkcache_release(pin);
-        }
-        return 0;
-    }
-
-    /* Theorem: a tile with < T points overlaps at most floor((T - 2) / 4096) + 2 superblocks
-     * including a predecessor block for duplicate-boundary safety. More proves a missing pyramid
-     * entry and prevents an unbounded scan on a crafted file. */
-    uint64_t max_sbs = (g->pyr_thresh - 2u) / FOR64_SUPER + 2u;
-    if (s_hi - s_lo + 1u > max_sbs) {
-        cursor_set_err(c, GPT2_E_CORRUPT, 0, "dense tile missing from pyramid", tile_key);
-        return -1;
-    }
-    if (blocks_absent(g, s_lo, s_hi))
-        return 0;
-
-    unsigned shift = 24u - zoom;
-    uint64_t total = 0;
-    struct blkcache *cache = gpt2_active_cache(g);
-    if (cache != NULL) {
-        uint64_t snap_ds_id = atomic_load_explicit(&g->dataset_id, memory_order_acquire);
-        struct blkcache_entry *prefetched = NULL;
-        uint64_t prefetched_b = UINT64_MAX;
-        uint64_t b = s_lo;
-        while (b <= s_hi) {
-            struct blkcache_entry *ent = NULL;
-            if (prefetched != NULL && prefetched_b == b) {
-                ent = prefetched;
-                prefetched = NULL;
-                prefetched_b = UINT64_MAX;
-            } else if (gpt2_active_cache(g) == cache &&
-                       atomic_load_explicit(&g->dataset_id, memory_order_acquire) == snap_ds_id) {
-                ent = blkcache_get(cache, sb_cache_key_id(snap_ds_id, b));
-            }
-            if (ent != NULL) {
-                size_t want_clen = (size_t)(g->block_offs[b + 1u] - g->block_offs[b]);
-                if (blkcache_payload_bytes(ent) != want_clen) {
-                    blkcache_release(ent);
-                    blkcache_release(prefetched);
-                    memset(counts, 0, GPT2_TILE_PIXELS * sizeof counts[0]);
-                    cursor_set_err(c, GPT2_E_CORRUPT, 0, "cached superblock length mismatch", b);
-                    return -1;
-                }
-                tilefile_explain_inc_cache_hits(1u);
-                const unsigned char *raw = (const unsigned char *)blkcache_data(ent);
-                size_t clen = want_clen;
-                size_t bn = sb_point_count(g, b);
-                size_t first_idx = bn;
-                if (for64_lower_bound(raw, clen, bn, 0u, bn, low, &first_idx, NULL) != 0) {
-                    blkcache_release(ent);
-                    blkcache_release(prefetched);
-                    memset(counts, 0, GPT2_TILE_PIXELS * sizeof counts[0]);
-                    cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock FOR-64 lower_bound failed", b);
-                    return -1;
-                }
-                size_t nsb = (bn + FOR64_BLOCK - 1u) / FOR64_BLOCK;
-                int done_block = 0;
-                for (size_t sub = first_idx / FOR64_BLOCK; sub < nsb && !done_block; sub++) {
-                    uint64_t sb_keys[FOR64_BLOCK];
-                    size_t m = 0;
-                    if (for64_decode_subblock(raw, clen, bn, sub, sb_keys, &m) != 0) {
-                        blkcache_release(ent);
-                        blkcache_release(prefetched);
-                        memset(counts, 0, GPT2_TILE_PIXELS * sizeof counts[0]);
-                        cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock FOR-64 sub-block decode failed", b);
-                        return -1;
-                    }
-                    if (sb_keys[0] > high)
-                        break;
-                    size_t i0 = (sub == first_idx / FOR64_BLOCK) ? (first_idx % FOR64_BLOCK) : 0u;
-                    for (size_t i = i0; i < m; i++) {
-                        uint64_t code = sb_keys[i];
-                        if (code > high) {
-                            done_block = 1;
-                            break;
-                        }
-                        uint32_t wx = 0, wy = 0;
-                        geo_split(code, &wx, &wy);
-                        counts[(((wy >> shift) & 0xFFu) << 8) | ((wx >> shift) & 0xFFu)]++;
-                        total++;
-                    }
-                }
-                blkcache_release(ent);
-                b++;
-                continue;
-            }
-
-            if (cursor_ensure_tmp_keys(c) != 0 || cursor_ensure_io(c) != 0) {
-                blkcache_release(prefetched);
-                memset(counts, 0, GPT2_TILE_PIXELS * sizeof counts[0]);
-                return -1;
-            }
-            uint64_t batch_off = g->block_offs[b];
-            uint64_t b_end = b + 1u;
-            while (b_end <= s_hi && b_end - b < (uint64_t)UINT32_MAX &&
-                   g->block_offs[b_end + 1u] - batch_off <= c->io_cap) {
-                if (gpt2_active_cache(g) == cache &&
-                    atomic_load_explicit(&g->dataset_id, memory_order_acquire) == snap_ds_id) {
-                    struct blkcache_entry *probe = blkcache_get(cache, sb_cache_key_id(snap_ds_id, b_end));
-                    if (probe != NULL) {
-                        blkcache_release(prefetched);
-                        prefetched = probe;
-                        prefetched_b = b_end;
-                        break;
-                    }
-                }
-                b_end++;
-            }
-            ReadBatch rb = {0};
-            uint64_t batch_len = g->block_offs[b_end] - batch_off;
-            if (
-#if SIZE_MAX > UINT32_MAX
-                c->io_cap > (size_t)UINT32_MAX ||
-#endif
-                rb_push(&rb, g->file_size, (uint32_t)c->io_cap, batch_off, batch_len, (uint32_t)(b_end - b)) !=
-                    RB_OK) {
-                blkcache_release(prefetched);
-                memset(counts, 0, GPT2_TILE_PIXELS * sizeof counts[0]);
-                cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock batch length invalid", b);
-                return -1;
-            }
-            if (gpt2_read_source(g, c->io, rb.v[0].len, rb.v[0].off, &c->err, b, "sparse tile read failed") != 0) {
-                blkcache_release(prefetched);
-                memset(counts, 0, GPT2_TILE_PIXELS * sizeof counts[0]);
-                return -1;
-            }
-            tilefile_explain_inc_chunk_reads(1u);
-
-            uint64_t adv_off = 0u, adv_end = 0u;
-            for (uint64_t k = b; k < b_end; k++) {
-                uint64_t rel = g->block_offs[k] - batch_off;
-                uint64_t clen = g->block_offs[k + 1u] - g->block_offs[k];
-                if (rel > batch_len || clen > batch_len - rel) {
-                    blkcache_release(prefetched);
-                    memset(counts, 0, GPT2_TILE_PIXELS * sizeof counts[0]);
-                    cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock slice out of batch bounds", k);
-                    return -1;
-                }
-                size_t bn = 0;
-                const unsigned char *raw_k = c->io + (size_t)rel;
-                if (verify_and_decode_sb_keys(c, k, raw_k, (size_t)clen, &bn) != 0) {
-                    blkcache_release(prefetched);
-                    memset(counts, 0, GPT2_TILE_PIXELS * sizeof counts[0]);
-                    return -1;
-                }
-                int admitted = 0;
-                if (gpt2_active_cache(g) == cache &&
-                    atomic_load_explicit(&g->dataset_id, memory_order_acquire) == snap_ds_id) {
-                    struct blkcache_entry *ce = blkcache_alloc((size_t)clen);
-                    if (ce != NULL) {
-                        memcpy(blkcache_data_mut(ce), raw_k, (size_t)clen);
-                        (void)blkcache_put(cache, sb_cache_key_id(snap_ds_id, k), ce, 0, &admitted);
-                    }
-                }
-                if (admitted) {
-                    uint64_t s_off = g->block_offs[k];
-                    uint64_t s_end = g->block_offs[k + 1u];
-                    if (adv_end == s_off && adv_end > adv_off) {
-                        adv_end = s_end;
-                    } else {
-                        if (adv_end > adv_off)
-                            gpt2_fadvise_dontneed(g, adv_off, (size_t)(adv_end - adv_off));
-                        adv_off = s_off;
-                        adv_end = s_end;
-                    }
-                } else if (adv_end > adv_off) {
-                    gpt2_fadvise_dontneed(g, adv_off, (size_t)(adv_end - adv_off));
-                    adv_off = 0u;
-                    adv_end = 0u;
-                }
-                for (size_t i = 0; i < bn; i++) {
-                    uint64_t code = c->tmp_keys[i];
-                    if (code < low)
-                        continue;
-                    if (code > high)
-                        break;
-                    uint32_t wx = 0, wy = 0;
-                    geo_split(code, &wx, &wy);
-                    counts[(((wy >> shift) & 0xFFu) << 8) | ((wx >> shift) & 0xFFu)]++;
-                    total++;
-                }
-            }
-            if (adv_end > adv_off)
-                gpt2_fadvise_dontneed(g, adv_off, (size_t)(adv_end - adv_off));
-            b = b_end;
-        }
-        blkcache_release(prefetched);
-    } else {
-        if (cursor_ensure_tmp_keys(c) != 0 || cursor_ensure_io(c) != 0)
-            return -1;
-        /* Coalesced bounded pread() batches (each <= c->io_cap) across [s_lo .. s_hi]. */
-        uint64_t b = s_lo;
-        while (b <= s_hi) {
-            uint64_t batch_off = g->block_offs[b];
-            uint64_t b_end = b + 1u;
-            while (b_end <= s_hi && b_end - b < (uint64_t)UINT32_MAX &&
-                   g->block_offs[b_end + 1u] - batch_off <= c->io_cap)
-                b_end++;
-            ReadBatch rb = {0};
-            uint64_t batch_len = g->block_offs[b_end] - batch_off;
-            if (
-#if SIZE_MAX > UINT32_MAX
-                c->io_cap > (size_t)UINT32_MAX ||
-#endif
-                rb_push(&rb, g->file_size, (uint32_t)c->io_cap, batch_off, batch_len, (uint32_t)(b_end - b)) !=
-                    RB_OK) {
-                cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock batch length invalid", b);
-                return -1;
-            }
-            if (gpt2_read_source(g, c->io, rb.v[0].len, rb.v[0].off, &c->err, b, "sparse tile read failed") != 0)
-                return -1;
-            tilefile_explain_inc_chunk_reads(1u);
-
-            for (uint64_t k = b; k < b_end; k++) {
-                uint64_t rel = g->block_offs[k] - batch_off;
-                uint64_t clen = g->block_offs[k + 1u] - g->block_offs[k];
-                if (rel > batch_len || clen > batch_len - rel) {
-                    cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock slice out of batch bounds", k);
-                    return -1;
-                }
-                size_t bn = 0;
-                if (verify_and_decode_sb_keys(c, k, c->io + (size_t)rel, (size_t)clen, &bn) != 0) {
-                    memset(counts, 0, GPT2_TILE_PIXELS * sizeof counts[0]);
-                    return -1;
-                }
-                for (size_t i = 0; i < bn; i++) {
-                    uint64_t code = c->tmp_keys[i];
-                    if (code < low)
-                        continue;
-                    if (code > high)
-                        break;
-                    uint32_t wx = 0, wy = 0;
-                    geo_split(code, &wx, &wy);
-                    counts[(((wy >> shift) & 0xFFu) << 8) | ((wx >> shift) & 0xFFu)]++;
-                    total++;
-                }
-            }
-            b = b_end;
-        }
-    }
-
-    if (s_hi + 1u < nb && !gpt2_verified_test(g, g->sb_verified, s_hi + 1u)) {
-        struct blkcache_entry *pin = NULL;
-        if (sb_fetch_verified(c, s_hi + 1u, 1, NULL, NULL, NULL, &pin) != 0) {
-            memset(counts, 0, GPT2_TILE_PIXELS * sizeof counts[0]);
-            return -1;
-        }
-        blkcache_release(pin);
-    }
-
-    if (total >= g->pyr_thresh) {
-        memset(counts, 0, GPT2_TILE_PIXELS * sizeof counts[0]);
-        cursor_set_err(c, GPT2_E_CORRUPT, 0, "dense tile missing from pyramid", tile_key);
-        return -1;
-    }
-    *points_out = total;
-    return 0;
+    memset(counts, 0, GPT2_TILE_PIXELS * sizeof counts[0]);
+    *points_out = 0u;
+    return -1;
 }
 
-/* ============================================================================
- * Step 26: Whole-Tile Timed Render from Pyramid Prefix Sums (Zero Quadrant Threads)
- * ============================================================================ */
-
-static enum gpt2_err_code map_wm_err(enum wm_err we)
+static int wm_failed(struct gpt2_cursor *c, const struct wm_cursor *w)
 {
-    return we == WM_E_NOMEM ? GPT2_E_NOMEM : we == WM_E_IO ? GPT2_E_IO : we == WM_E_ARG ? GPT2_E_ARG : GPT2_E_CORRUPT;
+    const enum wm_err e = wm_cursor_error(w);
+    return gpt2_cursor_fail(c, e == WM_E_NOMEM ? GPT2_E_NOMEM : e == WM_E_IO ? GPT2_E_IO : e == WM_E_ARG ? GPT2_E_ARG : GPT2_E_CORRUPT,
+                            wm_cursor_errno(w), "a question to the time index failed", 0u);
 }
 
-static void gpt2_fail_err(enum gpt2_err_code *err_out, enum gpt2_err_code code, const char *what, uint64_t where,
-                          int has_where, int sys_errno)
-{
-    *err_out = code;
-    tilefile_record_error("gpt2", what, where, has_where, sys_errno);
-}
-
-static struct time_tile_scratch *cursor_ensure_time_sc(struct gpt2_cursor *c)
-{
-    if (c->time_sc == NULL) {
-        c->time_sc = sys_malloc(sizeof *c->time_sc);
-        if (c->time_sc != NULL)
-            c->time_sc->sparse = NULL;
-    }
-    return c->time_sc;
-}
-
-/* Zero-I/O cross-check: every superblock start first_keys[b] in [low, high] at exact global index
- * b * FOR64_SUPER must land inside the decoded pyramid cell matching its Morton pixel bits. */
-static int verify_pyr_against_dir(const struct gpt2_file *g, unsigned zoom, uint64_t low, uint64_t high,
-                                  uint64_t tile_lo, uint64_t tile_hi, const uint16_t *cells,
-                                  const uint64_t *raw_cnt, size_t ne)
-{
-    uint64_t nb = g->block_count;
-    uint64_t lo = 0u, hi = nb;
-    while (lo < hi) {
-        uint64_t mid = lo + (hi - lo) / 2u;
-        if (g->first_keys[mid] < low)
-            lo = mid + 1u;
-        else
-            hi = mid;
-    }
-    unsigned pshift = 48u - 2u * zoom;
-    size_t ci = 0u;
-    uint64_t cell_end = raw_cnt[0];
-    for (uint64_t b = lo; b < nb && g->first_keys[b] <= high; b++) {
-        uint64_t sb_pos = b * (uint64_t)FOR64_SUPER;
-        if (sb_pos < tile_lo || sb_pos >= tile_hi)
-            return -1;
-        uint64_t rel = sb_pos - tile_lo;
-        while (ci + 1u < ne && cell_end <= rel) {
-            ci++;
-            cell_end += raw_cnt[ci];
-        }
-        if (rel >= cell_end)
-            return -1;
-        uint16_t want = (uint16_t)((g->first_keys[b] >> pshift) & 0xFFFFu);
-        if (cells[ci] != want)
-            return -1;
-    }
-    return 0;
-}
-
-/* First-use exact boundary proof: verifies that both the first key (start_i) and last key
- * (end_i - 1) of EVERY occupied pixel slice belong to [low, high] and to cells[i]. Because sorted
- * FOR-64 keys are monotonically non-decreasing, cells[i] are strictly increasing, and the slices
- * partition [tile_lo, tile_hi), proving start_i and end_i - 1 proves EVERY key in every slice! */
 static void tell_blocks(struct ahead *soon, const struct gpt2_file *g, const struct gpt2_box *q, uint64_t base, uint64_t a, uint64_t b, uint64_t last);
 
-/* Says the blocks in which a pixel begins; the first pixel does so at `pos`, before `end`. The one before it nearly always ends there. */
-static void tell_cuts(const struct gpt2_file *g, uint64_t pos, uint64_t end, const uint64_t *points, size_t pixels)
+/* Says the blocks in which the pixels from i on begin. The one before nearly always ends in the same block. */
+static SMALL void tell_cuts(const struct gpt2_file *g, const struct pixels *px, size_t i)
 {
     struct ahead soon = {.fd = g->fd};
     uint64_t next = 0u;
-    for (size_t i = 0u; i < pixels && pos < end; pos += points[i++]) {
-        const uint64_t b = pos / FOR64_SUPER;
+    for (; i < px->n; i++) {
+        const uint64_t b = px->at[i] / FOR64_SUPER;
         if (b >= next) {
             tell_blocks(&soon, g, NULL, 0u, b, b + 1u, UINT64_MAX);
             next = b + 1u;
@@ -4473,74 +3982,33 @@ static void tell_cuts(const struct gpt2_file *g, uint64_t pos, uint64_t end, con
     ahead_end(&soon);
 }
 
-static int verify_pyr_pixel_cuts(struct gpt2_cursor *c, unsigned zoom, uint64_t low, uint64_t high,
-                                 uint64_t tile_lo, uint64_t tile_hi, const uint16_t *cells,
-                                 const uint64_t *raw_cnt, size_t ne)
+/* Has each pixel the points that the pyramid gives it? Its first and its last one lie in it, and so do all between them, because the keys are in order. */
+static SMALL int check_cuts(struct gpt2_cursor *c, const struct tile *t, const struct pixels *px)
 {
-    unsigned pshift = 48u - 2u * zoom;
-    uint64_t cur_sb = UINT64_MAX;
-    size_t cur_sub = SIZE_MAX;
-    const unsigned char *sb_raw = NULL;
-    size_t sb_clen = 0u, sb_bn = 0u;
-    struct blkcache_entry *sb_pin = NULL;
-    uint64_t sub_keys[FOR64_BLOCK];
-    size_t sub_m = 0u;
+    struct block k = {.b = UINT64_MAX};
+    uint64_t keys[FOR64_BLOCK], unpacked = UINT64_MAX;
     int told = 0;
-
-    uint64_t pos = tile_lo;
-    for (size_t i = 0u; i < ne; i++) {
-        uint64_t cnt = raw_cnt[i];
-        if (cnt == 0u || cnt > tile_hi - pos) {
-            blkcache_release(sb_pin);
-            cursor_set_err(c, GPT2_E_CORRUPT, 0, "pyramid pixel slice out of tile bounds", pos);
-            return -1;
-        }
-        uint64_t endpoints[2] = {pos, pos + cnt - 1u};
-        unsigned n_ep = cnt > 1u ? 2u : 1u;
-        for (unsigned e = 0u; e < n_ep; e++) {
-            uint64_t p = endpoints[e];
-            uint64_t sb = p / FOR64_SUPER;
-            size_t in_sb = (size_t)(p - sb * FOR64_SUPER);
-            size_t sub = in_sb / FOR64_BLOCK;
-            size_t in_sub = in_sb - sub * FOR64_BLOCK;
-            if (sb != cur_sb) {
-                blkcache_release(sb_pin);
-                sb_pin = NULL;
-                if (sb_fetch_verified(c, sb, 1, &sb_raw, &sb_clen, &sb_bn, &sb_pin) != 0)
+    for (size_t i = 0u; i < px->n; i++) {
+        for (uint64_t pos = px->at[i], last = px->at[i + 1u] - 1u;; pos = last) {
+            if (pos / FOR64_SUPER != k.b) {
+                if (get_block(c, pos / FOR64_SUPER, &k) != 0)
                     return -1;
-                cur_sb = sb;
-                cur_sub = SIZE_MAX;
                 if (!told && ahead_due()) {
-                    tell_cuts(c->g, pos, tile_hi, &raw_cnt[i], ne - i);
+                    tell_cuts(c->g, px, i);
                     told = 1;
                 }
             }
-            if (sub != cur_sub) {
-                if (for64_decode_subblock(sb_raw, sb_clen, sb_bn, sub, sub_keys, &sub_m) != 0) {
-                    blkcache_release(sb_pin);
-                    cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock FOR-64 sub-block decode failed", sb);
+            if (pos / FOR64_BLOCK != unpacked) {
+                unpacked = pos / FOR64_BLOCK;
+                if (block_keys(c, &k, (size_t)(pos % FOR64_SUPER / FOR64_BLOCK), keys) == 0u)
                     return -1;
-                }
-                cur_sub = sub;
             }
-            if (in_sub >= sub_m) {
-                blkcache_release(sb_pin);
-                cursor_set_err(c, GPT2_E_CORRUPT, 0, "pyramid cut index out of sub-block bounds", p);
-                return -1;
-            }
-            uint64_t code = sub_keys[in_sub];
-            if (code < low || code > high || (uint16_t)((code >> pshift) & 0xFFFFu) != cells[i]) {
-                blkcache_release(sb_pin);
-                cursor_set_err(c, GPT2_E_CORRUPT, 0, "pyramid pixel boundaries disagree with superblocks", p);
-                return -1;
-            }
+            const uint64_t key = keys[pos % FOR64_BLOCK];
+            if (key < t->low || key > t->high || (uint16_t)(key >> t->shift) != px->cell[i])
+                return corrupt(c, "pyramid pixel boundaries disagree with superblocks", pos);
+            if (pos == last)
+                break;
         }
-        pos += cnt;
-    }
-    blkcache_release(sb_pin);
-    if (pos != tile_hi) {
-        cursor_set_err(c, GPT2_E_CORRUPT, 0, "pyramid pixel slice total mismatch", tile_lo);
-        return -1;
     }
     return 0;
 }
@@ -4553,17 +4021,24 @@ static int verify_pyr_pixel_cuts(struct gpt2_cursor *c, unsigned zoom, uint64_t 
 #define TIMES_NS_LOOK 3u      /* to see in memory whether the box's edge cuts a block */
 #define TIMES_NS_BLOCK 700u   /* to get a block */
 #define TIMES_NS_64 110u      /* and to unpack 64 of its keys and compare them */
+#define TIMES_NS_READ 9600u   /* more exactly, on the way: to read a block, to check it, and to see of all its 64s whether the edge cuts them */
+#define TIMES_NS_TOLD 1000000u /* (after so many the one who asked hears of it) */
 #define PLACE_NS_BLOCK 8000u  /* by place: a block that the box's edge cuts, with the questions to the time index that come of it */
 #define PLACE_NS_TILE 100000u /* a tile in the pyramid */
 #define PLACE_NS_BYTE 15u     /* and a byte of its pixels, */
 #define PLACE_NS_CHUNK 300u   /* and a chunk of the time index: its points lie in so many, and no more are read than it has pixels */
 #define PLACE_NS_POINT 10u    /* a point of a tile that isn't in the pyramid */
 
-/* The header's record of the points by time, or of the first section that this program doesn't know. NULL: there is none. */
-static SELDOM const unsigned char *section_record(const struct gpt2_file *g, int known)
+int gpt2_section_known(const unsigned char name[4])
+{
+    return memcmp(name, GPT2_TIME_ORDER, 4u) == 0 || memcmp(name, GPT2_SECONDS, 4u) == 0 || memcmp(name, GPT2_VALUES, 4u) == 0;
+}
+
+/* The header's record of a section, or without a name of the first one that this program doesn't know. NULL: there is none. */
+static SELDOM const unsigned char *section_record(const struct gpt2_file *g, const char *name)
 {
     for (const unsigned char *rec = g->open_hdr + 408u; rec < g->open_hdr + 504u && rec[0] != 0u; rec += 24u) {
-        if (memcmp(rec, GPT2_SECONDS, 4u) != 0 && (memcmp(rec, GPT2_TIME_ORDER, 4u) == 0) == known)
+        if (name != NULL ? memcmp(rec, name, 4u) == 0 : !gpt2_section_known(rec))
             return rec;
     }
     return NULL;
@@ -4571,7 +4046,7 @@ static SELDOM const unsigned char *section_record(const struct gpt2_file *g, int
 
 int gpt2_unknown_section(const struct gpt2_file *g, char name[5])
 {
-    const unsigned char *rec = section_record(g, 0);
+    const unsigned char *rec = section_record(g, NULL);
     if (rec == NULL)
         return 0;
     memcpy(name, rec, 4u);
@@ -4579,33 +4054,53 @@ int gpt2_unknown_section(const struct gpt2_file *g, char name[5])
     return 1;
 }
 
-uint64_t gpt2_time_order_bytes(const struct gpt2_file *g)
+uint64_t gpt2_section_bytes(const struct gpt2_file *g, const char *name)
 {
-    const unsigned char *rec = section_record(g, 1);
+    const unsigned char *rec = section_record(g, name);
     return rec != NULL ? load_le64(rec + 16) : 0u;
 }
 
-enum { OUTSIDE, CUT, INSIDE };
+uint64_t gpt2_time_order_bytes(const struct gpt2_file *g)
+{
+    return gpt2_section_bytes(g, GPT2_TIME_ORDER);
+}
+
+const struct values *gpt2_values(const struct gpt2_file *g)
+{
+    return g->values.columns.n != 0u ? &g->values : NULL;
+}
+
+uint32_t gpt2_block_points(const struct gpt2_file *g, unsigned order, uint64_t b)
+{
+    return order == 0u ? (uint32_t)sb_point_count(g, b) : (uint32_t)place_of(g, g->block_count + b).n;
+}
+
 #define X_BITS UINT64_C(0x5555555555555555)
 
-/* Points whose keys go from `first` to `last`, against a box. All of them have the bits before the first that differs, so they
- * lie in a square, or in half of one. */
-static int against_box(const struct gpt2_box *q, uint64_t first, uint64_t last)
+/* Points whose keys go from `first` to `last` have the bits before the first that differs, so they lie in a square, or in half of one: its corners. */
+static uint64_t square_of(uint64_t first, uint64_t last, uint64_t *high)
 {
     uint64_t free = first ^ last; /* becomes all bits from the first that differs on */
     for (unsigned s = 1u; s < 64u; s *= 2u)
         free |= free >> s;
-    const uint64_t low = first & ~free, high = first | free;
+    *high = first | free;
+    return first & ~free;
+}
+
+static enum gpt2_square against_box(const struct gpt2_box *q, uint64_t first, uint64_t last)
+{
+    uint64_t high;
+    const uint64_t low = square_of(first, last, &high);
     if ((high & X_BITS) < q->x0 || (low & X_BITS) > q->x1 || (high & ~X_BITS) < q->y0 || (low & ~X_BITS) > q->y1)
-        return OUTSIDE;
-    return (low & X_BITS) >= q->x0 && (high & X_BITS) <= q->x1 && (low & ~X_BITS) >= q->y0 && (high & ~X_BITS) <= q->y1 ? INSIDE : CUT;
+        return GPT2_OUTSIDE;
+    return (low & X_BITS) >= q->x0 && (high & X_BITS) <= q->x1 && (low & ~X_BITS) >= q->y0 && (high & ~X_BITS) <= q->y1 ? GPT2_INSIDE : GPT2_CUT;
 }
 
 /* How many of the blocks a..b-1 the box's edge cuts, as far as their first keys tell. `last`: no key of the last block is above
  * it. Ends as soon as it is more than `most`. */
 static uint64_t cut_blocks(const struct gpt2_box *q, const uint64_t *first_keys, uint64_t a, uint64_t b, uint64_t last, uint64_t most)
 {
-    if (a >= b || against_box(q, first_keys[a], last) != CUT)
+    if (a >= b || against_box(q, first_keys[a], last) != GPT2_CUT)
         return 0u;
     if (b - a == 1u)
         return 1u;
@@ -4614,12 +4109,22 @@ static uint64_t cut_blocks(const struct gpt2_box *q, const uint64_t *first_keys,
     return n > most ? n : n + cut_blocks(q, first_keys, mid, b, last, most - n);
 }
 
+/* And how many aren't outside of it. */
+static uint64_t box_blocks(const struct gpt2_box *q, const uint64_t *first_keys, uint64_t a, uint64_t b, uint64_t last)
+{
+    const enum gpt2_square how = a < b ? against_box(q, first_keys[a], last) : GPT2_OUTSIDE;
+    if (how != GPT2_CUT || b - a == 1u)
+        return how == GPT2_OUTSIDE ? 0u : b - a;
+    const uint64_t mid = a + (b - a) / 2u;
+    return box_blocks(q, first_keys, a, mid, first_keys[mid]) + box_blocks(q, first_keys, mid, b, last);
+}
+
 /* Those of the blocks a..b-1 will be read that the box's edge cuts, all of them without a box. `last` as above. The blocks are counted
  * from `base`: 0, the first in the order of places, or the first in the order of times. */
-static void tell_blocks(struct ahead *soon, const struct gpt2_file *g, const struct gpt2_box *q, uint64_t base, uint64_t a, uint64_t b, uint64_t last)
+static SMALL void tell_blocks(struct ahead *soon, const struct gpt2_file *g, const struct gpt2_box *q, uint64_t base, uint64_t a, uint64_t b, uint64_t last)
 {
     const uint64_t *first_keys = base == 0u ? g->first_keys : g->times.first_keys;
-    if (a >= b || (q != NULL && against_box(q, first_keys[a], last) != CUT))
+    if (a >= b || (q != NULL && against_box(q, first_keys[a], last) != GPT2_CUT))
         return;
     if (b - a > 1u) {
         const uint64_t mid = a + (b - a) / 2u;
@@ -4628,7 +4133,7 @@ static void tell_blocks(struct ahead *soon, const struct gpt2_file *g, const str
         return;
     }
     struct blkcache *cache = gpt2_active_cache(g);
-    struct blkcache_entry *here = cache != NULL ? blkcache_get(cache, sb_cache_key(g, base + a)) : NULL;
+    struct blkcache_entry *here = cache != NULL ? blkcache_get(cache, piece_key(gpt2_dataset_id(g), BLKCACHE_GPT2_SB, base + a)) : NULL;
     if (here == NULL) {
         const uint64_t *offs = base == 0u ? g->block_offs : g->times.offs;
         ahead_add(soon, offs[a], offs[a + 1u] - offs[a]);
@@ -4644,7 +4149,7 @@ void gpt2_expect_box(struct gpt2_cursor *c, const struct gpt2_box *box)
     c->expected_to = c->g->block_count;
 }
 
-static void tell_expected(struct gpt2_cursor *c)
+static SMALL void tell_expected(struct gpt2_cursor *c)
 {
     if (c->expects == EXPECTS_NOTHING || !ahead_due())
         return;
@@ -4654,7 +4159,7 @@ static void tell_expected(struct gpt2_cursor *c)
     c->expects = EXPECTS_NOTHING;
 }
 
-/* A question about the points in the order of times: how many are in a box, or in each pixel of a tile. */
+/* A question about the points in the order of times: how many are in a box, or in each pixel of a tile, or which ones. */
 struct times_query {
     uint32_t lo, hi, from, end; /* the window, as in struct wm_time_filter */
     uint64_t low, high;         /* only keys in low..high matter */
@@ -4666,71 +4171,66 @@ struct times_query {
     struct wm_run *run;   /* there: points that count if their seconds are in the window; NULL in a bucket that counts as a whole */
     size_t runs;
     uint64_t at; /* there: where the seconds begin of the points that are looked at */
+    /* which ones: */
+    int (*fn)(void *ctx, struct wm_run *run, size_t n, uint64_t ns);
+    void *ctx;
+    struct wm_run *room;
+    const struct gpt2_where *where; /* its shape */
+    uint32_t bucket;
+    uint64_t ns;
 };
 
-/* So many runs are collected before their seconds are read. */
-#define TIMES_RUNS 8192u
-
 /* The question for a window, which may begin before the file's points and end after them. */
-static struct times_query times_in(const struct gpt2_file *g, const struct wm_time_filter *in, uint64_t low, uint64_t high)
+static SMALL struct times_query times_in(const struct gpt2_file *g, const struct wm_time_filter *in, uint64_t low, uint64_t high)
 {
-    const struct wm_params *p = wm_get_params(g->wm);
-    const uint32_t last = g->times.buckets - 1u, first = wm_bucket_of(p, p->t_min);
+    const uint32_t last = g->times.buckets - 1u, first = wm_first_bucket(wm_get_params(g->wm));
     return (struct times_query){.lo = in->lo < first && first <= in->hi ? first : in->lo, .hi = in->hi < last ? in->hi : last, .from = in->from, .end = in->hi <= last ? in->end : 0u,
                                 .low = low, .high = high};
 }
 
 /* The blocks of a bucket that can have keys in low..high: from *a to before *b. */
-static void times_blocks(const struct time_order *t, uint32_t bucket, uint64_t low, uint64_t high, uint64_t *a, uint64_t *b)
+static SMALL void times_blocks(const struct time_order *t, uint32_t bucket, uint64_t low, uint64_t high, uint64_t *a, uint64_t *b)
 {
-    const uint64_t begin = t->blocks_at[bucket];
-    uint64_t lo = begin, end = t->blocks_at[bucket + 1u];
-    for (uint64_t hi = end; lo < hi;) { /* the first block that starts at `low` or after */
-        const uint64_t mid = lo + (hi - lo) / 2u;
-        if (t->first_keys[mid] < low)
-            lo = mid + 1u;
-        else
-            hi = mid;
-    }
-    *a = lo > begin ? lo - 1u : lo;
-    while (lo < end) { /* the first that starts after `high` */
-        const uint64_t mid = lo + (end - lo) / 2u;
-        if (t->first_keys[mid] <= high)
-            lo = mid + 1u;
-        else
-            end = mid;
-    }
-    *b = lo;
+    const uint64_t begin = t->blocks_at[bucket], end = t->blocks_at[bucket + 1u];
+    const uint64_t first = first_from(t->first_keys, begin, end, low); /* starts at `low` or after */
+    *a = first > begin ? first - 1u : first;
+    *b = high < UINT64_MAX ? first_from(t->first_keys, first, end, high + 1u) : end;
 }
 
 /* The points at..at+n-1 of those that are looked at, at most 4,096, are in the box or have this key and so its pixel. */
 static void times_note(struct times_query *q, size_t at, uint32_t n, uint64_t key)
 {
-    const uint32_t pixel = q->box == NULL ? morton_cell_to_rowidx((uint16_t)(key >> q->shift)) : 0u;
+    const uint32_t group = q->box == NULL ? morton_cell_to_rowidx((uint16_t)(key >> q->shift)) : q->bucket;
     if (q->run != NULL) {
         struct wm_run *r = q->run + q->runs;
-        if (q->runs > 0u && r[-1].prefix == pixel && r[-1].pos + r[-1].n == q->at + at && r[-1].n < UINT32_MAX / 2u) {
+        if (q->runs > 0u && r[-1].prefix == group && r[-1].pos + r[-1].n == q->at + at && r[-1].n < UINT32_MAX / 2u) {
             r[-1].n += n;
         } else {
-            *r = (struct wm_run){.pos = q->at + at, .n = n, .prefix = pixel};
+            *r = (struct wm_run){.pos = q->at + at, .n = n, .prefix = group};
             q->runs++;
         }
         return;
     }
     if (q->box == NULL)
-        q->counts[pixel] += n;
+        q->counts[group] += n;
     q->found += n;
 }
 
 /* n points have keys from `first` to `last`. If that says all there is to know about them it is noted, and 0 returned; 1: the
  * keys are needed. */
-static int times_look(struct times_query *q, uint64_t first, uint64_t last, uint32_t n)
+static HOT int times_look(struct times_query *q, uint64_t first, uint64_t last, uint32_t n)
 {
-    const int how = q->box != NULL ? against_box(q->box, first, last)
-                  : first < q->low || last > q->high || first >> q->shift != last >> q->shift ? CUT : INSIDE;
-    if (how == INSIDE)
+    enum gpt2_square how = q->box != NULL ? against_box(q->box, first, last)
+                         : first < q->low || last > q->high || first >> q->shift != last >> q->shift ? GPT2_CUT : GPT2_INSIDE;
+    if (q->where != NULL && how != GPT2_OUTSIDE) {
+        uint64_t high;
+        const uint64_t low = square_of(first, last, &high);
+        const enum gpt2_square in_shape = q->where->shape(q->where->ctx, low, high);
+        how = in_shape < how ? in_shape : how;
+    }
+    if (how == GPT2_INSIDE)
         times_note(q, 0u, n, first);
-    return how == CUT;
+    return how == GPT2_CUT;
 }
 
 static int in_box(const struct gpt2_box *q, uint64_t key)
@@ -4739,7 +4239,7 @@ static int in_box(const struct gpt2_box *q, uint64_t key)
     return (x >= q->x0) & (x <= q->x1) & (y >= q->y0) & (y <= q->y1);
 }
 
-static void times_take(struct times_query *q, const uint64_t *keys, size_t n)
+static HOT void times_take(struct times_query *q, const uint64_t *keys, size_t n)
 {
     if (q->box != NULL && q->run == NULL) {
         const struct gpt2_box box = *q->box;
@@ -4748,24 +4248,26 @@ static void times_take(struct times_query *q, const uint64_t *keys, size_t n)
         return;
     }
     for (size_t i = 0u; i < n; i++) {
-        if (q->box != NULL ? in_box(q->box, keys[i]) : keys[i] >= q->low && keys[i] <= q->high)
+        if ((q->box != NULL ? in_box(q->box, keys[i]) : keys[i] >= q->low && keys[i] <= q->high) &&
+            (q->where == NULL || q->where->shape(q->where->ctx, keys[i], keys[i]) != GPT2_OUTSIDE))
             times_note(q, i, 1u, keys[i]);
     }
 }
 
-/* Reads the seconds of the points in the runs: those from `first` to `last` count. */
-static int times_seconds(struct gpt2_cursor *c, struct times_query *q, uint32_t first, uint32_t last)
+/* Somebody wants to know the points in the runs; or else reads their seconds: those from `first` to `last` count. */
+static SMALL int times_flush(struct gpt2_cursor *c, struct times_query *q, uint32_t first, uint32_t last)
 {
     const size_t n = q->runs;
+    const uint64_t ns = q->ns;
     q->runs = 0u;
-    if (wm_runs_count(q->wm, n, first, last, q->counts, &q->found) == 0)
-        return 0;
-    cursor_set_err(c, map_wm_err(wm_cursor_error(q->wm)), wm_cursor_errno(q->wm), "reading the points' seconds failed", 0u);
-    return -1;
+    q->ns = 0u;
+    if (q->fn != NULL)
+        return q->fn(q->ctx, q->room, n, ns) != 0 ? -1 : 0;
+    return wm_runs_count(q->wm, n, first, last, q->counts, &q->found) == 0 ? 0 : wm_failed(c, q->wm);
 }
 
 /* The blocks of the buckets from k on that the walk will read. */
-static void times_tell(const struct gpt2_file *g, const struct times_query *q, uint32_t k)
+static SMALL void times_tell(const struct gpt2_file *g, const struct times_query *q, uint32_t k)
 {
     struct ahead soon = {.fd = g->fd};
     for (; k <= q->hi; k++) {
@@ -4777,67 +4279,61 @@ static void times_tell(const struct gpt2_file *g, const struct times_query *q, u
 }
 
 /* Answers the question. Returns 0 or -1. */
-static int times_walk(struct gpt2_cursor *c, struct times_query *q)
+static SMALL int times_walk(struct gpt2_cursor *c, struct times_query *q)
 {
     tilefile_explain_inc_by_time();
     int told = 0;
     const struct gpt2_file *g = c->g;
     const struct time_order *t = &g->times;
-    struct wm_run *const room = q->from != 0u || q->end != 0u ? wm_runs(q->wm, TIMES_RUNS) : NULL;
-    if (room == NULL && (q->from != 0u || q->end != 0u)) {
-        cursor_set_err(c, GPT2_E_NOMEM, ENOMEM, "out of memory for the points' seconds", 0u);
-        return -1;
-    }
+    if (q->fn == NULL && (q->from != 0u || q->end != 0u) && (q->room = wm_runs(q->wm, GPT2_RUNS)) == NULL)
+        return gpt2_cursor_fail(c, GPT2_E_NOMEM, ENOMEM, "out of memory for the points' seconds", 0u);
     for (uint32_t k = q->lo; k <= q->hi; k++) {
         const uint32_t first_second = k == q->lo ? q->from : 0u, last_second = (k == q->hi ? q->end : 0u) - 1u; /* none: the largest number */
-        q->run = first_second != 0u || last_second != UINT32_MAX ? room : NULL;
-        const uint64_t seconds_at = q->run != NULL ? t->seconds_at[k] : 0u;
+        q->run = q->fn != NULL || first_second != 0u || last_second != UINT32_MAX ? q->room : NULL;
+        q->bucket = q->fn != NULL ? k : 0u;
+        const uint64_t runs_at = q->fn != NULL ? t->blocks_at[k] * FOR64_SUPER : q->run != NULL ? t->seconds_at[k] : 0u;
         uint64_t b, end;
         times_blocks(t, k, q->low, q->high, &b, &end);
         for (; b < end; b++) {
             const uint64_t block = g->block_count + b;
             const uint64_t last = b + 1u < t->blocks_at[k + 1u] ? t->first_keys[b + 1u] : UINT64_MAX;
             const uint64_t before = (b - t->blocks_at[k]) * FOR64_SUPER, points = bucket_points(t, k) - before;
-            if (q->runs > TIMES_RUNS - FOR64_SUPER && times_seconds(c, q, first_second, last_second) != 0)
+            if ((q->runs > GPT2_RUNS - FOR64_SUPER || (q->fn != NULL && q->ns > TIMES_NS_TOLD)) && times_flush(c, q, first_second, last_second) != 0)
                 return -1;
-            q->at = seconds_at + before;
+            q->at = runs_at + before;
             if (!times_look(q, t->first_keys[b], last, points < FOR64_SUPER ? (uint32_t)points : FOR64_SUPER))
                 continue;
-            const unsigned char *raw = NULL;
-            size_t len = 0u, n = 0u;
-            struct blkcache_entry *pin = NULL;
-            if (sb_fetch_verified(c, block, 1, &raw, &len, &n, &pin) != 0)
+            struct block here;
+            if (get_block(c, block, &here) != 0)
                 return -1;
             if (!told && ahead_due()) {
                 times_tell(g, q, k);
                 told = 1;
             }
-            uint64_t first = for64_subblock_base(raw, 0u);
-            for (size_t i = 0u; i < n && first <= q->high; i += FOR64_BLOCK) {
-                const uint64_t next = i + FOR64_BLOCK < n ? for64_subblock_base(raw, i / FOR64_BLOCK + 1u) : last;
+            uint64_t first = for64_subblock_base(here.raw, 0u);
+            q->ns += TIMES_NS_READ;
+            for (size_t i = 0u; i < here.n && first <= q->high; i += FOR64_BLOCK) {
+                const uint64_t next = i + FOR64_BLOCK < here.n ? for64_subblock_base(here.raw, i / FOR64_BLOCK + 1u) : last;
                 uint64_t keys[FOR64_BLOCK];
-                size_t m = n - i < FOR64_BLOCK ? n - i : FOR64_BLOCK;
-                q->at = seconds_at + before + i;
+                const size_t m = here.n - i < FOR64_BLOCK ? here.n - i : FOR64_BLOCK;
+                q->at = runs_at + before + i;
                 if (next >= q->low && times_look(q, first, next, (uint32_t)m)) {
-                    if (for64_decode_subblock(raw, len, n, i / FOR64_BLOCK, keys, &m) != 0) {
-                        blkcache_release(pin);
-                        cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock FOR-64 sub-block decode failed", block);
+                    q->ns += TIMES_NS_64;
+                    if (block_keys(c, &here, i / FOR64_BLOCK, keys) != m)
                         return -1;
-                    }
                     times_take(q, keys, m);
                 }
                 first = next;
             }
-            blkcache_release(pin);
         }
-        if (q->runs > 0u && times_seconds(c, q, first_second, last_second) != 0)
+        if (q->runs > 0u && q->fn == NULL && times_flush(c, q, first_second, last_second) != 0)
             return -1;
     }
-    return 0;
+    return q->fn != NULL ? times_flush(c, q, 0u, 0u) : 0;
 }
 
-/* What a walk takes, in nanoseconds, as far as the directory tells: judged from at most 16 of its buckets. */
-static uint64_t times_cost(const struct gpt2_file *g, const struct times_query *q)
+/* What a walk takes, in nanoseconds, as far as the directory tells: judged from at most 16 of its buckets. share: of all points so many may lie in the box. */
+static SMALL uint64_t times_cost(const struct gpt2_file *g, const struct times_query *q, double share)
 {
     const struct time_order *t = &g->times;
     const uint32_t all = q->hi - q->lo + 1u, looks = all < 16u ? all : 16u;
@@ -4851,11 +4347,15 @@ static uint64_t times_cost(const struct gpt2_file *g, const struct times_query *
         const uint64_t last = b < t->blocks_at[k + 1u] ? t->first_keys[b] : UINT64_MAX;
         const uint64_t blocks = q->box == NULL ? b - a : cut_blocks(q->box, t->first_keys, a, b, last, UINT64_MAX);
         cost += TIMES_NS_BUCKET + (b - a) * TIMES_NS_LOOK + blocks * (TIMES_NS_BLOCK + (points < FOR64_SUPER ? points : FOR64_SUPER) * TIMES_NS_64 / 64u);
+        if (q->where != NULL) { /* a shape's edge goes through all groups of 64 points if they are few, and else through 4 times as many as lie side by side */
+            const double in = (double)points * share;
+            cost += (uint64_t)(2.0 * (double)(b - a) + (in < 1024.0 ? in : 32.0 * sqrt(in))) * q->where->ns;
+        }
     }
     return cost * all / looks;
 }
 
-static struct times_query times_box(const struct gpt2_file *g, const struct wm_time_filter *in, const struct gpt2_box *box)
+static SMALL struct times_query times_box(const struct gpt2_file *g, const struct wm_time_filter *in, const struct gpt2_box *box)
 {
     struct times_query q = times_in(g, in, box->x0 | box->y0, box->x1 | box->y1);
     q.box = box;
@@ -4869,29 +4369,30 @@ void gpt2_set_way_for_test(int way)
     way_for_test = way;
 }
 
+int gpt2_way_for_test(void)
+{
+    return way_for_test;
+}
+
 int gpt2_time_order_faster(const struct gpt2_file *g, const struct wm_time_filter *in, const struct gpt2_box *box)
 {
     if (g->times.buckets == 0u || in->lo >= g->times.buckets || way_for_test != 0)
         return g->times.buckets != 0u && way_for_test == 2;
     const struct times_query q = times_box(g, in, box); /* that a cut bucket's seconds are needed, too, is so by place as well */
-    const uint64_t most = times_cost(g, &q) / PLACE_NS_BLOCK;
+    const uint64_t most = times_cost(g, &q, 0.0) / PLACE_NS_BLOCK;
     return cut_blocks(box, g->first_keys, 0u, g->block_count, UINT64_MAX, most) > most;
 }
 
-int gpt2_time_order_count(struct gpt2_cursor *c, const struct wm_time_filter *in, const struct gpt2_box *box, uint64_t *count_out)
+SMALL int gpt2_time_order_count(struct gpt2_cursor *c, const struct wm_time_filter *in, const struct gpt2_box *box, uint64_t *count_out)
 {
     const int cut = in->from != 0u || in->end != 0u;
-    if (c->g->times.buckets == 0u || (cut && (c->g->times.seconds_at == NULL || !wm_get_params(c->g->wm)->seconds))) {
-        cursor_set_err(c, GPT2_E_ARG, 0, "no points in the order of times, or none with their seconds", 0u);
-        return -1;
-    }
+    if (c->g->times.buckets == 0u || (cut && (c->g->times.seconds_at == NULL || !wm_get_params(c->g->wm)->seconds)))
+        return gpt2_cursor_fail(c, GPT2_E_ARG, 0, "no points in the order of times, or none with their seconds", 0u);
     struct times_query q = times_box(c->g, in, box);
     if (cut) {
         q.wm = wm_cursor_acquire(c->g->wm);
-        if (q.wm == NULL) {
-            cursor_set_err(c, GPT2_E_NOMEM, ENOMEM, "out of memory for the points' seconds", 0u);
-            return -1;
-        }
+        if (q.wm == NULL)
+            return gpt2_cursor_fail(c, GPT2_E_NOMEM, ENOMEM, "out of memory for the points' seconds", 0u);
     }
     const int rc = times_walk(c, &q);
     wm_cursor_release(q.wm);
@@ -4900,56 +4401,77 @@ int gpt2_time_order_count(struct gpt2_cursor *c, const struct wm_time_filter *in
     return rc;
 }
 
-struct sparse_morton_ctx {
-    uint64_t low;
-    uint64_t high;
-    unsigned pshift;
-    uint16_t *cells;
-    uint64_t *raw_cnt;
-    size_t ne;
-    uint64_t total;
-    int corrupt;
+/* The question which points of a window lie somewhere. Returns -1 if there is none that the points by time can answer. */
+static SMALL int times_which(const struct gpt2_file *g, const struct wm_time_filter *in, const struct gpt2_where *where, struct times_query *q)
+{
+    struct tile t = {0};
+    if ((where->box == NULL && tile_of(where->zoom, where->x, where->y, &t) != 0) || g->times.buckets == 0u || in->lo >= g->times.buckets)
+        return -1;
+    *q = where->box != NULL ? times_box(g, in, where->box) : times_in(g, in, t.low, t.high);
+    q->shift = t.shift;
+    q->where = where->shape != NULL ? where : NULL;
+    return q->from != 0u || q->end != 0u ? -1 : 0;
+}
+
+SMALL uint64_t gpt2_time_order_cost(const struct gpt2_file *g, const struct wm_time_filter *in, const struct gpt2_where *where, uint64_t *points, uint64_t *find)
+{
+    struct times_query q;
+    struct tile t = {0};
+    uint64_t blocks = 0u;
+    *find = 0u;
+    if (where->box != NULL) {
+        blocks = box_blocks(where->box, g->first_keys, 0u, g->block_count, UINT64_MAX);
+        *find = cut_blocks(where->box, g->first_keys, 0u, g->block_count, UINT64_MAX, UINT64_MAX) * PLACE_NS_BLOCK;
+    } else if (tile_of(where->zoom, where->x, where->y, &t) == 0) {
+        const uint64_t first = first_from(g->first_keys, 0u, g->block_count, t.low);
+        const uint64_t end = t.high < UINT64_MAX ? first_from(g->first_keys, first, g->block_count, t.high + 1u) : g->block_count;
+        blocks = end - first + (first > 0u);
+    }
+    *points = blocks * FOR64_SUPER < g->header.count ? blocks * FOR64_SUPER : g->header.count;
+    if (times_which(g, in, where, &q) != 0 || way_for_test == 1)
+        return UINT64_MAX;
+    return way_for_test == 2 ? 0u : times_cost(g, &q, (double)*points / (double)g->header.count);
+}
+
+SMALL int gpt2_time_order_runs(struct gpt2_cursor *c, const struct wm_time_filter *in, const struct gpt2_where *where, struct wm_run room[GPT2_RUNS],
+                         int (*fn)(void *ctx, struct wm_run *run, size_t n, uint64_t ns), void *ctx)
+{
+    struct times_query q;
+    if (times_which(c->g, in, where, &q) != 0)
+        return gpt2_cursor_fail(c, GPT2_E_ARG, 0, "no points in the order of times, or a window that cuts one", 0u);
+    q.room = room;
+    q.fn = fn;
+    q.ctx = ctx;
+    return times_walk(c, &q);
+}
+
+/* A tile that isn't in the pyramid: its keys tell which pixels it has. */
+struct collect {
+    unsigned shift;
+    struct pixels *px;
 };
 
-static int sparse_morton_scan_cb(const uint64_t *keys, size_t n, void *uctx)
+static HOT int collect_pixels(const uint64_t *keys, size_t n, void *ctx)
 {
-    struct sparse_morton_ctx *ctx = uctx;
-    uint64_t low = ctx->low, high = ctx->high;
-    unsigned pshift = ctx->pshift;
+    const struct collect *const q = ctx;
+    struct pixels *const px = q->px;
     for (size_t i = 0u; i < n; i++) {
-        uint64_t code = keys[i];
-        if (code < low || code > high) {
-            ctx->corrupt = 1;
-            return 1;
+        const uint16_t cell = (uint16_t)(keys[i] >> q->shift);
+        if (px->n > 0u && px->cell[px->n - 1u] == cell) {
+            px->points[px->n - 1u]++;
+            continue;
         }
-        uint16_t cell = (uint16_t)((code >> pshift) & 0xFFFFu);
-        if (ctx->ne > 0u) {
-            uint16_t prev = ctx->cells[ctx->ne - 1u];
-            if (cell < prev) {
-                ctx->corrupt = 1;
-                return 1;
-            }
-            if (cell == prev) {
-                ctx->raw_cnt[ctx->ne - 1u]++;
-                ctx->total++;
-                continue;
-            }
-        }
-        if (ctx->ne >= GPT2_TILE_PIXELS) {
-            ctx->corrupt = 1;
-            return 1;
-        }
-        ctx->cells[ctx->ne] = cell;
-        ctx->raw_cnt[ctx->ne] = 1u;
-        ctx->ne++;
-        ctx->total++;
+        if (px->n == GPT2_TILE_PIXELS)
+            return 1; /* never, because the keys are in order */
+        px->cell[px->n] = cell;
+        px->points[px->n++] = 1u;
     }
     return 0;
 }
 
 /* 1 if a tile's pixels are counted faster in the order of times. By place, the time index is asked for each pixel that has points
  * at any time: the tile has `points` of them, and the entry `pe` in the pyramid, or NULL. */
-static int tile_by_time(const struct gpt2_file *g, const struct times_query *q, uint64_t points, const struct gpt2_pentry *pe)
+static SMALL int tile_by_time(const struct gpt2_file *g, const struct times_query *q, uint64_t points, const struct gpt2_pentry *pe)
 {
     if (g->times.buckets == 0u || way_for_test != 0)
         return g->times.buckets != 0u && way_for_test == 2;
@@ -4958,396 +4480,224 @@ static int tile_by_time(const struct gpt2_file *g, const struct times_query *q, 
         const uint64_t chunks = points / (WM_LINE_BITS * WM_CHUNK_LINES), pixels = pe->comp_len / 4u;
         place = PLACE_NS_TILE + (uint64_t)pe->comp_len * PLACE_NS_BYTE + (chunks < pixels ? chunks : pixels) * PLACE_NS_CHUNK;
     }
-    return times_cost(g, q) < place;
+    return times_cost(g, q, 0.0) < place;
 }
 
-int gpt2_tile_counts_time(const struct gpt2_file *g, unsigned zoom, uint32_t x, uint32_t y,
-                          const struct wm_time_filter *flt, uint64_t counts[GPT2_TILE_PIXELS],
-                          uint64_t *points_out, enum gpt2_err_code *err_out)
+/* The pixels' points in a window that has few of them. *sum: of all pixels. */
+static SMALL int count_few(struct gpt2_cursor *c, struct wm_cursor *w, const struct wm_time_filter *in, struct pixels *px, uint64_t *counts, uint64_t *sum)
 {
-    enum gpt2_err_code local_err = GPT2_OK;
-    if (err_out == NULL)
-        err_out = &local_err;
-    *err_out = GPT2_OK;
-
-    if (g == NULL || flt == NULL || counts == NULL || points_out == NULL || zoom > GEO_MAX_ZOOM ||
-        ((uint64_t)x >> zoom) != 0u || ((uint64_t)y >> zoom) != 0u) {
-        *err_out = GPT2_E_ARG;
-        return -1;
+    if (px->few == NULL && (px->few = sys_malloc(sizeof *px->few)) == NULL)
+        return gpt2_cursor_fail(c, GPT2_E_NOMEM, ENOMEM, "out of memory for a tile's few points", 0u);
+    struct few *const f = px->few;
+    size_t squares = 0u, asked = 0u;
+    for (size_t i = 0u; i < px->n; i++) {
+        if (i == 0u || px->cell[i] >> 4 != px->cell[i - 1u] >> 4)
+            f->start[squares++] = (uint32_t)i;
     }
-    memset(counts, 0, GPT2_TILE_PIXELS * sizeof counts[0]);
-    *points_out = 0;
+    f->start[squares] = (uint32_t)px->n;
+    for (size_t j = 0u; j < squares; j++)
+        f->ask[j] = (struct wm_interval){px->at[f->start[j]], px->at[f->start[j + 1u]]};
+    if (wm_window_count_many(w, f->ask, squares, in, f->found) != 0)
+        return wm_failed(c, w);
+    for (size_t j = 0u; j < squares; j++) {
+        for (uint32_t i = f->start[j]; f->found[j] != 0u && i < f->start[j + 1u]; i++) {
+            f->which[asked] = i;
+            f->ask[asked++] = (struct wm_interval){px->at[i], px->at[i + 1u]};
+        }
+    }
+    if (wm_window_count_many(w, f->ask, asked, in, f->found) != 0)
+        return wm_failed(c, w);
+    for (size_t k = 0u; k < asked; k++) {
+        counts[morton_cell_to_rowidx(px->cell[f->which[k]])] = f->found[k];
+        *sum += f->found[k];
+    }
+    return 0;
+}
 
-    if (g->header.count == 0u)
+/* A tile's points are those from `from` to before `to`; e: what the pyramid's index says about it, or NULL, and that is entry `entry`. */
+struct range {
+    uint64_t from, to;
+    const struct gpt2_pentry *e;
+    size_t entry;
+};
+
+static SMALL int range_of(struct gpt2_cursor *c, const struct tile *t, struct range *r)
+{
+    const struct gpt2_file *const g = c->g;
+    if (tile_ends(c, t, &r->from, &r->to) != 0)
+        return -1;
+    const struct gpt2_pentry *const e = r->e = find_pidx(g, t->name, &r->entry);
+    if (remote_missing != 0u && e != NULL) { /* made-up ends: at least as far apart as they are to be */
+        const uint64_t last = g->header.count - e->tile_points;
+        r->from = r->from < last ? r->from : last;
+        r->to = r->from + e->tile_points;
+    }
+    const uint64_t all = r->to - r->from;
+    if (e != NULL && all != e->tile_points)
+        return corrupt(c, "pyramid tile point count disagrees with superblocks", t->name);
+    if (e == NULL && all >= g->pyr_thresh && remote_missing == 0u)
+        return corrupt(c, "dense tile missing from pyramid", t->name);
+    if (e != NULL && remote_missing == 0u && !bitset_test(g->pidx_verified, r->entry))
+        bitset_set(g->pidx_verified, r->entry);
+    return 0;
+}
+
+/* 1: the tile's pixels aren't here, and can't be made up. */
+#ifdef GPSTILES_WASM
+static SMALL int pixels_absent(const struct gpt2_file *g, const struct range *r)
+{
+    return r->e != NULL ? blob_absent(g, r->e) : remote_missing != 0u && (r->to - r->from >= g->pyr_thresh || TILE_UNKNOWN(r->entry));
+}
+#else
+#define pixels_absent(g, r) 0
+#endif
+
+/* The pixels of a tile with points, and where each one's begin. NULL: the cursor has the error. */
+static SMALL struct pixels *pixels_of(struct gpt2_cursor *c, const struct tile *t, const struct range *r)
+{
+    struct pixels *px = c->pixels;
+    if (px == NULL) {
+        px = c->pixels = sys_malloc(sizeof *px);
+        if (px == NULL) {
+            (void)gpt2_cursor_fail(c, GPT2_E_NOMEM, ENOMEM, "out of memory for a tile's pixels", 0u);
+            return NULL;
+        }
+        px->few = NULL;
+    }
+    px->n = 0u;
+    px->squares = 0u;
+    struct collect found = {t->shift, px};
+    if (r->e != NULL ? load_tile(c, t, r->entry, NULL, px) != 0
+                     : scan_blocks(c, r->from, r->to, collect_pixels, &found) != 0 || know_block(c, (r->to - 1u) / FOR64_SUPER + 1u) != 0)
+        return NULL;
+    uint64_t at = r->from;
+    for (size_t i = 0u; i < px->n; i++) {
+        px->at[i] = at;
+        at += px->points[i];
+        px->squares += i == 0u || px->cell[i] >> 4 != px->cell[i - 1u] >> 4;
+    }
+    px->at[px->n] = at;
+    if (at != r->to) {
+        (void)corrupt(c, "a tile's pixels don't have all of its points", t->name);
+        return NULL;
+    }
+    if (r->e != NULL && !gpt2_verified_test(c->g, c->g->pidx_cuts_verified, r->entry)) {
+        if (check_cuts(c, t, px) != 0)
+            return NULL;
+        bitset_set(c->g->pidx_cuts_verified, r->entry);
+    }
+    return px;
+}
+
+#ifndef GPSTILES_WASM
+SMALL int gpt2_tile_range(struct gpt2_cursor *c, unsigned zoom, uint32_t x, uint32_t y, uint64_t *from, uint64_t *to)
+{
+    struct tile t;
+    struct range r = {0};
+    if (tile_of(zoom, x, y, &t) != 0)
+        return gpt2_cursor_fail(c, GPT2_E_ARG, 0, "invalid tile address", zoom);
+    if (c->g->header.count != 0u && range_of(c, &t, &r) != 0)
+        return -1;
+    *from = r.from;
+    *to = r.to;
+    return 0;
+}
+#endif
+
+SMALL int gpt2_tile_pixels(struct gpt2_cursor *c, unsigned zoom, uint32_t x, uint32_t y, int (*fn)(void *ctx, uint64_t a, uint64_t b, uint32_t pixel), void *ctx)
+{
+    struct tile t;
+    struct range r = {0};
+    if (tile_of(zoom, x, y, &t) != 0)
+        return gpt2_cursor_fail(c, GPT2_E_ARG, 0, "invalid tile address", zoom);
+    if (c->g->header.count == 0u)
         return 0;
-    if (g->wm == NULL || (ON_SERVER(g) && !flt->active && !flt->empty)) { /* all points: the timed way below needs more pieces */
-        if (!flt->active) {
-            struct gpt2_cursor *cur = gpt2_cursor_acquire(g);
-            if (cur == NULL) {
-                gpt2_fail_err(err_out, GPT2_E_NOMEM, "out of memory allocating cursor", 0, 0, ENOMEM);
-                return -1;
-            }
-            int rc = gpt2_tile_counts(cur, zoom, x, y, counts, points_out);
-            if (rc != 0)
-                *err_out = gpt2_cursor_error(cur)->code;
-            gpt2_cursor_release(cur);
-            return rc;
-        }
-        *err_out = GPT2_E_ARG;
+    if (range_of(c, &t, &r) != 0)
         return -1;
-    }
-
-    struct gpt2_cursor *cur = gpt2_cursor_acquire(g);
-    struct wm_cursor *wcur = (flt->active && !flt->empty) ? wm_cursor_acquire(g->wm) : NULL;
-    struct time_tile_scratch *sc = cur != NULL ? cursor_ensure_time_sc(cur) : NULL;
-    if (cur == NULL || ((flt->active && !flt->empty) && wcur == NULL) || sc == NULL) {
-        wm_cursor_release(wcur);
-        gpt2_cursor_release(cur);
-        gpt2_fail_err(err_out, GPT2_E_NOMEM, "out of memory allocating timed tile state", 0, 0, ENOMEM);
-        return -1;
-    }
-
-    uint64_t low = zoom == 0u ? 0u : geo_code((uint32_t)((uint64_t)x << (32u - zoom)),
-                                              (uint32_t)((uint64_t)y << (32u - zoom)));
-    uint64_t high = zoom == 0u ? UINT64_MAX : (low | (UINT64_MAX >> (2u * zoom)));
-    uint64_t prefix = zoom == 0u ? 0u : (low >> (64u - 2u * zoom));
-    uint64_t tile_key = ((uint64_t)zoom << 48) | prefix;
-
-    uint64_t tile_lo = 0u, tile_hi = g->header.count;
-    int rc = 0;
-    if (zoom > 0u) {
-        if (gpt2_lower_bound(cur, 0u, g->header.count, low, &tile_lo, NULL) != 0 ||
-            (high < UINT64_MAX && gpt2_lower_bound(cur, tile_lo, g->header.count, high + 1u, &tile_hi, NULL) != 0)) {
-            *err_out = gpt2_cursor_error(cur)->code;
-            rc = -1;
-            goto cleanup;
-        }
-    }
-
-    /* Validate spatial pyramid presence/total BEFORE any empty-window or empty-tile return. */
-    uint64_t raw_total = tile_hi - tile_lo;
-    size_t pe_idx = 0u;
-    const struct gpt2_pentry *pe = find_pidx(g, tile_key, &pe_idx);
-    if (remote_missing != 0u && pe != NULL) { /* made-up ends: at least as far apart as they are to be */
-        const uint64_t last_lo = g->header.count - pe->tile_points;
-        tile_lo = tile_lo < last_lo ? tile_lo : last_lo;
-        tile_hi = tile_lo + pe->tile_points;
-        raw_total = pe->tile_points;
-    }
-    if (pe != NULL) {
-        if (raw_total != pe->tile_points) {
-            gpt2_fail_err(err_out, GPT2_E_CORRUPT, "pyramid tile point count disagrees with superblocks", tile_key,
-                          1, 0);
-            rc = -1;
-            goto cleanup;
-        }
-        if (!bitset_test(g->pidx_verified, pe_idx) && remote_missing == 0u)
-            bitset_set(g->pidx_verified, pe_idx);
-    } else if (raw_total >= g->pyr_thresh && remote_missing == 0u) {
-        gpt2_fail_err(err_out, GPT2_E_CORRUPT, "dense tile missing from pyramid", tile_key, 1, 0);
-        rc = -1;
-        goto cleanup;
-    }
-    if (raw_total == 0u || flt->empty)
-        goto cleanup;
-
-    uint64_t tile_total = raw_total;
-    if (flt->active) {
-        if (wm_window_count(wcur, tile_lo, tile_hi, flt, &tile_total) != 0) {
-            *err_out = map_wm_err(wm_cursor_error(wcur));
-            rc = -1;
-            goto cleanup;
-        }
-        if (tile_total > raw_total) {
-            gpt2_fail_err(err_out, GPT2_E_CORRUPT, "timed tile total exceeds raw point count", tile_lo, 1, 0);
-            rc = -1;
-            goto cleanup;
-        }
-        if (tile_total == 0u && remote_missing == 0u)
-            goto cleanup;
-    }
-    if (pe != NULL ? blob_absent(g, pe) : remote_missing != 0u && (raw_total >= g->pyr_thresh || TILE_UNKNOWN(pe_idx)))
-        goto cleanup; /* the pixels can't be made up */
-
-    struct times_query by_time = times_in(g, flt, low, high);
-    by_time.shift = 48u - 2u * zoom;
-    by_time.counts = counts;
-    by_time.wm = wcur;
-    if (tile_total < raw_total && tile_by_time(g, &by_time, raw_total, pe)) {
-        if (times_walk(cur, &by_time) != 0) {
-            *err_out = gpt2_cursor_error(cur)->code;
-            rc = -1;
-        } else if (by_time.found != tile_total) {
-            gpt2_fail_err(err_out, GPT2_E_CORRUPT, "the points by place and by time disagree", tile_key, 1, 0);
-            rc = -1;
-        }
-        *points_out = by_time.found;
-        goto cleanup;
-    }
-
-    /* Populate compact sorted Morton pixel counts (cells, row_idx, raw_cnt, pts[], nb4). */
-    size_t ne = 0u, nb4 = 0u;
-    if (pe != NULL) {
-        if (gpt2_load_pyr_blob(cur, zoom, pe_idx, pe, tile_key, NULL, sc, tile_lo, &ne, &nb4) != 0) {
-            *err_out = gpt2_cursor_error(cur)->code;
-            rc = -1;
-            goto cleanup;
-        }
-        if (ne == 0u) {
-            gpt2_fail_err(err_out, GPT2_E_CORRUPT, "dense pyramid tile has zero occupied pixels", tile_key, 1, 0);
-            rc = -1;
-            goto cleanup;
-        }
-        if (sc->pts[ne] != tile_hi) {
-            gpt2_fail_err(err_out, GPT2_E_CORRUPT, "pyramid prefix sum disagrees with tile bounds", tile_key, 1, 0);
-            rc = -1;
-            goto cleanup;
-        }
-        if (!gpt2_verified_test(g, g->pidx_cuts_verified, pe_idx)) {
-            if (verify_pyr_against_dir(g, zoom, low, high, tile_lo, tile_hi, sc->cells, sc->raw_cnt, ne) != 0) {
-                gpt2_fail_err(err_out, GPT2_E_CORRUPT, "pyramid pixel boundaries disagree with directory", tile_key,
-                              1, 0);
-                rc = -1;
-                goto cleanup;
-            }
-            if (verify_pyr_pixel_cuts(cur, zoom, low, high, tile_lo, tile_hi, sc->cells, sc->raw_cnt, ne) != 0) {
-                *err_out = gpt2_cursor_error(cur)->code;
-                rc = -1;
-                goto cleanup;
-            }
-            bitset_set(g->pidx_cuts_verified, pe_idx);
-        }
-    } else {
-        struct sparse_morton_ctx sctx = {
-            .low = low,
-            .high = high,
-            .pshift = 48u - 2u * zoom,
-            .cells = sc->cells,
-            .raw_cnt = sc->raw_cnt,
-            .ne = 0u,
-            .total = 0u,
-            .corrupt = 0,
-        };
-        cur->expects = EXPECTS_BLOCKS;
-        cur->expected_from = tile_lo / FOR64_SUPER;
-        cur->expected_to = (tile_hi - 1u) / FOR64_SUPER + 1u;
-        tell_expected(cur); /* its first and last block have been read already */
-        const int scanned = gpt2_scan(cur, tile_lo, tile_hi, sparse_morton_scan_cb, &sctx);
-        cur->expects = EXPECTS_NOTHING;
-        if (scanned < 0) {
-            *err_out = gpt2_cursor_error(cur)->code;
-            rc = -1;
-            goto cleanup;
-        }
-        if (sctx.corrupt || sctx.total != raw_total || sctx.ne == 0u) {
-            gpt2_fail_err(err_out, GPT2_E_CORRUPT, "sparse timed tile scan mismatch", tile_lo, 1, 0);
-            rc = -1;
-            goto cleanup;
-        }
-        /* Match untimed sparse-tile safety: verify the bounding successor superblock if not yet verified. */
-        uint64_t next_sb = (tile_hi - 1u) / FOR64_SUPER + 1u;
-        if (next_sb < g->block_count && !gpt2_verified_test(g, g->sb_verified, next_sb)) {
-            struct blkcache_entry *pin = NULL;
-            if (sb_fetch_verified(cur, next_sb, 1, NULL, NULL, NULL, &pin) != 0) {
-                *err_out = gpt2_cursor_error(cur)->code;
-                rc = -1;
-                goto cleanup;
-            }
-            blkcache_release(pin);
-        }
-        ne = sctx.ne;
-        uint64_t pos = tile_lo;
-        sc->pts[0] = pos;
-        uint16_t prev_b4 = UINT16_MAX;
-        for (size_t i = 0u; i < ne; i++) {
-            uint16_t c16 = sc->cells[i];
-            sc->row_idx[i] = morton_cell_to_rowidx(c16);
-            pos += sc->raw_cnt[i];
-            sc->pts[i + 1u] = pos;
-            uint16_t b4 = (uint16_t)(c16 >> 4);
-            if (b4 != prev_b4) {
-                nb4++;
-                prev_b4 = b4;
-            }
-        }
-    }
-
-    /* Fast path 1: every point in the tile matches [t0, t1] -> copy unfiltered counts directly. */
-    if (tile_total == raw_total) {
-        for (size_t i = 0u; i < ne; i++)
-            counts[sc->row_idx[i]] = sc->raw_cnt[i];
-        *points_out = tile_total;
-        goto cleanup;
-    }
-
-    /* Fast path 2: entire tile lives in 1 occupied pixel -> assign tile_total directly. */
-    if (ne == 1u) {
-        counts[sc->row_idx[0]] = tile_total;
-        *points_out = tile_total;
-        goto cleanup;
-    }
-
-    /* Adaptive 2-shape solver: direct 1x1 partition (1 WM call into sequential sc->raw_cnt, then
-     * single scatter into row-major counts[]) when tile_total >= 2*nb4 or ne <= 256, else 4x4 -> 1x1. */
-    if (tile_total >= 2u * (uint64_t)nb4 || ne <= 256u) {
-        uint64_t sum = 0u;
-        if (wm_window_count_partition(wcur, sc->pts, ne, flt, sc->raw_cnt, &sum) != 0) {
-            *err_out = map_wm_err(wm_cursor_error(wcur));
-            rc = -1;
-            goto cleanup;
-        }
-        if (sum != tile_total) {
-            gpt2_fail_err(err_out, GPT2_E_CORRUPT, "timed tile pixel total mismatch", tile_lo, 1, 0);
-            rc = -1;
-            goto cleanup;
-        }
-        for (size_t i = 0u; i < ne; i++)
-            counts[sc->row_idx[i]] = sc->raw_cnt[i];
-        *points_out = sum;
-        goto cleanup;
-    }
-
-    /* Ultra-sparse path (tile_total < 2 * nb4): Stage 1 = 4x4 blocks, Stage 2 = surviving 1x1 pixels. */
-    if (sc->sparse == NULL) {
-        sc->sparse = sys_malloc(sizeof *sc->sparse);
-        if (sc->sparse == NULL) {
-            gpt2_fail_err(err_out, GPT2_E_NOMEM, "out of memory allocating sparse timed tile scratch", 0, 0, ENOMEM);
-            rc = -1;
-            goto cleanup;
-        }
-    }
-    struct time_tile_sparse *sp = sc->sparse;
-    size_t bi = 0u;
-    uint64_t pos = tile_lo;
-    for (size_t i = 0u; i < ne; ) {
-        uint16_t b4 = (uint16_t)(sc->cells[i] >> 4);
-        uint32_t s = (uint32_t)i;
-        uint64_t b_lo = pos;
-        while (i < ne && (uint16_t)(sc->cells[i] >> 4) == b4) {
-            pos += sc->raw_cnt[i];
-            i++;
-        }
-        sp->b4_iv[bi] = (struct wm_interval){b_lo, pos};
-        sp->b4_start[bi] = s;
-        sp->b4_end[bi] = (uint32_t)i;
-        bi++;
-    }
-    if (pos != tile_hi || bi != nb4) {
-        gpt2_fail_err(err_out, GPT2_E_CORRUPT, "timed 4x4 block partition mismatch", tile_lo, 1, 0);
-        rc = -1;
-        goto cleanup;
-    }
-    if (wm_window_count_many(wcur, sp->b4_iv, nb4, flt, sp->b4_cnt) != 0) {
-        *err_out = map_wm_err(wm_cursor_error(wcur));
-        rc = -1;
-        goto cleanup;
-    }
-
-    uint64_t b4_total = 0u;
-    uint64_t direct_sum = 0u;
-    size_t s2_n = 0u;
-    for (size_t j = 0u; j < nb4; j++) {
-        uint64_t cnt4 = sp->b4_cnt[j];
-        uint64_t raw4 = sp->b4_iv[j].b - sp->b4_iv[j].a;
-        if (cnt4 > raw4) {
-            gpt2_fail_err(err_out, GPT2_E_CORRUPT, "timed 4x4 block count exceeds raw count", tile_lo, 1, 0);
-            rc = -1;
-            goto cleanup;
-        }
-        b4_total += cnt4;
-        if (cnt4 == 0u)
-            continue;
-        uint32_t s = sp->b4_start[j], e = sp->b4_end[j];
-        if (e - s == 1u) {
-            counts[sc->row_idx[s]] = cnt4;
-            direct_sum += cnt4;
-        } else if (cnt4 == raw4) {
-            for (uint32_t idx = s; idx < e; idx++)
-                counts[sc->row_idx[idx]] = sc->raw_cnt[idx];
-            direct_sum += cnt4;
-        } else {
-            uint64_t p = sp->b4_iv[j].a;
-            for (uint32_t idx = s; idx < e; idx++) {
-                uint64_t np = p + sc->raw_cnt[idx];
-                sp->iv[s2_n++] = (struct wm_interval){p, np};
-                p = np;
-            }
-        }
-    }
-    if (b4_total != tile_total) {
-        gpt2_fail_err(err_out, GPT2_E_CORRUPT, "timed 4x4 block sum mismatch", tile_lo, 1, 0);
-        rc = -1;
-        goto cleanup;
-    }
-
-    uint64_t s2_sum = 0u;
-    if (s2_n > 0u) {
-        if (wm_window_count_many(wcur, sp->iv, s2_n, flt, sp->wm_cnt) != 0) {
-            *err_out = map_wm_err(wm_cursor_error(wcur));
-            rc = -1;
-            goto cleanup;
-        }
-        size_t k = 0u;
-        for (size_t j = 0u; j < nb4; j++) {
-            uint64_t cnt4 = sp->b4_cnt[j];
-            uint64_t raw4 = sp->b4_iv[j].b - sp->b4_iv[j].a;
-            uint32_t s = sp->b4_start[j], e = sp->b4_end[j];
-            if (cnt4 == 0u || e - s == 1u || cnt4 == raw4)
-                continue;
-            uint64_t blk_sum = 0u;
-            for (uint32_t idx = s; idx < e; idx++) {
-                uint64_t c_px = sp->wm_cnt[k++];
-                if (c_px > sc->raw_cnt[idx]) {
-                    gpt2_fail_err(err_out, GPT2_E_CORRUPT, "timed pixel count exceeds raw count", tile_lo, 1, 0);
-                    rc = -1;
-                    goto cleanup;
-                }
-                if (c_px > 0u) {
-                    counts[sc->row_idx[idx]] = c_px;
-                    blk_sum += c_px;
-                }
-            }
-            if (blk_sum != cnt4) {
-                gpt2_fail_err(err_out, GPT2_E_CORRUPT, "timed block child count mismatch", tile_lo, 1, 0);
-                rc = -1;
-                goto cleanup;
-            }
-            s2_sum += blk_sum;
-        }
-    }
-
-    if (direct_sum + s2_sum != tile_total) {
-        gpt2_fail_err(err_out, GPT2_E_CORRUPT, "timed tile pixel total mismatch", tile_lo, 1, 0);
-        rc = -1;
-        goto cleanup;
-    }
-    *points_out = direct_sum + s2_sum;
-
-cleanup:
-    if (rc != 0)
-        memset(counts, 0, GPT2_TILE_PIXELS * sizeof counts[0]);
-    wm_cursor_release(wcur);
-    gpt2_cursor_release(cur);
+    if (r.from == r.to || pixels_absent(c->g, &r))
+        return 0;
+    const struct pixels *const px = pixels_of(c, &t, &r);
+    int rc = px != NULL ? 0 : -1;
+    for (size_t i = 0u; rc == 0 && i < px->n; i++)
+        rc = fn(ctx, px->at[i], px->at[i + 1u], morton_cell_to_rowidx(px->cell[i]));
     return rc;
 }
 
-int gpt2_read_block_keys(struct gpt2_cursor *c, uint64_t blk_idx, uint64_t keys_out[FOR64_SUPER], size_t *n_out)
+static SMALL int points_in_window(struct gpt2_cursor *c, struct wm_cursor *w, const struct tile *t, const struct wm_time_filter *in, uint64_t *counts, uint64_t *points)
 {
-    if (c == NULL || c->g == NULL || keys_out == NULL || n_out == NULL || blk_idx >= c->g->block_count)
+    const struct gpt2_file *const g = c->g;
+    struct range r = {0};
+    if (range_of(c, t, &r) != 0)
         return -1;
-    c->err = (struct gpt2_error){GPT2_OK, 0, NULL, 0u};
-    const unsigned char *raw = NULL;
-    size_t raw_len = 0u, bn = 0u;
-    struct blkcache_entry *pin = NULL;
-    if (sb_fetch_verified(c, blk_idx, 1, &raw, &raw_len, &bn, &pin) != 0)
-        return -1;
-    int drc = for64_decode_super(raw, raw_len, bn, keys_out);
-    if (pin != NULL)
-        blkcache_release(pin);
-    if (drc != 0) {
-        cursor_set_err(c, GPT2_E_CORRUPT, 0, "superblock FOR-64 decode failed", blk_idx);
-        return -1;
+    const uint64_t from = r.from, to = r.to, all = to - from;
+    if (all == 0u || in->empty)
+        return 0;
+    uint64_t inside = all;
+    if (in->active && wm_window_count(w, from, to, in, &inside) != 0)
+        return wm_failed(c, w);
+    if (inside == 0u && remote_missing == 0u)
+        return 0;
+    if (pixels_absent(g, &r))
+        return 0;
+    *points = inside;
+
+    struct times_query q = times_in(g, in, t->low, t->high);
+    q.shift = t->shift;
+    q.counts = counts;
+    q.wm = w;
+    if (inside < all && tile_by_time(g, &q, all, r.e)) {
+        if (times_walk(c, &q) != 0)
+            return -1;
+        return q.found == inside ? 0 : corrupt(c, "the points by place and by time disagree", t->name);
     }
-    *n_out = bn;
-    return 0;
+
+    struct pixels *const px = pixels_of(c, t, &r);
+    if (px == NULL)
+        return -1;
+    uint64_t sum = 0u;
+    if (inside == all || px->n == 1u) {
+        px->points[0] = px->n == 1u ? inside : px->points[0];
+        sum = inside;
+    } else if (inside < 2u * (uint64_t)px->squares && px->n > 256u) {
+        if (count_few(c, w, in, px, counts, &sum) != 0)
+            return -1;
+        px->n = 0u;
+    } else if (wm_window_count_partition(w, px->at, px->n, in, px->points, &sum) != 0) {
+        return wm_failed(c, w);
+    }
+    for (size_t i = 0u; i < px->n; i++)
+        counts[morton_cell_to_rowidx(px->cell[i])] = px->points[i];
+    return sum == inside ? 0 : corrupt(c, "timed tile pixel total mismatch", t->name);
+}
+
+SMALL int gpt2_tile_counts_time(const struct gpt2_file *g, unsigned zoom, uint32_t x, uint32_t y,
+                          const struct wm_time_filter *flt, uint64_t counts[GPT2_TILE_PIXELS],
+                          uint64_t *points_out, enum gpt2_err_code *err_out)
+{
+    enum gpt2_err_code err = GPT2_E_ARG;
+    int rc = -1;
+    struct tile t;
+    if (g != NULL && flt != NULL && counts != NULL && points_out != NULL && tile_of(zoom, x, y, &t) == 0 &&
+        (!flt->active || g->wm != NULL || g->header.count == 0u)) {
+        const int plain = g->header.count == 0u || (!flt->active && (g->wm == NULL || ON_SERVER(g))); /* on a server the timed way needs more pieces */
+        const int asks = !plain && flt->active && !flt->empty;
+        struct gpt2_cursor *const c = gpt2_cursor_acquire(g);
+        struct wm_cursor *const w = asks ? wm_cursor_acquire(g->wm) : NULL;
+        memset(counts, 0, GPT2_TILE_PIXELS * sizeof counts[0]);
+        *points_out = 0u;
+        err = GPT2_E_NOMEM;
+        if (c != NULL && (w != NULL || !asks)) {
+            rc = plain ? gpt2_tile_counts(c, zoom, x, y, counts, points_out) : points_in_window(c, w, &t, flt, counts, points_out);
+            err = c->err.code;
+        }
+        if (rc != 0) {
+            memset(counts, 0, GPT2_TILE_PIXELS * sizeof counts[0]);
+            *points_out = 0u;
+        }
+        wm_cursor_release(w);
+        gpt2_cursor_release(c);
+    }
+    if (err_out != NULL)
+        *err_out = err;
+    return rc;
 }

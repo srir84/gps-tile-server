@@ -1,26 +1,28 @@
-"""Streaming NumPy / PyArrow / GeoParquet / DuckDB ingestion into `gpstiles import --raw 16|24` + `build`."""
+"""Streaming NumPy / PyArrow / GeoParquet / DuckDB ingestion into `gpstiles import --raw` + `build`."""
 from __future__ import annotations
 
 import json
+import math
+import operator
 import os
 import pathlib
+import re
 import struct
 import subprocess
 import tempfile
 import threading
 import uuid
-from typing import Any, Callable, Iterable, Iterator, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 import numpy as np
 
 from ._binary import GpstilesError, ImportStats, find_binary, parse_import_stats, run_cli
 from ._server import Dataset
+from ._values import Category, Number, decimal
 
 _INT64_MIN = np.iinfo(np.int64).min
 _INT64_MAX = np.iinfo(np.int64).max
 _BATCH_ROWS = 1_000_000
-_DTYPE_16 = np.dtype([("lon", "<f8"), ("lat", "<f8")])
-_DTYPE_24 = np.dtype([("lon", "<f8"), ("lat", "<f8"), ("ts", "<i8")])
 _DT64_DIVISORS = {"s": 1, "ms": 1_000, "us": 1_000_000, "ns": 1_000_000_000}
 _DT64_MULTS = {"s": 1, "m": 60, "h": 3600, "D": 86400, "W": 7 * 86400}
 _UNSET = object()
@@ -41,6 +43,10 @@ _WKB_POINT_SPECS: dict[int, tuple[int, bool]] = {
 }
 
 
+def _missing(v: Any) -> bool:
+    return v is None or type(v).__name__ == "NAType" or isinstance(v, (float, np.floating)) and v != v
+
+
 def _to_f64_1d(arr: Any, name: str) -> np.ndarray:
     """Convert a 1D array-like (including None / MaskedArray of ints) to little-endian float64 with nulls -> NaN."""
     if isinstance(arr, np.ma.MaskedArray):
@@ -58,7 +64,7 @@ def _to_f64_1d(arr: Any, name: str) -> np.ndarray:
     if len(a) == 0:
         return np.empty(0, dtype="<f8")
     if a.dtype == object:
-        return np.array([np.nan if v is None else float(v) for v in a], dtype="<f8")
+        return np.array([np.nan if _missing(v) else float(v) for v in a], dtype="<f8")
     return np.asarray(a, dtype="<f8")
 
 
@@ -159,22 +165,126 @@ def _numpy_time_to_i64_sec(arr: Any) -> np.ndarray:
     raise TypeError(f"unsupported time dtype: {a.dtype}")
 
 
-def _pack_batch(lon: np.ndarray, lat: np.ndarray, ts: np.ndarray | None) -> bytes:
-    n = len(lon)
-    if len(lat) != n or (ts is not None and len(ts) != n):
-        raise ValueError("lon, lat, and time must have the same length")
-    if n == 0:
-        return b""
-    if ts is None:
-        rec = np.empty(n, dtype=_DTYPE_16)
-        rec["lon"] = lon
-        rec["lat"] = lat
-    else:
-        rec = np.empty(n, dtype=_DTYPE_24)
-        rec["lon"] = lon
-        rec["lat"] = lat
-        rec["ts"] = ts
+def _pack_batch(lon: np.ndarray, lat: np.ndarray, ts: np.ndarray | None, *values: np.ndarray) -> bytes:
+    """Records of doubles, with the time as an integer (FORMAT.md §2.4)."""
+    fields = [lon, lat] if ts is None else [lon, lat, ts, *values]
+    rec = np.empty(len(lon), dtype=[(str(i), "<i8" if i == 2 else "<f8") for i in range(len(fields))])
+    for i, field in enumerate(fields):
+        rec[str(i)] = field
     return rec.tobytes()
+
+
+# ---- Columns of values ----
+
+def _name(v: Any) -> str | None:
+    """What a value of a category is called; None if there is none."""
+    if isinstance(v, str) or v is None:
+        return v
+    if isinstance(v, (bool, np.bool_)):
+        return "true" if v else "false"
+    if _missing(v):
+        return None
+    if isinstance(v, (int, np.integer)) or isinstance(v, (float, np.floating)) and v.is_integer():  # 70.0: pandas' whole number
+        return str(int(v))
+    raise TypeError(f"the names of a category are texts, whole numbers or booleans, not {v!r}")
+
+
+class _Names(dict):
+    """The number that stands for each name of a category in the importer's records: 1 for the first name that comes, 0 for none, and
+    infinity for a text that can't be a name (FORMAT.md §2.4)."""
+
+    _PLAIN = re.compile("[^\0-\x1f\x7f-\x9f\ud800-\udfff]+")
+
+    def __init__(self, column: str, most: int) -> None:
+        super().__init__({None: 0.0, "": 0.0})
+        self.column, self.most, self.all = column, operator.index(most), []
+
+    def __missing__(self, name: str) -> float:
+        number = math.inf
+        if self._PLAIN.fullmatch(name) and len(name.encode()) <= 200:
+            if len(self.all) == self.most:
+                raise GpstilesError(f"column {self.column} has more than {self.most} different names: {', '.join(self.all[:5])}, ...")
+            self.all.append(name)
+            number = float(len(self.all))
+        self[name] = number
+        return number
+
+    def of_array(self, a: np.ndarray) -> np.ndarray:
+        texts = a.tolist()
+        return np.fromiter(map(self.__getitem__, texts if a.dtype.kind == "U" else map(_name, texts)), "<f8", len(texts))
+
+    def of_arrow(self, col: Any, pa: Any) -> np.ndarray:
+        is_ = pa.types
+        if is_.is_null(col.type):
+            return np.zeros(len(col), "<f8")
+        if not is_.is_dictionary(col.type):
+            if "string" in str(col.type):
+                col = col.cast(pa.large_string())  # of all the kinds of strings, one that can be encoded
+            elif not (is_.is_integer(col.type) or is_.is_boolean(col.type) or is_.is_floating(col.type)):
+                raise TypeError(f"the names of a category are texts, whole numbers or booleans, not {col.type}")
+            col = col.dictionary_encode()
+        names = [_name(v) for v in col.dictionary.to_pylist()] + [None]  # the last one for nulls
+        at = col.indices.cast(pa.int64()).fill_null(len(names) - 1).to_numpy(zero_copy_only=False)
+        numbers = np.zeros(len(names), "<f8")
+        for i in np.flatnonzero(np.bincount(at, minlength=len(names))).tolist():  # not a dictionary's names that no row has
+            numbers[i] = self[names[i]]
+        return numbers[at]
+
+
+def _as_written(x: np.ndarray, was: np.dtype, decimals: int) -> np.ndarray:
+    """In 32 bits, 12.3 is 12.30000019. Here it is 12.3 again: the shortest number, with at least so many decimals, that is the
+    same one in the type that it was kept in."""
+    if was.kind != "f" or was.itemsize >= 8:
+        return x
+    x, left = x.copy(), np.flatnonzero(np.isfinite(x))
+    with np.errstate(over="ignore"):
+        for k in range(decimals, 10):
+            near = np.rint(x[left] * 10.0**k) / 10.0**k
+            same = near.astype(was) == x[left].astype(was)
+            x[left[same]] = near[same]
+            left = left[~same]
+    return x
+
+
+class _Columns:
+    """The columns of values that a file gets."""
+
+    def __init__(self, values: Mapping[str, Number | Category] | None, time: Any) -> None:
+        self.all = dict(values or {})
+        if self.all and time is None:
+            raise ValueError("values need the points' times: give time, too")
+        for name, v in self.all.items():
+            if not isinstance(v, (Number, Category)):
+                raise TypeError(f"values: is {name!r} a gpstiles.Number(source, decimals=...) or a gpstiles.Category(source)?")
+            if isinstance(v, Number) and (v.low is None) != (v.high is None):
+                raise ValueError(f"values: {name!r} wants both low and high, or neither")
+        self.names = {name: _Names(name, v.most) for name, v in self.all.items() if isinstance(v, Category)}
+
+    def of_array(self, name: str, a: np.ndarray) -> np.ndarray:
+        """The importer's field for a part of a column."""
+        v = self.all[name]
+        return self.names[name].of_array(a) if isinstance(v, Category) else _as_written(_to_f64_1d(a, name), a.dtype, v.decimals)
+
+    def of_arrow(self, name: str, col: Any, pa: Any) -> np.ndarray:
+        v, col = self.all[name], _unwrap_extension(col, pa)
+        if isinstance(v, Category):
+            return self.names[name].of_arrow(col, pa)
+        was = {"halffloat": "f2", "float": "f4"}.get(str(col.type), "f8")
+        return _as_written(_arrow_col_to_f64(col, pa), np.dtype(was), v.decimals)
+
+    def options(self, names: pathlib.Path) -> list[str]:
+        out = []
+        for field, (name, v) in enumerate(self.all.items(), 4):
+            if isinstance(v, Category):
+                out += ["--category", f"{name}={field}:{operator.index(v.most)}"]
+            else:
+                span = "" if v.low is None else f":{decimal(v.low)}..{decimal(v.high)}"
+                out += ["--value", f"{name}={field}:{operator.index(v.decimals)}{span}"]
+        return [*out, "--names", str(names)] if self.names else out
+
+    def write_names(self, path: pathlib.Path) -> None:
+        """When the last record is on its way: the importer reads them after it."""
+        path.write_bytes("".join("".join(f"{n}\n" for n in names.all) + "\n" for names in self.names.values()).encode())
 
 
 def _check_out_path(
@@ -208,33 +318,37 @@ def _publish_built_file(staged_path: pathlib.Path, out_path: pathlib.Path, *, ov
 
 
 def _stream_import_and_build(
-    batches: Iterable[tuple[np.ndarray, np.ndarray, np.ndarray | None]],
+    batches: Iterable[tuple[Any, ...]],
     *,
     has_time: bool,
+    columns: _Columns | None = None,
     out: str | os.PathLike[str] | None = None,
     mem: str = "1G",
     tmp: str | os.PathLike[str] | None = None,
     time_step: int | None = None,
     seconds: bool = False,
+    by_time: bool = False,
     strict: bool = False,
     overwrite: bool = False,
     fmt: str = "v2",
     _after_batch: Callable[[int, subprocess.Popen[bytes]], None] | None = None,
 ) -> Dataset:
-    """Stream (lon, lat, ts|None) NumPy batches into `import --raw 16|24` -> `build` atomically."""
+    """Stream (lon, lat, ts|None, a field for each of the columns...) NumPy batches into `import --raw` -> `build` atomically."""
     if fmt not in ("v1", "v2"):
         raise ValueError(f"format must be 'v1' or 'v2' (got {fmt!r})")
     if has_time and fmt != "v2":
         raise ValueError("timed datasets require format='v2'")
-    if seconds and not has_time:
-        raise ValueError("seconds=True needs the points' times")
+    if (seconds or by_time) and not has_time:
+        raise ValueError(f"{'seconds' if seconds else 'by_time'}=True needs the points' times")
+    columns = columns or _Columns(None, None)
 
     out_path, owned_tmpdir = _check_out_path(out, fmt=fmt, overwrite=overwrite)
     pts_dir_obj = tempfile.TemporaryDirectory(prefix="gpstiles-pts-", dir=str(tmp) if tmp is not None else None)
     try:
         pts_path = pathlib.Path(pts_dir_obj.name) / "ingest.pts"
-        rec_size = "24" if has_time else "16"
-        imp_cmd = [str(find_binary()), "import", "--raw", rec_size]
+        names_path = pathlib.Path(pts_dir_obj.name) / "names.txt"
+        rec_size = str(8 * len(columns.all) + (24 if has_time else 16))
+        imp_cmd = [str(find_binary()), "import", "--raw", rec_size, *columns.options(names_path)]
         if strict:
             imp_cmd.append("--strict")
         imp_cmd.extend(["-o", str(pts_path), "/dev/stdin"])
@@ -265,7 +379,7 @@ def _stream_import_and_build(
         rows_sent = 0
         pipe_broken = False
         try:
-            for lon_b, lat_b, ts_b in batches:
+            for lon_b, lat_b, ts_b, *fields in batches:
                 if has_time and ts_b is None:
                     raise ValueError("timed stream received a batch without timestamps")
                 if not has_time and ts_b is not None:
@@ -275,7 +389,7 @@ def _stream_import_and_build(
                     raise ValueError("lon, lat, and time must have the same length")
                 for off in range(0, n, _BATCH_ROWS):
                     end = min(off + _BATCH_ROWS, n)
-                    raw = _pack_batch(lon_b[off:end], lat_b[off:end], ts_b[off:end] if ts_b is not None else None)
+                    raw = _pack_batch(lon_b[off:end], lat_b[off:end], ts_b[off:end] if ts_b is not None else None, *(f[off:end] for f in fields))
                     if raw:
                         try:
                             proc.stdin.write(raw)
@@ -287,6 +401,8 @@ def _stream_import_and_build(
                     _after_batch(rows_sent, proc)
                 if pipe_broken:
                     break
+            if columns.names:
+                columns.write_names(names_path)
         except BaseException:
             try:
                 proc.stdin.close()
@@ -371,6 +487,8 @@ def _stream_import_and_build(
             build_args.extend(["--time-step", str(int(time_step))])
         if seconds:
             build_args.append("--seconds")
+        if by_time:
+            build_args.append("--by-time")
         if owned_tmpdir is not None:
             build_args.extend(["-o", str(out_path), str(pts_path)])
             run_cli(build_args)
@@ -393,6 +511,8 @@ def _stream_import_and_build(
 
 def _resolve_field_index(schema: Any, name: str) -> int:
     """Resolve a single unambiguous Arrow column name, raising KeyError/ValueError instead of returning -1."""
+    if not isinstance(name, str):
+        raise TypeError(f"want the name of an Arrow column, not {type(name).__name__}")
     matches = [i for i, fname in enumerate(schema.names) if fname == name]
     if not matches:
         raise KeyError(f"column {name!r} not found in Arrow schema (available: {list(schema.names)})")
@@ -414,6 +534,8 @@ def _arrow_col_to_f64(col: Any, pa: Any) -> np.ndarray:
         return np.full(len(col), np.nan, dtype="<f8")
     if col.null_count == 0 and pa.types.is_float64(col.type):
         return np.asarray(col.to_numpy(zero_copy_only=False), dtype="<f8")
+    if pa.types.is_decimal(col.type):
+        col = col.cast(pa.string())  # Arrow itself makes 0.35000000000000003 of 0.35
     fcol = col.cast(pa.float64())
     if fcol.null_count > 0:
         null_mask = fcol.is_null().to_numpy(zero_copy_only=False)
@@ -617,24 +739,40 @@ def from_numpy(
     tmp: str | os.PathLike[str] | None = None,
     time_step: int | None = None,
     seconds: bool = False,
+    by_time: bool = False,
+    values: Mapping[str, Number | Category] | None = None,
     strict: bool = False,
     overwrite: bool = False,
     fmt: str = "v2",
 ) -> Dataset:
-    """Build a `.gpt2` (or `.gpt`) Dataset directly from NumPy arrays."""
+    """Build a `.gpt2` (or `.gpt`) Dataset directly from NumPy arrays, or from what NumPy makes arrays of, such as pandas' columns.
+    `values`: {"speed": gpstiles.Number(array, decimals=1), "type": gpstiles.Category(array)} gives the points these, too."""
+    columns = _Columns(values, time)
     lon_a = _to_f64_1d(lon, "lon")
     lat_a = _to_f64_1d(lat, "lat")
     ts_a = _numpy_time_to_i64_sec(time) if time is not None else None
     if len(lon_a) != len(lat_a) or (ts_a is not None and len(ts_a) != len(lon_a)):
         raise ValueError("lon, lat, and time must have the same length")
+    arrays = {name: v.source if isinstance(v.source, np.ma.MaskedArray) else np.asarray(v.source) for name, v in columns.all.items()}
+    for name, a in arrays.items():
+        if a.shape != lon_a.shape:
+            raise ValueError(f"values: {name!r} must have one value for each point ({len(lon_a)}, got shape {a.shape})")
+
+    def _parts() -> Iterator[tuple[Any, ...]]:  # so that only a part of the values is there twice
+        for off in range(0, len(lon_a), _BATCH_ROWS):
+            some = slice(off, off + _BATCH_ROWS)
+            yield (lon_a[some], lat_a[some], None if ts_a is None else ts_a[some], *(columns.of_array(name, a[some]) for name, a in arrays.items()))
+
     return _stream_import_and_build(
-        [(lon_a, lat_a, ts_a)],
+        _parts(),
         has_time=ts_a is not None,
+        columns=columns,
         out=out,
         mem=mem,
         tmp=tmp,
         time_step=time_step,
         seconds=seconds,
+        by_time=by_time,
         strict=strict,
         overwrite=overwrite,
         fmt=fmt,
@@ -653,12 +791,16 @@ def from_arrow(
     tmp: str | os.PathLike[str] | None = None,
     time_step: int | None = None,
     seconds: bool = False,
+    by_time: bool = False,
+    values: Mapping[str, Number | Category] | None = None,
     strict: bool = False,
     overwrite: bool = False,
     fmt: str = "v2",
     _after_batch: Callable[[int, subprocess.Popen[bytes]], None] | None = None,
 ) -> Dataset:
-    """Stream a PyArrow Table, RecordBatchReader, RecordBatch, or Arrow C-stream into a Dataset."""
+    """Stream a PyArrow Table, RecordBatchReader, RecordBatch, or Arrow C-stream into a Dataset. `values`: {"speed":
+    gpstiles.Number("SOG", decimals=1), "type": gpstiles.Category("VesselType")} gives the points these of the source's columns, too."""
+    columns = _Columns(values, time)
     try:
         import pyarrow as pa
     except ImportError as exc:
@@ -667,7 +809,7 @@ def from_arrow(
     if geometry is None and (lon is None or lat is None):
         raise ValueError("specify either (lon, lat) column names or geometry='...'")
 
-    def _validate_schema(schema: Any) -> tuple[int | None, int | None, int | None, int | None]:
+    def _validate_schema(schema: Any) -> tuple[int | None, int | None, int | None, int | None, list[int]]:
         if geometry is not None:
             g_idx = _resolve_field_index(schema, geometry)
             lon_idx = lat_idx = None
@@ -677,7 +819,7 @@ def from_arrow(
             lon_idx = _resolve_field_index(schema, lon)
             lat_idx = _resolve_field_index(schema, lat)
         t_idx = _resolve_field_index(schema, time) if time is not None else None
-        return g_idx, lon_idx, lat_idx, t_idx
+        return g_idx, lon_idx, lat_idx, t_idx, [_resolve_field_index(schema, v.source) for v in columns.all.values()]
 
     known_schema, batch_iter = _extract_arrow_schema_and_batches(source, pa, on_schema=_validate_schema)
 
@@ -685,9 +827,9 @@ def from_arrow(
     if known_schema is not None:
         _validate_schema(known_schema)
 
-    def _gen() -> Iterator[tuple[np.ndarray, np.ndarray, np.ndarray | None]]:
+    def _gen() -> Iterator[tuple[Any, ...]]:
         for batch in batch_iter:
-            g_idx, lon_idx, lat_idx, t_idx = _validate_schema(batch.schema)
+            g_idx, lon_idx, lat_idx, t_idx, v_idx = _validate_schema(batch.schema)
             if g_idx is not None:
                 lon_b, lat_b = _decode_wkb_point_column(batch.column(g_idx), pa)
             else:
@@ -695,16 +837,18 @@ def from_arrow(
                 lon_b = _arrow_col_to_f64(batch.column(lon_idx), pa)
                 lat_b = _arrow_col_to_f64(batch.column(lat_idx), pa)
             ts_b = _arrow_time_to_i64_sec(batch.column(t_idx), pa) if t_idx is not None else None
-            yield lon_b, lat_b, ts_b
+            yield (lon_b, lat_b, ts_b, *(columns.of_arrow(name, batch.column(i), pa) for name, i in zip(columns.all, v_idx)))
 
     return _stream_import_and_build(
         _gen(),
         has_time=time is not None,
+        columns=columns,
         out=out,
         mem=mem,
         tmp=tmp,
         time_step=time_step,
         seconds=seconds,
+        by_time=by_time,
         strict=strict,
         overwrite=overwrite,
         fmt=fmt,
@@ -724,6 +868,8 @@ def from_parquet(
     tmp: str | os.PathLike[str] | None = None,
     time_step: int | None = None,
     seconds: bool = False,
+    by_time: bool = False,
+    values: Mapping[str, Number | Category] | None = None,
     strict: bool = False,
     overwrite: bool = False,
     fmt: str = "v2",
@@ -786,16 +932,18 @@ def from_parquet(
                     fgeo = None
                 if fgeo is not None:
                     _validate_geoparquet_crs(fgeo, geometry)
-        cols = [geometry] + ([time] if time is not None else [])
+        cols = [geometry]
     else:
         if not isinstance(lon_name, str) or not isinstance(lat_name, str):
             raise ValueError("specify either string (lon, lat) column names or geometry='...'")
         _resolve_field_index(schema, lon_name)
         _resolve_field_index(schema, lat_name)
-        cols = [lon_name, lat_name] + ([time] if time is not None else [])
+        cols = [lon_name, lat_name]
 
-    if time is not None:
-        _resolve_field_index(schema, time)
+    more = [name for name in (time, *(v.source for v in _Columns(values, time).all.values())) if name is not None]
+    for name in more:
+        _resolve_field_index(schema, name)
+    cols = list(dict.fromkeys(cols + more))  # a column can be there for two purposes, but is read once
 
     scanner = dataset.scanner(columns=cols, batch_size=_BATCH_ROWS)
     return from_arrow(
@@ -809,6 +957,8 @@ def from_parquet(
         tmp=tmp,
         time_step=time_step,
         seconds=seconds,
+        by_time=by_time,
+        values=values,
         strict=strict,
         overwrite=overwrite,
         fmt=fmt,
@@ -828,6 +978,8 @@ def from_duckdb(
     tmp: str | os.PathLike[str] | None = None,
     time_step: int | None = None,
     seconds: bool = False,
+    by_time: bool = False,
+    values: Mapping[str, Number | Category] | None = None,
     strict: bool = False,
     overwrite: bool = False,
     fmt: str = "v2",
@@ -855,6 +1007,8 @@ def from_duckdb(
                 tmp=tmp,
                 time_step=time_step,
                 seconds=seconds,
+                by_time=by_time,
+                values=values,
                 strict=strict,
                 overwrite=overwrite,
                 fmt=fmt,
@@ -875,6 +1029,8 @@ def from_duckdb(
             tmp=tmp,
             time_step=time_step,
             seconds=seconds,
+            by_time=by_time,
+            values=values,
             strict=strict,
             overwrite=overwrite,
             fmt=fmt,
@@ -901,6 +1057,7 @@ def build(
     tmp: str | os.PathLike[str] | None = None,
     time_step: int | None = None,
     seconds: bool = False,
+    by_time: bool = False,
     fmt: str = "v2",
     overwrite: bool = False,
 ) -> Dataset:
@@ -920,6 +1077,8 @@ def build(
         args.extend(["--time-step", str(int(time_step))])
     if seconds:
         args.append("--seconds")
+    if by_time:
+        args.append("--by-time")
     try:
         if owned_tmpdir is not None:
             run_cli([*args, "-o", str(out_path), *inputs])

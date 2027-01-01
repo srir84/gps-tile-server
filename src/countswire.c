@@ -56,6 +56,18 @@ static inline uint64_t load_le64(const unsigned char *p)
     return v;
 }
 
+/* Where cell c stands among the pixels row by row. */
+static inline size_t pixel_of(uint32_t c)
+{
+    return (size_t)compact8(c >> 1) * 256u + (size_t)compact8(c);
+}
+
+/* 1 if `n` points can have values that add up to so much. */
+static inline int sum_fits(uint64_t sum, uint64_t n)
+{
+    return sum / COUNTSWIRE_MAX_VALUE + (sum % COUNTSWIRE_MAX_VALUE != 0u) <= n;
+}
+
 static unsigned char *put_token(unsigned char *p, uint64_t token) /* unsigned LEB128 */
 {
     for (; token > 127u; token >>= 7)
@@ -64,8 +76,8 @@ static unsigned char *put_token(unsigned char *p, uint64_t token) /* unsigned LE
     return p;
 }
 
-int counts_wire_encode(const uint64_t rowmajor[COUNTSWIRE_PIXELS], unsigned z, uint32_t x, uint32_t y, int has_time,
-                       int64_t t0, int64_t t1, unsigned char **out_buf, size_t *out_len)
+int counts_wire_encode_sums(const uint64_t rowmajor[COUNTSWIRE_PIXELS], const struct countswire_sums *sums, unsigned z, uint32_t x, uint32_t y,
+                            int has_time, int64_t t0, int64_t t1, unsigned char **out_buf, size_t *out_len)
 {
     if (rowmajor == NULL || out_buf == NULL || out_len == NULL)
         return -1;
@@ -81,7 +93,8 @@ int counts_wire_encode(const uint64_t rowmajor[COUNTSWIRE_PIXELS], unsigned z, u
         t1 = 0;
     }
 
-    unsigned char *raw = sys_malloc(COUNTSWIRE_MAX_RAW); /* ten bytes for each pixel; as a rule only its start is touched */
+    const uint32_t twice = sums != NULL ? 2u : 1u;
+    unsigned char *raw = sys_malloc(COUNTSWIRE_MAX_RAW * twice); /* ten bytes for each number; as a rule only its start is touched */
     if (raw == NULL)
         return -2;
     unsigned char *end = raw;
@@ -89,7 +102,7 @@ int counts_wire_encode(const uint64_t rowmajor[COUNTSWIRE_PIXELS], unsigned z, u
     uint32_t zrun = 0u;
 
     for (uint32_t c = 0u; c < COUNTSWIRE_PIXELS; c++) {
-        uint64_t cnt = rowmajor[(size_t)compact8(c >> 1) * 256u + (size_t)compact8(c)];
+        uint64_t cnt = rowmajor[pixel_of(c)];
         if (cnt == 0u) {
             zrun++;
             continue;
@@ -108,6 +121,16 @@ int counts_wire_encode(const uint64_t rowmajor[COUNTSWIRE_PIXELS], unsigned z, u
     }
     if (zrun > 0u)
         end = put_token(end, ((uint64_t)zrun << 1) | 1u);
+    for (uint32_t c = 0u; sums != NULL && c < COUNTSWIRE_PIXELS; c++) {
+        const uint64_t sum = sums->rowmajor[pixel_of(c)];
+        if (rowmajor[pixel_of(c)] == 0u)
+            continue;
+        if (!sum_fits(sum, rowmajor[pixel_of(c)])) {
+            free(raw);
+            return -1;
+        }
+        end = put_token(end, sum);
+    }
     size_t raw_len = (size_t)(end - raw);
 
     uint32_t raw_crc = (uint32_t)crc32(0u, raw, (uInt)raw_len);
@@ -143,7 +166,7 @@ int counts_wire_encode(const uint64_t rowmajor[COUNTSWIRE_PIXELS], unsigned z, u
             zrc = deflate(&zs, Z_FINISH);
         }
         (void)deflateEnd(&zs);
-        if (zrc != Z_STREAM_END || zs.total_out > COUNTSWIRE_MAX_BODY) {
+        if (zrc != Z_STREAM_END || zs.total_out > COUNTSWIRE_MAX_BODY * twice) {
             free(out);
             free(raw);
             return -2;
@@ -162,7 +185,12 @@ int counts_wire_encode(const uint64_t rowmajor[COUNTSWIRE_PIXELS], unsigned z, u
     out[11] = codec;
     out[12] = (uint8_t)z;
     out[13] = has_time ? COUNTSWIRE_FLAG_TIME : 0u;
-    /* out[14..15] reserved == 0 */
+    if (sums != NULL) {
+        out[13] |= COUNTSWIRE_FLAG_SUMS;
+        out[14] = (unsigned char)sums->decimals;
+        put_le64(out + 68u, (uint64_t)sums->base);
+    }
+    /* out[15] reserved == 0 */
     put_le32(out + 16u, x);
     put_le32(out + 20u, y);
     put_le64(out + 24u, (uint64_t)t0);
@@ -172,7 +200,6 @@ int counts_wire_encode(const uint64_t rowmajor[COUNTSWIRE_PIXELS], unsigned z, u
     put_le32(out + 56u, (uint32_t)raw_len);
     put_le32(out + 60u, raw_crc);
     put_le32(out + 64u, body_len);
-    /* out[68..75] reserved == 0 */
     uint32_t hcrc = (uint32_t)crc32(0u, out, 76u);
     put_le32(out + 76u, hcrc);
 
@@ -181,8 +208,8 @@ int counts_wire_encode(const uint64_t rowmajor[COUNTSWIRE_PIXELS], unsigned z, u
     return 0;
 }
 
-int counts_wire_decode(const unsigned char *buf, size_t len, struct countswire_header *hdr_out,
-                       uint64_t rowmajor_out[COUNTSWIRE_PIXELS])
+int counts_wire_decode_sums(const unsigned char *buf, size_t len, struct countswire_header *hdr_out, uint64_t rowmajor_out[COUNTSWIRE_PIXELS],
+                            uint64_t sums_out[COUNTSWIRE_PIXELS])
 {
     if (buf == NULL || len < COUNTSWIRE_HEADER_SIZE)
         return -1;
@@ -199,14 +226,12 @@ int counts_wire_decode(const unsigned char *buf, size_t len, struct countswire_h
     uint8_t z = buf[12];
     uint8_t flags = buf[13];
     if (cell_order != COUNTSWIRE_CELL_ORDER_MORTON || codec > COUNTSWIRE_CODEC_ZLIB || z > GEO_MAX_ZOOM ||
-        (flags & ~COUNTSWIRE_FLAG_TIME) != 0u)
+        (flags & ~(COUNTSWIRE_FLAG_TIME | COUNTSWIRE_FLAG_SUMS)) != 0u)
         return -1;
-    if (buf[14] != 0u || buf[15] != 0u)
+    const uint32_t twice = (flags & COUNTSWIRE_FLAG_SUMS) != 0u ? 2u : 1u;
+    const int64_t base = (int64_t)load_le64(buf + 68u);
+    if (buf[14] > 9u || base < -COUNTSWIRE_MAX_BASE || base > COUNTSWIRE_MAX_BASE || (twice == 1u && (buf[14] != 0u || base != 0)) || buf[15] != 0u)
         return -1;
-    for (size_t i = 68u; i < 76u; i++) {
-        if (buf[i] != 0u)
-            return -1;
-    }
 
     uint32_t x = load_le32(buf + 16u);
     uint32_t y = load_le32(buf + 20u);
@@ -230,7 +255,7 @@ int counts_wire_decode(const unsigned char *buf, size_t len, struct countswire_h
 
     if (len != COUNTSWIRE_HEADER_SIZE + (size_t)body_len)
         return -1;
-    if (raw_len < COUNTSWIRE_MIN_RAW || raw_len > COUNTSWIRE_MAX_RAW)
+    if (raw_len < COUNTSWIRE_MIN_RAW || raw_len > COUNTSWIRE_MAX_RAW * twice)
         return -1;
     uint8_t want_codec = raw_len > COUNTSWIRE_ZLIB_THRESHOLD ? COUNTSWIRE_CODEC_ZLIB : COUNTSWIRE_CODEC_RAW;
     if (codec != want_codec)
@@ -243,7 +268,7 @@ int counts_wire_decode(const unsigned char *buf, size_t len, struct countswire_h
             return -1;
         raw = buf + COUNTSWIRE_HEADER_SIZE;
     } else {
-        if (body_len == 0u || body_len > COUNTSWIRE_MAX_BODY)
+        if (body_len == 0u || body_len > COUNTSWIRE_MAX_BODY * twice)
             return -1;
         inflated = sys_malloc((size_t)raw_len + 1u);
         if (inflated == NULL)
@@ -276,6 +301,8 @@ int counts_wire_decode(const unsigned char *buf, size_t len, struct countswire_h
 
     if (rowmajor_out != NULL)
         memset(rowmajor_out, 0, COUNTSWIRE_PIXELS * sizeof *rowmajor_out);
+    if (sums_out != NULL)
+        memset(sums_out, 0, COUNTSWIRE_PIXELS * sizeof *sums_out);
 
     const unsigned char *p = raw;
     const unsigned char *end = raw + raw_len;
@@ -283,7 +310,7 @@ int counts_wire_decode(const unsigned char *buf, size_t len, struct countswire_h
     uint64_t sum = 0u, max_c = 0u;
     int prev_zrun = 0;
 
-    while (p < end) {
+    while (p < end && (twice == 1u || cell < COUNTSWIRE_PIXELS)) {
         uint64_t tok = 0u;
         if (gpt2_decode_leb128(&p, end, &tok) != 0 || tok == 0u) {
             free(inflated);
@@ -303,11 +330,8 @@ int counts_wire_decode(const unsigned char *buf, size_t len, struct countswire_h
                 free(inflated);
                 return -1;
             }
-            if (rowmajor_out != NULL) {
-                unsigned px = compact8(cell);
-                unsigned py = compact8(cell >> 1);
-                rowmajor_out[(size_t)py * 256u + (size_t)px] = cnt;
-            }
+            if (rowmajor_out != NULL)
+                rowmajor_out[pixel_of(cell)] = cnt;
             sum += cnt;
             if (cnt > max_c)
                 max_c = cnt;
@@ -315,9 +339,24 @@ int counts_wire_decode(const unsigned char *buf, size_t len, struct countswire_h
             prev_zrun = 0;
         }
     }
+    /* The sums, one for each cell that isn't empty: the counts are read once more. */
+    const unsigned char *counts = raw, *const sums = p;
+    int right = cell == COUNTSWIRE_PIXELS && sum == points && max_c == max_cell;
+    for (cell = 0u; right && twice == 2u && counts < sums;) {
+        uint64_t tok = 0u, v = 0u;
+        (void)gpt2_decode_leb128(&counts, sums, &tok);
+        if ((tok & 1u) != 0u) {
+            cell += (uint32_t)(tok >> 1);
+            continue;
+        }
+        right = gpt2_decode_leb128(&p, end, &v) == 0 && sum_fits(v, tok >> 1);
+        if (right && sums_out != NULL)
+            sums_out[pixel_of(cell)] = v;
+        cell++;
+    }
+    right = right && p == end;
     free(inflated);
-
-    if (cell != COUNTSWIRE_PIXELS || sum != points || max_c != max_cell)
+    if (!right)
         return -1;
 
     if (hdr_out != NULL) {
@@ -335,6 +374,8 @@ int counts_wire_decode(const unsigned char *buf, size_t len, struct countswire_h
             .raw_len = raw_len,
             .raw_crc32 = raw_crc,
             .body_len = body_len,
+            .base = base,
+            .decimals = buf[14],
         };
     }
     return 0;

@@ -24,4 +24,15 @@ uint32_t wm_popcount64_sw(uint64_t x);
 #define COUNT_BITS(x, hw) ((void)(hw), wm_popcount64_sw(x))
 #endif
 
+/* Eight bytes as a square of 8 x 8 bits: rows and columns change places. */
+static inline uint64_t flip8(uint64_t x)
+{
+    uint64_t t = (x ^ x >> 7) & UINT64_C(0x00AA00AA00AA00AA);
+    x ^= t ^ t << 7;
+    t = (x ^ x >> 14) & UINT64_C(0x0000CCCC0000CCCC);
+    x ^= t ^ t << 14;
+    t = (x ^ x >> 28) & UINT64_C(0x00000000F0F0F0F0);
+    return x ^ t ^ t << 28;
+}
+
 #endif

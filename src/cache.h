@@ -20,7 +20,9 @@
 enum blkcache_section {
     BLKCACHE_WM_CHUNK = 1, /* decoded & verified struct wm_line[] (<= 4096 B, 64B-aligned) */
     BLKCACHE_GPT2_SB = 2,  /* verified canonical compressed FOR-64 superblock (<= 32960 B) */
-    BLKCACHE_GPT2_PYR = 3  /* verified canonical LEB128 dense-tile pyramid blob (<= 655360 B) */
+    BLKCACHE_GPT2_PYR = 3, /* verified canonical LEB128 dense-tile pyramid blob (<= 655360 B) */
+    BLKCACHE_VALUES = 4,   /* a block of the points' values with 8 zeros behind it (<= 16712 B) */
+    BLKCACHE_VALUES_PAGE = 5 /* 4096 B of the list of these blocks */
 };
 
 struct blkcache_key {
@@ -70,6 +72,9 @@ struct blkcache_entry *blkcache_get(struct blkcache *c, struct blkcache_key key)
  * cannot succeed. */
 struct blkcache_entry *blkcache_put(struct blkcache *c, struct blkcache_key key,
                                     struct blkcache_entry *e, int keep_pin, int *admitted_out);
+
+/* One reference more, for somebody who has one. */
+void blkcache_retain(struct blkcache_entry *e);
 
 /* Releases one reference to `e` (lock-free); frees `e` when the last reference drops. */
 void blkcache_release(struct blkcache_entry *e);

@@ -241,19 +241,33 @@ def seven_bits(n):
     return bytes(out + [n])
 
 
-def counts_file(numbers, raw=None, body=None, **other):
-    """A .counts file by the rules of docs/FORMAT.md section 5. `raw`, `body` and `other` put something else in one place; the checksums are right"""
-    raw = b"".join(map(seven_bits, tokens(numbers))) if raw is None else raw
-    has = {"magic": b"GPSCNT1\0", "header": 80, "order": 1, "codec": int(len(raw) > 64), "zoom": 5, "flags": 0, "zeros": 0, "x": 21, "y": 30, "t0": 0, "t1": 0,
-           "points": sum(numbers.values()), "most": max(numbers.values(), default=0), "length": len(raw), "sum": zlib.crc32(raw), "more zeros": 0, **other}
+def counts_file(numbers, raw=None, body=None, above=None, **other):
+    """A .counts file by the rules of docs/FORMAT.md section 5, with sums if `above` says for each pixel what its points' numbers have above the base.
+    `raw`, `body` and `other` put something else in one place; the checksums are right"""
+    if raw is None:
+        raw = b"".join(map(seven_bits, tokens(numbers))) + b"".join(seven_bits(above[place]) for place in sorted(numbers) if above)
+    has = {"magic": b"GPSCNT1\0", "header": 80, "order": 1, "codec": int(len(raw) > 64), "zoom": 5, "flags": 0 if above is None else 2, "decimals": 0, "zero": 0,
+           "x": 21, "y": 30, "t0": 0, "t1": 0, "points": sum(numbers.values()), "most": max(numbers.values(), default=0), "length": len(raw),
+           "sum": zlib.crc32(raw), "base": 0, **other}
     body = (zlib.compress(raw) if has["codec"] == 1 else raw) if body is None else body
     has.setdefault("body length", len(body))
-    head = struct.pack("<8sHBBBBHIIqqQQIIIQ", *(has[k] for k in ("magic", "header", "order", "codec", "zoom", "flags", "zeros", "x", "y", "t0", "t1",
-                                                                "points", "most", "length", "sum", "body length", "more zeros")))
+    head = struct.pack("<8sHBBBBBBIIqqQQIIIq", *(has[k] for k in ("magic", "header", "order", "codec", "zoom", "flags", "decimals", "zero", "x", "y", "t0", "t1",
+                                                                "points", "most", "length", "sum", "body length", "base")))
     return head + struct.pack("<I", zlib.crc32(head)) + body
 
 
 HERE = "/tiles/a/5/21/30.counts?v=0"  # what counts_file() makes, unless it is told otherwise
+SUMS = "/tiles/a/5/21/30.counts?of=speed&v=0"  # the same with sums
+
+
+def padded(some, size, **more):
+    """A right file about the first `some` places with a point in each, and a sum of 1 if `above` is in `more`; its body is `size` bytes long because of empty blocks"""
+    raw = b"".join(map(seven_bits, tokens(dict.fromkeys(range(some), 1)))) + b"\1" * len(more.get("above", ()))
+    blocks, rest = divmod(size - 11 - len(raw), 5)
+    assert rest == 0, (some, size)
+    body = b"\x78\1" + b"\0\0\0\xff\xff" * blocks + b"\1" + struct.pack("<HH", len(raw), len(raw) ^ 0xFFFF) + raw + struct.pack(">I", zlib.adler32(raw))
+    assert len(body) == size and zlib.decompress(body) == raw
+    return counts_file(dict.fromkeys(range(some), 1), body=body, codec=1, **more)
 
 
 def of_every_kind():
@@ -265,15 +279,15 @@ def of_every_kind():
     right["as many as a browser can count"] = {5: 2 ** 53 - 8, 6: 7}
     few, many = {7: 3, 9: 200}, {i: 1 + i % 5 for i in range(0, 65536, 3)}
     good, wrong = b"".join(map(seven_bits, tokens(few))), {}
-    for name, value in (("magic", b"GPSCNT2\0"), ("header", 81), ("order", 0), ("codec", 1), ("zoom", 25), ("flags", 2), ("zeros", 1), ("x", 32), ("y", 32), ("t0", -1), ("t1", 1),
-                        ("points", 204), ("most", 199), ("most", 201), ("length", len(good) + 1), ("sum", 1), ("body length", len(good) - 1), ("more zeros", 1 << 56)):
+    for name, value in (("magic", b"GPSCNT2\0"), ("header", 81), ("order", 0), ("codec", 1), ("zoom", 25), ("flags", 4), ("decimals", 1), ("zero", 1), ("x", 32), ("y", 32), ("t0", -1), ("t1", 1),
+                        ("points", 204), ("most", 199), ("most", 201), ("length", len(good) + 1), ("sum", 1), ("body length", len(good) - 1), ("base", 1 << 56), ("base", -1)):
         wrong[f"{name}: {value}"] = counts_file(few, **{name: value})
     packed = zlib.compress(b"".join(map(seven_bits, tokens(many))))
     raw = zlib.decompress(packed)
     wrong |= {
         "flags: 3": counts_file(few, flags=3), "an end before the start": counts_file(few, flags=1, t0=9, t1=8), "over 64 bytes, not packed": counts_file(many, codec=0),
         "a byte more": counts_file(few) + b"\0", "a byte less": counts_file(few)[:-1], "a byte after the packed numbers": counts_file(many, body=packed + b"\0"),
-        "the packed numbers cut short": counts_file(many, body=packed[:-1]), "over 1 MiB": counts_file(many, body=packed[:2] + b"\0\0\0\xff\xff" * 210000 + packed[2:]),
+        "the packed numbers cut short": counts_file(many, body=packed[:-1]), "a byte over 1 MiB": padded(73, 2 ** 20 + 1),
         "a pixel with 0 points": counts_file(few, raw=good[:1] + b"\0" + good[1:]), "a number that ends in zeros": counts_file(few, raw=good.replace(b"\x06", b"\x86\0")),
         "a gap in two parts": counts_file(few, raw=b"\x07\x09" + good[1:]), "a gap of 0": counts_file(few, raw=good[:2] + b"\x01" + good[2:]),
         "a gap too long": counts_file(few, raw=good[:5] + seven_bits(2 * 65527 + 1)), "a gap too short": counts_file(few, raw=good[:5] + seven_bits(2 * 65525 + 1)),
@@ -291,6 +305,65 @@ def of_every_kind():
         "times nobody asked for": counts_file(few, flags=1), "a later end": (counts_file(few, flags=1, t0=60, t1=130), "/tiles/a/5/21/30.counts?t0=60&t1=13&v=0"),
         "an earlier start": (counts_file(few, flags=1, t0=-60, t1=130), "/tiles/a/5/21/30.counts?t0=60&t1=130"),
     }
+    return right, wrong
+
+
+def with_sums():
+    """The same for tiles with what a column's numbers add up to -> {name: (numbers, {place: the pixel's sum}, decimals, file)}, {name: (file, address)}"""
+    rng, right, wrong = random.Random(50), {}, {}
+    exact, value = 2 ** 53 - 1, 2 ** 32 - 2  # the largest whole number that a browser tells from its neighbors, the largest that a point can have above the base
+
+    def add(name, numbers, above, base=0, decimals=0):
+        right[name] = (numbers, {i: n * base + above[i] for i, n in numbers.items()}, decimals, counts_file(numbers, above=above, base=base, decimals=decimals))
+    some = {rng.randrange(65536): rng.randint(1, 300) for _ in range(500)} | {0: 1, 65535: 2}
+    add("sums of no points", {}, {}, 7, 3)
+    for decimals, base in enumerate((0, 5, -5, -1023, 2 ** 31, -2 ** 31, 10 ** 12, -10 ** 12, 1, -1)):
+        add(f"{decimals} decimals, from {base}", some, {i: rng.randint(0, n * rng.choice((0, 9, 1023, 10 ** 6))) for i, n in some.items()}, base, decimals)
+    add("sums for every pixel", {i: 1 + i % 3 for i in range(65536)}, {i: i * 37 % 1000 for i in range(65536)}, -400, 1)
+    add("the largest sums of 32 bits", {1: 1, 2: 1}, {1: 2 ** 32 - 2 ** 31 - 1, 2: 0}, 0)
+    add("the smallest sum of 32 bits", {1: 1}, {1: 0}, -2 ** 31)
+    add("one above 32 bits", {1: 1}, {1: 2 ** 31})
+    add("one below 32 bits", {1: 1}, {1: 0}, -2 ** 31 - 1)
+    # On the way to these sums there are numbers of more than 53 bits, whose last digits would be lost.
+    many = 5_000_011
+    add("many points, small sums", {3: many, 9: many + 2, 70: 1}, {3: many * (2 ** 31 - 1) + 1, 9: (many + 2) * (2 ** 31 - 1) - 1, 70: 0}, -(2 ** 31 - 1), 6)
+    add("the most that many points can have", {3: many}, {3: many * value}, -value)
+    add("a base beyond them", {3: 1}, {3: 5}, -exact - 5)
+    add("the largest sum", {3: 1}, {3: 2}, exact - 2)
+    add("the smallest sum", {3: 1}, {3: 0}, -exact)
+    # Beyond them a browser has the nearest number that it can tell from others.
+    add("a sum of 2^53 + 1", {3: 1}, {3: 1}, exact + 1)
+    add("a sum of -2^53 - 3", {3: 1}, {3: 0}, -exact - 4)
+    add("rounded sums of both signs", {3: many, 5: 7, 9: many + 1}, {3: many * value - 5, 5: 3, 9: 1}, -2 ** 31, 2)
+    add("the largest sum that a file can say", {3: 2 ** 32 + 5, 5: 1}, {3: 2 ** 64 - 1, 5: 8}, 2 ** 62)
+    add("sums of six to eight bytes", {1: 9, 2: 2000, 3: 2_100_000}, {1: 2 ** 35 + 5, 2: 2 ** 42 + 2 ** 35 + 9, 3: exact})
+    add("more bytes than a tile without sums can have", {i: 2 ** 27 + i for i in range(65536)}, {i: 2 ** 52 + i * i for i in range(65536)})
+    ones = [dict.fromkeys(range(n), 1) for n in (64, 62)]
+    right["2 MiB of sums"] = (ones[0], ones[0], 0, padded(64, 2 ** 21, above=ones[0]))
+
+    few, above = {7: 3, 9: 200}, {7: 9, 9: 200}
+    tokens_of = b"".join(map(seven_bits, tokens(few)))
+    wrong["a sum too few"] = counts_file(few, raw=tokens_of + b"\x09", flags=2)
+    wrong["a sum more"] = counts_file(few, raw=tokens_of + b"\x09\x09\x09", flags=2)
+    wrong["the last sum cut short"] = counts_file(few, raw=tokens_of + b"\x09\x89", flags=2)
+    wrong["a sum that ends in zeros"] = counts_file(few, raw=tokens_of + b"\x89\0\x09", flags=2)
+    wrong["0 in two bytes"] = counts_file(few, raw=tokens_of + b"\x80\0\x09", flags=2)
+    wrong["a sum of 2^64"] = counts_file({3: 2 ** 32 + 5}, above={3: 2 ** 64})  # so many points could have it
+    alone = b"".join(map(seven_bits, tokens({3: 1})))
+    wrong["a sum of a million bytes"] = counts_file({3: 1}, raw=alone + b"\x81" * (2 * 655360 - len(alone) - 1) + b"\1", flags=2)  # work without an end for a browser
+    raw = b"".join(map(seven_bits, tokens(ones[0]))) + bytes(64)
+    wrong["zeros that the packed numbers leave out"] = counts_file(ones[0], raw=raw, body=zlib.compress(raw[:-5]), flags=2)
+    wrong["more than three points can have"] = counts_file(few, above={7: 3 * value + 1, 9: 0})
+    wrong["more than many points can have"] = counts_file({3: many}, above={3: many * value + 1}, base=-value)
+    wrong["ten decimals"], wrong["another byte"] = counts_file(few, above=above, decimals=10), counts_file(few, above=above, zero=1)
+    wrong["a base too large"], wrong["a base too small"] = counts_file(few, above=above, base=2 ** 62 + 1), counts_file(few, above=above, base=-2 ** 62 - 1)
+    wrong["sums, but a flag more"], wrong["sums that the head doesn't name"] = counts_file(few, above=above, flags=6), counts_file(few, above=above, flags=0)
+    wrong["no sums though asked for"] = counts_file(few)
+    wrong["a head with sums, and none"] = counts_file(few, flags=2)
+    wrong["a byte over 2 MiB of sums"] = padded(62, 2 ** 21 + 1, above=ones[1])
+    wrong = {name: (data, SUMS) for name, data in wrong.items()}
+    wrong["sums nobody asked for"] = (counts_file(few, above=above), HERE)
+    wrong["sums for an address with another word"] = (counts_file(few, above=above), HERE + "&proof=1")
     return right, wrong
 
 
@@ -315,13 +388,18 @@ def test_the_worker_takes_every_right_file_and_refuses_every_wrong_one():
 
     def address(data):
         """The one that a file of the format's examples belongs to"""
-        z, timed, _, x, y, t0, t1 = struct.unpack_from("<BBHIIqq", data.ljust(80, b"\0"), 12)
-        return f"/tiles/a/{z}/{x}/{y}.counts" + (f"?t0={t0}&t1={t1}&v=0" if timed else "")
+        z, flags, _, x, y, t0, t1 = struct.unpack_from("<BBHIIqq", data.ljust(80, b"\0"), 12)
+        return f"/tiles/a/{z}/{x}/{y}.counts" + (f"?t0={t0}&t1={t1}&v=0" if flags & 1 else "?v=0") + ("&of=speed" if flags & 2 else "")
     files = {name: (data, address(whole if name.startswith(("one bit", "cut", "empty", "only", "not")) else data)) for name, data in files.items()}
     ours, bad = of_every_kind()
     files |= {name: (counts_file(numbers), HERE) for name, numbers in ours.items()} | {name: (f if type(f) is tuple else (f, HERE)) for name, f in bad.items()}
     files["with times"] = (counts_file({7: 3}, flags=1, t0=-60, t1=2 ** 40), f"/tiles/a/5/21/30.counts?t0=-60&t1={2 ** 40}")  # and no version
-    ours["with times"] = {7: 3}
+    files["1 MiB"] = (padded(72, 2 ** 20), HERE)
+    ours |= {"with times": {7: 3}, "1 MiB": dict.fromkeys(range(72), 1)}
+    summed, bad_sums = with_sums()
+    files |= {name: (data, SUMS) for name, (_, _, _, data) in summed.items()} | bad_sums
+    files["with times and sums"] = (counts_file({7: 3}, above={7: 5}, flags=3, t0=-60, t1=61), "/tiles/a/5/21/30.counts?t0=-60&t1=61&where=type%3AShip&of=speed&v=0")
+    summed["with times and sums"] = ({7: 3}, {7: 5}, 0, b"")
     with tempfile.TemporaryDirectory() as tmp:
         with step28.Server(step28.build_from_rows(pathlib.Path(tmp), "one", [(1, 2, EPOCH)], step=1)) as server, browser.Browser() as chrome:
             chrome.open(f"http://127.0.0.1:{server.port}/")
@@ -332,7 +410,8 @@ def test_the_worker_takes_every_right_file_and_refuses_every_wrong_one():
                     worker.onerror = () => failed(new Error("the worker ended"));
                     worker.onmessage = ({data: {id, tile, error}}) => {
                         out[names[id]] = error ? {error} : {points: tile.points, max: tile.max, kind: tile.counts.constructor.name,
-                            pixels: [...tile.counts].flatMap((n, i) => n ? [[i, n]] : [])};
+                            pixels: [...tile.counts].flatMap((n, i) => n ? [[i, n]] : []), decimals: tile.decimals, weight: tile.weight, sums: tile.sums &&
+                            {kind: tile.sums.constructor.name, rest: tile.sums.some((n, i) => n && !tile.counts[i]), each: [...tile.sums].flatMap((n, i) => tile.counts[i] ? [[i, n]] : [])}};
                         if (Object.keys(out).length === names.length) done(out);
                     };
                 });
@@ -343,26 +422,44 @@ def test_the_worker_takes_every_right_file_and_refuses_every_wrong_one():
                 return answer;
             })()""" % json.dumps({name: [base64.b64encode(data).decode(), path] for name, (data, path) in files.items()}))
             assert not chrome.problems(), chrome.problems()
-    kinds = set()
+    kinds, sum_kinds = set(), set()
+
+    def by_rows(numbers):
+        """{place in Morton order: number} -> {row * 256 + column: number}; a place has the bits of its column and its row by turns"""
+        return {sum((i >> 2 * b & 1) << b | (i >> 2 * b + 1 & 1) << b + 8 for b in range(8)): n for i, n in numbers.items()}
+
+    def right_sums(name, got, sums, decimals):
+        numbers = {i: float(n) for i, n in got["sums"]["each"]}  # 2^64 comes as 18446744073709552000
+        assert got.get("decimals") == decimals and not got["sums"]["rest"] and numbers == by_rows({i: float(n) for i, n in sums.items()}), (name, str(got)[:300])
+        weight = sum(map(abs, sums.values()))
+        assert float(got["weight"]) == weight if weight < 2 ** 53 else math.isclose(got["weight"], weight, rel_tol=1e-9), (name, got["weight"], weight)
+        small = all(-2 ** 31 <= n < 2 ** 31 for n in sums.values())
+        assert got["sums"]["kind"] == ("Int32Array" if small else "Float64Array"), (name, got["sums"]["kind"])
+        sum_kinds.add(small)
     for case in right:
         got, want = answers.pop(case["name"]), v24.format_ref.decode_counts(files[case["name"]][0])
         if want["count"] >= 2 ** 53:
             assert got == {"error": "more points than a browser can count"}, (case["name"], got)
             continue
         assert "error" not in got, (case["name"], got)
+        if want["flags"] & 2:
+            right_sums(case["name"], got, {i: n * want["base"] + want["sums_morton"][i] for i, n in want["nz_morton"].items()}, want["decimals"])
+        else:
+            assert "sums" not in got and "weight" not in got, case["name"]
         numbers = {i: n for i, n in enumerate(v24.nz_morton_to_rowmajor(want["nz_morton"])) if n}
         assert {i: n for i, n in got["pixels"]} == numbers, case["name"]
         assert (got["points"], got["max"]) == (want["count"], want["max_cell"]), (case["name"], got["points"], got["max"])
         kinds.add(got["kind"])
-    for name, numbers in ours.items():
-        got, want = answers.pop(name), {}
-        for i, n in numbers.items():  # a pixel's place has the bits of its column and its row by turns
-            want[sum((i >> 2 * b & 1) << b | (i >> 2 * b + 1 & 1) << b + 8 for b in range(8))] = n
-        assert "error" not in got and dict(got["pixels"]) == want, (name, str(got)[:300])
+    for name, numbers in [*ours.items(), *((name, numbers) for name, (numbers, _, _, _) in summed.items())]:
+        got = answers.pop(name)
+        assert "error" not in got and dict(got["pixels"]) == by_rows(numbers), (name, str(got)[:300])
+        assert (name in summed) == ("sums" in got), name
+        if name in summed:
+            right_sums(name, got, *summed[name][1:3])
         assert (got["points"], got["max"]) == (sum(numbers.values()), max(numbers.values(), default=0)), (name, got["points"], got["max"])
         kinds.add(got["kind"])
-    assert kinds == {"Uint8Array", "Uint16Array", "Uint32Array", "Float64Array"}, kinds
-    assert len(answers) == len(wrong) + 13 + len(bad) and all(list(a) == ["error"] for a in answers.values()), {name: a for name, a in answers.items() if list(a) != ["error"]}
+    assert kinds == {"Uint8Array", "Uint16Array", "Uint32Array", "Float64Array"} and sum_kinds == {False, True}, (kinds, sum_kinds)
+    assert len(answers) == len(wrong) + 13 + len(bad) + len(bad_sums) and all(list(a) == ["error"] for a in answers.values()), {name: a for name, a in answers.items() if list(a) != ["error"]}
     others = {name: a["error"] for name, a in answers.items() if a["error"] != "a damaged tile"}
     for name in ("more than a browser can count", "nearly 2^64 points"):
         assert others.pop(name, "") == "more points than a browser can count", (name, answers[name])

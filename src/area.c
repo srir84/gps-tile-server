@@ -9,6 +9,7 @@
 
 #include "geo.h"
 #include "gpt2.h"
+#include "listing.h"
 #include "import.h"
 #include "remote.h"
 #include "render.h"
@@ -25,7 +26,6 @@
 #endif
 _Static_assert(TIME_COUNT_INIT_CAP >= SCAN_LIMIT + 1u, "TIME_COUNT_INIT_CAP must hold SCAN_LIMIT + 1");
 _Static_assert(TIME_COUNT_BATCH_CAP >= SCAN_LIMIT + 1u, "TIME_COUNT_BATCH_CAP must hold SCAN_LIMIT + 1");
-#define TIME_EXPORT_PRUNE_MIN 4096u
 
 int area_parse_bbox(const char *text, struct area_box *box, const char **why)
 {
@@ -72,8 +72,7 @@ int area_make_bbox(const double v[4], struct area_box *box, const char **why)
     return 0;
 }
 
-/* The box's sides, their bits lying as in a code. */
-static struct gpt2_box box_sides(const struct area_box *b)
+struct gpt2_box area_sides(const struct area_box *b)
 {
     return (struct gpt2_box){geo_code(b->x0, 0u), geo_code(b->x1, 0u), geo_code(0u, b->y0), geo_code(0u, b->y1)};
 }
@@ -82,12 +81,8 @@ struct walk {
     const struct tilefile *tf;
     struct gpt2_cursor *cur; /* non-NULL for .gpt2: one heap cursor reused across the whole walk */
     const struct area_box *box;
-    uint64_t found, limit;
-    int (*emit)(uint32_t x, uint32_t y, void *context); /* NULL: only count */
-    void *context;
+    uint64_t found;
     struct area_stats *stats;
-    int stopped;
-    int emit_stopped;
     int failed;
 };
 
@@ -102,7 +97,6 @@ static uint64_t search_bound(struct walk *w, uint64_t lo, uint64_t hi, uint64_t 
         uint64_t idx = hi;
         if (gpt2_lower_bound(w->cur, lo, hi, value, &idx, probes) != 0) {
             w->failed = 1;
-            w->stopped = 1;
             return hi;
         }
         return idx;
@@ -110,48 +104,24 @@ static uint64_t search_bound(struct walk *w, uint64_t lo, uint64_t hi, uint64_t 
     return tilefile_lower_bound_counted(w->tf, lo, hi, value, probes);
 }
 
-struct scan_ctx {
-    struct walk *w;
-    int inside;
-};
-
 static int scan_leaf_cb(const uint64_t *keys, size_t n, void *uctx)
 {
-    struct scan_ctx *sc = uctx;
-    struct walk *w = sc->w;
-    const struct area_box *b = w->box;
+    struct walk *const w = uctx;
+    const struct area_box *const b = w->box;
     for (size_t i = 0; i < n; i++) {
         uint32_t x = 0, y = 0;
         geo_split(keys[i], &x, &y);
-        if (!sc->inside && (x < b->x0 || x > b->x1 || y < b->y0 || y > b->y1))
-            continue;
-        if (w->emit != NULL) {
-            if (w->found == w->limit) {
-                w->stopped = 1;
-                return 1;
-            }
-            if (w->emit(x, y, w->context) != 0) {
-                w->stopped = 1;
-                w->emit_stopped = 1;
-                return 1;
-            }
-        }
-        w->found++;
-        if (w->emit != NULL && w->found == w->limit) {
-            w->stopped = 1;
-            return 1; /* stop immediately before scanning any subsequent superblock */
-        }
+        w->found += x >= b->x0 && x <= b->x1 && y >= b->y0 && y <= b->y1;
     }
     return 0;
 }
 
 /* Visits the square at `level` (0: the whole world, 32: one world unit) whose north-west corner is
- * (sx, sy), first code is `start`, and sorted slice is [first, end), in Z order, so points are found
- * in file order. */
+ * (sx, sy), first code is `start`, and sorted slice is [first, end). */
 static void walk(struct walk *w, unsigned level, uint32_t sx, uint32_t sy, uint64_t start, uint64_t first,
                  uint64_t end)
 {
-    if (w->stopped || w->failed || first == end)
+    if (w->failed || first == end)
         return;
     const struct area_box *b = w->box;
     uint32_t span = (uint32_t)((UINT64_C(1) << (32 - level)) - 1); /* the square's last unit, from its corner */
@@ -159,16 +129,16 @@ static void walk(struct walk *w, unsigned level, uint32_t sx, uint32_t sy, uint6
     if (ex < b->x0 || sx > b->x1 || ey < b->y0 || sy > b->y1)
         return; /* no overlap */
     int inside = sx >= b->x0 && ex <= b->x1 && sy >= b->y0 && ey <= b->y1;
-    if (inside && w->emit == NULL) {
+    if (inside) {
         w->found += end - first;
         return;
     }
-    if (!inside && level < 32 && end - first > SCAN_LIMIT) {
+    if (level < 32 && end - first > SCAN_LIMIT) {
         uint32_t half = UINT32_C(1) << (31 - level);
         uint64_t quarter = UINT64_C(1) << (2 * (31 - level));
         uint64_t lo = first;
         unsigned lo_k = 0; /* invariant: lo is the exact lower bound of child lo_k inside [first, end) */
-        for (unsigned k = 0; k < 4 && !w->stopped && !w->failed && lo < end; k++) {
+        for (unsigned k = 0; k < 4 && !w->failed && lo < end; k++) {
             uint32_t cx = sx + (k & 1 ? half : 0); /* children in code order: x is the low bit of each pair */
             uint32_t cy = sy + (k & 2 ? half : 0);
             uint32_t cex = cx + (half - 1), cey = cy + (half - 1);
@@ -190,37 +160,14 @@ static void walk(struct walk *w, unsigned level, uint32_t sx, uint32_t sy, uint6
         }
         return;
     }
-    if (!inside)
-        tilefile_explain_inc_edges(1u);
+    tilefile_explain_inc_edges(1u);
     if (w->cur != NULL) {
-        struct scan_ctx sc = {w, inside};
-        if (gpt2_scan(w->cur, first, end, scan_leaf_cb, &sc) < 0) {
-            w->failed = 1;
-            w->stopped = 1;
-        }
+        w->failed = gpt2_scan(w->cur, first, end, scan_leaf_cb, w) < 0;
         return;
     }
     for (uint64_t i = first; i < end; i++) {
-        uint32_t x, y;
-        geo_split(tilefile_code(w->tf, i), &x, &y);
-        if (!inside && (x < b->x0 || x > b->x1 || y < b->y0 || y > b->y1))
-            continue;
-        if (w->emit != NULL) {
-            if (w->found == w->limit) {
-                w->stopped = 1;
-                return;
-            }
-            if (w->emit(x, y, w->context) != 0) {
-                w->stopped = 1;
-                w->emit_stopped = 1;
-                return;
-            }
-        }
-        w->found++;
-        if (w->emit != NULL && w->found == w->limit) {
-            w->stopped = 1;
-            return;
-        }
+        const uint64_t code = tilefile_code(w->tf, i);
+        (void)scan_leaf_cb(&code, 1u, w);
     }
 }
 
@@ -243,10 +190,10 @@ int area_count_checked(const struct tilefile *tf, const struct area_box *box, ui
             tilefile_record_error("area", "out of memory allocating gpt2 cursor", 0, 0, ENOMEM);
             return AREA_NO_MEMORY;
         }
-        const struct gpt2_box sides = box_sides(box);
+        const struct gpt2_box sides = area_sides(box);
         gpt2_expect_box(cur, &sides);
     }
-    struct walk w = {tf, cur, box, 0, 0, NULL, NULL, stats, 0, 0, 0};
+    struct walk w = {tf, cur, box, 0, stats, 0};
     walk(&w, 0, 0, 0, 0, 0, tf->header.count);
     enum gpt2_err_code err = cur != NULL ? gpt2_cursor_error(cur)->code : GPT2_OK;
     gpt2_cursor_release(cur);
@@ -255,38 +202,6 @@ int area_count_checked(const struct tilefile *tf, const struct area_box *box, ui
     if (count_out != NULL)
         *count_out = w.found;
     return AREA_OK;
-}
-
-enum area_points_status area_points_checked(const struct tilefile *tf, const struct area_box *box, uint64_t limit,
-                                            int (*emit)(uint32_t x, uint32_t y, void *context), void *context,
-                                            uint64_t *emitted_out)
-{
-    if (emitted_out != NULL)
-        *emitted_out = 0;
-    if (tf == NULL || box == NULL)
-        return AREA_POINTS_DATA_ERROR;
-    if (tf->header.count == 0 || (emit != NULL && limit == 0))
-        return AREA_POINTS_OK;
-
-    struct gpt2_cursor *cur = NULL;
-    if (tf->format == TILEFILE_FORMAT_V2) {
-        cur = gpt2_cursor_acquire(tf->v2);
-        if (cur == NULL) {
-            tilefile_record_error("area", "out of memory allocating gpt2 cursor", 0, 0, ENOMEM);
-            return AREA_POINTS_NO_MEMORY;
-        }
-    }
-    struct walk w = {tf, cur, box, 0, limit, emit, context, NULL, 0, 0, 0};
-    walk(&w, 0, 0, 0, 0, 0, tf->header.count);
-    enum gpt2_err_code err = cur != NULL ? gpt2_cursor_error(cur)->code : GPT2_OK;
-    gpt2_cursor_release(cur);
-    if (emitted_out != NULL)
-        *emitted_out = w.found;
-    if (w.failed)
-        return err == GPT2_E_NOMEM ? AREA_POINTS_NO_MEMORY
-               : err == GPT2_E_IO  ? AREA_POINTS_IO_ERROR
-                                   : AREA_POINTS_DATA_ERROR;
-    return w.emit_stopped ? AREA_POINTS_STOPPED : AREA_POINTS_OK;
 }
 
 uint64_t area_count_stats(const struct tilefile *tf, const struct area_box *box, struct area_stats *stats)
@@ -300,32 +215,20 @@ uint64_t area_count(const struct tilefile *tf, const struct area_box *box)
     return area_count_stats(tf, box, NULL);
 }
 
-uint64_t area_points(const struct tilefile *tf, const struct area_box *box, uint64_t limit,
-                     int (*emit)(uint32_t x, uint32_t y, void *context), void *context)
-{
-    uint64_t emitted = 0;
-    (void)area_points_checked(tf, box, limit, emit, context, &emitted);
-    return emitted;
-}
-
 /* ============================================================================
- * Step 21/26: Time-Filtered Box Count (Two-Phase Coalesced) & CSV Export
+ * Step 21/26: Time-Filtered Box Count (Two-Phase Coalesced)
  * ============================================================================ */
 
-static enum area_status area_err_from_gpt2(enum gpt2_err_code ec)
+enum area_status area_gpt2_status(const struct gpt2_cursor *c)
 {
-    return ec == GPT2_E_NOMEM ? AREA_NO_MEMORY
-         : ec == GPT2_E_IO    ? AREA_IO_ERROR
-         : ec == GPT2_E_LIMIT ? AREA_LIMIT
-                              : AREA_DATA_ERROR;
+    const enum gpt2_err_code e = gpt2_cursor_error(c)->code;
+    return e == GPT2_E_NOMEM ? AREA_NO_MEMORY : e == GPT2_E_IO ? AREA_IO_ERROR : e == GPT2_E_LIMIT ? AREA_LIMIT : AREA_DATA_ERROR;
 }
 
-static enum area_status area_err_from_wm(enum wm_err we)
+enum area_status area_wm_status(const struct wm_cursor *c)
 {
-    return we == WM_E_NOMEM ? AREA_NO_MEMORY
-         : we == WM_E_IO    ? AREA_IO_ERROR
-         : we == WM_E_LIMIT ? AREA_LIMIT
-                            : AREA_DATA_ERROR;
+    const enum wm_err e = wm_cursor_error(c);
+    return e == WM_E_NOMEM ? AREA_NO_MEMORY : e == WM_E_IO ? AREA_IO_ERROR : e == WM_E_LIMIT ? AREA_LIMIT : AREA_DATA_ERROR;
 }
 
 /* Reusable per-thread interval buffer for two-phase coalesced timed /count (0 malloc/free on
@@ -412,7 +315,7 @@ static uint64_t count_search_bound(struct time_count_walk *w, uint64_t lo, uint6
     uint64_t idx = hi;
     if (gpt2_lower_bound(w->cur, lo, hi, value, &idx, probes) != 0) {
         w->failed = 1;
-        w->err_status = area_err_from_gpt2(gpt2_cursor_error(w->cur)->code);
+        w->err_status = area_gpt2_status(w->cur);
         return hi;
     }
     return idx;
@@ -426,7 +329,7 @@ static void flush_count_intervals(struct time_count_walk *w)
         uint64_t batch[AREA_HIST_MAX_BINS];
         if (wm_histogram_window(w->wcur, w->pool->iv, w->len, w->hist->depth, w->hist->first, w->hist->n, batch) != 0) {
             w->failed = 1;
-            w->err_status = area_err_from_wm(wm_cursor_error(w->wcur));
+            w->err_status = area_wm_status(w->wcur);
             w->len = 0u;
             return;
         }
@@ -440,7 +343,7 @@ static void flush_count_intervals(struct time_count_walk *w)
     uint64_t batch_total = 0u;
     if (wm_window_count_total(w->wcur, w->pool->iv, w->len, &w->flt, &batch_total) != 0) {
         w->failed = 1;
-        w->err_status = area_err_from_wm(wm_cursor_error(w->wcur));
+        w->err_status = area_wm_status(w->wcur);
         w->len = 0u;
         return;
     }
@@ -601,7 +504,7 @@ static void walk_timed_count(struct time_count_walk *w, unsigned level, uint32_t
     int rc = gpt2_scan(w->cur, first, end, collect_edge_cb, &ec);
     if (rc < 0) {
         w->failed = 1;
-        w->err_status = area_err_from_gpt2(gpt2_cursor_error(w->cur)->code);
+        w->err_status = area_gpt2_status(w->cur);
         return;
     }
     if (w->failed)
@@ -634,14 +537,14 @@ int area_count_checked_time(const struct tilefile *tf, const struct area_box *bo
     if (!flt.active)
         return area_count_checked(tf, box, count_out, stats);
 
-    const struct gpt2_box sides = box_sides(box);
+    const struct gpt2_box sides = area_sides(box);
     if (gpt2_time_order_faster(tf->v2, &flt, &sides)) {
         struct gpt2_cursor *cur = gpt2_cursor_acquire(tf->v2);
         if (cur == NULL)
             return AREA_NO_MEMORY;
         uint64_t n = 0u;
         const int rc = gpt2_time_order_count(cur, &flt, &sides, &n);
-        const enum area_status st = rc != 0 ? area_err_from_gpt2(gpt2_cursor_error(cur)->code) : AREA_OK;
+        const enum area_status st = rc != 0 ? area_gpt2_status(cur) : AREA_OK;
         gpt2_cursor_release(cur);
         if (count_out != NULL)
             *count_out = n;
@@ -683,7 +586,7 @@ int area_box_rows(const struct tilefile *tf, const struct area_box *box, size_t 
                   size_t *n_out)
 {
     struct area_iv_pool pool = {.iv = NULL, .cap = 0u};
-    struct time_count_walk w = {.cur = gpt2_cursor_acquire(tf->v2), .pool = &pool, .box = box, .sides = box_sides(box), .collect = 1, .keep = max};
+    struct time_count_walk w = {.cur = gpt2_cursor_acquire(tf->v2), .pool = &pool, .box = box, .sides = area_sides(box), .collect = 1, .keep = max};
     *iv_out = NULL;
     *n_out = 0u;
     if (w.cur == NULL)
@@ -782,7 +685,7 @@ int area_histogram_add(const struct tilefile *tf, const struct area_box *box, co
     w.wcur = wm_cursor_acquire(tilefile_wm(tf));
     w.pool = area_iv_acquire();
     w.box = box;
-    w.sides = box_sides(box);
+    w.sides = area_sides(box);
     w.stats = stats;
     w.hist_counts = counts;
     w.hist = map;
@@ -840,229 +743,6 @@ int area_histogram_checked(const struct tilefile *tf, const struct area_box *box
     if (rc == AREA_OK)
         *out = res;
     return rc;
-}
-
-/* ---- Timed CSV Export (retains subtree time pruning for selective-window row emission) ---- */
-
-struct time_walk {
-    const struct tilefile *tf;
-    struct gpt2_cursor *cur;
-    struct wm_cursor *wcur;
-    struct wm_time_filter flt;
-    const struct area_box *box;
-    uint64_t found, limit;
-    uint64_t step; /* how many points to look at next: no more than rows are wanted, at first */
-    int (*emit)(uint32_t x, uint32_t y, int64_t time, void *context);
-    void *context;
-    int include_time;
-    int64_t *times; /* NULL if nobody asks for them */
-    int stopped;
-    int emit_stopped;
-    int failed;
-    enum area_status err_status;
-};
-
-static uint64_t time_search_bound(struct time_walk *w, uint64_t lo, uint64_t hi, uint64_t value)
-{
-    uint64_t idx = hi;
-    if (gpt2_lower_bound(w->cur, lo, hi, value, &idx, NULL) != 0) {
-        w->failed = 1;
-        w->stopped = 1;
-        w->err_status = area_err_from_gpt2(gpt2_cursor_error(w->cur)->code);
-        return hi;
-    }
-    return idx;
-}
-
-struct time_scan_ctx {
-    struct time_walk *w;
-    int inside;
-    uint64_t base_pos;
-    uint64_t cur_pos;
-};
-
-static int scan_leaf_timed_cb(const uint64_t *keys, size_t n, void *uctx)
-{
-    struct time_scan_ctx *sc = uctx;
-    struct time_walk *w = sc->w;
-    const struct area_box *b = w->box;
-    for (size_t i = 0; i < n; i++) {
-        const int64_t time = w->times != NULL ? w->times[sc->cur_pos - sc->base_pos] : 0;
-        sc->cur_pos++;
-        if (time == WM_NEVER)
-            continue;
-        uint32_t x = 0, y = 0;
-        geo_split(keys[i], &x, &y);
-        if (!sc->inside && (x < b->x0 || x > b->x1 || y < b->y0 || y > b->y1))
-            continue;
-        if (w->found == w->limit) {
-            w->stopped = 1;
-            return 1;
-        }
-        if (w->emit(x, y, time, w->context) != 0) {
-            w->stopped = 1;
-            w->emit_stopped = 1;
-            return 1;
-        }
-        w->found++;
-        if (w->found == w->limit) {
-            w->stopped = 1;
-            return 1; /* stop immediately before scanning any subsequent superblock */
-        }
-    }
-    return 0;
-}
-
-static void scan_timed_slice(struct time_walk *w, int inside, uint64_t first, uint64_t end)
-{
-    uint64_t pos = first;
-    while (pos < end && !w->stopped && !w->failed) {
-        uint64_t rem = end - pos;
-        uint64_t chunk = rem > w->step ? w->step : rem;
-        w->step = w->step > WM_EXTRACT_MAX / 2u ? WM_EXTRACT_MAX : w->step * 2u;
-        if (w->flt.active && chunk > 256u) {
-            uint64_t sub = 0;
-            if (wm_window_count(w->wcur, pos, pos + chunk, &w->flt, &sub) != 0) {
-                w->failed = 1;
-                w->stopped = 1;
-                w->err_status = area_err_from_wm(wm_cursor_error(w->wcur));
-                return;
-            }
-            if (sub == 0u) {
-                pos += chunk;
-                continue;
-            }
-        }
-        if (w->times != NULL && wm_times(w->wcur, pos, pos + chunk, &w->flt, w->include_time, w->times) != 0) {
-            w->failed = 1;
-            w->stopped = 1;
-            w->err_status = area_err_from_wm(wm_cursor_error(w->wcur));
-            return;
-        }
-        struct time_scan_ctx sc = {.w = w, .inside = inside, .base_pos = pos, .cur_pos = pos};
-        int rc = gpt2_scan(w->cur, pos, pos + chunk, scan_leaf_timed_cb, &sc);
-        if (rc < 0) {
-            w->failed = 1;
-            w->stopped = 1;
-            w->err_status = area_err_from_gpt2(gpt2_cursor_error(w->cur)->code);
-            return;
-        }
-        if (rc == 0 && !w->stopped && sc.cur_pos != pos + chunk) {
-            w->failed = 1;
-            w->stopped = 1;
-            w->err_status = AREA_DATA_ERROR;
-            return;
-        }
-        pos += chunk;
-    }
-}
-
-static void walk_timed_export(struct time_walk *w, unsigned level, uint32_t sx, uint32_t sy, uint64_t start,
-                              uint64_t first, uint64_t end)
-{
-    if (w->stopped || w->failed || first == end)
-        return;
-    const struct area_box *b = w->box;
-    uint32_t span = (uint32_t)((UINT64_C(1) << (32 - level)) - 1);
-    uint32_t ex = sx + span, ey = sy + span;
-    if (ex < b->x0 || sx > b->x1 || ey < b->y0 || sy > b->y1)
-        return;
-    int inside = sx >= b->x0 && ex <= b->x1 && sy >= b->y0 && ey <= b->y1;
-
-    uint64_t n = end - first;
-    int should_split = (!inside && level < 32 && n > SCAN_LIMIT) ||
-                       (inside && level < 32 && n > WM_EXTRACT_MAX);
-    if (should_split) {
-        if (w->flt.active && n >= TIME_EXPORT_PRUNE_MIN) {
-            uint64_t sub = 0;
-            if (wm_window_count(w->wcur, first, end, &w->flt, &sub) != 0) {
-                w->failed = 1;
-                w->stopped = 1;
-                w->err_status = area_err_from_wm(wm_cursor_error(w->wcur));
-                return;
-            }
-            if (sub == 0u)
-                return; /* entire spatial subtree has zero points in [t0, t1] */
-        }
-        uint32_t half = UINT32_C(1) << (31 - level);
-        uint64_t quarter = UINT64_C(1) << (2 * (31 - level));
-        uint64_t lo = first;
-        unsigned lo_k = 0;
-        for (unsigned k = 0; k < 4 && !w->stopped && !w->failed && lo < end; k++) {
-            uint32_t cx = sx + (k & 1 ? half : 0);
-            uint32_t cy = sy + (k & 2 ? half : 0);
-            uint32_t cex = cx + (half - 1), cey = cy + (half - 1);
-            if (cex < b->x0 || cx > b->x1 || cey < b->y0 || cy > b->y1)
-                continue;
-            uint64_t c_start = start + k * quarter;
-            uint64_t c_first = lo_k == k ? lo : time_search_bound(w, lo, end, c_start);
-            if (w->failed)
-                return;
-            uint64_t c_end = k == 3 || c_first == end ? end : time_search_bound(w, c_first, end, c_start + quarter);
-            if (w->failed)
-                return;
-            lo = c_end;
-            lo_k = k + 1;
-            if (c_first < c_end)
-                walk_timed_export(w, level + 1, cx, cy, c_start, c_first, c_end);
-        }
-        return;
-    }
-
-    if (!inside)
-        tilefile_explain_inc_edges(1u);
-    scan_timed_slice(w, inside, first, end);
-}
-
-enum area_points_status area_points_checked_time(const struct tilefile *tf, const struct area_box *box, int has_time, int64_t t0, int64_t t1,
-                                                 int include_time, uint64_t limit, int (*emit)(uint32_t x, uint32_t y, int64_t time, void *context),
-                                                 void *context, uint64_t *emitted_out)
-{
-    if (emitted_out != NULL)
-        *emitted_out = 0;
-    if (tf == NULL || box == NULL || !tilefile_has_time(tf) || emit == NULL)
-        return AREA_POINTS_DATA_ERROR;
-    const struct wm_index *wm = tilefile_wm(tf);
-    struct wm_time_filter flt = {.hi = UINT16_MAX};
-    if (has_time && wm_make_filter(wm_get_params(wm), t0, t1, &flt) != 0)
-        return AREA_POINTS_DATA_ERROR;
-    if (tf->header.count == 0u || flt.empty || limit == 0u)
-        return AREA_POINTS_OK;
-
-    struct time_walk w;
-    memset(&w, 0, sizeof w);
-    const int need = flt.active || include_time;
-    w.tf = tf;
-    w.cur = gpt2_cursor_acquire(tf->v2);
-    w.wcur = wm_cursor_acquire(wm);
-    w.flt = flt;
-    w.box = box;
-    w.limit = limit;
-    w.step = limit < WM_EXTRACT_MAX ? limit : WM_EXTRACT_MAX;
-    w.emit = emit;
-    w.context = context;
-    w.include_time = include_time;
-    w.times = need ? sys_malloc(WM_EXTRACT_MAX * sizeof *w.times) : NULL;
-    if (w.cur == NULL || w.wcur == NULL || (need && w.times == NULL)) {
-        free(w.times);
-        wm_cursor_release(w.wcur);
-        gpt2_cursor_release(w.cur);
-        tilefile_record_error("area", "out of memory allocating timed export state", 0, 0, ENOMEM);
-        return AREA_POINTS_NO_MEMORY;
-    }
-
-    walk_timed_export(&w, 0, 0, 0, 0, 0, tf->header.count);
-
-    free(w.times);
-    wm_cursor_release(w.wcur);
-    gpt2_cursor_release(w.cur);
-    if (emitted_out != NULL)
-        *emitted_out = w.found;
-    if (w.failed)
-        return w.err_status == AREA_NO_MEMORY ? AREA_POINTS_NO_MEMORY
-               : w.err_status == AREA_IO_ERROR ? AREA_POINTS_IO_ERROR
-                                               : AREA_POINTS_DATA_ERROR;
-    return w.emit_stopped ? AREA_POINTS_STOPPED : AREA_POINTS_OK;
 }
 
 /* ---- Spatially separated Top-K Hotspots & Exact Diverging Time-Diff PNG Renderer (v2.3) ---- */
@@ -1997,6 +1677,18 @@ static NOINLINE int poly_classify_cell(const struct area_polygon *poly, uint32_t
     return cov ? POLY_CELL_INSIDE : POLY_CELL_OUTSIDE;
 }
 
+enum gpt2_square area_shape_square(void *ctx, uint64_t low, uint64_t high)
+{
+    struct area_shape *const s = ctx;
+    struct area_xy a, b;
+    geo_split(low, &a.x, &a.y);
+    geo_split(high, &b.x, &b.y);
+    const int is = low == high ? poly_covers_budget(s->poly, a, &s->geom_left) : poly_classify_cell(s->poly, a.x, a.y, b.x, b.y, &s->geom_left);
+    if (is < 0)
+        s->too_much = 1;
+    return is == POLY_CELL_INSIDE ? GPT2_INSIDE : is == POLY_CELL_PARTIAL ? GPT2_CUT : GPT2_OUTSIDE;
+}
+
 struct poly_walk {
     const struct tilefile *tf;
     struct gpt2_cursor *cur;
@@ -2015,7 +1707,7 @@ struct poly_walk {
 };
 
 static const char POLY_LIMIT_WORK[] = "polygon query exceeded work budget";
-static const char POLY_LIMIT_EXPORT[] = "polygon export exceeded budget; pass a smaller limit";
+static const char POLY_LIMIT_EXPORT[] = AREA_POLY_ROWS_WHY;
 
 static void poly_set_limit(struct poly_walk *w, const char *why)
 {
@@ -2039,7 +1731,7 @@ static uint64_t poly_search_bound(struct poly_walk *w, uint64_t lo, uint64_t hi,
         uint64_t idx = hi;
         if (gpt2_lower_bound(w->cur, lo, hi, value, &idx, NULL) != 0) {
             w->failed = 1;
-            w->err_status = area_err_from_gpt2(gpt2_cursor_error(w->cur)->code);
+            w->err_status = area_gpt2_status(w->cur);
             if (w->err_status == AREA_LIMIT)
                 w->why = POLY_LIMIT_WORK;
             return hi;
@@ -2215,7 +1907,7 @@ static void poly_walk_node(struct poly_walk *w, unsigned level, uint32_t sx, uin
         int rc = gpt2_scan(w->cur, first, end, poly_leaf_cb, &lc);
         if (rc < 0) {
             w->failed = 1;
-            w->err_status = area_err_from_gpt2(gpt2_cursor_error(w->cur)->code);
+            w->err_status = area_gpt2_status(w->cur);
             if (w->err_status == AREA_LIMIT && w->why == NULL)
                 w->why = POLY_LIMIT_WORK;
             return;
@@ -2237,356 +1929,6 @@ static void poly_walk_node(struct poly_walk *w, unsigned level, uint32_t sx, uin
     }
     if (lc.run_open)
         (void)poly_append_interval(w, lc.run_start, lc.run_end);
-}
-
-struct poly_stage_ctx {
-    struct area_poly_row *rows;
-    uint32_t staged;
-    uint32_t want;
-    const int64_t *times; /* NULL: not asked for */
-    uint64_t base_pos;
-    uint64_t cur_pos;
-    int done;
-};
-
-static int poly_stage_cb(const uint64_t *keys, size_t n, void *uctx)
-{
-    struct poly_stage_ctx *sc = uctx;
-    for (size_t i = 0u; i < n; i++) {
-        const int64_t time = sc->times != NULL ? sc->times[sc->cur_pos - sc->base_pos] : 0;
-        sc->cur_pos++;
-        if (time == WM_NEVER)
-            continue;
-        uint32_t x = 0u, y = 0u;
-        geo_split(keys[i], &x, &y);
-        sc->rows[sc->staged++] = (struct area_poly_row){x, y, time};
-        if (sc->staged == sc->want) {
-            sc->done = 1;
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static void *poly_alloc_array(size_t n, size_t elem_size)
-{
-    if (elem_size == 0u || n > SIZE_MAX / elem_size)
-        return NULL;
-    return sys_malloc(n * elem_size);
-}
-
-enum area_status area_poly_query_limits(const struct tilefile *tf, const struct area_polygon *poly,
-                                        const struct area_poly_request *req,
-                                        const struct area_poly_limits *limits,
-                                        struct area_poly_result *out, const char **why_out)
-{
-    if (out != NULL)
-        memset(out, 0, sizeof *out);
-    if (why_out != NULL)
-        *why_out = NULL;
-    if (tf == NULL || poly == NULL || req == NULL || out == NULL ||
-        poly->n < AREA_POLY_MIN_VERTS || poly->n > AREA_POLY_MAX_VERTS)
-        return AREA_BAD_POLY;
-    if (req->bins != 0u && (req->has_time || req->export_rows || req->include_time))
-        return AREA_BAD_POLY;
-    if (req->bins != 0u && req->bins != 64u && req->bins != 128u && req->bins != 256u)
-        return AREA_BAD_POLY;
-    if ((req->has_time || req->include_time || req->bins != 0u) && !tilefile_has_time(tf))
-        return AREA_BAD_POLY;
-
-    struct area_poly_limits lim;
-    if (limits != NULL) {
-        lim = *limits;
-    } else {
-        area_poly_default_limits(&lim);
-        area_poly_grow_limits(&lim, 1u, req->effort);
-    }
-
-    struct area_poly_result local;
-    memset(&local, 0, sizeof local);
-    struct area_hist_map map = {0};
-    if (req->bins != 0u) {
-        int hrc = area_hist_prep(tf, req->bins, &local.hist, &map); /* one file: always at least one level */
-        if (hrc != AREA_OK)
-            return (enum area_status)hrc;
-    }
-
-    struct wm_time_filter flt = {.hi = UINT16_MAX};
-    const struct wm_index *wm = tilefile_has_time(tf) ? tilefile_wm(tf) : NULL;
-    if (req->has_time) {
-        if (wm_make_filter(wm_get_params(wm), req->t0, req->t1, &flt) != 0)
-            return AREA_BAD_POLY;
-    }
-
-    uint64_t geom_left = lim.max_geom_ops;
-    if (area_poly_charge_shape(poly, &geom_left) != 0) {
-        if (why_out != NULL)
-            *why_out = POLY_LIMIT_WORK;
-        return AREA_LIMIT;
-    }
-
-    if (tf->header.count == 0u || (req->has_time && flt.empty)) {
-        *out = local;
-        return AREA_OK;
-    }
-
-    enum area_status st = AREA_OK;
-    struct gpt2_cursor *cur = NULL;
-    struct wm_cursor *wcur = NULL;
-    struct wm_interval *iv = NULL;
-    uint64_t *iv_counts = NULL;
-    int64_t *times = NULL;
-    struct area_poly_row *rows = NULL;
-    struct wm_work_budget io_budget = {
-        .wm_positions_left = lim.max_wm_positions,
-        .payload_bytes_left = lim.max_payload_bytes,
-    };
-
-    if (tf->format == TILEFILE_FORMAT_V2) {
-        cur = gpt2_cursor_acquire(tf->v2);
-        if (cur == NULL)
-            goto oom;
-        gpt2_cursor_set_budget(cur, &io_budget);
-    }
-    int need_wm = (req->bins != 0u) || (req->has_time && flt.active) || (req->export_rows && req->include_time);
-    if (need_wm) {
-        wcur = wm_cursor_acquire(wm);
-        if (wcur == NULL)
-            goto oom;
-        wm_cursor_set_budget(wcur, &io_budget);
-    }
-
-    /* Phase 1: single quadtree spatial walk -> ordered, merged spatial intervals iv[0..iv_len).
-     * Grow pw.iv dynamically from 64 up to lim.max_intervals to avoid multi-MiB upfront reservations. */
-    struct poly_walk pw;
-    memset(&pw, 0, sizeof pw);
-    pw.tf = tf;
-    pw.cur = cur;
-    pw.poly = poly;
-    pw.iv = NULL;
-    pw.iv_cap = 0u;
-    pw.iv_max = lim.max_intervals;
-    pw.cells_left = lim.max_cells;
-    pw.lb_left = lim.max_lower_bounds;
-    pw.geom_left = geom_left;
-    pw.partial_pts_left = lim.max_partial_pts;
-    poly_walk_node(&pw, 0u, 0u, 0u, 0u, 0u, tf->header.count);
-    iv = pw.iv;
-    if (pw.failed) {
-        st = pw.err_status;
-        if (why_out != NULL && pw.why != NULL)
-            *why_out = pw.why;
-        goto cleanup;
-    }
-
-    if (pw.iv_len == 0u) {
-        *out = local;
-        goto cleanup;
-    }
-
-    /* Phase 2a: Histogram */
-    if (req->bins != 0u) {
-        uint64_t batch[AREA_HIST_MAX_BINS];
-        if (wm_histogram_window(wcur, iv, pw.iv_len, map.depth, map.first, map.n, batch) != 0) {
-            st = area_err_from_wm(wm_cursor_error(wcur));
-            if (st == AREA_LIMIT && why_out != NULL)
-                *why_out = POLY_LIMIT_WORK;
-            goto cleanup;
-        }
-        uint64_t sum = 0u;
-        for (size_t j = 0u; j < map.n; j++) {
-            local.hist.counts[map.at + j] = batch[j];
-            sum += batch[j];
-        }
-        local.hist.total = sum;
-        local.total = sum;
-        *out = local;
-        goto cleanup;
-    }
-
-    /* Phase 2b: Count only */
-    if (!req->export_rows) {
-        uint64_t total = 0u;
-        if (req->has_time && flt.active) {
-            if (wm_window_count_total(wcur, iv, pw.iv_len, &flt, &total) != 0) {
-                st = area_err_from_wm(wm_cursor_error(wcur));
-                if (st == AREA_LIMIT && why_out != NULL)
-                    *why_out = POLY_LIMIT_WORK;
-                goto cleanup;
-            }
-        } else {
-            for (uint32_t i = 0u; i < pw.iv_len; i++)
-                total += iv[i].b - iv[i].a;
-        }
-        local.total = total;
-        *out = local;
-        goto cleanup;
-    }
-
-    /* Phase 2c: Pre-header staged polygon CSV export */
-    uint64_t total = 0u;
-    if (req->has_time && flt.active) {
-        iv_counts = poly_alloc_array((size_t)pw.iv_len, sizeof *iv_counts);
-        if (iv_counts == NULL)
-            goto oom;
-        if (wm_window_count_many(wcur, iv, pw.iv_len, &flt, iv_counts) != 0) {
-            st = area_err_from_wm(wm_cursor_error(wcur));
-            if (st == AREA_LIMIT && why_out != NULL)
-                *why_out = POLY_LIMIT_EXPORT;
-            goto cleanup;
-        }
-        for (uint32_t i = 0u; i < pw.iv_len; i++)
-            total += iv_counts[i];
-    } else {
-        for (uint32_t i = 0u; i < pw.iv_len; i++)
-            total += iv[i].b - iv[i].a;
-    }
-
-    uint64_t want64 = total < (uint64_t)req->limit ? total : (uint64_t)req->limit;
-    if (want64 > (uint64_t)lim.max_export_rows) {
-        st = AREA_LIMIT;
-        if (why_out != NULL)
-            *why_out = POLY_LIMIT_EXPORT;
-        goto cleanup;
-    }
-    local.total = total;
-    if (want64 == 0u) {
-        *out = local;
-        goto cleanup;
-    }
-
-    uint32_t want = (uint32_t)want64;
-    rows = poly_alloc_array((size_t)want, sizeof *rows);
-    if (rows == NULL)
-        goto oom;
-
-    uint64_t considered_left = lim.max_export_considered;
-    uint32_t staged = 0u;
-    int active_flt = req->has_time && flt.active;
-    if (!active_flt && !req->include_time) {
-        for (uint32_t i = 0u; i < pw.iv_len && staged < want; i++) {
-            uint64_t len = iv[i].b - iv[i].a;
-            uint64_t take = len < (uint64_t)(want - staged) ? len : (uint64_t)(want - staged);
-            if (take > considered_left) {
-                st = AREA_LIMIT;
-                if (why_out != NULL)
-                    *why_out = POLY_LIMIT_EXPORT;
-                goto cleanup;
-            }
-            considered_left -= take;
-            if (cur != NULL) {
-                struct poly_stage_ctx sc = {
-                    .rows = rows, .staged = staged, .want = want, .times = NULL,
-                    .base_pos = iv[i].a, .cur_pos = iv[i].a, .done = 0,
-                };
-                int rc = gpt2_scan(cur, iv[i].a, iv[i].a + take, poly_stage_cb, &sc);
-                if (rc < 0) {
-                    st = area_err_from_gpt2(gpt2_cursor_error(cur)->code);
-                    if (st == AREA_LIMIT && why_out != NULL)
-                        *why_out = POLY_LIMIT_EXPORT;
-                    goto cleanup;
-                }
-                if (!sc.done && sc.cur_pos != iv[i].a + take) {
-                    tilefile_record_error("area", "polygon scan error", iv[i].a, 1, 0);
-                    st = AREA_DATA_ERROR;
-                    goto cleanup;
-                }
-                staged = sc.staged;
-            } else {
-                for (uint64_t p = iv[i].a; p < iv[i].a + take; p++) {
-                    uint32_t x = 0u, y = 0u;
-                    geo_split(tilefile_code(tf, p), &x, &y);
-                    rows[staged++] = (struct area_poly_row){x, y, 0};
-                }
-            }
-        }
-    } else {
-        times = sys_malloc(WM_EXTRACT_MAX * sizeof *times);
-        if (times == NULL)
-            goto oom;
-        for (uint32_t i = 0u; i < pw.iv_len && staged < want; i++) {
-            if (active_flt && iv_counts[i] == 0u)
-                continue;
-            uint64_t pos = iv[i].a;
-            uint64_t end = iv[i].b;
-            if (!active_flt && end - pos > (uint64_t)(want - staged))
-                end = pos + (uint64_t)(want - staged);
-            while (pos < end && staged < want) {
-                uint64_t rem = end - pos;
-                uint64_t chunk = rem > WM_EXTRACT_MAX ? WM_EXTRACT_MAX : rem;
-                if (active_flt && chunk > 256u && (pos > iv[i].a || pos + chunk < iv[i].b)) {
-                    uint64_t sub = 0u;
-                    if (wm_window_count(wcur, pos, pos + chunk, &flt, &sub) != 0) {
-                        st = area_err_from_wm(wm_cursor_error(wcur));
-                        if (st == AREA_LIMIT && why_out != NULL)
-                            *why_out = POLY_LIMIT_EXPORT;
-                        goto cleanup;
-                    }
-                    if (sub == 0u) {
-                        pos += chunk;
-                        continue;
-                    }
-                }
-                if (considered_left == 0u) {
-                    st = AREA_LIMIT;
-                    if (why_out != NULL)
-                        *why_out = POLY_LIMIT_EXPORT;
-                    goto cleanup;
-                }
-                if (chunk > considered_left)
-                    chunk = considered_left;
-                considered_left -= chunk;
-                if (wm_times(wcur, pos, pos + chunk, &flt, req->include_time, times) != 0) {
-                    st = area_err_from_wm(wm_cursor_error(wcur));
-                    if (st == AREA_LIMIT && why_out != NULL)
-                        *why_out = POLY_LIMIT_EXPORT;
-                    goto cleanup;
-                }
-                struct poly_stage_ctx sc = {
-                    .rows = rows, .staged = staged, .want = want, .times = times,
-                    .base_pos = pos, .cur_pos = pos, .done = 0,
-                };
-                int rc = gpt2_scan(cur, pos, pos + chunk, poly_stage_cb, &sc);
-                if (rc < 0) {
-                    st = area_err_from_gpt2(gpt2_cursor_error(cur)->code);
-                    if (st == AREA_LIMIT && why_out != NULL)
-                        *why_out = POLY_LIMIT_EXPORT;
-                    goto cleanup;
-                }
-                if (!sc.done && sc.cur_pos != pos + chunk) {
-                    tilefile_record_error("area", "polygon scan error", pos, 1, 0);
-                    st = AREA_DATA_ERROR;
-                    goto cleanup;
-                }
-                staged = sc.staged;
-                pos += chunk;
-            }
-        }
-    }
-
-    if (staged != want) {
-        tilefile_record_error("area", "polygon scan error", staged, 1, 0);
-        st = AREA_DATA_ERROR;
-        goto cleanup;
-    }
-    local.rows = rows;
-    local.nrows = staged;
-    rows = NULL; /* ownership transferred to out */
-    *out = local;
-    goto cleanup;
-
-oom:
-    tilefile_record_error("area", "out of memory", 0, 0, ENOMEM);
-    st = AREA_NO_MEMORY;
-
-cleanup:
-    free(rows);
-    free(times);
-    free(iv_counts);
-    free(iv);
-    wm_cursor_release(wcur);
-    gpt2_cursor_release(cur);
-    return st;
 }
 
 enum area_status area_poly_walk_budget(const struct tilefile *tf, const struct area_polygon *poly,
@@ -2655,6 +1997,140 @@ enum area_status area_poly_walk_budget(const struct tilefile *tf, const struct a
     *iv_out = iv;
     *iv_len_out = pw.iv_len;
     return AREA_OK;
+}
+
+/* ---- Polygons: the answer ---- */
+
+struct kept_rows {
+    struct area_row *rows;
+    uint32_t n;
+};
+
+static int keep_row(const struct area_row *row, void *ctx)
+{
+    struct kept_rows *const kept = ctx;
+    kept->rows[kept->n++] = *row;
+    return 0;
+}
+
+/* Asks one file's time index about the points in its intervals: for a histogram, how many are in the window, or with `each` how many of each interval. */
+static enum area_status poly_ask_times(struct listing_file *f, const struct area_hist_map *map, int each, struct wm_work_budget *left, struct area_poly_result *out)
+{
+    uint64_t batch[AREA_HIST_MAX_BINS], sum = 0u;
+    if (map == NULL && each && (f->counts = sys_malloc((size_t)f->n * sizeof *f->counts)) == NULL)
+        return AREA_NO_MEMORY;
+    struct wm_cursor *const c = wm_cursor_acquire(tilefile_wm(f->tf));
+    if (c == NULL)
+        return AREA_NO_MEMORY;
+    wm_cursor_set_budget(c, left);
+    const int rc = map != NULL ? wm_histogram_window(c, f->iv, f->n, map->depth, map->first, map->n, batch)
+                   : each      ? wm_window_count_many(c, f->iv, f->n, &f->in, f->counts)
+                               : wm_window_count_total(c, f->iv, f->n, &f->in, &sum);
+    const enum area_status st = rc != 0 ? area_wm_status(c) : AREA_OK;
+    wm_cursor_release(c);
+    for (uint32_t i = 0u; st == AREA_OK && i < (map != NULL ? map->n : each ? f->n : 0u); i++) {
+        sum += map != NULL ? batch[i] : f->counts[i];
+        if (map != NULL)
+            out->hist.counts[map->at + i] += batch[i];
+    }
+    out->total += st == AREA_OK ? sum : 0u;
+    return st;
+}
+
+enum area_status area_poly_query_files(const struct tilefile *const *tf, const struct area_hist_map *map, uint32_t n, const struct area_polygon *poly,
+                                       const struct area_poly_request *req, const struct area_poly_limits *limits, struct area_poly_result *out, const char **why_out)
+{
+    struct listing_file f[AREA_FILES_MOST];
+    struct area_poly_limits lim = *limits;
+    struct kept_rows kept = {0};
+    enum area_status st = area_poly_charge_shape(poly, &lim.max_geom_ops) != 0 ? AREA_LIMIT : AREA_OK;
+    const char *why = POLY_LIMIT_WORK;
+    memset(f, 0, n * sizeof *f);
+    for (uint32_t i = 0u; st == AREA_OK && i < n; i++) {
+        f[i].tf = tf[i];
+        f[i].in.hi = UINT32_MAX;
+        if (req->has_time && tilefile_has_time(tf[i]) && wm_make_filter(wm_get_params(tilefile_wm(tf[i])), req->t0, req->t1, &f[i].in) != 0)
+            st = AREA_BAD_POLY;
+        else if (!f[i].in.empty)
+            st = area_poly_walk_budget(tf[i], poly, &lim, &f[i].iv, &f[i].n, &why);
+        f[i].in.empty = f[i].n == 0u;
+    }
+    if (st == AREA_LIMIT && why == NULL)
+        why = POLY_LIMIT_WORK;
+
+    struct wm_work_budget left = {.wm_positions_left = lim.max_wm_positions, .payload_bytes_left = lim.max_payload_bytes};
+    for (uint32_t i = 0u; st == AREA_OK && i < n; i++) {
+        const int whole = req->bins != 0u ? map[i].depth == 0u : !f[i].in.active;
+        uint64_t points = 0u;
+        for (uint32_t k = 0u; whole && k < f[i].n; k++)
+            points += f[i].iv[k].b - f[i].iv[k].a;
+        out->total += points;
+        if (whole && req->bins != 0u)
+            out->hist.counts[map[i].at] += points;
+        why = req->export_rows ? POLY_LIMIT_EXPORT : POLY_LIMIT_WORK;
+        if (!whole && f[i].n != 0u)
+            st = poly_ask_times(&f[i], req->bins != 0u ? &map[i] : NULL, req->export_rows, &left, out);
+    }
+    if (req->bins != 0u)
+        out->hist.total = out->total;
+
+    const uint64_t want = !req->export_rows ? 0u : out->total < req->limit ? out->total : req->limit;
+    if (st == AREA_OK && want > lim.max_export_rows)
+        st = AREA_LIMIT;
+    if (st == AREA_OK && want != 0u) { /* all rows before the first one is given away: a question may still turn out to be too much work */
+        kept.rows = sys_malloc((size_t)want * sizeof *kept.rows);
+        const struct listing l = {.files = f, .n = n, .box = &poly->bounds, .times = req->include_time, .limit = want, .considered = &lim.max_export_considered, .budget = &left,
+                                  .row = keep_row, .ctx = &kept};
+        uint64_t rows = 0u;
+        st = kept.rows != NULL ? list_points(&l, &rows) : AREA_NO_MEMORY;
+        if (st == AREA_OK && rows != want) {
+            tilefile_record_error("area", "polygon scan error", rows, 1, 0);
+            st = AREA_DATA_ERROR;
+        }
+    }
+    for (uint32_t i = 0u; i < n; i++) {
+        free(f[i].iv);
+        free(f[i].counts);
+    }
+    out->rows = kept.rows;
+    out->nrows = kept.n;
+    if (st != AREA_OK) {
+        free(kept.rows);
+        memset(out, 0, sizeof *out);
+    }
+    if (st == AREA_NO_MEMORY)
+        tilefile_record_error("area", "out of memory", 0, 0, ENOMEM);
+    if (st == AREA_LIMIT && why_out != NULL)
+        *why_out = why;
+    return st;
+}
+
+int area_poly_request_ok(const struct area_polygon *poly, const struct area_poly_request *req)
+{
+    const int histogram = req->bins == 64u || req->bins == 128u || req->bins == 256u;
+    return poly->n >= AREA_POLY_MIN_VERTS && poly->n <= AREA_POLY_MAX_VERTS && (!req->has_time || req->t0 <= req->t1) &&
+           (req->bins == 0u || (histogram && !req->has_time && !req->export_rows && !req->include_time));
+}
+
+enum area_status area_poly_query_limits(const struct tilefile *tf, const struct area_polygon *poly, const struct area_poly_request *req, const struct area_poly_limits *limits,
+                                        struct area_poly_result *out, const char **why_out)
+{
+    struct area_poly_limits lim;
+    struct area_hist_map map = {0};
+    if (out != NULL)
+        memset(out, 0, sizeof *out);
+    if (why_out != NULL)
+        *why_out = NULL;
+    if (tf == NULL || poly == NULL || req == NULL || out == NULL || !area_poly_request_ok(poly, req) || ((req->has_time || req->include_time || req->bins != 0u) && !tilefile_has_time(tf)))
+        return AREA_BAD_POLY;
+    if (limits == NULL) {
+        area_poly_default_limits(&lim);
+        area_poly_grow_limits(&lim, 1u, req->effort);
+    }
+    const int rc = req->bins != 0u ? area_hist_prep(tf, req->bins, &out->hist, &map) : AREA_OK;
+    if (rc != AREA_OK)
+        memset(out, 0, sizeof *out);
+    return rc != AREA_OK ? (enum area_status)rc : area_poly_query_files(&tf, &map, 1u, poly, req, limits != NULL ? limits : &lim, out, why_out);
 }
 
 enum area_status area_poly_query(const struct tilefile *tf, const struct area_polygon *poly,

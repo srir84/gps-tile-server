@@ -7,10 +7,12 @@ import pathlib
 import random
 import resource
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import zlib
 
 TESTS = pathlib.Path(__file__).resolve().parents[1]
 FIXTURES = TESTS / "fixtures"
@@ -476,3 +478,28 @@ def test_relative_output_paths_sync_current_directory():
                             cwd=tmp, capture_output=True, text=True, timeout=30)
         assert r4.returncode == 0 and r4.stderr == "", r4
         assert sorted(os.listdir(tmp)) == ["out.gpt", "out.png", "out.pts", "sub.gpt"], os.listdir(tmp)
+
+
+def test_the_memory_that_it_asks_for_is_enough():
+    """catches: a --mem that is refused with the advice to give as much, because a run holds only whole records (step 50)"""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = pathlib.Path(tmp)
+        (tmp / "few.csv").write_text("lon,lat,time,speed\n1,2,1700000000,3\n4,5,1700000060,\n")
+        made = gpstiles("import", "--lon-col", "lon", "--lat-col", "lat", "--time-col", "time", "--value", "speed=speed", "-o", tmp / "few.pts", tmp / "few.csv")
+        assert made.returncode == 0, made
+        few = (tmp / "few.pts").read_bytes()
+        head, columns = bytearray(few[:60]), few[60 + 2 * 24:]
+        most = 256 * 2 ** 20  # as many bytes as fit into the 256 runs of 1 MiB
+        for size, n in ((8, most // 8), (8, most // 8 + 1), (24, most // 24 - 256), (24, most // 24), (24, 2 * most // 24)):
+            with open(tmp / "many.pts", "wb") as f:  # nothing but a header, and holes
+                if size == 24:
+                    struct.pack_into("<Q", head, 16, n)
+                    struct.pack_into("<I", head, 56, zlib.crc32(head[:56]))
+                    f.write(head)
+                f.truncate(f.tell() + n * size)
+                f.seek(0, os.SEEK_END)
+                f.write(columns if size == 24 else b"")
+            least = -(-(-(-n // 256) * size) // 2 ** 20)  # a 256th of the records, in MiB
+            for mem in {1, least - 1, least} - {0}:
+                said = build(tmp / "out.gpt2", tmp / "many.pts", extra=("--tmp", tmp / "no such folder", "--mem", f"{mem}M", *(("--time-step", 60) if size == 24 else ())))
+                assert said.returncode != 0 and (f"use --mem {least}M or more" in said.stderr) == ("--mem is too small" in said.stderr) == (mem < least), (size, n, mem, least, said)

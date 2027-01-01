@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """format_ref.py: independent stdlib-only reference decoder and verifier for docs/FORMAT.md
-(.pts untimed/timed, .gpt v1, .gpt2 v2 including FOR-64, sparse pyramid, and GPSTWM1 WM, .counts, .gpsm, .gpri sidecars, .gpzone and .gpzt).
+(.pts untimed/timed/with values, .gpt v1, .gpt2 v2 including FOR-64, sparse pyramid, and GPSTWM1 WM, .counts, .gpsm, .gpri sidecars, .gpzone and .gpzt).
 Compatible with Python 3.9+ (including macOS /usr/bin/python3).
 Usage:
   python3 -I -B tools/format_ref.py verify FILE [--kind pts|pts_timed|pts_untimed|gpt|gpt2|counts|manifest|sidecar|zones|zone_table]
@@ -9,6 +9,7 @@ Usage:
 import collections
 import json
 import pathlib
+import re
 import struct
 import sys
 import types
@@ -174,6 +175,33 @@ def _decode_pts_timed(data: bytes) -> dict:
     return {"format": "pts_timed", "count": count, "codes": codes, "times": times}
 
 
+def _decode_pts_values(data: bytes) -> dict:
+    """Version 2: each point also has values."""
+    if len(data) < 60:
+        raise FormatError(".pts with values shorter than 60-byte header")
+    if data[:8] != PTS_TIMED_MAGIC:
+        raise FormatError("bad timed .pts magic")
+    if struct.unpack_from("<I", data, 56)[0] != u32_crc(data[:56]):
+        raise FormatError(".pts with values: header CRC-32 mismatch")
+    version, record, count, first, last, size, zero = struct.unpack_from("<IIQqqQQ", data, 8)
+    if version != 2 or record != 24:
+        raise FormatError(f"unsupported .pts version {version} with records of {record} bytes")
+    if zero:
+        raise FormatError("non-zero reserved bytes in the header of a .pts with values")
+    if len(data) != 60 + 24 * count + size:
+        raise FormatError(".pts with values: count and list don't match the file's size")
+    raw = data[60 + 24 * count :]
+    columns = decode_columns(raw, sorted_names=False)
+    if u32_crc(raw[4:]) != struct.unpack_from("<I", raw)[0]:
+        raise FormatError(".pts with values: the list of columns has a CRC-32 mismatch")
+    points = [struct.unpack_from("<QqQ", data, 60 + 24 * i) for i in range(count)]
+    times = [t for _, t, _ in points]
+    if (first, last) != ((min(times), max(times)) if points else (0, 0)) or not IMPORT_TIME_MIN <= first <= last <= IMPORT_TIME_MAX:
+        raise FormatError(".pts with values: the header's first and last time aren't those of the points, or can't be")
+    values = [split_values(v, columns) for _, _, v in points]
+    return {"format": "pts_values", "count": count, "codes": [c for c, _, _ in points], "times": times, "columns": columns, "values": values}
+
+
 def _decode_pts_untimed(data: bytes) -> dict:
     nbytes = len(data)
     if nbytes % 8 != 0:
@@ -194,16 +222,16 @@ def _valid_timed_pts_header(data: bytes):
 
 def decode_pts(data: bytes, force_kind: str = "pts") -> dict:
     if force_kind == "pts_timed":
-        return _decode_pts_timed(data)
+        return _decode_pts_values(data) if data[8:12] == b"\2\0\0\0" else _decode_pts_timed(data)
     if force_kind == "pts_untimed":
         return _decode_pts_untimed(data)
     # Regular-file disambiguation matching docs/FORMAT.md §2.2 and src/main.c:cmd_build:
-    # untimed .pts is always 8*N (len % 8 == 0); timed .pts is always 36 + 16*N (len % 8 == 4).
+    # untimed .pts is always 8*N (len % 8 == 0); timed .pts is always 36 + 16*N or, with values, 60 + 24*N + 8*L (len % 8 == 4).
     nbytes = len(data)
     if nbytes % 8 == 0:
         return _decode_pts_untimed(data)
     if nbytes % 8 == 4 and nbytes >= 36:
-        return _decode_pts_timed(data)
+        return decode_pts(data, "pts_timed")
     raise FormatError(".pts length is neither 8*N (untimed) nor valid 36+16*N (timed)")
 
 
@@ -760,8 +788,8 @@ def decode_gpt2_header(data: bytes, size: int) -> types.SimpleNamespace:
             gaps.append((before_wm, off, name.decode()))
             before_wm = off + length
             sections[name] = types.SimpleNamespace(crc=crc, off=off, end=before_wm)
-        if (b"TORD" in sections or b"SECS" in sections) and not has_wm:
-            raise FormatError("points by time, or their seconds, in a file without times")
+        if (b"TORD" in sections or b"SECS" in sections or b"VALS" in sections) and not has_wm:
+            raise FormatError("points by time, their seconds, or values in a file without times")
 
     if not has_wm:
         if any(v != 0 for v in (wm_off, wm_bytes, t_epoch, t_step, wm_crc, wm_bits)):
@@ -898,7 +926,7 @@ def decode_gpt2(data: bytes) -> dict:
 
     _verify_pyramid_against_codes(codes, pidx_entries, data, pyr_off, dir_off, pyr_thresh, max_px)
 
-    wm_info = None
+    wm_info, columns, values = None, None, None
     if h.has_wm:
         wm_info = decode_wm(data[h.wm_off :], count, h.t_epoch, h.t_step, h.wm_bits, h.wm_crc, min_bucket=h.min_bucket)
         times = wm_info["buckets"]  # None for more than 100,000 points: `gpstiles verify` checks their order too
@@ -911,8 +939,14 @@ def decode_gpt2(data: bytes) -> dict:
             if codes[i] == codes[i - 1] and (times[i], wm_info["seconds"][i]) < (times[i - 1], wm_info["seconds"][i - 1]):
                 raise FormatError(f"points {i - 1} and {i} at one place are out of time order")
         check_slot_times(h, wm_info["t_max"])
-        if b"TORD" in h.sections:
-            decode_by_time(data, h.sections[b"TORD"], codes, times, wm_info["max_bucket"])
+        by_time = decode_by_time(data, h.sections[b"TORD"], codes, times, wm_info["max_bucket"]) if b"TORD" in h.sections else []
+        if b"VALS" in h.sections:
+            columns, values, again = decode_values(data, h, [min(4096, count - at) for at in range(0, count, 4096)], by_time)
+            for i in range(1, count if times is not None else 1):
+                if (codes[i], times[i], wm_info["seconds"][i]) == (codes[i - 1], times[i - 1], wm_info["seconds"][i - 1]) and values[i] < values[i - 1]:
+                    raise FormatError(f"values: points {i - 1} and {i} are out of order")
+            if by_time and times is not None and again != [values[i] for i in sorted(range(count), key=lambda i: times[i])]:
+                raise FormatError("values: the points by time have others than by place")
 
     return {
         "format": "gpt2",
@@ -927,6 +961,8 @@ def decode_gpt2(data: bytes) -> dict:
         "wm": wm_info,
         "epoch_slot": h.epoch_slot,
         "sections": sorted(name.decode() for name in h.sections),
+        "columns": columns,
+        "values": values,
         "times_read": wm_info is None or wm_info["buckets"] is not None,
         "times": [h.t_epoch + b * h.t_step + s for b, s in zip(wm_info["buckets"], wm_info["seconds"])] if wm_info and wm_info["buckets"] else None,
     }
@@ -973,9 +1009,160 @@ def decode_seconds(data: bytes, h, times, t_max: int):
     return seconds
 
 
-def decode_by_time(data: bytes, section, codes, times, max_bucket: int) -> None:
+def decode_columns(data: bytes, sorted_names: bool) -> list:
+    """The list of columns (§4.10), all but its CRC-32."""
+    if len(data) < 16:
+        raise FormatError("values: no room for the list of columns")
+    count, size, zero = struct.unpack_from("<III", data, 4)
+    if not 1 <= count <= 8 or size != len(data) or size % 8 or not 16 + 64 * count <= size <= 1 << 24 or zero:
+        raise FormatError("values: the head of the list of columns is wrong")
+    at, columns = 16 + 64 * count, []
+    for i in range(count):
+        name, lowest, most, names, names_bytes, kind, decimals, zeros = struct.unpack_from("<32sqIIIBB10s", data, 16 + 64 * i)
+        name = name.rstrip(b"\0")
+        taken = {"lon", "lat", "time", "time_utc", "x", "y", "row", "geometry", *(c["name"] for c in columns)}
+        if not re.fullmatch(rb"[a-z][a-z0-9_]*", name) or name.decode() in taken:
+            raise FormatError(f"values: a wrong name, or one that another column has: {name!r}")
+        numbers = kind == 1 and abs(lowest) <= 1 << 62 and most >= 1 and decimals <= 9 and names == names_bytes == 0
+        category = kind == 2 and lowest == 1 and names <= most and 1 <= most <= 65535 and decimals == 0
+        if not (numbers or category) or any(zeros):
+            raise FormatError(f"values: column {name.decode()} can't be what its record says")
+        end, texts, room = at + names_bytes, [], data[: at + names_bytes]
+        for _ in range(names):
+            length, at = _leb128(room, at, "values: names")
+            if not 1 <= length <= 200 or at + length > len(room):
+                raise FormatError("values: a name is too long, or empty")
+            texts.append(data[at : at + length])
+            plain_text(texts[-1], "value's name")
+            at += length
+        if at != end:
+            raise FormatError("values: the names don't fill their room")
+        if sorted_names and any(b <= a for a, b in zip(texts, texts[1:])):
+            raise FormatError("values: names out of order, or one twice")
+        columns.append({"name": name.decode(), "kind": "names" if category else "numbers", "lowest": lowest, "most": most, "decimals": decimals,
+                        "names": [t.decode() for t in texts]})
+    if len(data) - at >= 8 or any(data[at:]):
+        raise FormatError("values: more behind the last name than zeros up to a multiple of 8")
+    if sum(c["most"].bit_length() for c in columns) > 64:
+        raise FormatError("values: the columns together take more than 64 bits")
+    return columns
+
+
+def largest_number(column: dict) -> int:
+    return len(column["names"]) if column["kind"] == "names" else column["most"]
+
+
+def split_values(joined: int, columns: list) -> tuple:
+    """A point's numbers, from the one that has them side by side: the first column's is the highest."""
+    numbers = []
+    for column in reversed(columns):
+        width = column["most"].bit_length()
+        numbers.insert(0, joined & (1 << width) - 1)
+        joined >>= width
+        if numbers[0] > largest_number(column):
+            raise FormatError(f"values: a number that column {column['name']} doesn't have")
+    if joined:
+        raise FormatError("values: bits above those of the columns")
+    return tuple(numbers)
+
+
+def pack_values(numbers: list, category: bool) -> tuple:
+    """A block of values: its entry in the page, and its bytes."""
+    some = [x for x in numbers if x]
+    least, most = min(some, default=0), max(some, default=0)
+    total = sum({1 << (x - 1) % 64 for x in some}) if category else sum(some)
+    block = b""
+    if min(numbers) != max(numbers):
+        base_bits, widths, bases, words = (most - least).bit_length(), b"", 0, b""
+        for f, at in enumerate(range(0, len(numbers), 64)):
+            frame = numbers[at : at + 64]
+            base, mixed = min((x for x in frame if x), default=0), 0 in frame
+            y = [x - base + mixed if x else 0 for x in frame]
+            width = max(y).bit_length()
+            widths += bytes([width + 128 * mixed])
+            bases |= (base - least if base else 0) << base_bits * f
+            for j in range(width):
+                words += sum((v >> j & 1) << k for k, v in enumerate(y)).to_bytes(-(-len(frame) // 8), "little")
+        block = widths + bases.to_bytes(-(-len(widths) * base_bits // 8), "little") + words
+    return struct.pack("<HHIIIQ", len(block), len(numbers) - len(some), u32_crc(block), least, most, total), block
+
+
+def unpack_values(block: bytes, n: int, least: int, most: int) -> list:
+    """The `n` numbers of a block."""
+    if not block:
+        return [least] * n
+    frames, base_bits = -(-n // 64), (most - least).bit_length()
+    at = frames + -(-frames * base_bits // 8)
+    bases, numbers = int.from_bytes(block[frames:at], "little"), []
+    for f in range(frames):
+        points = min(64, n - 64 * f)
+        width, mixed, size = block[f] & 127, block[f] >> 7, -(-points // 8)
+        if width > 32 or at + width * size > len(block):
+            raise FormatError("values: a block is shorter than its frames")
+        words = [int.from_bytes(block[at + size * j : at + size * (j + 1)], "little") for j in range(width)]
+        base = least + (bases >> base_bits * f & (1 << base_bits) - 1)
+        for k in range(points):
+            y = sum((w >> k & 1) << j for j, w in enumerate(words))
+            numbers.append(base + y - mixed if y or not mixed else 0)
+        at += width * size
+    if at != len(block):
+        raise FormatError("values: a block is longer than its frames")
+    return numbers
+
+
+def decode_values(data: bytes, h, by_place: list, by_time: list) -> tuple:
+    """The section VALS: its columns, and for each point by place, then for each by time, its numbers. by_place and by_time: how many points
+    each superblock has."""
+    section = h.sections[b"VALS"]
+    size = struct.unpack_from("<I", data, section.off + 8)[0] if section.end - section.off >= 16 else 0
+    head = data[section.off : min(section.off + size, section.end)]
+    columns = decode_columns(head, sorted_names=True)
+    if any(h.count * c["most"] >= 1 << 64 or h.count * max(abs(c["lowest"]), abs(c["lowest"] + c["most"] - 1)) >= 1 << 63 for c in columns):
+        raise FormatError("values: a sum of all points could be too large")
+    pages = section.off + size
+    blocks = pages + 4096 * len(columns) * sum(-(-len(order) // 170) for order in (by_place, by_time))
+    if blocks > section.end:
+        raise FormatError("values: no room for the pages")
+    payload_crcs = b""
+    chunks = [(head[4:], head[:4])] + [(data[at : at + 4092], data[at + 4092 : at + 4096]) for at in range(pages, blocks, 4096)]
+    for number, (payload, stored) in enumerate(chunks):
+        if struct.pack("<I", u32_crc(payload + struct.pack("<II", section.crc, number))) != stored:
+            raise FormatError(f"values: chunk {number} CRC-32 mismatch")
+        payload_crcs += struct.pack("<I", u32_crc(payload))
+    if u32_crc(payload_crcs) != section.crc:
+        raise FormatError("values: the CRC-32 of all chunks isn't the record's")
+    at, page, orders = blocks, pages, []
+    for order in (by_place, by_time):
+        numbers = [[] for _ in columns]
+        for first in range(0, len(order), 170):
+            for column, its in zip(columns, numbers):
+                if struct.unpack_from("<Q", data, page)[0] != at:
+                    raise FormatError("values: a page's blocks don't begin where those before it end")
+                if any(data[page + 8 + 24 * len(order[first : first + 170]) : page + 4092]):
+                    raise FormatError("values: a page has more behind its last block")
+                for k, n in enumerate(order[first : first + 170]):
+                    entry = data[page + 8 + 24 * k : page + 32 + 24 * k]
+                    size, none, crc, least, most, _ = struct.unpack("<HHIIIQ", entry)
+                    block = data[at : at + size]
+                    if at + size > section.end or u32_crc(block) != crc:
+                        raise FormatError("values: a block has a CRC-32 mismatch, or is outside the section")
+                    if none > n or least > most or most > largest_number(column):
+                        raise FormatError("values: a page describes a block that can't be")
+                    its += unpack_values(block, n, least, most)
+                    if pack_values(its[-n:], column["kind"] == "names") != (entry, block):
+                        raise FormatError("values: a block isn't what its numbers make")
+                    at += size
+                page += 4096
+        orders.append(list(zip(*numbers)))
+    if at != section.end:
+        raise FormatError("values: the section goes on behind the last block")
+    return columns, *orders
+
+
+def decode_by_time(data: bytes, section, codes, times, max_bucket: int) -> list:
     """The points once more, bucket by bucket: each has whole superblocks of its own, with the same points as by place. For more than
-    TIMES_MOST points `times` is None: then only their order is checked here, and `gpstiles verify` compares them with those by place."""
+    TIMES_MOST points `times` is None: then only their order is checked here, and `gpstiles verify` compares them with those by place.
+    Returns how many points each superblock has."""
     want = [[] for _ in range(max_bucket + 1)]
     for code, bucket in zip(codes, times or ()):
         want[bucket].append(code)
@@ -1008,6 +1195,16 @@ def decode_by_time(data: bytes, section, codes, times, max_bucket: int) -> None:
     for end, size, bucket in zip(ends, sizes, want):
         if keys[end - size : end] != (bucket if times is not None else sorted(keys[end - size : end])):
             raise FormatError("points by time: not the points of each bucket in their order by place")
+    return in_block
+
+
+def _tokens_end(raw: bytes) -> int:
+    """Where the tokens of the 65,536 cells end, if something stands behind them. (Whether they are right is decode_pyramid_blob()'s business.)"""
+    at = cell = 0
+    while cell < 65536 and at < len(raw):
+        token, at = _leb128(raw, at, "GPSCNT1 tokens")
+        cell += token >> 1 if token & 1 else 1
+    return at
 
 
 def decode_counts(data: bytes) -> dict:
@@ -1028,10 +1225,13 @@ def decode_counts(data: bytes) -> dict:
         raise FormatError(f"unsupported GPSCNT1 codec {codec}")
     if z > 24:
         raise FormatError(f"invalid GPSCNT1 zoom {z}")
-    if (flags & ~1) != 0:
+    if (flags & ~3) != 0:
         raise FormatError(f"unknown GPSCNT1 flag bits {flags:#x}")
-    if data[14:16] != b"\x00\x00" or data[68:76] != b"\x00" * 8:
+    times, decimals, base = 2 if flags & 2 else 1, data[14], struct.unpack_from("<q", data, 68)[0]
+    if data[15] != 0 or (times == 1 and (decimals != 0 or base != 0)):
         raise FormatError("non-zero reserved bytes in GPSCNT1 header")
+    if decimals > 9 or abs(base) > 1 << 62:
+        raise FormatError(f"GPSCNT1 sums with {decimals} decimals, counted from {base}")
     x, y, t0, t1, points, max_cell, raw_len, raw_crc, body_len = struct.unpack_from("<IIqqQQIII", data, 16)
     if (x >> z) != 0 or (y >> z) != 0:
         raise FormatError("GPSCNT1 x/y out of bounds for zoom")
@@ -1042,7 +1242,7 @@ def decode_counts(data: bytes) -> dict:
         raise FormatError("GPSCNT1 t0 > t1")
     if len(data) != 80 + body_len:
         raise FormatError("GPSCNT1 file length != 80 + body_len")
-    if not (3 <= raw_len <= 655360):
+    if not (3 <= raw_len <= 655360 * times):
         raise FormatError(f"GPSCNT1 raw_len {raw_len} out of bounds")
     want_codec = 1 if raw_len > 64 else 0
     if codec != want_codec:
@@ -1054,7 +1254,7 @@ def decode_counts(data: bytes) -> dict:
             raise FormatError("GPSCNT1 codec=0 body_len != raw_len")
         raw = body
     else:
-        if body_len == 0 or body_len > 1048576:
+        if body_len == 0 or body_len > 1048576 * times:
             raise FormatError("GPSCNT1 zlib body_len out of bounds")
         dobj = zlib.decompressobj()
         try:
@@ -1073,10 +1273,20 @@ def decode_counts(data: bytes) -> dict:
     if u32_crc(raw) != raw_crc:
         raise FormatError("GPSCNT1 raw_crc32 mismatch")
 
-    nz = decode_pyramid_blob(raw, points, 0x7FFFFFFFFFFFFFFF)
+    end = _tokens_end(raw) if times == 2 else raw_len
+    nz = decode_pyramid_blob(raw[:end], points, 0x7FFFFFFFFFFFFFFF)
     actual_max = max(nz.values()) if nz else 0
     if actual_max != max_cell:
         raise FormatError(f"GPSCNT1 max_cell mismatch (hdr={max_cell}, actual={actual_max})")
+    sums = {}
+    for cell, n in nz.items() if times == 2 else ():
+        if end == raw_len:
+            raise FormatError("GPSCNT1 sums: fewer than cells with points")
+        sums[cell], end = _leb128(raw, end, "GPSCNT1 sums")
+        if sums[cell] > n * 0xFFFFFFFE:
+            raise FormatError(f"GPSCNT1 sums: {n} points can't add up to {sums[cell]}")
+    if end != raw_len:
+        raise FormatError("GPSCNT1 sums: more than cells with points")
 
     return {
         "format": "counts",
@@ -1092,6 +1302,9 @@ def decode_counts(data: bytes) -> dict:
         "raw_len": raw_len,
         "body_len": body_len,
         "nz_morton": nz,
+        "decimals": decimals,
+        "base": base,
+        "sums_morton": sums,
     }
 
 
@@ -1563,6 +1776,17 @@ def _leb128(data: bytes, at: int, what: str) -> tuple:
     raise FormatError(f"{what} have a LEB128 number that isn't canonical")
 
 
+def plain_text(raw: bytes, what: str) -> str:
+    """UTF-8 without control characters."""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise FormatError(f"a {what} isn't UTF-8") from exc
+    if any(ord(c) < 32 or 127 <= ord(c) < 160 for c in text):
+        raise FormatError(f"a {what} has a control character")
+    return text
+
+
 def decode_zones(data: bytes) -> dict:
     """A .gpzone: shapes[zone][polygon][ring] is a list of corners (x, y)."""
     if len(data) < 64:
@@ -1596,12 +1820,7 @@ def decode_zones(data: bytes) -> dict:
             raise FormatError(f"a zone's {what} has {size} bytes")
         if len(raw) < size:
             raise FormatError(f"zones names end within {what}")
-        try:
-            texts.append(raw.decode("utf-8"))
-        except UnicodeDecodeError as exc:
-            raise FormatError(f"a zone's {what} isn't UTF-8") from exc
-        if any(ord(c) < 32 or 127 <= ord(c) < 160 for c in texts[-1]):
-            raise FormatError(f"a zone's {what} has a control character")
+        texts.append(plain_text(raw, f"zone's {what}"))
     if at != len(names):
         raise FormatError("zones names go on after the last zone")
 
@@ -1866,6 +2085,9 @@ def run_golden_suite(golden_dir: pathlib.Path) -> int:
                 assert res["times"] == case["times"], (case["name"], "times mismatch")
             if "times_crc32" in case and res["times"] is not None:
                 assert zlib.crc32(struct.pack(f"<{res['count']}q", *res["times"])) == case["times_crc32"], (case["name"], "times mismatch")
+            if "values_crc32" in case:
+                numbers = [x for point in res["values"] for x in point]
+                assert zlib.crc32(struct.pack(f"<{len(numbers)}I", *numbers)) == case["values_crc32"], (case["name"], "values mismatch")
             if "buckets" in case:
                 assert res["wm"] is not None and res["wm"]["buckets"] == case["buckets"], (case["name"], "wm buckets mismatch")
             if "max_cell" in case:
@@ -1873,14 +2095,14 @@ def run_golden_suite(golden_dir: pathlib.Path) -> int:
             if "codec" in case:
                 assert res["codec"] == case["codec"], (case["name"], res["codec"], case["codec"])
             for fk in ("z", "x", "y", "t0", "t1", "generation", "seg_count", "grid_anchor", "grid_step", "rollup_covers", "has_notes", "files", "pages", "sections",
-                       "polygons", "rings", "corners", "zv", "zone_ids", "zone_names", "zones", "blocks", "step", "first", "last"):
+                       "polygons", "rings", "corners", "zv", "zone_ids", "zone_names", "zones", "blocks", "step", "first", "last", "columns", "base", "decimals"):
                 if fk in case:
                     assert res[fk] == case[fk], (case["name"], fk, res[fk], case[fk])
             if "answer_crc32" in case:
                 assert u32_crc(zonal_text(res, "d", "s").encode()) == case["answer_crc32"], (case["name"], "answer")
-            if "nz_sample" in case:
-                for k_str, v in case["nz_sample"].items():
-                    assert res["nz_morton"].get(int(k_str), 0) == v, (case["name"], k_str, v)
+            for sample, cells in (("nz_sample", "nz_morton"), ("sums_sample", "sums_morton")):
+                for k_str, v in case.get(sample, {}).items():
+                    assert res[cells].get(int(k_str), 0) == v, (case["name"], cells, k_str, v)
             passed += 1
         else:
             want_sub = case.get("error_match", "")

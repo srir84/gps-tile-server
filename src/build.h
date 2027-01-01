@@ -8,14 +8,15 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#include "columns.h"
 #include "geo.h"
 
 #define BUILD_MAGIC "GPSTILE"  /* 8 bytes with its '\0' */
 #define BUILD_VERSION 1
 #define BUILD_HEADER_SIZE 256
 #define BUILD_MAX_RUNS 256     /* more → the caller should raise --mem */
-#define BUILD_MERGE_CODES 8192 /* the merge reads each run through a window of at most 64 KiB, */
-#define BUILD_MERGE_MIN 512     /* shrunk to chunk / runs (at least 4 KiB) to stay within --mem */
+#define BUILD_MERGE_MOST 65536 /* the merge reads each run through a window of at most so many bytes, */
+#define BUILD_MERGE_MIN 4096   /* shrunk to chunk / runs (at least so many) to stay within --mem */
 
 enum build_format {
     BUILD_FORMAT_V1 = 1, /* flat .gpt (256-byte header + sorted uint64 array) */
@@ -46,7 +47,11 @@ enum build_status {
     BUILD_TIME_NEEDS_V2,       /* timed input given with --format v1 */
     BUILD_TIME_STEP_TOO_SMALL, /* explicit --time-step cannot fit [t_min, t_max] in 16 bits */
     BUILD_BAD_GRID_SLOT,       /* --grid A:S input empty, spans multiple slots, or mismatches --slot K */
-    BUILD_STEP_TOO_LONG        /* the points' seconds don't fit into 16 bits: the time step has more than WM_SECONDS_MOST_STEP */
+    BUILD_STEP_TOO_LONG,       /* the points' seconds don't fit into 16 bits: the time step has more than WM_SECONDS_MOST_STEP */
+    BUILD_BAD_VALUE,           /* a point's number stands for no value of its column */
+    BUILD_TOO_MANY_NAMES,      /* the names of all categories take more than COLUMNS_LARGEST */
+    BUILD_SUMS_TOO_LARGE,      /* so many points' values could add up to more than 64 bits hold */
+    BUILD_VALUES_NEED_FILE     /* points with values given to build_add(): what they mean stands at the end of a file (build_add_values) */
 };
 
 struct build_finish_opts {
@@ -75,6 +80,12 @@ struct build *build_start(size_t chunk_codes, FILE *runs);
  * 2 = force timed 36 + 16*N (regular file size % 8 == 4). build_add() uses mode 0. */
 enum build_status build_add_mode(struct build *b, FILE *in, int mode);
 enum build_status build_add(struct build *b, FILE *in);
+
+/* For points with values, before the first input: the columns of the file to make, which must stay (columns_join), the times of the earliest and the
+ * latest point of all inputs, as their heads tell them, and the options that build_finish_opts() will get. */
+enum build_status build_set_values(struct build *b, const struct columns *cs, int64_t first, int64_t last, const struct build_finish_opts *opts);
+/* Adds the points of a .pts with values, a file of `size` bytes (pts.h). its: its columns; map: from them to those of the file to make. */
+enum build_status build_add_values(struct build *b, FILE *in, uint64_t size, const struct columns *its, const struct columns_map *map);
 
 /* 1 if any timed .pts input (empty or non-empty) has been added to `b`, 0 otherwise. */
 int build_is_timed(const struct build *b);

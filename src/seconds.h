@@ -19,4 +19,8 @@ struct seconds_in {
  * Returns BUILD_OK and the section's CRC-32, or BUILD_NO_MEMORY, BUILD_WRITE_ERROR or BUILD_TEMP_ERROR (with errno). */
 enum build_status seconds_write(FILE *out, uint64_t at, const struct seconds_in *in, uint64_t room, uint32_t *crc);
 
+/* The CRC-32 at the end of a chunk goes on with the one of all chunks', which is known only when all are written. crcs: of the n chunks' bytes alone. The
+ * first one's stands at `first` in `out`, the others' from `rest` on, 4,096 bytes from one to the next. Returns 0 and the CRC-32 of all, or -1. */
+int seal_chunks(FILE *out, uint64_t first, uint64_t rest, const uint32_t *crcs, uint64_t n, uint32_t *crc);
+
 #endif

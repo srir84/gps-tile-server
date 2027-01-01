@@ -89,20 +89,24 @@ static int belongs(const struct host_file *side, int there, int here)
  * If they give no histogram, the questions must show that there is none on the server either. */
 static int right_histograms(struct gpsw_ds *here, const unsigned char *hist)
 {
-    for (uint32_t bins = 64u; bins <= 256u; bins *= 2u) {
-        if (gpsw_histogram(here, "-180,-85.05112877980659,180,85.05112877980659", bins) != 0)
+    int right = 1;
+    for (uint32_t bins = 64u; right && bins <= 256u; bins *= 2u) {
+        char target[120];
+        snprintf(target, sizeof target, "/api/datasets/x/histogram?bbox=-180,-85.05112877980659,180,85.05112877980659&bins=%" PRIu32, bins);
+        if (gpsw_ask(here, "GET", target, "", "https", "maps.example") != 200)
             return 1;
-        const char *at = strstr((const char *)gpsw_out_ptr(), "\"counts\":[");
-        for (uint32_t i = 0u; i < bins; i++, hist += 8) {
+        char *const text = answer_text();
+        const char *at = strstr(text, "\"counts\":[");
+        for (uint32_t i = 0u; right && i < bins; i++, hist += 8) {
             char *end = NULL;
             at = at != NULL ? strpbrk(at, i == 0u ? "[" : ",") : NULL;
             if (at == NULL)
                 die("a histogram without %" PRIu32 " bins", bins);
-            if (strtoull(++at, &end, 10) != get64(hist))
-                return 0;
+            right = strtoull(++at, &end, 10) == get64(hist);
         }
+        free(text);
     }
-    return 1;
+    return right;
 }
 
 static void close_all(struct data *d, unsigned char *const *copies)
@@ -218,7 +222,7 @@ int fuzz_sidecar_one(const uint8_t *data, size_t size)
     }
     lying = !honest;
     take_tables(&d, tables, table_count, copies, all_sizes, plain ? NULL : side);
-    if (gpsw_zone_sets(d.there) != 0)
+    if (gpsw_ask(d.there, "GET", "/api/datasets/x/zonal", "", "https", "maps.example") != 200)
         die("%s", gpsw_last_error());
     if (honest)
         (void)open_zones(&d, d.here); /* or they aren't there for either */
@@ -227,24 +231,23 @@ int fuzz_sidecar_one(const uint8_t *data, size_t size)
         char box[200];
         snprintf(box, sizeof box, "%.9f,%.9f,%.9f,%.9f", d.box[0], d.box[1], d.box[2], d.box[3]);
         add_places(&d, box, 64, 64u);
+        find_names(&d);
     }
     for (int i = 0; i < QUESTIONS; i++) {
         static struct question q;
         struct answer want = {.bytes = NULL}, got = {.bytes = NULL};
         uint64_t rounds;
         if (i == 0) /* the whole world: so it shows if anything stays of the input before */
-            q = (struct question){.says = "tile 0/0/0 counts"};
+            q = (struct question){.kind = TILE, .method = "GET", .target = "/tiles/x/0/0/0.counts"};
         else
             do
                 next_question(&d, &q);
-            while ((q.kind < 9 && below(4u) != 0u) || (d.sets > 0 && i == 1 && q.kind != 20)); /* tiles take the longest: 65,536 pixels */
+            while ((q.kind == TILE && below(4u) != 0u) || (d.sets > 0 && i == 1 && q.kind != ZONAL)); /* tiles take the longest: 65,536 pixels */
         if (honest)
-            take_answer(&want, ask(&d, d.here, &q));
+            take_answer(&want, &q, ask(&d, d.here, &q));
         const enum outcome how = ask_there(&d, &q, &got, &rounds);
         if (honest && how == ANSWERED) {
-            if (!same_answer(&want, &got))
-                die("%s: other answers\nhere:  rc=%d %s %.300s\nthere: rc=%d %s %.300s", q.says, want.rc, want.error, text_of(&want), got.rc, got.error,
-                    text_of(&got));
+            must_be_the_same("the files", &q, &want, &got);
             honest_answers++;
         }
         free(want.bytes);

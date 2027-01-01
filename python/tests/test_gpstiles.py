@@ -1,5 +1,5 @@
 """Comprehensive Python wheel & bridge test suite for gpstiles (Step 34).
-Covers: GPSCNT1 decoder vs all 17 golden vectors, NumPy 1M + edge cases, PyArrow units/tz/nulls/
+Covers: GPSCNT1 decoder vs all golden vectors, NumPy 1M + edge cases, PyArrow units/tz/nulls/
 chunked/pre-1970 vs CSV byte-exact oracle, GeoParquet WKB Point + multi-file glob projection,
 DuckDB 5M-row x 50-box + time + histogram exact oracle, mid-stream truncation atomic refusal,
 and multi-dataset Server + Jupyter show() CSP & lifecycle cleanup."""
@@ -46,11 +46,11 @@ def _compact8(c: int) -> int:
     return c
 
 
-def test_counts_decoder_matches_all_16_golden_vectors() -> None:
-    """catches: gpstiles.decode_counts() diverging from docs/FORMAT.md §5 on C1-C6 or accepting N1-N11 / zip-bombs (step 34)"""
+def test_counts_decoder_matches_all_golden_vectors() -> None:
+    """catches: gpstiles.decode_counts() diverging from docs/FORMAT.md §5 on C1-C10 or accepting N1-N21 / zip-bombs (step 34), or giving sums of values to the wrong pixels (step 50)"""
     manifest = json.loads((GOLDEN_DIR / "manifest.json").read_text(encoding="utf-8"))
     counts_cases = [c for c in manifest["cases"] if c["kind"] == "counts"]
-    assert len(counts_cases) == 17
+    assert len(counts_cases) == 40 and sum("base" in c for c in counts_cases) == 7
 
     for case in counts_cases:
         raw = (GOLDEN_DIR / case["file"]).read_bytes()
@@ -68,6 +68,13 @@ def test_counts_decoder_matches_all_16_golden_vectors() -> None:
                 px = _compact8(mc)
                 py = _compact8(mc >> 1)
                 assert int(tile.grid[py, px]) == want_v, (case["name"], mc, px, py)
+            assert (tile.base, tile.decimals, tile.sums is None) == (case.get("base", 0), case.get("decimals", 0), "base" not in case), case["name"]
+            for mc_s, want_v in case.get("sums_sample", {}).items():
+                at = _compact8(int(mc_s) >> 1), _compact8(int(mc_s))
+                average = (case["base"] + want_v / case["nz_sample"][mc_s]) / 10 ** case["decimals"]
+                assert int(tile.sums[at]) == want_v and tile.mean()[at] == pytest.approx(average, rel=1e-12), (case["name"], mc_s)
+            if tile.sums is not None:
+                assert np.array_equal(np.isnan(tile.mean()), tile.grid == 0) and not tile.sums[tile.grid == 0].any(), case["name"]
         else:
             with pytest.raises(GpstilesError):
                 gt.decode_counts(raw)

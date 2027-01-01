@@ -9,6 +9,8 @@
 
 #include "build.h"
 #include "geo.h"
+#include "import.h"
+#include "pts.h"
 
 #define MAX_CODES 20002
 
@@ -336,6 +338,53 @@ static void an_unfinished_gpt_says_so_until_its_header_is_written(void)
     CHECK_EQ_U64(1, le64(got + 256)); /* the sorted points follow */
 }
 
+/* An input's first bytes can look like the head of another kind of file. The length of a file on a disk tells what it is; of a pipe nobody knows the length. */
+static void what_an_input_begins_with(void)
+{
+    enum { POINTS = 40 };
+    static const struct {
+        int mode; /* a pipe, a file of points without times, one with times */
+        enum build_status with_values, too_many, as_many_as_come;
+    } how[] = {{0, BUILD_VALUES_NEED_FILE, BUILD_BAD_TIME, BUILD_BAD_TIME}, {1, BUILD_OK, BUILD_OK, BUILD_OK}, {2, BUILD_VALUES_NEED_FILE, BUILD_BAD_TIME, BUILD_BAD_TIME}};
+    unsigned char bytes[8 * POINTS];
+    for (size_t m = 0u; m < sizeof how / sizeof *how; m++) {
+        for (unsigned kind = 0u; kind < 3u; kind++) {
+            /* As far as it is points with times, all is right but for how many the head promises. */
+            const size_t size = how[m].mode == 1 ? sizeof bytes : IMPORT_TIMED_HEADER_SIZE + 17u * IMPORT_TIMED_RECORD_SIZE;
+            for (size_t i = 0u; i < sizeof bytes; i++)
+                bytes[i] = i >= IMPORT_TIMED_HEADER_SIZE + 8u && (i - IMPORT_TIMED_HEADER_SIZE) % 16u >= 12u ? 0u : (unsigned char)(i * 37u + 11u);
+            if (kind == 0u)
+                pts_encode_head(&(struct pts_head){.points = 9u, .first = 5, .last = 7, .list = 80u}, bytes);
+            else /* no file has so many points: their bytes couldn't be counted */
+                import_encode_timed_header(bytes, kind == 1u ? UINT64_MAX / IMPORT_TIMED_RECORD_SIZE + 1u : UINT64_MAX);
+            FILE *const in = tmpfile(), *const runs = tmpfile(), *const out = tmpfile();
+            CHECK(in != NULL && runs != NULL && out != NULL && fwrite(bytes, 1u, size, in) == size);
+            rewind(in);
+            struct build *const b = build_start(1000u, runs);
+            CHECK(b != NULL);
+            struct build_header h;
+            size_t used = 0u;
+            const enum build_status st = build_add_mode(b, in, how[m].mode), done = st == BUILD_OK ? build_finish(b, out, &h, &used) : BUILD_OK;
+            build_free(b);
+            fclose(in);
+            fclose(runs);
+            CHECK_EQ_U64(kind == 0u ? how[m].with_values : kind == 1u ? how[m].too_many : how[m].as_many_as_come, st);
+            if (st == BUILD_OK) {
+                uint64_t want[POINTS], got[POINTS];
+                unsigned char body[sizeof bytes];
+                for (size_t i = 0u; i < POINTS; i++)
+                    want[i] = le64(bytes + 8u * i);
+                qsort(want, POINTS, sizeof *want, compare_u64);
+                CHECK(done == BUILD_OK && h.count == POINTS && fseek(out, BUILD_HEADER_SIZE, SEEK_SET) == 0 && fread(body, 1u, sizeof body, out) == sizeof body);
+                for (size_t i = 0u; i < POINTS; i++)
+                    got[i] = le64(body + 8u * i);
+                CHECK(memcmp(got, want, sizeof want) == 0);
+            }
+            fclose(out);
+        }
+    }
+}
+
 const struct check_case build_cases[] = {
     {"random_codes_sort_the_same_with_any_chunk_size",
      "the merge drops, repeats or misorders codes across runs, at run ends, or on equal codes; or the file depends on --mem",
@@ -358,5 +407,8 @@ const struct check_case build_cases[] = {
     {"an_unfinished_gpt_says_so_until_its_header_is_written",
      "a killed build's leftover starting with 256 zero bytes, which a later build takes in as points (Claude step 3a round 2)",
      an_unfinished_gpt_says_so_until_its_header_is_written},
+    {"what_an_input_begins_with",
+     "points that are refused or read as something else because their first bytes look like the head of another file; a head that promises more points than there can be, taken for one that says nothing (step 50)",
+     what_an_input_begins_with},
 };
 const size_t build_cases_count = sizeof build_cases / sizeof build_cases[0];

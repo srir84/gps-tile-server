@@ -400,7 +400,9 @@ def test_stopped_commands_leave_whole_tables_or_none():
         for command in (["zones", man, zones], add):
             run(*command)
             done, stopped = folder(), 0
-            for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT) * 3:
+            for n, sig in enumerate((signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT) * 15):
+                if n >= 12 and stopped >= 3:
+                    break  # on a busy machine many signals come when the command has already ended
                 put(before)
                 proc = subprocess.Popen([FI_BIN, *map(str, command)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                         env=dict(os.environ, GPSTILES_FAULT=f"pread:{begin[command[0]]}:slow:sticky"))  # each takes a millisecond
@@ -783,9 +785,9 @@ def test_the_zones_command_refuses_and_leaves_nothing():
                 ([data, zones, "--csv"], 2, "to count, only --mem can be given"),
                 ([data, "areas", "--mem", "1G"], 2, "only for counting, with ZONES.gpzone"),
                 ([data, zones, "--mem", "1"], 2, "want a size from 1M to 64G, like 512M or 1G"),
-                ([data, "areas", "--t0", 5], 2, "want --t0 and --t1, and --t0 not after --t1"),
-                ([data, "areas", "--t1", 5], 2, "want --t0 and --t1, and --t0 not after --t1"),
-                ([data, "areas", "--t0", 5, "--t1", 4], 2, "want --t0 and --t1, and --t0 not after --t1"),
+                ([data, "areas", "--t0", 5], 2, "--t0 and --t1 must both be given"),
+                ([data, "areas", "--t1", 5], 2, "--t0 and --t1 must both be given"),
+                ([data, "areas", "--t0", 5, "--t1", 4], 2, "--t0 must be <= --t1"),
                 ([data, "areas", "--every", 0], 2, "want a whole number of seconds"),
                 ([data, "areas", "--t0", "noon", "--t1", 4], 2, "want a whole signed integer (Unix seconds)"),
                 ([data, "areas", "--zone"], 2, "bad argument '--zone'"),

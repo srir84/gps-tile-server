@@ -18,6 +18,7 @@
 #include "geo.h"
 #include "gpt2.h"
 #include "render.h"
+#include "rows_in_box.h"
 #include "tilefile.h"
 
 static uint32_t le32(const unsigned char *p)
@@ -180,11 +181,11 @@ struct collect_ctx {
     size_t cap;
 };
 
-static int collect_emit(uint32_t x, uint32_t y, void *uctx)
+static int collect_emit(const struct area_row *row, void *uctx)
 {
     struct collect_ctx *c = uctx;
     if (c->len < c->cap)
-        c->codes[c->len] = geo_code(x, y);
+        c->codes[c->len] = geo_code(row->x, row->y);
     c->len++;
     return 0;
 }
@@ -293,11 +294,11 @@ static void gpt2_empty_boundaries_and_limit_stop(void)
     struct area_box world = {0, 0, UINT32_MAX, UINT32_MAX, -180.0, -85.0, 180.0, 85.0};
     struct collect_ctx cc = {NULL, 0, 0};
     uint64_t emitted = 0;
-    CHECK(area_points_checked(&tf, &world, FOR64_SUPER, collect_emit, &cc, &emitted) == AREA_POINTS_OK);
+    CHECK(rows_in_box(&tf, NULL, &world, 0, 0, 0, 0, FOR64_SUPER, collect_emit, &cc, &emitted) == AREA_OK);
     CHECK_EQ_U64(FOR64_SUPER, emitted);
     /* Requesting 4097 DOES touch corrupt SB 1 and MUST fail with DATA_ERROR. */
     cc.len = 0;
-    CHECK(area_points_checked(&tf, &world, FOR64_SUPER + 1u, collect_emit, &cc, &emitted) == AREA_POINTS_DATA_ERROR);
+    CHECK(rows_in_box(&tf, NULL, &world, 0, 0, 0, 0, FOR64_SUPER + 1u, collect_emit, &cc, &emitted) == AREA_DATA_ERROR);
     tilefile_close(&tf);
     free(buf);
     free(dups);
@@ -426,8 +427,8 @@ static void gpt2_sparse_pyramid_matches_brute_force_and_v1(void)
 
         struct collect_ctx cc1 = {e1_buf, 0, n}, cc2 = {e2_buf, 0, n};
         uint64_t got1 = 0, got2 = 0;
-        CHECK(area_points_checked(&tf1, &box, 500, collect_emit, &cc1, &got1) == AREA_POINTS_OK);
-        CHECK(area_points_checked(&tf2, &box, 500, collect_emit, &cc2, &got2) == AREA_POINTS_OK);
+        CHECK(rows_in_box(&tf1, NULL, &box, 0, 0, 0, 0, 500, collect_emit, &cc1, &got1) == AREA_OK);
+        CHECK(rows_in_box(&tf2, NULL, &box, 0, 0, 0, 0, 500, collect_emit, &cc2, &got2) == AREA_OK);
         CHECK_EQ_U64(got1, got2);
         CHECK_EQ_U64(cc1.len, cc2.len);
         CHECK(memcmp(e1_buf, e2_buf, cc1.len * sizeof *e1_buf) == 0);
@@ -944,7 +945,7 @@ static void gpt2_rejects_corrupt_crc_and_crc_valid_structural_violations(void)
     struct area_box tiny = {bx, by, bx + 1000u, by + 1000u, 0, 0, 0, 0};
     CHECK(area_count_checked(&tf, &tiny, &cnt, NULL) == AREA_DATA_ERROR);
     struct collect_ctx cc = {NULL, 0, 0};
-    CHECK(area_points_checked(&tf, &tiny, 10, collect_emit, &cc, NULL) == AREA_POINTS_DATA_ERROR);
+    CHECK(rows_in_box(&tf, NULL, &tiny, 0, 0, 0, 0, 10, collect_emit, &cc, NULL) == AREA_DATA_ERROR);
     tilefile_close(&tf);
 
     memcpy(mut, good, sz);

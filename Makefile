@@ -47,12 +47,14 @@ ALL_CFLAGS  = $(WARN) $(MODE_FLAGS) -fvisibility=hidden -ffunction-sections -fda
 #        verify and zones
 # Together they cost no speed: 12 kinds of query take as long as with -O2 everywhere, single ones -6% to +3%.
 # Clang's -O2 copies loops and functions so often that the kernels get a third larger. On macOS that gains nothing (18 kinds of query
-# take the same processor time with -Os, `verify` 3% more), on Linux only in wm: so it builds the other kernels, except for64, with -Os.
-SMALLEST_OBJ = $(patsubst %,$(B)/obj/src/%.o,main server demo unpack manifest mapstats parallel tempfile tilefile build verify zones ztable seconds)
+# take the same processor time with -Os, `verify` 3% more), on Linux only in wm: so it builds the other kernels, except for64 and values,
+# with -Os. In these three it neither unrolls nor vectorizes loops: that makes them up to a third larger and no faster (step 50).
+SMALLEST_OBJ = $(patsubst %,$(B)/obj/src/%.o,main cli server route answer demo unpack manifest mapstats parallel tempfile tilefile build verify zones ztable seconds columns lanes pts names)
 CLANG       := $(findstring clang,$(shell $(CC) --version 2>/dev/null))
 KERNELS     := gpt2 radix render cache geo threadctx $(if $(findstring Darwin,$(UNAME_S)),wm)
-COLD_OBJ     = $(patsubst %,$(B)/obj/src/%.o,import area ahead countswire $(if $(CLANG),$(KERNELS)))
+COLD_OBJ     = $(patsubst %,$(B)/obj/src/%.o,import area ahead countswire measure listing csv $(if $(CLANG),$(KERNELS)))
 OZ          := $(shell $(CC) -Oz -E -x c /dev/null > /dev/null 2>&1 && echo -Oz || echo -Os)
+TIGHT       := $(if $(CLANG),-fno-unroll-loops -fno-vectorize -fno-slp-vectorize)
 COLD_CFLAGS     = $(if $(findstring -fsanitize,$(MODE_FLAGS)),$(ALL_CFLAGS),$(ALL_CFLAGS) -Os)
 SMALLEST_CFLAGS = $(if $(findstring -fsanitize,$(MODE_FLAGS)),$(ALL_CFLAGS),$(ALL_CFLAGS) $(OZ))
 
@@ -62,7 +64,7 @@ UNIT_SRC := $(wildcard tests/unit/*.c) tests/check.c
 FUZZ_SRC := tests/fuzz/fuzz_for64.c tests/fuzz/fuzz_gpt2.c tests/fuzz/fuzz_wm.c tests/fuzz/fuzz_http.c tests/fuzz/fuzz_import.c tests/fuzz/fuzz_counts.c tests/fuzz/fuzz_manifest.c tests/fuzz/fuzz_zones.c
 
 # The browser reader's sources (make wasm), and the program that tries them on this machine (tests/e2e/test_remote.py).
-WASM_SRC := src/gpt2.c src/wm.c src/for64.c src/geo.c src/area.c src/render.c src/countswire.c src/tilefile.c src/threadctx.c src/cache.c src/import.c src/verify.c src/manifest.c src/mapstats.c src/ztable.c src/seconds.c wasm/io_wasm.c wasm/remote.c wasm/pixels.c wasm/gpsw.c
+WASM_SRC := src/gpt2.c src/wm.c src/for64.c src/geo.c src/area.c src/render.c src/countswire.c src/tilefile.c src/threadctx.c src/cache.c src/import.c src/verify.c src/manifest.c src/mapstats.c src/ztable.c src/seconds.c src/columns.c src/lanes.c src/names.c src/values.c src/measure.c src/listing.c src/csv.c src/route.c src/answer.c wasm/io_wasm.c wasm/remote.c wasm/pixels.c wasm/gpsw.c
 WASM_OBJ  = $(patsubst %.c,$(B)/obj/wasm/%.o,$(WASM_SRC))
 
 # The map page, Leaflet and the command line's help, packed into the program (src/www.h, tools/embed.sh).
@@ -75,19 +77,20 @@ SELF_BIN        := $(B)/tests/always_fails
 DEMO_GEN        := $(B)/demo-gen
 FUZZ_REPLAY_BIN := $(B)/tests/fuzz_replay
 FAULT_UNIT_BIN  := $(B)/tests/fault_unit
+FAULT_TESTS     := test_fault fault_values sweeps
 FAULT_CLI_BIN   := $(B)/tests/gpstiles-fi
 LIB_CONTRACT_BIN := $(B)/tests/contract
 LIB_UNLOAD_BIN  := $(B)/tests/unload
 REMOTE_TEST_BIN := $(B)/tests/remote
 SIDECAR_REPLAY_BIN := $(B)/tests/sidecar_replay
 # Test-only fault-injection flags (linked only into build/*/tests/{fault_unit,gpstiles-fi}).
-FAULT_CFLAGS     = $(ALL_CFLAGS) -DGPSTILES_FAULT_INJECT -DZONES_MOST_PIECES=64u -DZONES_LEAST_POINTS=40000u -DSECONDS_AT_ONCE=256u -DLONGEST_RUN=100u -DWM_STAGE_SIZE=4096u -Itests/fault -Dfree=fi_free
+FAULT_CFLAGS     = $(ALL_CFLAGS) -DGPSTILES_FAULT_INJECT -DZONES_MOST_PIECES=64u -DZONES_LEAST_POINTS=40000u -DSECONDS_AT_ONCE=256u -DSHARE_NS=2000u -DTIMES_AT_ONCE=2048u -DLONGEST_RUN=100u -DWM_STAGE_SIZE=4096u -DINTERVALS_MOST=12000u -DMEASURE_MOST=134217728u -Itests/fault -Dfree=fi_free
 
 objects = $(patsubst %.c,$(B)/obj/%.o,$(1))
 
 # libgpstiles, include/gpstiles.h (make lib): the same sources once more, position-independent and without threads of their
 # own. Everything but gpstiles_*() stays hidden: in the .a too, which is one object that has been linked already.
-SO_SRC    := $(patsubst %,src/%.c,ahead area arrow build cache for64 geo gpt2 import lib manifest mapstats parallel radix rows seconds tempfile threadctx tilefile verify wm zones ztable)
+SO_SRC    := $(patsubst %,src/%.c,ahead area arrow build cache columns for64 geo gpt2 import lanes lib listing manifest mapstats measure names parallel pts radix rows seconds tempfile threadctx tilefile values verify wm zones ztable)
 SO_OBJ    := $(patsubst %.c,$(B)/obj/so/%.o,$(SO_SRC))
 SO_CFLAGS  = $(ALL_CFLAGS) -fPIC -DGPSTILES_LIB '-DGPSTILES_API=__attribute__((visibility("default")))'
 ifeq ($(UNAME_S),Darwin)
@@ -110,7 +113,7 @@ endif
 
 # Everything is rebuilt when the compiler or its flags change, so `make sanitize` can never
 # reuse objects built without sanitizers. Stamps are skipped during `make -n` dry runs.
-BUILD_CONFIG := $(CC) $(ALL_CFLAGS) $(FAULT_CFLAGS) $(COLD_CFLAGS) $(COLD_OBJ) $(OZ) $(SMALLEST_OBJ) $(GC_LDFLAGS) $(SO_LDFLAGS) $(LDLIBS)
+BUILD_CONFIG := $(CC) $(ALL_CFLAGS) $(TIGHT) $(FAULT_CFLAGS) $(COLD_CFLAGS) $(COLD_OBJ) $(OZ) $(SMALLEST_OBJ) $(GC_LDFLAGS) $(SO_LDFLAGS) $(LDLIBS)
 CONFIG_STAMP := $(B)/.build-config
 VERSION_H    := $(B)/gen/version.h
 _DRY_RUN     := $(filter n -n,$(MAKEFLAGS))$(findstring n,$(firstword $(filter-out --% %=%,$(MAKEFLAGS))))
@@ -120,7 +123,7 @@ $(error $(_ver_len_err))
 endif
 ifeq ($(_DRY_RUN),)
 $(shell mkdir -p $(B) && echo '$(BUILD_CONFIG)' | cmp -s - $(CONFIG_STAMP) || echo '$(BUILD_CONFIG)' > $(CONFIG_STAMP))
-$(shell mkdir -p "$(B)/gen" && rhash=$$(LC_ALL=C sh -c 'cat src/*.c src/*.h 2>/dev/null' | (sha256sum 2>/dev/null || shasum -a 256) | awk '{print $$1}'); want=$$(printf "\043define GPSTILES_VERSION \"%s\"\n\043define GPSTILES_RENDER_SRC_HASH \"%s\"\n" "$(_ver_raw)" "$$rhash"); if [ ! -f "$(VERSION_H)" ] || [ "$$(cat "$(VERSION_H)")" != "$$want" ]; then printf "%s\n" "$$want" > "$(VERSION_H)" && rm -f "$(B)/obj/src/main.o" "$(B)/obj/src/server.o" "$(B)/obj/fi/src/main.o" "$(B)/obj/fi/src/server.o" "$(B)/obj/wasm/wasm/gpsw.o" "$(BIN)" "$(UNIT_BIN)" "$(FUZZ_REPLAY_BIN)" "$(FAULT_UNIT_BIN)" "$(FAULT_CLI_BIN)" "$(REMOTE_TEST_BIN)" "$(SIDECAR_REPLAY_BIN)"; fi)
+$(shell mkdir -p "$(B)/gen" && rhash=$$(LC_ALL=C sh -c 'cat src/*.c src/*.h 2>/dev/null' | (sha256sum 2>/dev/null || shasum -a 256) | awk '{print $$1}'); want=$$(printf "\043define GPSTILES_VERSION \"%s\"\n\043define GPSTILES_RENDER_SRC_HASH \"%s\"\n" "$(_ver_raw)" "$$rhash"); if [ ! -f "$(VERSION_H)" ] || [ "$$(cat "$(VERSION_H)")" != "$$want" ]; then printf "%s\n" "$$want" > "$(VERSION_H)" && rm -f "$(B)/obj/src/main.o" "$(B)/obj/src/server.o" "$(B)/obj/src/answer.o" "$(B)/obj/fi/src/main.o" "$(B)/obj/fi/src/server.o" "$(B)/obj/fi/src/answer.o" "$(B)/obj/wasm/src/answer.o" "$(B)/obj/wasm/wasm/gpsw.o" "$(BIN)" "$(UNIT_BIN)" "$(FUZZ_REPLAY_BIN)" "$(FAULT_UNIT_BIN)" "$(FAULT_CLI_BIN)" "$(REMOTE_TEST_BIN)" "$(SIDECAR_REPLAY_BIN)"; fi)
 endif
 
 all: $(BIN)
@@ -202,11 +205,15 @@ $(B)/obj/fi/src/server.o: src/server.c $(VERSION_H) $(CONFIG_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(FAULT_CFLAGS) -c -o $@ $<
 
+$(B)/obj/fi/src/answer.o: src/answer.c $(VERSION_H) $(CONFIG_STAMP)
+	@mkdir -p $(dir $@)
+	$(CC) $(FAULT_CFLAGS) -c -o $@ $<
+
 $(B)/obj/fi/%.o: %.c $(CONFIG_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(FAULT_CFLAGS) -c -o $@ $<
 
-$(FAULT_UNIT_BIN): $(patsubst %.c,$(B)/obj/fi/%.o,$(LIB_SRC)) $(B)/obj/tests/fault/fault_inject.o $(B)/obj/fi/tests/fault/test_fault.o $(WWW_OBJ)
+$(FAULT_UNIT_BIN): $(patsubst %.c,$(B)/obj/fi/%.o,$(LIB_SRC)) $(B)/obj/tests/fault/fault_inject.o $(patsubst %,$(B)/obj/fi/tests/fault/%.o,$(FAULT_TESTS)) $(WWW_OBJ)
 	@mkdir -p $(dir $@)
 	$(CC) $(ALL_CFLAGS) -o $@ $^ $(LDLIBS)
 
@@ -222,7 +229,7 @@ $(WWW_OBJ): $(B)/gen/www.c src/www.h $(CONFIG_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(ALL_CFLAGS) -c -o $@ $<
 
-$(B)/obj/src/main.o $(B)/obj/src/server.o $(B)/obj/src/lib.o $(B)/obj/so/src/lib.o $(B)/obj/fi/src/lib.o $(B)/obj/wasm/wasm/gpsw.o: $(VERSION_H)
+$(B)/obj/src/main.o $(B)/obj/src/server.o $(B)/obj/src/answer.o $(B)/obj/wasm/src/answer.o $(B)/obj/src/lib.o $(B)/obj/so/src/lib.o $(B)/obj/fi/src/lib.o $(B)/obj/wasm/wasm/gpsw.o: $(VERSION_H)
 
 $(B)/obj/so/%.o: %.c $(CONFIG_STAMP)
 	@mkdir -p $(dir $@)
@@ -236,6 +243,7 @@ $(COLD_OBJ): $(B)/obj/%.o: %.c $(CONFIG_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(COLD_CFLAGS) -c -o $@ $<
 
+$(patsubst %,$(B)/obj/src/%.o,wm for64 values): ALL_CFLAGS += $(TIGHT)
 $(B)/obj/%.o: %.c $(CONFIG_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(ALL_CFLAGS) -c -o $@ $<
@@ -390,6 +398,6 @@ demo: demo-build
 	@echo "Serving 2,000,000 synthetic timed global flights (diurnal wave) at http://127.0.0.1:$${GPSTILES_PORT:-8080}/ (Ctrl-C to stop)"
 	@$(BIN) serve --port "$${GPSTILES_PORT:-8080}" $(B)/demo/synthetic-flights.gpt2
 
--include $(patsubst %.c,$(B)/obj/%.d,$(SRC) src/lib.c src/arrow.c $(UNIT_SRC) $(FUZZ_SRC) tests/fuzz/replay.c tests/fault/fault_inject.c tests/selftest/always_fails.c) $(patsubst %.c,$(B)/obj/fi/%.d,$(SRC) src/lib.c src/arrow.c tests/fault/test_fault.c) $(SO_OBJ:.o=.d) $(WASM_OBJ:.o=.d) $(patsubst %,$(B)/obj/wasm/tests/%.d,wasm/remote_test fuzz/fuzz_sidecar fuzz/replay)
+-include $(patsubst %.c,$(B)/obj/%.d,$(SRC) src/lib.c src/arrow.c $(UNIT_SRC) $(FUZZ_SRC) tests/fuzz/replay.c tests/fault/fault_inject.c tests/selftest/always_fails.c) $(patsubst %.c,$(B)/obj/fi/%.d,$(SRC) src/lib.c src/arrow.c $(patsubst %,tests/fault/%.c,$(FAULT_TESTS))) $(SO_OBJ:.o=.d) $(WASM_OBJ:.o=.d) $(patsubst %,$(B)/obj/wasm/tests/%.d,wasm/remote_test fuzz/fuzz_sidecar fuzz/replay)
 
 .PHONY: all lib install-lib duckdb wasm check sanitize tsan check-data verify hooks install clean demo-build demo deploy-test deploy rollback undeploy status release-test release

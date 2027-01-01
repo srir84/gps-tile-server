@@ -8,6 +8,9 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#include "columns.h"
+#include "names.h"
+
 #define IMPORT_MAX_LINE 65536             /* longer lines are counted as malformed (bounded memory) */
 #define IMPORT_MAX_POLYLINE_LINE 1000000   /* the same for a polyline row (one trip): Porto's longest is 84,640 */
 #define IMPORT_MAX_PAIRS (IMPORT_MAX_POLYLINE_LINE / 5 + 1) /* "[0,0]" is the shortest pair */
@@ -26,8 +29,30 @@ struct import_options {
     unsigned polyline_col;     /* 0, or the 1-based column (CSV, maybe quoted) holding [[lon,lat],...] */
     int gpx;                   /* 1: the input is GPX (XML), not rows of columns */
     unsigned time_col;         /* 0, or 1-based timestamp column (Unix seconds or ISO-8601 UTC) */
-    unsigned raw_bytes;        /* 0, or raw binary LE record width: 16 (f64 lon, f64 lat) or 24 (+ i64 ts) */
+    unsigned raw_bytes;        /* 0, or raw binary LE record width: 16 (f64 lon, f64 lat), 24 (+ i64 ts) or, with values, more fields of 8 bytes behind them */
 };
+
+/* The values that the points of a row of columns get, too, and what came of them. */
+struct import_values {
+    struct columns columns;        /* laid out (columns_lay_out); a category's names are in names[] until import_values_end() */
+    unsigned col[COLUMNS_MOST];    /* the row's column of each, or the raw record's field, from 1 on */
+    struct names names[COLUMNS_MOST];
+    uint32_t highest[COLUMNS_MOST]; /* the highest number of a name that a raw record had */
+    struct import_value_counts {
+        uint64_t none;       /* points whose field is empty, */
+        uint64_t outside;    /* outside of the column's range, */
+        uint64_t unreadable; /* or no number, or no name: they have no value there */
+        uint64_t rounded;    /* and points whose value has more decimals than the column */
+    } counts[COLUMNS_MOST];
+    int64_t first, last;       /* times of the earliest and the latest point */
+    const struct column *full; /* the category with more names than it may have, for which import_stream_values() stopped */
+};
+/* Raw records have only the numbers of the categories' names. Here come the names: a line for each one, and an empty line behind each category's last. Returns 0, or
+ * -1 and why. */
+int import_read_names(FILE *in, struct import_values *v, char *why, size_t size);
+/* Gives the columns the names that came. They point into *v, which keeps them until import_values_free(). */
+void import_values_end(struct import_values *v);
+void import_values_free(struct import_values *v);
 
 struct import_counts {
     uint64_t rows; /* every line except blank and skipped header lines */
@@ -107,5 +132,9 @@ enum import_result import_raw_record(const unsigned char *rec, unsigned raw_byte
 int import_stream(FILE *in, FILE *out, const struct import_options *options, struct import_counts *counts);
 int import_stream_diag(FILE *in, FILE *out, const struct import_options *options, struct import_counts *counts,
                        struct import_diag *diag);
+/* The same for rows of columns with values, if `values` isn't NULL: a point is then 24 bytes, its values the last 8 (pts.h). Also -1 if a category
+ * has too many names (values->full), or without memory (errno). */
+int import_stream_values(FILE *in, FILE *out, const struct import_options *options, struct import_values *values, struct import_counts *counts,
+                         struct import_diag *diag);
 
 #endif

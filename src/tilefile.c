@@ -172,8 +172,10 @@ void tilefile_counts_release(uint64_t *counts, int owned)
 void tilefile_clear_error(void)
 {
     struct threadctx *t = threadctx_get();
-    if (t != NULL)
+    if (t != NULL) {
         t->last_error[0] = '\0';
+        t->last_errno = 0;
+    }
 }
 
 void tilefile_record_error(const char *source, const char *what, uint64_t where, int has_where, int sys_errno)
@@ -456,6 +458,37 @@ enum tilefile_status tilefile_open(const char *path, struct tilefile *tf)
 }
 #endif
 
+const char *tilefile_reason(enum tilefile_status status)
+{
+    switch (status) {
+    case TILEFILE_OK:
+        break;
+    case TILEFILE_OPEN_ERROR:
+        return errno != 0 ? strerror(errno) : "read error";
+    case TILEFILE_NOT_REGULAR:
+        return "not a regular file";
+    case TILEFILE_NOT_GPT:
+        return "not a .gpt file (it doesn't start with the GPSTILE or GPSTILE2 label)";
+    case TILEFILE_UNFINISHED:
+        return "an unfinished .gpt (its build was stopped before the end): build it again";
+    case TILEFILE_BAD_VERSION:
+        return "a .gpt version this gpstiles can't read (it reads v1 .gpt and v2 .gpt2)";
+    case TILEFILE_BAD_HEADER:
+        return "broken .gpt: invalid header size, flags or reserved bytes";
+    case TILEFILE_CUT_SHORT:
+        return "broken .gpt: cut short inside the header";
+    case TILEFILE_SIZE_MISMATCH:
+        return "broken .gpt: the file size doesn't match the header's point count or layout";
+    case TILEFILE_BAD_STATS:
+        return "broken .gpt: impossible header stats (bounds, view box or densest pixels)";
+    case TILEFILE_CORRUPT:
+        return "broken .gpt: checksum mismatch or corrupt structure";
+    case TILEFILE_NO_MEMORY:
+        return "out of memory";
+    }
+    return "can't be read";
+}
+
 enum tilefile_status tilefile_open_v2_fd(int fd, uint64_t size, const struct tilefile_stat_snap *open_stat,
                                          struct tilefile *tf)
 {
@@ -533,12 +566,6 @@ void tilefile_purge_cache(const struct tilefile *tf)
 {
     if (tf != NULL && tf->format == TILEFILE_FORMAT_V2 && tf->v2 != NULL)
         gpt2_purge_cache(tf->v2);
-}
-
-void tilefile_purge_cache_id(const struct tilefile *tf, uint64_t dataset_id)
-{
-    if (tf != NULL && tf->format == TILEFILE_FORMAT_V2 && tf->v2 != NULL)
-        gpt2_purge_cache_id(tf->v2, dataset_id);
 }
 
 int tilefile_verify_open_header(const struct tilefile *tf)

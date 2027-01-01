@@ -20,7 +20,7 @@ duckdb.sql("SELECT date_trunc('hour', time AT TIME ZONE 'UTC') AS hour, count(*)
 geopandas.GeoDataFrame.from_arrow(ships.rows(harbor, columns=["time", "geometry"]))
 ```
 
-Rows come in batches, so an area with more points than your memory holds can still be read: `for batch in rows`. Times are in UTC, also those that you give without a zone and the days of `every="day"`, and rounded down to the file's time step (`ships.info().time_step`), unless the file was made with `seconds=True`: then they are as they were given. An area that needs more work than is reasonable raises `gt.LimitError`, never a wrong or partial answer; for a polygon, `effort=10` allows ten times more.
+Rows come in batches, so an area with more points than your memory holds can still be read: `for batch in rows`. Times are in UTC, also those that you give without a zone and the days of `every="day"`, and rounded down to the file's time step (`ships.info().time_step`), unless the file was made with `seconds=True`: then they are as they were given. A question that needs more work than is reasonable raises `gt.LimitError`, never a wrong or partial answer; for a polygon, and for questions about values, `effort=10` allows ten times more.
 
 ## Make a file
 
@@ -29,7 +29,29 @@ ds = gt.from_parquet("trips/*.parquet", lon="lon", lat="lat", time="ts", out="tr
 ds.verify()
 ```
 
-Points are read in batches, about 24 MB for a million rows of numbers. With `seconds=True` the file keeps each time to the second, for half a byte to two bytes more a point, depending on the time step: windows may then begin and end at any second.
+Points are read in batches, about 24 MB for a million rows of numbers, and 8 MB more for each column of values. With `seconds=True` the file keeps each time to the second, for half a byte to two bytes more a point, depending on the time step: windows may then begin and end at any second.
+
+With `by_time=True` it keeps the points a second time, in the order of time: larger, and faster for short windows over large areas.
+
+## Values: speeds, types, prices
+
+Points can have up to 8 more columns, numbers or names, and every answer but those of `histogram()` and `quantiles()` can be about them (for spans of time there is `measure(every=…)`):
+
+```python
+ds = gt.from_parquet("ais/*.parquet", lon="LON", lat="LAT", time="BaseDateTime", out="ships.gpt2", values={
+    "speed": gt.Number("SOG", decimals=1, low=0, high=102.2),       # what is outside of the range is none
+    "type": gt.Category("VesselType"),                              # texts, whole numbers or booleans
+})
+
+ds.measure(harbor, of="speed")                                      # points, with_value, sum, avg, least, most
+ds.measure(harbor, of="speed", by="type").avg                       # for each type
+ds.measure(harbor, of="speed", every=3600, where={"type": ["80", "89"], "speed": (0.5, None)})   # each hour, only ships of these two types that move
+ds.count(harbor, where="type:80,89;speed:0.5..")                    # the same condition as a text
+ds.tile(z=12, x=1205, y=1539, of="speed").avg                       # the average in each cell of a map tile
+ds.rows(harbor, columns=["time", "speed", "type"], where={"type": "80"}).to_pandas()
+```
+
+Sums are added up in whole units of the last decimal, so they are exact, and an average is the float nearest to the exact one. Numbers come as floats, which can't tell all whole numbers above 2⁵³ apart: `rows(…).to_arrow()` keeps those. `ds.columns` says what there is. Speed, length, type and status of a ship together take 10.5 bits a point.
 
 ## Points in your own areas
 

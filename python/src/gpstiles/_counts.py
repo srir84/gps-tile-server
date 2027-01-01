@@ -8,6 +8,7 @@ import zlib
 import numpy as np
 
 from ._binary import GpstilesError
+from ._values import average
 
 COUNTS_MAGIC = b"GPSCNT1\x00"
 COUNTS_HEADER_SIZE = 80
@@ -16,10 +17,12 @@ COUNTS_CODEC_RAW = 0
 COUNTS_CODEC_ZLIB = 1
 COUNTS_ZLIB_THRESHOLD = 64
 COUNTS_FLAG_TIME = 1
+COUNTS_FLAG_SUMS = 2  # with what the points' values add up to (FORMAT.md §5.3)
 COUNTS_MIN_RAW = 3
 COUNTS_MAX_RAW = 655360
 COUNTS_MAX_BODY = 1048576
 COUNTS_PIXELS = 65536
+COUNTS_MAX_VALUE = 0xFFFFFFFE  # a value is at most so much more than the base
 
 
 def _build_morton_lut() -> np.ndarray:
@@ -53,6 +56,30 @@ class CountsTile:
     codec: int
     raw_len: int
     grid: np.ndarray  # shape (256, 256), dtype uint64, row-major [py, px]
+    decimals: int = 0  # these three only of a tile that was asked for with of=COLUMN:
+    base: int = 0  # the values of a pixel's points add up to (grid * base + sums) / 10**decimals
+    sums: np.ndarray | None = None  # like grid
+
+    def mean(self) -> np.ndarray:
+        """The average value of each pixel's points: the nearest float64; NaN where there are none."""
+        if self.sums is None:
+            raise GpstilesError("this tile has no values: ask for a column of numbers with of=")
+        far = self.max_cell * (abs(self.base) + COUNTS_MAX_VALUE) >= 1 << 63
+        grid, sums = (a.astype(object if far else np.int64) for a in (self.grid, self.sums))
+        return average(grid * self.base + sums, self.grid, self.decimals)
+
+
+def _number(raw: bytes, pos: int) -> tuple[int, int]:
+    """The canonical unsigned LEB128 number at `pos`, and where the next one begins."""
+    value = 0
+    for i in range(min(10, len(raw) - pos)):
+        byte = raw[pos + i]
+        value |= (byte & 127) << 7 * i
+        if byte < 128:
+            if value >> 64 or (i and byte == 0):
+                raise GpstilesError("GPSCNT1 a LEB128 number that isn't canonical or has more than 64 bits")
+            return value, pos + i + 1
+    raise GpstilesError("GPSCNT1 truncated or overlong LEB128 number")
 
 
 def decode_counts(data: bytes | bytearray | memoryview) -> CountsTile:
@@ -78,10 +105,14 @@ def decode_counts(data: bytes | bytearray | memoryview) -> CountsTile:
         raise GpstilesError(f"GPSCNT1 unsupported codec {codec}")
     if z > 24:
         raise GpstilesError(f"GPSCNT1 invalid zoom {z}")
-    if flags & ~COUNTS_FLAG_TIME:
+    if flags & ~(COUNTS_FLAG_TIME | COUNTS_FLAG_SUMS):
         raise GpstilesError(f"GPSCNT1 unknown flags {flags:#x}")
-    if mv[14:16].tobytes() != b"\x00\x00" or mv[68:76].tobytes() != b"\x00" * 8:
+    summed, decimals = bool(flags & COUNTS_FLAG_SUMS), mv[14]
+    (base,) = struct.unpack_from("<q", mv, 68)
+    if mv[15] != 0 or (not summed and (decimals != 0 or base != 0)):
         raise GpstilesError("GPSCNT1 non-zero reserved bytes")
+    if decimals > 9 or abs(base) > 1 << 62:
+        raise GpstilesError(f"GPSCNT1 values with {decimals} decimals, counted from {base}")
 
     x, y, t0, t1, points, max_cell, raw_len, raw_crc, body_len = struct.unpack_from("<IIqqQQIII", mv, 16)
     if (x >> z) != 0 or (y >> z) != 0:
@@ -96,7 +127,7 @@ def decode_counts(data: bytes | bytearray | memoryview) -> CountsTile:
 
     if n != COUNTS_HEADER_SIZE + body_len:
         raise GpstilesError(f"GPSCNT1 length mismatch ({n} != {COUNTS_HEADER_SIZE + body_len})")
-    if raw_len < COUNTS_MIN_RAW or raw_len > COUNTS_MAX_RAW:
+    if raw_len < COUNTS_MIN_RAW or raw_len > COUNTS_MAX_RAW * (1 + summed):
         raise GpstilesError(f"GPSCNT1 raw_len {raw_len} out of bounds")
     want_codec = COUNTS_CODEC_ZLIB if raw_len > COUNTS_ZLIB_THRESHOLD else COUNTS_CODEC_RAW
     if codec != want_codec:
@@ -107,7 +138,7 @@ def decode_counts(data: bytes | bytearray | memoryview) -> CountsTile:
             raise GpstilesError("GPSCNT1 raw codec body_len != raw_len")
         raw = mv[COUNTS_HEADER_SIZE:].tobytes()
     else:
-        if body_len == 0 or body_len > COUNTS_MAX_BODY:
+        if body_len == 0 or body_len > COUNTS_MAX_BODY * (1 + summed):
             raise GpstilesError(f"GPSCNT1 zlib body_len {body_len} out of bounds")
         body = mv[COUNTS_HEADER_SIZE:].tobytes()
         dobj = zlib.decompressobj()
@@ -137,29 +168,13 @@ def decode_counts(data: bytes | bytearray | memoryview) -> CountsTile:
     rlen = len(raw)
     u64_max = (1 << 64) - 1
 
-    while pos < rlen:
+    while pos < rlen and not (summed and cell == COUNTS_PIXELS):
         b = raw[pos]
         pos += 1
         if b < 0x80:
             tok = b
         else:
-            tok = b & 0x7F
-            shift = 7
-            nbytes = 1
-            while True:
-                if pos >= rlen or nbytes >= 10:
-                    raise GpstilesError("GPSCNT1 truncated or overlong LEB128 token")
-                b = raw[pos]
-                pos += 1
-                nbytes += 1
-                if nbytes == 10 and b > 1:
-                    raise GpstilesError("GPSCNT1 10-byte LEB128 overflows uint64")
-                if b == 0:
-                    raise GpstilesError("GPSCNT1 non-canonical LEB128 trailing 0x00")
-                tok |= (b & 0x7F) << shift
-                if b < 0x80:
-                    break
-                shift += 7
+            tok, pos = _number(raw, pos - 1)
 
         if tok == 0:
             raise GpstilesError("GPSCNT1 forbidden zero token")
@@ -187,6 +202,20 @@ def decode_counts(data: bytes | bytearray | memoryview) -> CountsTile:
 
     flat = np.empty(COUNTS_PIXELS, dtype=np.uint64)
     flat[_MORTON_TO_RM] = morton_vals
+    sums = None
+    if summed:  # one number for each cell with points, in the same order
+        cells = np.flatnonzero(morton_vals)
+        found = np.empty(len(cells), dtype=np.uint64)
+        for i, cnt in enumerate(morton_vals[cells].tolist()):
+            total, pos = _number(raw, pos)
+            if total > cnt * COUNTS_MAX_VALUE:
+                raise GpstilesError(f"GPSCNT1 {cnt} points can't add up to {total}")
+            found[i] = total
+        if pos != rlen:
+            raise GpstilesError("GPSCNT1 more sums than pixels with points")
+        sums = np.zeros(COUNTS_PIXELS, dtype=np.uint64)
+        sums[_MORTON_TO_RM[cells]] = found
+        sums = sums.reshape((256, 256))
     return CountsTile(
         z=z,
         x=x,
@@ -199,4 +228,7 @@ def decode_counts(data: bytes | bytearray | memoryview) -> CountsTile:
         codec=codec,
         raw_len=raw_len,
         grid=flat.reshape((256, 256)),
+        decimals=decimals,
+        base=base,
+        sums=sums,
     )

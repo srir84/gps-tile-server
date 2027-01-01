@@ -18,7 +18,7 @@
 | **Language** | C11 + zlib. Map page: HTML/JS + Leaflet 1.9.4, compiled into the program |
 | **Runs on** | macOS · Linux for the program and `make check` / `make sanitize` / `make tsan` (Linux x86-64 gcc/clang, Linux arm64 clang, macOS arm64 clang on every push: `.github/workflows/linux.yml`); the deploy, data and validation scripts use macOS tools |
 | **Datasets tested** | 10, from 4.5 million to 2.7 billion points (README) |
-| **Status** | Stages 1–5 built (steps 0a–18). Each step's report: `docs/steps/` |
+| **Status** | Steps 0a–38 and 40–50 are built. Each step's report: `docs/steps/` |
 
 ---
 
@@ -61,8 +61,8 @@
 | From | To | What moves | When |
 |---|---|---|---|
 | Dataset files | `gpstiles import` | Text rows (lon, lat) | Once per dataset |
-| `gpstiles import` | `.pts` file | 8-byte codes, unsorted, with bad rows dropped | Once per dataset |
-| `.pts` file | `gpstiles build` | The codes | Once per dataset |
+| `gpstiles import` | `.pts` file | Each point's code (8 bytes), with its time and its values if it has any, unsorted, with bad rows dropped | Once per dataset |
+| `.pts` file | `gpstiles build` | The same | Once per dataset |
 | `gpstiles build` | `.gpt` file | Header + codes sorted in Z order (external merge sort, §5.3) | Once per dataset |
 | `.gpt` files (one per dataset) | `gpstiles serve` | Each one memory-mapped, read-only. The server never writes them | Mapped at startup · the parts a request touches are read then |
 | `www/` (page, Leaflet 1.9.4) | `gpstiles serve` | Compiled into the program (`tools/embed.sh`); served at `/`, `/app.js`, `/unpack.js`, `/app.css`, `/leaflet/…` | Built in |
@@ -91,7 +91,7 @@ flowchart LR
 | Stage of data | Format | Size rule |
 |---|---|---|
 | Raw dataset | Text (CSV/TSV/GPX) | Varies |
-| `.pts` | Flat array of 8-byte Z-order codes, unsorted | 8 bytes × points |
+| `.pts` | Unsorted points: Z-order codes, and with them the times and the values, if there are any (§9.3) | 8, 16 or 24 bytes × points |
 | `.gpt` | 256-byte header + sorted 8-byte codes | 8 bytes × points + 256 |
 | Tile | 256 × 256 numbers of points, compressed (`.counts`, [FORMAT.md](FORMAT.md) section 5) · or PNG, 256 × 256 indexed (`PLTE`+`tRNS`, RGBA fallback > 255 colors) | Small (mostly empty pixels compress well), about the same for both |
 
@@ -128,7 +128,7 @@ flowchart LR
 | Rule | Value |
 |---|---|
 | Why | One code path for any size: T-Drive's 80 MB in 1 run, OpenStreetMap's 21 GB in 20 runs, with the default 1 GiB |
-| Memory | `--mem` (default 1 GiB, minimum 1 MiB) sizes the sort buffer: `--mem / 8` codes per chunk. On top of it, small extras: 2 histograms (1 MiB), a 64 KiB read buffer per run during the merge, and for `.gpt2` the compact superblock directory (~20 B per 4,096 points) and streaming pyramid buffers (~0.75 MiB). Never the whole file |
+| Memory | `--mem` (default 1 GiB, minimum 1 MiB) sizes the sort buffer: `--mem / 8` points per chunk, with times `/ 16`, with values `/ 24`. On top of it, small extras: 2 histograms (1 MiB), and for `.gpt2` the compact superblock directory (~20 B per 4,096 points) and streaming pyramid buffers (~0.75 MiB). The merge reads each run through 4 to 64 KiB, and the sort buffer is given back before it. Never the whole file |
 | Sort inside a chunk | Parallel in-place adaptive radix sort (`src/radix.c`, American Flag Sort with constant-byte skip and heavy-bucket peeling; 0 bytes of O(n) temp array, up to 8 threads, deterministic across thread counts) |
 | Run files | Temp files in `--tmp` (default: next to the output). Deleted at the end, even on error |
 | Merge | One pass, with a min-heap over the run fronts. More than 256 runs → stop with a clear message (raise `--mem`) |
@@ -170,7 +170,7 @@ flowchart LR
 | A city box, one hour | The box's edge cuts hundreds of blocks. Each has to be unpacked and asked for the times of its points, and hardly one of them is from this hour | The hour is one piece of the file, and within each step the box's points lie together |
 | A city box, half a year | Most blocks lie in the box as a whole: the time index counts them without looking at a point | Half of all points would have to be looked at |
 
-So the program compares both for every question and takes the one that it expects to be faster. The tables that it keeps in memory tell enough, nothing is read for this:
+So the program compares both for every count and takes the one that it expects to be faster. The tables that it keeps in memory tell enough, nothing is read for this (for a question about values it estimates in another way, and with conditions it may look at 16 blocks first: §5.11):
 
 | | What it expects |
 |---|---|
@@ -180,9 +180,9 @@ So the program compares both for every question and takes the one that it expect
 
 These numbers come from 1,800 boxes and 1,200 tiles of three datasets, timed both ways; `tests/validate/step-47.sh` times them again ([step 47](steps/step-47.md)). It guesses wrong most for New York's map tiles of a week, which take a fifth longer in sum than with the faster way for each tile. A wrong guess costs time and not a point, because both orders hold the same points: `gpstiles verify` compares them, by a 64-bit number for each time step that is made of all its points. The tests and the fuzzing ask each question both ways.
 
-It serves counts in boxes and tiles within a window of time, also in the segments of a `.gpsm`, in the C library, Python and DuckDB. Polygons, histograms, exported rows (but for their number), and files on a web server (§9.7) use the points by place.
+It serves counts in boxes and tiles within a window of time, also in the segments of a `.gpsm`, in the C library, Python and DuckDB, and questions about values (§5.11), also in polygons. Counts in polygons without conditions, histograms, exported rows (but for their number), and files on a web server (§9.7) use the points by place.
 
-To write them, `build` and `merge` go through the points by place once for each part of the time that fits into `--mem`, and at most about 512 times. So they take at least 32 KiB for each million points, whatever `--mem` says.
+To write them, `build` and `merge` go through the points by place once for each part of the time that fits into `--mem`, and at most about 512 times, for values as often once more. So they take at least 32 KiB for each million points, whatever `--mem` says.
 
 ### 5.8 Reading ahead (step 47)
 
@@ -195,7 +195,7 @@ A question about an area reads up to some thousand small pieces of the file, and
 | **When** | A read took longer than it can from memory: 40 µs, and half a nanosecond for each byte. If all is in memory, nothing is said, and a question pays for two looks at the clock with each read. What is in the program's own cache isn't read at all |
 | **How** | `posix_fadvise(POSIX_FADV_WILLNEED)` on Linux, `fcntl(F_RDADVISE)` on macOS. Pieces with less than 16 KiB between them go together. The reads themselves are the same `pread()` calls as before |
 | **What** | The blocks that a box's edge cuts · the time index's pieces, a level at a time · the blocks of the hours that are read by time · a tile's blocks, and those with which a tile that has pixels in the pyramid is compared when it is first asked with a time |
-| **What not** | A polygon's blocks (its times are said), and exported rows. A tile without times is read in a few large pieces anyway |
+| **What not** | A polygon's blocks (its times are said), exported rows, and the points' values (§5.11), of which up to 128 KiB are read at once. A tile without times is read in a few large pieces anyway |
 | **Limits** | At most 1,024 pieces of a level at once. About one byte in twelve is said and then not needed. An answer never depends on any of this |
 
 Reads and waits, if all that is said at once comes at once: medians of 100 boxes and 6 tiles each, and in brackets the most waits.
@@ -272,20 +272,49 @@ The time index has at most 65,536 time steps. For two years of taxi rides a step
 
 Medians of 100 boxes each, in one thread, with the files in memory.
 
+### 5.11 What the points say: values (step 50)
+
+How fast are tankers near Houston, hour by hour? A point can bring more than its place and time: up to 8 columns of numbers, like a speed, or of names, like a type of ship. `gpstiles import --value speed=SOG:1:0..102.2 --category type=VesselType` keeps them. Then maps, counts and exports can be about some of the points, and sums and averages about a column.
+
+![Left: eight ships' types and speeds, and the speeds bit by bit. The tankers are a word of ones and zeros, too, so their sum is counted bits. Right: of the blocks that a box holds as a whole, the sums are already known](images/values.svg)
+
+| | How |
+|---|---|
+| **Numbers, not text** | A value is a whole number of its last decimal, counted from the lowest one of a range that `import` is told: from 0 on and with one decimal, 0.0 is number 1 and 12.5 number 126. A name is its place in a sorted list. 0 stands for none. So a sum is exact, and an average is one exact sum divided once |
+| **Bit by bit** | One word holds the first bit of 64 points' numbers, the next word their second bit, and so on. "Is it a tanker?" and "faster than 5?" are a few logic operations for 64 points at once, and a sum is counted bits. Nothing is unpacked |
+| **Blocks** | The numbers lie in the order of the points, and a block has 4,096 of one column, like the blocks of their places. For each block a page tells in 24 bytes how many of its points have a value, their sum, the least and the largest one, or which names there can be. A block isn't read if the question holds all of it, or if its conditions let nothing through |
+| **Which points** | They are found by place, as for a count (§5.6), or for a short window in the order of their times (§5.7), where the numbers lie once more. Before that the program estimates what each way costs. If the conditions may leave out most points, it looks at 16 blocks first to see how many |
+| **Groups** | One answer for each name of a category, or for each span of time. For spans, a point's time is read only as far down the time index as it takes to know its span |
+| **Long questions** | An average for each day over months needs the time of every point in the place. If that takes long, the points are cut into many small shares: by place at the borders of blocks, by time at those of steps. Up to 8 threads take one after the other. So they always work side by side, and need the same pieces of the time index. How a question is cut and what it may cost depends on the question, the file and the size of the cache (`--cache-mib`), not on the machine or on what else it is doing: with the same cache every machine gives the same answer, or the same refusal. Such a question gets more threads only while all of them together have fewer than half of the processors: map tiles don't have to wait for them |
+| **Conditions** | `type:Tanker,Cargo;speed:5..`: names, numbers and ranges, and every column that is named has to fit. For counts, tiles, exports, sums, and scans of the library, Python and DuckDB. `/histogram`, "Where to look" and zones (§5.9) are about all points: zones were counted before, and the other two only count points, by place and with the time index, and never look at values. (The page's chart over time asks for spans of time instead) |
+| **On the map** | A tile's `.counts` can have a sum beside each pixel's number of points ([FORMAT.md](FORMAT.md) section 5.3). The page divides one by the other (§9.8) |
+| **Several files** | The segments of a `.gpsm` need the same columns; the names in a category may differ and are joined by their text. `merge` keeps the values. A rollup has none, so it isn't asked |
+| **Limits** | 8 columns, and 64 bits a point for all of them together. 255 names in a category, or up to 65,535 if `import` is told so. If the sum of a column's numbers might not fit in 64 bits, `build` refuses the file. A question that would keep a processor busy for more than about four seconds is refused by the server and the library (422), not cut short; so is one about a box whose border cuts the points into more than 1,048,576 pieces of the file, unless they can be found by their time (§5.7). `effort` (library, Python, DuckDB) allows so many times more of both, and the command has neither limit. For a polygon whose points are found by place, all of them have those of §9.2. In the order of time it has none of its own: each look at one of its sides is part of the question's work |
+| **Files without values** | are, byte for byte, what they were |
+
+| | Points | Columns | Bits a point | The file without | With values |
+|---|---|---|---|---|---|
+| Ships off the United States, January to May 2023 | 1.2 billion | speed, length, type, status | 10.5 | 5.24 GB | 6.83 GB |
+| Earthquakes since 1900 | 4.8 million | magnitude, depth, network, scale | 22.5 | 44.4 MB | 57.8 MB |
+
+**How long it takes** (1.2 billion ship positions in memory, over HTTP, half of the answers and 95 in 100): the average speed in a region of 6° × 5° over five months 2.3 ms (p95 6.5), of tankers under way 14.6 ms (p95 32.7), for one day 5.3 ms (p95 14.9) if the points are there by time, too, and 107 ms (p95 411) if they aren't. All numbers: [step-50.md](steps/step-50.md).
+
 ---
 
 ## 6. Components (source modules)
 
-![Flowchart](diagrams/DESIGN-d2-ce8e24d3.png)
+![Flowchart](diagrams/DESIGN-d2-072c9c75.png)
 
 <details><summary>Diagram source (mermaid — flowchart)</summary>
 
 ```mermaid
 flowchart TB
-  MAIN["main.c<br/>command dispatch"] --> IMP["import.c<br/>CSV/TSV/GPX reader, junk counting"]
+  MAIN["main.c, cli.c<br/>commands and their options"] --> IMP["import.c<br/>CSV/TSV/GPX reader, junk counting"]
   MAIN --> BLD["build.c<br/>external merge sort, header stats, write .gpt/.gpt2"]
-  MAIN --> SRV["server.c<br/>HTTP, routes, validation"]
+  MAIN --> SRV["server.c<br/>HTTP: connections and threads"]
   MAIN --> TOOLS["inspect commands<br/>where · info · count · render · bench"]
+  SRV --> ROUTE["route.c<br/>which question is it? validation"]
+  SRV --> ANS["answer.c<br/>the answers: JSON, CSV, tiles"]
   IMP --> GEO["geo.c<br/>lon/lat ↔ x/y, Z-order codes"]
   BLD --> GEO
   BLD --> RADIX["radix.c<br/>parallel in-place radix sort"]
@@ -296,11 +325,14 @@ flowchart TB
   GPT2 --> GEO
   GPT2 --> ZLIB[("zlib")]
   WM --> ZLIB
-  SRV --> TF
-  SRV --> REN["render.c<br/>counts → PNG"]
-  SRV --> AREA["area.c<br/>box count, export"]
+  ANS --> TF
+  ANS --> REN["render.c<br/>counts → PNG"]
+  ANS --> MEA["measure.c, listing.c<br/>counts, sums, rows"]
+  MEA --> AREA["area.c<br/>which points a place holds"]
+  MEA --> VAL["values.c<br/>the points' values"]
   SRV --> WWW["www/index.html<br/>map page, compiled in"]
   TOOLS --> TF
+  TOOLS --> MEA
   TOOLS --> REN
   AREA --> TF
   AREA --> WM
@@ -318,24 +350,36 @@ flowchart TB
 | `build` | External merge sort + write | `.pts` → temp runs → `.gpt` or `.gpt2` | 3a, 20 |
 | `tilefile` | Read `.gpt` (mmap) or `.gpt2` (pread), find slices | z/x/y or box → index range / counts | 3b, 20 |
 | `render` | Draw tile | pixel counts → PNG bytes | 4 |
-| `server` | HTTP | request → tile / JSON / CSV | 5a |
+| `server` | HTTP: connections, their limits, and the threads that answer | bytes from a socket → `route` → `answer` → bytes | 5a, 22, 50 |
 | `www/index.html` | Map page | browser UI | 6 |
-| `area` | Box count + export | bbox → count / rows | 7–8 |
+| `area` | Which points a box or a polygon holds, and what is counted from that | a place → runs of points, their number, histogram, densest places | 7–8, 28, 37, 50 |
 | `for64` | Superblocked FOR-64 bitpack codec | 4,096 sorted codes ↔ compressed superblock (plus partial 64-key lower_bound) | 20, 25 |
-| `radix` | Parallel in-place adaptive radix sort | unsorted `uint64_t` or `(code, ts)` chunk → sorted chunk | 20, 21 |
+| `radix` | Parallel in-place adaptive radix sort | unsorted codes, `(code, ts)` or `(code, ts, values)` records → sorted chunk | 20, 21, 50 |
 | `gpt2` | `.gpt2` out-of-RAM format & sparse pyramid | sorted stream → `.gpt2`; `pread()` + CRC32 queries | 20, 21, 25 |
 | `wm` | Optional Wavelet-Matrix time index | quantized timestamps → `GPSTWM1\0` section; `pread()` BFS range counts & extracts. One loop counts for intervals, tiles and totals (49) | 21, 24, 25, 49 |
 | `bits.h` | Counting the bits of a word | the loops over the index's bits are written once and compiled with and without the processor's instruction for it | 47, 49 |
-| `cache` | Bounded 16-shard refcounted CLOCK checked-data cache | verified WM chunks, FOR-64 superblocks & pyramid blobs → 0-pread/0-CRC warm hits | 25 |
+| `cache` | Bounded 16-shard refcounted CLOCK checked-data cache | verified WM chunks, FOR-64 superblocks, pyramid blobs, and values with their lists → 0-pread/0-CRC warm hits | 25, 50 |
 | `ahead` | Reading ahead (§5.8) | what a question is going to read, once a read had to wait for the disk → the system fetches it side by side | 47 |
 | `zones` | Counting points in zones (§5.9), and the files of a set of zones | `.gpzone` + `.gpt2` → a table for each zone and time step; a set's name → its open tables | 48 |
 | `ztable` | Reading `.gpzone` and `.gpzt`, and the answers as JSON and CSV | a table and a question → the points of each zone. The browser reader runs the same code | 48 |
 | `seconds` | Writing the points' seconds (§5.10) | each point's bucket and second, by place → the packed list in the order of the time index's last level | 49 |
 | `unpack` | The page, Leaflet and the help lie packed in the program | packed bytes → text, once, when it is asked for: the page alone at first, then all | 48 |
+| `columns` | What a column of values is, its list in a file, and conditions on columns (§5.11) | `--value speed=SOG:1:0..102.2` → which number stands for which value; `where=` → which numbers a condition lets through | 50 |
+| `names` | The names of a category, while rows are read | texts → 1, 2, 3, … in the order in which they come | 50 |
+| `pts` | `.pts` files with values | the columns' list and records of 24 bytes ↔ a file | 50 |
+| `lanes` | Writing the points' values | each point's numbers → blocks, bit by bit, and a page for every 170 of them | 50 |
+| `values` | Reading them | rows of points and conditions → how many fit, and their sum, least and largest number | 50 |
+| `measure` | Every question that counts points or adds up their values | place, window, conditions → one answer, or one for each pixel, name or span of time | 50 |
+| `listing` | Points one after the other | place, window, conditions → the rows of an export, from several files in one order | 50 |
+| `csv` | The lines of an export | rows → text | 50 |
+| `route` | What a request asks for, and whether it may | method and address → a question, or the reason why not | 50 |
+| `answer` | What the program says to it. The browser reader runs the same code (§9.7) | a question → JSON, CSV or a tile, and its `ETag` | 50 |
+| `countswire` | The `.counts` format ([FORMAT.md](FORMAT.md) section 5) | the numbers of a tile, or its sums, too → bytes | 33, 46, 50 |
+| `cli` | The one list of all commands' options, and their messages | arguments → checked options | 50 |
 | `threadctx` | One context per thread for everything that used to be static thread state | thread → query counters, last error, reusable buffers; freed when the thread ends | 40 |
 | `manifest` | A dataset of up to 64 segments, one per piece of time, read as if it were one file; adding, dropping, joining and rolling up segments | `.gpsm` + `.gpt2` segments → the answers of one file; old manifest → new manifest, or the old one untouched | 38, 41 |
 | `mapstats` | What the map needs to know about several files together: bounds, start view, the most points in one pixel per zoom | files, and notes about those that were there before → exact numbers and new notes, from the files that change alone, or by reading all | 41 |
-| `parallel` | Independent jobs on several threads | a number of jobs → all done, in any order | 41 |
+| `parallel` | Independent jobs on several threads, and the shares of a long question | a number of jobs → all done, in any order | 41, 50 |
 | `tempfile` | Temporary files that don't outlive the program | name → open file, removed if a signal ends the program | 41 |
 | `rows` | The rows of a dataset that answer a question of the library | place and time window → counts between any times, quantiles, the pieces of a scan | 43 |
 | `lib` | The functions of `include/gpstiles.h` (§9.5); not in the program | a C program's call → checked arguments → the modules above | 43 |
@@ -345,6 +389,8 @@ flowchart TB
 ---
 
 ## 7. Request flows
+
+`route.c` works out what a request asks for, or why it can't be answered, and reads no data for it. `answer.c` answers. The browser reader (§9.7) runs both, too, so it takes the same requests and gives the same answers, word for word. Only what is too much work can differ: the browser reader works in one thread, and from a web server it fetches at most 64 MB for one question.
 
 ### 7.1 Map tile
 
@@ -424,7 +470,7 @@ sequenceDiagram
 
 ## 8. Importer: what happens to each row
 
-![Flowchart](diagrams/DESIGN-d6-8063dcba.png)
+![Flowchart](diagrams/DESIGN-d6-25f1b6a5.png)
 
 <details><summary>Diagram source (mermaid — flowchart)</summary>
 
@@ -439,7 +485,7 @@ flowchart TD
   Z -->|no| O{"lon within ±180 and<br/>lat within ±85.05112877980659 ?"}
   O -->|no| OO["skipped_out_of_range + 1"]
   O -->|yes| K["project to world x,y<br/>→ Z-order code"]
-  K --> W["append 8 bytes to .pts<br/>imported + 1"]
+  K --> W["append 8, 16 or 24 bytes to .pts<br/>imported + 1"]
 ```
 
 </details>
@@ -460,6 +506,18 @@ flowchart TD
 | Quotes (since v2.1.0; not with `--delim tab`; `--polyline` has its own rule below) | A field, a number too, may be quoted (`"…"`, with `""` for a quote inside), so a delimiter in it doesn't split it. Text after the closing quote belongs to the field (`"LANDON" LOBSTAH`; never a number), if every field of the row has its quotes in pairs: then all CSV readers split it alike. A quote not closed, or one without a partner in such a row → malformed |
 | `--skip N` | Skips the first N lines of each file |
 | `--delim` | One character that can't be part of a number, or `tab` (with `--polyline`, not `"`, `[` or `]` either) |
+
+**Values** (`--value`, `--category`, step 50; up to 8, not for polylines and GPX). Whatever a field says, the point itself stays. Malformed is only a row that ends before the field, as one without its time is, or one with a broken quote (see above). `import` prints a line for each column: `column=speed none=0 unreadable=0 outside=20115 rounded=0`.
+
+| The field | What is kept | Counted as |
+|---|---|---|
+| Empty | none | `none` |
+| No number, or no name: more than 200 bytes, not UTF-8, or with control characters | none | `unreadable`. With `--strict` the import fails |
+| A number outside of `LOW..HIGH`, once it is rounded (with one decimal and `..102.2`, 102.24 is inside) | none: many sources write "not available" as such a number, like 102.3 knots | `outside` |
+| A number with more decimals than the column has | the nearest one that the column has, halves away from zero | `rounded` |
+| A name that is new | it, unless the category is full: then the import fails, and says how to allow more | `names` |
+
+A category takes names as they are: `Md` and `md` are two. Without `LOW..HIGH` a number may lie between −2,147,483,647 and 2,147,483,647 of its last decimal, which takes 32 of a point's 64 bits. So give a range where you know one.
 
 **Polyline rows** (`--polyline C`, step 12): a row is one trip, its places in one column as a list of `[lon,lat]` pairs.
 
@@ -490,16 +548,16 @@ flowchart TD
 
 | Command | Does | Step |
 |---|---|---|
-| `gpstiles import (--lon-col C --lat-col C \| --polyline C \| --gpx) [--time-col C] [--delim D] [--skip N] -o out.pts FILE...` | Text → `.pts`, prints counts. `--time-col C` parses UTC ISO-8601 or signed Unix seconds into a timed `.pts` (incompatible with `--gpx`) | 2, 12, 16, 21 |
+| `gpstiles import (--lon-col C --lat-col C \| --polyline C \| --gpx \| --raw SIZE) [--time-col C] [--value NAME=C[:DECIMALS[:LOW..HIGH]]]... [--category NAME=C[:MOST]]... [--names FILE] [--delim D] [--skip N] [--strict] -o out.pts FILE...` | Text → `.pts`, prints counts. `--time-col C` parses UTC ISO-8601 or signed Unix seconds into a timed `.pts` (incompatible with `--gpx`). `--value` and `--category` keep numbers and names of each point (§5.11, §8); they need `--time-col`. `--raw SIZE` reads records of 8-byte numbers instead of text ([FORMAT.md](FORMAT.md) section 2.4), with the names of their categories in `--names FILE`. `--strict` fails if a row or a value can't be read: it reads everything first, says how many there were, and leaves `-o` as it was | 2, 12, 16, 21, 32, 50 |
 | `gpstiles build [--mem 1G] [--tmp DIR] [--format v1\|v2] [--time-step S \| --grid A:S [--slot K]] [--by-time] [--seconds] -o out.gpt\|out.gpt2 in.pts...` | External merge sort → `.gpt` (v1) or `.gpt2` (v2). Timed `.pts` require `.gpt2` (`--format v2`) and append an optional Wavelet-Matrix time index (`--time-step` defaults to the smallest clean step keeping `≤ 65,536` buckets). `--by-time` writes the points in the order of time, too (§5.7), `--seconds` each point's second within its time step (§5.10) | 3a, 20, 21, 47, 49 |
-| `gpstiles serve [--host 127.0.0.1] [--port 8080] [--timeout 10] [--cache-mib 64] [--access-log] [--basemap URL\|none] [--basemap-credit TEXT] FILE.gpt\|.gpt2\|.gpsm...` | Web server for up to 32 datasets (v1 `.gpt` and v2 `.gpt2` side by side); `--port 0` picks a free port; `--timeout`: seconds a client has to send its request; `--cache-mib 0..4096` sets the shared checked-data CLOCK cache budget (`0` disables); `--access-log` emits non-blocking HTTP access lines on a lower-priority SPSC ring (never drops 5xx logs); `--basemap`: where the map's background comes from (§9.2) | 5a, 20, 21, 25, 27, 42 |
+| `gpstiles serve [--host 127.0.0.1] [--port 8080] [--timeout 10] [--cache-mib 64] [--access-log] [--cors ORIGIN] [--allow-host HOST] [--allow-frame-origin ORIGIN] [--public-cache] [--basemap URL\|none] [--basemap-credit TEXT] FILE.gpt\|.gpt2\|.gpsm...` | Web server for up to 32 datasets (v1 `.gpt` and v2 `.gpt2` side by side); `--port 0` picks a free port; `--timeout`: seconds a client has to send its request; `--cache-mib 0..4096` sets the shared checked-data CLOCK cache budget (`0` disables); `--access-log` emits non-blocking HTTP access lines on a lower-priority SPSC ring (never drops 5xx logs); `--basemap`: where the map's background comes from (§9.2) | 5a, 20, 21, 25, 27, 42 |
 | `gpstiles where LON LAT --zoom Z` | Print the tile for a location | 1 |
-| `gpstiles info file.gpt\|.gpt2` | Print header: count, bounds, size (plus `format`, `superblocks`, `pyramid_tiles` for `.gpt2`, and `time_min`, `time_max`, `time_step`, `time_bits` when timed; in a file with its points' seconds, the first and the last time are exact, and `seconds_bytes` says what they take) | 3b, 20, 21, 49 |
-| `gpstiles count file.gpt\|.gpt2\|.gpsm (Z X Y \| --bbox W,S,E,N \| --poly LON,LAT,...) [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain]` | Points in one tile, bounding box or polygon (optionally within inclusive `[t0, t1]`, with checked-data cache defaulting to 64 MiB, repeat loop, and `--explain` counters). A polygon that isn't valid exits 2, one that needs more work than the limits allow exits 1 | 3b, 20, 21, 25, 42 |
-| `gpstiles render file.gpt\|.gpt2 Z X Y [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain] -o tile.png` | Draw one tile to a file (optionally within `[t0, t1]`, colored on the unfiltered zoom scale, with checked-data cache defaulting to 64 MiB, repeat loop, and `--explain`) | 4, 20, 21, 25 |
+| `gpstiles info file.gpt\|.gpt2\|.gpsm` | Print header: count, bounds, size (plus `format`, `superblocks`, `pyramid_tiles` for `.gpt2`, and `time_min`, `time_max`, `time_step`, `time_bits` when timed; in a file with its points' seconds, the first and the last time are exact, and `seconds_bytes` says what they take; with values, `values_bytes` and a line for each column) | 3b, 20, 21, 49, 50 |
+| `gpstiles count file.gpt\|.gpt2\|.gpsm (Z X Y \| --bbox W,S,E,N \| --poly LON,LAT,...) [--t0 SEC --t1 SEC] [--where TEXT] [--of COLUMN] [--by CATEGORY \| --every SEC] [--csv] [--cache-mib 64] [--repeat 1] [--explain]` | Points in one tile, bounding box or polygon (optionally within inclusive `[t0, t1]`, with checked-data cache defaulting to 64 MiB, repeat loop, and `--explain` counters). A polygon that isn't valid exits 2, one that needs more work than the limits allow exits 1. With `--where` only the points that fit are counted. With `--of`, `--by`, `--every` or `--csv` the answer is that of `/values` (§9.2). With any of these, no place means all points, and the server's limit on work doesn't hold | 3b, 20, 21, 25, 42, 50 |
+| `gpstiles render file.gpt\|.gpt2\|.gpsm Z X Y [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain] -o tile.png` | Draw one tile to a file (optionally within `[t0, t1]`, colored on the unfiltered zoom scale, with checked-data cache defaulting to 64 MiB, repeat loop, and `--explain`) | 4, 20, 21, 25 |
 | `gpstiles bench file.gpt\|.gpt2 [--t0 SEC --t1 SEC] [--cache-mib 64]` | Tile speed per zoom (p50/p99), unfiltered or time-filtered | 9, 20, 21, 25 |
 | `gpstiles manifest add\|drop\|gc M.gpsm ...` | A dataset in segments: `add` copies segments built with `build --grid A:S` in, `drop --before SEC \| --slot K \| --file NAME` takes some out, `gc [--dry-run]` deletes files no manifest names | 38, 41 |
-| `gpstiles merge [--compact \| --rollup] [--grid A:S] [--by-time] [--mem 1G] [--tmp DIR] [-o OUT] INPUT...` | Several datasets → one `.gpt2`. It has the points in the order of time (§5.7), too, if all inputs have them or `--by-time` says so, and their seconds (§5.10) if all inputs have those; `--compact` joins the segments that share a slot; `--rollup` adds one file with all points of a `.gpsm` without their times, which maps and counts of all time then ask instead of every segment | 38, 41, 47, 49 |
+| `gpstiles merge [--compact \| --rollup] [--grid A:S] [--by-time] [--mem 1G] [--tmp DIR] [-o OUT] INPUT...` | Several datasets → one `.gpt2`. It has the points in the order of time (§5.7), too, if all inputs have them or `--by-time` says so, their seconds (§5.10) if all inputs have those, and their values (§5.11), for which all inputs need the same columns (with values but without seconds, `--grid` can't make the time step longer); `--compact` joins the segments that share a slot; `--rollup` adds one file with all points of a `.gpsm` without their times, which maps and counts of all time then ask instead of every segment | 38, 41, 47, 49, 50 |
 | `gpstiles zones file.gpt2\|.gpsm ZONES.gpzone [--mem 1G]` | Counts the points in each zone at each time step, into a table beside each file with points (§5.9). It never takes more memory than `--mem`; if that is too little, it says how much it needs | 48 |
 | `gpstiles zones file.gpt2\|.gpsm ZONES [--t0 SEC --t1 SEC] [--every SEC] [--zone ID] [--csv]` | Answers from these tables: the points in each zone, as `/zonal` does (§9.2) | 48 |
 | `gpstiles verify file.gpt2.ZONES.gpzt` | Counts the points in the zones again and compares each number | 48 |
@@ -511,7 +569,7 @@ flowchart TD
 | Rule | Value |
 |---|---|
 | Temp file & parent folder | Open the output's parent folder upfront before input work (`O_RDONLY \| O_DIRECTORY`, refusing folders, symlinks to folders, `.`, `..`, and trailing `/`), create `OUT.tmp-XXXXXX` inside that folder fd (`openat` + `O_EXCL`), check input/output aliases against that fd, and keep it through `renameat` / `unlinkat`, default build run files, and directory `fsync`. Existing target permissions are read through the pinned folder (`fstatat(..., 0)`), so replacing a symlink to a `0600` file preserves `0600` |
-| Sync order | `fflush` → POSIX `fsync(2)` on the temp file → `fclose` → `renameat` (with fatal signals blocked around publish/cleanup and caller's signal mask restored) → POSIX `fsync(2)` on the parent folder fd |
+| Sync order | `fflush` → POSIX `fsync(2)` on the temp file → `fclose` → `renameat` (a fatal signal before it removes the temp file) → POSIX `fsync(2)` on the parent folder fd |
 | Error policy | Any file `fsync` error aborts before `renameat`, removes the temp file, and leaves any existing output untouched. On the parent folder fd, `EINVAL` / `ENOTSUP` / `EOPNOTSUPP` (filesystems without directory `fsync`) are tolerated; `EIO` / `EROFS` / `EBADF` / other errors exit 1 (`written, but directory sync failed`) after `renameat` |
 | macOS scope | Uses portable POSIX `fsync(2)` rather than Darwin-only `F_FULLFSYNC`: survives process kills, and on Linux flushes drive caches where the filesystem does; on macOS, an OS crash or sudden power loss can still lose or reorder writes handed to the drive |
 
@@ -520,20 +578,21 @@ flowchart TD
 | Endpoint | Returns | Step |
 |---|---|---|
 | `GET /` | Map page (address and areas: below) | 6, 28, 42 |
-| `GET /api/datasets` | JSON: every served dataset with id, `"format":1\|2`, count, bounds, start view, optional `"v"` (32-char lowercase hex dataset+render fingerprint, `.gpt2` only), and optional `"time":{"min","max","step","bits"}` (omitted when untimed; in data that know their points' seconds, `min` and `max` are exact, and `"grid"` says where the first time step begins). `"basemap"` only with `serve --basemap` (below) | 5a, 21, 24, 28, 42, 49 |
-| `GET /api/datasets/{id}` | JSON: one dataset: `"format":1\|2`, count, bounds, start view, max zoom, optional `"v"` (`.gpt2` only), and optional `"time"` | 5a, 21, 24, 28 |
+| `GET /api/datasets` | JSON: every served dataset with id, `"format":1\|2`, count, bounds, start view, optional `"v"` (32-char lowercase hex dataset+render fingerprint, `.gpt2` only), and optional `"time":{"min","max","step","bits"}` (omitted when untimed; in data that know their points' seconds, `min` and `max` are exact, and `"grid"` says where the first time step begins). Points with values have `"columns":[{"name":"speed","decimals":1,"from":0.0,"to":102.2},{"name":"type","names":8}]`. `"basemap"` only with `serve --basemap` (below) | 5a, 21, 24, 28, 42, 49, 50 |
+| `GET /api/datasets/{id}` | JSON: one dataset, the same as its entry in the list: `"format":1\|2`, count, bounds, start view, max zoom, optional `"v"` (`.gpt2` only), `"time"` and `"columns"` | 5a, 21, 24, 28, 49, 50 |
 | `GET /metrics` | Prometheus text exposition (`text/plain; version=0.0.4; charset=utf-8`, `Cache-Control: no-store`, `If-None-Match: *` → `304 + no-store`), rendered inline on the reactor without waiting on worker pools or blocking mutexes | 27 |
-| `GET /tiles/{id}/{z}/{x}/{y}.png[?t0=S&t1=S][&max=N][&v=FP]` | 256×256 heat-map tile of dataset `{id}`; strict query allowlist (`t0`, `t1`, `max` in `1..UINT64_MAX`, `v` 1–64 token; unknown keys and empty `&` segments → `400`); headers `X-Points`, `X-Snapshot`, `ETag` (`.gpt2` strong `ETag` folds `max` via `server_tile_etag_ex()` and evaluates inline on the reactor once CRC-verified in the current `fstat()` generation, with `If-None-Match: *` staying on the worker path), `Cache-Control: private, max-age=31536000, immutable` on matching healthy `.gpt2` `?v=<fp>` (`200`, `HEAD`, `304`, reactor-inline `304`), `private, no-cache` on mismatch/absent/v1/mid-render `ctime` downgrade, `500 + no-store` on corrupt/mutated files | 5a, 21, 22, 27, 28 |
-| `GET /tiles/{id}/{z}/{x}/{y}.counts[?t0=S&t1=S][&v=FP]` | The same tile as 65,536 exact numbers ([FORMAT.md](FORMAT.md) section 5), with the same headers; what the map page asks for since step 46 | 33, 46 |
-| `GET /api/datasets/{id}/count?(bbox=w,s,e,n\|poly=lon,lat,...)[&t0=S&t1=S][&snapshot=V]` | JSON: exact count in a box or polygon (optionally time-filtered); `ETag`, `Cache-Control: private, no-cache`; capped at 4 of 8 API workers (+ 16 queued waiters; excess returns `503`) so heavy counts never starve tiles | 7, 21, 22, 27, 37, 42 |
+| `GET /tiles/{id}/{z}/{x}/{y}.png[?t0=S&t1=S][&where=TEXT][&max=N][&v=FP]` | 256×256 heat-map tile of dataset `{id}`; strict query allowlist (`t0`, `t1`, `t0b`, `t1b`, `where`, `max` in `1..UINT64_MAX`, `v` 1–32 token; unknown keys and empty `&` segments → `400`); headers `X-Points`, `X-Snapshot`, `ETag` (`.gpt2` strong `ETag` folds `max` via `server_tile_etag_fmt()` and evaluates inline on the reactor once CRC-verified in the current `fstat()` generation, with `If-None-Match: *` staying on the worker path), `Cache-Control: private, max-age=31536000, immutable` on matching healthy `.gpt2` `?v=<fp>` (`200`, `HEAD`, `304`, reactor-inline `304`), `private, no-cache` on mismatch/absent/v1/mid-render `ctime` downgrade, `500 + no-store` on corrupt/mutated files | 5a, 21, 22, 27, 28, 50 |
+| `GET /tiles/{id}/{z}/{x}/{y}.counts[?t0=S&t1=S][&where=TEXT][&of=COLUMN][&v=FP]` | The same tile as 65,536 exact numbers ([FORMAT.md](FORMAT.md) section 5), with the same headers; what the map page asks for since step 46. With `of` only the points that have a value there, and beside each pixel's number of them their sum (section 5.3) | 33, 46, 50 |
+| `GET /api/datasets/{id}/count?(bbox=w,s,e,n\|poly=lon,lat,...)[&t0=S&t1=S][&where=TEXT][&snapshot=V]` | JSON: exact count in a box or polygon (optionally in a window of time, and only of points that fit `where`, see below); `ETag`, `Cache-Control: private, no-cache`; capped at 4 of 8 API workers (+ 16 queued waiters; excess returns `503`) so heavy counts never starve tiles. A tile with `where` or `of` takes one of these four, too, but up to 80 of them may wait, as a map asks for many at once (more get a `503`) | 7, 21, 22, 27, 37, 42, 50 |
+| `GET /api/datasets/{id}/values?[of=COLUMN][&by=CATEGORY\|&every=SECONDS][&where=TEXT][&bbox=w,s,e,n\|&poly=lon,lat,...][&t0=S&t1=S][&format=json\|csv][&snapshot=V]` | JSON or CSV: how many points there are and what a column's numbers add up to, once, or for each name of a category, or for each span of time (rules: below). Shares the workers of `/count` | 50 |
 | `GET /api/datasets/{id}/histogram?(bbox=w,s,e,n\|poly=lon,lat,...)&bins=64\|128\|256[&snapshot=V]` | JSON: time-binned counts in a box or polygon from top Wavelet Matrix levels (`bins`, `active_bins`, `t_epoch`, `t_step`, `t_max`, `max_bucket`, `bin_buckets`, `bin_seconds`, `total`, zero-padded power-of-two `counts` with `Σ counts == total == /count`); bins begin at multiples of their length on the file's time grid, so `t_epoch`, where the first one begins, can be before the first point, and `max_bucket` counts from there; rejects untimed datasets, missing/unsupported `bins`, and `t0`/`t1`/unknown keys (`400`); shares the 4-of-8 `/count` worker cap (`pool="count"`, `route="histogram"`) | 28, 37, 42 |
-| `GET /api/datasets/{id}/export.csv?(bbox=w,s,e,n\|poly=lon,lat,...)[&limit=N][&t0=S&t1=S][&include_time=1][&snapshot=V]` | CSV `lon,lat` rows (and `time_utc`) in the box or polygon, at most `limit` (1 to 1,000,000, default 1,000,000); headers `X-Total-Points`, `X-Rows`, `Cache-Control: no-store`; runs on an isolated 4-worker export pool (+ 4 queued slots; excess returns `503 Service Unavailable` with `Retry-After: 1`; `4096 B/s` byte-rate floor aborts tricklers so exports never pin workers) | 8, 21, 22, 27, 37, 42 |
+| `GET /api/datasets/{id}/export.csv?(bbox=w,s,e,n\|poly=lon,lat,...)[&limit=N][&t0=S&t1=S][&where=TEXT][&include_time=1][&include_values=1][&snapshot=V]` | CSV `lon,lat` rows (and `time_utc`, and the points' values) in the box or polygon, at most `limit` (1 to 1,000,000, default 1,000,000; a polygon that has more than 65,536 rows then is refused, 422); headers `X-Total-Points`, `X-Rows`, `Cache-Control: no-store`; runs on an isolated 4-worker export pool (+ 4 queued slots; excess returns `503 Service Unavailable` with `Retry-After: 1`; `4096 B/s` byte-rate floor aborts tricklers so exports never pin workers) | 8, 21, 22, 27, 37, 42, 50 |
 | `GET /api/datasets/{id}/zonal` | JSON: the sets of zones that have tables beside the data: `{"id","zones":[{"name","zv","count","bytes"},…]}` | 48 |
 | `GET /api/datasets/{id}/zonal?zones=SET[&t0=S&t1=S][&every=SECONDS][&zone=ID][&format=json\|csv\|gpzone][&snapshot=V][&zv=ZV]` | How many points are in each zone (rules: below). `format=gpzone`: the zones' shapes. Shares the workers of `/count` | 48 |
 | Unknown `{id}` | 404 with a short message | 5a |
 | Anything else | 404 / 405 / 400 / 503 with a short message (`Cache-Control: no-store`) | 5a, 22 |
 
-**Structured stderr diagnostics (step 24):** every HTTP `500`/`503` response and mid-stream CSV export abort enqueues one sanitized printable-ASCII line onto a bounded 64-slot non-blocking logger queue drained by a dedicated thread: `gpstiles serve: ts=YYYY-MM-DDTHH:MM:SSZ status=500|503|200 route=tile|count|export|... dataset=<id> [z=Z x=X y=Y] reason="<msg>" [detail="<gpt2/wm detail>"] [dropped=N]` (`status=200 reason="stream_aborted"` when an export fails after headers were sent; `dropped=N` appears only if the queue overflowed while stderr was stalled).
+**Structured stderr diagnostics (step 24):** every HTTP `500`/`503` response but that of `/healthz`, every CSV export that breaks off or is too slow, and every new `.gpsm` that is refused (step 38) enqueues one sanitized printable-ASCII line onto a bounded 64-slot non-blocking logger queue drained by a dedicated thread: `gpstiles serve: ts=YYYY-MM-DDTHH:MM:SSZ status=500|503|200 route=tile|count|export|... dataset=<id> [z=Z x=X y=Y] reason="<msg>" [detail="<gpt2/wm detail>"] [dropped=N]` (`status=200 reason="stream_aborted"` when an export fails after headers were sent; `dropped=N` appears only if the queue overflowed while stderr was stalled).
 
 **HTTP/1.1 connections & caching** (step 22): a single `poll()` reactor manages up to 128 concurrent sockets, reading headers incrementally, writing non-export responses non-blockingly via `writev()` + `TCP_NODELAY`, and dispatching parsed requests to a fixed 8-thread API/tile worker pool and an isolated 4-thread export pool (4 reactor-polled waiting slots with hang-up/timeout detection). Persistent HTTP/1.1 keep-alive connections handle up to 100 requests per socket (except `/export.csv`, which always closes with `Connection: close` and does not pipeline) with a `min(timeout, 2)` s idle close, one optional leading CRLF (RFC 9112 §2.2), pipelined-byte preservation, and strict request-smuggling rejection (`Transfer-Encoding` or duplicate/non-zero `Content-Length` on `GET`/`HEAD` → `400` + close; well-formed unsupported methods like `POST` with body → `405` + `Allow: GET, HEAD` + close). All responses carry `Date`. Cacheable routes (`/`, `www/*`, `/api/datasets*`, `/tiles/*`, `/count`) emit strong 128-bit content-hash `ETag`s and `Cache-Control: private, no-cache`, honoring strict RFC 9110 weak `If-None-Match` (`"*" / #entity-tag`) → `304 Not Modified` only after verifying data integrity (corrupt `.gpt2` / WM reads still return `500` with `Cache-Control: no-store`); `/export.csv` also honors standalone `If-None-Match: *` → `304` (`Cache-Control: no-store`) after box validation.
 
@@ -553,7 +612,7 @@ flowchart TD
 | Corners | `poly=lon,lat,lon,lat,...`: 3 to 64, joined by straight lines on the map, the last with the first. Each is turned into world units like a box edge |
 | Inside | Exactly as PostGIS's `ST_Covers` decides on those whole numbers: inside, or on a side or corner |
 | Rejected (400) | Sides that cross or touch, fewer than 3 corners, two corners in the same world unit, three neighbouring corners on one line, wider than 180°, values outside the valid input range |
-| Too much work (422) | More than 64 corners or 3,199 bytes of text, or more work than the limits of step 37 allow. Never a part of the answer. The limit on bytes read counts only what isn't in the cache; with an empty cache it was never the one that decided in 300 polygons of all sizes on 1.2 billion ships and 668 million taxi rides |
+| Too much work (422) | More than 64 corners or 3,199 bytes of text, or more work than the limits of step 37 allow. Never a part of the answer. The limit on bytes read counts only what isn't in the cache; with an empty cache it was never the one that decided in 300 polygons of all sizes on 1.2 billion ship positions and 668 million taxi pickups and dropoffs |
 | Python | also takes a closed ring, whose last corner repeats the first, as in GeoJSON. Everywhere else that is two corners in one world unit (400) |
 
 **Snapshot rule** (`snapshot=V`, step 42)
@@ -563,7 +622,7 @@ flowchart TD
 | V | The dataset's `v` in `/api/datasets` of the same server or browser reader: 32 lowercase hex digits, others for other data and for a program that draws other pictures. A `.gpt` has none (400). Up to 32 letters, digits, `-` and `_` are taken for a version, though perhaps an old one (409); any other text is refused (400) |
 | Meaning | The answer comes from exactly that version, or it is `409` with `the dataset's version is now V2` and `Cache-Control: no-store`. A request is answered from the version that was current when it came, even if data is added while it waits for its turn or while an export is sent |
 | Order of checks | The other parameters and a box, then the form of `snapshot` (400), a damaged file (500), the version (409), and a polygon's shape at last (400 or 422) |
-| Each answer says its version | Tiles, counts, histograms and hotspots have the header `X-Snapshot: V`, also a `304` and an answer to `HEAD` (step 46). A `.gpt` has none. Pages of other servers may read it, if they may read the answer (`Access-Control-Expose-Headers`) |
+| Each answer says its version | Tiles, counts, values, histograms, hotspots and zones have the header `X-Snapshot: V`, also a `304` and an answer to `HEAD` (step 46). A `.gpt` has none. Pages of other servers may read it, if they may read the answer (`Access-Control-Expose-Headers`) |
 | The page | asks for all its counts and histograms with the version it shows, and looks at the version of each tile. After a `409` or an answer of another version it reads `/api/datasets` again, until it gets an answer, and gets everything anew: tiles, areas, view, histogram and the pixel under the pointer. So numbers side by side are always from the same data. Its export link has no version, and the server's limit instead of the count: it gives the rows there are when it is clicked |
 
 **Zone rule** (`/zonal`, step 48; `gpstiles zones` and the browser reader answer with the same code)
@@ -578,6 +637,21 @@ flowchart TD
 | Limits | 4,096 zones, 16 MiB for a `.gpzone`, 262,144 numbers in one answer (422), and 134 million numbers in a table: `gpstiles zones` says so before it begins |
 | No table (404) | The message says which file is missing and that `gpstiles zones` makes it. The same if it was made from other data or other zones |
 
+**Value rule** (`where=`, `of=`, `/values`, step 50; the same code answers `count --where`, HTTP, the library and the browser reader)
+
+| Rule | Value |
+|---|---|
+| Conditions | `where=COLUMN:VALUE,VALUE,…;COLUMN:…`, up to 1,000 bytes. A point fits if each column that is named has one of its values. A value is a name, a number, a range `5..12` with both ends in it, `5..` or `..12` with one, `any` for any value, or nothing (`type:` or `type:,Tanker`) for "none" |
+| Names | as they are in the data. In a name `%2C`, `%3B` and `%25` stand for `,`, `;` and `%`, and `%61ny` for a name "any". In an address all of this is escaped once more, like any text there: a `+` is a space in it, and a plus is `%2B` |
+| Refused (400) | A column that the points don't have, a column twice, a name that no point has, a range from above to below. A number that no point has, or one outside of the column's range, is no mistake: nothing fits |
+| Numbers | `points`; and with `of=`, a column of numbers: `with_value`, `sum`, `avg`, `least`, `most` of the points that have one. All of them are exact. Only the average is rounded, to six digits more than the column has, halves away from zero. Without any value the sum is 0 and the others are `null` |
+| `by=` | One group for each name that points have, in the order of the names' bytes, and at the end one with the name `null` for the points without |
+| `every=` | One group for each span of so many seconds, also for those without points. The first one begins at `t0`, or without a window at a multiple of `every` since 1970: days begin at midnight (UTC). At most 65,536 of them, of 2³⁶ seconds at most (400). As everywhere, a point's time is the one that the file knows (time rule, below) |
+| Place | All points, if neither `bbox` nor `poly` is there |
+| Too much work (422) | More than about four seconds of a processor. The estimate comes first where the program can make one, so such an answer is quick. A `--by-time` file (§5.7) needs far less work for a short window |
+| Order of checks | As for a snapshot, and at last the columns and names (400) |
+| Kept by a browser | An answer to a question with `snapshot=V`: for ever |
+
 **Base map** (`serve --basemap`, step 42)
 
 | Option | The page | `/api/datasets` |
@@ -586,7 +660,7 @@ flowchart TD
 | `URL` | tiles of `http(s)://HOST[:PORT]/PATH` with `{z}`, `{x}` and `{y}` once each and no `#`. The page's Content-Security-Policy allows this host only. The credit on the map is `--basemap-credit` (plain text, up to 200 bytes) or the host | `"basemap":{"url":…,"credit":…}` |
 | `none` | a plain dark background, no switches for it, and no request to any other host | `"basemap":null` |
 
-**The page's address and areas** (steps 28 and 42): `#id/z/lat/lon[?t0=S&t1=S[&t0b=S&t1b=S]][&contrast=1][&box=w,s,e,n | &poly=lon,lat,...][&palette=NAME][&top=PERCENT][&least=POINTS][&zones=SET[&heat=1][&km2=1][&zone=ID]]` brings back what was on screen; with `box=` in it, `poly=` is ignored. `palette`, `top` and `least` are the colors (step 46); one that makes no sense is as if it weren't there. `zones` is the set of zones that is shown, over the heat map with `heat=1`, by points per square kilometer with `km2=1`, and `zone` the chosen one (step 48). A shape is drawn in the copy of the world whose middle is nearest to that of the map. A polygon drawn by hand gets six decimals, its corners moved into −180..180 all together and its latitudes kept within ±85.0511. The page doesn't send one that crosses the 180° line: it asks for one on each side. It exports at most 65,536 rows of a polygon and 1,000,000 of a box, as the server allows. Its area is the one on the sphere inside straight map lines, R² ∮ sin(lat) dlon.
+**The page's address and areas** (steps 28 and 42): `#id/z/lat/lon[?t0=S&t1=S[&t0b=S&t1b=S]][&contrast=1][&box=w,s,e,n | &poly=lon,lat,...][&palette=NAME][&top=PERCENT][&least=POINTS][&where=TEXT][&of=COLUMN[&sum=1]][&zones=SET[&heat=1][&km2=1][&zone=ID]]` brings back what was on screen; with `box=` in it, `poly=` is ignored. `palette`, `top` and `least` are the colors (step 46); one that makes no sense is as if it weren't there. `zones` is the set of zones that is shown, over the heat map with `heat=1`, by points per square kilometer with `km2=1`, and `zone` the chosen one (step 48). `where` and `of` choose the points and the column that the map is about, and `sum=1` its sums instead of its averages (step 50, §9.8). A shape is drawn in the copy of the world whose middle is nearest to that of the map. A polygon drawn by hand gets six decimals, its corners moved into −180..180 all together and its latitudes kept within ±85.0511. The page doesn't send one that crosses the 180° line: it asks for one on each side. It exports at most 65,536 rows of a polygon and 1,000,000 of a box, as the server allows. Its area is the one on the sphere inside straight map lines, R² ∮ sin(lat) dlon.
 
 **Time rule** (step 21: CLI `--t0`/`--t1`, HTTP `?t0=&t1=`, and browser Time Slider)
 
@@ -611,12 +685,12 @@ flowchart TD
 
 ### 9.3 File formats
 
-The frozen, authoritative byte-level specification for `.pts` (untimed & timed `GPSTPTT\0`, plus `import --raw 16|24`), `.gpt` (v1), and `.gpt2` (v2, `FOR-64`, sparse Morton pyramid, and `GPSTWM1\0` Wavelet Matrix) — along with strict rejection rules, golden vectors (`tests/golden/format/`), and the independent stdlib Python reference decoder (`tools/format_ref.py`) — lives in **[`docs/FORMAT.md`](FORMAT.md)**.
+The frozen, authoritative byte-level specification for `.pts` (untimed & timed `GPSTPTT\0`, plus `import --raw`), `.gpt` (v1), and `.gpt2` (v2, `FOR-64`, sparse Morton pyramid, and `GPSTWM1\0` Wavelet Matrix) — along with strict rejection rules, golden vectors (`tests/golden/format/`), and the independent stdlib Python reference decoder (`tools/format_ref.py`) — lives in **[`docs/FORMAT.md`](FORMAT.md)**.
 
 Summary of formats:
-- **`.pts`** (output of `import`): untimed raw little-endian `uint64` Morton codes (`8 × N`), or timed 36-byte `"GPSTPTT\0"` header + `16 × N` `(uint64 code, int64 ts)` records (`36 + 16 × N ≡ 4 mod 8`).
+- **`.pts`** (output of `import`): untimed raw little-endian `uint64` Morton codes (`8 × N`), or timed 36-byte `"GPSTPTT\0"` header + `16 × N` `(uint64 code, int64 ts)` records (`36 + 16 × N ≡ 4 mod 8`). With values (step 50): a 60-byte header, `24 × N` records with one more number, and the list of columns.
 - **`.gpt`** (v1 legacy flat format, step 3a): 256-byte `"GPSTILE\0"` header + `N` sorted `uint64` Morton codes (memory-mapped, no block checksums).
-- **`.gpt2`** (v2 out-of-RAM compressed format, steps 20–21): 512-byte CRC-checked `"GPSTILE2"` header → `FOR-64` superblocks (per-block CRC-32) → sparse dense-tile pyramid (Morton LEB128) → directory → pyramid index → up to four optional sections, named in the header (so far two: the points in the order of time, §5.7, and their seconds, §5.10) → optional 64-byte-aligned `"GPSTWM1\0"` Wavelet Matrix (per-4 KiB chunk CRC-32 + `prefix1` continuity). Strictly read via `pread()` (zero `mmap`); any CRC mismatch, unknown flag/version, non-zero reserved byte, or non-canonical encoding fails closed.
+- **`.gpt2`** (v2 out-of-RAM compressed format, steps 20–21): 512-byte CRC-checked `"GPSTILE2"` header → `FOR-64` superblocks (per-block CRC-32) → sparse dense-tile pyramid (Morton LEB128) → directory → pyramid index → up to four optional sections, named in the header (so far three: the points in the order of time, §5.7, their seconds, §5.10, and their values, §5.11) → optional 64-byte-aligned `"GPSTWM1\0"` Wavelet Matrix (per-4 KiB chunk CRC-32 + `prefix1` continuity). Strictly read via `pread()` (zero `mmap`); any CRC mismatch, unknown flag/version, non-zero reserved byte, or non-canonical encoding fails closed.
 - **`.gpzone`** (step 48): zones as `python -m gpstiles.zones` writes them: ids, names, and corners on the map's grid.
 - **`.gpzt`** (step 48): the points of each zone at each time step, for one `.gpt2` and one set of zones (§5.9).
 
@@ -633,19 +707,19 @@ Summary of formats:
 
 ### 9.5 The C library (step 43)
 
-`make lib` compiles the same sources into `build/lib/libgpstiles.a` and a shared library. Its interface is one header of 18 functions (one of them from step 44), [`include/gpstiles.h`](../include/gpstiles.h), which is also its manual: open, count, histogram, quantiles, tile counts, and scans that several threads read together.
+`make lib` compiles the same sources into `build/lib/libgpstiles.a` and a shared library. Its interface is one header of 22 functions (one of them from step 44, four from step 50), [`include/gpstiles.h`](../include/gpstiles.h), which is also its manual: open, count, histogram, quantiles, tile counts, sums and averages of the points' values, and scans that several threads read together.
 
 | Promise | How it is kept |
 |---|---|
-| **A guest** in somebody else's program: no threads of its own, no signal or exit handlers, no output | `GPSTILES_LIB` makes `parallel_run()` work on the calling thread. A test reads which system functions the library imports |
+| **A guest** in somebody else's program: no threads of its own, no signal or exit handlers, no output | `GPSTILES_LIB` makes `parallel_run()` and `parallel_answer()` work on the calling thread. A test reads which system functions the library imports |
 | **Leaves nothing behind**, so `dlclose()` is safe | A call borrows its context (`threadctx`) from the dataset and gives it back; a scan handle has its own. The one pthread key goes with the last dataset. Batches and schemas of an Arrow stream are released by the library's code, so they come first |
-| **The same answers** as the server | It calls the same functions with the same limits. `effort` multiplies the limits for a polygon, and no limit of the server's exports applies to scans |
+| **The same answers** as the server | It calls the same functions with the same limits. `effort` multiplies the limits for a polygon and for a question about values, and no limit of the server's exports applies to scans |
 | **Any edges, any quantiles, exactly** | `wm_order_many()` goes down the time index once for many questions: how many rows are earlier than bucket b (a histogram), or which bucket has the r-th earliest row (a quantile). If the points' seconds are known (§5.10), an edge within a step is one more question of the same walk: at its end the seconds of that step's rows are read once, for all edges in it. It keeps at most 65,536 runs of rows in memory. A histogram of a place with more takes them a part at a time and adds up. Quantiles can't be added up, so then it asks a few of them at a time, or, if the runs are short, looks at the time of every row, which is faster |
 | **Rows for many threads**, each exactly once, with the point's number in the dataset | A plan lists chunks of up to 4,096 rows of one superblock, already without those that have no row in the time window. Handles take pieces from one counter: neighboring chunks of one file, up to 4,096 of them, for which at most 262,144 rows are read. The times of a piece are read together, level by level down the index: chunk by chunk takes about ten times as long |
 | **Damage is never answered from** | An error in one handle ends the scan for all of them with the same message |
 | **New data are easy to notice** | `gpstiles_open()` with `known`, a dataset that is open: if the path still leads to its file, it gives that one back in microseconds and reads nothing. Otherwise it opens the new file. A dataset itself never changes |
 | **A file that changes while it is checked** isn't called sound | Sizes and dates are compared before and after. Linux dates changes by a clock that ticks every 1 to 10 ms, so `gpstiles_verify()` and `gpstiles verify` wait for the next tick before they read (`tilefile_stat_settle()`) |
-| **Memory has a limit** | A polygon has the server's limits, times `effort`. The edges of a box can cut the points into at most 4,194,304 runs. Only a scan's plan grows with the answer: 16 bytes for each chunk of up to 4,096 rows, so 4 MB for a billion |
+| **Memory has a limit** | A polygon and a question about values have the server's limits, times `effort`. For histograms, quantiles and scans the edges of a box can cut the points into at most 4,194,304 runs. Only a scan's plan grows with the answer: 16 bytes for each chunk of up to 4,096 rows, so 4 MB for a billion |
 
 Symbols other than `gpstiles_*` are hidden, in the static library too: it holds one object that has been linked already.
 
@@ -655,9 +729,9 @@ Three ways into the library for people who don't write C. None of them starts a 
 
 | Way in | How | What to know |
 |---|---|---|
-| **Arrow stream** (`src/arrow.c`) | `gpstiles_scan_to_arrow()` turns a scan into an `ArrowArrayStream`, the C interface that Polars, PyArrow, DuckDB and many others read. Columns: `lon`, `lat`, `time`, `x`, `y`, `row`, `geometry` (GeoArrow points) | The file is compressed, so rows are decoded into new arrays, which then belong to the reader: no copy after that. They stay valid when the scan, the dataset and the file are gone, as long as the library stays loaded. `time` carries the file's time step as metadata, because times are rounded down to it |
-| **Python** (`python/src/gpstiles/_lib.py`) | `ctypes`, so one wheel serves every Python version. `gt.open(path)` answers `count`, `histogram`, `quantiles`, `tile` and `rows` in this process; `rows` is an Arrow stream, or arrays filled by several threads | The program is in the wheel too: `serve()` and `show()` still start it. After `fork()` a child opens the file anew |
-| **DuckDB** (`duckdb/gpstiles_extension.c`) | DuckDB's stable C interface: one file for DuckDB 1.2 to 2.x. `gpstiles_scan`, `gpstiles_count`, `gpstiles_quantile`, `gpstiles_histogram`, `gpstiles_tile`, `gpstiles_info`, and `FROM 'ships.gpt2'` | Place and time are parameters (`bbox :=`, `t0 :=`), because the interface gives an extension no `WHERE` conditions. A question about the same file finds it open again: up to 32 idle files stay open (a `.gpsm` counts with its segments), with one cache of 256 MiB. Each call looks whether the path still leads to that file (`known`), and answers from one version of it, also in a statement that was prepared long ago. Not signed by DuckDB, so it needs `-unsigned` |
+| **Arrow stream** (`src/arrow.c`) | `gpstiles_scan_to_arrow()` turns a scan into an `ArrowArrayStream`, the C interface that Polars, PyArrow, DuckDB and many others read. Columns: `lon`, `lat`, `time`, `x`, `y`, `row`, `geometry` (GeoArrow points), and the points' values: numbers as `int64`, or with decimals as the nearest `float64`, names as a dictionary | The file is compressed, so rows are decoded into new arrays, which then belong to the reader: no copy after that. They stay valid when the scan, the dataset and the file are gone, as long as the library stays loaded. `time` carries the file's time step as metadata, because times are rounded down to it |
+| **Python** (`python/src/gpstiles/_lib.py`) | `ctypes`, so one wheel serves every Python version. `gt.open(path)` answers `count`, `measure` (sums and averages of values), `histogram`, `quantiles`, `tile` and `rows` in this process; `rows` is an Arrow stream, or arrays filled by several threads | The program is in the wheel too: `serve()` and `show()` still start it. After `fork()` a child opens the file anew |
+| **DuckDB** (`duckdb/gpstiles_extension.c`) | DuckDB's stable C interface: one file for DuckDB 1.2 to 2.x. `gpstiles_scan`, `gpstiles_measure`, `gpstiles_count`, `gpstiles_quantile`, `gpstiles_histogram`, `gpstiles_tile`, `gpstiles_info`, and `FROM 'ships.gpt2'` | Place, time and conditions on values are parameters (`bbox :=`, `t0 :=`, `filter :=`), because the interface gives an extension no `WHERE` conditions. A question about the same file finds it open again: up to 32 idle files stay open (a `.gpsm` counts with its segments), with one cache of 256 MiB. Each call looks whether the path still leads to that file (`known`), and answers from one version of it, also in a statement that was prepared long ago. If a new version of the file has other columns or names, a statement prepared for the old one is refused by DuckDB 1 and bound anew by DuckDB 2. Values are `DECIMAL`, `BIGINT` and `ENUM`, so no sum is rounded. Not signed by DuckDB, so it needs `-unsigned` |
 
 A scan decodes only what is asked for: without `lon`, `lat`, `x`, `y` and `geometry` it reads no positions, and without `time` it reads times only to find the points of a time window. So `count(*)` over a whole file reads neither.
 
@@ -689,7 +763,7 @@ sequenceDiagram
 
 | Part | Job |
 |---|---|
-| The sidecar, `ais.gpsm.gpri` ([FORMAT.md](FORMAT.md) section 7) | The indexes of all files of a dataset, cut into pages with a CRC-32 each: of about 4 KiB, larger ones for large data. Its first 128 KiB open the dataset |
+| The sidecar, `ais.gpsm.gpri` ([FORMAT.md](FORMAT.md) section 7) | The indexes of all files of a dataset, cut into pages with a CRC-32 each: of about 4 KiB, larger ones for large data. Its first 128 KiB open the dataset; if the points have values, the list of their columns is read from the data, too |
 | `src/remote.h`, `wasm/remote.c` | What the C code does where a piece isn't here |
 | `wasm/worker.js` | Asks the C code again until an answer is whole |
 | `wasm/remote.js` | Fetches: asks for all pieces at once, up to 100 at the same time. Joins neighbors, and more distant ones if there would be over 48 requests. Tries again, and keeps pieces in the browser |
@@ -699,7 +773,7 @@ sequenceDiagram
 
 **How a run gets on without the data.** The C code never waits. Where a piece is missing, it notes that and goes on with content that could stand there. So one run finds most of what a question needs, not just the first piece: in the time index it follows both ends of an interval down all levels. Within a run a file looks like one consistent file, whose pieces are real or made up, but always the same. If anything was missing, the run's result is thrown away. The answer comes from a run that had only real pieces, and each of them has passed its CRC-32. Nothing waits in a thread or shares memory, so the web server needs no special headers.
 
-**Only what the answer needs.** An export looks up a row's time only as far as it takes to see whether the window has it, and all of it only with `include_time=1`. It starts with as many points as rows are wanted. A window up to the end of the data, "the last seven days", needs only its start looked for. The server does the same. Pieces of the time index that were checked stay unpacked in a cache of 64 MiB, never made-up ones.
+**Only what the answer needs.** An export looks up a row's time only as far as it takes to see whether the window has it, and all of it only with `include_time=1`. It starts with as many points as rows are wanted, but at most 256, and then takes twice as many each time. A window up to the end of the data, "the last seven days", needs only its start looked for. The server does the same. Pieces of the data that were checked stay unpacked in a cache of 64 MiB, never made-up ones.
 
 | If | Then |
 |---|---|
@@ -710,7 +784,7 @@ sequenceDiagram
 | It breaks off in the middle | What came is kept, and the rest asked for. If it goes silent there 3 times, 502 |
 | It can't send parts of files | A dataset with up to 64 MB in all its files is fetched whole, each file once for all questions, and a larger one refused |
 | One of several datasets is slow | After 3 seconds the page shows those that are open, and the others when they come |
-| There is no sidecar, it doesn't fit the data, or a part of it stays wrong | The files are opened from their own indexes: first all headers, then all indexes, then a look into each time index. That takes 0.3 seconds for T-Drive's 10 million points, 5 seconds for 1.2 billion ships |
+| There is no sidecar, it doesn't fit the data, or a part of it stays wrong | The files are opened from their own indexes: first all headers, then all indexes, with the lists of columns if there are values, then a look into each time index. That takes 0.3 seconds for T-Drive's 10 million points, 5 seconds for 1.2 billion ships |
 | So the names of the zones are missing, which only the sidecar has | They stand at its start. If that is right, they stay. Otherwise each question about zones looks for the sidecar again, at most once a second |
 | One question needs more than 64 MB | 422: ask about a smaller place or a shorter time |
 | Many questions at once need more than 256 MB of memory | The oldest goes on, the others wait until it is done |
@@ -751,7 +825,7 @@ flowchart LR
 |---|---|
 | `www/unpack.js`, two workers | Checks a file by all rules of [FORMAT.md](FORMAT.md) section 5 (both CRC-32s, every number, their sum and maximum), and that it is the tile and the time that were asked for. Then it puts the numbers in rows |
 | `numbersOf()` in `www/app.js` | Fetches a tile, once even if two ask for it, and keeps the last 32 MiB of them: a time that was on the screen a moment ago comes back without a request. Only answers that name the version which the page shows are kept |
-| `draw()`, `paintTile()` | Give each pixel its color: on the graphics card (WebGL2), or in a loop where there is none |
+| `draw()`, `paintTile()`, `paintValues()` | Give each pixel its color: on the graphics card (WebGL2), or in a loop where there is none. Averages and sums always in a loop |
 | `runScrubFrame()` | The timeline: gets all tiles of the next time, then paints them at once |
 
 | What needs no request any more | How |
@@ -782,6 +856,7 @@ flowchart LR
 | A tile can't be had: damaged, another one than asked for, an error, no answer within a minute | Its place is striped, with a message. It never looks like an empty place, and the server counts the view. Any move of the map asks for it again |
 | A worker ends, or takes a file and doesn't answer within that minute | Its tiles are marked as missing, and the next tile starts a new worker |
 | A pixel has 2³² − 1 points or more | The loop paints its tile |
+| The map shows an average or a sum | The loop paints it. The server has no pictures of these |
 
 **Zones** (step 48). If there are tables of zones beside the data, the card has a list of their sets. For the timeline a set is one more tile, with a number for each zone instead of each pixel: it changes in the same frame as the others and follows the same rules about time and version.
 
@@ -793,7 +868,19 @@ flowchart LR
 | The list | The 20 zones with the most points take the place of "Where to look", in a comparison those that changed most. As CSV: all of them, in a comparison for window B |
 | A zone that is clicked | is an area like a drawn box: its count, and its place in the address. The table answers, so its shape is never sent |
 
-Leaflet stays: each tile is a small canvas of its own, so moving, zooming and fading work as before. The numbers of a tile take 64 to 512 KiB in memory, because they are stored in the smallest type that fits: 64 up to 255 points in a pixel, 128 up to 65,535, 256 up to 2³² − 1, 512 above. The page needs Chrome 103, Firefox 113, Safari 16.4, or newer; an older browser is told so.
+**Values** (step 50). If the points have values, the card begins with a part "Values": what a pixel says (how many points, or a column's average, or its sum if the column's range doesn't begin below 0, as it does when `import` is told no range), and which points count.
+
+| Values | On the page |
+|---|---|
+| Numbers | A tile brings each pixel's points and their sum, and the page divides whole numbers, halves away from zero like the server. So every digit under the mouse and in view is right. (Where more than 2⁵¹ units are added up one may be lost, and a "≈" is in front.) Under an average or a sum only the points that have this number count, and the labels say so |
+| Colors | They go by the tiles on the screen, and the legend says from which value to which. Averages: from the one that a 20th of the pixels are below to the one that a 20th are above, in even steps. Sums: on a log scale from the one that a 10th are below to the largest one, over four powers of ten at most. Numbers of points: on a log scale from 1 to the largest one |
+| When the map moves | With a condition, an average or a sum the scale is measured again once the map stands still, not while it moves or plays. So one color means one value on the whole screen, but not in two different views |
+| Names | A category's names are there to be ticked, with their numbers of points in view: the 100 most frequent ones, and those that are ticked already |
+| Timeline | The points that fit, as bars. With an average, a line for it lies over them; with a sum, the bars are the sums. If that is too much work for the server, there is no chart of the view or of the selected area, and it says why. Data on a web server (§9.7) keep the timeline of all points |
+| Areas, comparison, export, link | are about the same choice. An export has the values in columns of their own, if you want |
+| Zones, "Where to look" | know only all points. So as long as zones are shown no values can be chosen, and the other way round, and "Where to look" says why it is empty |
+
+Leaflet stays: each tile is a small canvas of its own, so moving, zooming and fading work as before. The numbers of a tile take 64 to 512 KiB in memory, because they are stored in the smallest type that fits: 64 up to 255 points in a pixel, 128 up to 65,535, 256 up to 2³² − 1, 512 above. Where the map shows an average or a sum, the sums take another 256 KiB, or 512 if one of them doesn't fit into 32 bits. The page needs Chrome 103, Firefox 113, Safari 16.4, or newer; an older browser is told so.
 
 ---
 
@@ -812,7 +899,12 @@ gps-tile-server/
 │   ├── diagrams/            rendered diagrams
 │   └── steps/               TEMPLATE.md + step-N.md review package per step
 ├── .claude/settings.json    Stop hook for Claude agents          (step 0b)
+├── .github/workflows/       CI: Linux and macOS, plain and with the sanitizers; Python packages
 ├── tools/                   stop-gate.sh, review.sh, pre-commit, deploy scripts, site.py (a map as a folder, step 45)
+├── include/                 gpstiles.h: the C library's only header, and its manual (step 43)
+├── python/, duckdb/         the Python package, and the DuckDB extension (steps 34 and 44)
+├── examples/, packaging/    maps with MapLibre and deck.gl; a systemd unit for Linux
+├── bench/                   scripts and results of the races and timings
 ├── src/                     C source (modules in section 6) and help.txt, what `gpstiles help` prints
 ├── www/                     map page (index.html, app.css, app.js, unpack.js) + leaflet/, compiled into the program
 ├── wasm/                    the browser reader (steps 36 and 45); dist/ is made by `make wasm`, NOT in git
@@ -821,9 +913,12 @@ gps-tile-server/
 │   ├── unit/                C unit + random + bad-input tests
 │   ├── selftest/            a suite that fails on purpose (proves the runner)
 │   ├── e2e/                 Python: command line, runner self-test, real HTTP
-│   ├── data/                Python + awk: the real-data checks (8 datasets)
+│   ├── data/                Python + awk: the real-data checks (9 datasets)
 │   ├── oracle/              Python: independent answers
 │   ├── validate/            step-N.sh: each step's validation, re-run forever
+│   ├── golden/              files that are right or wrong by FORMAT.md alone, and their list
+│   ├── fuzz/, fault/        random bytes for every reader; memory, reads and writes that fail
+│   ├── lib/, duckdb/, wasm/ the C library's contract, the DuckDB extension, the browser reader
 │   └── fixtures/            small sample files with known answers
 ├── build/                   compiled program, test output     NOT in git
 ├── dist/                    release packages                  NOT in git
@@ -1115,7 +1210,7 @@ Steps 31–38 (stages 8 and 9) are described in their [step reports](steps/READM
 | 47 Fair race on NYC | A ClickHouse schema its authors would sign; optional copy of the points in the order of time (§5.7) if it wins; reading ahead (§5.8) | Same answers from every engine · published losses included |
 | 48 Zones | Compiled multipolygons with holes, tables of their points at every time step (§5.9), a cacheable `/zonal`, zones on the map | PostGIS and DuckDB agree on every number |
 | 49 Seconds | The remainder below the time step (§5.10), so a window can begin and end at any second | Same as filtering the raw rows |
-| 50 Columns | Row-aligned categories and measures (sum, average, min, max) | DuckDB agrees |
+| 50 Columns | Row-aligned categories and measures (sum, average, min, max), and conditions on them (§5.11) | DuckDB agrees on the raw files |
 | 51 Entities and tracks | Exact distinct counts and per-vehicle tracks | DuckDB agrees |
 | **Last** | | |
 | 39 Bare metal | One run on NVMe and EBS, once all of the above is done | Raw results committed |
@@ -1134,6 +1229,7 @@ Each step adds its row here when it is built:
 | 47 | `build --by-time` and `merge --by-time` (§5.7), named sections in a `.gpt2` ([FORMAT.md](FORMAT.md) section 4.8), `bench/step47.py`, `tests/bench/two_orders.c`, reading ahead (`src/ahead.c`, §5.8), `tests/unit/test_{timeorder,ahead}.c`, `tests/e2e/test_by_time.py`, `tests/validate/step-47.sh` | `tests/validate/step-47.sh`, with `STEP47_LARGE=1` for NYC and AIS · `make check`, `sanitize`, `tsan` · `bash tools/fuzz.sh soak 24.0` · the race, by the commands in [bench/README.md](../bench/README.md) | Both orders give the answers counted from the raw points · the program's choice between them loses at most a few hundredths of a millisecond a question against the faster one · a box waits for the disk at most 40 times · a file without the second order is byte for byte what it was · results of the race for every table that came into its last round, lost or won |
 | 48 | `python -m gpstiles.zones`, `gpstiles zones` and `verify X.gpzt` (`src/{zones,ztable}.c`), [FORMAT.md](FORMAT.md) sections 8 and 9, `/zonal`, zones on the page and in the browser reader, `tools/pack.c` and `src/unpack.c`, `tests/unit/test_zones.c`, `tests/fuzz/fuzz_zones.c`, `tests/e2e/test_zones.py`, `tests/e2e/test_zones_page.py`, `bench/step48.py`, `tests/validate/step-48.sh` | `tests/validate/step-48.sh` · `make check`, `sanitize`, `tsan` · `make wasm` and its test · `bash tools/fuzz.sh soak 24.0` | PostGIS finds the same number of T-Drive's points in each of 200 districts at each time step, borders and holes included · DuckDB the same for New York's 260 taxi zones and all 668 million points · 64 bins of all these zones within 15 ms · the browser reader gives the server's answers from a web server that errs, or a clear error · each zone on the page has the color of its points |
 | 49 | `build --seconds` (§5.10): `src/seconds.{h,c}`, the section `SECS` ([FORMAT.md](FORMAT.md) section 4.9), windows to the second in counts, tiles, exports, the library, Python, DuckDB, manifests and the browser reader, `tests/unit/test_seconds.c`, `tests/e2e/test_seconds.py`, `tests/validate/step-49.sh` | `tests/validate/step-49.sh`, with `STEP49_LARGE=1` for NYC and AIS · `make check`, `sanitize`, `tsan` · `make wasm` and its test · `bash tools/fuzz.sh soak 24.0` | A window from any second to any second gives the points that are in it by the raw data, in the command, HTTP, the library, Python, DuckDB and the browser reader · DuckDB, on New York's raw points, finds the same numbers · a window of whole steps is as fast as without the seconds · a file without them is byte for byte what it was |
+| 50 | `import --value` and `--category`, `count --where --of --by --every`, `/values`, `where=` and `of=` (§5.11, §9.2): `src/{columns,names,pts,lanes,values,measure,listing,csv}.c`, the section `VALS` ([FORMAT.md](FORMAT.md) section 4.10) and sums in `.counts` (5.3), values in the library, Python, DuckDB, manifests, merges, the browser reader and on the page, `src/{route,answer,cli}.c` taken out of the server and the commands, `tests/unit/test_values.c`, `tests/e2e/test_values.py`, `tests/e2e/test_values_page.py`, `tests/validate/{step-50.sh,values_duckdb.py}` | `tests/validate/step-50.sh`, with `STEP50_LARGE=1` for all ships · `make check`, `sanitize`, `tsan` · `make wasm` and its test · `bash tools/fuzz.sh soak 24.0` | DuckDB reads the raw files itself and gives the same sums, averages, numbers for each name and span of time, tiles and lists of points, for thousands of random questions about earthquakes and ships · half of the averages in a view take less than 20 ms (for one day out of five months only with `--by-time`) · each pixel on the page has the color of its value · the browser reader gives the server's answers · a file without values is byte for byte what it was |
 
 ---
 
@@ -1158,8 +1254,10 @@ Each step adds its row here when it is built:
 | USGS earthquakes, 1900-01-01 to 2026-10-01 (`eventtype=earthquake`) | 58 files (1900–1969, then a year each), 4,771,181 rows, each file = USGS's count of its period | `tools/fetch-usgs.py`, 2026-11-01 (`MANIFEST.txt`) |
 | USGS rows at (0,0), out of range, malformed | 9, 565 (all nearer the North Pole than 85.05112877980659°, none south), 0 | `awk` |
 | USGS valid points | 4,770,607 | rows − zero − out of range |
+| USGS earthquakes' values (step 50) | magnitude (2 decimals, −2 to 10): 164,478 points without, 858 outside, 15,518 rounded · depth (1 decimal, −10 to 800 km): 1,265 without, 2,695,571 rounded · 32 networks · scale of the magnitude: 175,545 without, 38 names, of which some differ in case only | DuckDB on the 58 CSV files (`tests/validate/values_duckdb.py`), 2026-12-25 |
 | Porto archive | `taxi+service+trajectory+prediction+challenge+ecml+pkdd+2015.zip` (UCI): 534,065,916 bytes, SHA-256 `a33e2a5e145607ae2bad0db5d21b7548c88b7e0f9db1ce15839f24c4c61f8c76`; inside, `train.csv.zip` → `train.csv`, 1,942,848,724 bytes | archive.ics.uci.edu, 2026-11-01 |
 | NOAA AIS January–May 2023 | 151 zips (`AIS_2023_01_01.zip` … `AIS_2023_05_31.zip`, 47.6 GB) from MarineCadastre, 2026-11-01 · `rows=1216355904 imported=1216355854 skipped_zero=0 skipped_out_of_range=39 skipped_malformed=11` | each day's `gpstiles import` added up = `awk` over every day (`row_counts.awk`, LON=4 LAT=3 SKIP=1) |
+| The ships of 2023-01-01, with values (step 50) | 8,156,509 points · speed (`SOG`, 0 to 102.2 knots): 20,115 outside, that is 102.3, "not available" · length (1 to 500 m): 466,779 without, 242,731 outside, all of them 0 · `VesselType`: 1,053 without, 65 numbers · `Status`: 2,045,432 without, 15 numbers | DuckDB on the day's CSV file (`tests/validate/values_duckdb.py`), 2026-12-25 |
 | OpenStreetMap GPS traces 2013 | `gpx-planet-2013-04-09.tar.xz` from planet.openstreetmap.org/gps/: 22,261,751,900 bytes, MD5 `ef0ac17afbaccd3a8f0bce6776a6e675` (= its `.md5`); 848,059 `.gpx` files and `metadata.xml` | Downloaded 2026-11-01, `md5` |
 | OSM track points | 2,676,451,044 in the dump · `metadata.xml` lists 2,674,972,244: its count matches the file for 847,960 files; 99 early uploads (ids 105,565–123,773) hold 1,478,800 more, their points repeated (Python's XML parser on the 15 biggest: the same count as the file, only 25–50% of (lat, lon, time) distinct) | `tests/data/osm_count.py` (Python's `tarfile` and a regular expression, file by file) · `xml.etree` |
 | OSM import | `rows=2676451044 imported=2675901374 skipped_zero=546151 skipped_out_of_range=3519 skipped_malformed=0` | rows = `osm_count.py`; the other numbers from gpstiles only (checked on sample files) |
@@ -1182,9 +1280,10 @@ Each step adds its row here when it is built:
 |---|---|
 | Time filter / time animation | Optional in `.gpt2` via Wavelet-Matrix time index (step 21: `--time-col`, `--time-step`, `--t0`/`--t1`, `?t0=&t1=`, browser Time Slider); not in v1 `.gpt` |
 | Compare two datasets | Not built |
-| Filter by other columns (fare, vehicle) | Later; needs a new index design |
+| Filter by other columns (fare, type of ship) | Since step 50 (§5.11): up to 8 columns, chosen when the data are imported |
+| One vehicle's track, how many different vehicles | Step 51 |
 | Linux-only speedups (io_uring, O_DIRECT) | Not built (see Linux) |
-| Linux | The program, `make check`, `make sanitize`, and `make tsan` pass in GitHub Actions across Linux x86-64 (gcc and clang), Linux arm64 (clang), and macOS arm64 (clang) on every push (`.github/workflows/linux.yml`; it found two macOS-only habits, now fixed: a `--mem` larger than the machine's memory, and `fetch-ais.sh`'s `date -j` and `stat -f`). The service (launchd), the release package and the data checks (bsdtar's `tar -xOf F '*.csv.gz'`, `ls -lnT`) are still macOS only |
+| Linux | The program, `make check`, `make sanitize`, and `make tsan` pass in GitHub Actions across Linux x86-64 (gcc and clang), Linux arm64 (clang), and macOS arm64 (clang) on every push (`.github/workflows/linux.yml`; it found two macOS-only habits, now fixed: a `--mem` larger than the machine's memory, and `fetch-ais.sh`'s `date -j` and `stat -f`). `make deploy` (launchd) and the data checks (bsdtar's `tar -xOf F '*.csv.gz'`, `ls -lnT`) are still macOS only. Release packages exist for Linux, too, with a systemd unit in `packaging/` |
 | Public hosting | As a folder on any web server (§9.7, step 45). The program itself stays a local tool |
 | Logins, HTTPS | Not planned: a proxy or the web server has them |
 
@@ -1203,5 +1302,8 @@ Each step adds its row here when it is built:
 | `.pts` | Unsorted points written by `import` |
 | `.gpt` | Sorted tile file written by `build`, read by `serve` |
 | bbox | Box as `west,south,east,north` in degrees |
+| Value | What a point says beside its place and time: a number, or a name out of a category |
+| Column | One kind of value that all points of a dataset can have, like `speed` |
+| Category | A column of names, like `type` |
 | p50 / p99 | Typical / worst-1% response time |
 | Sanitizers | Compiler checks that catch memory bugs and undefined behavior while tests run |

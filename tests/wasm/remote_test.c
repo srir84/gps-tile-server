@@ -123,6 +123,7 @@ static void open_data(struct data *d, struct local *l, const char *path, int pla
             die("zones that are here don't open: %s", why);
     }
     describe(d, d->here);
+    find_names(d);
     /* Some places from everywhere, more from dense ones. */
     char spots[64][200];
     int spot_count = 0;
@@ -130,10 +131,14 @@ static void open_data(struct data *d, struct local *l, const char *path, int pla
         const double w = (d->box[2] - d->box[0]) / 2, h = (d->box[3] - d->box[1]) / 2;
         const double x0 = d->box[0] + (i > 0 ? w * ((i - 1) % 2) : 0), y0 = d->box[1] + (i > 0 ? h * ((i - 1) / 2) : 0);
         snprintf(spots[spot_count], sizeof spots[0], "%.9f,%.9f,%.9f,%.9f", x0, y0, i == 0 ? d->box[2] : x0 + w, i == 0 ? d->box[3] : y0 + h);
-        if (gpsw_hotspots(d->here, spots[spot_count++], 0, 0, 0, 0, 0, 0, 8u) != 0)
+        char target[300];
+        snprintf(target, sizeof target, "/api/datasets/x/hotspots?bbox=%s&k=8", spots[spot_count++]);
+        if (!ask_here(d, target))
             continue;
-        for (const char *p = (const char *)gpsw_out_ptr(); spot_count < 60 && (p = strstr(p, "\"bbox\":[")) != NULL; p++)
+        char *const text = answer_text();
+        for (const char *p = text; spot_count < 60 && (p = strstr(p, "\"bbox\":[")) != NULL; p++)
             snprintf(spots[spot_count++], sizeof spots[0], "%.*s", (int)strcspn(p + 8, "]"), p + 8);
+        free(text);
     }
     for (int i = 0; i < spot_count; i++)
         add_places(d, spots[i], (i + 1) * PLACES / spot_count, 1000u);
@@ -179,18 +184,39 @@ static void must_describe_itself_alike(struct data *d)
     begin();
     if (gpsw_info_json(d->here) != 0)
         die("%s", gpsw_last_error());
-    char *info = strdup((const char *)gpsw_out_ptr());
-    if (gpsw_info_json(d->there) != 0 || gpsw_remote_missing() != 0u || strcmp(info, (const char *)gpsw_out_ptr()) != 0)
-        die("the dataset describes itself differently:\n%s\n%s", info, (const char *)gpsw_out_ptr());
-    free(info);
-    if (gpsw_zone_sets(d->here) != 0)
+    char *const info = answer_text();
+    if (gpsw_info_json(d->there) != 0 || gpsw_remote_missing() != 0u)
         die("%s", gpsw_last_error());
-    char *sets = strdup((const char *)gpsw_out_ptr());
-    if (gpsw_zone_sets(d->there) != 0 || gpsw_remote_missing() != 0u || strcmp(sets, (const char *)gpsw_out_ptr()) != 0) {
-        const char *other = strdup((const char *)gpsw_out_ptr()); /* refusal() writes another answer there */
-        die("the dataset has other zones:\n%s\n%s\nthe reader says of them: %s", sets, other, refusal(d));
-    }
+    char *const other = answer_text();
+    if (strcmp(info, other) != 0)
+        die("the dataset describes itself differently:\n%s\n%s", info, other);
+    free(info);
+    free(other);
+    if (!ask_here(d, "/api/datasets/x/zonal"))
+        die("%s", gpsw_last_error());
+    char *const sets = answer_text();
+    const int status = gpsw_ask(d->there, "GET", "/api/datasets/x/zonal", "", "https", "maps.example");
+    char *const others = answer_text(); /* refusal() writes another answer there */
+    if (status != 200 || gpsw_remote_missing() != 0u || strcmp(sets, others) != 0)
+        die("the dataset has other zones:\n%s\n%s\nthe reader says of them: %s", sets, others, refusal(d));
     free(sets);
+    free(others);
+}
+
+/* The client has the last answer already: then it has to be told so, and only so. */
+static void must_know_it_again(const char *name, struct data *d, struct question q, const struct answer *had)
+{
+    const char *const tag = strstr(had->head, "ETag: ");
+    struct answer here, there = {.bytes = NULL};
+    uint64_t rounds;
+    snprintf(q.tags, sizeof q.tags, "%.*s", tag != NULL ? (int)strcspn(tag + 6, "\r") : 1, tag != NULL ? tag + 6 : "*"); /* an export has none */
+    take_answer(&here, &q, ask(d, d->here, &q));
+    if (here.status != 304)
+        die("%s: %s: %d for a client that has %s", name, q.target, here.status, q.tags);
+    if (ask_there(d, &q, &there, &rounds) == ANSWERED)
+        must_be_the_same(name, &q, &here, &there);
+    free(here.bytes);
+    free(there.bytes);
 }
 
 int main(int argc, char **argv)
@@ -231,44 +257,45 @@ int main(int argc, char **argv)
         must_need_all_of_it(&data[i]);
     }
 
-    uint64_t questions = 0u, most_waves = 0u, refused = 0u, empty = 0u, zonal = 0u, zonal_waves = 0u, outcomes[3] = {0u, 0u, 0u};
+    uint64_t questions = 0u, most_waves = 0u, refused = 0u, empty = 0u, zonal = 0u, zonal_waves = 0u, values = 0u, values_waves = 0u, outcomes[3] = {0u, 0u, 0u};
     for (; questions < n; questions++) {
         const int turn = count > 1 ? (int)below((uint64_t)count) : 0;
         struct data *const d = &data[turn];
         struct question q = last[turn];
         struct answer want, got = {.bytes = NULL};
-        next_question(d, &q);
+        do
+            next_question(d, &q);
+        while (questions % 10u == 1u && d->sets > 0 && q.kind != ZONAL); /* there are always some about zones */
         last[turn] = q;
-        take_answer(&want, ask(d, d->here, &q));
+        take_answer(&want, &q, ask(d, d->here, &q));
         enum outcome how;
         do { /* one that was given up is asked again, after one about the file that is here, opened anew */
             uint64_t rounds;
             how = ask_there(d, &q, &got, &rounds);
             outcomes[how]++;
             most_waves = rounds > most_waves ? rounds : most_waves;
-            zonal_waves = q.kind == 20 && rounds > zonal_waves ? rounds : zonal_waves;
+            zonal_waves = q.kind == ZONAL && rounds > zonal_waves ? rounds : zonal_waves;
+            values_waves = (q.kind == VALUES || q.where[0] != '\0') && rounds > values_waves ? rounds : values_waves;
             if (how == GIVEN_UP) {
                 struct gpsw_ds *const anew = open_here(&local[turn]);
                 gpsw_close(d->here);
                 d->here = anew;
                 (void)open_zones(d, anew);
-                take_answer(&got, ask(d, d->here, &q));
+                take_answer(&got, &q, ask(d, d->here, &q));
                 if (!same_answer(&want, &got))
-                    die("%s: another answer after a question that was given up", q.says);
+                    die("%s: another answer after a question that was given up", q.target);
                 free(got.bytes);
                 got.bytes = NULL;
             }
         } while (how == GIVEN_UP);
-        if (how == ANSWERED && !same_answer(&want, &got)) {
-            die("%s, question %" PRIu64 " (%s, time %d %" PRId64 "..%" PRId64 ", diff %d %" PRId64 "..%" PRId64
-                "): other answers\nhere:  rc=%d, %" PRIu32 " bytes, %" PRIu64 " %" PRIu64 " %" PRIu64 " %s %.300s\nthere: rc=%d, %" PRIu32
-                " bytes, %" PRIu64 " %" PRIu64 " %" PRIu64 " %s %.300s",
-                argv[at + turn], questions, q.says, q.has_time, q.t0, q.t1, q.has_diff, q.t0b, q.t1b, want.rc, want.len, want.u[0], want.u[1], want.u[2],
-                want.error, text_of(&want), got.rc, got.len, got.u[0], got.u[1], got.u[2], got.error, text_of(&got));
-        }
-        refused += want.rc != 0;
-        empty += want.rc == 0 && want.u[0] == 0u && q.kind != 13 && q.kind != 14 && q.kind != 20;
-        zonal += want.rc == 0 && q.kind == 20;
+        if (how == ANSWERED)
+            must_be_the_same(argv[at + turn], &q, &want, &got);
+        if (how == ANSWERED && want.status == 200 && below(16u) == 0u)
+            must_know_it_again(argv[at + turn], d, q, &want);
+        refused += want.status != 200;
+        empty += strstr(want.head, "Points: 0\r") != NULL;
+        zonal += want.status == 200 && q.kind == ZONAL;
+        values += want.status == 200 && (q.kind == VALUES || q.where[0] != '\0' || q.of[0] != '\0');
         free(want.bytes);
         free(got.bytes);
         if (steady || below(4u) == 0u) { /* start from nothing again; sometimes the reader keeps what it knows of the index */
@@ -286,6 +313,8 @@ int main(int argc, char **argv)
                outcomes[SPOILED]);
     if (zonal != 0u)
         printf(", %" PRIu64 " answers about zones after %" PRIu64 " at most", zonal, zonal_waves);
+    if (values != 0u)
+        printf(", %" PRIu64 " answers about values after %" PRIu64 " at most", values, values_waves);
     puts("");
     for (int i = 0; i < count; i++) {
         gpsw_close(data[i].here);

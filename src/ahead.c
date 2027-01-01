@@ -6,7 +6,6 @@
 #endif
 #include "ahead.h"
 
-#include <errno.h>
 #include <fcntl.h>
 #include <time.h>
 
@@ -30,7 +29,8 @@ ssize_t ahead_pread(int fd, void *buf, size_t size, off_t off)
     struct timespec a, b;
     clock_gettime(CLOCK_MONOTONIC, &a);
     const ssize_t got = sys_pread(fd, buf, size, off);
-    const int error = errno;
+    if (got < 0) /* errno says why, and stays as it is */
+        return got;
     clock_gettime(CLOCK_MONOTONIC, &b);
     int waited = (int64_t)(b.tv_sec - a.tv_sec) * 1000000000 + b.tv_nsec - a.tv_nsec > MEMORY_NS + (int64_t)(size / 2u);
     if (watcher != NULL)
@@ -38,7 +38,6 @@ ssize_t ahead_pread(int fd, void *buf, size_t size, off_t off)
     struct threadctx *t = waited ? threadctx_peek() : NULL;
     if (t != NULL)
         t->waited = 1;
-    errno = error;
     return got;
 }
 

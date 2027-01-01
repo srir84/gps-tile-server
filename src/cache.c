@@ -121,6 +121,11 @@ size_t blkcache_payload_bytes(const struct blkcache_entry *e)
     return e != NULL ? e->payload_bytes : 0u;
 }
 
+void blkcache_retain(struct blkcache_entry *e)
+{
+    atomic_fetch_add_explicit(&e->refcnt, 1u, memory_order_relaxed);
+}
+
 void blkcache_release(struct blkcache_entry *e)
 {
     if (e == NULL)

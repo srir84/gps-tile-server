@@ -157,6 +157,7 @@ FAILED = (500, 502, 503, 504)
 
 
 # ---- The same answers, from a server that breaks ----
+# (Meanwhile nobody may make a link to one of these files: for gpstiles' server that is a change, and the answer that it is giving may then not be kept for ever.)
 def ask(job):
     name, seed, n, tight = job
     here, web = online.Native(BIN, SITE / DATA[name]), online.Web(SITE)
@@ -194,7 +195,7 @@ def twins(name):
     stars = [test_zones.star(rng, *spot, 40, 2, 9) for spot in spots]
     for n in range(100):
         folder = work / f"twin-{name}/{n}"
-        shutil.copytree((SITE / DATA[name]).parent, folder, copy_function=os.link, ignore=shutil.ignore_patterns("*.gpzt", "*.gpri", *(() if name == "days" else ("plain*", "days*"))))
+        shutil.copytree((SITE / DATA[name]).parent, folder, ignore=shutil.ignore_patterns("*.gpzt", "*.gpri", *(() if name == "days" else ("plain*", "days*"))))
         zones = [test_zones.feature([[[(round(lon + 0.003 * n, 6), lat) for lon, lat in star]]], nr=nr) for nr, star in zip("ab", stars)]
         gpzone, _ = test_zones.zones_file(folder, "two", zones, "--id", "nr")
         run(BIN, "zones", folder / pathlib.Path(DATA[name]).name, gpzone)
@@ -242,7 +243,7 @@ def added(name):
     """While a page is open, its data get zones: a new sidecar for the same data. The old one's pages aren't where they were, and the first question that
     needs one of them finds the new sidecar. (It has read little of the old one so far, and keeps nothing.)"""
     folder, side = work / f"bare-{name}", f"/{DATA[name]}.gpri"
-    shutil.copytree((SITE / DATA[name]).parent, folder, copy_function=os.link, ignore=shutil.ignore_patterns("*.gpzt", "*.gpri", *(() if name == "days" else ("plain*", "days*"))))
+    shutil.copytree((SITE / DATA[name]).parent, folder, ignore=shutil.ignore_patterns("*.gpzt", "*.gpri", *(() if name == "days" else ("plain*", "days*"))))
     site("--index-only", folder / pathlib.Path(DATA[name]).name)
     here, web, sets = online.Native(BIN, SITE / DATA[name]), online.Web(SITE), f"/api/datasets/{name}/zonal"
     web.tell(files={side: str(folder / pathlib.Path(DATA[name]).name) + ".gpri"})
@@ -434,7 +435,7 @@ with concurrent.futures.ThreadPoolExecutor(12) as pool:
     other = work / "other"  # the same zones, other data
     other.mkdir()
     for end in ("", ".gpri", ".areas.gpzt"):
-        os.link(work / f"newer.gpt2{end}", other / f"flights.gpt2{end}")
+        shutil.copy2(work / f"newer.gpt2{end}", other / f"flights.gpt2{end}")
     returned = [pool.submit(visits, "zones", *pairs["flights"].result()[:2]), pool.submit(visits, "data", (SITE / DATA["flights"]).parent, other)]
     changes = [pool.submit(replaced, (name, pairs[name].result()[:2], late, 30 + late)) for name in pairs for late in (False, True)]
     total = sum((a.result() for a in asked), collections.Counter())

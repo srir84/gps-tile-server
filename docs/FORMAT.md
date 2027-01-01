@@ -1,6 +1,6 @@
 # `gpstiles` Binary File Formats (Frozen Specification)
 
-This document is the authoritative byte-level specification for all `gpstiles` binary formats: `.pts`, `.gpt` (v1), `.gpt2` (v2, including `FOR-64`, sparse Morton pyramid, and the `GPSTWM1\0` Wavelet Matrix), `.counts`, `.gpsm`, the sidecar `.gpri`, zones (`.gpzone`) with their tables (`.gpzt`), and the headerless `import --raw 16|24` stream.
+This document is the authoritative byte-level specification for all `gpstiles` binary formats: `.pts`, `.gpt` (v1), `.gpt2` (v2, including `FOR-64`, sparse Morton pyramid, and the `GPSTWM1\0` Wavelet Matrix), `.counts`, `.gpsm`, the sidecar `.gpri`, zones (`.gpzone`) with their tables (`.gpzt`), and the headerless `import --raw` stream.
 
 Independent reference decoder: [`tools/format_ref.py`](../tools/format_ref.py) (stdlib-only Python 3).  
 Golden conformance vectors: [`tests/golden/format/`](../tests/golden/format/).
@@ -34,7 +34,7 @@ Golden conformance vectors: [`tests/golden/format/`](../tests/golden/format/).
 
 ---
 
-## 2. Intermediate `.pts` Format & `import --raw 16|24`
+## 2. Intermediate `.pts` Format & `import --raw SIZE`
 
 ### 2.1 Untimed `.pts`
 - Headerless stream of `N` little-endian `uint64` Morton codes (unsorted).
@@ -54,20 +54,48 @@ Golden conformance vectors: [`tests/golden/format/`](../tests/golden/format/).
 | 28 | 8 | bytes | `reserved` | All `0x00` |
 
 - Each record (`16` bytes): `uint64 code` (offset 0), `int64 ts` (offset 8, MUST lie in `[IMPORT_TIME_MIN, IMPORT_TIME_MAX]`).
-- **Auto-detection (untimed vs timed `.pts`):** Regular files classify by exact file length (`size % 8 == 4` → timed; `size % 8 == 0` → untimed). Stream readers probe 40 bytes and recognize a timed stream iff the full 36-byte header validates AND `(count > 0 || total_length == 36)`, so a valid `8*N` untimed `.pts` (e.g., 40 bytes) whose first 36 bytes happen to form a `0`-count timed header is unambiguously read as untimed.
+- **Auto-detection (untimed vs timed `.pts`):** Regular files classify by exact file length (`size % 8 == 4` → timed; `size % 8 == 0` → untimed). Stream readers probe the first 64 bytes and recognize a timed stream iff the full 36-byte header validates AND `(count > 0 || total_length == 36)`, so a valid `8*N` untimed `.pts` (e.g., 40 bytes) whose first 36 bytes happen to form a `0`-count timed header is unambiguously read as untimed. A timed stream whose `count` is above `(2^64 - 1) / 16` is refused: no file has so many bytes.
 - A `0`-record timed `.pts` (`36` bytes) builds a valid empty untimed `.gpt2` (`flags = 0`, no WM section).
 
-### 2.3 Headerless Binary Input Stream (`gpstiles import --raw 16|24`)
+### 2.3 `.pts` with Values (`GPSTPTT\0`, version 2)
+A point can have values beside its place and time: up to eight columns of numbers or names. §4.10 says what a column is, how a value becomes a number, and how all of a point's numbers become one, `values`.
+
+- Exact byte length: `60 + 24 * N + L`, where `L` is a multiple of 8, so again `size % 8 == 4`. A reader of version 1 refuses the file.
+- 60-byte header, then `N` little-endian 24-byte records `(uint64 code, int64 ts, uint64 values)`, then `L` bytes, the list of columns:
+
+| Offset | Size | Type | Field | Rule |
+|---:|---:|---|---|---|
+| 0 | 8 | bytes | `magic` | As in §2.2 |
+| 8 | 4 | `u32` | `version` | `2` |
+| 12 | 4 | `u32` | `record_size` | `24` |
+| 16 | 8 | `u64` | `count` | Exact record count `N` |
+| 24 | 8 | `i64` | `first` | The earliest point's `ts`, in `[IMPORT_TIME_MIN, last]`. `0` if `N == 0` |
+| 32 | 8 | `i64` | `last` | The latest point's `ts`, in `[first, IMPORT_TIME_MAX]`. `0` if `N == 0` |
+| 40 | 8 | `u64` | `list` | `L`, a multiple of 8 from `80` (a list has at least one column) to `16777216` |
+| 48 | 8 | bytes | `reserved` | All `0x00` |
+| 56 | 4 | `u32` | `header_crc32` | `crc32(0, hdr[0..56))` |
+
+- The list is that of §4.10 with two differences: `crc32` is simply `crc32(0, list[4..L))`, and the names of a category are in any order (`import` has them in the order in which they came, and `build` puts them in the order of their bytes). A writer gives each name once; a reader needn't look whether it did.
+- `first` and `last` are the times of points. Who takes in all points MUST refuse the file if one lies outside of them, or if none has the one or the other.
+- What the numbers mean stands at the end of the file, so `build` doesn't take such a file from a pipe: it refuses a stream that begins with such a header, its checksum included.
+- `build` makes one `.gpt2` from several such files if their columns are the same in number, order, name, kind, `lowest`, `most` and `decimals`. The names of their categories may differ: the new file has all of them.
+
+### 2.4 Headerless Binary Input Stream (`gpstiles import --raw SIZE`)
 - `--raw 16`: contiguous headerless 16-byte little-endian records `(f64 lon, f64 lat)` → writes untimed `.pts`.
 - `--raw 24`: contiguous headerless 24-byte little-endian records `(f64 lon, f64 lat, i64 ts)` → writes timed `.pts`.
+- `--raw SIZE`, a multiple of 8 from 32 to 512, with at least one `--value` or `--category`: the 24 bytes of `--raw 24` and then `SIZE / 8 - 3` more `f64` fields → writes a `.pts` with values (§2.3).
 - Duplicate `--raw` flags on the CLI are rejected with exit code `2`.
 - Classification precedence (note: non-finite IEEE-754 `±Inf` is classified as `skipped_malformed` in `--raw`, unlike decimal overflow such as `1e999` in CSV which parses as `±Inf` and lands in `skipped_out_of_range`; all finite coordinates match CSV identically):
   1. Non-finite `lon`/`lat` (`NaN`, `+Inf`, `-Inf`) → `skipped_malformed`.
-  2. (`--raw 24`) `ts` outside `[IMPORT_TIME_MIN, IMPORT_TIME_MAX]` (e.g. `INT64_MIN` null sentinel) → `skipped_malformed`.
+  2. (`--raw 24` and more) `ts` outside `[IMPORT_TIME_MIN, IMPORT_TIME_MAX]` (e.g. `INT64_MIN` null sentinel) → `skipped_malformed`.
   3. `(0.0, 0.0)` / `(-0.0, 0.0)` → `skipped_zero`.
   4. Coordinates outside `[-180, 180] × [-85.05112877980659, 85.05112877980659]` → `skipped_out_of_range`.
   5. Otherwise projected via C `geo_world_x/y` → `imported`.
 - Any trailing `1..raw_bytes-1` bytes at EOF count as `1` `skipped_malformed` row (causing `--strict` to fail atomically with exit `1`).
+- A record's fields are counted from 1: longitude, latitude and time are 1 to 3, so the first value is field 4. `--value NAME=FIELD…` and `--category NAME=FIELD…` say which ones become columns; the others are skipped. The same numbers as text, with at most 15 significant digits, give the same `.pts`, byte for byte, if the names are numbered in the order in which the points first use them. The `.gpt2` built from it is the same however they are numbered, as long as each name has a point.
+  - A number `x` becomes the nearest whole number of units, `10^-decimals` each, and a half goes away from zero. An `f64` that is the nearest one to a half counts as this half: with two decimals `1.005` becomes 1.01, as the text does, though the `f64` itself lies a little below it. `NaN` is none; `±Inf` is unreadable, like a text that is no number. A column whose range goes beyond `2^51` units on either side of zero is refused: two of its decimals could share an `f64`.
+  - A category's field holds the number of a name, `1` for the first one. `0` and `NaN` are none; anything that isn't a whole number from `0` to the column's `most` is unreadable.
+- `--names FILE` gives the names that these numbers stand for, and is needed exactly if there is a `--category`: UTF-8 text with one name a line (LF or CRLF), 1 to 200 bytes each and without control characters. The categories come in the order of their options, and an empty line ends the names of each one. Behind the last category it may be missing, or there may be more of them. The file is read after the last record, so whoever writes the records can collect the names on the way. A name that comes twice, more than `most` of them, a name for a category that isn't there, or a record with a number beyond the last name fails the import with exit `1`.
 - Regular-file inputs also verify `ftello(in) == st_size` and unchanged `st_size` after streaming so premature EOF or concurrent truncation never publishes an empty/partial `.pts`.
 
 ---
@@ -192,7 +220,7 @@ Let `L = floor(N / 448) + 1` (`lines_per_level`) and `C = ceil(L / 64)` (`chunks
 | 64 | 128 | `16 × u64` | `zeros[16]` | `zeros[lv] <= N` for `0 <= lv < wm_bits`; `0` for `lv >= wm_bits` |
 
 2. **Point ordering & level permutation algorithm:**
-   - Input points `(code, ts)` are sorted ascending by `(code, ts)` (equal Morton codes tie-break ascending by raw `int64` timestamp). Each point `i ∈ [0, N)` receives quantized bucket `b_0[i] = floor((ts[i] - t_epoch) / t_step) ∈ [0, max_bucket]`.
+   - Input points `(code, ts)` are sorted ascending by `(code, ts)` (equal Morton codes tie-break ascending by raw `int64` timestamp; points with values are sorted by code, then by the time as far as the file knows it, then by `values`: §4.10). Each point `i ∈ [0, N)` receives quantized bucket `b_0[i] = floor((ts[i] - t_epoch) / t_step) ∈ [0, max_bucket]`.
    - At level `lv` (`0` = MSB bit `wm_bits - 1` down to `wm_bits - 1` = LSB bit `0`), bit `i` of bitvector `lv` is `(b_lv[i] >> (wm_bits - 1 - lv)) & 1`.
    - `zeros[lv]` is the count of `0`-bits in level `lv`. After emitting level `lv`, sequence `b_{lv+1}` is formed by **stable-partitioning** all entries with bit `0` (in original relative order, positions `[0 .. zeros[lv])`) before all entries with bit `1` (in original relative order, positions `[zeros[lv] .. N)`).
    - **Domain & endpoint invariants:** Let `min_bucket = floor((t_data_min - t_epoch) / t_step)` when `(flags & 2) != 0`, else `0`. Every encoded symbol MUST satisfy `min_bucket <= b <= max_bucket` (zero points strictly below `min_bucket` or strictly above `max_bucket`), AND both endpoint buckets `min_bucket` and `max_bucket` MUST appear at least once in `[0, N)`.
@@ -291,11 +319,93 @@ The time index knows in which time step a point is: `b = floor((ts - t_epoch) / 
 
 **What counts.** A window from `t0` to `t1`, both included, holds the points with `t0 <= ts <= t1`. In a file without this bit a point has the time at which its step begins, `t_epoch + b * t_step`. A `.gpsm` (§6) knows its points' seconds if all of its segments do. If only some do, all points have the times at which their steps begin, so that one rule holds for the whole.
 
+### 4.10 The Points' Values (`VALS`)
+
+Points can have more than a place and a time: a speed, a kind of ship, a fare. The section `VALS` (§4.8; it REQUIRES bit 0) has one to eight columns, each of numbers or of names (a *category*).
+
+**A number for each value.** In the file every value is a whole number `x` from `0` to the column's `most`.
+- `0` means that the point has no value here.
+- In a column of numbers with `decimals = d`, `x >= 1` stands for `(lowest + x - 1) / 10^d`. With `lowest = -5` and `d = 1`, `1` is -0.5 and `6` is 0.0.
+- In a category `x >= 1` stands for its `x`-th name.
+
+**A point's numbers as one.** A column takes `bit_width(most)` bits, and all columns together at most 64. Side by side, the first column in the highest of these bits and zeros above it, they are one number of 64 bits, `values`. It is what `.pts` stores (§2.3), and it completes the order of the points: those with the same code whose time is the same, as far as the file knows it (the bucket, or with bit 4 the second), are in ascending order of `values`. So the same points always make the same file.
+
+The section holds, one right behind the other, the list of columns, pages, and blocks.
+
+**1. The list of columns** (`L` bytes: a multiple of 8, at most `16777216`):
+
+| Offset | Size | Type | Field | Rule |
+|---:|---:|---|---|---|
+| 0 | 4 | `u32` | `crc32` | See *Checksums* |
+| 4 | 4 | `u32` | `columns` | `C`, `1 .. 8` |
+| 8 | 4 | `u32` | `size` | `L` |
+| 12 | 4 | bytes | `reserved` | All `0x00` |
+| 16 | `64 * C` | | | A record for each column |
+
+| Offset | Size | Type | Field | Rule |
+|---:|---:|---|---|---|
+| 0 | 32 | bytes | `name` | 1 to 32 of `a-z 0-9 _`, a letter first, then `0x00`. No two columns have the same, and none is called `lon`, `lat`, `time`, `time_utc`, `x`, `y`, `row` or `geometry`: a table of points has these already |
+| 32 | 8 | `i64` | `lowest` | Numbers: from `-2^62` to `2^62`. Category: `1` |
+| 40 | 4 | `u32` | `most` | Numbers: the largest `x`, `>= 1`. Category: how many names it may have, `1 .. 65535` |
+| 44 | 4 | `u32` | `names` | Category: how many it has, `0 .. most`. Numbers: `0` |
+| 48 | 4 | `u32` | `names_bytes` | The size of its names below |
+| 52 | 1 | `u8` | `kind` | `1` numbers, `2` category |
+| 53 | 1 | `u8` | `decimals` | Numbers: `0 .. 9`. Category: `0` |
+| 54 | 10 | bytes | `reserved` | All `0x00` |
+
+Behind the records are the names of the first category, then those of the second, and so on: for each its size in bytes (LEB128, `1 .. 200`) and the name (UTF-8 as in §8.2). A category's names are in ascending order of their bytes, a name before all longer ones that begin with it, and no name comes twice. Then `0 .. 7` bytes `0x00`. A name that no point has is allowed.
+
+No sum may be too large for 64 bits: for each column `N * most` MUST be below `2^64`, and `N` times the larger one of `|lowest|` and `|lowest + most - 1|` below `2^63`.
+
+**2. Blocks.** A column's numbers stand in blocks beside the superblocks: block `b` by place has the numbers of superblock `b` (§4.2), in the order of its points. If the file has `TORD`, there is another block for each of its superblocks. So a column has `B + B'` blocks, and `B' = 0` without `TORD`.
+
+A block of `n <= 4096` numbers is `F = ceil(n / 64)` frames of 64 points (the last one can have fewer). If all its numbers are the same, it has no bytes at all: its entry (below) says everything. Else let `least` and `most` be the smallest and the largest number that isn't `0`. The block is:
+
+1. A byte for each frame: its width `w` (`0 .. 32`) in bits 0 to 5, `0` in bit 6, and in bit 7 whether the frame is *mixed*: at least one of its points has no value.
+2. For each frame its base, the smallest of its numbers that isn't `0`, as `base - least` in `bit_width(most - least)` bits (`0` for a frame without values), packed as in §4.9 and filled up with zero bits to `ceil(F * bit_width(most - least) / 8)` bytes.
+3. For each frame `w` words. With `y = x - base`, or in a mixed frame `y = x - base + 1` and `y = 0` for a point without a value, `w` is the `bit_width` of the largest `y`. Word `j` holds bit `j` of every `y`: that of the frame's `k`-th point in bit `k`. A word has 8 bytes, or in a last frame with `p < 64` points `ceil(p / 8)`; bits without a point are `0`.
+
+So a condition or a sum is answered for 64 points at a time with a few operations on whole words, and nothing is unpacked.
+
+**3. Pages.** A page of 4,096 bytes describes up to 170 blocks of one column that follow one another in one of the two orders:
+
+| Offset | Size | Type | Field | Rule |
+|---:|---:|---|---|---|
+| 0 | 8 | `u64` | `first` | Where its first block begins in the file. The others follow without gaps |
+| 8 | `170 × 24` | | `entries` | All `0x00` behind the last block of the order |
+| 4088 | 4 | bytes | `reserved` | All `0x00` |
+| 4092 | 4 | `u32` | `crc32` | See *Checksums* |
+
+| Offset | Size | Type | Field | Rule |
+|---:|---:|---|---|---|
+| 0 | 2 | `u16` | `size` | Bytes of the block, at most `16704`. `0` exactly if all its numbers are the same |
+| 2 | 2 | `u16` | `none` | Points without a value |
+| 4 | 4 | `u32` | `crc32` | Of the block's bytes. `0` if it has none |
+| 8 | 4 | `u32` | `least` | The smallest number that isn't `0`, or `0` if all are |
+| 12 | 4 | `u32` | `most` | The largest one |
+| 16 | 8 | `u64` | `sum` | Numbers: the sum of all. Category: bit `(x - 1) mod 64` is `1` for each `x >= 1` in the block |
+
+Page `floor(b / 170) * C + c` (counted from 0) is about block `b` by place of column `c`. With `P = ceil(B / 170) * C` pages by place, page `P + floor(b / 170) * C + c` is about block `b` by time. The blocks lie in the order of their pages: the first one begins where the last page ends, and the last one ends the section.
+
+**Checksums** are as in §4.9. The list is chunk `0`, without its first four bytes, and the first 4,092 bytes of page `j` are chunk `j + 1`. The section's `crc32` in the header is the CRC-32 of the list of all chunks' CRC-32s (`u32` each). The one that is stored with a chunk goes over the chunk, then over the section's `crc32` and the chunk's number. A page vouches for its blocks.
+
+**What a reader checks.** When it opens the file: the list, and that all pages have room in the section. When it uses a page: its CRC-32, that its reserved bytes are `0x00`, and that its first block begins in the section. When it uses an entry, also if it needs nothing but the entry: that it can be as it is, and that the block lies in the section. When it uses a block: its CRC-32 and its frames. For a block of `n` points, `v = n - none` of them with a value, an entry can be as it is if
+
+- `none <= n`, `size <= 16704`, and `crc32` is `0` if `size` is;
+- with `v = 0`: `size`, `least`, `most` and `sum` are `0`;
+- else: `1 <= least <= most`, `most` is not larger than the column's largest number, and `size` is `0` exactly if `none` is `0` and `least = most`;
+- numbers: `sum` is from `(v - 1) * least + most` to `(v - 1) * most + least`;
+- category: `sum` has the bits of `least` and of `most`, none that no number between them has, and at most `v` bits; and with `v = 1`, `least = most`.
+
+A block's frames can be as they are if their widths add up to its size, no base is above `most - least`, and no width is above `bit_width(most - least)`, or in a mixed frame `bit_width(most - least + 1)`.
+
+The numbers in a block's bytes can still be others than its entry says. A reader MUST NOT answer with one that the column can't have: a number larger than the column's largest one, or than `names`, is damage. So is an answer about `v` points with a value whose least number comes out as `0`, or whose sum isn't from `(v - 1) * least + most` to `(v - 1) * most + least`, with the least and the largest number of the answer itself. `gpstiles verify` finds every such mistake: it makes each block anew from its numbers and compares it byte for byte with the one in the file, together with its entry, and it checks the order of points with the same code and time. With `TORD` it compares both orders, values included.
+
 ---
 
 ## 5. Numerical `.counts` Tile Wire Format (`GPSCNT1`)
 
-Served by `GET/HEAD /tiles/{id}/{z}/{x}/{y}.counts[?t0=&t1=&v=]` with `Content-Type: application/vnd.gpstiles.counts` and **no** `Content-Encoding` header (compression is internal to the format so HTTP proxies never strip or re-encode bytes). Exact byte length MUST equal `80 + body_len`.
+Served by `GET/HEAD /tiles/{id}/{z}/{x}/{y}.counts[?t0=&t1=&where=&of=&v=]` with `Content-Type: application/vnd.gpstiles.counts` and **no** `Content-Encoding` header (compression is internal to the format so HTTP proxies never strip or re-encode bytes). Exact byte length MUST equal `80 + body_len`.
 
 ### 5.1 80-Byte Little-Endian Header
 
@@ -306,18 +416,19 @@ Served by `GET/HEAD /tiles/{id}/{z}/{x}/{y}.counts[?t0=&t1=&v=]` with `Content-T
 | 10 | 1 | `u8` | `cell_order` | `1` (16-bit Morton order: even bits `px`, odd bits `py`, `py = 0` north; identical to `.gpt2` pyramid) |
 | 11 | 1 | `u8` | `codec` | `0` = raw token stream, `1` = RFC 1950 zlib of token stream. **Deterministic rule:** `codec = (raw_len > 64) ? 1 : 0` |
 | 12 | 1 | `u8` | `z` | Tile zoom `0..24` |
-| 13 | 1 | `u8` | `flags` | Bit 0 (`HAS_TIME = 1`): time-filtered tile. All other bits MUST be `0` |
-| 14 | 2 | bytes | `reserved` | All `0x00` |
+| 13 | 1 | `u8` | `flags` | Bit 0 (`HAS_TIME = 1`): time-filtered tile. Bit 1 (`HAS_SUMS = 2`): with what the points' values add up to (§5.3). All other bits MUST be `0` |
+| 14 | 1 | `u8` | `decimals` | With `HAS_SUMS` the values' decimals, `0..9`; else `0` |
+| 15 | 1 | byte | `reserved` | `0x00` |
 | 16 | 4 | `u32` | `x` | Tile X coordinate (`< 2^z`) |
 | 20 | 4 | `u32` | `y` | Tile Y coordinate (`< 2^z`) |
 | 24 | 8 | `i64` | `t0` | Request `t0` echoed back when `flags & 1` (`t0 <= t1`); `0` when `!(flags & 1)` |
 | 32 | 8 | `i64` | `t1` | Request `t1` echoed back when `flags & 1` (`t0 <= t1`); `0` when `!(flags & 1)` |
 | 40 | 8 | `u64` | `points` | Exact sum of all `65,536` pixel counts (equals `X-Points`) |
 | 48 | 8 | `u64` | `max_cell` | Exact maximum single pixel count across all `65,536` cells |
-| 56 | 4 | `u32` | `raw_len` | Uncompressed token stream byte length (`3 <= raw_len <= 655360`) |
+| 56 | 4 | `u32` | `raw_len` | Uncompressed token stream byte length (`3 <= raw_len <= 655360`; with `HAS_SUMS` `<= 1310720`) |
 | 60 | 4 | `u32` | `raw_crc32` | `crc32(0, raw_tokens, raw_len)` |
-| 64 | 4 | `u32` | `body_len` | Body length after header (`== raw_len` when `codec == 0`; `1 <= body_len <= 1,048,576` when `codec == 1`) |
-| 68 | 8 | bytes | `reserved` | All `0x00` |
+| 64 | 4 | `u32` | `body_len` | Body length after header (`== raw_len` when `codec == 0`; `1 <= body_len <= 1,048,576` when `codec == 1`, with `HAS_SUMS` `<= 2,097,152`) |
+| 68 | 8 | `i64` | `base` | With `HAS_SUMS` what every value is counted from, `-2^62..2^62` (§5.3); else `0` |
 | 76 | 4 | `u32` | `header_crc32` | `crc32(0, hdr[0..76))` |
 
 ### 5.2 Token Stream & Fail-Closed Rules
@@ -327,6 +438,15 @@ Served by `GET/HEAD /tiles/{id}/{z}/{x}/{y}.counts[?t0=&t1=&v=]` with `Content-T
 - When `codec == 1`, the body MUST be a single complete RFC 1950 zlib stream with zero trailing bytes whose decompressed length equals `raw_len`.
 - Dataset color-scale maxima (`max_pixel_count[0..24]`) are intentionally omitted from `GPSCNT1` (published in `/api/datasets/{id}/tilejson.json`) so timed `.counts` tiles remain pure data.
 - Conformant readers MUST reject all violations listed above plus `N1–N11` golden vectors (`counts_n1..counts_n11`).
+
+### 5.3 What the Points' Values Add Up To (`HAS_SUMS`)
+`?of=COLUMN` names one of the points' columns of numbers (§4.10). The tile then counts only points that have a number in it, and also says what these numbers add up to, pixel by pixel:
+
+- Each number is `(base + v) / 10^decimals`, with a whole `v` from 0 to 4,294,967,294.
+- Directly behind the tokens of the 65,536 cells stands one canonical unsigned LEB128 for each cell that isn't empty, in the same order: the sum of its points' `v`, at most `count * 4,294,967,294` and below `2^64`, so it has ten bytes at most. Here `0` is allowed. Nothing follows, and empty cells have none.
+- So the numbers in a cell add up to `(count * base + sum) / 10^decimals`; divided by `count`, that is their average.
+- `raw_len` and `raw_crc32` cover the tokens and the sums. The rule for `codec` stays.
+- Readers MUST reject one sum too few or too many, a sum that so many points can't have, `decimals > 9`, a `base` outside of its limits, and either of the two fields without the flag (`counts_n12..counts_n27`). A reader from before this flag refuses such a tile, as it refuses every flag that it doesn't know; it never takes a sum for a count.
 
 ---
 
@@ -375,6 +495,11 @@ Entries MUST be sorted strictly ascending in quantized time with pairwise disjoi
 | 56 | 8 | `u64` | `fp2` | Second 64-bit word of segment `.gpt2` header fingerprint |
 | 64 | 64 | bytes | `filename` | NUL-terminated basename (all trailing bytes after first `0x00` MUST be `0x00`), `[A-Za-z0-9._-]`, ending in `.gpt2`, not starting with `.`, no `/` or `..`, unique across entries. Committed files use content-addressed `<id>.s<slot>.<fp1>.gpt2` |
 
+**Values (§4.10).** Either none of the segments has any, or all have the same columns in the same order: the same names, kinds, `lowest`, `most` and `decimals`.
+- Only the names in a category may differ from file to file. The number that stands for a name holds in its own file only, so what two segments have in common is told by the names. In all segments together a category has at most `most` different ones.
+- The limits for sums hold for all segments together, with `total_points` as `N`.
+- A reader MUST refuse a manifest whose segments don't keep to this. The manifest itself says nothing about values: a reader finds them in the segments.
+
 ### 6.3 Optional Rollup Entry (`entries[K]`, with `flags` bit 0)
 
 A question about all time asks every segment. A rollup is one more `.gpt2` file in the folder, without a time index, that holds exactly the points of some whole segments: a reader asks it in place of those, and the other segments as before. It repeats points, so it is never needed to answer, only to answer sooner.
@@ -388,7 +513,7 @@ A question about all time asks every segment. A rollup is one more `.gpt2` file 
 | 48 | 16 | `2 × u64` | `fp1`, `fp2` | As for a segment |
 | 64 | 64 | bytes | `filename` | As for a segment, and not the name of one. Committed files use `<id>.rollup.<fp1>.gpt2` |
 
-- A reader MAY ask the rollup only if the question has no time window, or if the window holds all points of every covered segment. It MUST NOT ask it for times, histograms or exports with times.
+- A reader MAY ask the rollup only if the question has no time window, or if the window holds all points of every covered segment. It MUST NOT ask it for times, histograms, values or exports with times.
 - The rollup's file MUST be there and match its entry like a segment's, MUST NOT have a time index, and MUST have the bounds that the covered segments have together. `gpstiles verify` also reads all points and compares them with the covered segments'.
 - A commit that adds segments keeps the rollup and moves its bits to the segments' new places. A commit after which its points are no longer those of whole segments MUST leave it out: a covered segment was dropped, or joined with one that isn't covered.
 
@@ -476,7 +601,7 @@ A page has room for `per_page` entries of its table. All pages of a table have t
 
 - A table without entries has `per_page = pages = offset = 0` (a file without points: its `block_offs[0] = 512` isn't in the sidecar). Any other one has exactly as many pages as its entries need.
 - Put together again, the tables MUST have the checksums in the file's own header: `dir_crc32`, `pidx_crc32`, `wm_crc32`. A reader that has only some of the pages can't check that; whoever makes the sidecar MUST have checked the whole file before (`gpstiles verify`).
-- `tools/site.py` puts 204 superblocks, 128 tiles or 640 chunks into a page, which are 4 KiB or a little less. It takes twice, four times, … up to 64 times as many as long as the parts before `PAGE` have more than 96 KiB, and the list of pages in `ROOT` more than 32 KiB of that. So the first 128 KiB of a sidecar are enough to open the dataset, whether it has a billion points or 65 files.
+- `tools/site.py` puts 204 superblocks, 128 tiles or 640 chunks into a page, which are 4 KiB or a little less. It takes twice, four times, … up to 64 times as many as long as the parts before `PAGE` have more than 96 KiB, and the list of pages in `ROOT` more than 32 KiB of that. So the first 128 KiB of a sidecar are enough to open a dataset, whether it has a billion points or 65 files. If the points have values, a reader also fetches the list of their columns (§4.10) from each data file.
 
 ### 7.4 `HIST`
 
@@ -514,7 +639,7 @@ Nobody needs a sidecar to answer. Whenever one of its rules is broken, its `vers
 2. Whether it belongs to the data. For that it fetches the first 512 bytes of the `.gpt2` or `.gpsm` itself, which MUST be those in `ROOT` or `MANI`. They have the checksums of all indexes or entries in them, so then these are the same, too.
 3. The files' headers and the `.gpsm` by the rules of §4 and §6. The number of points, the size and the fingerprints MUST agree with them.
 4. Each page that it fetches: its CRC-32 in `ROOT`, and that its first entry is the one that `starts` says. `first_keys` MUST NOT descend (they repeat where more than 4,096 points lie at one place), `tile_key` and `block_offs` MUST ascend, from page to page as well, and everything MUST lie where §4 puts it: superblocks between 512 and `pyr_off`, each with a length that is possible, the pyramid's blobs of each zoom one after the other.
-5. The data itself, as ever: each superblock, pyramid blob and chunk that it uses, against the CRC-32 in the index. So data that was replaced in the meantime is refused, not mixed.
+5. The data itself, as ever: each superblock, pyramid blob and chunk that it uses, against the CRC-32 in the index, and each piece of the seconds (§4.9) and of the values (§4.10) that it uses, by the checksums there. So data that was replaced in the meantime is refused, not mixed.
 6. A table of zones by the rules of §9.4, and that its zones are those in `ZSET`: `zv`, their number and their size. If they aren't, one of both is of another time.
 
 What it can't see without reading much more. For all of this it trusts whoever made the sidecar and the file:
@@ -526,7 +651,8 @@ What it can't see without reading much more. For all of this it trusts whoever m
 | The fingerprints. They cover the checksums of all indexes, of which a reader sees some | Pieces that the reader kept from another version are taken for this one's, until their CRC-32 is compared |
 | For a `.gpsm`: whether the headers of its files are those in `ROOT` | A file that was replaced: its pieces don't fit the checksums |
 | Whether the indexes, the pyramid's counts, `t_data_min` and `max_bucket` are those of the points | An empty tile where there are points, or a wrong count |
-| The further sections of §4.8, and the zeros before them. It needs none of them | Nothing |
+| Whether an entry of `VALS` says what is in its block (§4.10), where the entry alone gives the answer | A wrong number of points, sum or average |
+| `TORD` (§4.8), sections whose names it doesn't know, and the zeros before each section. It needs none of them | Nothing |
 
 `gpstiles verify` finds the last ones, because it reads the whole file.
 

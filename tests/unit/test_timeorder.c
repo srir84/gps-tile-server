@@ -422,6 +422,10 @@ static void a_window_from_before_the_first_point(void)
     CHECK_EQ_U64(BEFORE, wm_bucket_of(wm_get_params(tilefile_wm(&tf)), BEFORE * 60));
     CHECK(faster(&tf, 0u, BEFORE, &q) == 1 && faster(&tf, BEFORE, BEFORE, &q) == 1 && faster(&tf, 0u, BEFORE + MINUTES - 2u, &q) == 0);
     CHECK(faster(&tf, 0u, BEFORE - 2u, &q) == 0); /* the empty ones only: no minute lies outside of the file */
+    /* What it takes to find each minute's points by place is estimated without the empty ones, too: about the same with the first minute as without. */
+    const struct wm_time_filter ten = {.active = 1, .hi = BEFORE + 9u}, nine = {.active = 1, .lo = BEFORE + 1u, .hi = BEFORE + 9u};
+    const uint64_t with = wm_walk_ns(tilefile_wm(&tf), &ten, 0, 60u, 2000u, 5u, MOST, 0), without = wm_walk_ns(tilefile_wm(&tf), &nine, 0, 60u, 2000u, 5u, MOST, 0);
+    CHECK(without < with + with / 4u && with < without + without / 4u);
     struct gpt2_cursor *c = gpt2_cursor_new(tf.v2);
     CHECK(c != NULL);
     for (uint32_t last = BEFORE - 1u; last < BEFORE + 5u; last++) { /* the first of these windows has no points */

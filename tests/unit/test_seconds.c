@@ -211,6 +211,25 @@ static void some_intervals(size_t n, struct wm_interval *iv, size_t k)
     }
 }
 
+/* The span of `every` seconds in which this time lies, if one begins at `begin`: before it their numbers are negative. */
+static int64_t span_at(int64_t time, int64_t begin, int64_t every)
+{
+    const int64_t apart = time - begin;
+    return apart >= 0 ? apart / every : -((-apart + every - 1) / every);
+}
+
+/* Spans that lie anyhow, or begin and end with steps of the file, or are much longer than it */
+static void some_spans(const struct points *p, int64_t *begin, uint64_t *every)
+{
+    const uint64_t all = (uint64_t)(p->last_time - EPOCH) + 1u;
+    const unsigned kind = (unsigned)(check_rand() % 4u);
+    *every = kind == 0u   ? 1u + check_rand() % (2u * (uint64_t)p->step)
+             : kind == 1u ? 1u + check_rand() % all
+             : kind == 2u ? (uint64_t)p->step << check_rand() % 17u
+                          : 1000u * all + check_rand() % 3u;
+    *begin = EPOCH + (check_rand() % 2u == 0u ? (int64_t)(check_rand() % (2u * all)) - (int64_t)all : ((int64_t)(check_rand() % 9u) - 4) * (int64_t)*every);
+}
+
 #define MANY 300u
 
 /* One window, asked in every way. Returns NULL, or what was wrong. */
@@ -289,6 +308,19 @@ static const char *one_window(const struct points *p, struct wm_cursor *c)
             const int inside = time_of(p, (size_t)j) >= t0 && time_of(p, (size_t)j) <= t1;
             if (wm_inside(&in, bucket[at], second[at]) != inside || (inside && (bucket[at] != p->bucket[j] || second[at] != p->second[j])))
                 bad = "a row's time";
+        }
+    }
+    int64_t begin;
+    uint64_t every;
+    some_spans(p, &begin, &every);
+    if (bad == NULL && !in.empty && wm_extract_spans(c, iv, k, &in, begin, every, bucket, second) != 0)
+        bad = "spans of time";
+    for (size_t i = at = 0u; bad == NULL && !in.empty && i < k; i++) {
+        for (uint64_t j = iv[i].a; bad == NULL && j < iv[i].b; j++, at++) {
+            const int64_t right = time_of(p, (size_t)j), told = EPOCH + (int64_t)bucket[at] * p->step + second[at];
+            const int inside = right >= t0 && right <= t1;
+            if (wm_inside(&in, bucket[at], second[at]) != inside || (inside && span_at(told, begin, (int64_t)every) != span_at(right, begin, (int64_t)every)))
+                bad = "the span of time in which a point lies";
         }
     }
     free(bucket);

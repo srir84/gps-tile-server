@@ -656,8 +656,21 @@ static void lib_refuses_wrong_calls(void)
         gpstiles_where w;
         uint64_t later[2];
     } longer = {.w = {.struct_size = sizeof longer}};
-    gpstiles_where q = {.struct_size = sizeof q - 8u};
+    gpstiles_where q = {.struct_size = offsetof(gpstiles_where, values) - 8u};
     REFUSED(GPSTILES_ERR_ARGUMENT, "gpstiles_where.struct_size is 64", &n, gpstiles_count(ds, &q, &n, err));
+    q.struct_size = sizeof q - 4u;
+    REFUSED(GPSTILES_ERR_ARGUMENT, "gpstiles_where.struct_size is 76", &n, gpstiles_count(ds, &q, &n, err));
+    q.struct_size = offsetof(gpstiles_where, values); /* as the first header had it: what follows isn't read */
+    q.values = "what stands here isn't asked for";
+    CHECK(gpstiles_count(ds, &q, &n, NULL) == GPSTILES_OK && n == N);
+    q.use = GPSTILES_WHERE_VALUES; /* that header didn't know this bit */
+    n = 42u;
+    REFUSED(GPSTILES_ERR_UNSUPPORTED, "use", &n, gpstiles_count(ds, &q, &n, err));
+    q.struct_size = sizeof q;
+    REFUSED(GPSTILES_ERR_NO_VALUES, "values", &n, gpstiles_count(ds, &q, &n, err));
+    q.values = NULL;
+    REFUSED(GPSTILES_ERR_ARGUMENT, "gpstiles_where.values is NULL", &n, gpstiles_count(ds, &q, &n, err));
+    q.use = 0u;
     q.struct_size = 0u;
     REFUSED(GPSTILES_ERR_ARGUMENT, "struct_size is 0", &n, gpstiles_count(ds, &q, &n, err));
     q.struct_size = UINT32_MAX;
@@ -666,7 +679,7 @@ static void lib_refuses_wrong_calls(void)
     n = 42u;
     longer.later[1] = 1u;
     REFUSED(GPSTILES_ERR_UNSUPPORTED, "newer", &n, gpstiles_count(ds, &longer.w, &n, err));
-    q = (gpstiles_where){.struct_size = sizeof q, .use = 8u};
+    q = (gpstiles_where){.struct_size = sizeof q, .use = GPSTILES_WHERE_VALUES << 1};
     REFUSED(GPSTILES_ERR_UNSUPPORTED, "use", &n, gpstiles_count(ds, &q, &n, err));
 
     /* Places. */
@@ -1474,7 +1487,9 @@ static void streams_rows_to_arrow(int kind)
         int code;
         const char *says;
     } wrong[] = {{0u, 0u, GPSTILES_ERR_ARGUMENT, "no columns"},
-                 {128u, 0u, GPSTILES_ERR_UNSUPPORTED, "columns"},
+                 {GPSTILES_COLUMN_VALUES << 8, 0u, GPSTILES_ERR_UNSUPPORTED, "columns"},
+                 {GPSTILES_COLUMN_VALUES, 0u, GPSTILES_ERR_NO_VALUES, "values"},
+                 {GPSTILES_COLUMN_VALUES << 7 | 1u, 0u, GPSTILES_ERR_NO_VALUES, "values"},
                  {1u, (1u << 24) + 1u, GPSTILES_ERR_ARGUMENT, "rows_per_batch"},
                  {5u, 0u, GPSTILES_ERR_NO_TIME, "times"}};
     for (size_t i = 0u; i < sizeof wrong / sizeof wrong[0]; i++) {

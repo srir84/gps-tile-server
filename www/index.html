@@ -87,6 +87,17 @@
 </section>
 
 <div id="side" class="panel">
+  <section id="values-section" hidden>
+    <fieldset id="values-set">
+      <div class="section-head">
+        <h2>VALUES</h2>
+        <button id="values-clear" class="tool tool-sm" type="button" hidden>Clear</button>
+      </div>
+      <label class="row">Show <select id="values-of" title="What the map's colors and all numbers on this page are about"></select></label>
+      <div id="values-only"></div>
+    </fieldset>
+  </section>
+
   <section id="hotspots-section">
     <div class="section-head">
       <h2 id="hotspots-title">WHERE TO LOOK</h2>
@@ -149,6 +160,7 @@
 
   <section id="in-view-section">
     <h2>IN VIEW</h2>
+    <div id="in-view-of-row" class="row" hidden><span id="in-view-of-label"></span> <b id="in-view-of"></b></div>
     <div class="row"><span id="in-view-label">Points on screen</span> <span class="val"><b id="in-view"></b><span id="in-view-ms" class="ms dev-only"></span></span></div>
     <div class="row">Under cursor <span class="val"><b id="hover">–</b><span id="hover-ms" class="ms dev-only"></span></span></div>
     <div class="row dev-only">Zoom <b id="zoom"></b></div>
@@ -197,6 +209,7 @@
       <li><b>What changed:</b> click <b>Compare</b> on the timeline to render exact Blue (drop) / Red (surge) change maps.</li>
       <li><b>Bring out detail:</b> <b>Hide below</b> leaves out thin traffic, <b>Brightest from</b> lifts faint streets, both without a request.</li>
       <li><b>Count by district:</b> <code>gpstiles zones data.gpt2 districts.gpzone</code>, then choose it under <b>Zones</b>.</li>
+      <li><b>Look at values:</b> for points with a speed or a type, <b>Values</b> shows averages and sums, or only the points you choose.</li>
       <li><b>Compare two places:</b> draw a box or a polygon, click <b>Pin Area A</b>, then draw Area B for side-by-side density.</li>
       <li><b>Shortcuts:</b> <code>Space</code> play/pause · <code>,</code> <code>.</code> step window · <code>Esc</code> cancel · click the RAM pill for Engine benchmarks.</li>
     </ul>

@@ -86,6 +86,56 @@ def test_help_and_usage_errors_say_what_the_help_file_says():
     assert run("manifest").stderr == f"gpstiles manifest: missing subcommand ({texts['manifest'].splitlines()[0]})\n"
 
 
+def test_a_usage_line_names_every_option():
+    """catches: an option that a command takes and its help doesn't name, or one that the help names and the command refuses (step 50)"""
+    import concurrent.futures
+    import re
+    root = pathlib.Path(__file__).resolve().parents[2]
+    texts = dict(part.split("\n", 1) for part in ("\n" + (root / "src/help.txt").read_text(encoding="utf-8")).split("\n@ ")[1:])
+    names = re.findall(r'^    X\(\w+, "(-[^"]+)"', (root / "src/cli.h").read_text(encoding="utf-8"), re.M)
+    assert len(names) == len(set(names)) > 50, names
+    usage = {name: text.split("\n")[0] for name, text in texts.items() if name != "help"}
+    _, add, drop, gc = re.split(r"\b(?:add|drop|gc) (?=MANIFEST)", usage.pop("manifest"))
+    usage |= {"manifest add": add, "manifest drop": drop, "manifest gc": gc, "version": usage["version"].removesuffix(" | --version")}
+    assert len(usage) == 16, sorted(usage)
+
+    def takes(asked):
+        command, name = asked
+        result = run(*command.split(), name, "?!", "--nonsense")  # so that it never does anything
+        assert result.returncode == 2 and result.stdout == "" and result.stderr.count("\n") == 1, (asked, result)
+        return f"bad argument '{name}'" not in result.stderr
+
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        for command, line in usage.items():
+            told = {name for name in names if re.search(rf"(?<![\w-]){name}(?![\w-])", line)}
+            assert told == set(re.findall(r"(?<![\w-])--?[a-z][a-z0-9-]*", line)), (command, line)
+            taken = {name for name, yes in zip(names, pool.map(takes, [(command, name) for name in names])) if yes}
+            taken -= {"-o"} if command == "where" else set()  # read as a longitude, which can begin with a "-"
+            assert taken == told, (command, "not told:", sorted(taken - told), "refused:", sorted(told - taken))
+
+
+def test_an_option_given_twice():
+    """catches: a script that adds an option behind the usual ones being refused, or answered with the first one; a question with two times that is answered as if one weren't there (step 50)"""
+    import tempfile
+    with tempfile.TemporaryDirectory() as folder:
+        csv, pts, data = (os.path.join(folder, name) for name in ("p.csv", "p.pts", "p.gpt2"))
+        with open(csv, "w", encoding="utf-8") as f:
+            f.write("a,b,c,t\n1,2,3,1700000000\n4,5,6,1700000100\n")
+        said = run("import", "--lon-col", "a", "--lat-col", "b", "--time-col", "t", "--lon-col", "3", "-o", csv, "-o", pts, csv)
+        assert said.returncode == 0 and os.path.exists(pts), said
+        assert run("build", "--time-step", "50", "--time-step", "7", "-o", data, pts).returncode == 0
+        info = run("info", data).stdout
+        assert "time_step=7\n" in info and "bounds=3.0" in info, info
+        for twice in (("--t0", "5"), ("--t1", "6"), ("--bbox", "0,0,9,9"), ("--cache-mib", "0")):
+            said = run("count", data, "--bbox", "0,0,9,9", "--t0", "5", "--t1", "6", "--cache-mib", "0", *twice)
+            assert (said.returncode, said.stderr) == (2, f"gpstiles count: bad argument '{twice[0]}' (given more than once)\n"), said
+        # These four decide what the numbers mean, or who may show the page: never a second one.
+        for command, option, value, files in (("import", "--raw", "16", pts), ("build", "--grid", "0:60", pts), ("build", "--slot", "0", pts), ("merge", "--grid", "0:60", data),
+                                              ("serve", "--allow-frame-origin", "http://localhost:1", data)):
+            said = run(command, option, value, option, value, files)
+            assert (said.returncode, said.stderr) == (2, f"gpstiles {command}: bad argument '{option}' (given more than once)\n"), said
+
+
 def test_help_without_memory():
     """catches: help that ends well without a word, or a usage error with another exit code, when there's no memory for the text"""
     faulty = os.environ.get("GPSTILES_FI_BIN")

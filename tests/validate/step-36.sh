@@ -1,6 +1,6 @@
 #!/bin/bash
 # step-36.sh: validates Step 36 (browser-local WASM reader: make wasm, 0 B native growth &
-# byte-identical native binary before/after make wasm, 45 golden vectors + 2,000 seeded
+# byte-identical native binary before/after make wasm, all golden files that the reader reads + 2,400 seeded
 # native-vs-WASM queries + 100-flip corruption parity + worker.js HTTP/RFC9110/OPFS tests
 # in Node, and real headless Chrome v1/v2 drop / Time Diff / same-size overwrite fail-closed /
 # OPFS normal+Shift reload / multi-tab isolation tests).
@@ -55,7 +55,7 @@ EOF
 STEP30_SKIP_DOCKER=1 bash "$ROOT/tests/validate/step-30.sh" >/dev/null || fail "step-30.sh doc/anchor check failed"
 ok "Step 19 standalone area.o link & Step 30 README anchors passed"
 
-# 3. Node conformance suite (45 golden vectors + 2,000 seeded native-vs-WASM queries + 100-flip parity + worker.js HTTP/OPFS tests).
+# 3. Node conformance suite (all golden files that the reader reads + 2,400 seeded native-vs-WASM queries + 100-flip parity + worker.js HTTP/OPFS tests).
 if command -v node >/dev/null 2>&1; then
     GPSTILES_BIN="$ROOT/build/gpstiles" node "$ROOT/tests/wasm/conformance.mjs" || fail "Node WASM conformance failed"
     ok "Node WASM conformance suite passed"

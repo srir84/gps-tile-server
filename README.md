@@ -19,6 +19,8 @@ tar -xzf gpstiles-2.3.1-<os>-<arch>.tar.gz
 ```
 <sub>macOS browser download? Strip Gatekeeper quarantine first: <code>xattr -d com.apple.quarantine ./gpstiles-2.3.1-macos-arm64/gpstiles</code>.</sub>
 
+The release 2.3.1 is older than much of this page. Exact seconds, areas of your own, values, SQL and Python, and maps without a server need the program built from source.
+
 **From source** (macOS or Linux with `cc`, `make`, and `zlib`):
 
 ```bash
@@ -63,6 +65,23 @@ gpstiles serve nyc.gpt2                                  # the map has a list "Z
 
 That count takes 7 seconds for 668 million points and 260 zones, and the table 11 MB. (DuckDB's spatial join gives the same numbers in 5 minutes.) From then on no question reads a point: 64 bins of time for all zones take 4.3 ms. Zones can have holes and islands, lie on top of each other and cross the 180th meridian; a point on a border belongs to the zones on both sides, as for PostGIS' `ST_Covers`. On the same corners, PostGIS and DuckDB count the same ([how it was checked](docs/steps/step-48.md)).
 
+### Speeds, prices, types: what the points say
+
+A point can bring more than its place and time: up to 8 columns of numbers, like a speed or a fare, or of names, like a type of ship. Then the map shows an average or a sum instead of how many points there are, or only the tankers, for all time or any window.
+
+![Average speed of the ships off New York, from 57,497,280 of 1.2 billion positions: ferries and shipping lanes shine, anchorages are dark. The panel offers speed, length, type and status, and a white line shows the average over five months](docs/images/readme-values.jpg)
+
+```bash
+gpstiles import --lon-col lon --lat-col lat --time-col time \
+    --value speed=sog:1:0..102.2 --category type=vessel -o ships.pts ships.csv     # from the columns "sog" (one decimal, 0 to 102.2) and "vessel"
+gpstiles build -o ships.gpt2 ships.pts
+gpstiles count ships.gpt2 --of speed --by type                                     # how fast each type of ship was
+gpstiles count ships.gpt2 --of speed --where 'type:Tanker;speed:0.5..' --every 86400 --bbox -95.2,28.9,-94.5,29.8     # and tankers under way near Houston, day by day
+gpstiles serve ships.gpt2                                                          # the map has a part "Values" now
+```
+
+On 1.2 billion ship positions, the average speed in a region over five months takes 2.3 ms (p50; p95 6.5 ms), and only of tankers under way 14.6 ms (p95 32.7 ms). Sums are exact, because the file keeps whole numbers of the last decimal, and an average is one exact sum divided once. What is missing, unreadable or outside of the range you gave counts as "no value": the point stays, and `import` says how many there were. Files without values are, byte for byte, what they were.
+
 ### Ask in SQL or Python
 
 DuckDB reads the file where it is, and joins it with everything else you have:
@@ -77,6 +96,9 @@ FROM gpstiles_scan('ships.gpt2', bbox := [-74.3, 40.4, -73.7, 40.9]) GROUP BY ho
 SELECT name, gpstiles_count('ships.gpt2', bbox) AS positions,         -- one exact number for each of your places
        gpstiles_quantile('ships.gpt2', bbox, 0.5) AS half_until
 FROM 'harbors.parquet' ORDER BY positions DESC;
+
+SELECT start, points, avg                                             -- how fast the tankers were, hour by hour
+FROM gpstiles_measure('ships.gpt2', of := 'speed', every := INTERVAL 1 HOUR, filter := 'type:Tanker', bbox := [-74.3, 40.4, -73.7, 40.9]);
 ```
 
 In Python, `gt.open("ships.gpt2").count(box)` answers in your own process, and `rows(box)` is an Arrow stream for Polars, pandas, DuckDB or GeoPandas: see [python/README.md](python/README.md).
@@ -85,20 +107,21 @@ In Python, `gt.open("ships.gpt2").count(box)` answers in your own process, and `
 
 | Function | Gives |
 |---|---|
-| `gpstiles_scan(path, bbox :=, poly :=, wkb :=, t0 :=, t1 :=, effort :=)` | the points: `row, lon, lat, time, x, y`; no `time` if the file has none. `FROM 'ships.gpt2'` is the whole file |
+| `gpstiles_scan(path, bbox :=, poly :=, wkb :=, t0 :=, t1 :=, filter :=, effort :=)` | the points: `row, lon, lat, time, x, y`, and their values under the names that these have in the file; no `time` if there is none. `FROM 'ships.gpt2'` is the whole file |
+| `gpstiles_measure(path, of :=, by :=, every :=, …)`, and all that a scan takes | how many: `points`. With `of`, a column of numbers, also `with_value, sum, avg, least, most`; the last four are `NULL` where no point has a value, as `sum()` is in SQL. One row, or one for each `name` in the column `by`, or for each span of time `every`, from its `start` on |
 | `gpstiles_count(path[, place][, t0, t1])` | how many |
 | `gpstiles_quantile(path[, place], q[, t0, t1])` | when a share `q` of them had come, like `quantile_disc`. For a list of shares, a list |
 | `gpstiles_histogram(path[, place], edges)` | how many between each two of your moments: from the first one on, before the second |
-| `gpstiles_tile(path, z, x, y, t0 :=, t1 :=)` | the cells of a map tile that have points: `col, row, n` |
+| `gpstiles_tile(path, z, x, y, t0 :=, t1 :=, filter :=, of :=, effort :=)` | the cells of a map tile that have points: `col, row, n`. With `of`, the points that have a number there, and its `sum` and `avg` |
 | `gpstiles_info(path)` | points, bytes, area, first and last time, time step, segments, and a `fingerprint` that changes with the data |
 
-A place is a box `[west, south, east, north]`, a polygon `[[lon, lat], …]` of 3 to 64 corners, or its WKB (`ST_AsWKB(geom)`: one ring, without holes). Leave it out for everywhere. A polygon that is too much work is refused, never counted in part: `gpstiles_scan` then takes `effort := 2`, or up to 1000, for so many times more. `t0` and `t1` are timestamps with or without a time zone, or dates, both included; without a zone they are UTC, and a date is its first second. The file's times are rounded down to its time step. A place, a time or a share that is `NULL` gives `NULL`, or no rows; a table function's path, `effort` and tile numbers can't be `NULL`. Each call answers from one version of the file, but if the file is replaced while a statement runs, two calls in it can see two versions. Give place and time as parameters: a `WHERE` on `lon` or `time` works too, but reads every point first, and for a point exactly on the edge of a box it sees a position that is rounded to a centimeter. DuckDB's own rules for files (`enable_external_access`, `allowed_directories`, `file_search_path`) don't reach into an extension: these functions read every `.gpt2` and `.gpsm` that the process can.
+A place is a box `[west, south, east, north]`, a polygon `[[lon, lat], …]` of 3 to 64 corners, or its WKB (`ST_AsWKB(geom)`: one ring, without holes). Leave it out for everywhere. What is too much work is refused, never counted in part: a table function then takes `effort := 2`, or up to 1000, for so many times more. (One limit of `gpstiles_scan` stays: an area whose edges cut the points into more than 4,194,304 runs has to be asked for in parts.) `t0` and `t1` are timestamps with or without a time zone, or dates, both included; without a zone they are UTC, and a date is its first second. The file's times are rounded down to its time step. A place, a time, a `filter` or a share that is `NULL` gives `NULL`, or no rows; a table function's path, `of`, `by`, `every`, `effort` and tile numbers can't be `NULL`. Each call answers from one version of the file, but if the file is replaced while a statement runs, two calls in it can see two versions. Give place and time as parameters: a `WHERE` on `lon` or `time` works too, but reads every point first, and for a point exactly on the edge of a box it sees a position that is rounded to a centimeter. Numbers are `DECIMAL`, or `BIGINT` without decimals, and names are an `ENUM`, so a sum is exact, and `avg` is the `DOUBLE` nearest to the exact average. `filter` says what the values must be: `'type:Tanker,Cargo;speed:0.5..12'` ([how it is written](include/gpstiles.h)). SQL's own `WHERE type = 'Tanker'` gives the same points, but reads all of the place first. DuckDB's own rules for files (`enable_external_access`, `allowed_directories`, `file_search_path`) don't reach into an extension: these functions read every `.gpt2` and `.gpsm` that the process can.
 
 </details>
 
 ### Ask from your own program
 
-`make lib` builds the same reader as a C library, without a server in between: 18 functions, and [one header](include/gpstiles.h) that is also the manual.
+`make lib` builds the same reader as a C library, without a server in between: 22 functions, and [one header](include/gpstiles.h) that is also the manual.
 
 ```c
 gpstiles_dataset *ships;
@@ -112,7 +135,7 @@ uint64_t n;
 gpstiles_time_quantiles(ships, &harbor, share, 2, when, &n, &err);   // exact, like SQL's percentile_disc
 ```
 
-It counts, makes histograms between any times you choose (days, months, shifts), finds exact quantiles of time, and hands out rows to as many threads as you like, each row once. It starts no threads, installs no handlers and leaves nothing behind when it is unloaded, so it can live inside a database or an interpreter.
+It counts, adds up values (the average speed of each type of ship), makes histograms between any times you choose (days, months, shifts), finds exact quantiles of time, and hands out rows to as many threads as you like, each row once. It starts no threads, installs no handlers and leaves nothing behind when it is unloaded, so it can live inside a database or an interpreter.
 
 ```bash
 make lib && sudo make install-lib     # into /usr/local; anywhere else: make install-lib PREFIX=$HOME/.local
@@ -236,8 +259,8 @@ All three datasets also built and passed `gpstiles verify` inside the same `4 Gi
 
 | Tool | Best when you need | How `gpstiles` differs |
 |---|---|---|
-| [ClickHouse / adsb.exposed](https://github.com/ClickHouse/adsb.exposed) | Arbitrary SQL (`WHERE fare > 20`), joins, streaming inserts | No database: one program of `≤ 512 KiB`, one file per dataset, about a fifth of the memory. Boxes in a window of time are faster if the file has its points by time, too, which takes more disk ([the race](#benchmarks)). Map tiles of all time come from a pyramid, without a scan |
-| PostGIS | Transactional CRUD, polygons/lines, spatial joins, CRS reprojection | The one join that it does, points in your zones, is counted once and then answered in milliseconds. Strictly read-only Web Mercator points + optional time; `29×–38×` smaller disk (`4.88` vs `186.43 GiB` on AIS) and `42×–94×` lower warm median latency |
+| [ClickHouse / adsb.exposed](https://github.com/ClickHouse/adsb.exposed) | Arbitrary SQL over any number of columns, joins, streaming inserts | No database: one program of `≤ 512 KiB`, one file per dataset, about a fifth of the memory. Boxes in a window of time are faster if the file has its points by time, too, which takes more disk ([the race](#benchmarks)). Map tiles of all time come from a pyramid, without a scan |
+| PostGIS | Transactional CRUD, polygons/lines, spatial joins, CRS reprojection | The one join that it does, points in your zones, is counted once and then answered in milliseconds. Strictly read-only Web Mercator points + optional time and up to 8 values; without values `29×–38×` smaller disk (`4.88` vs `186.43 GiB` on AIS) and `42×–94×` lower warm median latency |
 | [datamaps](https://github.com/e-n-f/datamaps) (Erica Fischer) | Minimalist CLI dot-density PNGs over an `mmap`-ed Z-order file | Builds on the same sorted Z-order idea; adds compressed `pread()` `.gpt2` with per-block CRC-32, exact box/hover counts, Wavelet-Matrix time filtering & histograms, streamed CSV export, GPX/quoted-CSV import, and an embedded Leaflet UI |
 | tippecanoe | Pre-built vector tiles with per-feature attributes (often dropping points at low zooms) | Draws every point on demand from sorted Z-order slices + sparse dense-tile pyramids with no point dropping |
 | [PMTiles](https://github.com/protomaps/PMTiles) | Ready-made tiles of any kind, straight from object storage | The [same way of hosting](#put-the-map-on-any-web-server), but the file holds the points, not pictures or shapes made of them: every time window, count, histogram and export is computed from them in the browser, exactly |
@@ -247,8 +270,8 @@ All three datasets also built and passed `gpstiles verify` inside the same `4 Gi
 
 ![How gpstiles works: quoted CSV/GPX import, radix + external merge build, verify, and pread + CLOCK cache HTTP/1.1 serve](docs/images/how-it-works.svg)
 
-1. **`import`** converts `(lon, lat[, time])` into 64-bit Web-Mercator Morton (Z-order) codes plus optional UTC timestamps; bad rows are counted by reason and skipped (or rejected atomically with `--strict`).
-2. **`build`** runs a parallel radix + external merge sort within `--mem`, writing a single CRC-32-protected `.gpt2` file: `FOR-64` delta-compressed superblocks, a sparse dense-tile pyramid, and an optional ≤ 16-bit Wavelet-Matrix time index.
+1. **`import`** converts `(lon, lat[, time[, values]])` into 64-bit Web-Mercator Morton (Z-order) codes plus optional UTC timestamps and up to 8 values; bad rows are counted by reason and skipped (or rejected atomically with `--strict`).
+2. **`build`** runs a parallel radix + external merge sort within `--mem`, writing a single CRC-32-protected `.gpt2` file: `FOR-64` delta-compressed superblocks, a sparse dense-tile pyramid, and, if the points have them, a ≤ 16-bit Wavelet-Matrix time index and their values with prepared sums.
 3. **`serve`** reads `.gpt2` strictly via `pread()` + a sharded CLOCK checked-data cache (zero `mmap` thrashing), answering over a non-blocking HTTP/1.1 keep-alive `poll()` reactor with inline `ETag`/`304`, `/healthz`, Prometheus `/metrics`, 8 tile/API workers (`/count` capped to 4), and 4 isolated streaming CSV export workers.
 
 ### Inside `.gpt2`: Morton Z-order + Wavelet Matrix
@@ -261,11 +284,11 @@ Number map squares in a "Z" pattern: two bits per zoom pick a quarter, so **ever
 
 **Start reading the C code at:**
 - [`geo_code()` in `src/geo.c`](src/geo.c#L74) — 64-bit Morton Z-order bit interleaving
-- [`gpt2_tile_counts()` in `src/gpt2.c`](src/gpt2.c#L4043) — `.gpt2` sparse-pyramid + superblock tile renderer
+- [`gpt2_tile_counts()` in `src/gpt2.c`](src/gpt2.c#L3946) — `.gpt2` sparse-pyramid + superblock tile renderer
 - [`count_cell()` in `src/render.c`](src/render.c#L26) — 30-line implicit quadtree subdivision (v1 `.gpt` engine)
 - [`for64_encode_super()` in `src/for64.c`](src/for64.c#L116) — superblocked Frame-of-Reference delta compression
 - [`wm_range_count_many()` in `src/wm.c`](src/wm.c#L2784) — level-synchronous empty-dropping Wavelet-Matrix time engine
-- [`server_run()` in `src/server.c`](src/server.c#L5589) — non-blocking HTTP/1.1 keep-alive `poll()` reactor + isolated worker pools
+- [`server_run()` in `src/server.c`](src/server.c#L2445) — non-blocking HTTP/1.1 keep-alive `poll()` reactor + isolated worker pools
 
 ## Real-world gallery
 
@@ -295,7 +318,7 @@ Number map squares in a "Z" pattern: two bits per zoom pick a quarter, so **ever
 | Command | Does |
 |---|---|
 | `gpstiles demo [--count N] [--port 8080] [-o OUT.gpt2] [--no-serve]` | Generate 2M synthetic timed global flights (`.gpt2`) and serve locally (auto-picks a free port if 8080 is busy) |
-| `gpstiles import (--lon-col C --lat-col C \| --polyline C \| --gpx) [--time-col C] [--delim D] [--skip N] [--strict] -o OUT.pts FILE...` | CSV/TSV (column index or header name, quoted fields, ISO-8601 UTC/offsets), polylines, or GPX → `.pts` |
+| `gpstiles import (--lon-col C --lat-col C \| --polyline C \| --gpx \| --raw SIZE) [--time-col C] [--value NAME=C[:DECIMALS[:LOW..HIGH]]]... [--category NAME=C[:MOST]]... [--names FILE] [--delim D] [--skip N] [--strict] -o OUT.pts FILE...` | CSV/TSV (column index or header name, quoted fields, ISO-8601 UTC/offsets), polylines, GPX, or binary records → `.pts`. `--value` and `--category` keep a number or a name of each point, beside its time ([above](#speeds-prices-types-what-the-points-say)) |
 | `gpstiles build [--mem 1G] [--tmp DIR] [--format v1\|v2] [--time-step S \| --grid A:S [--slot K]] [--by-time] [--seconds] -o OUT.gpt2 IN.pts...` | External merge sort + `FOR-64` + dense pyramid + optional Wavelet-Matrix time index (or epoch-slot segment with `--grid`). `--by-time` stores the points in the order of time, too: counts in boxes and tiles within a few hours get 3 to 40 times as fast, the file about twice as large. `--seconds` keeps each point's exact second |
 | `gpstiles manifest (add\|drop\|gc) MANIFEST.gpsm ...` | A dataset in up to 64 segments, one per piece of time: add new data and drop old data without building again. Each change is atomic and mostly reads only the files that come or go; a single `.gpt2` remains the default |
 | `gpstiles merge [--mem 1G] [--compact \| --rollup] [--grid A:S] [--by-time] [-o OUT.gpt2\|.gpsm] INPUT...` | Streaming merge of `.gpt2`/`.gpsm` inputs into one `.gpt2`; `--compact` joins a manifest's segments that share a slot; `--rollup` adds one file without times that makes maps and counts of all time as fast as with a single file; `--by-time` as for `build`; the points' seconds stay if all inputs have them, and a mixture is refused |
@@ -303,7 +326,8 @@ Number map squares in a "Z" pattern: two bits per zoom pick a quarter, so **ever
 | `gpstiles zones FILE.gpt2\|.gpsm ZONES [--t0 S --t1 S] [--every S] [--zone ID] [--csv]` | Answers from these tables, as JSON or CSV |
 | `gpstiles verify FILE.gpt\|.gpt2\|.gpsm` | Streaming check of sort order, header stats, every CRC-32 block, pyramid tile, WM chunk, and manifest segments |
 | `gpstiles serve [--host 127.0.0.1] [--port 8080] [--cache-mib 64] [--access-log] [--cors ORIGIN] [--allow-host HOST] [--allow-frame-origin ORIGIN] [--public-cache] [--basemap URL\|none] [--basemap-credit TEXT] FILE...` | Serve up to 32 `.gpt`/`.gpt2`/`.gpsm` datasets over HTTP/1.1 with atomic `.gpsm` hot-reload (`--port 0` picks a free port). `--basemap` takes the map's background from your own tile server, or none: then the page asks no other host for anything |
-| `gpstiles info / count / render / bench / where / --version` | Inspect metadata, count points in a tile, `--bbox W,S,E,N` or `--poly LON,LAT,...`, render PNGs, benchmark pure rendering, map `(lon, lat)` → `Z/X/Y` |
+| `gpstiles count FILE (Z X Y \| --bbox W,S,E,N \| --poly LON,LAT,...) [--t0 S --t1 S] [--where TEXT] [--of COLUMN] [--by CATEGORY \| --every S] [--csv]` | How many points there are, and with `--of` the sum, average, least and most of a column: one answer, one for each name, or one for each span of time. With any option from `--where` on, the place can be left out: then it is about all points |
+| `gpstiles info / render / bench / where / --version` | Inspect metadata, render PNGs, benchmark pure rendering, map `(lon, lat)` → `Z/X/Y` |
 
 ### HTTP endpoints
 
@@ -312,16 +336,19 @@ Number map squares in a "Z" pattern: two bits per zoom pick a quarter, so **ever
 | `GET /` | Embedded map-first Leaflet 1.9.4 analytics UI, painted in the browser from exact numbers (points under the mouse, points in view and other colors need no request): auto-discovered hotspot rings, wide bottom timeline dock with Peak Finder, Blue/Red Time Diff compare mode, boxes and polygons drawn on the map (exact count, density, histogram, export and a link that brings them back), Area A vs B comparison, opacity & cursor tooltip, CSV export, and toggleable Engine Inspector |
 | `GET /healthz` | `200 {"status":"ok","datasets":N}`, or `503` immediately if any dataset is corrupt or mutated on disk |
 | `GET /metrics` | Prometheus text exposition (request counts, latency histograms, inline 304s, cache & queue gauges, process RSS, build info) |
-| `GET /api/datasets` &amp; `/api/datasets/{id}` | Dataset metadata: bounds, start view, `max_pixel`, `format`, its version `v`, `.gpt2` `storage` stats, optional `time` span |
-| `GET /tiles/{id}/{z}/{x}/{y}.png[?t0=&t1=[&t0b=&t1b=]&max=&v=]` | 256×256 heat-map PNG (`X-Points`, reactor-inline `304`, `?v=` immutable), or exact diverging Blue/Red `B − A` diff PNG with `&t0b=&t1b=` (`t0/t1` = A, `t0b/t1b` = B; `X-Points`, `X-Points-A/B`, worker-side `304`, `?v=` immutable) |
-| `GET /tiles/{id}/{z}/{x}/{y}.counts[?t0=&t1=&v=]` | The same tile as 65,536 exact numbers, about as many bytes as the PNG ([format](docs/FORMAT.md)): what the page paints from. `examples/gpstiles-counts.js` reads it for MapLibre and deck.gl |
-| `GET /api/datasets/{id}/count?(bbox=w,s,e,n\|poly=lon0,lat0,...)[&t0=&t1=][&snapshot=V]` | Exact JSON point count inside `bbox` or a simple non-self-intersecting polygon (`3..64` vertices, implicit closure, `ST_Covers` boundary inclusion, `<= 3,199` decoded bytes, HTTP `422` work budgets) and optional closed time interval (`Server-Timing`) |
+| `GET /api/datasets` &amp; `/api/datasets/{id}` | Dataset metadata: bounds, start view, `max_pixel`, `format`, its version `v`, `.gpt2` `storage` stats, optional `time` span, and the `columns` of values if the points have any |
+| `GET /tiles/{id}/{z}/{x}/{y}.png[?t0=&t1=[&t0b=&t1b=]&where=&max=&v=]` | 256×256 heat-map PNG (`X-Points`, reactor-inline `304`, `?v=` immutable), or exact diverging Blue/Red `B − A` diff PNG with `&t0b=&t1b=` (`t0/t1` = A, `t0b/t1b` = B; `X-Points`, `X-Points-A/B`, worker-side `304`, `?v=` immutable) |
+| `GET /tiles/{id}/{z}/{x}/{y}.counts[?t0=&t1=&where=&of=&v=]` | The same tile as 65,536 exact numbers, about as many bytes as the PNG ([format](docs/FORMAT.md)): what the page paints from. `examples/gpstiles-counts.js` reads it for MapLibre and deck.gl. With `of=speed` it has each pixel's sum, too; the example doesn't read these |
+| `GET /api/datasets/{id}/count?(bbox=w,s,e,n\|poly=lon0,lat0,...)[&t0=&t1=][&where=TEXT][&snapshot=V]` | Exact JSON point count inside `bbox` or a simple non-self-intersecting polygon (`3..64` vertices, implicit closure, `ST_Covers` boundary inclusion, `<= 3,199` decoded bytes, HTTP `422` work budgets) and optional closed time interval (`Server-Timing`) |
 | `GET /api/datasets/{id}/histogram?(bbox=w,s,e,n\|poly=lon0,lat0,...)&bins=64\|128\|256[&snapshot=V]` | Wavelet-Matrix time distribution (`Σ counts == /count`, `Server-Timing`) |
+| `GET /api/datasets/{id}/values?[of=COLUMN][&by=CATEGORY\|&every=SECONDS][&where=TEXT][&bbox=w,s,e,n\|&poly=lon0,lat0,...][&t0=&t1=][&format=json\|csv][&snapshot=V]` | What the points' values add up to: `points, with_value, sum, avg, least, most`, once, for each name or for each span of time |
 | `GET /api/datasets/{id}/hotspots[?bbox=w,s,e,n][&t0=&t1=][&t0b=&t1b=][&k=1..8][&v=]` | Spatially separated top-K clusters (or surges & drops in diff mode) with exact boundary clipping inside `bbox` (`Server-Timing`, `ETag`, `?v=` immutable) |
 | `GET /api/datasets/{id}/zonal?zones=SET[&t0=&t1=][&every=SECONDS][&zone=ID][&format=json\|csv\|gpzone][&snapshot=V][&zv=ZV]` | Points in each zone of a set, for one window or for each `every` seconds of it, with the points in any zone and in several. `format=gpzone` gives the shapes. Without `zones=`: the sets there are |
-| `GET /api/datasets/{id}/export.csv?(bbox=w,s,e,n\|poly=lon0,lat0,...)[&limit=N][&t0=&t1=][&include_time=1][&snapshot=V]` | Streamed CSV (`lon,lat`, or `lon,lat,time_utc` with `&include_time=1`; headers `X-Total-Points`, `X-Rows`; polygon exports stage up to `65,536` rows pre-header) |
+| `GET /api/datasets/{id}/export.csv?(bbox=w,s,e,n\|poly=lon0,lat0,...)[&limit=N][&t0=&t1=][&where=TEXT][&include_time=1][&include_values=1][&snapshot=V]` | Streamed CSV (`lon,lat`, with `&include_time=1` also `time_utc`, and with `&include_values=1` the points' values; headers `X-Total-Points`, `X-Rows`; a polygon can have up to `65,536` rows, and one that is too much is refused before the first of them) |
 
-**Several questions about the same data:** a `.gpsm` can get new data between two requests. Pass the version you saw (`v` in `/api/datasets`) as `&snapshot=V`: every answer is then about exactly that version, or `409` with the new one. Tiles, counts, histograms, hotspots and zones also say theirs in the header `X-Snapshot`.
+**Only some of the points:** `where=type:Tanker,Cargo;speed:0.5..12` is allowed wherever points are counted, drawn or listed (not for histograms, hotspots and zones). For each column a name, a number, a range with one end or both, `any` for any value, or several of these with commas; an empty place in the list means "no value". Columns are parted by `;`, and all have to be met. In a name, `%2C`, `%3B` and `%25` stand for `,`, `;` and `%`; in an address they are escaped once more (`%252C`, `%253B`, `%2525`).
+
+**Several questions about the same data:** a `.gpsm` can get new data between two requests. Pass the version you saw (`v` in `/api/datasets`) as `&snapshot=V`: every answer is then about exactly that version, or `409` with the new one. Tiles, counts, values, histograms, hotspots and zones also say theirs in the header `X-Snapshot`.
 
 </details>
 

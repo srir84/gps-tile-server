@@ -26,6 +26,7 @@
 #include "gpt2.h"
 #include "import.h"
 #include "manifest.h"
+#include "rows_in_box.h"
 #include "mapstats.h"
 #include "tilefile.h"
 #include "unit_files.h"
@@ -94,12 +95,12 @@ struct exp_buf {
     size_t cap;
 };
 
-static int collect_man_row(uint32_t x, uint32_t y, int64_t ts, void *ctx)
+static int collect_man_row(const struct area_row *row, void *ctx)
 {
     struct exp_buf *b = ctx;
     if (b->n >= b->cap)
         return 1;
-    b->rows[b->n++] = (struct exp_row){x, y, ts};
+    b->rows[b->n++] = (struct exp_row){row->x, row->y, row->time};
     return 0;
 }
 
@@ -357,7 +358,7 @@ static void manifest_answers_do_not_depend_on_where_segments_count_time_from(voi
                 CHECK(manifest_area_count(man[v], &box, 1, t0, t1, &got) == AREA_OK);
                 CHECK_EQ_U64(want, got);
                 buf[v] = (struct exp_buf){rows + v * n, 0u, n};
-                CHECK(manifest_area_points_export(man[v], &box, 1, t0, t1, 1, n, collect_man_row, &buf[v], NULL) == AREA_POINTS_OK);
+                CHECK(rows_in_box(NULL, man[v], &box, 1, t0, t1, 1, n, collect_man_row, &buf[v], NULL) == AREA_OK);
                 CHECK_EQ_U64(want, buf[v].n);
                 CHECK(memcmp(rows, buf[v].rows, want * sizeof *rows) == 0);
             }
@@ -608,8 +609,8 @@ static void manifest_three_way_parity(void)
     struct exp_row *r3 = malloc(total_n * sizeof *r3);
     CHECK(r0 != NULL && r3 != NULL);
     struct exp_buf b0 = {r0, 0u, total_n}, b3 = {r3, 0u, total_n};
-    CHECK(area_points_checked_time(&tf_mono, &box, 1, t_a, t_b, 1, total_n, collect_man_row, &b0, NULL) == AREA_POINTS_OK);
-    CHECK(manifest_area_points_export(man3, &box, 1, t_a, t_b, 1, total_n, collect_man_row, &b3, NULL) == AREA_POINTS_OK);
+    CHECK(rows_in_box(&tf_mono, NULL, &box, 1, t_a, t_b, 1, total_n, collect_man_row, &b0, NULL) == AREA_OK);
+    CHECK(rows_in_box(NULL, man3, &box, 1, t_a, t_b, 1, total_n, collect_man_row, &b3, NULL) == AREA_OK);
     CHECK_EQ_U64(b0.n, b3.n);
     CHECK(memcmp(r0, r3, b0.n * sizeof *r0) == 0);
     free(r0);

@@ -25,25 +25,49 @@ static void *work_main(void *arg)
     return NULL;
 }
 
+#ifndef GPSTILES_LIB
+/* With `more` threads beside this one. */
+static void run_with(struct work *w, size_t more)
+{
+    pthread_t thread[RADIX_MAX_THREADS];
+    size_t started = 0u;
+    if (more > 0u) {
+        sigset_t before;
+        temp_hold_signals(&before); /* they are for the main thread */
+        while (started < more && sys_pthread_create(&thread[started], NULL, work_main, w) == 0)
+            started++;
+        pthread_sigmask(SIG_SETMASK, &before, NULL);
+    }
+    work_main(w);
+    for (size_t i = 0u; i < started; i++)
+        pthread_join(thread[i], NULL);
+}
+#endif
+
 void parallel_run(size_t jobs, void (*job)(void *ctx, size_t i), void *ctx)
 {
     struct work w = {.jobs = jobs, .job = job, .ctx = ctx};
 #ifdef GPSTILES_LIB /* a library starts no threads in somebody else's program */
     work_main(&w);
 #else
-    pthread_t thread[RADIX_MAX_THREADS];
-    size_t threads = radix_default_threads(), started = 0u;
-    if (threads > jobs)
-        threads = jobs;
-    if (threads > 1u) {
-        sigset_t before;
-        temp_hold_signals(&before); /* they are for the main thread */
-        while (started + 1u < threads && sys_pthread_create(&thread[started], NULL, work_main, &w) == 0)
-            started++;
-        pthread_sigmask(SIG_SETMASK, &before, NULL);
-    }
+    const size_t threads = radix_default_threads();
+    run_with(&w, jobs == 0u ? 0u : (threads < jobs ? threads : jobs) - 1u);
+#endif
+}
+
+void parallel_answer(size_t jobs, void (*job)(void *ctx, size_t i), void *ctx)
+{
+    struct work w = {.jobs = jobs, .job = job, .ctx = ctx};
+#ifdef GPSTILES_LIB
     work_main(&w);
-    for (size_t i = 0u; i < started; i++)
-        pthread_join(thread[i], NULL);
+#else
+    static _Atomic unsigned busy; /* threads that work for such calls now, the callers' own among them */
+    const unsigned most = radix_processors() / 2u, want = jobs == 0u ? 0u : jobs < RADIX_MAX_THREADS ? (unsigned)jobs - 1u : RADIX_MAX_THREADS - 1u;
+    unsigned now = atomic_fetch_add(&busy, 1u) + 1u, more;
+    do {
+        more = now >= most ? 0u : want < most - now ? want : most - now;
+    } while (more > 0u && !atomic_compare_exchange_weak(&busy, &now, now + more));
+    run_with(&w, more);
+    atomic_fetch_sub(&busy, more + 1u);
 #endif
 }

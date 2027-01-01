@@ -9,23 +9,14 @@
 
 #define RADIX_MAX_THREADS 8u /* cap worker threads to keep contention and per-thread overhead small */
 
-/* A 128-bit sortable (code, timestamp) pair: tkey = (uint64_t)ts ^ (UINT64_C(1) << 63) maps signed
- * int64_t timestamps monotonically into unsigned order so ties on code break deterministically by ts. */
-struct radix_pair {
-    uint64_t code;
-    uint64_t tkey;
-};
-
+/* How many processors there are, at least 1. (In the library always 1: it starts no threads.) */
+unsigned radix_processors(void);
 /* Recommended thread count from online CPUs, clamped to [1, RADIX_MAX_THREADS]. */
 unsigned radix_default_threads(void);
 
-/* Sorts data[0..n) in ascending order in place using up to `threads` threads (0 uses
- * radix_default_threads(), values > RADIX_MAX_THREADS are clamped). Deterministic output; never
- * fails or drops elements even on OOM or pthread_create failure. */
-void radix_sort_u64(uint64_t *data, size_t n, unsigned threads);
-
-/* Sorts pairs[0..n) in ascending lexicographic (code, tkey) order in place using up to `threads`
- * threads (O(1) heap scratch, 0 bytes O(n) temp buffer). Deterministic across all thread counts. */
-void radix_sort_pairs(struct radix_pair *data, size_t n, unsigned threads);
+/* Sorts n records of `words` numbers (1 to 3), which lie one after the other from `data` on, in ascending order in place: the first number decides
+ * first. Uses up to `threads` threads (0 uses radix_default_threads(), values > RADIX_MAX_THREADS are clamped) and no buffer that grows with n.
+ * The result doesn't depend on the threads; never fails or drops records even on OOM or pthread_create failure. */
+void radix_sort_records(uint64_t *data, size_t n, unsigned words, unsigned threads);
 
 #endif

@@ -624,6 +624,309 @@
       "error_match": "invalid or adjacent zero-run"
     },
     {
+      "name": "counts_c7_sums",
+      "file": "counts_c7_sums.counts",
+      "kind": "counts",
+      "expect": "ok",
+      "format": "counts",
+      "z": 6,
+      "x": 33,
+      "y": 21,
+      "t0": 0,
+      "t1": 0,
+      "count": 3,
+      "max_cell": 2,
+      "codec": 0,
+      "base": -50,
+      "decimals": 1,
+      "nz_sample": {
+        "0": 1,
+        "1": 2
+      },
+      "sums_sample": {
+        "0": 0,
+        "1": 5
+      }
+    },
+    {
+      "name": "counts_c8_sums_largest",
+      "file": "counts_c8_sums_largest.counts",
+      "kind": "counts",
+      "expect": "ok",
+      "format": "counts",
+      "z": 6,
+      "x": 33,
+      "y": 21,
+      "t0": -5,
+      "t1": 1704067200,
+      "count": 3,
+      "max_cell": 3,
+      "codec": 0,
+      "base": -4611686018427387904,
+      "decimals": 9,
+      "nz_sample": {
+        "65535": 3
+      },
+      "sums_sample": {
+        "65535": 12884901882
+      }
+    },
+    {
+      "name": "counts_c9_sums_zlib",
+      "file": "counts_c9_sums_zlib.counts",
+      "kind": "counts",
+      "expect": "ok",
+      "format": "counts",
+      "z": 6,
+      "x": 33,
+      "y": 21,
+      "t0": 0,
+      "t1": 0,
+      "count": 300,
+      "max_cell": 5,
+      "codec": 1,
+      "base": 4611686018427387904,
+      "decimals": 0,
+      "nz_sample": {
+        "0": 1,
+        "7": 2,
+        "14": 3,
+        "21": 4,
+        "28": 5
+      },
+      "sums_sample": {
+        "0": 0,
+        "7": 1000,
+        "14": 2000,
+        "21": 3000,
+        "28": 4000
+      }
+    },
+    {
+      "name": "counts_c10_sums_of_no_points",
+      "file": "counts_c10_sums_of_no_points.counts",
+      "kind": "counts",
+      "expect": "ok",
+      "format": "counts",
+      "z": 6,
+      "x": 33,
+      "y": 21,
+      "t0": 0,
+      "t1": 0,
+      "count": 0,
+      "max_cell": 0,
+      "codec": 0,
+      "base": 12345,
+      "decimals": 2,
+      "nz_sample": {},
+      "sums_sample": {}
+    },
+    {
+      "name": "counts_c11_sums_everywhere",
+      "file": "counts_c11_sums_everywhere.counts",
+      "kind": "counts",
+      "expect": "ok",
+      "format": "counts",
+      "z": 6,
+      "x": 33,
+      "y": 21,
+      "t0": 0,
+      "t1": 0,
+      "count": 72057594038124539,
+      "max_cell": 1099511627782,
+      "codec": 1,
+      "base": -1,
+      "decimals": 3,
+      "nz_sample": {
+        "0": 1099511627776,
+        "1": 1099511627777,
+        "2": 1099511627778,
+        "3": 1099511627779,
+        "4": 1099511627780
+      },
+      "sums_sample": {
+        "0": 4611686018427387904,
+        "1": 4611686018427387907,
+        "2": 4611686018427387910,
+        "3": 4611686018427387913,
+        "4": 4611686018427387916
+      }
+    },
+    {
+      "name": "counts_c12_sums_of_64_bytes",
+      "file": "counts_c12_sums_of_64_bytes.counts",
+      "kind": "counts",
+      "expect": "ok",
+      "format": "counts",
+      "z": 6,
+      "x": 33,
+      "y": 21,
+      "t0": 0,
+      "t1": 0,
+      "count": 30,
+      "max_cell": 1,
+      "codec": 0,
+      "base": 0,
+      "decimals": 0,
+      "nz_sample": {
+        "0": 1,
+        "1": 1,
+        "2": 1,
+        "3": 1,
+        "4": 1
+      },
+      "sums_sample": {
+        "0": 128,
+        "1": 0,
+        "2": 1,
+        "3": 2,
+        "4": 3
+      }
+    },
+    {
+      "name": "counts_c13_sums_of_65_bytes",
+      "file": "counts_c13_sums_of_65_bytes.counts",
+      "kind": "counts",
+      "expect": "ok",
+      "format": "counts",
+      "z": 6,
+      "x": 33,
+      "y": 21,
+      "t0": 0,
+      "t1": 0,
+      "count": 31,
+      "max_cell": 1,
+      "codec": 1,
+      "base": 0,
+      "decimals": 0,
+      "nz_sample": {
+        "0": 1,
+        "1": 1,
+        "2": 1,
+        "3": 1,
+        "4": 1
+      },
+      "sums_sample": {
+        "0": 0,
+        "1": 1,
+        "2": 2,
+        "3": 3,
+        "4": 4
+      }
+    },
+    {
+      "name": "counts_n12_sum_missing",
+      "file": "counts_n12_sum_missing.counts",
+      "kind": "counts",
+      "expect": "err",
+      "error_match": "fewer than cells with points"
+    },
+    {
+      "name": "counts_n13_sum_more",
+      "file": "counts_n13_sum_more.counts",
+      "kind": "counts",
+      "expect": "err",
+      "error_match": "more than cells with points"
+    },
+    {
+      "name": "counts_n14_sum_overlong",
+      "file": "counts_n14_sum_overlong.counts",
+      "kind": "counts",
+      "expect": "err",
+      "error_match": "isn't canonical"
+    },
+    {
+      "name": "counts_n15_sum_too_large",
+      "file": "counts_n15_sum_too_large.counts",
+      "kind": "counts",
+      "expect": "err",
+      "error_match": "can't add up to"
+    },
+    {
+      "name": "counts_n16_sum_cut",
+      "file": "counts_n16_sum_cut.counts",
+      "kind": "counts",
+      "expect": "err",
+      "error_match": "end within a number"
+    },
+    {
+      "name": "counts_n17_sums_decimals",
+      "file": "counts_n17_sums_decimals.counts",
+      "kind": "counts",
+      "expect": "err",
+      "error_match": "sums with 10 decimals"
+    },
+    {
+      "name": "counts_n18_sums_base",
+      "file": "counts_n18_sums_base.counts",
+      "kind": "counts",
+      "expect": "err",
+      "error_match": "counted from 4611686018427387905"
+    },
+    {
+      "name": "counts_n19_base_without_sums",
+      "file": "counts_n19_base_without_sums.counts",
+      "kind": "counts",
+      "expect": "err",
+      "error_match": "reserved"
+    },
+    {
+      "name": "counts_n20_sums_reserved",
+      "file": "counts_n20_sums_reserved.counts",
+      "kind": "counts",
+      "expect": "err",
+      "error_match": "reserved"
+    },
+    {
+      "name": "counts_n21_unknown_flag",
+      "file": "counts_n21_unknown_flag.counts",
+      "kind": "counts",
+      "expect": "err",
+      "error_match": "unknown GPSCNT1 flag"
+    },
+    {
+      "name": "counts_n22_sums_times",
+      "file": "counts_n22_sums_times.counts",
+      "kind": "counts",
+      "expect": "err",
+      "error_match": "non-zero t0/t1"
+    },
+    {
+      "name": "counts_n23_sums_crc",
+      "file": "counts_n23_sums_crc.counts",
+      "kind": "counts",
+      "expect": "err",
+      "error_match": "raw_crc32 mismatch"
+    },
+    {
+      "name": "counts_n24_sums_too_long",
+      "file": "counts_n24_sums_too_long.counts",
+      "kind": "counts",
+      "expect": "err",
+      "error_match": "raw_len 1310721 out of bounds"
+    },
+    {
+      "name": "counts_n25_sums_endless_token",
+      "file": "counts_n25_sums_endless_token.counts",
+      "kind": "counts",
+      "expect": "err",
+      "error_match": "GPSCNT1 tokens have a LEB128 number that isn't canonical"
+    },
+    {
+      "name": "counts_n26_sums_not_packed",
+      "file": "counts_n26_sums_not_packed.counts",
+      "kind": "counts",
+      "expect": "err",
+      "error_match": "non-deterministic codec"
+    },
+    {
+      "name": "counts_n27_sums_packed",
+      "file": "counts_n27_sums_packed.counts",
+      "kind": "counts",
+      "expect": "err",
+      "error_match": "non-deterministic codec"
+    },
+    {
       "name": "gpt2_epoch_slot_ok",
       "file": "gpt2_epoch_slot_ok.gpt2",
       "kind": "gpt2",
@@ -1191,6 +1494,951 @@
       "kind": "gpt2",
       "expect": "err",
       "error_match": "out of time order"
+    },
+    {
+      "name": "gpt2_values_ok",
+      "file": "gpt2_values_ok.gpt2",
+      "kind": "gpt2",
+      "expect": "ok",
+      "format": "gpt2",
+      "count": 300,
+      "columns": [
+        {
+          "name": "speed",
+          "kind": "numbers",
+          "lowest": 0,
+          "most": 1023,
+          "decimals": 1,
+          "names": []
+        },
+        {
+          "name": "kind",
+          "kind": "names",
+          "lowest": 1,
+          "most": 9,
+          "decimals": 0,
+          "names": [
+            "Cargo",
+            "Cargo 2",
+            "F\u00e4hre",
+            "Pilot boat",
+            "Tanker",
+            "Tug, or \"push boat\""
+          ]
+        },
+        {
+          "name": "delta",
+          "kind": "numbers",
+          "lowest": -100,
+          "most": 201,
+          "decimals": 2,
+          "names": []
+        }
+      ],
+      "values_crc32": 902682484,
+      "times_crc32": 496533686,
+      "sections": [
+        "VALS"
+      ]
+    },
+    {
+      "name": "pts_values_ok",
+      "file": "pts_values_ok.pts",
+      "kind": "pts",
+      "expect": "ok",
+      "format": "pts_values",
+      "count": 300
+    },
+    {
+      "name": "gpt2_values_both_ok",
+      "file": "gpt2_values_both_ok.gpt2",
+      "kind": "gpt2",
+      "expect": "ok",
+      "format": "gpt2",
+      "count": 300,
+      "columns": [
+        {
+          "name": "speed",
+          "kind": "numbers",
+          "lowest": 0,
+          "most": 1023,
+          "decimals": 1,
+          "names": []
+        },
+        {
+          "name": "kind",
+          "kind": "names",
+          "lowest": 1,
+          "most": 9,
+          "decimals": 0,
+          "names": [
+            "Cargo",
+            "Cargo 2",
+            "F\u00e4hre",
+            "Pilot boat",
+            "Tanker",
+            "Tug, or \"push boat\""
+          ]
+        },
+        {
+          "name": "delta",
+          "kind": "numbers",
+          "lowest": -100,
+          "most": 201,
+          "decimals": 2,
+          "names": []
+        }
+      ],
+      "values_crc32": 4106265183,
+      "times_crc32": 1147058023,
+      "sections": [
+        "SECS",
+        "TORD",
+        "VALS"
+      ],
+      "without_times": true
+    },
+    {
+      "name": "gpt2_values_eight_ok",
+      "file": "gpt2_values_eight_ok.gpt2",
+      "kind": "gpt2",
+      "expect": "ok",
+      "format": "gpt2",
+      "count": 70,
+      "columns": [
+        {
+          "name": "a",
+          "kind": "numbers",
+          "lowest": 0,
+          "most": 255,
+          "decimals": 1,
+          "names": []
+        },
+        {
+          "name": "b",
+          "kind": "numbers",
+          "lowest": 200,
+          "most": 255,
+          "decimals": 1,
+          "names": []
+        },
+        {
+          "name": "c",
+          "kind": "numbers",
+          "lowest": 400,
+          "most": 255,
+          "decimals": 1,
+          "names": []
+        },
+        {
+          "name": "d",
+          "kind": "numbers",
+          "lowest": -100,
+          "most": 255,
+          "decimals": 2,
+          "names": []
+        },
+        {
+          "name": "e",
+          "kind": "numbers",
+          "lowest": -120,
+          "most": 255,
+          "decimals": 2,
+          "names": []
+        },
+        {
+          "name": "f_1",
+          "kind": "numbers",
+          "lowest": 0,
+          "most": 1023,
+          "decimals": 1,
+          "names": []
+        },
+        {
+          "name": "kind",
+          "kind": "names",
+          "lowest": 1,
+          "most": 15,
+          "decimals": 0,
+          "names": [
+            "Cargo",
+            "Cargo 2",
+            "F\u00e4hre",
+            "Pilot boat",
+            "Tanker",
+            "Tug, or \"push boat\""
+          ]
+        },
+        {
+          "name": "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+          "kind": "numbers",
+          "lowest": 5,
+          "most": 1023,
+          "decimals": 1,
+          "names": []
+        }
+      ],
+      "values_crc32": 1453838295,
+      "times_crc32": 2126354935,
+      "sections": [
+        "VALS"
+      ]
+    },
+    {
+      "name": "gpt2_values_large_ok",
+      "file": "gpt2_values_large_ok.gpt2",
+      "kind": "gpt2",
+      "expect": "ok",
+      "format": "gpt2",
+      "count": 70,
+      "columns": [
+        {
+          "name": "speed",
+          "kind": "numbers",
+          "lowest": 131762457669352918,
+          "most": 1023,
+          "decimals": 0,
+          "names": []
+        }
+      ],
+      "values_crc32": 2071705465,
+      "times_crc32": 2126354935,
+      "sections": [
+        "VALS"
+      ]
+    },
+    {
+      "name": "gpt2_values_same_ok",
+      "file": "gpt2_values_same_ok.gpt2",
+      "kind": "gpt2",
+      "expect": "ok",
+      "format": "gpt2",
+      "count": 70,
+      "columns": [
+        {
+          "name": "speed",
+          "kind": "numbers",
+          "lowest": 0,
+          "most": 1023,
+          "decimals": 1,
+          "names": []
+        },
+        {
+          "name": "kind",
+          "kind": "names",
+          "lowest": 1,
+          "most": 9,
+          "decimals": 0,
+          "names": []
+        },
+        {
+          "name": "delta",
+          "kind": "numbers",
+          "lowest": -100,
+          "most": 201,
+          "decimals": 2,
+          "names": []
+        }
+      ],
+      "values_crc32": 3610430684,
+      "times_crc32": 2126354935,
+      "sections": [
+        "VALS"
+      ]
+    },
+    {
+      "name": "gpt2_values_edges_ok",
+      "file": "gpt2_values_edges_ok.gpt2",
+      "kind": "gpt2",
+      "expect": "ok",
+      "format": "gpt2",
+      "count": 1,
+      "columns": [
+        {
+          "name": "high",
+          "kind": "numbers",
+          "lowest": 4611686018427387904,
+          "most": 2,
+          "decimals": 0,
+          "names": []
+        },
+        {
+          "name": "low",
+          "kind": "numbers",
+          "lowest": -4611686018427387904,
+          "most": 2,
+          "decimals": 9,
+          "names": []
+        }
+      ],
+      "values_crc32": 2679881585,
+      "times_crc32": 2095279200,
+      "sections": [
+        "VALS"
+      ]
+    },
+    {
+      "name": "gpt2_values_many_names_ok",
+      "file": "gpt2_values_many_names_ok.gpt2",
+      "kind": "gpt2",
+      "expect": "ok",
+      "format": "gpt2",
+      "count": 70,
+      "columns": [
+        {
+          "name": "type",
+          "kind": "names",
+          "lowest": 1,
+          "most": 70,
+          "decimals": 0,
+          "names": [
+            "100",
+            "101",
+            "102",
+            "103",
+            "104",
+            "105",
+            "106",
+            "107",
+            "108",
+            "109",
+            "110",
+            "111",
+            "112",
+            "113",
+            "114",
+            "115",
+            "116",
+            "117",
+            "118",
+            "119",
+            "120",
+            "121",
+            "122",
+            "123",
+            "124",
+            "125",
+            "126",
+            "127",
+            "128",
+            "129",
+            "130",
+            "131",
+            "132",
+            "133",
+            "134",
+            "135",
+            "136",
+            "137",
+            "138",
+            "139",
+            "140",
+            "141",
+            "142",
+            "143",
+            "144",
+            "145",
+            "146",
+            "147",
+            "148",
+            "149",
+            "150",
+            "151",
+            "152",
+            "153",
+            "154",
+            "155",
+            "156",
+            "157",
+            "158",
+            "159",
+            "160",
+            "161",
+            "162",
+            "163",
+            "164",
+            "165",
+            "166",
+            "167",
+            "168",
+            "169"
+          ]
+        }
+      ],
+      "values_crc32": 3323377142,
+      "times_crc32": 2126354935,
+      "sections": [
+        "VALS"
+      ]
+    },
+    {
+      "name": "gpt2_values_no_columns",
+      "file": "gpt2_values_no_columns.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "head of the list"
+    },
+    {
+      "name": "gpt2_values_list_reserved",
+      "file": "gpt2_values_list_reserved.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "head of the list"
+    },
+    {
+      "name": "gpt2_values_list_too_long",
+      "file": "gpt2_values_list_too_long.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "head of the list"
+    },
+    {
+      "name": "gpt2_values_list_of_more_than_16_mib",
+      "file": "gpt2_values_list_of_more_than_16_mib.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "head of the list"
+    },
+    {
+      "name": "gpt2_values_list_not_of_8_bytes",
+      "file": "gpt2_values_list_not_of_8_bytes.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "head of the list"
+    },
+    {
+      "name": "gpt2_values_name_with_a_capital",
+      "file": "gpt2_values_name_with_a_capital.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "wrong name"
+    },
+    {
+      "name": "gpt2_values_name_begins_with_a_digit",
+      "file": "gpt2_values_name_begins_with_a_digit.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "wrong name"
+    },
+    {
+      "name": "gpt2_values_name_goes_on_after_its_end",
+      "file": "gpt2_values_name_goes_on_after_its_end.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "wrong name"
+    },
+    {
+      "name": "gpt2_values_name_twice",
+      "file": "gpt2_values_name_twice.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "wrong name"
+    },
+    {
+      "name": "gpt2_values_name_that_all_points_have",
+      "file": "gpt2_values_name_that_all_points_have.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "wrong name"
+    },
+    {
+      "name": "gpt2_values_kind_3",
+      "file": "gpt2_values_kind_3.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "can't be what"
+    },
+    {
+      "name": "gpt2_values_numbers_with_names",
+      "file": "gpt2_values_numbers_with_names.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "can't be what"
+    },
+    {
+      "name": "gpt2_values_numbers_with_10_decimals",
+      "file": "gpt2_values_numbers_with_10_decimals.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "can't be what"
+    },
+    {
+      "name": "gpt2_values_numbers_that_begin_too_low",
+      "file": "gpt2_values_numbers_that_begin_too_low.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "can't be what"
+    },
+    {
+      "name": "gpt2_values_numbers_that_begin_too_high",
+      "file": "gpt2_values_numbers_that_begin_too_high.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "can't be what"
+    },
+    {
+      "name": "gpt2_values_numbers_without_any",
+      "file": "gpt2_values_numbers_without_any.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "can't be what"
+    },
+    {
+      "name": "gpt2_values_sums_too_large",
+      "file": "gpt2_values_sums_too_large.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "sum of all points"
+    },
+    {
+      "name": "gpt2_values_sums_too_low",
+      "file": "gpt2_values_sums_too_low.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "sum of all points"
+    },
+    {
+      "name": "gpt2_values_category_that_begins_with_2",
+      "file": "gpt2_values_category_that_begins_with_2.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "can't be what"
+    },
+    {
+      "name": "gpt2_values_category_with_decimals",
+      "file": "gpt2_values_category_with_decimals.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "can't be what"
+    },
+    {
+      "name": "gpt2_values_category_of_65536",
+      "file": "gpt2_values_category_of_65536.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "can't be what"
+    },
+    {
+      "name": "gpt2_values_more_names_than_room",
+      "file": "gpt2_values_more_names_than_room.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "can't be what"
+    },
+    {
+      "name": "gpt2_values_record_reserved",
+      "file": "gpt2_values_record_reserved.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "can't be what"
+    },
+    {
+      "name": "gpt2_values_names_longer_than_their_room",
+      "file": "gpt2_values_names_longer_than_their_room.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "too long, or empty"
+    },
+    {
+      "name": "gpt2_values_names_shorter_than_their_room",
+      "file": "gpt2_values_names_shorter_than_their_room.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "don't fill their room"
+    },
+    {
+      "name": "gpt2_values_list_padding",
+      "file": "gpt2_values_list_padding.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "behind the last name"
+    },
+    {
+      "name": "gpt2_values_list_with_8_bytes_more",
+      "file": "gpt2_values_list_with_8_bytes_more.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "behind the last name"
+    },
+    {
+      "name": "gpt2_values_names_out_of_order",
+      "file": "gpt2_values_names_out_of_order.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "out of order"
+    },
+    {
+      "name": "gpt2_values_a_name_twice",
+      "file": "gpt2_values_a_name_twice.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "out of order"
+    },
+    {
+      "name": "gpt2_values_name_empty",
+      "file": "gpt2_values_name_empty.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "too long, or empty"
+    },
+    {
+      "name": "gpt2_values_name_of_201_bytes",
+      "file": "gpt2_values_name_of_201_bytes.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "too long, or empty"
+    },
+    {
+      "name": "gpt2_values_name_not_utf_8",
+      "file": "gpt2_values_name_not_utf_8.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "isn't UTF-8"
+    },
+    {
+      "name": "gpt2_values_name_with_a_line_break",
+      "file": "gpt2_values_name_with_a_line_break.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "control character"
+    },
+    {
+      "name": "gpt2_values_nine_columns",
+      "file": "gpt2_values_nine_columns.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "head of the list"
+    },
+    {
+      "name": "gpt2_values_more_than_64_bits",
+      "file": "gpt2_values_more_than_64_bits.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "more than 64 bits"
+    },
+    {
+      "name": "gpt2_values_list_crc",
+      "file": "gpt2_values_list_crc.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "chunk 0 CRC-32"
+    },
+    {
+      "name": "gpt2_values_page_of_another_place",
+      "file": "gpt2_values_page_of_another_place.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "chunk 2 CRC-32"
+    },
+    {
+      "name": "gpt2_values_crc_of_all",
+      "file": "gpt2_values_crc_of_all.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "CRC-32 of all chunks"
+    },
+    {
+      "name": "gpt2_values_no_room_for_the_pages",
+      "file": "gpt2_values_no_room_for_the_pages.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "no room for the pages"
+    },
+    {
+      "name": "gpt2_values_page_for_blocks_elsewhere",
+      "file": "gpt2_values_page_for_blocks_elsewhere.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "don't begin where"
+    },
+    {
+      "name": "gpt2_values_page_with_a_block_more",
+      "file": "gpt2_values_page_with_a_block_more.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "more behind its last block"
+    },
+    {
+      "name": "gpt2_values_page_reserved",
+      "file": "gpt2_values_page_reserved.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "more behind its last block"
+    },
+    {
+      "name": "gpt2_values_more_without_a_value_than_points",
+      "file": "gpt2_values_more_without_a_value_than_points.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "a block that can't be"
+    },
+    {
+      "name": "gpt2_values_least_above_most",
+      "file": "gpt2_values_least_above_most.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "a block that can't be"
+    },
+    {
+      "name": "gpt2_values_a_number_above_the_columns",
+      "file": "gpt2_values_a_number_above_the_columns.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "a block that can't be"
+    },
+    {
+      "name": "gpt2_values_a_number_without_a_name",
+      "file": "gpt2_values_a_number_without_a_name.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "a block that can't be"
+    },
+    {
+      "name": "gpt2_values_another_none",
+      "file": "gpt2_values_another_none.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "isn't what its numbers make"
+    },
+    {
+      "name": "gpt2_values_another_sum",
+      "file": "gpt2_values_another_sum.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "isn't what its numbers make"
+    },
+    {
+      "name": "gpt2_values_another_set",
+      "file": "gpt2_values_another_set.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "isn't what its numbers make"
+    },
+    {
+      "name": "gpt2_values_another_most",
+      "file": "gpt2_values_another_most.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "isn't what its numbers make"
+    },
+    {
+      "name": "gpt2_values_block_crc",
+      "file": "gpt2_values_block_crc.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "CRC-32 mismatch, or is outside"
+    },
+    {
+      "name": "gpt2_values_gap_before_the_blocks",
+      "file": "gpt2_values_gap_before_the_blocks.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "don't begin where"
+    },
+    {
+      "name": "gpt2_values_a_page_too_many",
+      "file": "gpt2_values_a_page_too_many.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "don't begin where"
+    },
+    {
+      "name": "gpt2_values_a_byte_behind_the_blocks",
+      "file": "gpt2_values_a_byte_behind_the_blocks.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "goes on behind the last block"
+    },
+    {
+      "name": "gpt2_values_width_of_33_bits",
+      "file": "gpt2_values_width_of_33_bits.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "shorter than its frames"
+    },
+    {
+      "name": "gpt2_values_width_with_bit_6",
+      "file": "gpt2_values_width_with_bit_6.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "shorter than its frames"
+    },
+    {
+      "name": "gpt2_values_width_a_bit_more_than_needed",
+      "file": "gpt2_values_width_a_bit_more_than_needed.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "isn't what its numbers make"
+    },
+    {
+      "name": "gpt2_values_bases_padding",
+      "file": "gpt2_values_bases_padding.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "isn't what its numbers make"
+    },
+    {
+      "name": "gpt2_values_bits_behind_the_last_point",
+      "file": "gpt2_values_bits_behind_the_last_point.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "isn't what its numbers make"
+    },
+    {
+      "name": "gpt2_values_block_with_a_byte_more",
+      "file": "gpt2_values_block_with_a_byte_more.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "longer than its frames"
+    },
+    {
+      "name": "gpt2_values_block_with_a_byte_less",
+      "file": "gpt2_values_block_with_a_byte_less.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "shorter than its frames"
+    },
+    {
+      "name": "gpt2_values_mixed_without_one",
+      "file": "gpt2_values_mixed_without_one.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "isn't what its numbers make"
+    },
+    {
+      "name": "gpt2_values_the_same_and_stored",
+      "file": "gpt2_values_the_same_and_stored.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "isn't what its numbers make"
+    },
+    {
+      "name": "gpt2_values_different_and_not_stored",
+      "file": "gpt2_values_different_and_not_stored.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "isn't what its numbers make"
+    },
+    {
+      "name": "gpt2_values_out_of_order",
+      "file": "gpt2_values_out_of_order.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "points 0 and 1 are out of order"
+    },
+    {
+      "name": "gpt2_values_others_by_time",
+      "file": "gpt2_values_others_by_time.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "have others than by place"
+    },
+    {
+      "name": "gpt2_values_page_begins_outside",
+      "file": "gpt2_values_page_begins_outside.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "don't begin where"
+    },
+    {
+      "name": "gpt2_values_without_times",
+      "file": "gpt2_values_without_times.gpt2",
+      "kind": "gpt2",
+      "expect": "err",
+      "error_match": "without times"
+    },
+    {
+      "name": "pts_values_empty",
+      "file": "pts_values_empty.pts",
+      "kind": "pts",
+      "expect": "ok",
+      "format": "pts_values",
+      "count": 0,
+      "codes": []
+    },
+    {
+      "name": "pts_values_version_3",
+      "file": "pts_values_version_3.pts",
+      "kind": "pts_timed",
+      "expect": "err",
+      "error_match": "version 3"
+    },
+    {
+      "name": "pts_values_records_of_16_bytes",
+      "file": "pts_values_records_of_16_bytes.pts",
+      "kind": "pts_timed",
+      "expect": "err",
+      "error_match": "with records of 16"
+    },
+    {
+      "name": "pts_values_a_point_more",
+      "file": "pts_values_a_point_more.pts",
+      "kind": "pts_timed",
+      "expect": "err",
+      "error_match": "don't match the file's size"
+    },
+    {
+      "name": "pts_values_reserved",
+      "file": "pts_values_reserved.pts",
+      "kind": "pts_timed",
+      "expect": "err",
+      "error_match": "reserved bytes"
+    },
+    {
+      "name": "pts_values_first_time",
+      "file": "pts_values_first_time.pts",
+      "kind": "pts_timed",
+      "expect": "err",
+      "error_match": "aren't those of the points"
+    },
+    {
+      "name": "pts_values_last_time",
+      "file": "pts_values_last_time.pts",
+      "kind": "pts_timed",
+      "expect": "err",
+      "error_match": "aren't those of the points"
+    },
+    {
+      "name": "pts_values_a_wrong_list",
+      "file": "pts_values_a_wrong_list.pts",
+      "kind": "pts_timed",
+      "expect": "err",
+      "error_match": "can't be what its record says"
+    },
+    {
+      "name": "pts_values_a_number_without_a_name",
+      "file": "pts_values_a_number_without_a_name.pts",
+      "kind": "pts_timed",
+      "expect": "err",
+      "error_match": "column kind doesn't have"
+    },
+    {
+      "name": "pts_values_a_number_above_the_columns",
+      "file": "pts_values_a_number_above_the_columns.pts",
+      "kind": "pts_timed",
+      "expect": "err",
+      "error_match": "column delta doesn't have"
+    },
+    {
+      "name": "pts_values_bits_above_the_columns",
+      "file": "pts_values_bits_above_the_columns.pts",
+      "kind": "pts_timed",
+      "expect": "err",
+      "error_match": "bits above"
+    },
+    {
+      "name": "pts_values_header_crc",
+      "file": "pts_values_header_crc.pts",
+      "kind": "pts_timed",
+      "expect": "err",
+      "error_match": "header CRC-32"
+    },
+    {
+      "name": "pts_values_list_crc",
+      "file": "pts_values_list_crc.pts",
+      "kind": "pts_timed",
+      "expect": "err",
+      "error_match": "list of columns has a CRC-32"
     },
     {
       "name": "manifest_1seg_notes",

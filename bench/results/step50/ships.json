@@ -1,0 +1,256 @@
+{
+ "program": "gpstiles 2.3.0-367-g322f4ce",
+ "machine": "Darwin arm64",
+ "points": 1216355854,
+ "bytes": 6825673536,
+ "by_time": false,
+ "cache_mib": 64,
+ "classes": {
+  "region, one day, points": {
+   "questions": 100,
+   "p50_ms": 1.692,
+   "p95_ms": 9.255,
+   "max_ms": 9.879,
+   "refused": 0
+  },
+  "region, one day, average": {
+   "questions": 100,
+   "p50_ms": 107.224,
+   "p95_ms": 410.629,
+   "max_ms": 493.843,
+   "refused": 0
+  },
+  "region, one day, tankers under way": {
+   "questions": 100,
+   "p50_ms": 15.756,
+   "p95_ms": 74.392,
+   "max_ms": 105.18,
+   "refused": 0
+  },
+  "region, one day, for each type": {
+   "questions": 100,
+   "p50_ms": 109.56,
+   "p95_ms": 537.431,
+   "max_ms": 681.395,
+   "refused": 0
+  },
+  "region, one day, for each hour": {
+   "questions": 100,
+   "p50_ms": 124.772,
+   "p95_ms": 549.356,
+   "max_ms": 654.236,
+   "refused": 0
+  },
+  "region, five months, points": {
+   "questions": 100,
+   "p50_ms": 1.461,
+   "p95_ms": 8.046,
+   "max_ms": 10.129,
+   "refused": 0
+  },
+  "region, five months, average": {
+   "questions": 100,
+   "p50_ms": 2.308,
+   "p95_ms": 6.457,
+   "max_ms": 9.649,
+   "refused": 0
+  },
+  "region, five months, tankers under way": {
+   "questions": 100,
+   "p50_ms": 14.627,
+   "p95_ms": 32.711,
+   "max_ms": 34.926,
+   "refused": 0
+  },
+  "region, five months, for each type": {
+   "questions": 100,
+   "p50_ms": 17.396,
+   "p95_ms": 52.577,
+   "max_ms": 68.718,
+   "refused": 0
+  },
+  "region, five months, for each day": {
+   "questions": 86,
+   "p50_ms": 495.83,
+   "p95_ms": 1232.091,
+   "max_ms": 1497.656,
+   "refused": 14
+  },
+  "city, one day, points": {
+   "questions": 100,
+   "p50_ms": 1.595,
+   "p95_ms": 5.924,
+   "max_ms": 7.813,
+   "refused": 0
+  },
+  "city, one day, average": {
+   "questions": 100,
+   "p50_ms": 15.009,
+   "p95_ms": 39.889,
+   "max_ms": 62.26,
+   "refused": 0
+  },
+  "city, one day, tankers under way": {
+   "questions": 100,
+   "p50_ms": 4.704,
+   "p95_ms": 19.064,
+   "max_ms": 21.291,
+   "refused": 0
+  },
+  "city, one day, for each type": {
+   "questions": 100,
+   "p50_ms": 14.723,
+   "p95_ms": 54.081,
+   "max_ms": 83.754,
+   "refused": 0
+  },
+  "city, one day, for each hour": {
+   "questions": 100,
+   "p50_ms": 16.267,
+   "p95_ms": 52.512,
+   "max_ms": 85.576,
+   "refused": 0
+  },
+  "city, five months, points": {
+   "questions": 100,
+   "p50_ms": 0.748,
+   "p95_ms": 4.293,
+   "max_ms": 7.133,
+   "refused": 0
+  },
+  "city, five months, average": {
+   "questions": 100,
+   "p50_ms": 1.039,
+   "p95_ms": 2.591,
+   "max_ms": 3.158,
+   "refused": 0
+  },
+  "city, five months, tankers under way": {
+   "questions": 100,
+   "p50_ms": 2.889,
+   "p95_ms": 14.029,
+   "max_ms": 16.082,
+   "refused": 0
+  },
+  "city, five months, for each type": {
+   "questions": 100,
+   "p50_ms": 7.782,
+   "p95_ms": 18.128,
+   "max_ms": 25.215,
+   "refused": 0
+  },
+  "city, five months, for each day": {
+   "questions": 100,
+   "p50_ms": 49.082,
+   "p95_ms": 308.404,
+   "max_ms": 440.991,
+   "refused": 0
+  },
+  "quarter, one day, points": {
+   "questions": 100,
+   "p50_ms": 1.813,
+   "p95_ms": 6.35,
+   "max_ms": 9.65,
+   "refused": 0
+  },
+  "quarter, one day, average": {
+   "questions": 100,
+   "p50_ms": 7.082,
+   "p95_ms": 17.096,
+   "max_ms": 23.768,
+   "refused": 0
+  },
+  "quarter, one day, tankers under way": {
+   "questions": 100,
+   "p50_ms": 1.66,
+   "p95_ms": 9.955,
+   "max_ms": 16.063,
+   "refused": 0
+  },
+  "quarter, one day, for each type": {
+   "questions": 100,
+   "p50_ms": 6.385,
+   "p95_ms": 17.926,
+   "max_ms": 23.826,
+   "refused": 0
+  },
+  "quarter, one day, for each hour": {
+   "questions": 100,
+   "p50_ms": 8.294,
+   "p95_ms": 17.958,
+   "max_ms": 31.18,
+   "refused": 0
+  },
+  "quarter, five months, points": {
+   "questions": 100,
+   "p50_ms": 1.397,
+   "p95_ms": 4.108,
+   "max_ms": 6.796,
+   "refused": 0
+  },
+  "quarter, five months, average": {
+   "questions": 100,
+   "p50_ms": 1.222,
+   "p95_ms": 3.856,
+   "max_ms": 4.607,
+   "refused": 0
+  },
+  "quarter, five months, tankers under way": {
+   "questions": 100,
+   "p50_ms": 1.462,
+   "p95_ms": 6.072,
+   "max_ms": 11.37,
+   "refused": 0
+  },
+  "quarter, five months, for each type": {
+   "questions": 100,
+   "p50_ms": 2.776,
+   "p95_ms": 10.011,
+   "max_ms": 12.105,
+   "refused": 0
+  },
+  "quarter, five months, for each day": {
+   "questions": 100,
+   "p50_ms": 14.419,
+   "p95_ms": 47.364,
+   "max_ms": 83.103,
+   "refused": 0
+  },
+  "map tile, zoom 6, one day, average": {
+   "questions": 100,
+   "p50_ms": 80.969,
+   "p95_ms": 397.793,
+   "max_ms": 451.336
+  },
+  "map tile, zoom 9, one day, average": {
+   "questions": 100,
+   "p50_ms": 13.743,
+   "p95_ms": 40.908,
+   "max_ms": 64.198
+  },
+  "map tile, zoom 12, one day, average": {
+   "questions": 100,
+   "p50_ms": 2.757,
+   "p95_ms": 14.673,
+   "max_ms": 22.194
+  },
+  "map tile, zoom 6, five months, average": {
+   "questions": 100,
+   "p50_ms": 11.255,
+   "p95_ms": 25.347,
+   "max_ms": 29.557
+  },
+  "map tile, zoom 9, five months, average": {
+   "questions": 100,
+   "p50_ms": 5.391,
+   "p95_ms": 13.177,
+   "max_ms": 15.244
+  },
+  "map tile, zoom 12, five months, average": {
+   "questions": 100,
+   "p50_ms": 2.125,
+   "p95_ms": 8.15,
+   "max_ms": 11.068
+  }
+ }
+}

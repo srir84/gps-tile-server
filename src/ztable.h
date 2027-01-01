@@ -101,6 +101,14 @@ struct text {
     int failed;
 };
 void text_put(struct text *t, const void *data, size_t size);
+void text_cat(struct text *t, const char *s);
+void text_number(struct text *t, uint64_t v);
+void text_add(struct text *t, const char *format, ...) __attribute__((format(printf, 2, 3)));
+/* What people write, s[0..n): digits for a number of at most `most`; or, perhaps with a - before them, for one of 64 bits. Return 0, or -1: it is something else. */
+int text_to_number(const char *s, size_t n, uint64_t most, uint64_t *out);
+int text_to_whole(const char *s, size_t n, int64_t *out);
+/* In quotes, with `escape` before each quote and, if it is a backslash (JSON), before each of these. */
+void text_quoted(struct text *t, const char *s, size_t size, char escape);
 /* 1 if these bytes are UTF-8 without control characters. */
 int text_is_plain(const char *s, size_t size);
 /* Writes Unix seconds as 2008-02-02T15:36:08Z, like snprintf(). */

@@ -3218,6 +3218,25 @@ static int order_by_reading(struct wm_cursor *c, const struct wm_interval *iv, s
     return rc;
 }
 
+/* m questions about how many points are earlier: the answers add up, so all of them are asked about a few intervals at a time, iv[i] to the one before the one returned. */
+static size_t few_intervals(const struct wm_interval *iv, size_t i, size_t k, size_t m, uint64_t *points)
+{
+    size_t end = i;
+    *points = 0u;
+    do
+        *points += iv[end].b - iv[end].a;
+    while (++end < k && ((end + 1u - i) * m <= WM_ORDER_CAP || *points + (iv[end].b - iv[end].a) <= WM_ORDER_CAP));
+    return end;
+}
+
+SMALL uint64_t wm_walks(const struct wm_interval *iv, size_t k, size_t m)
+{
+    uint64_t walks = 0u, points;
+    for (size_t i = 0u; i < k; i = few_intervals(iv, i, k, m, &points))
+        walks++;
+    return walks;
+}
+
 int wm_order_many(struct wm_cursor *c, const struct wm_interval *iv, size_t k, struct wm_order *ask, size_t m, int by_rank)
 {
     if (c == NULL)
@@ -3267,15 +3286,37 @@ int wm_order_many(struct wm_cursor *c, const struct wm_interval *iv, size_t k, s
     int rc = 0;
     for (size_t at = 0u; by_rank && at < m && rc == 0; at += step)
         rc = order_walk(c, iv, k, points, ask + at, (uint32_t)(m - at < step ? m - at : step), 1, nodes, hits);
-    /* The points below a bucket add up: all questions are asked of a few intervals at a time, and share the upper levels. */
     for (size_t i = 0u, end = 0u; !by_rank && i < k && rc == 0; i = end) {
-        uint64_t n = 0u;
-        do
-            n += iv[end].b - iv[end].a;
-        while (++end < k && ((end + 1u - i) * m <= WM_ORDER_CAP || n + (iv[end].b - iv[end].a) <= WM_ORDER_CAP));
+        uint64_t n;
+        end = few_intervals(iv, i, k, m, &n);
         rc = order_walk(c, iv + i, end - i, n, ask, (uint32_t)m, 0, nodes, hits);
     }
     free(nodes);
+    return rc;
+}
+
+SMALL int wm_count_spans(struct wm_cursor *c, const struct wm_interval *iv, size_t k, const struct wm_time_filter *in, const int64_t *edges, size_t m, uint64_t *counts)
+{
+    const struct wm_params *const p = &c->wm->params;
+    const size_t most = m < WM_ORDER_CAP ? m : WM_ORDER_CAP;
+    struct wm_order *const at = sys_malloc((most + 1u) * sizeof *at);
+    uint64_t first, end;
+    int rc = at != NULL ? 0 : -1;
+    if (at == NULL)
+        wm_set_err(c, WM_E_NOMEM, 0);
+    wm_window_limits(p, in, &first, &end);
+    for (size_t done = 0u; rc == 0 && done + 1u < m; done += most - 1u) {
+        const size_t n = m - done < most ? m - done : most;
+        for (size_t i = 0u; i < n; i++) {
+            const int64_t edge = edges[done + i];
+            const uint64_t when = edge > p->t_epoch ? (uint64_t)edge - (uint64_t)p->t_epoch : 0u;
+            at[i] = wm_earlier(p, when < first ? first : when > end ? end : when);
+        }
+        rc = wm_order_many(c, iv, k, at, n, 0);
+        for (size_t i = 0u; rc == 0 && i + 1u < n; i++)
+            counts[done + i] += at[i + 1u].rank - at[i].rank;
+    }
+    free(at);
     return rc;
 }
 #endif /* !GPSTILES_WASM */
@@ -3678,8 +3719,8 @@ static SMALL int count_part(struct wm_cursor *c, const struct wm_interval *iv, c
     return read_runs(c, found, p.who, n, c->iv.a, q);
 }
 
-/* The buckets that count as a whole: lo..hi, or lo > hi. */
-static SMALL struct wm_time_filter whole_buckets(const struct wm_time_filter *in)
+/* The buckets that count as a whole: lo..hi, or lo > hi. (Not SMALL: GCC would take everything that comes after this call in wm_extract_spans() for rarely used, too.) */
+static struct wm_time_filter whole_buckets(const struct wm_time_filter *in)
 {
     const uint32_t lo = in->lo + (in->from != 0u), cut = in->end != 0u; /* hi may be UINT32_MAX */
     return in->hi >= cut && lo <= in->hi - cut ? (struct wm_time_filter){.lo = lo, .hi = in->hi - cut} : (struct wm_time_filter){.lo = 1u, .hi = 0u};
@@ -3745,10 +3786,19 @@ SMALL int wm_runs_count(struct wm_cursor *c, size_t n, uint32_t first, uint32_t 
 
 struct wm_extract {
     uint32_t lo, hi;
-    uint32_t from, to; /* of a point in one of these buckets nothing more need be known */
-    int keep;          /* points stay in their run at the last level, too */
+    uint32_t from, to;           /* these count with all of their seconds. Of a point in one of them */
+    uint64_t every, shift, step; /* only the span of time matters, `every` seconds long (0: nothing more), in which the first bucket begins after `shift` */
+    int keep;                    /* points stay in their run at the last level, too */
     uint16_t *out;
 };
+
+/* 1 if nothing more need be known of a point in the 2^left buckets from `first` on. */
+ALWAYS_INLINE int extract_enough(const struct wm_extract *x, uint32_t first, unsigned left)
+{
+    const uint64_t size = x->step << left;
+    return first >= x->from && first + ((UINT32_C(1) << left) - 1u) <= x->to &&
+           (x->every == 0u || (size <= x->every && (x->shift + first * x->step) % x->every <= x->every - size));
+}
 
 /* Points who[0..n) have the bits `prefix`, with `left` bits to come. Returns 1 if they go on to the next level, as a new run
  * or as part of the last one, and 0 if nothing more is to be found out about them. Runs lie at run[0], run[way], run[2 * way], ... */
@@ -3758,7 +3808,7 @@ static int extract_child(const struct wm_extract *x, uint32_t prefix, unsigned l
     const uint32_t first = prefix << left, last = first + ((UINT32_C(1) << left) - 1u);
     if (n == 0u || last < x->lo || first > x->hi)
         return 0;
-    const int enough = first >= x->from && last <= x->to;
+    const int enough = extract_enough(x, first, left);
     if (left == 0u || enough) {
         for (uint32_t i = 0u; i < n; i++)
             x->out[who[i]] = (uint16_t)first;
@@ -3774,6 +3824,48 @@ static int extract_child(const struct wm_extract *x, uint32_t prefix, unsigned l
     }
     return 1;
 }
+
+#ifdef GPSTILES_WASM
+#define WAYS 1024u /* in one level */
+#define WAYS_ASKED 16u /* and the chunks of one level that they may lead to */
+
+/* The runs of level d, whose chunks aren't all here. A point goes one way or the other, and so on in each level after it: alone it would be asked for one level at a time.
+ * So both ways are followed for as long as they lead to a few chunks; and if positions are only estimates because a page of the index isn't here, to a few pages. */
+static void look_both_ways(struct wm_cursor *c, const struct wm_extract *x, const struct wm_run *run, size_t n, unsigned d)
+{
+    const struct wm_index *wm = c->wm;
+    if (wm->remote == NULL || n > WAYS || ensure(c, &c->u, WAYS, sizeof(uint64_t)) != 0 || ensure(c, &c->whose, WAYS, sizeof(uint32_t)) != 0)
+        return;
+    uint64_t *const pos = c->u.a, *const r1 = c->u.b;
+    uint32_t *prefix = c->whose.a, *then = c->whose.b;
+    for (size_t i = 0u; i < n; i++) {
+        pos[i] = run[i].pos;
+        prefix[i] = run[i].prefix;
+    }
+    for (; level_rank1_sorted(c, d, pos, n, r1) == 0 && d + 1u < wm->params.wm_bits && 2u * n <= WAYS; d++) {
+        const unsigned left = wm->params.wm_bits - 1u - d;
+        const uint64_t chunk = (uint64_t)WM_CHUNK_LINES * WM_LINE_BITS, part = wm->remote->lost == remote_run ? chunk * wm->remote->time.per_page : chunk;
+        size_t m = 0u, asked = 0u;
+        for (size_t i = 0u; i < 2u * n; i++) { /* first the ways to the left, then those to the right: so they stay in order */
+            const uint32_t one = i >= n, bits = prefix[i % n] << 1 | one, first = bits << left, last = first + ((UINT32_C(1) << left) - 1u);
+            const uint64_t to = one ? wm->zeros[d] + r1[i % n] : pos[i] - r1[i];
+            if (last < x->lo || first > x->hi || extract_enough(x, first, left) || to >= wm->n)
+                continue;
+            asked += m == 0u || to / part != pos[m - 1u] / part;
+            pos[m] = to;
+            then[m++] = bits;
+        }
+        if (m == 0u || asked > WAYS_ASKED)
+            return;
+        uint32_t *const swap = prefix;
+        prefix = then;
+        then = swap;
+        n = m;
+    }
+}
+#else
+#define look_both_ways(c, x, run, n, d) ((void)(n))
+#endif
 
 /* Room for `points` numbers and `runs` runs, twice each, and a little more: the next batch may be a little larger. */
 static int ensure_extract_room(struct wm_cursor *c, size_t points, size_t runs)
@@ -3792,9 +3884,57 @@ static int ensure_extract_room(struct wm_cursor *c, size_t points, size_t runs)
     return 0;
 }
 
+/* How long before the file's first bucket the span began in which that one begins (not SMALL, like whole_buckets()) */
+static NOINLINE uint64_t span_shift(const struct wm_params *p, int64_t begin, uint64_t every)
+{
+    if (every == 0u)
+        return 0u;
+    return p->t_epoch >= begin ? ((uint64_t)p->t_epoch - (uint64_t)begin) % every : (every - ((uint64_t)begin - (uint64_t)p->t_epoch) % every) % every;
+}
+
+/* On its way down a point costs a little, and at each level a little more; a run of points too; and a chunk of the index the most, above all if it isn't in the cache. */
+#define POINT_NS 3u
+#define STEPS_NS 20u /* for 16 levels */
+#define SECOND_NS 3u
+#define RUN_NS 5u
+#define CHUNK_NS 1000u
+#define CHUNK_HIT_NS 250u
+
+SMALL uint64_t wm_walk_ns(const struct wm_index *wm, const struct wm_time_filter *in, int64_t begin, uint64_t every, uint64_t points, uint64_t pieces, uint64_t extent, uint64_t walks)
+{
+    const struct wm_params *const p = &wm->params;
+    const uint64_t all = p->max_bucket + UINT64_C(1), lo = in->lo, end = in->hi < p->max_bucket ? in->hi + UINT64_C(1) : all;
+    const uint64_t shift = span_shift(p, begin, every), first = wm_first_bucket(p), from = lo > first ? lo : first; /* before it there is no span with points */
+    const uint64_t borders = every == 0u ? 0u : ((shift + from * p->t_step) % every + (end - from) * p->t_step - 1u) / every; /* of spans within the window */
+    uint64_t steps = 0u, runs = 0u, chunks = 0u, go = 0u;
+    if (walks > 1u) {
+        points /= walks;
+        pieces = pieces / walks + 1u;
+        extent /= walks;
+    }
+    for (unsigned left = p->wm_bits + 1u; left-- > (p->seconds ? 0u : 1u);) { /* 0: the points' seconds */
+        const uint64_t size = (uint64_t)p->t_step << left, rest = (UINT64_C(1) << left) - 1u, nodes = ((end - 1u) >> left) - (from >> left) + 1u;
+        /* Only the nodes go on in which a span or the window begins or ends. In each of them the points of a stretch lie next to each other. */
+        uint64_t ways = every == 0u || (every % size == 0u && shift % size == 0u) ? 0u : borders;
+        ways += ((lo & rest) != 0u || in->from != 0u ? 1u : 0u) + (((end & rest) != 0u && end < all) || in->end != 0u ? 1u : 0u);
+        ways = ways < nodes ? ways : nodes;
+        const uint64_t part = ways << left < all ? ways << left : all; /* of the time: so many points go on */
+        const uint64_t parts = pieces * ways, chunk = left != 0u || wm->seconds_bits == 0u ? WM_CHUNK_BITS : seconds_per_chunk(wm->seconds_bits);
+        uint64_t most = ways + extent * part / all / chunk;
+        go = points * part / all;
+        most = most < wm->n / chunk + 1u ? most : wm->n / chunk + 1u;
+        steps += go;
+        runs += parts < go ? parts : go;
+        chunks += most < go ? most : go;
+    }
+    const int kept = wm->cache != NULL && blkcache_capacity_bytes(wm->cache) / 2u > wm->wm_bytes;
+    const uint64_t shared = (p->seconds ? go * SECOND_NS : 0u) + runs * RUN_NS + chunks * (kept ? CHUNK_HIT_NS : CHUNK_NS);
+    return walks != 0u ? walks * (shared / 2u) : points * POINT_NS + steps * STEPS_NS / 16u + shared; /* (half: measured) */
+}
+
 /* Goes down the index once, with all points. In every level the points of a node are next to each other: a run. So it takes
  * one rank for each run, and for each point only its bit, which sorts it into the node's left or right child. */
-int wm_extract_times(struct wm_cursor *c, const struct wm_interval *iv, size_t k, const struct wm_time_filter *in, int exact,
+int wm_extract_spans(struct wm_cursor *c, const struct wm_interval *iv, size_t k, const struct wm_time_filter *in, int64_t begin, uint64_t every,
                      uint16_t *out, uint16_t *seconds)
 {
     if (c == NULL)
@@ -3831,11 +3971,12 @@ int wm_extract_times(struct wm_cursor *c, const struct wm_interval *iv, size_t k
     struct wm_run *run = c->room, *next = run + most;
     uint32_t *who = (uint32_t *)(void *)(next + most), *then = who + m;
     hi = open_end(c, hi); /* or the group with the last bucket and unused ones after it doesn't lie inside */
-    const struct wm_time_filter whole = exact ? (struct wm_time_filter){.lo = 1u} : whole_buckets(in);
-    const struct wm_extract x = {.lo = lo, .hi = hi, .from = whole.lo, .to = exact ? 0u : open_end(c, whole.hi), .keep = keep, .out = out};
+    const struct wm_time_filter whole = whole_buckets(in);
+    const struct wm_extract x = {.lo = lo, .hi = hi, .from = whole.lo, .to = every > INT64_MAX ? 0u : open_end(c, whole.hi), .every = every,
+                                 .shift = span_shift(&wm->params, begin, every), .step = wm->params.t_step, .keep = keep, .out = out};
     const uint16_t outside = lo > 0u || hi >= wm->params.max_bucket ? 0u : (uint16_t)(hi + 1u);
     size_t n = 0u;
-    for (size_t i = 0u; i < k; i++) {
+    for (size_t i = 0u; i < k && !extract_enough(&x, 0u, bits); i++) {
         if (n > 0u && run[n - 1u].pos + run[n - 1u].n == iv[i].a)
             run[n - 1u].n += (uint32_t)(iv[i].b - iv[i].a);
         else if (iv[i].b > iv[i].a)
@@ -3854,6 +3995,7 @@ int wm_extract_times(struct wm_cursor *c, const struct wm_interval *iv, size_t k
     for (unsigned d = 0u; rc == 0 && d < bits && n > 0u; d++) {
         const unsigned left = bits - 1u - d;
         const uint64_t z = wm->zeros[d];
+        const size_t runs = n;
         const uint32_t *from = who;
         ptrdiff_t way = 1;
         const struct wm_line *lines = NULL;
@@ -3932,10 +4074,12 @@ level_done:
         run = next;
         next = swap_run;
         if (rc == 0 && remote_noted() != noted) {
-            if (lost == bits)
+            if (lost == bits) {
                 lost = d;
+                look_both_ways(c, &x, next, runs, d);
+            }
             /* Under a made-up chunk a lone point goes one way or the other. One level further down that is worth a try. After that
-             * it would nearly always be asked for chunks that nobody needs: so the buckets are made up, too. */
+             * it would nearly always be asked for chunks that nobody needs: so the buckets are made up, too. (For few points look_both_ways() has asked for more.) */
             if (lost < d && nz + no < 2u * n) {
                 for (size_t i = 0u, at = 0u; i < n; i++)
                     for (uint32_t j = 0u; j < run[i].n; j++, at++)

@@ -34,7 +34,11 @@
 #if defined(__clang__)
 #define NOINLINE __attribute__((noinline))
 #define SELDOM __attribute__((minsize))
+#if defined(__OPTIMIZE_SIZE__) || defined(GPSTILES_LIB) /* the library has no limit of size */
 #define SMALL
+#else
+#define SMALL __attribute__((minsize))
+#endif
 #define HOT
 #elif defined(__GNUC__)
 #define NOINLINE __attribute__((noinline))

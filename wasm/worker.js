@@ -14,7 +14,6 @@ const OPFS_META = "_datasets.json";
 const MAX_COPY_CHUNK = 4 * 1024 * 1024;
 const EIO = 5;
 const SAFE_OPFS_RE = /^[a-z0-9_-]{1,32}\.(gpt|gpt2)$/;
-const VALID_VTAG_RE = /^[A-Za-z0-9_-]{1,32}$/;
 
 let mod = null;
 let modReadyPromise = null;
@@ -59,6 +58,11 @@ function withCString(str, fn) {
   } finally {
     mod._gpsw_free(ptr);
   }
+}
+
+// The same for several texts.
+function withCStrings(texts, fn, ...done) {
+  return texts.length ? withCString(texts[0], (p) => withCStrings(texts.slice(1), fn, ...done, p)) : fn(...done);
 }
 
 function readOutBytes() {
@@ -559,7 +563,7 @@ function listSummaries() {
   return [...datasets.values()].map(summarizeDataset);
 }
 
-/* ---- HTTP Router (exact parity with src/server.c) ---- */
+/* ---- Requests ---- */
 
 function textResp(status, msg, extraHeaders) {
   const headers = Object.assign(
@@ -567,105 +571,6 @@ function textResp(status, msg, extraHeaders) {
     extraHeaders || {}
   );
   return { status, headers, body: enc.encode(`${status} ${msg}\n`).buffer };
-}
-
-function parseIntStrict(s, minVal, maxVal, maxDigits = 20) {
-  if (typeof s !== "string" || s.length === 0 || s.length > maxDigits) return null;
-  if (s === "-0") return null;
-  const minB = BigInt(minVal), maxB = BigInt(maxVal);
-  if (minB >= 0n) {
-    if (!/^(0|[1-9]\d*)$/.test(s)) return null;
-  } else {
-    if (!/^-?(0|[1-9]\d*)$/.test(s)) return null;
-  }
-  let bi;
-  try { bi = BigInt(s); } catch { return null; }
-  if (bi < minB || bi > maxB) return null;
-  return bi;
-}
-
-function parseQuery(search) {
-  const out = new Map();
-  const raw = search.startsWith("?") ? search.slice(1) : search;
-  if (!raw) return { params: out, err: null };
-  for (const part of raw.split("&")) {
-    if (!part) continue;
-    const eq = part.indexOf("=");
-    if (eq < 0) return { params: out, err: "malformed query parameter" };
-    let k, v;
-    try {
-      k = decodeURIComponent(part.slice(0, eq).replace(/\+/g, " "));
-      v = decodeURIComponent(part.slice(eq + 1).replace(/\+/g, " "));
-    } catch {
-      return { params: out, err: "bad %-escape in query" };
-    }
-    if (k.includes("\0") || v.includes("\0")) return { params: out, err: "NUL byte in query parameter" };
-    if (out.has(k)) return { params: out, err: `${k} is given more than once` };
-    out.set(k, v);
-  }
-  return { params: out, err: null };
-}
-
-function checkAllowed(params, allowed) {
-  for (const k of params.keys()) {
-    if (!allowed.has(k)) return `unknown parameter: ${k}`;
-  }
-  return null;
-}
-
-function parseTimePair(params, k0, k1) {
-  const has0 = params.has(k0), has1 = params.has(k1);
-  if (has0 !== has1) return { err: `${k0} and ${k1} must both be given` };
-  if (!has0) return { has: false, t0: 0n, t1: 0n, err: null };
-  const t0 = parseIntStrict(params.get(k0), -9223372036854775808n, 9223372036854775807n, 20);
-  const t1 = parseIntStrict(params.get(k1), -9223372036854775808n, 9223372036854775807n, 20);
-  if (t0 === null || t1 === null) return { err: `${k0}/${k1} must be signed 64-bit integers` };
-  if (t0 > t1) return { err: `${k0} must be <= ${k1}` };
-  return { has: true, t0, t1, err: null };
-}
-
-// Strict RFC 9110 §8.8.3 / §13.1.2 If-None-Match validator (mirrors src/server.c:parse_inm_list).
-// Requires standalone "*" (no commas) for wildcard; rejects malformed/unquoted tokens & spaces in opaque-tags.
-function etagMatches(inm, strongEtag) {
-  if (!inm || typeof inm !== "string") return false;
-  let s = 0, e = inm.length;
-  while (s < e && (inm[s] === " " || inm[s] === "\t")) s++;
-  while (e > s && (inm[e - 1] === " " || inm[e - 1] === "\t")) e--;
-  if (s >= e) return false;
-  if (e - s === 1 && inm[s] === "*") return true;
-
-  let i = s;
-  let tags = 0, matched = false;
-  const skipWs = () => {
-    while (i < e && (inm[i] === " " || inm[i] === "\t")) i++;
-  };
-  while (i < e) {
-    if (inm[i] === ",") {
-      i++;
-      skipWs();
-      continue;
-    }
-    if (inm[i] === "*") return false;
-    if (inm[i] === "W" && i + 1 < e && inm[i + 1] === "/") {
-      i += 2;
-    }
-    if (i >= e || inm[i] !== '"') return false;
-    const start = i++;
-    while (i < e && inm[i] !== '"') {
-      const code = inm.charCodeAt(i);
-      if (code < 0x21 || code === 0x7f || code > 0xff) return false;
-      i++;
-    }
-    if (i >= e || inm[i] !== '"') return false;
-    const tag = inm.slice(start, i + 1);
-    i++;
-    tags++;
-    if (strongEtag && tag === strongEtag) matched = true;
-    skipWs();
-    if (i < e && inm[i] !== ",") return false;
-    if (i < e && inm[i] === ",") { i++; skipWs(); }
-  }
-  return tags > 0 && Boolean(strongEtag && matched);
 }
 
 // What the last question read, and what the cache has: [bytes, bytes at most, hits, misses].
@@ -730,152 +635,40 @@ function probeHandleAlive(ds) {
   return true;
 }
 
-// Keep bad escapes and duplicates until their parameter's turn. A bad snapshot comes last. any: the one that is a text, whose bytes can be any.
-function areaParams(search, allowed, any = "") {
-  const q = new Map(), twice = new Set();
-  const raw = search.startsWith("?") ? search.slice(1) : search;
-  for (const part of raw ? raw.split("&") : []) {
-    const eq = part.indexOf("=");
-    const name = part.slice(0, eq);
-    if (eq < 1 || !allowed.includes(name)) return null;
-    if (q.has(name)) {
-      twice.add(name);
-      continue;
-    }
-    // As query_text() in src/server.c: bytes are decoded, NUL is refused, and a + is a space in a text, else itself.
-    // Non-ASCII bytes each count as one invalid character in these ASCII grammars.
-    const value = part.slice(eq + 1).replace(/\+/g, name === any ? " " : "+").replace(/%([0-9a-f]{2})?/gi, (_, hex) =>
-      hex ? String.fromCharCode(parseInt(hex, 16)) : "\0");
-    q.set(name, value.includes("\0") ? null : name === any ? value : value.replace(/[\x80-\xff]/g, "!"));
+// What gpsw_ask() (wasm/gpsw.c) says instead of an HTTP status.
+const ASK_HOST = 0; // the request is about all datasets, or the program
+const ASK_ZONES_FIRST = 1; // the set of zones whose name lastError() is isn't open
+
+// Asks the reader, which knows the same requests as the web server and answers them with the same code (src/route.c, src/answer.c).
+// ds: the dataset that the target names, if there is one of this name. -> null if only the worker can answer this
+function ask(ds, method, target, { ifNoneMatch, scheme, host }, since) {
+  const texts = [method, target, ifNoneMatch || "", scheme || "http", host || "localhost"];
+  const call = () => withCStrings(texts, (...p) => mod._gpsw_ask(ds ? ds.dsPtr : 0, ...p));
+  let status = call();
+  if (status === ASK_ZONES_FIRST) {
+    const name = lastError();
+    if (!ds.remote) return textResp(404, `${partsOf(ds)[0]}.${name}.gpzt isn't there: gpstiles zones makes it`);
+    const { body } = ask(ds, "GET", `/api/datasets/${ds.id}/zonal`, {}, since), set = JSON.parse(dec.decode(body)).zones.find((z) => z.name === name);
+    if (!set) return textResp(404, `${partsOf(ds)[0]}.${name}.gpzt isn't there, or the data's sidecar doesn't say so: gpstiles zones makes it, then tools/site.py the sidecar`);
+    openRemoteZones(ds, set);
+    status = call();
+    if (status === ASK_ZONES_FIRST) return textResp(500, "the zones aren't here yet"); // askRemote() asks again
   }
-  return { q, twice };
-}
-
-// The window of time: {has, t0, t1}, or {error}, an answer.
-function windowOf(ds, { q, twice }) {
-  const no = (why) => ({ error: textResp(400, why) });
-  if (!q.has("t0") && !q.has("t1")) return { has: false, t0: 0n, t1: 0n };
-  if (twice.has("t0") || twice.has("t1")) return no("t0 or t1 is given more than once");
-  const a = q.get("t0"), b = q.get("t1");
-  if (a === undefined || b === undefined) return no("t0 and t1 must both be set");
-  if (a === null || b === null) return no("t0 or t1 has a bad %-escape");
-  const signed = (s) => s.length <= 31 && /^-?\d+$/.test(s) ? BigInt(s) : null;
-  const t0 = signed(a), t1 = signed(b);
-  if (t0 === null || t1 === null || BigInt.asIntN(64, t0) !== t0 || BigInt.asIntN(64, t1) !== t1)
-    return no("t0 and t1 must be whole signed integers");
-  if (t0 > t1) return no("t0 must be <= t1");
-  if (!ds.infoObj.time) return no("dataset has no time index");
-  return { has: true, t0, t1 };
-}
-
-function areaError(rc) {
-  // The native server keeps file-specific details out of HTTP errors.
-  if (rc === -3) return textResp(500, "corrupt dataset");
-  if (rc === -4) return textResp(500, "read error");
-  return textResp(rc === -1 ? 400 : rc === -6 ? 422 : 500, lastError());
-}
-
-function areaResponse(ds, sub, search, method, ifNoneMatch, start) {
-  const hist = sub === "/histogram", csv = sub === "/export.csv";
-  const allowed = ["bbox", "poly", "snapshot", ...(hist ? ["bins"] : ["t0", "t1"])];
-  if (csv) allowed.push("limit", "include_time");
-  const params = areaParams(search, allowed);
-  if (!params) {
-    return textResp(400, hist ? "unknown parameter: histogram takes bbox or poly, bins and optional snapshot"
-      : csv ? "unknown parameter: export takes bbox or poly, optional limit, t0, t1, include_time, snapshot"
-            : "unknown parameter: count takes bbox or poly and optional t0, t1, snapshot");
+  if (status === ASK_HOST) return null;
+  if (status >= 400) return textResp(status, lastError(), status === 405 ? { Allow: "GET, HEAD" } : {});
+  const headers = {};
+  for (const line of mod.UTF8ToString(mod._gpsw_head()).split("\r\n")) {
+    const at = line.indexOf(": ");
+    if (at > 0) headers[line.slice(0, at)] = line.slice(at + 2);
   }
-  const { q, twice } = params;
-  let bins = 0, limit = 0, includeTime = 0;
-  if (hist) {
-    const b = q.get("bins");
-    if (b === null) return textResp(400, "bins has a bad %-escape");
-    if (b === undefined || b.length > 31) return textResp(400, "bins is required (64, 128, or 256)");
-    if (twice.has("bins")) return textResp(400, "bins is given more than once");
-    if (!["64", "128", "256"].includes(b)) return textResp(400, "bins must be 64, 128, or 256");
-    bins = Number(b);
-  }
-  if (csv) {
-    const value = q.has("limit") ? q.get("limit") : "1000000";
-    if (value !== null && value.length <= 127 && twice.has("limit")) return textResp(400, "limit is given more than once");
-    limit = Number(value);
-    if (!/^\d{1,9}$/.test(value) || limit < 1 || limit > 1000000)
-      return textResp(400, "limit must be a whole number from 1 to 1000000");
-  }
-  const { has: hasTime, t0, t1, error } = windowOf(ds, params);
-  if (error) return error;
-  if (hist && !ds.infoObj.time) return textResp(400, "dataset has no time index");
-  if (q.has("include_time")) {
-    const v = q.get("include_time");
-    if (v === null) return textResp(400, "include_time has a bad %-escape");
-    if (v.length <= 127 && twice.has("include_time")) return textResp(400, "include_time is given more than once");
-    if (v !== "0" && v !== "1") return textResp(400, "include_time must be 0 or 1");
-    includeTime = Number(v);
-    if (includeTime && !ds.infoObj.time) return textResp(400, "dataset has no time index");
-  }
-
-  const poly = q.has("poly");
-  if (poly && q.has("bbox")) return textResp(400, "specify only one of bbox or poly");
-  if (!poly && !q.has("bbox")) return textResp(400, "bbox=west,south,east,north is required");
-  const key = poly ? "poly" : "bbox", shape = q.get(key);
-  if (twice.has("poly")) return textResp(400, "poly is given more than once");
-  if (shape === null) return textResp(400, `${key} has a bad %-escape`);
-  if (poly && !shape) return textResp(400, "poly must list 3 to 64 lon,lat vertices");
-  if (!poly && shape.length > 127) return textResp(400, "bbox is too long (127 characters at most)");
-  if (twice.has("bbox")) return textResp(400, "bbox is given more than once");
-  // As in the native server: first what is wrong with the request (but a polygon's shape comes last), then a damaged file,
-  // then a snapshot of another version.
-  const rc = poly ? 0 : withCString(shape, (p) => mod._gpsw_validate_bbox(p));
-  if (rc) return areaError(rc);
-  const wrongSnapshot = snapshotError(ds, q, twice);
-  if (wrongSnapshot && wrongSnapshot.status === 400) return wrongSnapshot;
-  if (!probeHandleAlive(ds))
-    return textResp(500, mod._gpsw_is_bad(ds.dsPtr) === 1 ? "corrupt dataset" : "mutated dataset");
-  if (wrongSnapshot) return wrongSnapshot;
-  if (poly && shape.length > 3199) return textResp(422, "poly exceeds 3199 decoded bytes");
-
-  return runArea(ds, shape, { poly, bins, limit, includeTime, hasTime, t0, t1 }, method, ifNoneMatch, start);
-}
-
-// GET /api/datasets/ID/zonal, as zonal_route() and answer_zonal() in src/server.c: how many points are in each zone.
-function zonalResponse(ds, sub, search, method, ifNoneMatch, start) {
-  const params = areaParams(search, ["zones", "t0", "t1", "every", "zone", "format", "snapshot", "zv"], "zone");
-  if (!params) return textResp(400, "unknown parameter: zonal takes zones, t0, t1, every, zone, format, snapshot, zv");
-  const { q, twice } = params;
-  const get = (name, most) => (twice.has(name) || (q.get(name) || "").length > most ? null : q.get(name)); // null: it is wrong
-  const zones = get("zones", 32), zone = get("zone", 64), zv = get("zv", 32), format = get("format", 23), every = get("every", 23);
-  if (zones === undefined ? search.length > 1 : !/^[a-z0-9_-]+$/.test(zones || "")) return textResp(400, "zones must be one set's name, 1 to 32 of a-z 0-9 - _");
-  if (zone === null) return textResp(400, "zone must be one zone's id, at most 64 bytes");
-  if (zv === null) return textResp(400, "zv must be the zones' version from zonal");
-  const kind = format === undefined ? 0 : ["json", "csv", "gpzone"].indexOf(format);
-  if (kind < 0) return textResp(400, "format must be json, csv or gpzone");
-  if (every !== undefined && (!/^[1-9]\d*$/.test(every || "") || BigInt(every) >> 64n)) return textResp(400, "every must be a whole number of seconds");
-  const { has, t0, t1, error } = windowOf(ds, params), moved = error || snapshotError(ds, q, twice);
-  if (moved && moved.status === 400) return moved;
-  if (!probeHandleAlive(ds)) return textResp(500, mod._gpsw_is_bad(ds.dsPtr) === 1 ? "corrupt dataset" : "mutated dataset");
-  if (moved) return moved;
-
-  if (mod._gpsw_zone_sets(ds.dsPtr) !== 0) return textResp(500, lastError());
-  let bytes = readOutBytes(), last = false; // last: this answer stays right for ever
-  if (zones !== undefined) {
-    const set = JSON.parse(dec.decode(bytes)).zones.find((z) => z.name === zones);
-    if (mod._gpsw_zone_files(ds.dsPtr) === 0) return textResp(404, "this dataset can't have zones");
-    if (!set) return textResp(404, `${partsOf(ds)[0]}.${zones}.gpzt isn't there${ds.remote ? ", or the data's sidecar doesn't say so: gpstiles zones makes it, then tools/site.py the sidecar" : ": gpstiles zones makes it"}`);
-    if (ds.remote) openRemoteZones(ds, set);
-    if (zv && zv !== set.zv) return textResp(409, `the zones' version is now ${set.zv}`);
-    const id = Uint8Array.from(`${zone || ""}\0`, (c) => c.charCodeAt(0));
-    const rc = withCString(zones, (n) => withBytes(id, (p) => mod._gpsw_zonal(ds.dsPtr, n, zone ? p : 0, Number(has), t0, t1, BigInt(every || 0), kind)));
-    if (rc !== 0) return textResp(rc, lastError());
-    bytes = readOutBytes();
-    last = Boolean(zv) && q.has("snapshot");
-  }
-  const headers = {
-    "Cache-Control": last ? "private, max-age=31536000, immutable" : "no-cache",
-    "Server-Timing": formatServerTiming(performance.now() - start), ...snapshotOf(ds),
-  };
-  if (etagMatches(ifNoneMatch, null)) return { status: 304, headers, body: new ArrayBuffer(0) };
-  headers["Content-Type"] = ["application/json", "text/csv; charset=utf-8", "application/octet-stream"][kind];
-  return { status: 200, headers, body: method === "HEAD" ? new ArrayBuffer(0) : bytes.buffer };
+  const body = readOutBytes().buffer, ms = performance.now() - since;
+  if (headers["Server-Timing"] === "inline") {
+    stats.inline304++;
+    headers["Server-Timing"] = `inline;dur=${ms.toFixed(2)}`;
+  } else if (headers["Server-Timing"]) headers["Server-Timing"] = formatServerTiming(ms);
+  if (headers["Content-Type"] === "image/png") stats.pngEncodes++;
+  if (headers["Content-Type"] === "application/vnd.gpstiles.counts") stats.countsEncodes++;
+  return { status, headers, body };
 }
 
 // The names of a dataset's files with points.
@@ -884,284 +677,51 @@ function partsOf(ds) {
   return (ds.consumedSegNames || [ds.filename.replace(/^.*[\\/]/, "")]).slice(0, mod._gpsw_zone_files(ds.dsPtr));
 }
 
-// The header that says of which version an answer is.
-const snapshotOf = (ds) => (ds.vTag ? { "X-Snapshot": ds.vTag } : {});
-
-// The answer to a snapshot= that is no version, or not the one of the open file; null if there is nothing to say.
-function snapshotError(ds, q, twice) {
-  if (!q.has("snapshot")) return null;
-  const v = q.get("snapshot");
-  if (v === null) return textResp(400, "snapshot has a bad %-escape");
-  if (v.length <= 32 && twice.has("snapshot")) return textResp(400, "snapshot is given more than once");
-  if (!VALID_VTAG_RE.test(v)) return textResp(400, "snapshot must be a version (v) from /api/datasets");
-  if (!ds.vTag) return textResp(400, "dataset has no version (v)");
-  return v === ds.vTag ? null : textResp(409, `the dataset's version is now ${ds.vTag}`);
-}
-
-function runArea(ds, shape, params, method, ifNoneMatch, start) {
-  const { poly, bins, limit, includeTime, hasTime, t0, t1 } = params;
-  const csv = limit > 0;
-  const wildcard = etagMatches(ifNoneMatch, null);
-  const headersOnly = method === "HEAD" || wildcard;
-  return withCString(shape, (p) => {
-    // Polygon exports must stage rows even for HEAD and 304, so the same budgets apply.
-    let rc;
-    if (poly) rc = mod._gpsw_poly(ds.dsPtr, p, Number(hasTime), t0, t1, bins, limit, includeTime, Number(headersOnly));
-    else if (bins) rc = mod._gpsw_histogram(ds.dsPtr, p, bins);
-    else if (csv && !headersOnly) rc = mod._gpsw_export_csv(ds.dsPtr, p, Number(hasTime), t0, t1, limit, includeTime);
-    else rc = mod._gpsw_count(ds.dsPtr, p, Number(hasTime), t0, t1);
-    if (rc) return areaError(rc);
-    const headers = { "Cache-Control": csv ? "no-store" : "no-cache", ...(csv ? {} : snapshotOf(ds)) };
-    if (wildcard) {
-      mod._gpsw_out_clear();
-      return { status: 304, headers, body: new ArrayBuffer(0) };
-    }
-    if (csv) {
-      const total = mod._gpsw_out_u64(0);
-      const rows = !poly && headersOnly ? (total < BigInt(limit) ? total : BigInt(limit)) : mod._gpsw_out_u64(1);
-      headers["Content-Type"] = "text/csv; charset=utf-8";
-      headers["Content-Disposition"] = `attachment; filename="${ds.id}-export.csv"`;
-      headers["X-Total-Points"] = total.toString();
-      headers["X-Rows"] = rows.toString();
-    }
-    const bytes = readOutBytes();
-    if (!csv) {
-      headers["Content-Type"] = "application/json";
-      headers["Server-Timing"] = formatServerTiming(performance.now() - start);
-    }
-    return { status: 200, headers, body: headersOnly ? new ArrayBuffer(0) : bytes.buffer };
-  });
-}
-
 function handleHttp(req) {
   stats.requests++;
-  const t0 = req.since || performance.now();
-  const method = (req.method || "GET").toUpperCase();
-  const { pathname, search, scheme, host, ifNoneMatch } = req;
-  if (method.length + pathname.length + (search || "").length + "  HTTP/1.1\r\n".length > 8192)
+  const since = req.since || performance.now(), method = (req.method || "GET").toUpperCase(), { pathname } = req, target = pathname + (req.search || "");
+  if (method.length + target.length + "  HTTP/1.1\r\n".length > 8192)
     return textResp(414, "request line too long");
+  const ds = datasets.get((/^\/(?:api\/datasets|tiles)\/([^/]*)/.exec(pathname) || [])[1]);
+  probeHandleAlive(ds); // if its files aren't there any more, the reader says so
+  const answer = ask(ds, method, target, req, since) || aboutAll(pathname);
+  if (method === "HEAD") answer.body = new ArrayBuffer(0);
+  return answer;
+}
 
+// /api/datasets, /healthz and /metrics
+function aboutAll(pathname) {
+  const reply = (body, kept = "no-store", type = "application/json", status = 200) => ({ status, headers: { "Content-Type": type, "Cache-Control": kept }, body: enc.encode(body).buffer });
   if (pathname === "/healthz") {
-    let anyBad = false;
-    const dsList = [];
-    for (const d of datasets.values()) {
+    const list = [...datasets.values()].map((d) => {
       probeHandleAlive(d);
-      const bad = mod._gpsw_is_bad(d.dsPtr);
-      if (bad) anyBad = true;
-      dsList.push({ id: d.id, status: bad === 1 ? "corrupt" : bad === 2 ? "mutated" : "ok" });
-    }
-    const payload = JSON.stringify({ status: anyBad ? "degraded" : "ok", engine: "wasm", datasets: dsList }) + "\n";
-    return {
-      status: anyBad ? 503 : 200,
-      headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
-      body: enc.encode(payload).buffer,
-    };
+      return { id: d.id, status: ["ok", "corrupt", "mutated"][mod._gpsw_is_bad(d.dsPtr)] };
+    });
+    const well = list.every(({ status }) => status === "ok");
+    return reply(JSON.stringify({ status: well ? "ok" : "degraded", engine: "wasm", datasets: list }) + "\n", "no-store", "application/json", well ? 200 : 503);
   }
-
   if (pathname === "/metrics") {
-    const memBytes = mod && mod.HEAPU8 ? mod.HEAPU8.byteLength : 0;
     const [used, capacity, hits, misses] = explained()?.cache || [0, 0, 0, 0];
-    const body = [
-      "# TYPE gpstiles_process_resident_memory_bytes gauge",
-      `gpstiles_process_resident_memory_bytes ${memBytes}`,
-      "# TYPE gpstiles_tile_304_inline_total counter",
-      `gpstiles_tile_304_inline_total ${stats.inline304}`,
-      "# TYPE gpstiles_chunk_reads_total counter",
-      `gpstiles_chunk_reads_total ${stats.chunkReads}`,
-      "# TYPE gpstiles_png_encodes_total counter",
-      `gpstiles_png_encodes_total ${stats.pngEncodes}`,
-      "# TYPE gpstiles_cache_used_bytes gauge",
-      `gpstiles_cache_used_bytes ${used}`,
-      "# TYPE gpstiles_cache_capacity_bytes gauge",
-      `gpstiles_cache_capacity_bytes ${capacity}`,
-      "# TYPE gpstiles_cache_hits_total counter",
-      `gpstiles_cache_hits_total ${hits}`,
-      "# TYPE gpstiles_cache_misses_total counter",
-      `gpstiles_cache_misses_total ${misses}`,
-      "",
-    ].join("\n");
-    return {
-      status: 200,
-      headers: { "Content-Type": "text/plain; version=0.0.4; charset=utf-8", "Cache-Control": "no-store" },
-      body: enc.encode(body).buffer,
-    };
+    const lines = [
+      ["process_resident_memory_bytes", "gauge", mod.HEAPU8.byteLength],
+      ["tile_304_inline_total", "counter", stats.inline304],
+      ["chunk_reads_total", "counter", stats.chunkReads],
+      ["png_encodes_total", "counter", stats.pngEncodes],
+      ["cache_used_bytes", "gauge", used],
+      ["cache_capacity_bytes", "gauge", capacity],
+      ["cache_hits_total", "counter", hits],
+      ["cache_misses_total", "counter", misses],
+    ];
+    return reply(lines.map(([name, type, value]) => `# TYPE gpstiles_${name} ${type}\ngpstiles_${name} ${value}\n`).join(""), "no-store", "text/plain; version=0.0.4; charset=utf-8");
   }
-
-  if (pathname === "/api/datasets") {
-    if (search) return textResp(400, "datasets does not take query parameters");
-    const items = [];
-    for (const d of datasets.values()) {
-      if (!probeHandleAlive(d)) return textResp(500, "mutated or corrupt dataset");
-      if (mod._gpsw_info_json(d.dsPtr) !== 0) continue;
-      const text = dec.decode(readOutBytes());
-      items.push(d.remote ? `${text.slice(0, -1)},"remote":true}` : text);
-    }
-    const body = `{"datasets":[${items.join(",")}]}\n`;
-    return {
-      status: 200,
-      headers: { "Content-Type": "application/json", "Cache-Control": "no-cache" },
-      body: enc.encode(body).buffer,
-    };
+  const items = [];
+  for (const d of datasets.values()) {
+    if (!probeHandleAlive(d)) return textResp(500, "mutated or corrupt dataset");
+    if (mod._gpsw_info_json(d.dsPtr) !== 0) return textResp(500, lastError());
+    const text = dec.decode(readOutBytes());
+    items.push(d.remote ? `${text.slice(0, -1)},"remote":true}` : text);
   }
-
-  const area = /^\/api\/datasets\/([^/]+)(\/(?:count|histogram|export\.csv|zonal))$/.exec(pathname);
-  if (area) {
-    const ds = datasets.get(area[1]);
-    if (!ds) return textResp(404, "unknown dataset");
-    return (area[2] === "/zonal" ? zonalResponse : areaResponse)(ds, area[2], search || "", method, ifNoneMatch, t0);
-  }
-
-  const parsedQ = parseQuery(search || "");
-  if (parsedQ.err) return textResp(400, parsedQ.err);
-  const q = parsedQ.params;
-
-  if (pathname.startsWith("/api/datasets/")) {
-    const rest = pathname.slice("/api/datasets/".length);
-    const slash = rest.indexOf("/");
-    const id = slash < 0 ? rest : rest.slice(0, slash);
-    const sub = slash < 0 ? "" : rest.slice(slash);
-    const ds = datasets.get(id);
-    if (!ds) return textResp(404, "no such dataset");
-
-    if (sub === "") {
-      if (search) return textResp(400, "dataset info does not take query parameters");
-      if (!probeHandleAlive(ds)) return textResp(500, "mutated or corrupt dataset");
-      if (mod._gpsw_info_json(ds.dsPtr) !== 0) return textResp(500, lastError());
-      const body = dec.decode(readOutBytes()) + "\n";
-      return { status: 200, headers: { "Content-Type": "application/json", "Cache-Control": "no-cache" }, body: enc.encode(body).buffer };
-    }
-
-    if (sub === "/tilejson.json") {
-      if (search) return textResp(400, "tilejson does not take query parameters");
-      if (!probeHandleAlive(ds)) return textResp(500, "mutated or corrupt dataset");
-      const rc = withCString(scheme || "http", (sp) => withCString(host || "localhost", (hp) => mod._gpsw_tilejson(ds.dsPtr, sp, hp)));
-      if (rc !== 0) return textResp(rc === -1 ? 400 : 500, lastError());
-      return { status: 200, headers: { "Content-Type": "application/json", "Cache-Control": "private, no-cache" }, body: readOutBytes().buffer };
-    }
-
-    if (sub === "/hotspots") {
-      const unk = checkAllowed(q, new Set(["bbox", "t0", "t1", "t0b", "t1b", "k", "v"]));
-      if (unk) return textResp(400, unk);
-      const tp = parseTimePair(q, "t0", "t1");
-      if (tp.err) return textResp(400, tp.err);
-      const tb = parseTimePair(q, "t0b", "t1b");
-      if (tb.err) return textResp(400, tb.err);
-      if (q.has("v") && !VALID_VTAG_RE.test(q.get("v"))) return textResp(400, "v must be 1 to 32 [A-Za-z0-9_-] characters");
-      const kBi = q.has("k") ? parseIntStrict(q.get("k"), 1, 8, 2) : 5n;
-      if (kBi === null) return textResp(400, "k must be an integer from 1 to 8");
-      if (!probeHandleAlive(ds)) return textResp(500, "mutated or corrupt dataset");
-      const hasBbox = q.has("bbox");
-      const bbox = hasBbox ? q.get("bbox") : "";
-      if (hasBbox && bbox === "") return textResp(400, "bad bbox");
-      const rc = withCString(bbox, (bp) => mod._gpsw_hotspots(ds.dsPtr, hasBbox ? bp : 0, tp.has ? 1 : 0, tp.t0, tp.t1, tb.has ? 1 : 0, tb.t0, tb.t1, Number(kBi)));
-      if (rc !== 0) return textResp(rc === -1 ? 400 : 500, lastError());
-      const bytes = readOutBytes();
-      const cc = ds.vTag && q.get("v") === ds.vTag ? "private, max-age=31536000, immutable" : "no-cache";
-      const headers = { "Cache-Control": cc, "Server-Timing": formatServerTiming(performance.now() - t0), ...snapshotOf(ds) };
-      if (etagMatches(ifNoneMatch, null)) return { status: 304, headers, body: new ArrayBuffer(0) };
-      return { status: 200, headers: { "Content-Type": "application/json", ...headers }, body: bytes.buffer };
-    }
-
-    return textResp(404, "not found");
-  }
-
-  if (pathname.startsWith("/tiles/")) {
-    const parts = pathname.slice("/tiles/".length).split("/");
-    if (parts.length !== 4) return textResp(404, "bad tile path");
-    const [id, zStr, xStr, yFile] = parts;
-    const ds = datasets.get(id);
-    if (!ds) return textResp(404, "no such dataset");
-    let fmt = -1, yStr = "";
-    if (yFile.endsWith(".png")) { fmt = 0; yStr = yFile.slice(0, -4); }
-    else if (yFile.endsWith(".counts")) { fmt = 1; yStr = yFile.slice(0, -7); }
-    else return textResp(404, "unknown tile format");
-
-    const zBi = parseIntStrict(zStr, 0, 24, 2);
-    if (zBi === null) return textResp(404, "no such tile");
-    const z = Number(zBi);
-    const maxCoord = (1n << BigInt(z)) - 1n;
-    const xBi = parseIntStrict(xStr, 0n, maxCoord, 9);
-    const yBi = parseIntStrict(yStr, 0n, maxCoord, 9);
-    if (xBi === null || yBi === null) return textResp(404, "no such tile");
-    const x = Number(xBi), y = Number(yBi);
-
-    const allowed = fmt === 1 ? new Set(["t0", "t1", "v"]) : new Set(["t0", "t1", "t0b", "t1b", "max", "v"]);
-    const unk = checkAllowed(q, allowed);
-    if (unk) return textResp(400, unk);
-    if (q.has("v") && !VALID_VTAG_RE.test(q.get("v"))) return textResp(400, "v must be 1 to 32 [A-Za-z0-9_-] characters");
-    const tp = parseTimePair(q, "t0", "t1");
-    if (tp.err) return textResp(400, tp.err);
-    const tb = fmt === 0 ? parseTimePair(q, "t0b", "t1b") : { has: false, t0: 0n, t1: 0n, err: null };
-    if (tb.err) return textResp(400, tb.err);
-    if (tb.has && !tp.has) return textResp(400, "t0b and t1b require t0 and t1");
-    if ((tp.has || tb.has) && !ds.infoObj.time) return textResp(400, "dataset has no time index");
-    let maxOv = 0n;
-    if (fmt === 0 && q.has("max")) {
-      const mBi = parseIntStrict(q.get("max"), 1n, 18446744073709551615n, 20);
-      if (mBi === null) return textResp(400, "invalid max");
-      maxOv = mBi;
-    }
-
-    if (!probeHandleAlive(ds)) return textResp(500, "mutated or corrupt dataset");
-    const vMatch = Boolean(ds.vTag && q.get("v") === ds.vTag && !mod._gpsw_is_bad(ds.dsPtr));
-    const cc = vMatch ? "private, max-age=31536000, immutable" : "no-cache";
-    let etag = "";
-    if (!tb.has && ds.infoObj.format === 2 && !mod._gpsw_is_bad(ds.dsPtr)) {
-      if (mod._gpsw_tile_etag(ds.dsPtr, fmt, z, x, y, tp.has ? 1 : 0, tp.t0, tp.t1, maxOv > 0n ? 1 : 0, maxOv) === 0) {
-        etag = dec.decode(readOutBytes());
-      }
-      if (etag && etagMatches(ifNoneMatch, etag)) {
-        stats.inline304++;
-        return {
-          status: 304,
-          headers: { ETag: etag, "Cache-Control": cc, "Server-Timing": `inline;dur=${(performance.now() - t0).toFixed(2)}`, ...snapshotOf(ds) },
-          body: new ArrayBuffer(0),
-        };
-      }
-    }
-
-    if (fmt === 1) {
-      const rc = mod._gpsw_tile_counts(ds.dsPtr, z, x, y, tp.has ? 1 : 0, tp.t0, tp.t1);
-      if (rc !== 0) return textResp(rc === -1 ? 400 : rc === -5 ? 404 : 500, lastError());
-      stats.countsEncodes++;
-      const pts = mod._gpsw_out_u64(0).toString();
-      const bytes = readOutBytes();
-      const st = formatServerTiming(performance.now() - t0);
-      const headers = {
-        "Content-Type": "application/vnd.gpstiles.counts",
-        "X-Points": pts,
-        "Cache-Control": cc,
-        "Server-Timing": st,
-        ...snapshotOf(ds),
-      };
-      if (etag) headers.ETag = etag;
-      return { status: 200, headers, body: bytes.buffer };
-    }
-
-    const rc = mod._gpsw_tile_png(ds.dsPtr, z, x, y, tp.has ? 1 : 0, tp.t0, tp.t1, tb.has ? 1 : 0, tb.t0, tb.t1, maxOv);
-    if (rc !== 0) return textResp(rc === -1 ? 400 : rc === -5 ? 404 : 500, lastError());
-    stats.pngEncodes++;
-    const pts = mod._gpsw_out_u64(0).toString();
-    const ptsA = tb.has ? mod._gpsw_out_u64(1).toString() : null;
-    const ptsB = tb.has ? mod._gpsw_out_u64(2).toString() : null;
-    const bytes = readOutBytes();
-    const st = formatServerTiming(performance.now() - t0);
-    const headers = {
-      "Content-Type": "image/png",
-      "X-Points": pts,
-      "Cache-Control": cc,
-      "Server-Timing": st,
-      ...snapshotOf(ds),
-    };
-    if (tb.has) {
-      headers["X-Points-A"] = ptsA;
-      headers["X-Points-B"] = ptsB;
-    }
-    if (etag) headers.ETag = etag;
-    return { status: 200, headers, body: bytes.buffer };
-  }
-
-  return textResp(404, "not found");
+  return reply(`{"datasets":[${items.join(",")}]}\n`, "private, no-cache");
 }
 
 /* ---- Datasets on a web server (step 45) ---- */
@@ -1455,7 +1015,7 @@ async function openRemoteOnce(url, id, sidecar) {
       // Unless something isn't here yet, or came damaged: then the reader is asked again.
       if (!p && !mod._gpsw_remote_missing() && run.wrong.size === 0) throw new RemoteError(500, lastError(), "changed", data);
       return p;
-    }, { large: `${data.name}: its index has more than ${REMOTE_BUDGET >> 20} MB. That takes a sidecar beside it (tools/site.py makes one)` });
+    }, { large: `${data.name}: ${root ? "the names of its values have" : "its index has"} more than ${REMOTE_BUDGET >> 20} MB${root ? "" : ". That takes a sidecar beside it (tools/site.py makes one)"}` });
     if (mod._gpsw_info_json(dsPtr) !== 0) throw new Error(lastError());
     const infoObj = JSON.parse(dec.decode(readOutBytes())), parts = own.slice(0, mod._gpsw_zone_files(dsPtr)).map((h) => handles.get(h).file);
     if (!several) data.tag = `${encodeURIComponent(url)}/${infoObj.v}`;

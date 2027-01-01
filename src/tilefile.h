@@ -73,6 +73,9 @@ enum tilefile_status tilefile_check(const unsigned char *data, size_t size, stru
 /* Opens and checks the .gpt (mmap) or .gpt2 (pure pread(), never mmap) at `path`. Only on
  * TILEFILE_OK is *tf filled and resources kept open until tilefile_close. */
 enum tilefile_status tilefile_open(const char *path, struct tilefile *tf);
+
+/* Why a file can't be used, for people; for TILEFILE_OPEN_ERROR it reads errno. */
+const char *tilefile_reason(enum tilefile_status status);
 /* Opens a v2 .gpt2 from an already-open regular-file descriptor (e.g. openat(..., O_NOFOLLOW)).
  * On TILEFILE_OK, *tf takes ownership of `fd` and records its fstat() snapshot. On error, caller still owns `fd`. */
 enum tilefile_status tilefile_open_v2_fd(int fd, uint64_t size, const struct tilefile_stat_snap *open_stat,
@@ -89,7 +92,6 @@ void tilefile_set_cache(struct tilefile *tf, struct blkcache *cache);
 void tilefile_set_bypass_cache(const struct tilefile *tf, int bypass);
 uint64_t tilefile_rotate_cache_epoch(const struct tilefile *tf);
 void tilefile_purge_cache(const struct tilefile *tf);
-void tilefile_purge_cache_id(const struct tilefile *tf, uint64_t dataset_id);
 int tilefile_verify_open_header(const struct tilefile *tf);
 int tilefile_header_fingerprint(const struct tilefile *tf, uint64_t *fp1, uint64_t *fp2);
 #ifndef GPSTILES_WASM

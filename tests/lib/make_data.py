@@ -2,11 +2,16 @@
 """make_data.py FOLDER GPSTILES: the files for contract.c and unload.c, and their points as text, so that the answers those
 programs compare with are their own (step 43)."""
 import argparse
+import csv
 from pathlib import Path
 import random
 import struct
 import subprocess
 import tempfile
+from urllib.parse import quote
+
+# What a ship can be; "" is nothing. Some names need care in a condition.
+KINDS = ["", "", "Cargo", "Tanker", "Cargo ship", "a, b", "Tug; 50% off", "F\u00e4hre", "x:y", "0..5", "any", "none", " ", "z" * 200]
 
 
 def generate(folder, program):
@@ -72,6 +77,39 @@ def generate(folder, program):
             rollup, = set(folder.glob("*.gpt2")) - before
             (folder / "rollup.gpt2").write_bytes(rollup.read_bytes())  # for its size
             (folder / "rolled.gpsm").write_bytes((folder / manifest).read_bytes())
+    # Ships with a speed, a kind and a depth: three segments, each of which lacks other kinds; all in one file that knows the
+    # seconds and has the points by time, too; in two that only know steps of ten minutes, one of them with the points by time, too;
+    # and in segments with steps of 512 seconds, so that no two of them have points of the same step.
+    berths = [(rng.uniform(-180, 180), rng.uniform(-85, 85)) for _ in range(20)]
+    parts = [f"ships{i}" for i in range(3)]
+    for i, name in enumerate(parts):
+        total += 900
+        assert total <= 50000
+        kinds = [kind for k, kind in enumerate(KINDS) if k < 2 or k % 4 != i]
+        with (folder / (name + ".csv")).open("w", encoding="utf-8", newline="") as table, (
+                folder / (name + ".txt")).open("w", encoding="ascii") as text:
+            rows = csv.writer(table)
+            rows.writerow(["lon", "lat", "time", "kind", "speed", "depth"])
+            for _ in range(900):
+                lon, lat = rng.choice(berths) if rng.random() < .6 else (rng.uniform(-60, 60), rng.uniform(-60, 60))
+                t = (5, 6, 9)[i] * 65536 + (rng.randrange(120) if rng.random() < .3 else rng.randrange(65536))
+                kind = rng.choice(kinds)
+                speed = rng.choice(["", "0.0", f"{rng.uniform(-5, 102.2):.1f}", f"{rng.gauss(12, 3):.1f}"])
+                depth = rng.choice(["", str(rng.randint(-500, 500)), str(rng.randint(-20, 5))])
+                rows.writerow([repr(lon), repr(lat), t, kind, speed, depth])
+                # As a condition has a name: %XX for all that isn't a letter or a digit, and "any" would be any of them.
+                said = "%61ny" if kind == "any" else quote(kind, safe="").replace(".", "%2E")
+                print(lon, lat, t, round(float(speed) * 10) if speed else "-", said or "-", depth or "-", file=text)
+        run("import", "--strict", "--lon-col", "lon", "--lat-col", "lat", "--time-col", "time", "--value", "speed=speed:1:-5..102.2",
+            "--category", "kind=kind", "--value", "depth=depth:0:-500..500", "-o", name + ".pts", name + ".csv")
+        run("build", "--grid", "0:1", "-o", name + ".gpt2", name + ".pts")
+        run("manifest", "add", "ships.gpsm", name + ".gpt2")
+        run("build", "--grid", "-512:512", *(["--by-time"] if i == 1 else []), "-o", f"slow{i}.gpt2", name + ".pts")
+        run("manifest", "add", "slow.gpsm", f"slow{i}.gpt2")
+    run("merge", "--rollup", "ships.gpsm")
+    run("build", "--time-step", "60", "--seconds", "--by-time", "-o", "cargo.gpt2", *(name + ".pts" for name in parts))
+    run("build", "--time-step", "600", "-o", "slow.gpt2", *(name + ".pts" for name in parts))
+    run("build", "--time-step", "600", "--by-time", "-o", "slowly.gpt2", *(name + ".pts" for name in parts))
     print(f"Generated {total} source points")
 
 

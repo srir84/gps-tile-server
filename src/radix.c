@@ -1,4 +1,5 @@
-/* radix.c: parallel in-place adaptive radix sort declared in radix.h (DESIGN §6, step 20). */
+/* radix.c: parallel in-place adaptive radix sort declared in radix.h (DESIGN §6, step 20). A record is 1, 2 or 3 numbers of 64 bits, the first one
+ * deciding first. What is done for every record is compiled for each of these sizes, all else is there once. */
 #if defined(__APPLE__)
 #define _DARWIN_C_SOURCE /* _SC_NPROCESSORS_ONLN alongside POSIX pthreads on macOS */
 #else
@@ -18,69 +19,54 @@
 #define INSERTION_LIMIT 32u
 #define PARALLEL_MIN_N 65536u
 #define HEAVY_MIN_N 32768u
+#define MOST_WORDS 3u
 
-/* Heap-allocated per-thread radix scratch (8 byte levels * 3 * 256 * sizeof(size_t) = 48 KiB),
- * keeping recursive thread stack frames tiny (< 256 bytes each). */
-struct afs_scratch {
-    size_t starts[8][256];
-    size_t ends[8][256];
-    size_t next[8][256];
+/* One level's lists: where each byte value's records begin and end, and where its next one goes. */
+struct level {
+    size_t starts[256], ends[256], next[256];
 };
 
-static void insertion_sort(uint64_t *a, size_t n)
+ALWAYS_INLINE unsigned byte_of(const uint64_t *record, unsigned words, unsigned byte_idx)
+{
+    return (unsigned)(record[words - 1u - byte_idx / 8u] >> (byte_idx & 7u) * 8u & 0xFFu);
+}
+
+ALWAYS_INLINE int comes_before(const uint64_t *a, const uint64_t *b, unsigned words)
+{
+    for (unsigned w = 0u; w < words; w++) {
+        if (a[w] != b[w])
+            return a[w] < b[w];
+    }
+    return 0;
+}
+
+ALWAYS_INLINE void put(uint64_t *to, const uint64_t *from, unsigned words)
+{
+    for (unsigned w = 0u; w < words; w++)
+        to[w] = from[w];
+}
+
+ALWAYS_INLINE void insertion_sort_of(uint64_t *a, size_t n, unsigned words)
 {
     for (size_t i = 1u; i < n; i++) {
-        uint64_t v = a[i];
+        uint64_t v[MOST_WORDS];
+        put(v, a + i * words, words);
         size_t j = i;
-        while (j > 0 && a[j - 1u] > v) {
-            a[j] = a[j - 1u];
-            j--;
-        }
-        a[j] = v;
+        for (; j > 0 && comes_before(v, a + (j - 1u) * words, words); j--)
+            put(a + j * words, a + (j - 1u) * words, words);
+        put(a + j * words, v, words);
     }
 }
 
-/* O(1)-space fallback heapsort used only if allocating a 48 KiB afs_scratch fails. */
-static void heap_sift(uint64_t *a, size_t n, size_t i)
+/* Partitions n records in place on one byte (the last number's lowest is 0). Returns 0 if every record has the same byte value (nothing is
+ * moved), or 1 with starts[] and ends[] filled. */
+ALWAYS_INLINE int partition_of(uint64_t *a, size_t n, unsigned words, unsigned byte_idx, struct level *l)
 {
-    for (;;) {
-        size_t left = 2u * i + 1u;
-        if (left >= n)
-            return;
-        size_t big = left;
-        if (left + 1u < n && a[left + 1u] > a[left])
-            big = left + 1u;
-        if (a[i] >= a[big])
-            return;
-        uint64_t tmp = a[i];
-        a[i] = a[big];
-        a[big] = tmp;
-        i = big;
-    }
-}
-
-static void heap_sort(uint64_t *a, size_t n)
-{
-    for (size_t i = n / 2u; i-- > 0;)
-        heap_sift(a, n, i);
-    for (size_t end = n; end-- > 1u;) {
-        uint64_t tmp = a[0];
-        a[0] = a[end];
-        a[end] = tmp;
-        heap_sift(a, end, 0);
-    }
-}
-
-/* Partitions a[0..n) in place on byte `shift` (0, 8, ..., 56). Returns 0 if every element shares
- * the same byte value (no swaps performed), or 1 with starts[0..255] and ends[0..255] filled. */
-static int afs_partition(uint64_t *a, size_t n, unsigned shift, size_t starts[256], size_t ends[256], size_t next[256])
-{
-    memset(ends, 0, 256u * sizeof *ends);
+    size_t *const starts = l->starts, *const ends = l->ends, *const next = l->next;
+    memset(ends, 0, sizeof l->ends);
     for (size_t i = 0; i < n; i++)
-        ends[(a[i] >> shift) & 0xFFu]++;
-
-    unsigned first_b = (unsigned)((a[0] >> shift) & 0xFFu);
-    if (ends[first_b] == n)
+        ends[byte_of(a + i * words, words, byte_idx)]++;
+    if (ends[byte_of(a, words, byte_idx)] == n)
         return 0;
 
     size_t sum = 0;
@@ -90,65 +76,111 @@ static int afs_partition(uint64_t *a, size_t n, unsigned shift, size_t starts[25
         sum += ends[b];
         ends[b] = sum;
     }
-
     for (unsigned b = 0; b < 256u; b++) {
         while (next[b] < ends[b]) {
-            uint64_t v = a[next[b]];
-            unsigned target = (unsigned)((v >> shift) & 0xFFu);
-            if (target == b) {
-                next[b]++;
-            } else {
-                for (;;) {
-                    size_t dst = next[target]++;
-                    uint64_t tmp = a[dst];
-                    a[dst] = v;
-                    v = tmp;
-                    target = (unsigned)((v >> shift) & 0xFFu);
-                    if (target == b) {
-                        a[next[b]++] = v;
-                        break;
-                    }
-                }
+            uint64_t v[MOST_WORDS], displaced[MOST_WORDS];
+            put(v, a + next[b] * words, words);
+            unsigned target = byte_of(v, words, byte_idx);
+            while (target != b) {
+                uint64_t *const dst = a + next[target]++ * words;
+                put(displaced, dst, words);
+                put(dst, v, words);
+                put(v, displaced, words);
+                target = byte_of(v, words, byte_idx);
             }
+            put(a + next[b]++ * words, v, words);
         }
     }
     return 1;
 }
 
-/* Serial in-place American Flag Sort starting at byte index `byte_idx` (0..7). */
-static void afs_sort_serial(uint64_t *a, size_t n, unsigned byte_idx, struct afs_scratch *sc)
+static void insertion_sort(uint64_t *a, size_t n, unsigned words)
+{
+    if (words == 1u)
+        insertion_sort_of(a, n, 1u);
+    else if (words == 2u)
+        insertion_sort_of(a, n, 2u);
+    else
+        insertion_sort_of(a, n, 3u);
+}
+
+static NOINLINE int partition(uint64_t *a, size_t n, unsigned words, unsigned byte_idx, struct level *l)
+{
+    return words == 1u ? partition_of(a, n, 1u, byte_idx, l) : words == 2u ? partition_of(a, n, 2u, byte_idx, l) : partition_of(a, n, 3u, byte_idx, l);
+}
+
+/* O(1)-space heapsort, only if there is no memory for the levels' lists. */
+static SELDOM void heap_sift(uint64_t *a, size_t n, size_t i, unsigned words)
 {
     for (;;) {
-        if (n <= INSERTION_LIMIT) {
-            insertion_sort(a, n);
+        size_t big = 2u * i + 1u;
+        if (big >= n)
             return;
-        }
-        unsigned shift = byte_idx * 8u;
-        size_t *starts = sc->starts[byte_idx];
-        size_t *ends = sc->ends[byte_idx];
-        size_t *next = sc->next[byte_idx];
-        if (!afs_partition(a, n, shift, starts, ends, next)) {
-            if (byte_idx == 0)
-                return; /* all n keys are identical */
-            byte_idx--;
-            continue;
-        }
-        if (byte_idx == 0)
+        if (big + 1u < n && comes_before(a + big * words, a + (big + 1u) * words, words))
+            big++;
+        if (!comes_before(a + i * words, a + big * words, words))
             return;
-        for (unsigned b = 0; b < 256u; b++) {
-            size_t len = ends[b] - starts[b];
-            if (len > 1u)
-                afs_sort_serial(a + starts[b], len, byte_idx - 1u, sc);
+        for (unsigned w = 0u; w < words; w++) {
+            const uint64_t tmp = a[i * words + w];
+            a[i * words + w] = a[big * words + w];
+            a[big * words + w] = tmp;
         }
-        return;
+        i = big;
     }
 }
 
+static SELDOM void heap_sort(uint64_t *a, size_t n, unsigned words)
+{
+    for (size_t i = n / 2u; i-- > 0;)
+        heap_sift(a, n, i, words);
+    for (size_t end = n; end-- > 1u;) {
+        for (unsigned w = 0u; w < words; w++) {
+            const uint64_t tmp = a[w];
+            a[w] = a[end * words + w];
+            a[end * words + w] = tmp;
+        }
+        heap_sift(a, end, 0, words);
+    }
+}
+
+/* A range of records that are the same in all bytes above byte_idx. */
 struct sort_task {
     size_t start;
     size_t len;
     unsigned byte_idx;
 };
+
+struct sort_pool {
+    uint64_t *data;
+    unsigned words;
+    const struct sort_task *tasks;
+    size_t task_count;
+    size_t next_task;
+    pthread_mutex_t lock;
+};
+
+/* Serial in-place American Flag Sort. levels: [8 * words] lists on the heap, so that a recursive call's stack frame is tiny; or NULL. */
+static void sort_range(const struct sort_pool *p, struct sort_task t, struct level *levels)
+{
+    uint64_t *const a = p->data + t.start * p->words;
+    if (t.len <= INSERTION_LIMIT) {
+        insertion_sort(a, t.len, p->words);
+        return;
+    }
+    if (levels == NULL) {
+        heap_sort(a, t.len, p->words);
+        return;
+    }
+    while (!partition(a, t.len, p->words, t.byte_idx, &levels[t.byte_idx])) {
+        if (t.byte_idx-- == 0u)
+            return; /* all records are the same */
+    }
+    for (unsigned b = 0; t.byte_idx != 0u && b < 256u; b++) {
+        const struct level *const l = &levels[t.byte_idx];
+        if (l->ends[b] - l->starts[b] > 1u)
+            sort_range(p, (struct sort_task){t.start + l->starts[b], l->ends[b] - l->starts[b], t.byte_idx - 1u}, levels);
+    }
+}
 
 static int compare_task_desc(const void *pa, const void *pb)
 {
@@ -157,94 +189,83 @@ static int compare_task_desc(const void *pa, const void *pb)
     return (b->len > a->len) - (b->len < a->len);
 }
 
-struct sort_pool {
-    uint64_t *data;
-    const struct sort_task *tasks;
-    size_t task_count;
-    size_t next_task;
-    pthread_mutex_t lock;
-};
-
-static void pool_run(struct sort_pool *pool, struct afs_scratch *sc_opt)
+static struct level *make_levels(unsigned words)
 {
-    struct afs_scratch *owned = NULL;
-    struct afs_scratch *sc = sc_opt;
-    if (sc == NULL) {
-        owned = sys_malloc(sizeof *owned);
-        sc = owned;
-    }
+    return sys_malloc(8u * words * sizeof(struct level));
+}
+
+static void pool_run(struct sort_pool *pool, struct level *levels)
+{
     for (;;) {
         pthread_mutex_lock(&pool->lock);
         size_t idx = pool->next_task < pool->task_count ? pool->next_task++ : pool->task_count;
         pthread_mutex_unlock(&pool->lock);
         if (idx >= pool->task_count)
-            break;
-        const struct sort_task *t = &pool->tasks[idx];
-        if (sc != NULL)
-            afs_sort_serial(pool->data + t->start, t->len, t->byte_idx, sc);
-        else
-            heap_sort(pool->data + t->start, t->len);
+            return;
+        sort_range(pool, pool->tasks[idx], levels);
     }
-    free(owned);
 }
 
-static void *pool_worker(void *arg)
+static SMALL void *pool_worker(void *arg)
 {
-    pool_run((struct sort_pool *)arg, NULL);
+    struct sort_pool *const pool = arg;
+    struct level *const levels = make_levels(pool->words);
+    pool_run(pool, levels);
+    free(levels);
     return NULL;
 }
 
-static int push_task(struct sort_task **arr, size_t *len, size_t *cap, struct sort_task t)
+struct task_list {
+    struct sort_task *items;
+    size_t len, cap;
+};
+
+/* Without memory for the list the range is sorted at once. */
+static SMALL void push_task(struct task_list *list, struct sort_task t, const struct sort_pool *p, struct level *levels)
 {
-    if (*len == *cap) {
-        size_t ncap = *cap == 0 ? 512u : (*cap <= SIZE_MAX / 2u ? *cap * 2u : 0);
-        if (ncap == 0 || ncap > SIZE_MAX / sizeof **arr)
-            return -1;
-        struct sort_task *next = sys_realloc(*arr, ncap * sizeof *next);
-        if (next == NULL)
-            return -1;
-        *arr = next;
-        *cap = ncap;
+    if (list->len == list->cap) {
+        size_t ncap = list->cap == 0 ? 512u : (list->cap <= SIZE_MAX / 2u ? list->cap * 2u : 0);
+        struct sort_task *next = ncap == 0 || ncap > SIZE_MAX / sizeof *next ? NULL : sys_realloc(list->items, ncap * sizeof *next);
+        if (next == NULL) {
+            sort_range(p, t, levels);
+            return;
+        }
+        list->items = next;
+        list->cap = ncap;
     }
-    (*arr)[(*len)++] = t;
-    return 0;
+    list->items[list->len++] = t;
 }
 
-unsigned radix_default_threads(void)
+unsigned radix_processors(void)
 {
 #if defined(_SC_NPROCESSORS_ONLN) && !defined(GPSTILES_LIB)
-    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
-    if (cpus <= 1)
-        return 1u;
-    if (cpus >= (long)RADIX_MAX_THREADS)
-        return RADIX_MAX_THREADS;
-    return (unsigned)cpus;
+    const long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n < 1 ? 1u : n > 65536 ? 65536u : (unsigned)n;
 #else
     return 1u;
 #endif
 }
 
-void radix_sort_u64(uint64_t *data, size_t n, unsigned threads)
+unsigned radix_default_threads(void)
+{
+    const unsigned n = radix_processors();
+    return n < RADIX_MAX_THREADS ? n : RADIX_MAX_THREADS;
+}
+
+SMALL void radix_sort_records(uint64_t *data, size_t n, unsigned words, unsigned threads)
 {
     if (data == NULL || n <= 1u)
         return;
-    if (n <= INSERTION_LIMIT) {
-        insertion_sort(data, n);
-        return;
-    }
     if (threads == 0)
         threads = radix_default_threads();
     if (threads > RADIX_MAX_THREADS)
         threads = RADIX_MAX_THREADS;
-
-    struct afs_scratch *sc = sys_malloc(sizeof *sc);
-    if (sc == NULL) {
-        heap_sort(data, n);
-        return;
-    }
-    if (threads <= 1u || n < PARALLEL_MIN_N) {
-        afs_sort_serial(data, n, 7u, sc);
-        free(sc);
+    struct sort_pool pool = {.data = data, .words = words};
+    const struct sort_task all = {0, n, 8u * words - 1u};
+    struct level *const levels = n > INSERTION_LIMIT ? make_levels(words) : NULL;
+    if (threads <= 1u || n < PARALLEL_MIN_N || levels == NULL) {
+        sort_range(&pool, all, levels);
+        free(levels);
         return;
     }
 
@@ -253,76 +274,44 @@ void radix_sort_u64(uint64_t *data, size_t n, unsigned threads)
     size_t heavy_thresh = n / ((size_t)threads * 2u);
     if (heavy_thresh < HEAVY_MIN_N)
         heavy_thresh = HEAVY_MIN_N;
-
-    struct sort_task *heavy = NULL, *tasks = NULL;
-    size_t heavy_len = 0, heavy_cap = 0, task_len = 0, task_cap = 0;
-
-    if (push_task(&heavy, &heavy_len, &heavy_cap, (struct sort_task){0, n, 7u}) != 0) {
-        afs_sort_serial(data, n, 7u, sc);
-        free(sc);
-        return;
-    }
-
-    while (heavy_len > 0) {
-        struct sort_task cur = heavy[--heavy_len];
-        size_t *starts = sc->starts[cur.byte_idx];
-        size_t *ends = sc->ends[cur.byte_idx];
-        size_t *next = sc->next[cur.byte_idx];
-        if (!afs_partition(data + cur.start, cur.len, cur.byte_idx * 8u, starts, ends, next)) {
-            if (cur.byte_idx > 0) {
-                if (push_task(&heavy, &heavy_len, &heavy_cap,
-                              (struct sort_task){cur.start, cur.len, cur.byte_idx - 1u}) != 0)
-                    afs_sort_serial(data + cur.start, cur.len, cur.byte_idx - 1u, sc);
-            }
-            continue;
-        }
+    struct task_list heavy = {0}, tasks = {0};
+    push_task(&heavy, all, &pool, levels);
+    while (heavy.len > 0) {
+        const struct sort_task cur = heavy.items[--heavy.len];
+        struct level *const l = &levels[cur.byte_idx];
+        const int parts = partition(data + cur.start * words, cur.len, words, cur.byte_idx, l);
         if (cur.byte_idx == 0)
             continue;
+        if (!parts) {
+            push_task(&heavy, (struct sort_task){cur.start, cur.len, cur.byte_idx - 1u}, &pool, levels);
+            continue;
+        }
         for (unsigned b = 0; b < 256u; b++) {
-            size_t blen = ends[b] - starts[b];
-            if (blen <= 1u)
-                continue;
-            struct sort_task sub = {cur.start + starts[b], blen, cur.byte_idx - 1u};
-            if (blen > heavy_thresh) {
-                if (push_task(&heavy, &heavy_len, &heavy_cap, sub) != 0)
-                    afs_sort_serial(data + sub.start, sub.len, sub.byte_idx, sc);
-            } else {
-                if (push_task(&tasks, &task_len, &task_cap, sub) != 0)
-                    afs_sort_serial(data + sub.start, sub.len, sub.byte_idx, sc);
-            }
+            const struct sort_task sub = {cur.start + l->starts[b], l->ends[b] - l->starts[b], cur.byte_idx - 1u};
+            if (sub.len > 1u)
+                push_task(sub.len > heavy_thresh ? &heavy : &tasks, sub, &pool, levels);
         }
     }
-    free(heavy);
-
-    if (task_len <= 1u) {
-        if (task_len == 1u)
-            afs_sort_serial(data + tasks[0].start, tasks[0].len, tasks[0].byte_idx, sc);
-        free(tasks);
-        free(sc);
-        return;
-    }
+    free(heavy.items);
 
     /* Longest-processing-time-first ordering keeps worker finish times balanced. */
-    qsort(tasks, task_len, sizeof *tasks, compare_task_desc);
-
-    struct sort_pool pool;
-    pool.data = data;
-    pool.tasks = tasks;
-    pool.task_count = task_len;
-    pool.next_task = 0;
-    if (pthread_mutex_init(&pool.lock, NULL) != 0) {
-        for (size_t i = 0; i < task_len; i++)
-            afs_sort_serial(data + tasks[i].start, tasks[i].len, tasks[i].byte_idx, sc);
-        free(tasks);
-        free(sc);
+    if (tasks.len > 1u)
+        qsort(tasks.items, tasks.len, sizeof *tasks.items, compare_task_desc);
+    pool.tasks = tasks.items;
+    pool.task_count = tasks.len;
+    if (tasks.len <= 1u || pthread_mutex_init(&pool.lock, NULL) != 0) {
+        for (size_t i = 0; i < tasks.len; i++)
+            sort_range(&pool, tasks.items[i], levels);
+        free(tasks.items);
+        free(levels);
         return;
     }
 
     /* Block fatal signals around pthread_create so worker threads inherit them blocked and never
      * race main.c's single-threaded temp-file signal cleanup. Calling thread participates too. */
     size_t want_workers = (size_t)(threads - 1u);
-    if (want_workers > task_len - 1u)
-        want_workers = task_len - 1u;
+    if (want_workers > tasks.len - 1u)
+        want_workers = tasks.len - 1u;
 
     sigset_t block_set, saved_set;
     sigemptyset(&block_set);
@@ -344,303 +333,12 @@ void radix_sort_u64(uint64_t *data, size_t n, unsigned threads)
     }
 
     /* Calling thread helps drain the work queue, guaranteeing completion even if spawned == 0. */
-    pool_run(&pool, sc);
+    pool_run(&pool, levels);
 
     for (size_t t = 0; t < spawned; t++)
         pthread_join(tids[t], NULL);
 
     pthread_mutex_destroy(&pool.lock);
-    free(tasks);
-    free(sc);
-}
-
-/* ============================================================================
- * 128-bit Parallel In-Place Adaptive Radix Sort for (code, tkey) Pairs
- * ============================================================================ */
-
-struct afs_scratch_pair {
-    size_t starts[16][256];
-    size_t ends[16][256];
-    size_t next[16][256];
-};
-
-static inline int pair_lt(struct radix_pair a, struct radix_pair b)
-{
-    return a.code < b.code || (a.code == b.code && a.tkey < b.tkey);
-}
-
-static inline unsigned pair_byte(struct radix_pair p, unsigned byte_idx)
-{
-    uint64_t word = byte_idx >= 8u ? p.code : p.tkey;
-    unsigned shift = (byte_idx & 7u) * 8u;
-    return (unsigned)((word >> shift) & 0xFFu);
-}
-
-static void pair_insertion_sort(struct radix_pair *a, size_t n)
-{
-    for (size_t i = 1u; i < n; i++) {
-        struct radix_pair v = a[i];
-        size_t j = i;
-        while (j > 0 && pair_lt(v, a[j - 1u])) {
-            a[j] = a[j - 1u];
-            j--;
-        }
-        a[j] = v;
-    }
-}
-
-static void pair_heap_sift(struct radix_pair *a, size_t n, size_t i)
-{
-    for (;;) {
-        size_t left = 2u * i + 1u;
-        if (left >= n)
-            return;
-        size_t big = left;
-        if (left + 1u < n && pair_lt(a[left], a[left + 1u]))
-            big = left + 1u;
-        if (!pair_lt(a[i], a[big]))
-            return;
-        struct radix_pair tmp = a[i];
-        a[i] = a[big];
-        a[big] = tmp;
-        i = big;
-    }
-}
-
-static void pair_heap_sort(struct radix_pair *a, size_t n)
-{
-    for (size_t i = n / 2u; i-- > 0;)
-        pair_heap_sift(a, n, i);
-    for (size_t end = n; end-- > 1u;) {
-        struct radix_pair tmp = a[0];
-        a[0] = a[end];
-        a[end] = tmp;
-        pair_heap_sift(a, end, 0);
-    }
-}
-
-static int pair_partition(struct radix_pair *a, size_t n, unsigned byte_idx, size_t starts[256], size_t ends[256],
-                          size_t next[256])
-{
-    memset(ends, 0, 256u * sizeof *ends);
-    for (size_t i = 0; i < n; i++)
-        ends[pair_byte(a[i], byte_idx)]++;
-
-    unsigned first_b = pair_byte(a[0], byte_idx);
-    if (ends[first_b] == n)
-        return 0;
-
-    size_t sum = 0;
-    for (unsigned b = 0; b < 256u; b++) {
-        starts[b] = sum;
-        next[b] = sum;
-        sum += ends[b];
-        ends[b] = sum;
-    }
-
-    for (unsigned b = 0; b < 256u; b++) {
-        while (next[b] < ends[b]) {
-            struct radix_pair v = a[next[b]];
-            unsigned target = pair_byte(v, byte_idx);
-            if (target == b) {
-                next[b]++;
-                continue;
-            }
-            while (target != b) {
-                size_t dst = next[target]++;
-                struct radix_pair displaced = a[dst];
-                a[dst] = v;
-                v = displaced;
-                target = pair_byte(v, byte_idx);
-            }
-            a[next[b]++] = v;
-        }
-    }
-    return 1;
-}
-
-static void pair_sort_serial(struct radix_pair *a, size_t n, unsigned byte_idx, struct afs_scratch_pair *sc)
-{
-    for (;;) {
-        if (n <= INSERTION_LIMIT) {
-            pair_insertion_sort(a, n);
-            return;
-        }
-        size_t *starts = sc->starts[byte_idx];
-        size_t *ends = sc->ends[byte_idx];
-        size_t *next = sc->next[byte_idx];
-        if (!pair_partition(a, n, byte_idx, starts, ends, next)) {
-            if (byte_idx == 0)
-                return;
-            byte_idx--;
-            continue;
-        }
-        if (byte_idx == 0)
-            return;
-        for (unsigned b = 0; b < 256u; b++) {
-            size_t len = ends[b] - starts[b];
-            if (len > 1u)
-                pair_sort_serial(a + starts[b], len, byte_idx - 1u, sc);
-        }
-        return;
-    }
-}
-
-struct pair_pool {
-    struct radix_pair *data;
-    const struct sort_task *tasks;
-    size_t task_count;
-    size_t next_task;
-    pthread_mutex_t lock;
-};
-
-static void pair_pool_run(struct pair_pool *pool, struct afs_scratch_pair *sc)
-{
-    for (;;) {
-        pthread_mutex_lock(&pool->lock);
-        size_t idx = pool->next_task;
-        if (idx < pool->task_count)
-            pool->next_task = idx + 1u;
-        pthread_mutex_unlock(&pool->lock);
-        if (idx >= pool->task_count)
-            return;
-        struct sort_task t = pool->tasks[idx];
-        if (sc != NULL)
-            pair_sort_serial(pool->data + t.start, t.len, t.byte_idx, sc);
-        else
-            pair_heap_sort(pool->data + t.start, t.len);
-    }
-}
-
-static void *pair_pool_worker(void *arg)
-{
-    struct pair_pool *pool = arg;
-    struct afs_scratch_pair *sc = sys_malloc(sizeof *sc);
-    pair_pool_run(pool, sc);
-    free(sc);
-    return NULL;
-}
-
-void radix_sort_pairs(struct radix_pair *data, size_t n, unsigned threads)
-{
-    if (data == NULL || n <= 1u)
-        return;
-    if (n <= INSERTION_LIMIT) {
-        pair_insertion_sort(data, n);
-        return;
-    }
-    if (threads == 0)
-        threads = radix_default_threads();
-    if (threads > RADIX_MAX_THREADS)
-        threads = RADIX_MAX_THREADS;
-
-    struct afs_scratch_pair *sc = sys_malloc(sizeof *sc);
-    if (sc == NULL) {
-        pair_heap_sort(data, n);
-        return;
-    }
-    if (threads <= 1u || n < PARALLEL_MIN_N) {
-        pair_sort_serial(data, n, 15u, sc);
-        free(sc);
-        return;
-    }
-
-    size_t heavy_thresh = n / ((size_t)threads * 2u);
-    if (heavy_thresh < HEAVY_MIN_N)
-        heavy_thresh = HEAVY_MIN_N;
-
-    struct sort_task *heavy = NULL, *tasks = NULL;
-    size_t heavy_len = 0, heavy_cap = 0, task_len = 0, task_cap = 0;
-
-    if (push_task(&heavy, &heavy_len, &heavy_cap, (struct sort_task){0, n, 15u}) != 0) {
-        pair_sort_serial(data, n, 15u, sc);
-        free(sc);
-        return;
-    }
-
-    while (heavy_len > 0) {
-        struct sort_task cur = heavy[--heavy_len];
-        size_t *starts = sc->starts[cur.byte_idx];
-        size_t *ends = sc->ends[cur.byte_idx];
-        size_t *next = sc->next[cur.byte_idx];
-        if (!pair_partition(data + cur.start, cur.len, cur.byte_idx, starts, ends, next)) {
-            if (cur.byte_idx > 0) {
-                if (push_task(&heavy, &heavy_len, &heavy_cap,
-                              (struct sort_task){cur.start, cur.len, cur.byte_idx - 1u}) != 0)
-                    pair_sort_serial(data + cur.start, cur.len, cur.byte_idx - 1u, sc);
-            }
-            continue;
-        }
-        if (cur.byte_idx == 0)
-            continue;
-        for (unsigned b = 0; b < 256u; b++) {
-            size_t blen = ends[b] - starts[b];
-            if (blen <= 1u)
-                continue;
-            struct sort_task sub = {cur.start + starts[b], blen, cur.byte_idx - 1u};
-            if (blen > heavy_thresh) {
-                if (push_task(&heavy, &heavy_len, &heavy_cap, sub) != 0)
-                    pair_sort_serial(data + sub.start, sub.len, sub.byte_idx, sc);
-            } else {
-                if (push_task(&tasks, &task_len, &task_cap, sub) != 0)
-                    pair_sort_serial(data + sub.start, sub.len, sub.byte_idx, sc);
-            }
-        }
-    }
-    free(heavy);
-
-    if (task_len <= 1u) {
-        if (task_len == 1u)
-            pair_sort_serial(data + tasks[0].start, tasks[0].len, tasks[0].byte_idx, sc);
-        free(tasks);
-        free(sc);
-        return;
-    }
-
-    qsort(tasks, task_len, sizeof *tasks, compare_task_desc);
-
-    struct pair_pool pool;
-    pool.data = data;
-    pool.tasks = tasks;
-    pool.task_count = task_len;
-    pool.next_task = 0;
-    if (pthread_mutex_init(&pool.lock, NULL) != 0) {
-        for (size_t i = 0; i < task_len; i++)
-            pair_sort_serial(data + tasks[i].start, tasks[i].len, tasks[i].byte_idx, sc);
-        free(tasks);
-        free(sc);
-        return;
-    }
-
-    size_t want_workers = (size_t)(threads - 1u);
-    if (want_workers > task_len - 1u)
-        want_workers = task_len - 1u;
-
-    sigset_t block_set, saved_set;
-    sigemptyset(&block_set);
-    sigaddset(&block_set, SIGINT);
-    sigaddset(&block_set, SIGTERM);
-    sigaddset(&block_set, SIGHUP);
-    sigaddset(&block_set, SIGQUIT);
-    sigaddset(&block_set, SIGPIPE);
-    int masked = pthread_sigmask(SIG_BLOCK, &block_set, &saved_set) == 0;
-
-    pthread_t tids[RADIX_MAX_THREADS];
-    size_t spawned = 0;
-    if (masked) {
-        for (size_t t = 0; t < want_workers; t++) {
-            if (sys_pthread_create(&tids[spawned], NULL, pair_pool_worker, &pool) == 0)
-                spawned++;
-        }
-        pthread_sigmask(SIG_SETMASK, &saved_set, NULL);
-    }
-
-    pair_pool_run(&pool, sc);
-
-    for (size_t t = 0; t < spawned; t++)
-        pthread_join(tids[t], NULL);
-
-    pthread_mutex_destroy(&pool.lock);
-    free(tasks);
-    free(sc);
+    free(tasks.items);
+    free(levels);
 }

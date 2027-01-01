@@ -189,8 +189,8 @@ def test_every_zone_has_the_color_of_its_points():
         data = town_files(pathlib.Path(tmp), town)
         with step28.Server(data) as server, browser.Browser(1200, 800) as chrome:
             look = Look(town)
-            opened(chrome, server, town)
-            assert chrome.js("[heatOn(), $('zones').value, [...$('zones').options].map((o) => o.text)]") == [False, "areas", ["None", f"areas ({len(town.zones)})"]]
+            opened(chrome, server, town, more="zones=areas&heat=0&km2=0")
+            assert chrome.js("[heatOn(), zones.perKm2, $('zones').value, [...$('zones').options].map((o) => o.text)]") == [False, False, "areas", ["None", f"areas ({len(town.zones)})"]]
             places, colors = check(chrome, look, "all", n=300)
             hole, color = look.through(chrome.js(CORNER), [1200, 800]), look.colors()
             got = chrome.js(f"{COLORS}({spots(hole)})")
