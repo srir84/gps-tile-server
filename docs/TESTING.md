@@ -46,7 +46,7 @@ flowchart TB
 | 6 Commit | Pre-commit hook | `make check` + `make sanitize` green | Commit refused | §12.5 |
 | 7 Deploy | `make deploy` (from step 5b) | Smoke test green | Automatic rollback | §12.6 |
 | Release | `make release` (from step 9) | Smoke test of the packaged build green | No tag, no package | §12.7 |
-| CI | GitHub Actions (`.github/workflows/linux.yml`), every push | `make check` + `make sanitize` + `make tsan` green on Linux x86-64 (gcc, clang), Linux arm64 (clang), and macOS arm64 (clang), plus x86-64 `popcnt` and 2M demo smoke | Red badge in the README | — |
+| CI | GitHub Actions (`.github/workflows/linux.yml`), every push | `make check` + `make sanitize` + `make tsan` green on Linux x86-64 (gcc, clang), Linux arm64 (clang), and macOS arm64 (clang), plus x86-64 `popcnt` and 2M demo smoke; beside them the packages, their sizes, the browser reader, and the validators that need no data | Red badge in the README | — |
 
 ---
 

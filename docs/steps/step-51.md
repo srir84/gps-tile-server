@@ -56,6 +56,7 @@ DESIGN [§5.12](../DESIGN.md) shows how it works, [FORMAT.md](../FORMAT.md) sect
 | `tests/unit/{test_build,test_import_values,test_server}.c`, `tests/fuzz/{fuzz_import.c,fuzz_targets.h,replay.c}`, `tests/lib/make_data.py`, `tests/wasm/{remote_host.h,remote_test.c}`, `tests/e2e/{test_values_page,test_remote,test_cli,test_by_time,test_library,test_review_script,test_snapshot_basemap}.py` | changed | what the reviews found; new options, messages and files in older tests; the browser reader's random questions are the same with every compiler |
 | `tests/validate/{lib.sh,online.py,values_duckdb.py,step-28.sh,step-46.sh,step-50.sh,area-sources.txt}`, `bench/step50.py` | changed | the comparison with DuckDB asks about tracks, too; both steps make the file of all ships in the same way; the older steps' own test programs need more of the sources. Step 46's check knows both ways in which the page can say that a point of the screen lies above or below the map, and step 28's gives its empty file a name as short as those of the page's files |
 | `tools/macho_sign.py` | added | the macOS program's signature for pages of 16 KiB (see "Found after the push") |
+| `.github/workflows/linux.yml` | changed | packages and validators run beside the tests (the same) |
 | `tools/size-gate.sh`, `tests/validate/step-40.sh`, `docs/SIZE-LEDGER.md`, `docs/steps/README.md` | changed | no later step needs room any more; a false alarm of the size gate; this step's rows |
 
 ## Tests
@@ -323,7 +324,12 @@ The others: the check with all ships stopped after an hour at its own last part,
 
 ## Found after the push
 
-GitHub's macOS job went red: its program had 518,368 B and room for 4,694 B, where 8,192 B are asked for. Here the same sources gave 500,320 B with the same version of the compiler. The difference was Apple's `codesign`, with which this step signed the program anew for pages of 16 KiB: that of macOS 15 leaves 18,000 B empty for a certificate's signature, also in a program without one, and that of this Mac (macOS 27) doesn't. So the package depended on the system on which it is built. Now a script of 64 lines, `tools/macho_sign.py`, writes the signature from nothing but the program, `codesign --verify --strict` checks it, and a test wants it to be without a gap. The program has lost another 112 B.
+Two of GitHub's jobs failed. No answer was wrong. Both causes are repaired, each in a commit of its own.
+
+| What failed there | Why | What was done |
+|---|---|---|
+| The macOS package leaves too little room: 4,694 B, and 8,192 B are asked for. It had 518,368 B, and the same sources had given 500,320 B here, with the same version of the compiler | Apple's `codesign`, with which this step signed the program anew for pages of 16 KiB. That of macOS 15 leaves 18,000 B empty for a certificate's signature, also in a program without one, and that of this Mac (macOS 27) doesn't. So the package depended on the system on which it is built | A script of 64 lines, `tools/macho_sign.py`, writes the signature from nothing but the program. `codesign --verify --strict` checks it, and a test wants it to be without a gap. The program has lost another 112 B |
+| The job for GCC on x86-64 was stopped after 90 minutes, with two of its checks not yet over. For step 50 it had needed 62 | The machine was slower that day: the tests before the packages took 61 minutes instead of 41, half as long again. `make tsan` on the Mac came to 80 minutes | The packages and the validators have jobs of their own beside the tests, so the longest way is shorter by a third. The limits are 120 minutes for the tests and 150 for `make tsan` |
 
 ## Proof the tests catch bugs
 

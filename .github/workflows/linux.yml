@@ -1,6 +1,6 @@
 # linux.yml: cross-platform CI matrix (Linux x86-64 GCC & Clang with headless Chrome, Linux arm64 Clang, macOS arm64 Clang).
-# Runs `make check`, `make sanitize`, x86-64 `popcnt` instruction verification, timed `make demo-build` smoke and the offline
-# validators. `make tsan` takes nearly as long as all that together, so it runs beside it, in a job of its own.
+# Runs `make check`, `make sanitize`, x86-64 `popcnt` instruction verification and a timed `make demo-build` smoke. `make tsan`
+# takes longer than all that together, so it runs beside it, in a job of its own, and so do the packages and the offline validators.
 # Headless Chrome UI tests run on the Linux x86-64 jobs (arm64/macOS jobs report Chrome tests explicitly as SKIPPED).
 name: CI
 
@@ -15,12 +15,10 @@ jobs:
   check:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90 # a hung job must end. The longest needed 54 in step 49
+    timeout-minutes: 120 # a hung job must end. The same job can take half as long again on another of GitHub's machines: 41 and 61 in steps 50 and 51
     strategy:
       fail-fast: false
       matrix:
-        # min_gap "plan" (tools/size-gate.sh) is for the packages people download: this macOS one, and the Linux ones of the
-        # manylinux job below. Ubuntu's own compilers make bigger files, which only have to stay under the ceiling.
         include:
           - name: linux-x86_64-gcc
             os: ubuntu-24.04
@@ -28,32 +26,24 @@ jobs:
             arch: x86_64
             chrome: /usr/bin/google-chrome
             demo_smoke: true
-            release_smoke: true
-            min_gap: 8192
           - name: linux-x86_64-clang
             os: ubuntu-24.04
             cc: clang
             arch: x86_64
             chrome: /usr/bin/google-chrome
             demo_smoke: false
-            release_smoke: true
-            min_gap: 8192
           - name: linux-arm64-clang
             os: ubuntu-24.04-arm
             cc: clang
             arch: arm64
             chrome: ""
             demo_smoke: true
-            release_smoke: true
-            min_gap: 8192
           - name: macos-arm64-clang
             os: macos-15
             cc: clang
             arch: arm64
             chrome: ""
             demo_smoke: true
-            release_smoke: true
-            min_gap: plan
     env:
       CC: ${{ matrix.cc }}
       GPSTILES_CHROME: ${{ matrix.chrome }}
@@ -182,8 +172,30 @@ jobs:
               p.terminate()
               p.wait(timeout=10)
           PY
+
+  packages:
+    name: ${{ matrix.name }}-packages
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90 # 26 at most in step 51
+    strategy:
+      fail-fast: false
+      matrix:
+        # min_gap "plan" (tools/size-gate.sh) is for the packages people download: this macOS one, and the Linux ones of the
+        # manylinux job below. Ubuntu's own compilers make bigger files, which only have to stay under the ceiling.
+        include:
+          - { name: linux-x86_64-gcc, os: ubuntu-24.04, cc: gcc, chrome: /usr/bin/google-chrome, min_gap: 8192 }
+          - { name: linux-x86_64-clang, os: ubuntu-24.04, cc: clang, chrome: /usr/bin/google-chrome, min_gap: 8192 }
+          - { name: linux-arm64-clang, os: ubuntu-24.04-arm, cc: clang, chrome: "", min_gap: 8192 }
+          - { name: macos-arm64-clang, os: macos-15, cc: clang, chrome: "", min_gap: plan }
+    env:
+      CC: ${{ matrix.cc }}
+      GPSTILES_CHROME: ${{ matrix.chrome }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install zlib (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y zlib1g-dev
       - name: Multi-arch release package & reproducibility smoke test
-        if: matrix.release_smoke
         run: |
           RELEASE_CC=$CC SOURCE_DATE_EPOCH=1700000000 bash tools/release.sh --package-only test build/rel-ci-1
           RELEASE_CC=$CC SOURCE_DATE_EPOCH=1700000000 bash tools/release.sh --package-only test build/rel-ci-2
@@ -202,7 +214,6 @@ jobs:
           test "$h1" = "$h2"
           bash tools/size-gate.sh --candidate "$pkg1" --max-bytes 524288 --min-gap ${{ matrix.min_gap }} --label "${{ matrix.name }}"
       - name: Step 30, 31, 32, 33, 35, 37, 38 & 40 offline benchmark, size-gate, format, counts, ReadBatch, poly, manifest & page validation
-        if: matrix.release_smoke
         run: |
           STEP30_SKIP_DOCKER=1 bash tests/validate/step-30.sh
           STEP31_SKIP_DOCKER=1 bash tests/validate/step-31.sh
@@ -216,7 +227,7 @@ jobs:
   threads:
     name: ${{ matrix.name }}-tsan
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 150 # 80 at most in step 51
     strategy:
       fail-fast: false
       matrix:
