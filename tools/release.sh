@@ -316,8 +316,8 @@ if [ "$os_tag" = macos ]; then
     if [ "$arch_tag" = arm64 ]; then
         # The signature that the linker gives a program has a checksum for each 4 KiB. These processors load 16 KiB at a time, so one for each of
         # those is enough, as in Apple's own programs. It is 3 KB smaller.
-        codesign --force --sign - --identifier gpstiles --pagesize 16384 "$stage/gpstiles" 2> "$work/codesign.log" ||
-            die "codesign failed: $(cat "$work/codesign.log")"
+        python3 -I -B "$ROOT/tools/macho_sign.py" "$stage/gpstiles" || die "the program can't be signed"
+        codesign --verify --strict "$stage/gpstiles" 2> "$work/codesign.log" || die "codesign: $(cat "$work/codesign.log")"
     fi
 else
     strip --strip-all "$stage/gpstiles" || die "strip failed"

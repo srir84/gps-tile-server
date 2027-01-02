@@ -1,5 +1,5 @@
-"""The part of tools/release.sh that puts finished packages into a folder and tags the commit (TESTING.md §12.7), and
-tools/install-lib.sh when something goes wrong.
+"""The part of tools/release.sh that puts finished packages into a folder and tags the commit (TESTING.md §12.7), how it signs the
+macOS program, and tools/install-lib.sh when something goes wrong.
 
 Each test runs exactly those lines of the script, with small files for packages, in a git repo of its own. Commands that it calls
 can be replaced: by one that fails, or that is hit by Ctrl-C or TERM just after its work is done. tests/validate/step-9.sh makes whole releases.
@@ -8,9 +8,12 @@ import concurrent.futures
 import hashlib
 import os
 import pathlib
+import platform
 import re
 import shutil
+import struct
 import subprocess
+import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -205,6 +208,56 @@ def test_git_that_cannot_answer_is_not_a_no():
         p.replace("git", "exit 128")
         rc, text = said()
         assert rc == 1 and "git can't say" in text and "no\n" not in text, text
+
+
+def test_the_macos_program_is_signed_for_pages_of_16_kib():
+    """catches: a signature that macOS refuses, or that vouches for less than the whole program; or 18,000 empty bytes in it, as GitHub's
+    `codesign` leaves them: step 51 had 4,694 B of room there instead of 9,148"""
+    if platform.system() != "Darwin" or platform.machine() != "arm64":
+        return "SKIPPED: not a Mac with an arm64 processor"
+    check = ["codesign", "--verify", "--strict"]
+    with tempfile.TemporaryDirectory(prefix="gpstiles-sign-") as tmp:
+        program = pathlib.Path(tmp) / "gpstiles"
+        sign = [sys.executable, "-I", "-B", str(ROOT / "tools/macho_sign.py"), str(program)]
+        shutil.copy(os.environ["GPSTILES_BIN"], program)
+        subprocess.run(["strip", "-x", program], check=True)
+        linked = program.read_bytes()
+        subprocess.run(sign, check=True)
+        new = program.read_bytes()
+        at = commands(new)
+        begin, size = struct.unpack_from("<2I", new, at[0x1D] + 8)
+        rest = bytearray(linked[:begin])
+        for a, n in ((at[0x1D] + 12, 4), (at[0x19] + 32, 8), (at[0x19] + 48, 8)):  # how large the signature is, and the segment that ends with it
+            rest[a:a + n] = new[a:a + n]
+        assert begin + size == len(new) and rest == new[:begin], "more than the signature has changed"
+        length = struct.unpack_from(">I", new, begin + 4)[0]
+        assert length <= size < length + 16 and len(linked) - len(new) > begin // 4096 * 32 // 2, (len(linked), len(new), length, size)
+        about = subprocess.run(["codesign", "-dvv", program], stderr=subprocess.PIPE, text=True, check=True).stderr
+        assert f"hashes={(begin + 16383) // 16384}+0 " in about and "Signature=adhoc" in about, about
+        subprocess.run([*check, program], check=True)
+        says = [subprocess.run([p, "--version"], stdout=subprocess.PIPE, check=True).stdout for p in (program, os.environ["GPSTILES_BIN"])]
+        assert says[0] == says[1] and says[0].startswith(b"gpstiles"), says
+        for again in (["true"], ["codesign", "--force", "--sign", "-", "--pagesize", "16384", program]):  # whatever signature it had before
+            subprocess.run(again, check=True, stderr=subprocess.DEVNULL)
+            subprocess.run(sign, check=True)
+            assert program.read_bytes() == new, again
+        for a in (4095, begin // 2, begin - 1):  # no byte may change, from the first page to the last
+            program.write_bytes(new[:a] + bytes([new[a] ^ 1]) + new[a + 1:])
+            assert subprocess.run([*check, program], stderr=subprocess.DEVNULL).returncode != 0, a
+        for wrong, why in ((new[:-1], "last part"), (new[:begin], "last part"), (b"#!/bin/sh\n" * 9, "not a macOS program"), (b"", "")):
+            program.write_bytes(wrong)
+            r = subprocess.run(sign, stderr=subprocess.PIPE, text=True)
+            assert r.returncode == 1 and why in r.stderr and "Traceback" not in r.stderr and program.read_bytes() == wrong, r.stderr
+
+
+def commands(program):
+    """Where each kind of load command of a macOS program begins."""
+    at, where = 32, {}
+    for _ in range(struct.unpack_from("<I", program, 16)[0]):
+        kind, size = struct.unpack_from("<2I", program, at)
+        where[kind] = at
+        at += size
+    return where
 
 
 def test_a_failed_installation_changes_nothing():

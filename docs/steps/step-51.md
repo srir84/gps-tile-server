@@ -50,10 +50,12 @@ DESIGN [§5.12](../DESIGN.md) shows how it works, [FORMAT.md](../FORMAT.md) sect
 | `tools/fuzz.sh`, `tests/e2e/test_fuzz_soak.py` | changed | a long fuzzing run can leave processors for other work (`soak 24.0 5`: five at a time) |
 | `docs/{FORMAT,DESIGN,TESTING}.md`, `README.md`, `SECURITY.md`, `python/README.md`, `docs/{images,diagrams}/` | changed | what it is, how it works, how to use it |
 | `tools/{format_ref,gen_golden_format}.py`, `tests/golden/format/` | changed | the independent reader; 42 more files, and 12 for the fuzzers (`tests/fuzz/corpus/gpt2/`) |
+| `tests/e2e/test_release_script.py` | changed | the signature of the macOS program |
 | `tests/e2e/{test_tracks,test_tracks_page}.py`, `tests/validate/step-51.sh`, `bench/step51.py` | added | tests below, and measurements |
 | `tests/unit/{test_values,test_timeorder,test_wm,test_format_golden}.c`, `tests/fault/{fault_values,test_fault}.c`, `tests/fuzz/{ask_values.h,fuzz_gpt2.c}`, `tests/lib/contract.c`, `python/tests/test_values.py`, `tests/duckdb/test_duckdb.py`, `tests/e2e/test_values.py`, `tests/wasm/conformance.mjs` | changed | the same for tracks and different names |
 | `tests/unit/{test_build,test_import_values,test_server}.c`, `tests/fuzz/{fuzz_import.c,fuzz_targets.h,replay.c}`, `tests/lib/make_data.py`, `tests/wasm/{remote_host.h,remote_test.c}`, `tests/e2e/{test_values_page,test_remote,test_cli,test_by_time,test_library,test_review_script,test_snapshot_basemap}.py` | changed | what the reviews found; new options, messages and files in older tests; the browser reader's random questions are the same with every compiler |
 | `tests/validate/{lib.sh,online.py,values_duckdb.py,step-28.sh,step-46.sh,step-50.sh,area-sources.txt}`, `bench/step50.py` | changed | the comparison with DuckDB asks about tracks, too; both steps make the file of all ships in the same way; the older steps' own test programs need more of the sources. Step 46's check knows both ways in which the page can say that a point of the screen lies above or below the map, and step 28's gives its empty file a name as short as those of the page's files |
+| `tools/macho_sign.py` | added | the macOS program's signature for pages of 16 KiB (see "Found after the push") |
 | `tools/size-gate.sh`, `tests/validate/step-40.sh`, `docs/SIZE-LEDGER.md`, `docs/steps/README.md` | changed | no later step needs room any more; a false alarm of the size gate; this step's rows |
 
 ## Tests
@@ -71,6 +73,7 @@ DESIGN [§5.12](../DESIGN.md) shows how it works, [FORMAT.md](../FORMAT.md) sect
 | `test_tracks.py`, `test_values.py` | commands and HTTP against plain Python; every refusal; segments that know other names | names that change places when files are joined |
 | `test_tracks_page.py` | the page in Chrome: the list, the lines point by point, their dashes, dots and colors on the screen, a click, the text next to a track, the export, the address; while it plays, over the 180° line, over years; wrong names, late and broken answers | the track of another ship, or of the time before |
 | `step-51.sh` | DuckDB on the raw file of one day | a rule that isn't the one of the raw data |
+| `test_release_script.py` (on a Mac) | the signature is for the whole program, macOS takes it, and no byte of it is empty | 18,000 empty bytes in the program |
 
 ```text
 make check     unit 279 passed · fault-inject 56,341 sweeps (58,276 faults) exact or a clean error · fuzz-replay 446 inputs, 472 golden files, 43 sidecars · e2e 392 passed 0 failed 0 skipped in 56 files
@@ -163,7 +166,7 @@ Three things take longer. For a single day in a large region, a file that is onl
 
 | Package | Size | After step 50 | Below 524,288 B |
 |---|---:|---:|---:|
-| `macos-arm64` | 500,384 B | 488,376 B | 23,904 B |
+| `macos-arm64` | 500,272 B | 488,376 B | 24,016 B |
 | `linux-x86_64` | 507,104 B | 488,032 B | 17,184 B |
 | `linux-arm64` | 492,992 B | 476,304 B | 31,296 B |
 
@@ -177,7 +180,7 @@ This step's budget was 3,072 B, and it took 12 to 19 KB. It would have been more
 | On Linux, lists of texts are one text each. A list of pointers needs 32 B for each of them, 24 of these only to be put right when the program starts | 3 KB |
 | On macOS, no list of where functions begin, which only debuggers read, and a signature for pages of 16 KiB | 5 KB |
 
-A file on macOS grows by 16 KiB at a time. What counts is how much code can still be added, wherever it goes, before it is too large: 15,896 B on macOS, 16,804 B on Linux x86-64 and 31,012 B on arm64. With the compiler of GitHub's machines (Apple clang 17, this Mac has 21) the macOS program has 500,320 B, after 504,840 B, and there is room for 9,148 B. After that something has to go before something new can come.
+A file on macOS grows by 16 KiB at a time. What counts is how much code can still be added, wherever it goes, before it is too large: 16,006 B on macOS, 16,804 B on Linux x86-64 and 31,012 B on arm64. With the compiler of GitHub's machines (Apple clang 17, this Mac has 21) the macOS program has 500,208 B, after 504,840 B, and there is room for 9,258 B. After that something has to go before something new can come.
 
 **What could be asked before** takes about as long as it did, but for two kinds of work: sums for each hour in a large region, and `import` in a program that was built with this Mac's compiler. The release programs of step 50 and of this one got the same work, in turns; what counts are the processor's cycles:
 
@@ -318,13 +321,17 @@ Every sentence of these documents and the repairs of round 2 were read against t
 
 The others: the check with all ships stopped after an hour at its own last part, because two parts of the script used the same variable (its answers until then were right). A dozen tests could have failed on a slow machine or with an older Python although nothing is wrong. Two more failed with other random numbers than the usual ones (`TEST_SEED`), one of them, from step 49, with every fourth seed: they wanted points where only chance puts some. An alarm of a fuzzer on Linux that would have been false. And about 60 sentences that were out of date, counted wrong or promised too much.
 
+## Found after the push
+
+GitHub's macOS job went red: its program had 518,368 B and room for 4,694 B, where 8,192 B are asked for. Here the same sources gave 500,320 B with the same version of the compiler. The difference was Apple's `codesign`, with which this step signed the program anew for pages of 16 KiB: that of macOS 15 leaves 18,000 B empty for a certificate's signature, also in a program without one, and that of this Mac (macOS 27) doesn't. So the package depended on the system on which it is built. Now a script of 64 lines, `tools/macho_sign.py`, writes the signature from nothing but the program, `codesign --verify --strict` checks it, and a test wants it to be without a gap. The program has lost another 112 B.
+
 ## Proof the tests catch bugs
 
-291 mistakes were put into a copy of the program, one at a time, and the tests ran on each. All 291 are caught by the tests as they are now. 63 of them slipped through at least once before, because a test was missing or not sharp enough, or because they were planted where they change nothing.
+296 mistakes were put into a copy of the program, one at a time, and the tests ran on each. All 296 are caught by the tests as they are now. 63 of them slipped through at least once before, because a test was missing or not sharp enough, or because they were planted where they change nothing.
 
 Seven more were never caught, and were taken out. In five of them a later look finds the same: a temporary file that couldn't be written is too short when it is read back, for example. The sixth, that rows along a track are read further than the conditions need, costs only time, and no test measures that. The seventh changes one of the numbers from which the program estimates what a small polygon takes by place. None of 72 questions about strips was answered in another way then.
 
-<details><summary>The 291 bugs, and what caught each</summary>
+<details><summary>The 296 bugs, and what caught each</summary>
 
 <details><summary>Tracks in a file and the questions along them: 27 bugs</summary>
 
@@ -691,6 +698,18 @@ Seven more were never caught, and were taken out. In five of them a later look f
 | Each piece of a place lies in a group of its own | `test_values.c`: `a_step_has_fewer_pieces_than_the_file` |
 | The window's share of all points is taken for its share of the place's, after all | `test_values.c`: `only_a_few_blocks_are_looked_at_first` |
 | The pieces in which the window's points are counted are chosen by their number, and not by their points | `test_values.c`: `a_place_has_its_own_share_of_a_window` |
+
+</details>
+
+<details><summary>The macOS program's signature: 5 bugs</summary>
+
+| Planted bug | Caught by |
+|---|---|
+| 18,000 bytes are left empty, as GitHub's `codesign` does | `test_release_script.py`: `test_the_macos_program_is_signed_for_pages_of_16_kib` |
+| The checksums are of the program as the linker left it | the same: macOS refuses it |
+| The last, half page isn't vouched for | the same |
+| The signature says that its pages have 4 KiB | the same: macOS refuses it |
+| A program that was cut off gets a signature | the same |
 
 </details>
 
