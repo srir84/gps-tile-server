@@ -375,7 +375,7 @@ static const struct gpt2_section *find_section(const struct gpt2_hdr_meta *m, co
     return NULL;
 }
 
-static enum tilefile_status decode_gpt2_header(const unsigned char in[GPT2_HEADER_SIZE], uint64_t actual_size,
+static APART enum tilefile_status decode_gpt2_header(const unsigned char in[GPT2_HEADER_SIZE], uint64_t actual_size,
                                                struct build_header *h, struct gpt2_hdr_meta *m)
 {
     if (memcmp(in, GPT2_MAGIC, 8) != 0)
@@ -1136,7 +1136,7 @@ static int build_bin_range(const struct gpt2_writer *w, struct build_sb_memo *me
 
 /* Reads dense child blob C from w->out via pread(), verifies CRC-32, and 2x2 downsamples its
  * Morton cells into parent encoder `enc`. */
-static int build_add_child(int fd, uint64_t file_limit, const struct dense_rec *child, uint64_t child_max_pixel,
+static APART int build_add_child(int fd, uint64_t file_limit, const struct dense_rec *child, uint64_t child_max_pixel,
                            unsigned char **blob_buf, size_t *blob_cap, struct pyr_stream_enc *enc)
 {
     if (child->comp_len == 0 || child->comp_len > GPT2_MAX_PYR_BLOB)
@@ -1353,7 +1353,7 @@ done:;
 
 /* Writes the points once more, in the order of their times: their blocks, the directory of these, and for each bucket how many points it and all before it
  * have. */
-static SELDOM enum build_status write_time_order(struct gpt2_writer *w, struct build_sb_memo *memo, unsigned char *buf, struct gpt2_section *out)
+static APART SELDOM enum build_status write_time_order(struct gpt2_writer *w, struct build_sb_memo *memo, unsigned char *buf, struct gpt2_section *out)
 {
     const uint32_t buckets = w->wm_params.max_bucket + 1u;
     const uint64_t blocks = blocks_by_time(w);
@@ -2833,7 +2833,7 @@ static uint64_t bucket_points(const struct time_order *t, uint32_t bucket)
 /* Loads what the section says about its blocks. At its end lie their directory and the points up to each bucket; both have one
  * CRC-32. The memory it takes is known to be no more than for the blocks by place and the time index's largest number of buckets.
  * That all of it lies in the section shows at the end: the blocks go from its beginning to the directory, and none is too short. */
-static SELDOM enum tilefile_status load_time_order(struct gpt2_file *g, const struct gpt2_section *s)
+static APART SELDOM enum tilefile_status load_time_order(struct gpt2_file *g, const struct gpt2_section *s)
 {
     struct time_order *t = &g->times;
     const uint32_t buckets = wm_get_params(g->wm)->max_bucket + 1u;
@@ -2910,7 +2910,7 @@ static SELDOM enum tilefile_status load_time_order(struct gpt2_file *g, const st
 }
 
 /* The points' values: which columns there are, and where their blocks lie. */
-static SELDOM enum tilefile_status load_values(struct gpt2_file *g, const struct gpt2_section *s)
+static APART SELDOM enum tilefile_status load_values(struct gpt2_file *g, const struct gpt2_section *s)
 {
     struct values *const vs = &g->values;
     const size_t first = s->size < 8192u ? (size_t)s->size : 8192u; /* few lists are longer: from a server they come in one go */
@@ -4456,7 +4456,7 @@ static SMALL int times_walk(struct gpt2_cursor *c, struct times_query *q)
 }
 
 /* The i-th of 16 that are chosen from a..b-1: at distances that no day or week repeats, multiples of the golden ratio. */
-static uint64_t chosen(uint64_t a, uint64_t b, uint32_t i)
+static APART uint64_t chosen(uint64_t a, uint64_t b, uint32_t i)
 {
     return a + (uint64_t)(int64_t)((double)(int64_t)(b - a) * ((i + 1u) * UINT32_C(2654435769)) / 4294967296.0);
 }

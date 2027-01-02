@@ -1,9 +1,10 @@
 # Multi-stage Dockerfile for gpstiles: <= 512 KiB stripped C11 binary + zlib1g only.
 # Quick demo (2M synthetic timed global flights):
-#   docker build -t gpstiles . && docker run --rm -p 8080:8080 gpstiles
+#   docker build -t gpstiles . && docker run --rm -p 127.0.0.1:8080:8080 gpstiles
 # Serve your own .gpt2 datasets (probe readiness at GET /healthz):
-#   docker run --rm -p 8080:8080 -v "$PWD/datasets:/data:ro" gpstiles \
+#   docker run --rm -p 127.0.0.1:8080:8080 -v "$PWD/datasets:/data:ro" gpstiles \
 #     serve --host 0.0.0.0 --port 8080 /data/my-data.gpt2
+# With -p 8080:8080 everybody in your networks reaches it, without a login.
 
 FROM debian:bookworm-slim AS builder
 RUN apt-get update && \

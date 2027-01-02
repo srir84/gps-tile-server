@@ -4,7 +4,11 @@
 #   sudo useradd -r -s /usr/sbin/nologin gpstiles
 #   sudo install -d -m 0755 -o root -g root /var/lib/gpstiles
 #   sudo install -m 0644 my-dataset.gpt2 /var/lib/gpstiles/
-#   # Behind a reverse proxy? Add --allow-host maps.example.com --public-cache to ExecStart.
+#   # Behind a reverse proxy? Add --allow-host maps.example.com to ExecStart, and --public-cache only
+#   # if everybody may see the data: then shared caches keep the answers.
+#   # A dataset in several files (.gpsm)? Put the list and its files in this folder, and name the list in
+#   # ExecStart instead of *.gpt2, because its files are no datasets of their own:
+#   #   ExecStart=/usr/local/bin/gpstiles serve --port 8080 /var/lib/gpstiles/fleet.gpsm
 #   sudo install -m 0644 packaging/gpstiles.service /etc/systemd/system/gpstiles.service
 #   sudo systemctl daemon-reload && sudo systemctl enable --now gpstiles
 

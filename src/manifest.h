@@ -72,6 +72,7 @@ struct manifest_seg {
 };
 
 struct manifest {
+    struct manifest_seg *segs; /* [file_count]; a rollup has no slot, no times and no values */
     uint64_t generation;
     uint32_t seg_count;
     uint32_t file_count;    /* seg_count, or one more with a rollup, which is segs[seg_count] */
@@ -89,7 +90,6 @@ struct manifest {
     unsigned char open_hdr[MANIFEST_HEADER_SIZE];
     int has_notes; /* no: written by step 38 */
     struct mapstats_notes notes;
-    struct manifest_seg *segs; /* [file_count]; a rollup has no slot, no times and no values */
     struct columns columns;    /* of the points' values: n is 0 if they have none. Categories have the names of all segments, ... */
     struct columns_map *names; /* ... and this says for each segment which of its names is which of them; or NULL */
 };

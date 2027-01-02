@@ -62,7 +62,7 @@ void parallel_answer(size_t jobs, void (*job)(void *ctx, size_t i), void *ctx)
     work_main(&w);
 #else
     static _Atomic unsigned busy; /* threads that work for such calls now, the callers' own among them */
-    const unsigned most = radix_processors() / 2u, want = jobs == 0u ? 0u : jobs < RADIX_MAX_THREADS ? (unsigned)jobs - 1u : RADIX_MAX_THREADS - 1u;
+    const unsigned most = radix_processors(NULL) / 2u, want = jobs == 0u ? 0u : jobs < RADIX_MAX_THREADS ? (unsigned)jobs - 1u : RADIX_MAX_THREADS - 1u;
     unsigned now = atomic_fetch_add(&busy, 1u) + 1u, more;
     do {
         more = now >= most ? 0u : want < most - now ? want : most - now;

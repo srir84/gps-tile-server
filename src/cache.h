@@ -60,7 +60,8 @@ void *blkcache_data_mut(struct blkcache_entry *e);
 size_t blkcache_payload_bytes(const struct blkcache_entry *e);
 
 /* Looks up `key` in the cache. On hit, pins the entry (refcnt++) and marks its CLOCK bit; caller
- * MUST release it with blkcache_release(). Returns NULL on miss or when `c` is NULL. */
+ * MUST release it with blkcache_release(). Returns NULL on miss or when `c` is NULL, and always once
+ * this thread's answer has been told to end (threadctx_ask_later()): then the read that follows fails, too. */
 struct blkcache_entry *blkcache_get(struct blkcache *c, struct blkcache_key key);
 
 /* Publishes a freshly populated entry `e` under `key`, taking ownership of caller's initial ref

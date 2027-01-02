@@ -125,7 +125,7 @@ static unsigned find_option(const char *name, const char **want)
 }
 
 /* Reads the value s of option k. Returns 0, or -1: it is something else than it should be. */
-static int read_value(struct options *o, unsigned k, const char *s)
+static APART int read_value(struct options *o, unsigned k, const char *s)
 {
     uint64_t *const number = &o->number[k], most = option[k].most != 0u ? option[k].most : UINT64_MAX;
     const size_t size = strlen(s), digits = strspn(s, "0123456789"), colon = strcspn(s, ":");

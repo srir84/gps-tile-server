@@ -118,6 +118,39 @@ static void ending_a_context_frees_its_scratch_and_starts_afresh(void)
     CHECK(atomic_load(&g_freed) == before + 1); /* never freed twice */
 }
 
+static int yes(void *asked)
+{
+    ++*(int *)asked;
+    return 1;
+}
+
+static int no(void *asked)
+{
+    ++*(int *)asked;
+    return 0;
+}
+
+static void who_looks_for_data_for_too_long_is_asked_once(void)
+{
+    int n = 0, more = 0;
+    threadctx_end();
+    threadctx_ask_later(0, no, &n);
+    for (int i = 1; i < 16; i++) /* of the looks into the cache only each sixteenth one is worth a look at the clock */
+        CHECK(!threadctx_ended(0) && n == 0);
+    CHECK(threadctx_ended(0) && n == 1 && threadctx_peek()->ended);
+    CHECK(threadctx_ended(0) && threadctx_ended(1) && n == 1); /* it stays so, and nobody is asked again */
+    threadctx_ask_later(0, yes, &more); /* the next question */
+    CHECK(!threadctx_peek()->ended && !threadctx_ended(1) && more == 1); /* each read of a file is worth it; and who may go on isn't asked again, either */
+    for (int i = 0; i < 40; i++)
+        CHECK(!threadctx_ended(0) && !threadctx_ended(1) && more == 1);
+    threadctx_ask_later(INT64_C(3600000000000), no, &n); /* it isn't time yet */
+    for (int i = 0; i < 40; i++)
+        CHECK(!threadctx_ended(0) && !threadctx_ended(1) && n == 1);
+    threadctx_ask_later(0, NULL, NULL);
+    for (int i = 0; i < 40; i++)
+        CHECK(!threadctx_ended(0) && !threadctx_ended(1) && n == 1);
+}
+
 const struct check_case threadctx_cases[] = {
     {"a_context_works_again_once_a_key_is_free",
      "one failed pthread_key_create() leaving every later query without counters, error texts and reusable buffers",
@@ -130,5 +163,9 @@ const struct check_case threadctx_cases[] = {
      "the main thread's cursors and encoder leaking at exit, a double free, a second object in a slot leaking the first, or "
      "stale errors and counters in a new context",
      ending_a_context_frees_its_scratch_and_starts_afresh},
+    {"who_looks_for_data_for_too_long_is_asked_once",
+     "an answer whose data are all in the cache that is never asked whether it takes too long (step 52), one that is asked again and again, or one that goes on after a no; or the next answer, which ends "
+     "because the one before it did",
+     who_looks_for_data_for_too_long_is_asked_once},
 };
 const size_t threadctx_cases_count = sizeof threadctx_cases / sizeof threadctx_cases[0];

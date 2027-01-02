@@ -98,33 +98,33 @@ struct job {
     const struct measure *ask;
     struct pot *pot;
     uint64_t left, noted; /* of the pot, if nobody else takes any more; and when the others were told the last time */
+    enum area_status st;
+    int timed, by_time; /* the points' times matter; they are found in that order */
+    int by_track;       /* they are found name by name; */
+    int by_name;        /* and these names are the groups */
+    uint32_t each;      /* then so many nanoseconds go into looking at each one's place or second, if that is needed */
+    uint32_t groups;
+    int paid;               /* for reading the times of all points in the place */
+    struct wm_cursor *w;    /* NULL: all points in the place count, and their times don't matter */
+    const struct wm_index *index;
+    const struct wm_params *time;
+    size_t seen; /* add.seen has so many entries; 0: nobody asked for names */
+    size_t runs, pieces, points;
+    uint64_t from, to;        /* by place: only points at these positions belong to the share */
     struct area_shape *shape; /* by time: it counts the looks at the polygon's sides. So many more were */
     uint64_t looks;           /* allowed when the last ones were paid for */
-    uint64_t from, to;    /* by place: only points at these positions belong to the share */
-    int timed, by_time;   /* the points' times matter; they are found in that order */
-    int by_track;         /* they are found name by name; */
-    int by_name;          /* and these names are the groups */
-    uint32_t each;        /* then so many nanoseconds go into looking at each one's place or second, if that is needed */
-    int64_t begin; /* of the first span */
-    uint32_t groups;
+    int64_t begin;            /* of the first span */
     /* If the names in each group are to be counted. `direct`: a share has all points of a group one after the other, or all of a name, so that each name of a group is new only
      * once. Else the pairs are kept, and counted at the end. `named`: the names are those that the tracks are put in order by. */
     int alone, direct, named;
-    size_t seen; /* add.seen has so many entries; 0: nobody asked for names */
     double mixed[2];  /* so many different names 64 points have that lie side by side by place, and by time; or pairs of one that is counted and its group, a name or a pixel */
     uint64_t steps;   /* in about so many steps of time lie nearly all points of the window */
     const uint32_t *to_group, *to_name; /* a segment's groups and names among those of all, or NULL: the same */
     struct pairs pairs;
+    struct wm_time_filter in;
     struct values_ask add;  /* adds up the numbers of the points in run[0..runs) */
     struct values_ask look; /* has only the conditions: if they let none of 64 points through, their times needn't be known */
     struct values_ask when, where; /* read the seconds and the places in tracks */
-    struct wm_cursor *w;    /* NULL: all points in the place count, and their times don't matter */
-    const struct wm_index *index;
-    const struct wm_params *time;
-    struct wm_time_filter in;
-    enum area_status st;
-    int paid; /* for reading the times of all points in the place */
-    size_t runs, pieces, points;
     struct wm_run run[GPT2_RUNS];
     union {
         struct wm_interval piece[PIECES_AT_ONCE]; /* `points` points, whose times are to be read, */
@@ -260,13 +260,13 @@ static int add_run(struct job *j, uint64_t pos, uint32_t n, uint32_t group)
 
 /* The span of time in which a point of this step lies. A time before the first or after the last point's is none of the data's: the browser reader made it up for a piece that
  * isn't here yet, or the file lies about its limits, which only gpstiles verify finds out. */
-static uint32_t span_at(const struct job *j, int64_t time)
+ALWAYS_INLINE uint32_t span_at(const struct job *j, int64_t time)
 {
     const uint64_t span = time > j->begin ? ((uint64_t)time - (uint64_t)j->begin) / j->ask->every : 0u;
     return span < j->groups ? (uint32_t)span : j->groups - 1u;
 }
 
-static uint32_t span_of(const struct job *j, uint32_t bucket, uint32_t second)
+ALWAYS_INLINE uint32_t span_of(const struct job *j, uint32_t bucket, uint32_t second)
 {
     return span_at(j, (int64_t)((uint64_t)j->time->t_epoch + (uint64_t)bucket * j->time->t_step + second));
 }
@@ -464,7 +464,7 @@ static double many(uint64_t n)
     return (double)(int64_t)n;
 }
 
-static uint64_t of_each(uint64_t n, double x)
+static APART uint64_t of_each(uint64_t n, double x)
 {
     return (uint64_t)(int64_t)(many(n) * x);
 }
@@ -968,7 +968,7 @@ static SELDOM struct part expect(const struct job *j, double looks, uint64_t nam
     return (struct part){many(now) / all, many(read < place ? read : place) / all, looks * (many(blocks < points ? blocks : points) / all + 1.0 / 16.0), 0.0};
 }
 
-static SELDOM enum area_status one_file(struct job *j, const struct tilefile *tf, struct area_poly_limits *lim)
+static APART SELDOM enum area_status one_file(struct job *j, const struct tilefile *tf, struct area_poly_limits *lim)
 {
     const struct measure *const ask = j->ask;
     struct shares s = {.j = j, .tf = tf, .hand[0].shape.poly = ask->poly};
@@ -1348,7 +1348,7 @@ struct all_files {
 };
 
 /* Which points of this file are to be listed. `seg` is its number in the manifest. */
-static int make_ready(const struct measure *ask, const struct tilefile *tf, const struct manifest *m, uint32_t seg, struct area_poly_limits *lim, struct listing_file *f, struct conditions *where)
+static APART int make_ready(const struct measure *ask, const struct tilefile *tf, const struct manifest *m, uint32_t seg, struct area_poly_limits *lim, struct listing_file *f, struct conditions *where)
 {
     const char *unknown, *text;
     char why[8];
@@ -1531,7 +1531,7 @@ enum area_status measure_tracks_next(struct track_walk *w, int *over)
 
 /* Makes ready to read a file's tracks. Adds to *all how many points these names have, and to *most how many numbers may have to be looked at to see which of them meet the conditions:
  * each is loaded and compared with all ranges, twice, and so are the others in a block that is cut. */
-static SELDOM enum area_status open_tracks(struct track_file *t, const struct measure *ask, uint64_t *left, uint64_t *all, uint64_t *most)
+static APART SELDOM enum area_status open_tracks(struct track_file *t, const struct measure *ask, uint64_t *left, uint64_t *all, uint64_t *most)
 {
     const char *unknown;
     char why[8];
@@ -1741,7 +1741,7 @@ SELDOM int measure(const struct tilefile *tf, const struct manifest *m, const st
 
 /* One of a group's numbers: how many points, how many of them have a value; the values' sum (or how many different names there are), average, the least and the largest one.
  * Returns its size, or 0: there is none. */
-static size_t number_of(const struct measured *a, uint32_t g, unsigned what, char text[AVERAGE_TEXT])
+static APART size_t number_of(const struct measured *a, uint32_t g, unsigned what, char text[AVERAGE_TEXT])
 {
     const struct values_sums *const s = &a->sums;
     const uint64_t with = what != 0u ? s->with[g] : 0u;

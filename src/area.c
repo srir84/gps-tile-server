@@ -1430,7 +1430,7 @@ static int poly_on_seg_box(struct area_xy a, struct area_xy b, struct area_xy p)
 }
 
 /* Closed segment intersection [a, b] n [c, d] != empty. */
-static int poly_segs_intersect(struct area_xy a, struct area_xy b, struct area_xy c, struct area_xy d)
+static APART int poly_segs_intersect(struct area_xy a, struct area_xy b, struct area_xy c, struct area_xy d)
 {
     uint32_t ab_x0 = a.x < b.x ? a.x : b.x, ab_x1 = a.x < b.x ? b.x : a.x;
     uint32_t cd_x0 = c.x < d.x ? c.x : d.x, cd_x1 = c.x < d.x ? d.x : c.x;
@@ -1478,7 +1478,7 @@ static int poly_valid_coord_token(const char *p, size_t len)
     return i == len;
 }
 
-static enum area_status bad_poly(const char **why_out, const char *why)
+static APART enum area_status bad_poly(const char **why_out, const char *why)
 {
     if (why_out != NULL)
         *why_out = why;
@@ -2022,7 +2022,7 @@ static int keep_row(const struct area_row *row, void *ctx)
 }
 
 /* Asks one file's time index about the points in its intervals: for a histogram, how many are in the window, or with `each` how many of each interval. */
-static enum area_status poly_ask_times(struct listing_file *f, const struct area_hist_map *map, int each, struct wm_work_budget *left, struct area_poly_result *out)
+static APART enum area_status poly_ask_times(struct listing_file *f, const struct area_hist_map *map, int each, struct wm_work_budget *left, struct area_poly_result *out)
 {
     uint64_t batch[AREA_HIST_MAX_BINS], sum = 0u;
     if (map == NULL && each && (f->counts = sys_malloc((size_t)f->n * sizeof *f->counts)) == NULL)

@@ -644,8 +644,8 @@ def test_export_isolation_worker_pinning_and_slot_churn_recovery():
                     s.close()
 
         # Part B: Non-blocking reactor response writes (12 non-reading clients on pipelined /leaflet/leaflet.js
-        # must NEVER pin the 8 API worker threads!) + 320-connection slot churn + 128 simultaneous keep-alives!
-        with Server(path, extra=("--timeout", "2")) as srv:
+        # must NEVER pin the 8 API worker threads!) + 320-connection slot churn + 128 simultaneous keep-alives (with 192 files it has no more)!
+        with Server(path, extra=("--timeout", "2", "--workers", "8"), files=192) as srv:
             slow_readers = []
             try:
                 burst = b"GET /leaflet/leaflet.js HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n" * 40

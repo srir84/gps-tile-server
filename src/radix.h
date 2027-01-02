@@ -9,9 +9,10 @@
 
 #define RADIX_MAX_THREADS 8u /* cap worker threads to keep contention and per-thread overhead small */
 
-/* How many processors there are, at least 1. (In the library always 1: it starts no threads.) */
-unsigned radix_processors(void);
-/* Recommended thread count from online CPUs, clamped to [1, RADIX_MAX_THREADS]. */
+/* How many processors there are for this program, at least 1: the machine's, or those that its container may use; *limited (may be NULL) says which.
+ * (In the library always 1: it starts no threads.) */
+unsigned radix_processors(int *limited);
+/* Recommended thread count from radix_processors(), clamped to [1, RADIX_MAX_THREADS]. */
 unsigned radix_default_threads(void);
 
 /* Sorts n records of `words` numbers (1 to 3), which lie one after the other from `data` on, in ascending order in place: the first number decides

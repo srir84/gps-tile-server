@@ -32,12 +32,13 @@ commands:
                            draw map tile Z/X/Y as a 256 x 256 heat-map PNG
   bench FILE.gpt|.gpt2 [--t0 SEC --t1 SEC] [--cache-mib 64]
                            time drawing tiles at each zoom: render only, no HTTP (p50/p99 in ms)
-  serve [--host 127.0.0.1] [--port 8080] [--timeout 10] [--cache-mib 64] [--access-log]
+  serve [--host 127.0.0.1] [--port 8080] [--timeout 10] [--workers N] [--cache-mib 64] [--access-log]
         [--cors ORIGIN] [--allow-host HOST] [--allow-frame-origin ORIGIN] [--public-cache]
         [--basemap URL|none] [--basemap-credit TEXT] FILE.gpt|.gpt2|.gpsm...
                            serve the datasets' tiles and info over HTTP (--port 0: any free port)
 
 Run 'gpstiles <command> --help' for command options.
+'gpstiles help metrics' lists what GET /metrics of a server tells.
 @ version
 usage: gpstiles version | --version
 
@@ -183,13 +184,14 @@ usage: gpstiles bench FILE.gpt|.gpt2 [--t0 SEC --t1 SEC] [--cache-mib 64]
 
 Benchmark pure tile rendering (p50/p99/max ms) across zooms 0..24.
 @ serve
-usage: gpstiles serve [--host 127.0.0.1] [--port 8080] [--timeout 10] [--cache-mib 64] [--access-log] [--cors ORIGIN] [--allow-host HOST] [--allow-frame-origin ORIGIN] [--public-cache] [--basemap URL|none] [--basemap-credit TEXT] FILE.gpt|.gpt2|.gpsm...
+usage: gpstiles serve [--host 127.0.0.1] [--port 8080] [--timeout 10] [--workers N] [--cache-mib 64] [--access-log] [--cors ORIGIN] [--allow-host HOST] [--allow-frame-origin ORIGIN] [--public-cache] [--basemap URL|none] [--basemap-credit TEXT] FILE.gpt|.gpt2|.gpsm...
 
 Serve up to 32 .gpt/.gpt2/.gpsm datasets over HTTP/1.1 with embedded map UI and REST API.
 Options:
   --host IP                  IPv4 address to listen on (default 127.0.0.1)
   --port P                   TCP port, or 0 for any free port (default 8080)
   --timeout SEC              request timeout in seconds, 1..3600 (default 10)
+  --workers N                threads that answer, 2..64 (default: a quarter more than there are processors, 8 to 64; if a container's cpu.max allows fewer, one more than those)
   --cache-mib M              shared decompressed block cache MiB, 0..4096 (default 64)
   --access-log               write a line for each request to stderr
   --cors ORIGIN              send Access-Control-Allow-Origin: ORIGIN and answer OPTIONS preflight
@@ -199,3 +201,28 @@ Options:
   --basemap URL|none         the map's background from your tile server, https://HOST/{z}/{x}/{y}.png,
                              or none: the page then asks no other host for anything
   --basemap-credit TEXT      what the map names as the source of --basemap URL (default: its host)
+@ metrics
+What GET /metrics of a server tells, in the text format that Prometheus reads:
+
+gpstiles_http_requests_total Total HTTP responses by route and status code.
+gpstiles_http_request_duration_seconds Request handling duration in seconds by route.
+gpstiles_tile_304_inline_total Total tile 304 responses served inline on the reactor.
+gpstiles_tile_304_bypass_total Total conditional tile requests bypassed from inline 304.
+gpstiles_png_encodes_total Total PNG tile encodes executed by the server.
+gpstiles_chunk_reads_total Total disk block or chunk reads performed by the server.
+gpstiles_connections_active Current number of active client connections.
+gpstiles_connections_limit Most client connections that can be open at the same time.
+gpstiles_workers Worker threads for everything but exports; at most three quarters of them count points at the same time.
+gpstiles_workers_busy Current number of busy worker slots by disjoint pool.
+gpstiles_queue_depth Current number of queued connections waiting for workers.
+gpstiles_dataset_corrupt Dataset corruption latch state (1 if corruption detected, else 0).
+gpstiles_dataset_mutated Dataset on-disk mutation latch state (1 if dev/ino/size/mtime changed, else 0).
+gpstiles_export_aborts_total Total aborted CSV exports by reason.
+gpstiles_cache_used_bytes Current bytes occupied in the checked-data block cache.
+gpstiles_cache_capacity_bytes Configured capacity of the checked-data block cache in bytes.
+gpstiles_cache_entries Current number of cached blocks in the checked-data block cache.
+gpstiles_cache_hits_total Total checked-data block cache hits.
+gpstiles_cache_misses_total Total checked-data block cache misses.
+gpstiles_log_dropped_total Total log lines dropped due to full async stderr ring.
+gpstiles_process_resident_bytes Current resident set size (RSS) of the gpstiles process in bytes.
+gpstiles_build_info Build version metadata for the running gpstiles server.

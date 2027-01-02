@@ -251,7 +251,7 @@ enum area_status rows_quantiles(struct rows_set *s, const double *q, uint32_t q_
 /* ---- Scans ---- */
 
 /* Counts how many rows of each chunk of one file are in the time window, and keeps the chunks that have any. */
-static enum area_status keep_hits(struct rows_set *s, const struct rows_file *f, struct rows_chunk *c, size_t *n)
+static APART enum area_status keep_hits(struct rows_set *s, const struct rows_file *f, struct rows_chunk *c, size_t *n)
 {
     struct wm_interval *iv = sys_malloc(COUNT_BATCH * sizeof *iv);
     uint64_t *hits = sys_malloc(COUNT_BATCH * sizeof *hits);

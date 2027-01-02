@@ -41,18 +41,20 @@ MODE_FLAGS ?= $(CFLAGS)
 ALL_CFLAGS  = $(WARN) $(MODE_FLAGS) -fvisibility=hidden -ffunction-sections -fdata-sections -D_FILE_OFFSET_BITS=64 -pthread -MMD -MP -Isrc -Itests -I$(B)/gen
 # How hard each file is squeezed on non-sanitizer builds (measured in docs/steps/step-40.md):
 #   -O2  the kernels that queries spend their time in: wm, gpt2, for64, radix, render, cache, geo (and everything not listed)
-#   -Os  query planning, import, the numbers' wire format: 9 KB smaller
+#   -Os  import, and with clang polygons (-Oz makes them 2% slower there, not with GCC)
 #   -Oz  the command line, HTTP framing with the export's row text, the demo generator: 50 KB smaller (GCC: from 12 on); from step 47
 #        on manifests, their statistics, opening a file and the build's outer part (the import would get 30% slower); from step 48 on
-#        verify and zones
+#        verify and zones; from step 52 on the planning of questions, the numbers' wire format, and rows
 # Together they cost no speed: 12 kinds of query take as long as with -O2 everywhere, single ones -6% to +3%.
+# -Oz hardly ever copies a function into its callers if there are several. So in these files the small ones that a loop over points or pixels calls are ALWAYS_INLINE: without that
+# a tile's numbers took 0.51 ms to write instead of 0.33, and questions by the hour 8% longer (step 52).
 # Clang's -O2 copies loops and functions so often that the kernels get a third larger. On macOS that gains nothing (18 kinds of query
 # take the same processor time with -Os, `verify` 3% more), on Linux only in wm: so it builds the other kernels, except for64 and values,
 # with -Os. In these three it neither unrolls nor vectorizes loops: that makes them up to a third larger and no faster (step 50).
-SMALLEST_OBJ = $(patsubst %,$(B)/obj/src/%.o,main cli server route answer demo manifest mapstats parallel tempfile tilefile build verify zones ztable seconds columns lanes pts names sorter tracks)
+SMALLEST_OBJ = $(patsubst %,$(B)/obj/src/%.o,main cli server route answer demo manifest mapstats parallel tempfile tilefile build verify zones ztable seconds columns lanes pts names sorter tracks ahead countswire measure listing csv $(if $(CLANG),,area))
 CLANG       := $(findstring clang,$(shell $(CC) --version 2>/dev/null))
 KERNELS     := gpt2 radix render cache geo threadctx unpack $(if $(findstring Darwin,$(UNAME_S))$(filter 1,$(RELEASE)),wm)
-COLD_OBJ     = $(patsubst %,$(B)/obj/src/%.o,import area ahead countswire measure listing csv $(if $(CLANG),$(KERNELS)) $(if $(TINY),for64 values))
+COLD_OBJ     = $(patsubst %,$(B)/obj/src/%.o,import $(if $(CLANG),area $(KERNELS)) $(if $(TINY),for64 values))
 OZ          := $(shell $(CC) -Oz -E -x c /dev/null > /dev/null 2>&1 && echo -Oz || echo -Os)
 TIGHT       := $(if $(CLANG),-fno-unroll-loops -fno-vectorize -fno-slp-vectorize)
 # A release's program (make RELEASE=1, as tools/release.sh does) is 6 to 16 KB smaller: GCC and Apple's clang go over the whole of it once more when they
@@ -92,7 +94,7 @@ LIB_UNLOAD_BIN  := $(B)/tests/unload
 REMOTE_TEST_BIN := $(B)/tests/remote
 SIDECAR_REPLAY_BIN := $(B)/tests/sidecar_replay
 # Test-only fault-injection flags (linked only into build/*/tests/{fault_unit,gpstiles-fi}).
-FAULT_CFLAGS     = $(ALL_CFLAGS) -DGPSTILES_FAULT_INJECT -DZONES_MOST_PIECES=64u -DZONES_LEAST_POINTS=40000u -DSECONDS_AT_ONCE=256u -DSHARE_NS=2000u -DTIMES_AT_ONCE=2048u -DLONGEST_RUN=100u -DWM_STAGE_SIZE=4096u -DINTERVALS_MOST=12000u -DMEASURE_MOST=134217728u -DTRACKS_LEAST=65536u -DPAIRS_MOST=60000u -DPAIRS_AT_ONCE=1024u -DPIECES_AT_ONCE=500u -Itests/fault -Dfree=fi_free
+FAULT_CFLAGS     = $(ALL_CFLAGS) -DGPSTILES_FAULT_INJECT -DZONES_MOST_PIECES=64u -DZONES_LEAST_POINTS=40000u -DSECONDS_AT_ONCE=256u -DSHARE_NS=2000u -DTIMES_AT_ONCE=2048u -DLONGEST_RUN=100u -DWM_STAGE_SIZE=4096u -DINTERVALS_MOST=12000u -DMEASURE_MOST=134217728u -DTRACKS_LEAST=65536u -DPAIRS_MOST=60000u -DPAIRS_AT_ONCE=1024u -DPIECES_AT_ONCE=500u -DSERVER_LONG_NS=sys_long_ns -DSERVER_MAX_UNREAD=8388608u -DCPU_MAX=sys_cpu_max -DLOOKS_AT_ONCE=1u -Itests/fault -Dfree=fi_free
 
 objects = $(patsubst %.c,$(B)/obj/%.o,$(1))
 

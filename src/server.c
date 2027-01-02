@@ -31,11 +31,14 @@
 #include <zlib.h>
 #ifdef __APPLE__
 #include <mach/mach.h>
+#else
+#include <sys/ioctl.h>
 #endif
 
 #include "cache.h"
 #include "cli.h"
 #include "manifest.h"
+#include "radix.h"
 #include "render.h"
 #include "sys.h"
 #include "threadctx.h"
@@ -130,34 +133,41 @@ int server_export_rate_step(int64_t *credit_ms, uint64_t *rem_bms, int64_t max_c
     return *credit_ms > 0 ? 0 : -1;
 }
 
-int server_apiq_push(struct server_api_queue *q, void *item, int is_count)
+uint64_t server_hurry(uint64_t left, uint64_t whole, uint64_t until, uint64_t time, uint64_t size)
 {
-    if (q == NULL || item == NULL || q->count >= SERVER_MAX_CONNECTIONS || (is_count == 1 && q->waiting_counts >= SERVER_COUNT_WAIT_CAP) ||
-        (is_count == 2 && q->waiting_tiles >= SERVER_TILE_WAIT_CAP))
-        return -1;
+    const uint64_t hurry = left * time / (until + 1u);
+    return left * time > whole * (until + time / 50u) && hurry > size + size / 10u ? hurry : 0u;
+}
+
+unsigned server_workers(unsigned processors, int limited)
+{
+    const unsigned more = processors * 5u / 4u, n = limited ? processors + 1u : more < SERVER_LEAST_WORKERS ? SERVER_LEAST_WORKERS : more;
+    return n < SERVER_MOST_WORKERS ? n : SERVER_MOST_WORKERS;
+}
+
+void server_apiq_push(struct server_api_queue *q, void *item, enum server_kind kind)
+{
     q->items[q->count] = item;
-    q->is_count[q->count] = (unsigned char)is_count;
-    q->count++;
-    q->waiting_counts += is_count == 1;
-    q->waiting_tiles += is_count == 2;
-    return 0;
+    q->kind[q->count++] = (unsigned char)kind;
+    q->waiting_counts += kind % 2u;
+    q->waiting_longs += kind / 2u;
 }
 
 static void *take_out(struct server_api_queue *q, size_t i)
 {
     void *const item = q->items[i];
-    q->waiting_counts -= q->is_count[i] == 1u;
-    q->waiting_tiles -= q->is_count[i] == 2u;
+    q->waiting_counts -= q->kind[i] % 2u;
+    q->waiting_longs -= q->kind[i] / 2u;
     q->count--;
     memmove(q->items + i, q->items + i + 1u, (q->count - i) * sizeof *q->items);
-    memmove(q->is_count + i, q->is_count + i + 1u, q->count - i);
+    memmove(q->kind + i, q->kind + i + 1u, q->count - i);
     return item;
 }
 
-void *server_apiq_pop(struct server_api_queue *q, int allow_count)
+void *server_apiq_pop(struct server_api_queue *q, unsigned kinds)
 {
     for (size_t i = 0u; q != NULL && i < q->count; i++) {
-        if (allow_count || q->is_count[i] == 0u)
+        if ((kinds >> q->kind[i] & 1u) != 0u)
             return take_out(q, i);
     }
     return NULL;
@@ -533,45 +543,47 @@ enum conn_state {
     CONN_LINGER /* our side is shut; what still comes is thrown away, for a second and 64 KiB */
 };
 
-struct conn {
+struct conn { /* (What is used most stands first and the long texts last: with short ways to the others the program is smaller.) */
     int fd;
     enum conn_state state;
     int64_t deadline;
+    size_t used, scanned, thrown_away;
     unsigned answered; /* requests before this one */
     int read_closed;   /* nothing more will come, but the client still waits for its answer */
     int more;          /* the next request may lie in `buf` already */
     int skipped_crlf;
-    size_t thrown_away, used, scanned;
+
+    /* From here to `buf` everything is zero when a request begins. */
+    int status; /* of the answer; 0: there is none yet */
+    int keep_alive;
+    size_t head_size, body_size, sent;
+    char *owned;       /* the answer's body, if it is freed when it is out */
+    struct view *view; /* of the dataset that it asks about, or NULL */
+    enum server_http_method method;
+    int found_damage;
+    int takes_long, later; /* it has a place for a long answer; and it has to wait for one */
+    int is_inline;         /* the reactor's own answer */
+    int fixed;             /* it names the data's version, so its answer stays right for ever */
+    int options, http11;
+    int has_tag, tag_right; /* `etag` is known before the tile is drawn; and it was found right */
+    const char *body;
+    int64_t started, work_started; /* when its head was here; and when somebody began to answer it */
+    size_t size;                   /* of its head */
+    size_t headers_off, headers_size, host_off, host_size;
+    size_t di;         /* the dataset's number */
+    uint64_t gen;      /* the view's at the beginning */
+    uint64_t ticket;   /* of those who wait, the lowest one goes first */
+    uint64_t streamed; /* bytes of an export */
+    enum { EXPORT_COMPLETE, EXPORT_BROKEN, EXPORT_SLOW } export;
+    uint64_t hurry;    /* only for may_wait() */
+    uint64_t h1, h2;
+    char etag[SERVER_ETAG_SIZE];
+    struct route route;
+    struct tilefile_explain told;
+
     char buf[SERVER_MAX_REQUEST + 1];
     char texts[SERVER_TEXTS];   /* what the route's poly_text and where point to */
     char head[2048], text[160]; /* of the answer; `text`: an error's body */
-
-    /* From here on everything is zero when a request begins. */
-    int64_t started, work_started; /* when its head was here; and when somebody began to answer it */
-    size_t size;                   /* of its head */
-    struct route route;
-    size_t headers_off, headers_size, host_off, host_size;
-    enum server_http_method method;
-    int options, http11, keep_alive;
-    struct view *view; /* of the dataset that it asks about, or NULL */
-    size_t di;         /* that dataset's number */
-    uint64_t gen;      /* the view's at the beginning */
-    int fixed;         /* it names the data's version, so its answer stays right for ever */
-    uint64_t ticket;   /* of those who wait, the lowest one goes first */
-
-    /* The answer. */
-    int status;             /* 0: none yet */
-    int is_inline;          /* the reactor's own */
-    int has_tag, tag_right; /* `etag` is known before the tile is drawn; and it was found right */
-    uint64_t h1, h2;
-    char etag[SERVER_ETAG_SIZE];
-    const char *body;
-    char *owned; /* freed when it is out */
-    size_t head_size, body_size, sent;
-    uint64_t streamed; /* bytes of an export */
-    enum { EXPORT_COMPLETE, EXPORT_BROKEN, EXPORT_SLOW } export;
-    int found_damage;
-    struct tilefile_explain told;
 };
 
 /* Connections on their way to workers or back. Each one is in one queue at most, so there is always room. */
@@ -609,7 +621,7 @@ static struct conn *queue_pop(struct queue *q, int wait)
 
 #define FORGET_MOST 256u /* files whose blocks the cache throws out one by one; more at once: all blocks */
 #define ETAG_SETS 8192u
-#define THREADS (SERVER_API_WORKERS + SERVER_MAX_EXPORTS + 2u) /* the last two open manifests and write the log */
+#define THREADS (SERVER_MOST_WORKERS + SERVER_MAX_EXPORTS + 2u) /* the last two open manifests and write the log */
 
 /* The ETag of a tile that was found right while its data had the number `gen`. */
 struct etag_slot {
@@ -627,40 +639,46 @@ struct metrics {
     uint64_t known, drawn[REASONS], exports[3];
 };
 
-struct server_ctx {
+struct server_ctx { /* (The small ones stand first, as in struct conn.) */
     /* Fixed once it runs. */
     const struct dataset *datasets;
     size_t count;
     struct blkcache *cache;
     int timeout, idle_timeout, public_cache, cors;
-    char cors_lines[384], www_csp[640], basemap_json[1024], default_host[64];
-    const char *const *allow_hosts;
-    size_t allow_host_count;
-    uint64_t render_fp1, render_fp2, png_before, reads_before, fd_budget; /* fd_budget 0: no limit */
-
-    /* Shared with the other threads. */
-    char *www[2]; /* the page alone, and with all its files; under `unpacking` */
-    struct gate unpacking, forgotten, reload;
-    uint64_t forgotten_id[FORGET_MOST]; /* under `forgotten` */
-    uint32_t forgotten_n;
-    _Atomic int forget;
-    struct view *unused; /* under `reload` */
-    _Atomic uint64_t open_files;
-    struct queue to_answer, to_export, done;
-    struct log log;
+    size_t workers, room; /* so many threads answer, and so many connections may be open; see room_now() */
+    int listener;
     int wake[2]; /* a byte in this pipe wakes the reactor */
 
     /* The reactor's own. (A dataset's `reload` belongs to both.) */
-    struct ds_state ds[SERVER_MAX_DATASETS];
+    unsigned crowd; /* somebody waits for a connection, and none is left: counts the requests since then, from 1 on */
+    size_t open, top, answering, counting, exporting; /* connections; all of them are below `top`; and busy workers; `counting` are some of `answering` */
+    size_t full;
+    int64_t full_until;               /* the system has no files for more than `full` connections; then it's asked again */
     uint64_t gens, tickets, reloads; /* the last number given to a view, and to someone who waits; manifests that are being opened */
-    struct etag_slot etags[ETAG_SETS][2];
-    struct metrics metrics;
-    int listener;
-    int64_t accept_at; /* not before this time */
-    size_t open, answering, counting, exporting; /* connections, and busy workers; `counting` are some of `answering` */
-    struct server_api_queue waiting;
-    pthread_t threads[THREADS];
+
+    /* Shared with the other threads. */
+    atomic_uint longs[2]; /* so many places for long answers are taken, and so many of these by those who count */
+    _Atomic int forget;
+    uint32_t forgotten_n; /* under `forgotten`, as `forgotten_id` */
+    _Atomic uint64_t open_files;
+    struct view *unused; /* under `reload` */
+    char *www[2];        /* the page alone, and with all its files; under `unpacking` */
+    struct gate unpacking, forgotten, reload;
+    uint64_t forgotten_id[FORGET_MOST];
+
+    /* The large ones, in the same order. */
+    const char *const *allow_hosts;
+    size_t allow_host_count;
+    uint64_t render_fp1, render_fp2, png_before, reads_before, most_files; /* so many files of manifests may be open */
+    char cors_lines[384], www_csp[640], basemap_json[1024], default_host[64];
     size_t started;
+    pthread_t threads[THREADS];
+    struct ds_state ds[SERVER_MAX_DATASETS];
+    struct metrics metrics;
+    struct etag_slot etags[ETAG_SETS][2];
+    struct server_api_queue waiting;
+    struct queue to_answer, to_export, done;
+    struct log log;
     struct conn connections[SERVER_MAX_CONNECTIONS];
 };
 
@@ -743,7 +761,7 @@ static void answer(const struct server_ctx *s, struct conn *c, const char *etag,
 static const char ASK_AGAIN[] = "private, no-cache";
 
 /* How long a browser may keep an answer without asking again: for ever, if the request names the version of the data. */
-static const char *kept_for(const struct server_ctx *s, const struct conn *c)
+static APART const char *kept_for(const struct server_ctx *s, const struct conn *c)
 {
     return !c->fixed ? ASK_AGAIN : s->public_cache ? "public, max-age=31536000, immutable" : "private, max-age=31536000, immutable";
 }
@@ -834,7 +852,7 @@ static const struct tilefile *file_of(const struct view *v, uint32_t i)
 }
 
 /* What every question about this data is told, or NULL. */
-static const char *given_up(const struct view *v)
+static APART const char *given_up(const struct view *v)
 {
     return atomic_load(&v->corrupt) != 0 ? "corrupt dataset" : atomic_load(&v->mutated) != 0 ? "mutated dataset" : NULL;
 }
@@ -954,11 +972,70 @@ static void ask_zones(const struct server_ctx *s, const struct conn *c, struct a
     }
 }
 
+/* So many connections may be open now: for a while after the system had no file for one more, only as many as there were then. */
+static size_t room_now(const struct server_ctx *s)
+{
+    return s->full_until != 0 && now_ns() < s->full_until ? s->full : s->room;
+}
+
+/* Whether points are counted for the answer. Not all workers do that at the same time, so that some are left for the map. */
+static int is_count(const struct conn *c)
+{
+    const struct route *const r = &c->route;
+    return (r->kind >= ROUTE_COUNT && r->kind <= ROUTE_VALUES) || (r->kind == ROUTE_TILE && (r->where != NULL || r->of[0] != '\0'));
+}
+
+static void leave_place(struct server_ctx *s, int count)
+{
+    atomic_fetch_sub(&s->longs[0], 1u);
+    atomic_fetch_sub(&s->longs[1], (unsigned)count);
+}
+
+static int one_more(atomic_uint *n, size_t most)
+{
+    unsigned now = atomic_load(n);
+    while (now < most && !atomic_compare_exchange_weak(n, &now, now + 1u)) {
+    }
+    return now < most;
+}
+
+/* For an answer that takes long. 1 if there was one more. (Those who count look for one of their own first: who finds none hasn't taken one away from somebody else in the meantime.) */
+static int take_place(struct server_ctx *s, int count)
+{
+    if (count && !one_more(&s->longs[1], SERVER_LONG_COUNTS(s->workers)))
+        return 0;
+    if (one_more(&s->longs[0], SERVER_LONG(s->workers)))
+        return 1;
+    atomic_fetch_sub(&s->longs[1], (unsigned)count);
+    return 0;
+}
+
+static void give_place(struct server_ctx *s, struct conn *c)
+{
+    if (c->takes_long)
+        leave_place(s, is_count(c));
+    c->takes_long = 0;
+}
+
+struct asked {
+    struct server_ctx *s;
+    struct conn *c;
+};
+
+static int may_go_on(void *ctx)
+{
+    const struct asked *const a = ctx;
+    a->c->takes_long = take_place(a->s, is_count(a->c));
+    a->c->later = !a->c->takes_long;
+    return a->c->takes_long;
+}
+
 /* Everything but exports, without the socket. */
 static void answer_request(struct server_ctx *s, struct conn *c)
 {
     const struct route *const r = &c->route;
     struct view *const v = c->view;
+    struct asked asked = {s, c};
     struct answer a = {.known = c->has_tag && client_has(c, c->etag)};
     char told[TOLD];
     if (r->kind == ROUTE_FILE) {
@@ -966,6 +1043,7 @@ static void answer_request(struct server_ctx *s, struct conn *c)
         return;
     }
     memcpy(a.etag, c->etag, sizeof a.etag);
+    threadctx_ask_later(SERVER_LONG_NS, c->takes_long ? NULL : may_go_on, &asked);
     if (!still_right(v)) {
         a.rc = AREA_DATA_ERROR;
         answer_end(&a, 500, "corrupt dataset");
@@ -979,6 +1057,11 @@ static void answer_request(struct server_ctx *s, struct conn *c)
         ask_zones(s, c, &a);
     } else {
         answer_question(&v->src, r, &a);
+    }
+    threadctx_ask_later(0, NULL, NULL);
+    if (c->later) { /* whatever it is, it isn't the answer */
+        free(a.body.data);
+        return;
     }
     c->found_damage = a.rc == AREA_DATA_ERROR;
     if (a.status != 200) {
@@ -1032,7 +1115,7 @@ static int add_row(const struct area_row *row, void *context)
 }
 
 /* Sends the head that is ready, and then the rows. If anything goes wrong on the way, the answer has no end, by which the client sees it. */
-static void send_rows(struct server_ctx *s, struct conn *c, struct csv *out)
+static APART void send_rows(struct server_ctx *s, struct conn *c, struct csv *out)
 {
     static const char DAMAGED[] = "dataset marked corrupt or mutated";
     struct view *const v = c->view;
@@ -1349,7 +1432,7 @@ static int no_controls(const char *text, size_t length)
     return 1;
 }
 
-static int valid_target(const char *text, size_t length)
+static APART int valid_target(const char *text, size_t length)
 {
     if (length == 0 || text[0] != '/')
         return 0;
@@ -1393,7 +1476,7 @@ static int parse_te_tokens(const char *val, size_t len, int *last_is_chunked, in
     return tokens > 0;
 }
 
-static void parse_connection_tokens(const char *val, size_t len, int *saw_close, int *saw_keep_alive)
+static APART void parse_connection_tokens(const char *val, size_t len, int *saw_close, int *saw_keep_alive)
 {
     size_t i = 0;
     while (i < len) {
@@ -1699,7 +1782,7 @@ static void record(struct server_ctx *s, struct conn *c)
 }
 
 /* The memory that this process holds now, in bytes. */
-static uint64_t memory_held(void)
+static APART uint64_t memory_held(void)
 {
 #ifdef __APPLE__
     struct mach_task_basic_info info;
@@ -1718,15 +1801,21 @@ static uint64_t memory_held(void)
 #endif
 }
 
-static void metric_head(struct text *t, const char *name, const char *help, const char *type)
+/* What it tells stands in src/help.txt: `gpstiles help metrics` shows all of them. (They are unpacked for the first one who asks, in about 20 ms.) */
+static void metric_head(struct text *t, const char *name, const char *type)
 {
-    text_add(t, "# HELP gpstiles_%s %s\n# TYPE gpstiles_%s %s\n", name, help, name, type);
+    char its[64];
+    snprintf(its, sizeof its, "\ngpstiles_%s ", name);
+    const char *const help = help_for("metrics"), *const line = help != NULL ? strstr(help, its) : NULL;
+    if (line != NULL)
+        text_add(t, "# HELP %.*s\n", (int)strcspn(line + 1, "\n"), line + 1);
+    text_add(t, "# TYPE gpstiles_%s %s\n", name, type);
 }
 
 /* One number, or with a label one for each of `names`, which are parted by spaces. */
-static void metric(struct text *t, const char *name, const char *help, const char *label, const char *names, const uint64_t *values)
+static void metric(struct text *t, const char *name, const char *label, const char *names, const uint64_t *values)
 {
-    metric_head(t, name, help, strstr(name, "_total") != NULL ? "counter" : "gauge");
+    metric_head(t, name, strstr(name, "_total") != NULL ? "counter" : "gauge");
     if (label == NULL)
         text_add(t, "gpstiles_%s %" PRIu64 "\n", name, *values);
     for (; label != NULL && *names != '\0'; values++) {
@@ -1739,7 +1828,7 @@ static void metric(struct text *t, const char *name, const char *help, const cha
 static size_t how_many(const struct server_ctx *s, enum conn_state state)
 {
     size_t n = 0u;
-    for (size_t i = 0u; i < SERVER_MAX_CONNECTIONS; i++)
+    for (size_t i = 0u; i < s->top; i++)
         n += s->connections[i].state == state ? 1u : 0u;
     return n;
 }
@@ -1747,7 +1836,7 @@ static size_t how_many(const struct server_ctx *s, enum conn_state state)
 static void add_metrics(struct server_ctx *s, struct text *t)
 {
     const struct metrics *const m = &s->metrics;
-    metric_head(t, "http_requests_total", "Total HTTP responses by route and status code.", "counter");
+    metric_head(t, "http_requests_total", "counter");
     for (unsigned kind = 0u; kind < M_KINDS; kind++) {
         for (size_t i = 0u; i < STATUSES; i++) {
             const int always = (i == 0u && kind != M_OPTIONS && kind != M_ERROR) || (i == 2u && (kind == ROUTE_TILE || kind == M_COUNTS));
@@ -1755,7 +1844,7 @@ static void add_metrics(struct server_ctx *s, struct text *t)
                 text_add(t, "gpstiles_http_requests_total{route=\"%s\",code=\"%.3s\"} %" PRIu64 "\n", KINDS[kind], STATUS[i], m->requests[kind][i]);
         }
     }
-    metric_head(t, "http_request_duration_seconds", "Request handling duration in seconds by route.", "histogram");
+    metric_head(t, "http_request_duration_seconds", "histogram");
     for (unsigned kind = 0u; kind < M_KINDS; kind++) {
         uint64_t n = 0u;
         for (size_t i = 0u; i <= STEPS; i++) {
@@ -1768,15 +1857,17 @@ static void add_metrics(struct server_ctx *s, struct text *t)
         text_add(t, "gpstiles_http_request_duration_seconds_sum{route=\"%s\"} %.6f\ngpstiles_http_request_duration_seconds_count{route=\"%s\"} %" PRIu64 "\n", KINDS[kind],
             (double)m->ns[kind] / 1e9, KINDS[kind], n);
     }
-    metric(t, "tile_304_inline_total", "Total tile 304 responses served inline on the reactor.", NULL, NULL, &m->known);
-    metric(t, "tile_304_bypass_total", "Total conditional tile requests bypassed from inline 304.", "reason", "wildcard unverified corrupt mutated ctime_changed", m->drawn);
-    metric(t, "png_encodes_total", "Total PNG tile encodes executed by the server.", NULL, NULL, (const uint64_t[]){tilefile_total_png_encodes() - s->png_before});
-    metric(t, "chunk_reads_total", "Total disk block or chunk reads performed by the server.", NULL, NULL, (const uint64_t[]){tilefile_total_chunk_reads() - s->reads_before});
-    metric(t, "connections_active", "Current number of active client connections.", NULL, NULL, (const uint64_t[]){s->open});
-    metric(t, "workers_busy", "Current number of busy worker slots by disjoint pool.", "pool", "api count export",
+    metric(t, "tile_304_inline_total", NULL, NULL, &m->known);
+    metric(t, "tile_304_bypass_total", "reason", "wildcard unverified corrupt mutated ctime_changed", m->drawn);
+    metric(t, "png_encodes_total", NULL, NULL, (const uint64_t[]){tilefile_total_png_encodes() - s->png_before});
+    metric(t, "chunk_reads_total", NULL, NULL, (const uint64_t[]){tilefile_total_chunk_reads() - s->reads_before});
+    metric(t, "connections_active", NULL, NULL, (const uint64_t[]){s->open});
+    metric(t, "connections_limit", NULL, NULL, (const uint64_t[]){room_now(s)});
+    metric(t, "workers", NULL, NULL, (const uint64_t[]){s->workers});
+    metric(t, "workers_busy", "pool", "api count export",
            (const uint64_t[]){s->answering - s->counting, s->counting, s->exporting});
-    const uint64_t counts = s->waiting.waiting_counts + s->waiting.waiting_tiles; /* they wait for the same workers */
-    metric(t, "queue_depth", "Current number of queued connections waiting for workers.", "queue", "api count export",
+    const uint64_t counts = s->waiting.waiting_counts;
+    metric(t, "queue_depth", "queue", "api count export",
            (const uint64_t[]){s->waiting.count - counts, counts, how_many(s, CONN_EXPORT_WAIT)});
 
     char ids[SERVER_MAX_DATASETS * (SERVER_MAX_ID + 1) + 1] = "";
@@ -1786,26 +1877,26 @@ static void add_metrics(struct server_ctx *s, struct text *t)
         corrupt[i] = atomic_load(&s->ds[i].view->corrupt) != 0 ? 1u : 0u;
         mutated[i] = atomic_load(&s->ds[i].view->mutated) != 0 ? 1u : 0u;
     }
-    metric(t, "dataset_corrupt", "Dataset corruption latch state (1 if corruption detected, else 0).", "dataset", ids, corrupt);
-    metric(t, "dataset_mutated", "Dataset on-disk mutation latch state (1 if dev/ino/size/mtime changed, else 0).", "dataset", ids, mutated);
-    metric(t, "export_aborts_total", "Total aborted CSV exports by reason.", "reason", "slow_client error", (const uint64_t[]){m->exports[EXPORT_SLOW], m->exports[EXPORT_BROKEN]});
+    metric(t, "dataset_corrupt", "dataset", ids, corrupt);
+    metric(t, "dataset_mutated", "dataset", ids, mutated);
+    metric(t, "export_aborts_total", "reason", "slow_client error", (const uint64_t[]){m->exports[EXPORT_SLOW], m->exports[EXPORT_BROKEN]});
 
     struct blkcache_stats cs;
     blkcache_stats_snapshot(s->cache, &cs);
-    metric(t, "cache_used_bytes", "Current bytes occupied in the checked-data block cache.", NULL, NULL, (const uint64_t[]){cs.used_bytes});
-    metric(t, "cache_capacity_bytes", "Configured capacity of the checked-data block cache in bytes.", NULL, NULL, (const uint64_t[]){cs.capacity_bytes});
-    metric(t, "cache_entries", "Current number of cached blocks in the checked-data block cache.", NULL, NULL, (const uint64_t[]){cs.entries});
-    metric(t, "cache_hits_total", "Total checked-data block cache hits.", NULL, NULL, (const uint64_t[]){cs.hits});
-    metric(t, "cache_misses_total", "Total checked-data block cache misses.", NULL, NULL, (const uint64_t[]){cs.misses});
-    metric(t, "log_dropped_total", "Total log lines dropped due to full async stderr ring.", "stream", "error access",
+    metric(t, "cache_used_bytes", NULL, NULL, (const uint64_t[]){cs.used_bytes});
+    metric(t, "cache_capacity_bytes", NULL, NULL, (const uint64_t[]){cs.capacity_bytes});
+    metric(t, "cache_entries", NULL, NULL, (const uint64_t[]){cs.entries});
+    metric(t, "cache_hits_total", NULL, NULL, (const uint64_t[]){cs.hits});
+    metric(t, "cache_misses_total", NULL, NULL, (const uint64_t[]){cs.misses});
+    metric(t, "log_dropped_total", "stream", "error access",
            (const uint64_t[]){atomic_load(&s->log.errors_lost), atomic_load(&s->log.lines_lost)});
-    metric(t, "process_resident_bytes", "Current resident set size (RSS) of the gpstiles process in bytes.", NULL, NULL, (const uint64_t[]){memory_held()});
+    metric(t, "process_resident_bytes", NULL, NULL, (const uint64_t[]){memory_held()});
 
     char version[65];
     log_text(version, sizeof version, GPSTILES_VERSION);
     for (char *p = version; (p = strchr(p, '\\')) != NULL;)
         *p = '/';
-    metric_head(t, "build_info", "Build version metadata for the running gpstiles server.", "gauge");
+    metric_head(t, "build_info", "gauge");
     text_add(t, "gpstiles_build_info{version=\"%s\"} 1\n", version);
 }
 
@@ -1871,7 +1962,7 @@ static void look_for_new(struct server_ctx *s, size_t di)
         ds->again = 1;
         return;
     }
-    if (s->fd_budget > 0u && atomic_load(&s->open_files) + (s->reloads + 1u) * (1u + MANIFEST_MAX_FILES) > s->fd_budget)
+    if (atomic_load(&s->open_files) + (s->reloads + 1u) * (1u + MANIFEST_MAX_FILES) > s->most_files)
         return;
     ds->reloading = 1;
     ds->again = 0;
@@ -1939,10 +2030,13 @@ static void close_conn(struct server_ctx *s, struct conn *c)
 {
     record(s, c);
     server_apiq_remove(&s->waiting, c);
+    give_place(s, c);
     drop_answer(s, c);
     close(c->fd);
     c->state = CONN_FREE;
     s->open--;
+    while (s->top > 0u && s->connections[s->top - 1u].state == CONN_FREE)
+        s->top--;
 }
 
 /* Our side is done. Closing at once could take the answer away from a client that is still sending (RFC 9112 §9.6). */
@@ -2003,7 +2097,7 @@ static void send_answer(struct server_ctx *s, struct conn *c, int seconds)
 
 static void begin(struct conn *c, int64_t now)
 {
-    memset((char *)c + offsetof(struct conn, started), 0, sizeof *c - offsetof(struct conn, started));
+    memset((char *)c + offsetof(struct conn, status), 0, offsetof(struct conn, buf) - offsetof(struct conn, status));
     c->started = c->work_started = now;
     c->is_inline = 1;
 }
@@ -2028,18 +2122,11 @@ static void cut_short(struct server_ctx *s, struct conn *c, int status, const ch
     start_error(s, c, status, message);
 }
 
-/* What server_apiq_push() wants to know: only so many of these are worked on at the same time that some workers are left for quick answers. */
-static int is_count(const struct conn *c)
-{
-    const struct route *const r = &c->route;
-    return r->kind >= ROUTE_COUNT && r->kind <= ROUTE_VALUES ? 1 : r->kind == ROUTE_TILE && (r->where != NULL || r->of[0] != '\0') ? 2 : 0;
-}
-
 /* Of those in this state, the one with the lowest ticket above `after`, or NULL. */
 static struct conn *next_waiting(struct server_ctx *s, enum conn_state state, uint64_t after)
 {
     struct conn *next = NULL;
-    for (size_t i = 0u; i < SERVER_MAX_CONNECTIONS; i++) {
+    for (size_t i = 0u; i < s->top; i++) {
         struct conn *const c = &s->connections[i];
         if (c->state == state && c->ticket > after && (next == NULL || c->ticket < next->ticket))
             next = c;
@@ -2059,25 +2146,53 @@ static void run(struct server_ctx *s, struct conn *c)
 }
 
 /* To a worker, or to those who wait for one. */
+static void let_wait(struct server_ctx *s, struct conn *c)
+{
+    const int export = c->route.kind == ROUTE_EXPORT;
+    c->ticket = ++s->tickets;
+    c->thrown_away = 0u;
+    set_deadline(c, export ? CONN_EXPORT_WAIT : CONN_API_WAIT, export ? s->timeout : 6 * s->timeout);
+}
+
 static void hand_over(struct server_ctx *s, struct conn *c)
 {
     const int export = c->route.kind == ROUTE_EXPORT, count = is_count(c);
-    if (export ? s->exporting < SERVER_MAX_EXPORTS : s->answering < SERVER_API_WORKERS && (!count || s->counting < SERVER_MAX_COUNTS)) {
+    if (count && s->counting + s->waiting.waiting_counts >= SERVER_COUNTS(room_now(s))) {
+        start_error(s, c, 503, "too many questions at once");
+    } else if (export ? s->exporting < SERVER_MAX_EXPORTS : s->answering < s->workers && (!count || s->counting < SERVER_COUNTING(s->workers))) {
         run(s, c);
-    } else if (export ? how_many(s, CONN_EXPORT_WAIT) < SERVER_EXPORT_QUEUE : server_apiq_push(&s->waiting, c, count) == 0) {
-        c->ticket = ++s->tickets;
-        c->thrown_away = 0u;
-        set_deadline(c, export ? CONN_EXPORT_WAIT : CONN_API_WAIT, export ? s->timeout : 6 * s->timeout);
+    } else if (export && how_many(s, CONN_EXPORT_WAIT) >= SERVER_EXPORT_QUEUE) {
+        start_error(s, c, 503, "too many concurrent exports");
     } else {
-        start_error(s, c, 503, export ? "too many concurrent exports" : count == 1 ? "too many concurrent counts" : count ? "too many tiles at once" : "server busy");
+        if (!export)
+            server_apiq_push(&s->waiting, c, count ? SERVER_COUNT : SERVER_QUICK);
+        let_wait(s, c);
     }
+}
+
+static struct conn *next_question(struct server_ctx *s)
+{
+    if (s->answering >= s->workers)
+        return NULL;
+    /* Whoever has to wait for a place gets it before it is taken out of the queue, as others take places, too. */
+    const unsigned count = s->counting < SERVER_COUNTING(s->workers), for_count = s->waiting.waiting_longs != 0u && count != 0u && take_place(s, 1),
+                   for_others = for_count || (s->waiting.waiting_longs != 0u && take_place(s, 0));
+    struct conn *const c = server_apiq_pop(&s->waiting, 1u << SERVER_QUICK | count << SERVER_COUNT | for_others << SERVER_LONG_ONE | for_count << SERVER_LONG_COUNT);
+    if (c != NULL && c->later) {
+        atomic_fetch_sub(&s->longs[1], for_count && !is_count(c) ? 1u : 0u);
+        c->takes_long = 1;
+        c->later = 0;
+    } else if (for_others) {
+        leave_place(s, (int)for_count);
+    }
+    return c;
 }
 
 static void run_waiting(struct server_ctx *s)
 {
     struct conn *c = NULL;
     while ((s->exporting < SERVER_MAX_EXPORTS && (c = next_waiting(s, CONN_EXPORT_WAIT, 0u)) != NULL) ||
-           (s->answering < SERVER_API_WORKERS && (c = server_apiq_pop(&s->waiting, s->counting < SERVER_MAX_COUNTS)) != NULL)) {
+           (c = next_question(s)) != NULL) {
         if (socket_has_error(c->fd)) {
             close_conn(s, c);
             continue;
@@ -2213,7 +2328,7 @@ static void dispatch(struct server_ctx *s, struct conn *c)
 }
 
 /* Looks whether there is a whole request in the buffer. */
-static void take_request(struct server_ctx *s, struct conn *c)
+static APART void take_request(struct server_ctx *s, struct conn *c)
 {
     const int64_t now = now_ns();
     struct server_head_state head = {c->used, c->scanned, c->skipped_crlf, c->texts};
@@ -2237,13 +2352,64 @@ static void take_request(struct server_ctx *s, struct conn *c)
     }
     c->options = said.is_options;
     c->http11 = said.http11;
-    c->keep_alive = said.keep_alive && c->answered + 1u < SERVER_KEEPALIVE_MAX;
+    const int makes_room = s->crowd != 0u && s->crowd++ % 8u == 1u; /* Who waits soon gets the place of somebody who has an answer, and not too many lose theirs. */
+    c->keep_alive = said.keep_alive && c->answered + 1u < SERVER_KEEPALIVE_MAX && !makes_room;
     c->size = said.head_len;
     c->headers_off = said.headers_off;
     c->headers_size = said.headers_len;
     c->host_off = said.host_off;
     c->host_size = said.host_len;
     dispatch(s, c);
+}
+
+static const char UNREAD[] = "too many unread answers";
+
+/* So many bytes of it the system has, but not its client yet: up to a few megabytes. */
+static size_t on_its_way(const struct conn *c)
+{
+    int n = 0;
+#ifdef SO_NWRITE
+    socklen_t size = sizeof n;
+    const int rc = getsockopt(c->fd, SOL_SOCKET, SO_NWRITE, &n, &size);
+#else
+    const int rc = ioctl(c->fd, TIOCOUTQ, &n);
+#endif
+    return rc == 0 && n > 0 && (size_t)n <= c->sent ? (size_t)n : 0u;
+}
+
+/* How much memory an answer takes that waits for its client. */
+static size_t waits_with(const struct conn *c)
+{
+    return c->state == CONN_WRITING && c->owned != NULL ? c->head_size + c->body_size : 0u;
+}
+
+/* Whether one more answer of so many bytes may wait for its client. Some ask for much, and then don't read it: so if all answers together are too large, some are given up, and first the one whose client
+ * would have to hurry most (server_hurry() says whose may go at all). But if giving up all of these isn't enough, there is no room for the new one, and nobody loses anything. So nobody who reads
+ * steadily loses an answer, nor one who asks for little because of those who ask for much (docs/steps/step-52.md has what other rules do). */
+static APART int may_wait(struct server_ctx *s, size_t size)
+{
+    const int64_t now = now_ns();
+    const uint64_t time = (uint64_t)s->timeout * 6000u;
+    uint64_t all = size, behind = 0u;
+    for (size_t i = 0u; i < s->top; i++) {
+        struct conn *const c = &s->connections[i];
+        const uint64_t whole = waits_with(c), until = c->deadline > now ? (uint64_t)(c->deadline - now) / 1000000u : 0u; /* (both in ms) */
+        c->hurry = whole != 0u ? server_hurry(whole - c->sent + on_its_way(c), whole, until, time, size) : 0u;
+        all += whole;
+        behind += c->hurry != 0u ? whole : 0u;
+    }
+    if (all > SERVER_MAX_UNREAD + behind)
+        return 0;
+    while (all > SERVER_MAX_UNREAD) {
+        struct conn *slow = s->connections;
+        for (size_t i = 1u; i < s->top; i++)
+            slow = s->connections[i].hurry > slow->hurry ? &s->connections[i] : slow;
+        all -= waits_with(slow);
+        slow->hurry = 0u;
+        log_event(&s->log, slow->status, &slow->route, "answer_given_up", UNREAD);
+        close_conn(s, slow);
+    }
+    return 1;
 }
 
 /* Back from a worker. */
@@ -2254,6 +2420,14 @@ static void take_answer(struct server_ctx *s, struct conn *c)
     s->exporting -= export ? 1u : 0u;
     s->answering -= export ? 0u : 1u;
     s->counting -= is_count(c) ? 1u : 0u;
+    give_place(s, c);
+    if (c->later) { /* others get the worker meanwhile */
+        server_apiq_push(&s->waiting, c, is_count(c) ? SERVER_LONG_COUNT : SERVER_LONG_ONE);
+        let_wait(s, c);
+        c->deadline = c->started + 6 * s->timeout * SECOND; /* (it may have waited before) */
+        run_waiting(s);
+        return;
+    }
     if (export)
         s->metrics.exports[c->export]++;
     if (c->found_damage)
@@ -2274,6 +2448,11 @@ static void take_answer(struct server_ctx *s, struct conn *c)
             (void)drawn(s, c, 1);
     }
     run_waiting(s);
+    if (c->owned != NULL && c->body_size > 65536u && !may_wait(s, c->head_size + c->body_size)) { /* (what is smaller doesn't matter, even if all have one) */
+        free(c->owned);
+        c->owned = NULL;
+        set_error_told(s, c, 503, UNREAD, NULL);
+    }
     if (c->head_size != 0u)
         send_answer(s, c, 6 * s->timeout);
     else if (export && c->export == EXPORT_COMPLETE)
@@ -2313,19 +2492,23 @@ static int prepare_fd(int fd)
     return flags < 0 || more < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0 || fcntl(fd, F_SETFD, more | FD_CLOEXEC) != 0 ? -1 : 0;
 }
 
-static void take_connections(struct server_ctx *s)
+static void take_connections(struct server_ctx *s, size_t room)
 {
-    for (size_t i = 0u; i < SERVER_MAX_CONNECTIONS; i++) {
+    for (size_t i = 0u; i < s->room && s->open < room; i++) {
         struct conn *const c = &s->connections[i];
         if (c->state != CONN_FREE)
             continue;
         int fd;
         do {
-            fd = accept(s->listener, NULL, NULL);
+            fd = sys_accept(s->listener);
         } while (fd < 0 && (errno == EINTR || errno == ECONNABORTED));
         if (fd < 0) {
-            if (errno != EAGAIN && errno != EWOULDBLOCK)
-                s->accept_at = now_ns() + SECOND / 20; /* no more files, perhaps */
+            if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                /* No file or no memory for one more: some of the others have to go first. (macOS turns somebody away each time.) Linux also tells in this way that somebody has gone again. */
+                const int none = errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM;
+                s->full = s->open;
+                s->full_until = now_ns() + (none && s->open != 0u ? 2 * SECOND : SECOND / 20);
+            }
             return;
         }
         const int one = 1;
@@ -2339,6 +2522,7 @@ static void take_connections(struct server_ctx *s)
         c->fd = fd;
         set_deadline(c, CONN_READING, s->timeout);
         s->open++;
+        s->top = i < s->top ? s->top : i + 1u;
     }
 }
 
@@ -2402,12 +2586,14 @@ static void turn(struct server_ctx *s)
 {
     struct pollfd set[SERVER_MAX_CONNECTIONS + 2];
     struct pollfd *const of = set + 2;
-    const int room = s->open < SERVER_MAX_CONNECTIONS, paused = s->accept_at != 0 && now_ns() < s->accept_at;
-    int64_t first = room && paused ? s->accept_at : INT64_MAX;
+    const size_t top = s->top;
+    const size_t room = room_now(s);
+    int64_t first = room != s->room ? s->full_until : INT64_MAX;
     int at_once = 0;
+    s->crowd = s->open < room ? 0u : s->crowd;
     set[0] = (struct pollfd){s->wake[0], POLLIN, 0};
-    set[1] = (struct pollfd){room && !paused ? s->listener : -1, POLLIN, 0}; /* (poll() leaves out what is below 0) */
-    for (size_t i = 0u; i < SERVER_MAX_CONNECTIONS; i++) {
+    set[1] = (struct pollfd){s->crowd == 0u ? s->listener : -1, POLLIN, 0}; /* (poll() leaves out what is below 0) */
+    for (size_t i = 0u; i < top; i++) {
         const struct conn *const c = &s->connections[i];
         const int out = c->state == CONN_WRITING;
         of[i] = (struct pollfd){-1, out ? POLLOUT : POLLIN, 0};
@@ -2419,19 +2605,21 @@ static void turn(struct server_ctx *s)
         if (out || c->state == CONN_LINGER || (!c->read_closed && (c->state == CONN_EXPORT_WAIT || c->used < SERVER_MAX_REQUEST)))
             of[i].fd = c->fd;
     }
-    if (poll(set, SERVER_MAX_CONNECTIONS + 2, at_once ? 0 : first == INT64_MAX ? -1 : ms_left(first)) < 0) {
+    if (poll(set, (nfds_t)top + 2u, at_once ? 0 : first == INT64_MAX ? -1 : ms_left(first)) < 0) {
         if (errno != EINTR)
             nanosleep(&(struct timespec){0, 50000000}, NULL);
         return;
     }
-    for (size_t i = 0u; i < SERVER_MAX_CONNECTIONS; i++) {
+    for (size_t i = 0u; i < top; i++) {
         if (of[i].revents != 0)
             on_ready(s, &s->connections[i], of[i].revents);
     }
-    if (set[1].revents != 0)
-        take_connections(s);
+    if (set[1].revents != 0 && s->open < room)
+        take_connections(s, room);
+    else if (set[1].revents != 0)
+        s->crowd = 1u;
     const int64_t now = now_ns();
-    for (size_t i = 0u; i < SERVER_MAX_CONNECTIONS; i++) {
+    for (size_t i = 0u; i < s->top; i++) {
         struct conn *const c = &s->connections[i];
         for (int n = 0; n < 8 && c->state == CONN_READING && c->more; n++) /* then it is somebody else's turn */
             take_request(s, c);
@@ -2528,7 +2716,7 @@ static int listen_on(struct server_ctx *s, const char *host, unsigned port)
         return say(2, "bad --host (want an IPv4 address such as 127.0.0.1)");
     s->listener = socket(AF_INET, SOCK_STREAM, 0);
     if (s->listener < 0 || setsockopt(s->listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) != 0 || bind(s->listener, (struct sockaddr *)&address, sizeof address) != 0 ||
-        listen(s->listener, 128) != 0 || prepare_fd(s->listener) != 0 || getsockname(s->listener, (struct sockaddr *)&address, &size) != 0)
+        listen(s->listener, SERVER_MAX_CONNECTIONS) != 0 || prepare_fd(s->listener) != 0 || getsockname(s->listener, (struct sockaddr *)&address, &size) != 0)
         return say(1, "can't listen on %s:%u: %s", host, port, strerror(errno));
     snprintf(s->default_host, sizeof s->default_host, "%s:%u", strcmp(host, "0.0.0.0") == 0 ? "127.0.0.1" : host, (unsigned)ntohs(address.sin_port));
     return 0;
@@ -2541,6 +2729,19 @@ static int no_room(void)
 
 static int open_datasets(struct server_ctx *s)
 {
+    /* Files that the process may have open: some of its own, each dataset and its folder, and for a manifest twice the most that it can have, as one that was replaced stays in use for a while. */
+    struct rlimit most = {RLIM_INFINITY, RLIM_INFINITY}, more;
+    size_t manifests = 0u;
+    for (size_t i = 0u; i < s->count; i++)
+        manifests += s->datasets[i].manifest_path != NULL;
+    const uint64_t own = 64u + 2u * s->count, twice = 2u * (1u + MANIFEST_MAX_FILES) * manifests, least = own + twice + SERVER_MIN_CONNECTIONS;
+    (void)getrlimit(RLIMIT_NOFILE, &most);
+    more = (struct rlimit){.rlim_cur = most.rlim_max < SERVER_MAX_FILES ? most.rlim_max : SERVER_MAX_FILES, .rlim_max = most.rlim_max};
+    if (most.rlim_cur < more.rlim_cur && setrlimit(RLIMIT_NOFILE, &more) == 0)
+        most = more;
+    const uint64_t files = (uint64_t)most.rlim_cur;
+    if (manifests > 0u && files < least)
+        return say(1, "RLIMIT_NOFILE (%" PRIu64 ") is too low for %zu manifest dataset(s) (need at least %" PRIu64 " open files; raise ulimit -n)", files, manifests, least);
     if (server_render_fingerprint(&s->render_fp1, &s->render_fp2) != 0)
         return no_room();
     s->png_before = tilefile_total_png_encodes();
@@ -2564,11 +2765,10 @@ static int open_datasets(struct server_ctx *s)
         ds->view->gen = ++s->gens;
         atomic_fetch_add(&s->open_files, ds->view->fds);
     }
-    /* What replaced manifests may take while the old ones are still in use. */
-    struct rlimit most;
-    const uint64_t others = 64u + SERVER_MAX_CONNECTIONS + s->count;
-    if (getrlimit(RLIMIT_NOFILE, &most) == 0 && most.rlim_cur != RLIM_INFINITY && (uint64_t)most.rlim_cur > others)
-        s->fd_budget = (uint64_t)most.rlim_cur - others;
+    /* What is left is for the connections, and for zones: whoever counts in them has a file open for each part of a manifest, and it may get more parts while it is served. */
+    const uint64_t zones = (uint64_t)(manifests > 0u ? MANIFEST_MAX_SEGMENTS : 1u) * SERVER_COUNTING(s->workers), left = files - own - twice;
+    s->room = files < least + zones ? SERVER_MIN_CONNECTIONS : left - zones < SERVER_MAX_CONNECTIONS ? (size_t)(left - zones) : SERVER_MAX_CONNECTIONS;
+    s->most_files = files < least + zones ? twice : files - own - zones - s->room;
     return 0;
 }
 
@@ -2593,8 +2793,8 @@ static int start_threads(struct server_ctx *s, int access_log)
     sigfillset(&all);
     (void)pthread_sigmask(SIG_SETMASK, &all, &before);
     int failed = 0;
-    for (size_t i = 0u; i < THREADS && !failed; i++) {
-        void *(*const work)(void *) = i < SERVER_API_WORKERS ? api_main : i < SERVER_API_WORKERS + SERVER_MAX_EXPORTS ? export_main : i < THREADS - 1u ? reload_main : log_main;
+    for (size_t i = 0u; i < s->workers + SERVER_MAX_EXPORTS + 2u && !failed; i++) {
+        void *(*const work)(void *) = i < s->workers ? api_main : i < s->workers + SERVER_MAX_EXPORTS ? export_main : i == s->workers + SERVER_MAX_EXPORTS ? reload_main : log_main;
         failed = pthread_create(&s->threads[i], NULL, work, work == log_main ? (void *)&s->log : (void *)s) != 0;
         s->started += failed ? 0u : 1u;
     }
@@ -2646,6 +2846,9 @@ int server_run_opts(const char *host, unsigned port, unsigned timeout, const str
     install_pid1_signal_handlers();
     if (opts == NULL)
         opts = &none;
+    int limited;
+    const unsigned processors = radix_processors(&limited);
+    s->workers = opts->workers != 0u ? opts->workers : server_workers(processors, limited);
     int status = listen_on(s, host, port);
     if (status == 0)
         status = read_options(s, opts);

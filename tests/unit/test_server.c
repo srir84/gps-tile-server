@@ -211,74 +211,90 @@ static void export_rate_floor_token_bucket_catches_tricklers_and_caps_bursts(voi
     CHECK(server_export_rate_step(&credit, &rem, max_credit, INT64_MAX / 2, 0, min_bps) == -1);
 }
 
-static void api_wait_queue_skips_capped_counts_preserves_fifo_and_enforces_wait_cap(void)
+static void whoever_takes_long_waits_behind_the_others(void)
 {
-    struct server_api_queue q;
+    static struct server_api_queue q;
+    int slots[10];
+
+    /* Who goes first, if nobody may count and no place for a long answer is free; if somebody may count, but not for long; if there is a place, but not for those who count; if that isn't free either,
+     * but they may count; and if everything is there. */
+    static const enum server_kind kinds[] = {SERVER_LONG_COUNT, SERVER_LONG_ONE, SERVER_COUNT, SERVER_QUICK, SERVER_COUNT, SERVER_QUICK, SERVER_LONG_COUNT, SERVER_LONG_ONE};
+    enum { ALL = sizeof kinds / sizeof *kinds, QUICK = 1u << SERVER_QUICK, COUNT = 1u << SERVER_COUNT, LONG_ONE = 1u << SERVER_LONG_ONE, LONG_COUNT = 1u << SERVER_LONG_COUNT };
+    static const struct {
+        unsigned kinds, order[ALL];
+        size_t n;
+    } allowed[] = {{QUICK, {3, 5}, 2u}, {QUICK | COUNT, {2, 3, 4, 5}, 4u}, {QUICK | LONG_ONE, {1, 3, 5, 7}, 4u}, {QUICK | COUNT | LONG_ONE, {1, 2, 3, 4, 5, 7}, 6u},
+                   {QUICK | COUNT | LONG_ONE | LONG_COUNT, {0, 1, 2, 3, 4, 5, 6, 7}, ALL}};
+    for (size_t k = 0u; k < sizeof allowed / sizeof *allowed; k++) {
+        memset(&q, 0, sizeof q);
+        for (size_t i = 0u; i < ALL; i++)
+            server_apiq_push(&q, &slots[i], kinds[i]);
+        CHECK(q.count == ALL && q.waiting_counts == 4u && q.waiting_longs == 4u);
+        for (size_t i = 0u; i < allowed[k].n; i++)
+            CHECK(server_apiq_pop(&q, allowed[k].kinds) == &slots[allowed[k].order[i]]);
+        CHECK(server_apiq_pop(&q, allowed[k].kinds) == NULL && q.count == ALL - allowed[k].n);
+    }
+
+    /* A client has gone. */
     memset(&q, 0, sizeof q);
-    int slots[32 + SERVER_TILE_WAIT_CAP];
-    for (int i = 0; i < 32 + SERVER_TILE_WAIT_CAP; i++)
-        slots[i] = i;
+    for (size_t i = 0u; i < ALL; i++)
+        server_apiq_push(&q, &slots[i], kinds[i]);
+    server_apiq_remove(&q, &slots[2]);
+    server_apiq_remove(&q, &slots[5]);
+    server_apiq_remove(&q, &slots[7]);
+    server_apiq_remove(&q, &slots[9]); /* who never waited */
+    CHECK(q.count == 5u && q.waiting_counts == 3u && q.waiting_longs == 3u);
+    CHECK(server_apiq_pop(&q, QUICK | COUNT) == &slots[3] && server_apiq_pop(&q, QUICK | COUNT) == &slots[4] && server_apiq_pop(&q, QUICK | COUNT) == NULL);
+    CHECK(server_apiq_pop(&q, LONG_COUNT) == &slots[0] && server_apiq_pop(&q, LONG_COUNT) == &slots[6] && server_apiq_pop(&q, LONG_ONE) == &slots[1]);
+    CHECK(q.count == 0u && q.waiting_counts == 0u && q.waiting_longs == 0u);
 
-    /* 1. Enqueue [cnt0, cnt1, tile0, cnt2, tile1]: with allow_count=0 (4 counts busy), tiles MUST
-     *    skip past queued counts in exact FIFO order without head-of-line blocking! */
-    CHECK(server_apiq_push(&q, &slots[0], 1) == 0);
-    CHECK(server_apiq_push(&q, &slots[1], 1) == 0);
-    CHECK(server_apiq_push(&q, &slots[2], 0) == 0);
-    CHECK(server_apiq_push(&q, &slots[3], 1) == 0);
-    CHECK(server_apiq_push(&q, &slots[4], 0) == 0);
-    CHECK_EQ_U64(5u, q.count);
-    CHECK_EQ_U64(3u, q.waiting_counts);
+    /* All connections may wait at the same time. */
+    static int everybody[SERVER_MAX_CONNECTIONS];
+    for (unsigned i = 0u; i < SERVER_MAX_CONNECTIONS; i++)
+        server_apiq_push(&q, &everybody[i], (enum server_kind)(i % 4u));
+    CHECK(q.count == SERVER_MAX_CONNECTIONS && q.waiting_counts == SERVER_MAX_CONNECTIONS / 2u && q.waiting_longs == SERVER_MAX_CONNECTIONS / 2u);
+    for (unsigned i = 0u; i < SERVER_MAX_CONNECTIONS; i++)
+        CHECK(server_apiq_pop(&q, QUICK | COUNT | LONG_ONE | LONG_COUNT) == &everybody[i]);
+    CHECK(q.count == 0u && q.waiting_counts == 0u && q.waiting_longs == 0u);
 
-    CHECK(server_apiq_pop(&q, 0) == &slots[2]);
-    CHECK(server_apiq_pop(&q, 0) == &slots[4]);
-    CHECK(server_apiq_pop(&q, 0) == NULL); /* only counts remain */
-    CHECK_EQ_U64(3u, q.count);
-    CHECK_EQ_U64(3u, q.waiting_counts);
+    /* With as many counts as there may be, exports beside them, and as many workers as there can be, a few connections are left even with the fewest. */
+    for (size_t room = SERVER_MIN_CONNECTIONS; room <= SERVER_MAX_CONNECTIONS; room++)
+        CHECK(SERVER_COUNTS(room) > SERVER_COUNTING(SERVER_MOST_WORKERS) && SERVER_COUNTS(room) + SERVER_MAX_EXPORTS + SERVER_EXPORT_QUEUE + 16u < room);
+    /* If the system has no files for more connections than these few, whoever is there may count; from four on, one of them has to do something else. */
+    for (size_t room = 1u; room < SERVER_MIN_CONNECTIONS; room++)
+        CHECK(SERVER_COUNTS(room) >= 1u && 4u * SERVER_COUNTS(room) >= 3u * room && (SERVER_COUNTS(room) < room || room < 4u));
+    CHECK(SERVER_COUNTS(SERVER_MIN_CONNECTIONS) == 96u && SERVER_COUNTS(SERVER_MAX_CONNECTIONS) == 768u);
+    /* There is always a place for a count that takes long, another one for a tile that takes long, and somebody is left for the others, for a short count, too; unless there are only two workers. */
+    for (unsigned workers = 2u; workers <= SERVER_MOST_WORKERS; workers++) {
+        const unsigned all = SERVER_LONG(workers), counts = SERVER_LONG_COUNTS(workers), counting = SERVER_COUNTING(workers);
+        CHECK(counts >= 1u && counts < all && all <= workers && counting >= counts && counting < workers);
+        CHECK(workers == 2u || (all < workers && counts < counting));
+    }
+    CHECK(SERVER_LONG(8u) == 7u && SERVER_LONG(20u) == 16u && SERVER_LONG(64u) == 52u && SERVER_COUNTING(20u) == 15u);
+}
 
-    /* 2. Removing a middle timed-out/reset count keeps waiting_counts exact. */
-    server_apiq_remove(&q, &slots[1]);
-    CHECK_EQ_U64(2u, q.count);
-    CHECK_EQ_U64(2u, q.waiting_counts);
+static void who_has_to_hurry(void)
+{
+    enum { ALL = 12000000, TIME = 600000, SMALL = 600000 }; /* ten minutes for twelve megabytes */
+    CHECK_EQ_U64(0u, server_hurry(ALL, ALL, TIME - 1u, TIME, SMALL));
+    CHECK_EQ_U64(0u, server_hurry(ALL, ALL, 588000u, TIME, SMALL)); /* a fiftieth of the time has passed, and nothing has come */
+    CHECK_EQ_U64(12244897u, server_hurry(ALL, ALL, 587999u, TIME, SMALL));
+    CHECK_EQ_U64(0u, server_hurry(ALL, ALL, 545454u, TIME, ALL)); /* for a new one that is as large only if it has to be read a tenth faster */
+    CHECK_EQ_U64(13200013u, server_hurry(ALL, ALL, 545453u, TIME, ALL));
+    for (unsigned part = 1u; part <= 1000u; part++) /* always as fast as it has to be */
+        CHECK_EQ_U64(0u, server_hurry(ALL / 1000u * part, ALL, TIME / 1000u * part, TIME, 1u));
+    CHECK_EQ_U64(14999937u, server_hurry(6000000u, ALL, 240000u, TIME, ALL)); /* half of it is left for two fifths of the time */
+    CHECK_EQ_U64(600000000000u, server_hurry(1000000u, ALL, 0u, TIME, ALL));  /* there is no time left */
+    CHECK_EQ_U64(0u, server_hurry(0u, ALL, 0u, TIME, 0u));
+}
 
-    /* 3. Once a count slot opens (allow_count=1), remaining counts pop in exact FIFO order. */
-    CHECK(server_apiq_pop(&q, 1) == &slots[0]);
-    CHECK(server_apiq_pop(&q, 1) == &slots[3]);
-    CHECK(server_apiq_pop(&q, 1) == NULL);
-    CHECK_EQ_U64(0u, q.count);
-    CHECK_EQ_U64(0u, q.waiting_counts);
-
-    /* 4. SERVER_COUNT_WAIT_CAP (16): 16 counts fit, 17th is refused, while tiles STILL enqueue! */
-    for (int i = 0; i < SERVER_COUNT_WAIT_CAP; i++)
-        CHECK(server_apiq_push(&q, &slots[i], 1) == 0);
-    CHECK_EQ_U64((uint64_t)SERVER_COUNT_WAIT_CAP, q.waiting_counts);
-    CHECK(server_apiq_push(&q, &slots[20], 1) == -1);
-    CHECK(server_apiq_push(&q, &slots[21], 0) == 0);
-    CHECK(server_apiq_pop(&q, 0) == &slots[21]);
-    CHECK_EQ_U64((uint64_t)SERVER_COUNT_WAIT_CAP, q.waiting_counts);
-
-    /* 5. Tiles of chosen points wait for the counts' workers, too, but more of them may, and they take no count's place in the queue. Neither do they take all places: with as many
-     * of both as may wait, others still find one. */
-    for (int i = 0; i < SERVER_TILE_WAIT_CAP; i++)
-        CHECK(server_apiq_push(&q, &slots[32 + i], 2) == 0);
-    CHECK(q.waiting_counts == SERVER_COUNT_WAIT_CAP && q.waiting_tiles == SERVER_TILE_WAIT_CAP && q.count == SERVER_COUNT_WAIT_CAP + SERVER_TILE_WAIT_CAP);
-    CHECK(server_apiq_push(&q, &slots[22], 2) == -1 && server_apiq_push(&q, &slots[20], 1) == -1);
-    CHECK(server_apiq_pop(&q, 0) == NULL);
-    CHECK(server_apiq_push(&q, &slots[21], 0) == 0 && server_apiq_pop(&q, 0) == &slots[21]);
-    server_apiq_remove(&q, &slots[32]); /* one that nobody waits for any more */
-    CHECK(q.waiting_counts == SERVER_COUNT_WAIT_CAP && q.waiting_tiles == SERVER_TILE_WAIT_CAP - 1u);
-    CHECK(server_apiq_push(&q, &slots[22], 2) == 0 && server_apiq_push(&q, &slots[23], 2) == -1);
-    CHECK(server_apiq_pop(&q, 1) == &slots[0]);
-    CHECK(q.waiting_counts == SERVER_COUNT_WAIT_CAP - 1u && q.waiting_tiles == SERVER_TILE_WAIT_CAP);
-    CHECK(server_apiq_push(&q, &slots[20], 1) == 0 && server_apiq_push(&q, &slots[0], 1) == -1);
-    for (int i = 1; i < SERVER_COUNT_WAIT_CAP; i++)
-        CHECK(server_apiq_pop(&q, 1) == &slots[i]);
-    CHECK_EQ_U64(1u, q.waiting_counts);
-    for (int i = 33; i < 32 + SERVER_TILE_WAIT_CAP; i++)
-        CHECK(server_apiq_pop(&q, 1) == &slots[i]);
-    CHECK(q.waiting_counts == 1u && q.waiting_tiles == 1u);
-    CHECK(server_apiq_pop(&q, 1) == &slots[22] && q.waiting_counts == 1u && q.waiting_tiles == 0u);
-    CHECK(server_apiq_pop(&q, 1) == &slots[20] && q.waiting_counts == 0u && q.count == 0u);
-    CHECK(SERVER_COUNT_WAIT_CAP + SERVER_TILE_WAIT_CAP + SERVER_MAX_COUNTS + SERVER_MAX_EXPORTS + SERVER_EXPORT_QUEUE < SERVER_MAX_CONNECTIONS);
+static void as_many_workers_as_the_processors_keep_busy(void)
+{
+    static const struct {
+        unsigned processors, workers, limited;
+    } right[] = {{1u, 8u, 2u}, {2u, 8u, 3u}, {3u, 8u, 4u}, {7u, 8u, 8u}, {8u, 10u, 9u}, {16u, 20u, 17u}, {51u, 63u, 52u}, {52u, 64u, 53u}, {63u, 64u, 64u}, {64u, 64u, 64u}, {65536u, 64u, 64u}};
+    for (size_t i = 0u; i < sizeof right / sizeof *right; i++)
+        CHECK(server_workers(right[i].processors, 0) == right[i].workers && server_workers(right[i].processors, 1) == right[i].limited);
 }
 
 static FILE *srv_open_tmp(void *ctx)
@@ -848,9 +864,14 @@ const struct check_case server_cases[] = {
     {"export_rate_floor_token_bucket_catches_tricklers_and_caps_bursts",
      "slow-export token bucket allowing burst banking, failing to abort 512 B/s tricklers, dropping fractional credit on fragmented 4 KiB/s writes, or overflowing int64 (step 27)",
      export_rate_floor_token_bucket_catches_tricklers_and_caps_bursts},
-    {"api_wait_queue_skips_capped_counts_preserves_fifo_and_enforces_wait_cap",
-     "/count waiters head-of-line blocking tiles under the 4-worker cap, waiting_counts drifting after middle removal, or 17th queued /count bypassing SERVER_COUNT_WAIT_CAP (step 27)",
-     api_wait_queue_skips_capped_counts_preserves_fifo_and_enforces_wait_cap},
+    {"whoever_takes_long_waits_behind_the_others",
+     "tiles that wait behind counts although nobody may count now, short counts behind long ones, a number of waiting counts that is wrong after one of them has gone, or a count that takes all places that there are for what takes long, so that no tile gets one (steps 27 and 52)",
+     whoever_takes_long_waits_behind_the_others},
+    {"who_has_to_hurry",
+     "an answer that counts as unread when it has only just begun, or although its client reads as fast as it has to; one that doesn't count although its client is far behind; or a place that is given to whoever asks for the same once more (step 52)", who_has_to_hurry},
+    {"as_many_workers_as_the_processors_keep_busy",
+     "eight workers on a machine with 64 processors, more of them than there is room for, or as many as the machine has processors in a container that may use only a few (step 52)",
+     as_many_workers_as_the_processors_keep_busy},
     {"server_route_histogram_parser_validates_bbox_bins_and_rejects_time",
      "/histogram accepting unsupported/missing/duplicate bins, unknown t0/t1/limit params, untimed datasets, or POST (step 28)",
      server_route_histogram_parser_validates_bbox_bins_and_rejects_time},

@@ -9,8 +9,10 @@
 
 #include "radix.h"
 
+#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -20,6 +22,9 @@
 #define PARALLEL_MIN_N 65536u
 #define HEAVY_MIN_N 32768u
 #define MOST_WORDS 3u
+#ifndef CPU_MAX
+#define CPU_MAX "/sys/fs/cgroup/cpu.max" /* a container's own (Linux, cgroup v2) */
+#endif
 
 /* One level's lists: where each byte value's records begin and end, and where its next one goes. */
 struct level {
@@ -236,19 +241,43 @@ static SMALL void push_task(struct task_list *list, struct sort_task t, const st
     list->items[list->len++] = t;
 }
 
-unsigned radix_processors(void)
+#if defined(_SC_NPROCESSORS_ONLN) && !defined(GPSTILES_LIB) && !defined(GPSTILES_WASM)
+#define HAS_THREADS
+/* How many whole processors the container may use ("250000 100000" are 2, and less than one counts as one), or 0 if it says nothing or "max". */
+static SELDOM uint64_t its_share(void)
 {
-#if defined(_SC_NPROCESSORS_ONLN) && !defined(GPSTILES_LIB)
-    const long n = sysconf(_SC_NPROCESSORS_ONLN);
-    return n < 1 ? 1u : n > 65536 ? 65536u : (unsigned)n;
-#else
-    return 1u;
+    char text[64] = "", *end;
+    const int fd = open(CPU_MAX, O_RDONLY | O_CLOEXEC);
+    const ssize_t n = fd >= 0 ? read(fd, text, sizeof text - 1u) : 0;
+    if (fd >= 0)
+        close(fd);
+    const uint64_t time = n > 0 ? strtoull(text, &end, 10) : 0u, of = time > 0u ? strtoull(end, NULL, 10) : 0u;
+    return of == 0u ? 0u : time < of ? 1u : time / of;
+}
 #endif
+
+SELDOM unsigned radix_processors(int *limited)
+{
+    unsigned n = 2u;
+#ifdef HAS_THREADS
+    static _Atomic unsigned known; /* twice the number, and 1 more if that is the container's; 0 before somebody has asked */
+    if ((n = atomic_load_explicit(&known, memory_order_relaxed)) == 0u) {
+        const long all = sysconf(_SC_NPROCESSORS_ONLN);
+        const uint64_t share = its_share();
+        n = all < 1 ? 2u : all > 65536 ? 131072u : 2u * (unsigned)all;
+        if (share != 0u && share < n / 2u)
+            n = 2u * (unsigned)share + 1u;
+        atomic_store_explicit(&known, n, memory_order_relaxed);
+    }
+#endif
+    if (limited != NULL)
+        *limited = (int)(n & 1u);
+    return n / 2u;
 }
 
 unsigned radix_default_threads(void)
 {
-    const unsigned n = radix_processors();
+    const unsigned n = radix_processors(NULL);
     return n < RADIX_MAX_THREADS ? n : RADIX_MAX_THREADS;
 }
 

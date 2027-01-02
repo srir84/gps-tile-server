@@ -2,9 +2,9 @@
 
 Reproducible, containerized `4 GiB` and `2 GiB` (`swap=0`) head-to-head benchmarks for `gpstiles` against `gpstiles v1.0.0`, ClickHouse (`ORDER BY morton` and `ORDER BY (ts, morton)`), PostGIS, and `datamaps`.
 
-The newest is [a race against ClickHouse](#a-fair-race-against-clickhouse-step-47), with tables made for its questions. The others are older.
+The newest is [many clients at once](#many-clients-at-once-step-52). Before that came [a race against ClickHouse](#a-fair-race-against-clickhouse-step-47), with tables made for its questions. The others are older.
 
-All committed machine-readable results live in [`bench/results/step30/`](results/step30) (Stage 7 / v2.0 held-out 4 GiB suite) and [`bench/results/`](results) (Stage 6 / v1.0.0 baseline suite). Every table in this document and in [`README.md`](../README.md) is checked cell-for-cell against those JSON artifacts by [`tests/validate/step-30.sh`](../tests/validate/step-30.sh) and [`tests/validate/step-23.sh`](../tests/validate/step-23.sh).
+The results lie in [`bench/results/`](results), a folder for each step: the race against ClickHouse in [`step47/`](results/step47), checked by [`tests/validate/step-47.sh`](../tests/validate/step-47.sh); many clients at once in [`step52/`](results/step52), checked by [`step-52.sh`](../tests/validate/step-52.sh); the older race with PostGIS in [`step30/`](results/step30), checked by [`step-30.sh`](../tests/validate/step-30.sh); version 1.0.0 in `results/` itself, checked by [`step-23.sh`](../tests/validate/step-23.sh). These scripts compare the benchmark tables here and in [`README.md`](../README.md) with the results, cell for cell.
 
 ## A fair race against ClickHouse (step 47)
 
@@ -12,14 +12,14 @@ All committed machine-readable results live in [`bench/results/step30/`](results
 
 ![Dots and lines on a logarithmic scale of milliseconds, for six kinds of question and two datasets: ClickHouse's best table, gpstiles, and gpstiles with the points in the order of time as well](../docs/images/race.svg)
 
-Step 30 (below) compared with a ClickHouse table that stored a number no question needs, and had no codecs. So this time ClickHouse's table was looked for first: 44 of them, by order, codec, marks and settings. Those that were best at one kind of question then raced, and so did two sorted by the exact second, whose turns in the search had been disturbed, with questions that neither side was tuned with.
+Step 30 (below) compared with a ClickHouse table that stored a number no question needs, and had no codecs. So this time we looked for ClickHouse's table first, and tried 38 tables and settings on New York's taxis and 14 on the ships: orders, codecs, marks and settings. Those that were best at one kind of question then raced, and so did two sorted by the exact second, whose turns in the search had been disturbed, with questions that neither side was tuned with.
 
 | | |
 |---|---|
-| **Fastest** | gpstiles with the points in the order of time, too (`build --by-time`), is faster than each of ClickHouse's tables at every kind of question, on both datasets, half of the answers and 95 of 100. Against the best table for each kind: 1.2 to 6.0 times as fast (half of the answers), 1.2 to 5.0 (95 of 100) on New York's taxis, 1.2 to 4.6 times as fast (half of the answers), 1.1 to 4.4 (95 of 100) on the ships. With an empty page cache, too, except here: 95 of 100 of the questions about *a part of a city within an hour* in New York (there were 20) took ClickHouse's `time-tlz4` 8.93 ms and gpstiles 18.58 and 9.38 ms in its two runs |
+| **Fastest** | gpstiles with the points in the order of time, too (`build --by-time`), is faster than each of ClickHouse's tables at every kind of question, on both datasets, half of the answers and 95 of 100. Against the best table for each kind: 1.2 to 6.0 times as fast (half of the answers), 1.2 to 5.0 (95 of 100) on New York's taxis, 1.2 to 4.6 times as fast (half of the answers), 1.1 to 4.4 (95 of 100) on the ships. The smallest lead, 5 %, is less than the difference between our own two runs: count it as a draw. With an empty page cache (20 questions of each kind) gpstiles is faster, too, except here: of the questions about *a part of a city within an hour* in New York, 19 of 20 took ClickHouse's `time-tlz4` at most 8.93 ms and gpstiles 18.58 and 9.38 ms in its two runs |
 | **What that costs** | Disk. New York's file has 5.94 GB, ClickHouse's tables 3.00 to 4.19 with one order and 5.53 with both. The ships' file has 12.11 GB, against 4.61 to 9.40 with one order and 8.47 to 10.76 with both |
 | **The goal** | set before the race: a city within an hour in New York faster than ClickHouse, at the median and at the 95th percentile, and in no more disk space than ClickHouse needs. The time is reached, the space isn't: 7.5 % more. That is why `--by-time` is an option |
-| **Without the points by time** | It is slower than ClickHouse on New York's taxis (half of the answers take 1.4 to 8.5 times as long). On the ships it is faster for four of the six kinds of question at the median and for three at the 95th percentile. It needs 3.18 and 5.24 GB; ClickHouse's smallest table that raced has 3.00 and 4.61 |
+| **Without the points by time** | It is slower than ClickHouse on New York's taxis: half of the answers take 1.4 to 8.5 times as long, and at the 95th percentile it is 2.5 to 11.5 times. On the ships it is faster for four of the six kinds of question at the median and for three at the 95th percentile. It needs 3.18 and 5.24 GB; ClickHouse's smallest table that raced has 3.00 and 4.61 |
 | **Memory** | 132 to 179 MiB of its own for gpstiles, 804 to 940 for ClickHouse |
 | **The machine** | wasn't quiet: other programs used half of its processors and more during the whole race, for both sides. ClickHouse uses up to four processors for one question and gpstiles one, so it may have lost more by that. A hint of how much: on another day step 30's table for New York, sorted by time, answered *a city within an hour* in 2.21 / 2.73 ms, with other boxes and 8.41 GB; the best table here took 2.35 / 2.89 ms. gpstiles with the points by time was faster than step 30's numbers, too, at every kind of question, on both datasets |
 
@@ -91,7 +91,7 @@ A line is one table or file. *No question* is what a request costs without any d
 
 </details>
 
-<details><summary>How ClickHouse's table was found: 44 tables and settings</summary>
+<details><summary>How ClickHouse's table was found: 36 tables and settings with New York's taxis, 10 with the ships</summary>
 
 With step 30's boxes, asked twice; the second time counts. The machine did other things, too, more in some stages than in others: compare tables within a stage, and don't make much of small differences. A note says when a result was no good; those tables were tried again.
 
@@ -257,6 +257,8 @@ A table's name is `order[-codec][-spacing][-small][-profile]`:
 | The questions | Both sides were tuned with step 30's boxes: ClickHouse's table is chosen with them, and gpstiles' rule for when to go by time was fitted to them. `final` asks 600 others, drawn in the same way from another seed (`results/step47/queries_*.json`), that nothing was tuned with. The answers come from the raw points |
 | The tables that are published | All that ran, in the search and in `final`, not only the best one, and also those that failed. The results are in [`results/step47/`](results/step47) |
 | A new server for each table | One table's caches took another one's memory in stage 4 of the search. Since then each table gets a server of its own and an empty page cache |
+| A warm question | A new server, and nothing of the data in the page cache. 20 other questions come first, then each of the 600 is asked once. So part of the data still comes from the disk, above all where a table or a file is larger than the 4 GiB. In the search each question was asked twice, and the second time counts |
+| The windows | All begin and end on a time step: half an hour for New York, 5 minutes for the ships. gpstiles' files and ClickHouse's `bucket` tables keep only the step of each point; the `time-tlz4` tables keep the exact second |
 | A cold question | The server starts anew and is asked another question of the same kind, so that all it loads on first use is there: indexes, marks, and those of the projection. Then the page cache is emptied, and the question is timed. gpstiles reads its directory at the start |
 | The plan | `EXPLAIN` of all 600 questions is kept in the results: which key and which projection ClickHouse uses, and how many granules it reads. A run fails if the key isn't used, or if more than one part is left after `OPTIMIZE FINAL` |
 | What a request costs without data | 200 × `SELECT 1`, and 200 × a box without points for gpstiles. The table shows both |
@@ -265,6 +267,28 @@ A table's name is `order[-codec][-spacing][-small][-profile]`:
 | Loading | Not compared: ClickHouse gets its rows through a pipe, gpstiles reads a file |
 
 One difference is left: a ClickHouse question over 60 s ends the variant. Step 30's code, which runs gpstiles, notes such a question and goes on.
+
+## Many clients at once (step 52)
+
+*How many answers a second do 1, 8, 32, 64 or 200 clients get, and how long does the slowest wait?* The results are in [step 52's report](../docs/steps/step-52.md#how-many-clients). To measure it yourself:
+
+```sh
+# Counts for more and more clients, on this machine. Repeat --program for more; name=path gives one a name.
+python3 bench/step52.py own --program build/gpstiles --small data/build/tdrive-timed.gpt2 --out build/clients.json
+# The same questions to gpstiles and to ClickHouse, each in a container with the same limits.
+python3 bench/step52.py race --dataset tdrive --file data/build/tdrive-timed.gpt2 --variant bucket-tlz4-2048-small --cpus 4 --out build/race.json
+# The tables of the report
+python3 bench/step52.py table build/clients.json build/race.json
+```
+
+| | |
+|---|---|
+| The clients | `bench/clients.c`, one small program for all servers. Each client has a connection of its own and asks the next question as soon as it has its answer |
+| Every answer is compared | The 600 counts were made from the raw points (step 47's questions). All other answers must be the same as when nobody else asks |
+| What counts | Only right answers, whole ones, that came in the measured time. Refused, wrong and lost ones are told beside them, and so are clients that never got an answer |
+| Before the clock starts | Each question has been asked at least once |
+| The same limits | Both servers get `--cpus` processors and 4 GiB. ClickHouse runs three times: with one thread for a question, which suits many clients; with one for each processor, which suits few; and with one while it answers only as many questions at a time as there are processors, and the others wait (`CREATE WORKLOAD all SETTINGS max_concurrent_queries`). A container stands still for a while when its threads have used up its share of the processors, and then fewer at a time are better for the slowest answers |
+| The clients need a processor, too | One, as they are one program with one thread. The table says how much of it they used: from about 0.7 on, part of the time is theirs. They run on the same machine, outside of the containers' limits |
 
 ---
 

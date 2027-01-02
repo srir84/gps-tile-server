@@ -21,7 +21,7 @@ DESIGN [§5.7](../DESIGN.md) says how the two orders work together, [FORMAT.md �
 | A second order doubles the file | It is an option. Without it a file is byte for byte what it was, and programs before this step read it |
 | The first trial of the race showed a second weakness: without a copy by time, a question about a day from a disk took up to three times as long as in ClickHouse, because it read hundreds of small pieces one after the other | The program tells the system what it is going to read as soon as a read has to wait for the disk (DESIGN [§5.8](../DESIGN.md)). It helps every file, also those without the copy |
 | Later steps want to add more to the file (seconds, columns, tracks) | The header names up to four sections, each with its place, its size and its checksum. A reader skips one that it doesn't know; `verify` says that it can't check it, and `merge` and `manifest add` refuse to make a new file without it |
-| Step 30's ClickHouse table stored a number that no question needs, and no codecs | `bench/step47.py` tries 44 tables and settings and races the best |
+| Step 30's ClickHouse table stored a number that no question needs, and no codecs | `bench/step47.py` tries 38 tables and settings on New York's taxis and 14 on the ships, and races the best |
 
 ## Files changed
 
@@ -75,7 +75,7 @@ fuzzing        24.4 CPU-hours on these sources: 1,547,994,576 inputs, no finding
 
 ## The race
 
-600 new boxes for each of two datasets, which neither side was tuned with, through HTTP. Both servers ran in Docker with 4 GiB of memory, without swap, on 4 processors. ClickHouse's tables are the best of 44 that were tried on the same data with step 30's boxes. The numbers: half of the answers / 95 of 100, in ms.
+600 new boxes for each of two datasets, which neither side was tuned with, through HTTP. Both servers ran in Docker with 4 GiB of memory, without swap, on 4 processors. ClickHouse's tables are the best of those that were tried on the same data with step 30's boxes, 38 on New York's taxis and 14 on the ships. The numbers: half of the answers / 95 of 100, in ms.
 
 | | New York's taxis: on disk | a city, one hour | Ships: on disk | a city, one hour |
 |---|---:|---:|---:|---:|

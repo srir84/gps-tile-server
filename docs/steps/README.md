@@ -58,6 +58,7 @@ gpstiles is being built in small, reviewed steps across ten stages (v1 in stages
 | | [49](step-49.md) | Exact to the second: a file can keep each point's second, so a window from 12:10:17 to 13:44:03 is no longer one of whole half hours |
 | | [50](step-50.md) | What the points say: up to eight numbers and names for each point, like a speed or a type of ship. Exact sums and averages, and conditions like "only tankers under way", on the map and everywhere else |
 | | [51](step-51.md) | Whose points: exactly how many different ships were in a place, which ones, and the track of each one, on the map, in CSV, SQL, Python and C |
+| | [52](step-52.md) | Many clients at once: 1,024 connections, none of 700 clients refused, and whoever asks for little doesn't wait behind those who ask for much |
 
 ## Where the evidence is
 

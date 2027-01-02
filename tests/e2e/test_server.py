@@ -44,9 +44,11 @@ class Server:
     """`gpstiles serve --port 0` on some .gpt files, stopped on exit. Its log goes to a file, so a full
     pipe can never block it."""
 
-    def __init__(self, *files, extra=()):
+    def __init__(self, *datasets, extra=(), files=""):
+        """`files`: the process may have so many open"""
         self.log = tempfile.TemporaryFile()
-        self.process = subprocess.Popen([os.environ["GPSTILES_BIN"], "serve", *extra, "--port", "0", *map(str, files)],
+        limit = ("/bin/sh", "-c", 'ulimit -n "$0" && exec "$@"', str(files)) if files else ()
+        self.process = subprocess.Popen([*limit, os.environ["GPSTILES_BIN"], "serve", *extra, "--port", "0", *map(str, datasets)],
                                         stdout=subprocess.PIPE, stderr=self.log, text=True)
         try:  # the first line names the port; a server that never says it must not hang the tests
             ready, _, _ = select.select([self.process.stdout], [], [], 10)
@@ -277,8 +279,8 @@ def test_a_slow_client_cannot_hold_a_connection_slot():
     """catches: a timeout that restarts with every byte, so 128 clients sending a byte now and then hold every slot and the map stops answering"""
     with tempfile.TemporaryDirectory() as tmp:
         path, _ = datasets_folder(pathlib.Path(tmp))["big"]
-        with Server(path, extra=("--timeout", "1")) as server:
-            # 136 clients dripping one byte every 0.3 s: more than the 128 slots, each well inside a per-byte timeout.
+        with Server(path, extra=("--timeout", "1"), files=192) as server:
+            # 136 clients dripping one byte every 0.3 s: more than the 128 slots that it has with so few files, each well inside a per-byte timeout.
             t_connect = time.monotonic()
             drips = []
             for _ in range(136):
@@ -357,7 +359,7 @@ def test_many_requests_in_a_row_are_all_answered():
     with tempfile.TemporaryDirectory() as tmp:
         sets = datasets_folder(pathlib.Path(tmp))
         path, codes = sets["big"]
-        with Server(path) as server:
+        with Server(path, files=192) as server:  # which are enough for 128 connections
             for i in range(150):
                 status, headers, _ = server.get(f"/tiles/big/0/0/0.png" if i % 2 else "/api/datasets/big")
                 assert status == 200, (i, status)

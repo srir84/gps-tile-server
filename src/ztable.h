@@ -82,7 +82,7 @@ static inline uint32_t ztable_row_bytes(uint32_t columns)
     return 24u + 8u * columns;
 }
 
-/* Reads the bytes from `at` on. 0; or -1, with errno 0 if the file ends before that. */
+/* Reads the bytes from `at` on. 0; or -1, with errno 0 if the file ends before that, and ECANCELED if this thread's answer has been told to end (threadctx_ask_later()). */
 int ztable_read(int fd, void *buf, size_t size, uint64_t at);
 
 enum ztable_status { ZTABLE_OK, ZTABLE_NOT_ONE, ZTABLE_IO_ERROR, ZTABLE_NO_MEMORY };

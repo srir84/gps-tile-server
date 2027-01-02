@@ -35,6 +35,7 @@
     X(HOST, "--host", HOST, 0, 0, 0, "want an IPv4 address such as 127.0.0.1")                                                               \
     X(PORT, "--port", NUMBER, 0, 65535, 8080, "want a port number from 0 to 65535 (0: any free port)")                                       \
     X(TIMEOUT, "--timeout", NUMBER, 1, 3600, SERVER_TIMEOUT_SECONDS, "want the seconds a client has to send its request, 1 to 3600")         \
+    X(WORKERS, "--workers", NUMBER, 2, SERVER_MOST_WORKERS, 0, "want a whole number of threads from 2 to 64")                               \
     X(VALUE, "--value", MANY, 0, 0, 0, "")                                                                                                   \
     X(CATEGORY, "--category", MANY, 0, 0, 0, "")                                                                                             \
     X(ALLOW_HOST, "--allow-host", MANY, 0, 0, 0, "")                                                                                         \

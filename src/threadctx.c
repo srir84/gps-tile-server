@@ -1,4 +1,5 @@
 /* threadctx.c: makes and frees each thread's context (threadctx.h). */
+#define _POSIX_C_SOURCE 200809L
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
@@ -6,6 +7,10 @@
 
 #include "sys.h"
 #include "threadctx.h"
+
+#ifndef LOOKS_AT_ONCE
+#define LOOKS_AT_ONCE 16u /* of an answer's looks into the cache, one in so many costs a look at the clock, too */
+#endif
 
 enum { KEY_NONE, KEY_BEING_MADE, KEY_READY };
 
@@ -84,6 +89,38 @@ void threadctx_end(void)
         threadctx_destroy(t);
     }
 }
+
+#if !defined(GPSTILES_LIB) && !defined(GPSTILES_WASM)
+static int64_t now_ns(void)
+{
+    struct timespec t;
+    (void)sys_clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+void threadctx_ask_later(int64_t ns, int (*may_go_on)(void *ctx), void *ctx)
+{
+    struct threadctx *const t = threadctx_get();
+    if (t == NULL)
+        return;
+    t->may_go_on = may_go_on;
+    t->ctx = ctx;
+    t->ask_at = now_ns() + ns;
+    t->ended = 0;
+}
+
+int threadctx_ended(int read)
+{
+    struct threadctx *const t = threadctx_peek();
+    if (t == NULL || t->may_go_on == NULL || (!t->ended && ((!read && ++t->looks % LOOKS_AT_ONCE != 0u) || now_ns() < t->ask_at)))
+        return 0;
+    if (!t->ended && t->may_go_on(t->ctx))
+        t->may_go_on = NULL;
+    else
+        t->ended = 1;
+    return t->ended;
+}
+#endif
 
 struct threadctx *threadctx_new(void)
 {

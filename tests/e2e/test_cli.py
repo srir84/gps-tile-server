@@ -73,7 +73,7 @@ def test_help_and_usage_errors_say_what_the_help_file_says():
     text = (pathlib.Path(__file__).resolve().parents[2] / "src/help.txt").read_text(encoding="utf-8")
     texts = dict(part.split("\n", 1) for part in ("\n" + text).split("\n@ ")[1:])
     texts = {name: body.rstrip("\n") + "\n" for name, body in texts.items()}
-    commands = [name for name in texts if name not in ("help", "version")]
+    commands = [name for name in texts if name not in ("help", "version", "metrics")]
     assert len(commands) == 14 and all(f"\n  {name} " in texts["help"] for name in commands), commands
     assert run("help").stdout == run("--help").stdout == run("help", "help").stdout == run("help", "nonsense").stdout == texts["help"]
     for name in commands + ["version"]:
@@ -83,6 +83,7 @@ def test_help_and_usage_errors_say_what_the_help_file_says():
         wrong = run(name, "--nonsense")
         assert wrong.returncode == 2 and wrong.stdout == "" and wrong.stderr.count("\n") == 1, (name, wrong)
         assert usage in wrong.stderr or name == "manifest" and "want add, drop, or gc" in wrong.stderr, (name, wrong.stderr)
+    assert run("help", "metrics").stdout == texts["metrics"] and "'gpstiles help metrics'" in texts["help"]
     assert run("manifest").stderr == f"gpstiles manifest: missing subcommand ({texts['manifest'].splitlines()[0]})\n"
 
 
@@ -94,7 +95,7 @@ def test_a_usage_line_names_every_option():
     texts = dict(part.split("\n", 1) for part in ("\n" + (root / "src/help.txt").read_text(encoding="utf-8")).split("\n@ ")[1:])
     names = re.findall(r'^    X\(\w+, "(-[^"]+)"', (root / "src/cli.h").read_text(encoding="utf-8"), re.M)
     assert len(names) == len(set(names)) > 50, names
-    usage = {name: text.split("\n")[0] for name, text in texts.items() if name != "help"}
+    usage = {name: text.split("\n")[0] for name, text in texts.items() if name not in ("help", "metrics")}
     _, add, drop, gc = re.split(r"\b(?:add|drop|gc) (?=MANIFEST)", usage.pop("manifest"))
     usage |= {"manifest add": add, "manifest drop": drop, "manifest gc": gc, "version": usage["version"].removesuffix(" | --version")}
     assert len(usage) == 17, sorted(usage)

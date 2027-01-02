@@ -6,6 +6,7 @@
 #endif
 #include "ahead.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <time.h>
 
@@ -27,6 +28,10 @@ void ahead_watch_for_test(int (*seen)(int said, uint64_t off, uint64_t size))
 ssize_t ahead_pread(int fd, void *buf, size_t size, off_t off)
 {
     struct timespec a, b;
+    if (threadctx_ended(1)) {
+        errno = ECANCELED;
+        return -1;
+    }
     clock_gettime(CLOCK_MONOTONIC, &a);
     const ssize_t got = sys_pread(fd, buf, size, off);
     if (got < 0) /* errno says why, and stays as it is */
@@ -67,6 +72,9 @@ void ahead_end(struct ahead *a)
 
 void ahead_add(struct ahead *a, uint64_t off, uint64_t size)
 {
+    const struct threadctx *const t = threadctx_peek();
+    if (t != NULL && t->ended) /* then the cache says of everything that it isn't there, and nobody is going to read it now */
+        return;
     if (a->off == a->end || off < a->off || off > a->end + GAP) {
         ahead_end(a);
         a->off = off;

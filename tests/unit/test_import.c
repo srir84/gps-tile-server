@@ -43,15 +43,18 @@ static void plain_decimals_parse_and_nothing_else_does(void)
         CHECK(refused(bad[i]));
     double value;
     CHECK(import_parse_number("116\0junk", 8, &value) != 0); /* a NUL can't hide the rest of the field */
+    for (int c = 0; c < 256; c++) { /* strtod() would skip a space or a tab */
+        const char text[] = {(char)c, '1', '\0'};
+        CHECK((import_parse_number(text, 2u, &value) == 0) == (c != '\0' && strchr("0123456789+-.", c) != NULL));
+    }
 }
 
 static void delimiters_cannot_be_part_of_a_number(void)
 {
     CHECK(import_delim_ok(',') && import_delim_ok('\t') && import_delim_ok(';') && import_delim_ok(' '));
-    const char *bad = "0123456789+-.eE\n\r";
-    for (const char *c = bad; *c != '\0'; c++)
-        CHECK(!import_delim_ok(*c));
-    CHECK(!import_delim_ok('\0'));
+    static const char bad[] = "0123456789+-.eE\n\r"; /* and the '\0' behind them */
+    for (int c = 0; c < 256; c++)
+        CHECK(import_delim_ok((char)c) == (memchr(bad, c, sizeof bad) == NULL));
 }
 
 static void a_row_becomes_its_known_tile(void)

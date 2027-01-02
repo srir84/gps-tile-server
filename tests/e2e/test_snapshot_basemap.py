@@ -64,10 +64,12 @@ def in_box(pts):
 
 
 class Server:
-    def __init__(self, *files, extra=(), fault=""):
+    def __init__(self, *datasets, extra=(), fault="", files="", env=(), command="serve"):
+        """`files`: the process may have so many open; "-S N": but it may ask for more"""
         self.log = tempfile.TemporaryFile()
-        self.proc = subprocess.Popen([FI_BIN if fault else BIN, "serve", "--port", "0", *map(str, extra), *map(str, files)],
-                                     stdout=subprocess.PIPE, stderr=self.log, text=True, env={**os.environ, "GPSTILES_FAULT": fault})
+        limit = ("/bin/sh", "-c", 'ulimit ${0% *} -n ${0#* } && exec "$@"', f" {files}" if isinstance(files, int) else files) if files else ()
+        self.proc = subprocess.Popen([*limit, FI_BIN if fault else BIN, command, "--port", "0", *map(str, extra), *map(str, datasets)],
+                                     stdout=subprocess.PIPE, stderr=self.log, text=True, env={**os.environ, "GPSTILES_FAULT": fault, **dict(env)})
         line = self.proc.stdout.readline()
         m = re.search(r"http://127\.0\.0\.1:(\d+)/", line)
         if not m:

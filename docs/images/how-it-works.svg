@@ -62,7 +62,7 @@
   <text x="48" y="294" font-size="18" font-weight="700" fill="#1d2840">gpstiles serve</text>
   <text x="196" y="294" font-size="13.5" fill="#4b5263">one C11 + zlib binary under 512 KiB · up to 32 datasets · 127.0.0.1 by default</text>
   <text x="48" y="324" font-size="14" fill="#1d2840">• HTTP/1.1 keep-alive poll() reactor with inline ETag / 304, /healthz, and Prometheus /metrics</text>
-  <text x="48" y="348" font-size="14" fill="#1d2840">• 8 tile/API workers (/count capped at 4) + 4 isolated CSV export workers with a slow-client byte-rate floor</text>
+  <text x="48" y="348" font-size="14" fill="#1d2840">• As many tile/API workers as suit the processors, at most 3/4 of them counting + 4 isolated CSV export workers with a slow-client byte-rate floor</text>
   <text x="48" y="372" font-size="14" fill="#1d2840">• Time filtering (?t0=&amp;t1=) &amp; /histogram via embedded 16-level Wavelet Matrix; --cors, --allow-host, --public-cache</text>
   <text x="48" y="394" font-size="13" fill="#0f766e">• Per-request fstat() mutation guard + CRC-32 fail-closed latch (never serves corrupted or altered bytes)</text>
 

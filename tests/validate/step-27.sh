@@ -521,7 +521,7 @@ def nearest_rank(vals, q):
 def start_server(*files, timeout=5, extra=()):
     err_f = open(TMP / f"srv_{time.monotonic_ns()}.err", "wb")
     p = subprocess.Popen(
-        [BIN, "serve", "--port", "0", "--timeout", str(timeout), *extra, *(str(f) for f in files)],
+        [BIN, "serve", "--port", "0", "--timeout", str(timeout), "--workers", "8", *extra, *(str(f) for f in files)],
         stdout=subprocess.PIPE, stderr=err_f, text=True,
     )
     line = p.stdout.readline().strip()
@@ -721,7 +721,7 @@ try:
                     s, _ = s27_e2e._open_export_socket(port, exp_path, rcvbuf=4096)
                     exp_socks.append(s)
                     exp_futs.append(ex.submit(slow_export_reader, s))
-                # 8 native C keep-alive threads continuously saturating the 4-of-8 /count cap!
+                # 8 native C keep-alive threads continuously saturating the 6-of-8 /count cap!
                 cnt_proc = subprocess.Popen(
                     [BENCH_HTTP, "flood", str(port), cnt_path, "8"], stdout=subprocess.PIPE, text=True
                 )
@@ -749,9 +749,9 @@ try:
                             eb = s27_e2e.mget(ms, "gpstiles_workers_busy", pool="export")
                             max_cnt_busy = max(max_cnt_busy, cb)
                             max_exp_busy = max(max_exp_busy, eb)
-                            if cb == 4.0 and eb == 4.0:
+                            if cb == 6.0 and eb == 4.0:
                                 both_sat += 1
-                            assert cb <= 4.0, f"/count busy={cb} exceeded 4-worker cap"
+                            assert cb <= 6.0, f"/count busy={cb} exceeded 6-worker cap"
                 finally:
                     c_load.close()
             finally:
@@ -773,7 +773,7 @@ try:
         loaded_p95 = nearest_rank(loaded_tile_lats, 95)
         ratio = loaded_p95 / idle_p95 if idle_p95 > 0 else 999.0
         ncpu = os.cpu_count() or 1
-        assert max_cnt_busy == 4.0 and max_exp_busy == 4.0 and both_sat >= 1, (
+        assert max_cnt_busy == 6.0 and max_exp_busy == 4.0 and both_sat >= 1, (
             f"simultaneous saturation not observed: max_cnt={max_cnt_busy}, max_exp={max_exp_busy}, both_sat={both_sat}"
         )
         assert cnt_done >= 100, f"too few /count completions during isolation test ({cnt_done})"
@@ -804,7 +804,7 @@ try:
         metrics_p99 = nearest_rank(pinned_metrics_lats, 99)
         assert metrics_p99 <= 5.0, f"/metrics p99={metrics_p99:.2f} ms > 5.0 ms with all 8 API workers pinned"
 
-        print(f"  ok  isolation ({ncpu} cores, 8 C /count={cnt_done:,} reqs + 4 exports, {both_sat}/30 scrapes 4+4 simultaneous): "
+        print(f"  ok  isolation ({ncpu} cores, 8 C /count={cnt_done:,} reqs + 4 exports, {both_sat}/30 scrapes 6+4 simultaneous): "
               f"tile p95 {idle_p95:.2f}->{loaded_p95:.2f} ms ({ratio:.2f}x <= 2.0x) · "
               f"304 p99={inline304_p99:.3f} ms (<= 0.5) · /metrics ({len(pinned_metrics_lats)} pinned 8/8 scrapes) p99={metrics_p99:.2f} ms (<= 5.0)")
 

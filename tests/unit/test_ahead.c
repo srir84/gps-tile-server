@@ -12,6 +12,7 @@
 #include "geo.h"
 #include "gpt2.h"
 #include "suites.h"
+#include "threadctx.h"
 #include "tilefile.h"
 #include "unit_files.h"
 #include "wm.h"
@@ -312,6 +313,37 @@ static void nothing_is_said_without_a_reason(void)
     end_place(&m);
 }
 
+static uint64_t heard;
+
+static int hear(int said, uint64_t off, uint64_t size)
+{
+    heard += said ? size : 0u;
+    return off == 0u;
+}
+
+static int no(void *ctx)
+{
+    return ctx != NULL;
+}
+
+static void after_its_end_an_answer_says_nothing_more(void)
+{
+    struct ahead a = {.fd = -1};
+    heard = 0u;
+    ahead_watch_for_test(hear);
+    ahead_add(&a, 4096u, 4096u);
+    threadctx_ask_later(0, no, NULL);
+    CHECK(threadctx_ended(1));
+    ahead_add(&a, 1u << 20, 4096u);
+    ahead_end(&a);
+    CHECK_EQ_U64(4096u, heard); /* what was known to be missing before */
+    threadctx_ask_later(0, NULL, NULL);
+    ahead_add(&a, 1u << 21, 4096u);
+    ahead_end(&a);
+    CHECK_EQ_U64(8192u, heard);
+    ahead_watch_for_test(NULL);
+}
+
 const struct check_case ahead_cases[] = {
     {"all_reads_but_the_first_are_said_before",
      "a question that waits for the disk hundreds of times, one read after the other, because the system doesn't hear of some of them before: blocks at the box's edge, a level of the time index, hours that are read by time; or one that has the disk read what it doesn't need, or what lies outside the file (step 47)",
@@ -322,5 +354,8 @@ const struct check_case ahead_cases[] = {
     {"nothing_is_said_without_a_reason",
      "warm questions made slower by a system call for each block, or blocks read from the disk again although they are in the cache (step 47)",
      nothing_is_said_without_a_reason},
+    {"after_its_end_an_answer_says_nothing_more",
+     "an answer that ends because it takes too long, and then has all the blocks read that the cache has, as it says of each that it isn't there (step 52)",
+     after_its_end_an_answer_says_nothing_more},
 };
 const size_t ahead_cases_count = sizeof ahead_cases / sizeof ahead_cases[0];

@@ -185,7 +185,7 @@ corrupt_f.write_bytes(cb)
 # 3. Live server: keep-alive reuse + pipelining + ETag/304 + corrupt-500 + export isolation + slow-reader non-pinning.
 log_path = work / "srv.log"
 log_f = open(log_path, "wb")
-proc = subprocess.Popen([str(bin_p), "serve", "--port", "0", "--timeout", "2",
+proc = subprocess.Popen([str(bin_p), "serve", "--port", "0", "--timeout", "2", "--workers", "8",
                          str(src_gpt2), str(fb_gpt), str(corrupt_f)],
                         stdout=subprocess.PIPE, stderr=log_f, text=True)
 try:

@@ -17,7 +17,7 @@ struct ahead {
 };
 
 #ifndef GPSTILES_WASM
-/* pread(), which also notes whether the disk had to be waited for. */
+/* pread(), which also notes whether the disk had to be waited for. Once this thread's answer has been told to end (threadctx_ask_later()) it reads nothing: -1 and ECANCELED, and nothing is said ahead. */
 ssize_t ahead_pread(int fd, void *buf, size_t size, off_t off);
 
 /* 1 if a read of this thread had to wait for the disk since this was last asked. */

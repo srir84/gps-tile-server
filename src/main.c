@@ -10,7 +10,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -111,7 +110,7 @@ struct tty_progress {
     struct timespec last;
 };
 
-static double mono_elapsed_sec(const struct timespec *a, const struct timespec *b)
+static APART double mono_elapsed_sec(const struct timespec *a, const struct timespec *b)
 {
     return (double)(b->tv_sec - a->tv_sec) + (double)(b->tv_nsec - a->tv_nsec) * 1e-9;
 }
@@ -180,7 +179,7 @@ static int any_name(const struct import_names *names)
 }
 
 /* Imports every file into `out`. Returns 0, 1 on file I/O error, or 2 on header column mismatch. */
-static int import_files(char **files, int count, const char *out_path, FILE *out,
+static APART int import_files(char **files, int count, const char *out_path, FILE *out,
                         const struct import_options *options, const struct import_names *names, struct import_values *values,
                         struct import_counts *counts, struct import_diag *diag, const char **first_malformed_file)
 {
@@ -913,7 +912,7 @@ static int join_value_inputs(struct value_inputs *v, char **files, int count)
 /* Checks what can be checked before any work, so a long sort never ends in an error that was there
  * from the start. Sets *input_bytes to payload bytes (excluding 36-byte timed headers), or
  * UINT64_MAX if one input is a pipe. */
-static int check_build_files(char **files, int count, const char *out_path, enum build_format format,
+static APART int check_build_files(char **files, int count, const char *out_path, enum build_format format,
                              int needs_times, int tracks, uint64_t mem, uint64_t *input_bytes, struct value_inputs *values)
 {
     struct stat st;
@@ -1343,7 +1342,7 @@ static const char *verify_word(enum verify_status st)
 }
 
 /* gpstiles verify FILE.gpt2.SET.gpzt: counts the points in the zones once more, and compares. */
-static int verify_table(const char *path)
+static APART int verify_table(const char *path)
 {
     char *data = sys_strdup(path), err[256] = "a table of zones has a name like FILE.gpt2.SET.gpzt, and lies beside FILE.gpt2";
     if (data == NULL)
@@ -2003,7 +2002,7 @@ static int dataset_id(const char *path, char id[SERVER_MAX_ID + 1u])
 }
 
 /* The address to listen at. */
-static const char *host_of(const struct options *o)
+static APART const char *host_of(const struct options *o)
 {
     return HAS(o, HOST) ? o->text[OPT_HOST] : "127.0.0.1";
 }
@@ -2033,7 +2032,6 @@ static int cmd_serve(struct options *o)
     if (count > SERVER_MAX_DATASETS)
         return bad_argument("argument", files[SERVER_MAX_DATASETS], "at most 32 dataset files");
     static struct dataset datasets[SERVER_MAX_DATASETS];
-    size_t manifest_count = 0u, single_count = 0u;
     for (int d = 0; d < count; d++) {
         const char *const path = files[d];
         if (dataset_id(path, datasets[d].id) != 0)
@@ -2042,30 +2040,8 @@ static int cmd_serve(struct options *o)
             if (strcmp(datasets[e].id, datasets[d].id) == 0)
                 return bad_argument("file name", path, "two files have the same dataset id");
         }
-        if (is_gpsm_path(path)) {
+        if (is_gpsm_path(path))
             datasets[d].manifest_path = path;
-            manifest_count++;
-        } else {
-            single_count++;
-        }
-    }
-    if (manifest_count > 0u) {
-        uint64_t need_fds = 64u + (uint64_t)SERVER_MAX_CONNECTIONS + (uint64_t)single_count +
-                            (uint64_t)manifest_count +
-                            2u * (1u + (uint64_t)MANIFEST_MAX_FILES) * (uint64_t)manifest_count;
-        struct rlimit rl;
-        if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
-            rlim_t target = (rl.rlim_max != RLIM_INFINITY) ? rl.rlim_max : (rlim_t)need_fds;
-            if (target > rl.rlim_cur && (uint64_t)rl.rlim_cur < need_fds * 2u) {
-                if (target > (rlim_t)(need_fds * 2u))
-                    target = (rlim_t)(need_fds * 2u);
-                rl.rlim_cur = target;
-                (void)setrlimit(RLIMIT_NOFILE, &rl);
-            }
-            if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && (uint64_t)rl.rlim_cur < need_fds) {
-                return say(1, "RLIMIT_NOFILE (%" PRIu64 ") is too low for %zu manifest dataset(s) (need at least %" PRIu64 " open files; raise ulimit -n)", (uint64_t)rl.rlim_cur, manifest_count, need_fds);
-            }
-        }
     }
     struct blkcache *cache = NULL;
     if (cache_mib > 0u) {
@@ -2091,6 +2067,7 @@ static int cmd_serve(struct options *o)
     struct server_opts sopts = {
         .cache = cache,
         .access_log = HAS(o, ACCESS_LOG),
+        .workers = (unsigned)o->number[OPT_WORKERS],
         .cors_origin = cors,
         .allow_hosts = o->many > 0u ? allow_hosts : NULL,
         .allow_host_count = o->many,
@@ -2109,7 +2086,7 @@ static int cmd_serve(struct options *o)
 }
 
 /* Returns 1 iff binding `host:port` currently fails with EADDRINUSE. */
-static int port_is_busy(const char *host, unsigned port)
+static APART int port_is_busy(const char *host, unsigned port)
 {
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof addr);
@@ -2407,7 +2384,7 @@ static const struct {
     {"zones", 2, 2, WINDOW | OPT(MEM) | OPT(EVERY) | OPT(ZONE) | OPT(CSV), 0, cmd_zones},
     {"render", 4, 4, WINDOW | CACHED | OPT(OUT), OPT(OUT), cmd_render},
     {"bench", 1, 1, WINDOW | OPT(CACHE_MIB), 0, cmd_bench},
-    {"serve", 1, FILES_BEHIND, OPT(HOST) | OPT(PORT) | OPT(TIMEOUT) | OPT(CACHE_MIB) | OPT(ACCESS_LOG) | OPT(CORS) | OPT(ALLOW_HOST) | OPT(FRAME_ORIGIN) | OPT(PUBLIC_CACHE) | OPT(BASEMAP) | OPT(CREDIT),
+    {"serve", 1, FILES_BEHIND, OPT(HOST) | OPT(PORT) | OPT(TIMEOUT) | OPT(WORKERS) | OPT(CACHE_MIB) | OPT(ACCESS_LOG) | OPT(CORS) | OPT(ALLOW_HOST) | OPT(FRAME_ORIGIN) | OPT(PUBLIC_CACHE) | OPT(BASEMAP) | OPT(CREDIT),
      0, cmd_serve},
 };
 

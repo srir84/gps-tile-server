@@ -15,6 +15,7 @@
 #include "import.h"
 #include "remote.h"
 #include "sys.h"
+#include "threadctx.h"
 #include "wm.h"
 
 static uint32_t load32(const unsigned char *p)
@@ -104,6 +105,10 @@ int ztable_read(int fd, void *buf, size_t size, uint64_t at)
 {
     unsigned char *p = buf;
     while (size > 0u) {
+        if (threadctx_ended(1)) {
+            errno = ECANCELED;
+            return -1;
+        }
         const ssize_t got = sys_pread(fd, p, size, (off_t)at);
         if (got < 0 && errno == EINTR)
             continue;
@@ -327,7 +332,7 @@ static enum zonal_status read_row(struct reader *p, uint32_t block)
 }
 
 /* A block's numbers lie column after column. Each is a LEB128 number: twice a count of points above 0, or twice how many 0 follow, and 1. */
-static enum zonal_status read_block(struct reader *p)
+static APART enum zonal_status read_block(struct reader *p)
 {
     const struct ztable *t = p->t;
     const size_t columns = ztable_columns(t), cells = columns * ZTABLE_STEPS;
@@ -381,7 +386,7 @@ static enum zonal_status read_block(struct reader *p)
 }
 
 /* Adds the points of each column in the steps before `step` to sum[0], sum[stride], ... The table's own step 0 is `from`. */
-static enum zonal_status add_before(struct reader *p, int64_t step, int64_t from, const uint32_t *columns, size_t n, uint64_t *sum, size_t stride)
+static APART enum zonal_status add_before(struct reader *p, int64_t step, int64_t from, const uint32_t *columns, size_t n, uint64_t *sum, size_t stride)
 {
     const struct ztable *t = p->t;
     enum zonal_status status = ZONAL_OK;

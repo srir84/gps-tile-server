@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #if (defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200809L) || defined(_DARWIN_C_SOURCE) || defined(_DEFAULT_SOURCE)
 #define SYS_HAS_POSIX 1
@@ -21,6 +22,8 @@
 #endif
 
 /* NOINLINE keeps a function on its own: called from several places it is there once, or it is compiled in another way than its caller.
+ * APART is for what is called seldom: on x86-64 what it needs on the stack would make each access of its caller longer, so the programs for Linux
+ * are smaller if it isn't compiled into it.
  * SELDOM is for what runs once for a file or a command, and in the modules that the Makefile builds with -Os also for what runs once for a
  * question: as small as it gets instead of fast. SMALL is for what runs once for a question, a level or a block in the modules built with -O2,
  * because its time goes into the loops over points and pixels that it calls; those are HOT, or GCC would make them small as well, also when they
@@ -33,6 +36,11 @@
 #endif
 #if defined(__clang__)
 #define NOINLINE __attribute__((noinline))
+#ifdef GPSTILES_SMALLEST
+#define APART __attribute__((noinline))
+#else
+#define APART
+#endif
 #define SELDOM __attribute__((minsize))
 #if (defined(__OPTIMIZE_SIZE__) && !defined(GPSTILES_SMALLEST)) || defined(GPSTILES_LIB) /* the library has no limit of size */
 #define SMALL
@@ -42,11 +50,13 @@
 #define HOT
 #elif defined(__GNUC__)
 #define NOINLINE __attribute__((noinline))
+#define APART __attribute__((noinline))
 #define SELDOM __attribute__((cold))
 #define SMALL __attribute__((cold))
 #define HOT __attribute__((hot, noinline))
 #else
 #define NOINLINE
+#define APART
 #define SELDOM
 #define SMALL
 #define HOT
@@ -69,6 +79,10 @@ char *sys_strdup(const char *s);
 int sys_posix_memalign(void **memptr, size_t alignment, size_t size);
 ssize_t sys_pread(int fd, void *buf, size_t count, off_t offset);
 int sys_fstat(int fd, struct stat *st);
+int sys_accept(int listener);
+int sys_clock_gettime(clockid_t id, struct timespec *t);
+extern int64_t sys_long_ns; /* SERVER_LONG_NS (server.h) */
+extern const char *sys_cpu_max; /* CPU_MAX (radix.c) */
 static inline int sys_close(int fd)
 {
     return close(fd);
@@ -158,7 +172,14 @@ static inline int sys_close(int fd)
 {
     return close(fd);
 }
+
+#define sys_accept(listener) accept(listener, NULL, NULL) /* (so that only who needs it includes sys/socket.h) */
 #endif
+
+static inline int sys_clock_gettime(clockid_t id, struct timespec *t)
+{
+    return clock_gettime(id, t);
+}
 
 static inline int sys_fsync(int fd)
 {

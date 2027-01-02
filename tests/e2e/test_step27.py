@@ -1,5 +1,5 @@
 """End-to-end tests for Step 27: reactor-inline 304 (zero PNG encodes, zero disk reads, anti-spoof,
-post-warm corruption, ctime-only chmod safety, restart persistence), /count 4-of-8 worker cap +
+post-warm corruption, ctime-only chmod safety, restart persistence), /count 6-of-8 worker cap +
 slow-export 4096 B/s rate floor, Prometheus /metrics 0.0.4 linter, and --access-log."""
 import concurrent.futures
 import http.client
@@ -579,7 +579,7 @@ def test_step27_count_worker_cap_export_rate_floor_and_metrics_pinned():
         # 200,000 points -> ~5.5 MiB CSV export (overflows both macOS and Linux 4 MiB tcp_wmem buffers).
         iso = make_timed_gpt2(tmp, "iso", count=200000)
 
-        with Server(iso, timeout=2) as srv:
+        with Server(iso, timeout=2, extra_args=("--workers", 8)) as srv:  # 6 of 8 may count
             exp_path = "/api/datasets/iso/export.csv?bbox=-180,-85,180,85&limit=500000"
 
             # Part A: Slow-trickler export (~1024 B/s << 4096 B/s floor) under --timeout 2 (6s idle deadline):
@@ -678,8 +678,8 @@ def test_step27_count_worker_cap_export_rate_floor_and_metrics_pinned():
                             assert st_t == 200 and body_t.startswith(b"\x89PNG\r\n\x1a\n"), st_t
                             ms = scrape_metrics(srv)
                             max_count_busy = max(max_count_busy, mget(ms, "gpstiles_workers_busy", pool="count"))
-                            assert mget(ms, "gpstiles_workers_busy", pool="count") <= 4.0, (
-                                f"/count exceeded 4-worker cap: {mget(ms, 'gpstiles_workers_busy', pool='count')}"
+                            assert mget(ms, "gpstiles_workers_busy", pool="count") <= 6.0, (
+                                f"/count exceeded 6-worker cap: {mget(ms, 'gpstiles_workers_busy', pool='count')}"
                             )
                     finally:
                         stop_counts = True

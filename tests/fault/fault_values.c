@@ -1,7 +1,8 @@
 /* fault_values.c: points with values (step 50), also name by name (step 51), while memory, a read, a write or a temporary file is refused, one after the other: their
  * import, a build and a merge of two files, questions, checks and manifests. Each run gives what is right, or an error that fits; and nothing is lost, open or left behind.
+ * And the server's questions of each kind, which end because they take too long and are asked once more (step 52).
  * catches: numbers added up from a block that was never read; a list of names that is used, freed twice or forgotten after its join failed; a full disk that
- * nobody hears of; a question that goes wrong because the one before it failed. */
+ * nobody hears of; a question that goes wrong because the one before it failed, or was broken off. */
 #undef free /* what this test takes for itself doesn't count as the program's */
 #if defined(__APPLE__)
 #define _DARWIN_C_SOURCE
@@ -21,6 +22,8 @@
 #include <unistd.h>
 
 #include "../../include/gpstiles.h"
+#include "../zone_bytes.h"
+#include "answer.h"
 #include "arrow_abi.h"
 #include "build.h"
 #include "cache.h"
@@ -35,9 +38,11 @@
 #include "radix.h"
 #include "sweeps.h"
 #include "sys.h"
+#include "threadctx.h"
 #include "tilefile.h"
 #include "values.h"
 #include "verify.h"
+#include "zones.h"
 #include "ztable.h"
 
 enum { PARTS = 2, ROWS = 6000, NAMES = 420, STEP = 60, ANCHOR = 1699999980, START = 1700000040 };
@@ -94,7 +99,7 @@ static void sweep(const char *what, int (*run)(void *with), void *with, unsigned
     } mode[] = {{FI_ALLOC, FI_ACT_ENOMEM, 0, 0}, {FI_PREAD, FI_ACT_EIO, 0, 0},   {FI_WRITE, FI_ACT_ENOSPC, 0, 0}, {FI_TMPFILE, FI_ACT_ENOSPC, 0, 0}, {FI_ALLOC, FI_ACT_ENOMEM, 1, 0},
                 {FI_PREAD, FI_ACT_EOF, 0, 0},     {FI_PREAD, FI_ACT_SHORT, 0, 1}, {FI_PREAD, FI_ACT_EINTR, 0, 1},  {FI_WRITE, FI_ACT_ONCE, 0, 0},
                 {FI_THREAD, FI_ACT_EIO, 0, 1},    {FI_THREAD, FI_ACT_EIO, 1, 1}};
-    const int helped = (how & THREADS) != 0u && radix_processors() >= 4u; /* with fewer a question has no thread but its own (parallel.c) */
+    const int helped = (how & THREADS) != 0u && radix_processors(NULL) >= 4u; /* with fewer a question has no thread but its own (parallel.c) */
     uint64_t calls[FI_CLASS_N] = {0};
     for (size_t m = 0u; m < ((how & FEW) != 0u ? 4u : sizeof mode / sizeof mode[0]); m++) {
         if ((mode[m].act == FI_ACT_EOF && (how & WHOLE) != 0u) || (mode[m].copes && (how & STREAMS) != 0u) || (mode[m].cls == FI_THREAD && (how & THREADS) == 0u))
@@ -741,6 +746,206 @@ static int measure_job(void *with)
     if (!several)
         tilefile_close(&tf);
     return rc == AREA_OK;
+}
+
+/* ---- Questions that take too long (step 52) */
+
+/* One of each kind that the server's workers answer */
+static const char *const KIND[] = {
+    "/tiles/ships/5/16/10.png",
+    "/tiles/ships/5/16/10.counts?t0=1700000101&t1=1700006039",
+    "/tiles/ships/5/16/10.png?t0=1700000100&t1=1700003099&t0b=1700004000&t1b=1700006999",
+    "/tiles/ships/5/16/10.counts?of=speed&where=speed:3..77.7;type:any",
+    "/tiles/ships/5/16/10.counts?of=type&t0=1700000100&t1=1700006039",
+    "/api/datasets/ships/count?bbox=5.2,50.1,6.4,51.2",
+    "/api/datasets/ships/count?bbox=5.2,50.1,6.4,51.2&t0=1700000101&t1=1700006039",
+    "/api/datasets/ships/count?poly=5.1,50.1,6.7,50.3,6.3,51.3,5.3,51.0&t0=1700000101&t1=1700006039",
+    "/api/datasets/ships/histogram?bbox=5.2,50.1,6.4,51.2&bins=64",
+    "/api/datasets/ships/histogram?poly=5.1,50.1,6.7,50.3,6.3,51.3,5.3,51.0&bins=128",
+    "/api/datasets/ships/hotspots?k=5",
+    "/api/datasets/ships/hotspots?bbox=5.2,50.1,6.4,51.2&t0=1700000100&t1=1700003099&t0b=1700004000&t1b=1700006999",
+    "/api/datasets/ships/values?of=speed&by=type&limit=9",
+    "/api/datasets/ships/values?of=speed&every=600&where=speed:3..77.7&bbox=5.2,50.1,6.4,51.2",
+    "/api/datasets/ships/values?of=type&every=1200&poly=5.1,50.1,6.7,50.3,6.3,51.3,5.3,51.0&t0=1700000101&t1=1700006039",
+    "/api/datasets/ships/zonal?zones=halves",
+    "/api/datasets/ships/zonal?zones=halves&every=600&t0=1700000100&t1=1700006039&format=csv",
+};
+
+struct too_long {
+    const char *path; /* a file, or a manifest */
+    int cached;
+};
+
+/* A dataset as the server has it open */
+struct opened {
+    struct dataset d;
+    struct source src;
+    int dir_fd; /* of its folder, where the tables of its zones are */
+    size_t n;
+    struct zones_file files[MANIFEST_MAX_SEGMENTS];
+};
+
+static void open_dataset(const char *path, struct blkcache *cache, struct opened *o)
+{
+    char why[256] = "the file can't be opened", dir[96];
+    const char *const base = strrchr(path, '/') + 1;
+    memset(o, 0, sizeof *o);
+    snprintf(o->d.id, sizeof o->d.id, "ships");
+    snprintf(dir, sizeof dir, "%.*s", (int)(base - path), path);
+    o->dir_fd = open(dir, O_RDONLY | O_DIRECTORY);
+    if (o->dir_fd < 0 || (strstr(path, ".gpsm") != NULL ? manifest_open(path, cache, &o->d.manifest, why, sizeof why) != 0 : tilefile_open(path, &o->d.file) != TILEFILE_OK))
+        wrong(why);
+    if (o->d.manifest == NULL)
+        tilefile_set_cache(&o->d.file, cache);
+    o->src = (struct source){.id = o->d.id, .file = &o->d.file, .man = o->d.manifest};
+    source_version(&o->src);
+    if (o->d.manifest != NULL) {
+        o->n = manifest_zones_files(o->d.manifest, o->files);
+    } else {
+        o->files[0] = (struct zones_file){base, o->src.fp1, o->src.fp2, &o->d.file};
+        o->n = 1u;
+    }
+}
+
+static void close_dataset(struct opened *o)
+{
+    if (o->d.manifest == NULL)
+        tilefile_close(&o->d.file);
+    manifest_close(o->d.manifest);
+    close(o->dir_fd);
+}
+
+static const char *half(uint32_t z)
+{
+    return z == 0u ? "west" : "east";
+}
+
+/* Two zones, and a border between them that goes down through the points. */
+static void make_halves(const char *path)
+{
+    unsigned char bytes[1024];
+    struct corner c[8];
+    for (uint32_t i = 0u; i < 8u; i++) {
+        const uint32_t right = i % 4u == 1u || i % 4u == 2u, zone = i / 4u;
+        c[i] = (struct corner){zone, 0u, 0u, geo_world_x(4.0 + 1.8 * (zone + right)), geo_world_y(i % 4u < 2u ? 52.0 : 49.0)};
+    }
+    static struct opened o;
+    struct zones_result counted;
+    struct text made = {0};
+    char err[256] = "";
+    const char *why = "";
+    now.what = "values_setup";
+    open_dataset(path, NULL, &o);
+    struct zones *const z = zones_read(bytes, zone_bytes(c, 8u, 2u, half, half, bytes), UINT64_MAX, &why);
+    if (z == NULL || zones_make(z, "halves", o.dir_fd, o.files, o.n, UINT64_C(1) << 30, &made, &counted, err, sizeof err) != o.n || zones_place(o.dir_fd, &made, err, sizeof err) != 0)
+        wrong(z == NULL ? why : err);
+    zones_end(o.dir_fd, &made, 1);
+    zones_free(z);
+    close_dataset(&o);
+}
+
+static void ask_server(const struct opened *o, const struct route *r, struct answer *a)
+{
+    if (r->kind != ROUTE_ZONAL) {
+        answer_question(&o->src, r, a);
+        return;
+    }
+    struct zones_set *const z = zones_open_set(o->dir_fd, r->zones, 1, o->files, o->n, &a->status, a->why, sizeof a->why);
+    if (z != NULL)
+        answer_zones(&o->src, r, (const struct ztable *const *)z->table, o->n, a);
+    zones_close_set(z);
+}
+
+static int nobody_may(void *ended)
+{
+    *(int *)ended = 1;
+    return 0;
+}
+
+static int same_answer(const struct answer *a, const struct answer *b)
+{
+    return a->status == b->status && a->rc == b->rc && a->body.length == b->body.length && memcmp(a->body.data, b->body.data, b->body.length) == 0 && strcmp(a->etag, b->etag) == 0 &&
+           strcmp(a->about, b->about) == 0;
+}
+
+/* The time is up at each look at the clock, one after the other. Then the answer ends, as it would with a broken disk; and asked once more, with the same open files and the same cache, it is
+ * the right one. */
+static void *end_questions(void *with)
+{
+    static char texts[SERVER_TEXTS];
+    static struct opened o;
+    const struct too_long *const k = with;
+    struct blkcache *const cache = k->cached ? blkcache_new(4u) : NULL;
+    uint64_t all = 0u;
+    now.what = "values_too_long";
+    open_dataset(k->path, cache, &o);
+    for (size_t i = 0u; i < sizeof KIND / sizeof KIND[0]; i++) {
+        const struct route r = server_route("GET", KIND[i], &o.d, 1u, texts);
+        const int zones = r.kind == ROUTE_ZONAL;
+        struct answer want = {0};
+        uint64_t looks = 0u;
+        now.what = KIND[i], now.n = 0u;
+        ask_server(&o, &r, &want);
+        if (want.status != 200 || want.body.length == 0u)
+            wrong(want.why);
+        for (uint64_t n = 0u;; n = next_call(n, looks)) { /* 0: it may take as long as it likes */
+            struct answer a = {0}, again = {0};
+            int ended = 0;
+            now.n = n;
+            fi_arm(FI_CLOCK, n > 0u ? n + 1u : 0u, 0, FI_ACT_LATE); /* the first look only tells when it began */
+            tilefile_clear_error();
+            threadctx_ask_later(INT64_C(1800000000000), nobody_may, &ended);
+            ask_server(&o, &r, &a);
+            const uint64_t late = fi_injected(FI_CLOCK);
+            looks = n == 0u ? fi_calls(FI_CLOCK) - 1u : looks;
+            g_total_sweeps++;
+            g_total_faults_injected += late;
+            threadctx_ask_later(0, NULL, NULL);
+            fi_disarm();
+            if (ended != (late != 0u))
+                wrong(ended ? "it ends, though its time isn't up" : "it goes on, though its time is up");
+            if (ended ? a.rc == AREA_DATA_ERROR || a.rc == AREA_NO_MEMORY || (zones && a.status != 200 && strstr(a.why, "can't be read") == NULL && strstr(a.why, strerror(ECANCELED)) == NULL) : a.status != 200)
+                wrong("the file, or the memory, is to blame");
+            if (a.status == 200 && !same_answer(&a, &want))
+                wrong("another answer");
+            fi_free(a.body.data);
+            if (ended) {
+                tilefile_clear_error();
+                ask_server(&o, &r, &again);
+                if (!same_answer(&again, &want))
+                    wrong("another answer, because the one before it was broken off");
+                fi_free(again.body.data);
+            }
+            if (n > 0u && !ended) /* (the first time some parts of the file are checked that are known to be right from then on) */
+                break;
+        }
+        if (looks == 0u && (!k->cached || zones)) /* (the cache has nothing of a table of zones) */
+            wrong("it never looks at the clock");
+        all += looks;
+        fi_free(want.body.data);
+    }
+    if (all < 200u)
+        wrong("if all is in the cache, nobody looks at the clock");
+    close_dataset(&o);
+    blkcache_free(cache);
+    return NULL;
+}
+
+static void questions_that_take_too_long(const char *path)
+{
+    make_halves(path);
+    for (int cached = 0; cached < 2; cached++) {
+        struct too_long k = {path, cached};
+        pthread_t t;
+        const int fds = fi_open_fds();
+        fi_reset_all();
+        fi_set_force_single_thread(1);
+        fi_watch_memory();
+        if (pthread_create(&t, NULL, end_questions, &k) != 0 || pthread_join(t, NULL) != 0)
+            wrong("no thread");
+        if (fi_still_held() != 0 || fi_open_fds() != fds)
+            wrong("memory isn't given back, or a file stays open");
+    }
 }
 
 /* ---- The library */
@@ -1449,6 +1654,9 @@ void sweep_values(void)
     sweep("values_measure_tracks_threads", measure_job, &tracks, THREADS);
     sweep("values_measure_tracks_manifest_threads", measure_job, &both, FEW | THREADS);
     gpt2_set_way_for_test(0);
+    questions_that_take_too_long(name[3]);
+    questions_that_take_too_long(name[8]);
+    questions_that_take_too_long(path3);
     sweep("values_library", library_job, &one, 0u);
     sweep("values_library_manifest", library_job, &several, FEW);
     static struct library with_tracks = {.tracks = 1}, tracks_in_two = {.tracks = 1};

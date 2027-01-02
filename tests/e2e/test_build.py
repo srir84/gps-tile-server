@@ -269,6 +269,12 @@ def wait_for_temp(folder, process):
     raise AssertionError(f"no temp output appeared in {folder}")
 
 
+def as_in_a_terminal():
+    """For a command that a test starts: whoever runs the tests in the background has Ctrl-C ignored, and the command would go on ignoring it (see the test after this one)."""
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
+        signal.signal(sig, signal.SIG_DFL)
+
+
 def test_a_killed_build_or_import_leaves_no_temp_file():
     """catches: Ctrl-C, kill or a closed terminal leaving OUT.tmp-XXXXXX behind, which a later build of the folder would take in as points (Claude step 3a review)"""
     with tempfile.TemporaryDirectory() as tmp:
@@ -282,7 +288,7 @@ def test_a_killed_build_or_import_leaves_no_temp_file():
             for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
                 (out / "x.gpt").write_bytes(b"previous dataset")
                 process = subprocess.Popen([os.environ["GPSTILES_BIN"], *map(str, command)],
-                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, preexec_fn=as_in_a_terminal)
                 try:
                     wait_for_temp(out, process)
                     process.send_signal(sig)

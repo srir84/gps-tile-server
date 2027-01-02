@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -323,6 +324,10 @@ static int action_errno(enum fi_action act, int fallback)
         return EINVAL;
     case FI_ACT_EINTR:
         return EINTR;
+    case FI_ACT_EMFILE:
+        return EMFILE;
+    case FI_ACT_EHOSTUNREACH:
+        return EHOSTUNREACH;
     default:
         return fallback;
     }
@@ -364,6 +369,8 @@ static int action_valid_for_class(enum fi_class cls, enum fi_action act)
         return act == FI_ACT_ENOMEM || act == FI_ACT_EIO;
     case FI_TMPFILE:
         return act == FI_ACT_ENOSPC || act == FI_ACT_EIO || act == FI_ACT_ENOMEM;
+    case FI_ACCEPT:
+        return act == FI_ACT_EMFILE || act == FI_ACT_EHOSTUNREACH;
     default:
         return 0;
     }
@@ -380,6 +387,11 @@ __attribute__((constructor)) static void fi_init_from_env(void)
     const char *one_t = getenv("GPSTILES_FORCE_1THREAD");
     if (one_t != NULL && strcmp(one_t, "1") == 0)
         atomic_store(&g_fi_force_1thread, 1);
+    const char *const ms = getenv("GPSTILES_LONG_MS");
+    if (ms != NULL)
+        sys_long_ns = strtoll(ms, NULL, 10) * 1000000;
+
+    sys_cpu_max = getenv("GPSTILES_CPU_MAX") != NULL ? getenv("GPSTILES_CPU_MAX") : sys_cpu_max;
 
     const char *spec = getenv("GPSTILES_FAULT");
     if (spec == NULL || spec[0] == '\0')
@@ -428,6 +440,8 @@ __attribute__((constructor)) static void fi_init_from_env(void)
         cls = FI_THREAD;
     else if (strcmp(buf, "tmpfile") == 0)
         cls = FI_TMPFILE;
+    else if (strcmp(buf, "accept") == 0)
+        cls = FI_ACCEPT;
     if (cls == FI_CLASS_N)
         fi_bad_env(spec, "unknown fault class");
 
@@ -469,6 +483,10 @@ __attribute__((constructor)) static void fi_init_from_env(void)
         act = FI_ACT_TERM_AFTER;
     else if (strcmp(c2, "slow") == 0)
         act = FI_ACT_SLOW;
+    else if (strcmp(c2, "emfile") == 0)
+        act = FI_ACT_EMFILE;
+    else if (strcmp(c2, "ehostunreach") == 0)
+        act = FI_ACT_EHOSTUNREACH;
     if (act == FI_ACT_NONE || !action_valid_for_class(cls, act))
         fi_bad_env(spec, "unsupported action for class");
     if (act == FI_ACT_EINTR && sticky)
@@ -543,6 +561,28 @@ int sys_fstat(int fd, struct stat *st)
         return -1;
     }
     return fstat(fd, st);
+}
+
+int sys_accept(int listener)
+{
+    const enum fi_action act = fi_step(FI_ACCEPT);
+    if (act == FI_ACT_NONE)
+        return accept(listener, NULL, NULL);
+    if (act == FI_ACT_EHOSTUNREACH)
+        (void)close(accept(listener, NULL, NULL));
+    errno = action_errno(act, EMFILE);
+    return -1;
+}
+
+int64_t sys_long_ns = 30000000; /* or what GPSTILES_LONG_MS says */
+const char *sys_cpu_max = ""; /* or what GPSTILES_CPU_MAX says */
+
+int sys_clock_gettime(clockid_t id, struct timespec *t)
+{
+    const enum fi_action act = fi_step(FI_CLOCK);
+    const int rc = clock_gettime(id, t);
+    t->tv_sec += act == FI_ACT_LATE ? 3600 : 0;
+    return rc;
 }
 
 ssize_t sys_pread(int fd, void *buf, size_t count, off_t offset)

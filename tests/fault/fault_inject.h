@@ -17,6 +17,8 @@ enum fi_class {
     FI_TMPFILE,
     FI_STAT, /* fstat() */
     FI_LINK, /* linkat(): not every file system has links */
+    FI_CLOCK, /* each look of an answer at the clock (threadctx.c) */
+    FI_ACCEPT,
     FI_CLASS_N
 };
 
@@ -36,7 +38,10 @@ enum fi_action {
     FI_ACT_KILL_BEFORE,
     FI_ACT_KILL_AFTER,
     FI_ACT_TERM_AFTER, /* SIGTERM, which a program may handle or hold back */
-    FI_ACT_SLOW        /* a read that takes a millisecond, and is right */
+    FI_ACT_SLOW,       /* a read that takes a millisecond, and is right */
+    FI_ACT_LATE,       /* an hour later than it is */
+    FI_ACT_EMFILE,     /* no more files: the connection goes on waiting */
+    FI_ACT_EHOSTUNREACH /* Linux tells so of a connection that broke before it was accepted */
 };
 
 void fi_reset_all(void);

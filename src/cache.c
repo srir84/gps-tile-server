@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "sys.h"
+#include "threadctx.h"
 
 #define SHARD_INIT_RING 64u
 #define SHARD_INIT_BUCKETS 128u
@@ -279,7 +280,7 @@ static int shard_ensure_capacity_locked(struct cache_shard *s)
 
 struct blkcache_entry *blkcache_get(struct blkcache *c, struct blkcache_key key)
 {
-    if (c == NULL)
+    if (c == NULL || threadctx_ended(0))
         return NULL;
     uint64_t h = hash_key(key);
     struct cache_shard *s = &c->shards[shard_of(h)];

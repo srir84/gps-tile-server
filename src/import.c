@@ -12,16 +12,22 @@
 #include "sys.h"
 #include "ztable.h"
 
-#define NUMBER_CHARS "0123456789+-.eE"
 #define READ_SIZE (1u << 20) /* must be larger than IMPORT_MAX_LINE and IMPORT_MAX_POLYLINE_LINE */
 _Static_assert(IMPORT_MAX_LINE < READ_SIZE && IMPORT_MAX_POLYLINE_LINE < READ_SIZE, "a row must fit the read buffer");
+
+/* 1 if c can be in a number. Comparisons, not strchr() in a list of the 15: that takes up to six times as long for random digits, by where in the
+ * program the list happens to lie (macOS searches it in two pieces if it crosses a multiple of 16). */
+static int in_a_number(char c)
+{
+    return (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E';
+}
 
 int import_parse_number(const char *text, size_t length, double *out)
 {
     if (length == 0)
         return -1;
     for (size_t i = 0; i < length; i++) {
-        if (text[i] == '\0' || strchr(NUMBER_CHARS, text[i]) == NULL)
+        if (!in_a_number(text[i]))
             return -1;
     }
     char *end; /* strtod stops at text[length], which is '\0' */
@@ -34,7 +40,7 @@ int import_parse_number(const char *text, size_t length, double *out)
 
 int import_delim_ok(char c)
 {
-    return c != '\0' && c != '\n' && c != '\r' && strchr(NUMBER_CHARS, c) == NULL;
+    return c != '\0' && c != '\n' && c != '\r' && !in_a_number(c);
 }
 
 /* 1 if s[0..n) holds a quote without a partner. */

@@ -429,7 +429,7 @@ static SMALL int entry_ok(const struct values_entry *e, const struct column *c, 
 }
 
 /* What the pages say about block b in the lane's column. */
-static SMALL int find_entry(struct values_ask *q, struct lane *l, uint64_t b)
+static APART SMALL int find_entry(struct values_ask *q, struct lane *l, uint64_t b)
 {
     const struct values *const vs = q->state->vs;
     const uint32_t i = (uint32_t)(b % VALUES_PAGE_BLOCKS);
@@ -776,7 +776,7 @@ static HOT int add_points(struct values_ask *q, uint32_t frame, uint64_t points,
 }
 
 /* A whole block whose points are all let through, from what its pages say. */
-static int add_block(struct values_ask *q, uint64_t group)
+static APART int add_block(struct values_ask *q, uint64_t group)
 {
     const struct values_state *const s = q->state;
     group += s->by != NULL ? s->by->b.e.least : 0u;

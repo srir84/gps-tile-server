@@ -684,17 +684,17 @@ def lat(y):
     return math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * (y + 0.5) / 2**32))))
 
 
-def pairs_of_neighbors(folder, *options):
+def pairs_of_neighbors(folder, *options, name="pairs", seconds=range(PAIRS)):
     """A pair of neighbors each second, each one a row further south. If a polygon's border goes down between the two, its points lie in as many pieces of the file as there are pairs."""
     records = bytearray()
-    for i in range(PAIRS):
+    for i in seconds:
         for x in (EAST - 1, EAST):
             assert rules.world_x_point(lon(x)) == x and rules.world_y(lat(NORTH + i)) == NORTH + i
             records += struct.pack("<ddqd", lon(x), lat(NORTH + i), START + i, i % 100)
-    (folder / "pairs.bin").write_bytes(records)
-    run("import", "--raw", 32, "--value", "speed=4:1:0..102.2", "-o", folder / "pairs.pts", folder / "pairs.bin")
-    run("build", "--time-step", 1, *options, "-o", folder / "pairs.gpt2", folder / "pairs.pts")
-    return folder / "pairs.gpt2"
+    (folder / f"{name}.bin").write_bytes(records)
+    run("import", "--raw", 32, "--value", "speed=4:1:0..102.2", "-o", folder / f"{name}.pts", folder / f"{name}.bin")
+    run("build", *(() if "--grid" in options else ("--time-step", 1)), *options, "-o", folder / f"{name}.gpt2", folder / f"{name}.pts")
+    return folder / f"{name}.gpt2"
 
 
 def between(west, east):
@@ -775,27 +775,28 @@ def test_tiles_of_chosen_points_leave_workers_for_others():
         return numbers(server, "workers_busy", "pool")
     with tempfile.TemporaryDirectory() as td:
         file = pairs_of_neighbors(pathlib.Path(td))
-        with slowly.Server(file, extra=("--cache-mib", 0), fault="pread:1:slow:sticky") as server, ThreadPoolExecutor(30) as pool:
+        with slowly.Server(file, extra=("--cache-mib", 0, "--workers", 8), fault="pread:1:slow:sticky", files=192) as server, ThreadPoolExecutor(30) as pool:
             ends = [f".png?where=speed:{i}.." if i % 2 else f".counts?of=speed&t0={START}&t1={START + 20000 + i}" for i in range(30)]
             asked = [pool.submit(server.get, "/tiles/pairs/0/0/0" + end) for end in ends]
             end, seen = time.monotonic() + 30, set()
-            while (0, 4) not in seen and time.monotonic() < end and not all(a.done() for a in asked):
+            while (0, 6) not in seen and time.monotonic() < end and not all(a.done() for a in asked):
                 seen.add(busy(server))
             assert server.get("/tiles/pairs/0/0/0.png")[0] == 200
             while not all(a.done() for a in asked):
                 seen.add(busy(server))
-            assert max(seen) == (0, 4) and [a.result()[0] for a in asked] == [200] * 30, (seen, [a.result()[0] for a in asked])
+            assert max(seen) == (0, 6) and [a.result()[0] for a in asked] == [200] * 30, (seen, [a.result()[0] for a in asked])
             points = [int(a.result()[1]["x-points"]) for a in asked]
             assert points == [2 * sum(k % 100 >= i for k in range(PAIRS)) if i % 2 else 2 * (20001 + i) for i in range(30)], points
-            # 4 are drawn and 80 wait. What is more than that is told so at once. Others still find a connection and a worker.
+            # With so few files there are 128 connections, and so many questions may be there: 6 tiles are drawn and 90 wait. What is more than that is told so at once. Others still find a
+            # connection and a worker.
             many, waiting = pool.submit(all_at_once, server.port, [f"/tiles/pairs/0/0/0.png?where=speed:{i % 90}.." for i in range(110)]), set()
             while not many.done():
                 waiting.add(numbers(server, "queue_depth", "queue"))
                 assert server.get("/tiles/pairs/0/0/0.png")[0] == 200
             said = collections.Counter((status, b"" if status == 200 else body, b"\r\nRetry-After: 1\r\n" in head) for status, head, body in many.result())
-            refused = said.pop((503, b"503 too many tiles at once\n", True), 0)
-            assert 0 < refused <= 26 and said == {(200, b"", False): 110 - refused}, (refused, said)
-            assert max(waiting)[1] > 0 and all(quick == 0 and tiles <= 80 for quick, tiles in waiting), waiting
+            refused = said.pop((503, b"503 too many questions at once\n", True), 0)
+            assert 0 < refused <= 14 and said == {(200, b"", False): 110 - refused}, (refused, said)
+            assert max(waiting)[1] > 0 and all(quick == 0 and tiles <= 90 for quick, tiles in waiting), waiting
 
 
 def damage_the_last_value(path):

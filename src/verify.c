@@ -180,7 +180,7 @@ struct vr_stream {
     int track_crc;
 };
 
-static void vr_stream_init(struct vr_stream *st, const struct vr_src *src, uint64_t start, uint64_t end,
+static APART void vr_stream_init(struct vr_stream *st, const struct vr_src *src, uint64_t start, uint64_t end,
                            unsigned char *buf, size_t cap, int track_crc)
 {
     st->src = src;
@@ -194,7 +194,7 @@ static void vr_stream_init(struct vr_stream *st, const struct vr_src *src, uint6
     st->track_crc = track_crc;
 }
 
-static uint64_t vr_stream_remaining(const struct vr_stream *st)
+static APART uint64_t vr_stream_remaining(const struct vr_stream *st)
 {
     return (st->end - st->pos) + (uint64_t)(st->len - st->off);
 }
@@ -553,7 +553,7 @@ struct vr_v2_meta {
     uint32_t order_crc32, seconds_crc32, values_crc32, tracks_crc32;
 };
 
-static int vr_is_v2_placeholder(const unsigned char h[GPT2_HEADER_SIZE])
+static APART int vr_is_v2_placeholder(const unsigned char h[GPT2_HEADER_SIZE])
 {
     if (memcmp(h, GPT2_MAGIC, 8) != 0 || load_le32(h + 8) != 0u || load_le32(h + 12) != GPT2_HEADER_SIZE ||
         load_le32(h + 264) != FOR64_SUPER || load_le32(h + 268) != FOR64_BLOCK)

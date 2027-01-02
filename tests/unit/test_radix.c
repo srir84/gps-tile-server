@@ -155,7 +155,7 @@ static void *crowd_caller(void *done)
 
 static void questions_leave_half_of_the_processors(void)
 {
-    const unsigned half = radix_processors() / 2u, room = half > 0u ? half : 1u;
+    const unsigned half = radix_processors(NULL) / 2u, room = half > 0u ? half : 1u;
     for (unsigned round = 0u; round < 6u; round++) { /* the threads that a question had are there for the next one */
         const unsigned callers = round % 2u == 0u ? 1u : CALLERS, all = callers * RADIX_MAX_THREADS, want = room < all ? room : all;
         pthread_t caller[CALLERS];

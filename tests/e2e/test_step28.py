@@ -183,7 +183,7 @@ def parse_metrics(text):
 
 
 def test_histogram_http_parity_errors_corruption_metrics_and_shared_cap():
-    """catches: /api/datasets/{id}/histogram per-bin mismatch vs CSV oracle, total != sum(counts) != /count, bad bins/t0/untimed accepted, missing ETag/304/HEAD, corrupt/mutated WM not latching 500 + no-store across /count, missing route=histogram in /metrics or --access-log, or bypassing the shared 4-of-8 /count worker cap (step 28)"""
+    """catches: /api/datasets/{id}/histogram per-bin mismatch vs CSV oracle, total != sum(counts) != /count, bad bins/t0/untimed accepted, missing ETag/304/HEAD, corrupt/mutated WM not latching 500 + no-store across /count, missing route=histogram in /metrics or --access-log, or bypassing the limit that it shares with /count: three quarters of the workers, 6 of 8 here (steps 28 and 52)"""
     with tempfile.TemporaryDirectory() as td:
         tmp = pathlib.Path(td)
         # Skewed 101-bucket timed dataset (max_bucket = 100, wm_bits = 7, t_step = 60):
@@ -316,15 +316,15 @@ def test_histogram_http_parity_errors_corruption_metrics_and_shared_cap():
             st_mut, hdrs_mut, _ = srv.get("/api/datasets/mutwm/histogram?bbox=-180,-85,180,85&bins=64")
             assert st_mut == 500 and hdrs_mut.get("cache-control") == "no-store", (st_mut, hdrs_mut)
 
-            # 6. Shared 4-of-8 count-pool cap: flood with 8 HISTOGRAM-ONLY clients (zero /count clients!)
+            # 6. Shared 6-of-8 count-pool cap: flood with 8 HISTOGRAM-ONLY clients (zero /count clients!)
             #    on a heavy dataset so pool="count" MUST be observed >= 1 (proves /histogram actually enters
-            #    the capped count pool, NOT ordinary tile workers!) and NEVER exceeds 4 while tiles stay 200.
+            #    the capped count pool, NOT ordinary tile workers!) and NEVER exceeds 6 while tiles stay 200.
             heavy_rows = [
                 (116.10 + ((i * 73) % 500) * 0.001, 39.70 + ((i * 151 + i // 500) % 400) * 0.001, epoch + (i % 101) * step)
                 for i in range(60000)
             ]
             heavy_f = build_from_rows(tmp, "heavy", heavy_rows, timed=True, step=step)
-            with Server(heavy_f) as hsrv:
+            with Server(heavy_f, extra_args=("--workers", 8)) as hsrv:  # 6 of 8 may count
                 stop = False
 
                 def hist_only_flooder():
@@ -356,7 +356,7 @@ def test_histogram_http_parity_errors_corruption_metrics_and_shared_cap():
                             assert st_met == 200
                             m_h = parse_metrics(body_met.decode("utf-8"))
                             busy = m_h.get('gpstiles_workers_busy{pool="count"}', -1.0)
-                            assert 0.0 <= busy <= 4.0, f"histogram exceeded count pool cap: {busy}"
+                            assert 0.0 <= busy <= 6.0, f"histogram exceeded count pool cap: {busy}"
                             max_count_busy = max(max_count_busy, busy)
                             if polls % 5 == 0:
                                 st_t, _, body_t = hsrv.get("/tiles/heavy/0/0/0.png")

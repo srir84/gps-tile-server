@@ -62,13 +62,22 @@ static inline size_t pixel_of(uint32_t c)
     return (size_t)compact8(c >> 1) * 256u + (size_t)compact8(c);
 }
 
+/* The same for a caller that goes through all cells from 0 on, which a tile has 65,536 of: the 16 of a small square lie in the same order everywhere. *square: where it begins. */
+ALWAYS_INLINE size_t next_pixel(uint32_t c, size_t *square)
+{
+    static const uint16_t within[16] = {0u, 1u, 256u, 257u, 2u, 3u, 258u, 259u, 512u, 513u, 768u, 769u, 514u, 515u, 770u, 771u};
+    if (c % 16u == 0u)
+        *square = pixel_of(c);
+    return *square + within[c % 16u];
+}
+
 /* 1 if `n` points can have values that add up to so much. */
 static inline int sum_fits(uint64_t sum, uint64_t n)
 {
     return sum / COUNTSWIRE_MAX_VALUE + (sum % COUNTSWIRE_MAX_VALUE != 0u) <= n;
 }
 
-static unsigned char *put_token(unsigned char *p, uint64_t token) /* unsigned LEB128 */
+ALWAYS_INLINE unsigned char *put_token(unsigned char *p, uint64_t token) /* unsigned LEB128 */
 {
     for (; token > 127u; token >>= 7)
         *p++ = (unsigned char)(token | 128u);
@@ -100,9 +109,10 @@ int counts_wire_encode_sums(const uint64_t rowmajor[COUNTSWIRE_PIXELS], const st
     unsigned char *end = raw;
     uint64_t points = 0u, max_cell = 0u;
     uint32_t zrun = 0u;
+    size_t square = 0u;
 
     for (uint32_t c = 0u; c < COUNTSWIRE_PIXELS; c++) {
-        uint64_t cnt = rowmajor[pixel_of(c)];
+        uint64_t cnt = rowmajor[next_pixel(c, &square)];
         if (cnt == 0u) {
             zrun++;
             continue;
@@ -122,10 +132,11 @@ int counts_wire_encode_sums(const uint64_t rowmajor[COUNTSWIRE_PIXELS], const st
     if (zrun > 0u)
         end = put_token(end, ((uint64_t)zrun << 1) | 1u);
     for (uint32_t c = 0u; sums != NULL && c < COUNTSWIRE_PIXELS; c++) {
-        const uint64_t sum = sums->rowmajor[pixel_of(c)];
-        if (rowmajor[pixel_of(c)] == 0u)
+        const size_t at = next_pixel(c, &square);
+        const uint64_t sum = sums->rowmajor[at];
+        if (rowmajor[at] == 0u)
             continue;
-        if (!sum_fits(sum, rowmajor[pixel_of(c)])) {
+        if (!sum_fits(sum, rowmajor[at])) {
             free(raw);
             return -1;
         }

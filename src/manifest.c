@@ -161,7 +161,7 @@ int manifest_valid_filename(const char *name)
 }
 
 /* The half of an entry that segments and a rollup share: the file's size, points, fingerprint and name. */
-static int parse_entry_file(const unsigned char *ep, uint32_t i, uint32_t seg_count, struct manifest_wire_entry *entries,
+static APART int parse_entry_file(const unsigned char *ep, uint32_t i, uint32_t seg_count, struct manifest_wire_entry *entries,
                             char *err, size_t err_cap)
 {
     char who[24] = "the rollup";
@@ -1663,7 +1663,7 @@ static int man_stage_copy_fd_at(int src_fd, uint64_t size, int dir_fd, const cha
 /* Checks if immutable segment cname already exists in dir_fd with identical size, fingerprint, AND full payload integrity.
  * Returns 1 if reusable verified match, 0 if absent, 2 if existing regular file is corrupt (caller should replace),
  * or -1 if non-regular / conflicting valid segment / I/O error. */
-static int man_check_existing_seg(int dir_fd, const char *cname, uint64_t want_size, uint64_t want_fp1,
+static APART int man_check_existing_seg(int dir_fd, const char *cname, uint64_t want_size, uint64_t want_fp1,
                                   uint64_t want_fp2, char *err, size_t err_cap)
 {
     struct stat est;
@@ -1751,7 +1751,7 @@ static enum verify_status verify_moved(struct manifest_verify_result *out, int e
 }
 
 /* Reads and checks everything once. */
-static enum verify_status verify_files(const struct manifest *m, struct manifest_verify_result *out)
+static APART enum verify_status verify_files(const struct manifest *m, struct manifest_verify_result *out)
 {
     memset(out, 0, sizeof *out);
     out->status = VERIFY_OK;
@@ -2825,7 +2825,7 @@ struct merge_src {
  * and what is read there is checked every time: with many blocks at once that is a small part of the work. For five months of ships
  * with 65,536 times: 1,024 blocks at once take a twentieth of the time of 64. They get an eighth of the memory: 24 bytes for a
  * point (its key, its bucket and second, and in wm_extract_times), 8 more for values, and 52 for each run of points, of which there are at most 65,536. */
-static size_t merge_batch(uint64_t mem, size_t sources, int values)
+static APART size_t merge_batch(uint64_t mem, size_t sources, int values)
 {
     const uint64_t each = mem / 8u / sources, runs = 65536u * 52u, point = values ? 32u : 24u;
     const uint64_t blocks = (each > runs + 65536u * point ? (each - runs) / point : each / (point + 52u)) / FOR64_SUPER;
