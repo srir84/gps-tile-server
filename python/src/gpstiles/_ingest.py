@@ -328,6 +328,7 @@ def _stream_import_and_build(
     time_step: int | None = None,
     seconds: bool = False,
     by_time: bool = False,
+    tracks: str | None = None,
     strict: bool = False,
     overwrite: bool = False,
     fmt: str = "v2",
@@ -341,6 +342,8 @@ def _stream_import_and_build(
     if (seconds or by_time) and not has_time:
         raise ValueError(f"{'seconds' if seconds else 'by_time'}=True needs the points' times")
     columns = columns or _Columns(None, None)
+    if tracks is not None and tracks not in columns.names:
+        raise ValueError(f"tracks: {tracks!r} is no Category in values, only {', '.join(columns.names) or 'none at all'}")
 
     out_path, owned_tmpdir = _check_out_path(out, fmt=fmt, overwrite=overwrite)
     pts_dir_obj = tempfile.TemporaryDirectory(prefix="gpstiles-pts-", dir=str(tmp) if tmp is not None else None)
@@ -489,6 +492,8 @@ def _stream_import_and_build(
             build_args.append("--seconds")
         if by_time:
             build_args.append("--by-time")
+        if tracks is not None:
+            build_args.extend(["--tracks", tracks])
         if owned_tmpdir is not None:
             build_args.extend(["-o", str(out_path), str(pts_path)])
             run_cli(build_args)
@@ -740,13 +745,15 @@ def from_numpy(
     time_step: int | None = None,
     seconds: bool = False,
     by_time: bool = False,
+    tracks: str | None = None,
     values: Mapping[str, Number | Category] | None = None,
     strict: bool = False,
     overwrite: bool = False,
     fmt: str = "v2",
 ) -> Dataset:
     """Build a `.gpt2` (or `.gpt`) Dataset directly from NumPy arrays, or from what NumPy makes arrays of, such as pandas' columns.
-    `values`: {"speed": gpstiles.Number(array, decimals=1), "type": gpstiles.Category(array)} gives the points these, too."""
+    `values`: {"speed": gpstiles.Number(array, decimals=1), "ship": gpstiles.Category(array)} gives the points these, too, and
+    `tracks`="ship" keeps them once more ship by ship, for Dataset.tracks()."""
     columns = _Columns(values, time)
     lon_a = _to_f64_1d(lon, "lon")
     lat_a = _to_f64_1d(lat, "lat")
@@ -773,6 +780,7 @@ def from_numpy(
         time_step=time_step,
         seconds=seconds,
         by_time=by_time,
+        tracks=tracks,
         strict=strict,
         overwrite=overwrite,
         fmt=fmt,
@@ -792,6 +800,7 @@ def from_arrow(
     time_step: int | None = None,
     seconds: bool = False,
     by_time: bool = False,
+    tracks: str | None = None,
     values: Mapping[str, Number | Category] | None = None,
     strict: bool = False,
     overwrite: bool = False,
@@ -849,6 +858,7 @@ def from_arrow(
         time_step=time_step,
         seconds=seconds,
         by_time=by_time,
+        tracks=tracks,
         strict=strict,
         overwrite=overwrite,
         fmt=fmt,
@@ -869,6 +879,7 @@ def from_parquet(
     time_step: int | None = None,
     seconds: bool = False,
     by_time: bool = False,
+    tracks: str | None = None,
     values: Mapping[str, Number | Category] | None = None,
     strict: bool = False,
     overwrite: bool = False,
@@ -958,6 +969,7 @@ def from_parquet(
         time_step=time_step,
         seconds=seconds,
         by_time=by_time,
+        tracks=tracks,
         values=values,
         strict=strict,
         overwrite=overwrite,
@@ -979,6 +991,7 @@ def from_duckdb(
     time_step: int | None = None,
     seconds: bool = False,
     by_time: bool = False,
+    tracks: str | None = None,
     values: Mapping[str, Number | Category] | None = None,
     strict: bool = False,
     overwrite: bool = False,
@@ -1008,6 +1021,7 @@ def from_duckdb(
                 time_step=time_step,
                 seconds=seconds,
                 by_time=by_time,
+                tracks=tracks,
                 values=values,
                 strict=strict,
                 overwrite=overwrite,
@@ -1030,6 +1044,7 @@ def from_duckdb(
             time_step=time_step,
             seconds=seconds,
             by_time=by_time,
+            tracks=tracks,
             values=values,
             strict=strict,
             overwrite=overwrite,
@@ -1058,6 +1073,7 @@ def build(
     time_step: int | None = None,
     seconds: bool = False,
     by_time: bool = False,
+    tracks: str | None = None,
     fmt: str = "v2",
     overwrite: bool = False,
 ) -> Dataset:
@@ -1079,6 +1095,8 @@ def build(
         args.append("--seconds")
     if by_time:
         args.append("--by-time")
+    if tracks is not None:
+        args.extend(["--tracks", tracks])
     try:
         if owned_tmpdir is not None:
             run_cli([*args, "-o", str(out_path), *inputs])

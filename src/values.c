@@ -12,12 +12,16 @@
 #include "gpt2.h"
 #include "remote.h"
 #include "sys.h"
+#include "tracks.h"
 
 #define MIXED 128u /* in a frame's byte: some of its points have no value, and theirs is 0 */
 #define MANY 131072u /* bytes of blocks that are read at once */
 #define FEW 4u     /* so many points of a group are added sooner one by one, once their frame's numbers are unpacked */
 #define QUICK 32u  /* what each point costs in a frame whose points go to several groups, in numbers to look at */
 #define LOAD 8192u /* what it costs to get a block, in numbers that could be looked at meanwhile: the same in or out of the cache, so that a question always costs the same */
+#define NAME 64u   /* what it costs to find a frame's points that have the same name */
+#define NO_SUCH_NAME "a value stands for a name that isn't there"
+#define NO_SUCH_VALUE "a value that its column can't have"
 
 static uint32_t load32(const unsigned char *p)
 {
@@ -132,7 +136,7 @@ int values_block_ok(const unsigned char *bytes, const struct values_entry *e, si
     for (uint32_t f = 0u; f < frames && at <= e->size; f++) {
         const uint32_t bits = bytes[f] & 127u;
         const size_t points = f + 1u < frames ? VALUES_FRAME : n - f * (size_t)VALUES_FRAME;
-        if (bits > bits_of(apart + bytes[f] / MIXED) || base_of(bytes, frames, f, wide) > apart)
+        if (bits > bits_of(apart + bytes[f] / MIXED) || (bytes[f] >= MIXED && e->none == 0u) || base_of(bytes, frames, f, wide) > apart)
             return 0;
         at += bits * ((points + 7u) / 8u);
     }
@@ -176,8 +180,8 @@ static const struct frame *open_frame(struct frames *b, uint32_t number)
     return &b->f;
 }
 
-/* All 64 numbers of a frame. */
-static void unpack_frame(const struct frame *f, uint32_t *out)
+/* All 64 numbers of a frame. Returns 0, or 1 if one of them is larger than numbers can be: only wrong blocks have such. */
+static int unpack_frame(const struct frame *f, uint32_t *out)
 {
     memset(out, 0, VALUES_FRAME * sizeof *out);
     for (uint32_t low = 0u; low < f->bits; low += 8u) {
@@ -191,8 +195,13 @@ static void unpack_frame(const struct frame *f, uint32_t *out)
                 out[8u * j + k] |= (uint32_t)(eight >> 8u * k & 255u) << low;
         }
     }
-    for (uint32_t k = 0u; k < VALUES_FRAME; k++)
-        out[k] = f->up == 0u ? f->base + out[k] : out[k] == 0u ? 0u : f->base + out[k] - 1u;
+    uint32_t over = 0u;
+    for (uint32_t k = 0u; k < VALUES_FRAME; k++) {
+        const uint32_t x = out[k], some = f->up == 0u || x != 0u;
+        out[k] = some ? f->base + x - f->up : 0u;
+        over |= some & (out[k] < f->base);
+    }
+    return (int)over;
 }
 
 void values_unpack(const unsigned char *bytes, const struct values_entry *e, size_t n, uint32_t *out)
@@ -201,7 +210,7 @@ void values_unpack(const unsigned char *bytes, const struct values_entry *e, siz
     uint32_t v[VALUES_FRAME];
     open_block(&b, e->size != 0u ? bytes : NULL, (uint32_t)n);
     for (size_t i = 0u; i < n; i += VALUES_FRAME) {
-        unpack_frame(open_frame(&b, (uint32_t)(i / VALUES_FRAME)), v);
+        (void)unpack_frame(open_frame(&b, (uint32_t)(i / VALUES_FRAME)), v); /* packed again, it isn't the same block */
         memcpy(out + i, v, (n - i < VALUES_FRAME ? n - i : VALUES_FRAME) * sizeof *v);
     }
 }
@@ -318,6 +327,8 @@ struct lane {
     struct blkcache_entry *many;   /* several blocks, or NULL: the file's bytes from many_at to before many_end */
     uint64_t many_at, many_end;
     struct frames b;
+    uint64_t unpacked; /* values_read() has this frame's numbers here, counted from the file's first one; or UINT64_MAX */
+    uint32_t number[VALUES_FRAME];
 };
 
 struct values_state {
@@ -333,7 +344,7 @@ struct values_state {
     uint64_t quick;        /* the frame, counted from the file's first one, whose numbers stand here; or UINT64_MAX */
     uint32_t number[VALUES_FRAME];
     uint32_t lanes;
-    struct lane lane[COLUMNS_MOST], *of, *by;
+    struct lane lane[COLUMNS_ROOM], *of, *by;
 };
 
 /* The first range that ends at `number` or later. */
@@ -422,11 +433,11 @@ static SMALL int find_entry(struct values_ask *q, struct lane *l, uint64_t b)
 {
     const struct values *const vs = q->state->vs;
     const uint32_t i = (uint32_t)(b % VALUES_PAGE_BLOCKS);
-    const uint64_t page = (q->order != 0u ? values_pages(vs->blocks[0], vs->columns.n) : 0u) + b / VALUES_PAGE_BLOCKS * vs->columns.n + (uint64_t)(l->column - vs->columns.c);
+    const uint64_t page = (q->order == BY_TIME ? values_pages(vs->blocks[0], vs->columns.n) : vs->own) + b / VALUES_PAGE_BLOCKS * vs->columns.n + (uint64_t)(l->column - vs->columns.c);
     let_go(&l->held);
     l->here = 0;
     if (page != l->page) {
-        const struct gpt2_piece piece = {BLKCACHE_VALUES_PAGE, page, vs->pages + page * VALUES_PAGE, VALUES_PAGE};
+        const struct gpt2_piece piece = {BLKCACHE_VALUES_PAGE, page * 2u + (q->order == BY_TRACK), vs->pages + (page - vs->own) * VALUES_PAGE, VALUES_PAGE};
         let_go(&l->paged);
         l->page = UINT64_MAX;
         if (gpt2_absent(q->c, &piece)) { /* no values, so that nothing more is asked for as long as nobody knows where it is */
@@ -457,7 +468,7 @@ static SMALL int find_entry(struct values_ask *q, struct lane *l, uint64_t b)
         l->off += load32(p + 8u + l->at * VALUES_ENTRY) & 0xFFFFu;
     const uint32_t head = load32(r);
     l->b.e = (struct values_entry){head & 0xFFFFu, head >> 16, load32(r + 4), load32(r + 8), load32(r + 12), load64(r + 16)};
-    if (!entry_ok(&l->b.e, l->column, q->state->n) || l->off > vs->end || vs->end - l->off < l->b.e.size)
+    if (!entry_ok(&l->b.e, l->column, q->state->n) || (l->b.e.none != 0u && q->order == BY_TRACK && l->column == vs->columns.c + TRACK_SECOND) || l->off + l->b.e.size > vs->end)
         return damaged(q->c, "a block of values can't be as its page says", b);
     if (l->b.e.size == 0u)
         open_block(&l->b, NULL, q->state->n);
@@ -510,7 +521,7 @@ static SMALL int load_block(struct values_ask *q, struct lane *l)
     const struct values_entry *const e = &l->b.e;
     const struct values_state *const s = q->state;
     const uint32_t column = (uint32_t)(l->column - s->vs->columns.c);
-    const struct gpt2_piece piece = {BLKCACHE_VALUES, (s->block * COLUMNS_MOST + column) * 2u + q->order, l->off, e->size};
+    const struct gpt2_piece piece = {BLKCACHE_VALUES, (s->block * COLUMNS_ROOM + column) * 3u + q->order, l->off, e->size};
     if (gpt2_absent(q->c, &piece)) { /* all the same number */
         l->b.e.size = 0u;
         open_block(&l->b, NULL, s->n);
@@ -549,7 +560,7 @@ static SMALL struct lane *lane_for(struct values_state *s, const struct column *
     }
     struct lane *const l = &s->lane[s->lanes++];
     l->column = c;
-    l->page = UINT64_MAX;
+    l->page = l->unpacked = UINT64_MAX;
     return l;
 }
 
@@ -559,7 +570,7 @@ static SMALL int make_lanes(struct values_ask *q, uint32_t read)
     if (s == NULL)
         return gpt2_cursor_fail(q->c, GPT2_E_NOMEM, ENOMEM, "out of memory for a question about values", 0u);
     q->state = s;
-    s->vs = gpt2_values(gpt2_cursor_file(q->c));
+    s->vs = q->order == BY_TRACK ? gpt2_tracks(gpt2_cursor_file(q->c), NULL) : gpt2_values(gpt2_cursor_file(q->c));
     s->block = s->quick = UINT64_MAX;
     for (uint32_t i = 0u; read != 0u && i < s->vs->columns.n; i++) {
         if ((read >> i & 1u) != 0u)
@@ -592,7 +603,7 @@ static SMALL int enter_block(struct values_ask *q, uint64_t b)
 {
     struct values_state *const s = q->state;
     s->block = b;
-    s->n = b < s->vs->blocks[q->order] ? gpt2_block_points(gpt2_cursor_file(q->c), q->order, b) : 0u;
+    s->n = b < s->vs->blocks[q->order == BY_TIME] ? gpt2_block_points(gpt2_cursor_file(q->c), q->order == BY_TIME, b) : 0u;
     s->says = ALL;
     s->masked = UINT32_MAX;
     if (s->n == 0u) {
@@ -648,26 +659,65 @@ static void note(struct values_ask *q, uint64_t group, uint32_t least, uint32_t 
         q->sums.most[group] = most;
 }
 
+/* So many points in this group have this name (0: none). */
+static int add_name(struct values_ask *q, uint32_t name, uint64_t points, uint64_t group)
+{
+    uint32_t *const seen = q->seen + (q->of != NULL ? name : group);
+    const uint32_t now = q->of != NULL ? (uint32_t)group + 1u : name; /* which was the last group with this name, or by tracks the last name in this group */
+    if (name == 0u)
+        return 0;
+    q->sums.with[group] += points;
+    if (*seen == now)
+        return 0;
+    *seen = now;
+    return q->pair(q->ctx, group, name);
+}
+
+static HOT int add_names(struct values_ask *q, uint32_t frame, uint64_t points, uint64_t group)
+{
+    while (points != 0u) {
+        uint64_t same = points;
+        uint32_t name = q->name;
+        if (q->of != NULL) {
+            name = number_at(open_frame(&q->state->of->b, frame), (uint32_t)__builtin_ctzll(points), &same);
+            if (name > q->of->names)
+                return damaged(q->c, NO_SUCH_NAME, q->state->block);
+            if (spend(q, NAME) != 0)
+                return -1;
+        }
+        if (add_name(q, name, wm_popcount64(points & same), group) != 0)
+            return -1;
+        points &= ~same;
+    }
+    return 0;
+}
+
 /* Some points of a frame, all in one group. */
-static HOT void add_frame(struct values_ask *q, uint32_t frame, uint64_t points, uint64_t group)
+static HOT int add_frame(struct values_ask *q, uint32_t frame, uint64_t points, uint64_t group)
 {
     if (q->sums.points != NULL)
         q->sums.points[group] += wm_popcount64(points);
+    if (q->seen != NULL)
+        return add_names(q, frame, points, group);
     if (q->of == NULL)
-        return;
+        return 0;
     const struct frame *const f = open_frame(&q->state->of->b, frame);
     uint64_t with = 0u, sum = 0u;
     if (ADD_UP(f, points, &with, &sum) == 0u)
-        return;
+        return 0;
     q->sums.with[group] += with;
     q->sums.sum[group] += sum;
     if (q->sums.least != NULL) {
         const uint64_t these = points & with_value(f);
         const uint32_t top = f->bits == 0u ? 0u : UINT32_MAX >> (32u - f->bits);
         const int lower = f->base < q->sums.least[group], higher = (uint64_t)f->base + top - f->up > q->sums.most[group];
+        const uint32_t least = lower ? extreme(f, these, UINT64_MAX) : UINT32_MAX, most = higher ? extreme(f, these, 0u) : 0u;
+        if (higher && most < f->base) /* larger than numbers can be */
+            return damaged(q->c, NO_SUCH_VALUE, q->state->block);
         if (lower || higher)
-            note(q, group, lower ? extreme(f, these, UINT64_MAX) : UINT32_MAX, higher ? extreme(f, these, 0u) : 0u);
+            note(q, group, least, most);
     }
+    return 0;
 }
 
 /* One point, whose number is known. */
@@ -698,47 +748,50 @@ static HOT int add_points(struct values_ask *q, uint32_t frame, uint64_t points,
         const uint32_t n = wm_popcount64(points);
         s->first = s->groups == 0u ? group : s->first;
         s->groups = s->groups < 2u && group == s->first ? 1u : 2u;
-        if (s->groups == 2u && n <= FEW && s->small++ == 1u) {
-            if (s->of != NULL)
-                unpack_frame(open_frame(&s->of->b, frame), s->number);
+        if (s->groups == 2u && n <= FEW && q->seen == NULL && s->small++ == 1u) {
+            if (s->of != NULL && unpack_frame(open_frame(&s->of->b, frame), s->number) != 0)
+                return damaged(q->c, NO_SUCH_VALUE, s->block);
             s->quick = s->block * (VALUES_BLOCK / VALUES_FRAME) + frame;
         }
-        if (s->quick == UINT64_MAX || n > FEW)
-            add_frame(q, frame, points, group);
-        else
+        if (s->quick == UINT64_MAX || n > FEW) {
+            if (add_frame(q, frame, points, group) != 0)
+                return -1;
+        } else
             for (; points != 0u; points &= points - 1u)
                 add_number(q, s->number[__builtin_ctzll(points)], group);
         return s->groups == 2u ? spend(q, n * (uint64_t)QUICK) : 0;
     }
     const struct frame *const f = open_frame(&s->by->b, frame);
-    const uint64_t price = VALUES_FRAME + (s->of != NULL ? 8u * open_frame(&s->of->b, frame)->bits : 0u); /* of each name: a nanosecond for each bit to add up */
+    const uint64_t price = VALUES_FRAME + (s->of != NULL && q->seen == NULL ? 8u * open_frame(&s->of->b, frame)->bits : 0u); /* of each name: a nanosecond for each bit to add up */
     while (points != 0u) {
         uint64_t same = 0u;
         const uint32_t number = number_at(f, (uint32_t)__builtin_ctzll(points), &same);
         if (number > q->by->names)
-            return damaged(q->c, "a value stands for a name that isn't there", s->block);
-        if (spend(q, price) != 0)
+            return damaged(q->c, NO_SUCH_NAME, s->block);
+        if (spend(q, price) != 0 || add_frame(q, frame, points & same, group + number) != 0)
             return -1;
-        add_frame(q, frame, points & same, group + number);
         points &= ~same;
     }
     return 0;
 }
 
 /* A whole block whose points are all let through, from what its pages say. */
-static void add_block(struct values_ask *q, uint64_t group)
+static int add_block(struct values_ask *q, uint64_t group)
 {
     const struct values_state *const s = q->state;
     group += s->by != NULL ? s->by->b.e.least : 0u;
     if (q->sums.points != NULL)
         q->sums.points[group] += s->n;
+    if (q->seen != NULL)
+        return add_name(q, s->of != NULL ? s->of->b.e.least : q->name, s->n, group);
     if (s->of == NULL || s->of->b.e.none == s->n)
-        return;
+        return 0;
     const struct values_entry *const e = &s->of->b.e;
     q->sums.with[group] += s->n - e->none;
     q->sums.sum[group] += e->sum;
     if (q->sums.least != NULL)
         note(q, group, e->least, e->most);
+    return 0;
 }
 
 HOT int values_add(struct values_ask *q, const struct wm_run *run, size_t n)
@@ -775,8 +828,9 @@ HOT int values_add(struct values_ask *q, const struct wm_run *run, size_t n)
             group = run[i].prefix;
             if (s->says == NO) {
                 /* on to the next block */
-            } else if (take == s->n && s->says == ALL && (s->by == NULL || s->by->b.e.size == 0u)) {
-                add_block(q, group);
+            } else if (take == s->n && s->says == ALL && (s->by == NULL || s->by->b.e.size == 0u) && (q->seen == NULL || s->of == NULL || s->of->b.e.size == 0u)) {
+                if (add_block(q, group) != 0)
+                    return -1;
             } else {
                 const uint32_t bit = in % VALUES_FRAME;
                 take = take < VALUES_FRAME - bit ? take : VALUES_FRAME - bit;
@@ -856,14 +910,19 @@ HOT int values_read(struct values_ask *q, uint32_t columns, uint64_t from, size_
             return -1;
         for (uint32_t i = 0u; i < s->lanes; i++) {
             struct lane *const l = &s->lane[i];
-            uint32_t v[VALUES_FRAME];
-            if (load(q, l) != 0)
-                return -1;
-            unpack_frame(open_frame(&l->b, frame), v);
+            const uint64_t its = s->block * (VALUES_BLOCK / VALUES_FRAME) + frame;
+            if (l->unpacked != its) { /* else the points asked for last lie in the same one: short tracks, or a condition that only some points meet */
+                l->unpacked = UINT64_MAX;
+                if (load(q, l) != 0)
+                    return -1;
+                if (unpack_frame(open_frame(&l->b, frame), l->number) != 0)
+                    return damaged(q->c, NO_SUCH_VALUE, s->block);
+                l->unpacked = its;
+            }
             for (uint32_t k = 0u; k < take; k++) {
-                if (v[bit + k] > column_most(l->column))
-                    return damaged(q->c, "a value is larger than its column's largest", s->block);
-                out[done + k] |= (uint64_t)v[bit + k] << l->column->shift;
+                if (l->number[bit + k] > column_most(l->column))
+                    return damaged(q->c, NO_SUCH_VALUE, s->block);
+                out[done + k] |= (uint64_t)l->number[bit + k] << l->column->shift;
             }
         }
         done += take;

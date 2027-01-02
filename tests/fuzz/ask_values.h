@@ -1,6 +1,8 @@
-/* ask_values.h: random questions about the values that a .gpt2's points have (step 50), answered by src/measure.c and by plain loops over all points. Part of fuzz_gpt2.c.
- * catches: a sum, a least or a largest value of other points than the ones that count; a point in another group, pixel or span of time; a condition that lets the wrong ones
- * through; answers that depend on the order in which the points are read; and whatever a damaged list, page or block of values makes these questions do. */
+/* ask_values.h: random questions about the values that a .gpt2's points have (step 50) and about its tracks (step 51), answered by src/measure.c and by plain loops over all
+ * points. Part of fuzz_gpt2.c.
+ * catches: a sum, a least or a largest value of other points than the ones that count; a name that is counted twice or not at all; a point in another group, pixel or span of
+ * time; a condition that lets the wrong ones through; a track that lacks a point, or has them in another order; answers that depend on the order in which the points are read;
+ * and whatever a damaged list, page or block makes these questions do. */
 #ifndef ASK_VALUES_H
 #define ASK_VALUES_H
 
@@ -18,6 +20,8 @@
 #include "values.h"
 #include "wm.h"
 
+#define ASK_POINTS 16384u /* files with more points aren't compared */
+
 /* All points of a file, in its order: where they are, when, as the file knows it, and their values, all columns of a point in one number. */
 struct all_points {
     uint64_t n;
@@ -25,6 +29,7 @@ struct all_points {
     const int64_t *times;
     int64_t first, last;
     const struct columns *columns;
+    const struct column *who; /* the category that the tracks are ordered by, or NULL: the file has none */
 };
 
 static uint64_t ask_state;
@@ -144,9 +149,18 @@ static uint32_t group_of(const struct asked *q, const struct all_points *all, ui
     return (uint32_t)(((uint64_t)y << q->ask.zoom >> 24 & 255u) * 256u + ((uint64_t)x << q->ask.zoom >> 24 & 255u));
 }
 
+static int by_size(const void *a, const void *b)
+{
+    const uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
+/* For a column of names `sum` is how many different ones there are. */
 static uint64_t add_up(const struct asked *q, const struct all_points *all, uint32_t groups)
 {
+    static uint64_t names[ASK_POINTS]; /* a group and a name in it, for each point */
     uint64_t meant = 0u;
+    size_t n = 0u;
     memset(right.points, 0, groups * sizeof right.points[0]);
     memset(right.with, 0, groups * sizeof right.with[0]);
     memset(right.sum, 0, groups * sizeof right.sum[0]);
@@ -162,11 +176,17 @@ static uint64_t add_up(const struct asked *q, const struct all_points *all, uint
         right.points[g]++;
         if (number != 0u) {
             right.with[g]++;
-            right.sum[g] += number;
+            if (q->of->category)
+                names[n++] = (uint64_t)g << 32 | number;
+            else
+                right.sum[g] += number;
             right.least[g] = number < right.least[g] ? number : right.least[g];
             right.most[g] = number > right.most[g] ? number : right.most[g];
         }
     }
+    qsort(names, n, sizeof *names, by_size);
+    for (size_t i = 0u; i < n; i++)
+        right.sum[names[i] >> 32] += i == 0u || names[i] != names[i - 1u];
     return meant;
 }
 
@@ -190,6 +210,60 @@ static int see_row(const struct area_row *row, void *ctx)
     return 0;
 }
 
+/* All points name by name, and each name's in the order of their times. */
+static uint32_t tracked[ASK_POINTS];
+static const struct all_points *track_of;
+
+static int by_track(const void *a, const void *b)
+{
+    const uint32_t i = *(const uint32_t *)a, j = *(const uint32_t *)b, x = column_number(track_of->who, track_of->values[i]), y = column_number(track_of->who, track_of->values[j]);
+    if (x != y)
+        return x < y ? -1 : 1;
+    if (track_of->times[i] != track_of->times[j])
+        return track_of->times[i] < track_of->times[j] ? -1 : 1;
+    return i < j ? -1 : i > j;
+}
+
+struct tracks_seen {
+    const struct asked *q;
+    const struct all_points *all;
+    uint64_t every; /* only the first point of a name in so many seconds */
+    int64_t begin, span;
+    uint64_t next, rows;
+    uint32_t name;
+};
+
+/* The next point that comes, or UINT64_MAX. */
+static uint64_t next_in_track(struct tracks_seen *s)
+{
+    while (s->next < s->all->n) {
+        const uint32_t i = tracked[s->next++], name = column_number(s->all->who, s->all->values[i]);
+        if (!is_meant(s->q, s->all, i))
+            continue;
+        if (s->every != 0u) {
+            const int64_t past = s->all->times[i] - s->begin, every = (int64_t)s->every, span = past / every - (past % every < 0);
+            if (s->rows != 0u && name == s->name && span == s->span)
+                continue;
+            s->span = span;
+            s->name = name;
+        }
+        s->rows++;
+        return i;
+    }
+    return UINT64_MAX;
+}
+
+static int see_in_track(const struct area_row *row, void *ctx)
+{
+    struct tracks_seen *const s = ctx;
+    if (s->all->values == NULL)
+        return 0;
+    const uint64_t i = next_in_track(s);
+    if (i == UINT64_MAX || geo_code(row->x, row->y) != s->all->codes[i] || row->time != s->all->times[i] || row->values != s->all->values[i])
+        abort();
+    return 0;
+}
+
 /* Asks one question in all the ways there are. In a damaged file it must only come to an end, and nobody may say that the question makes no sense. */
 static void ask_one_question(const struct tilefile *tf, const struct all_points *all, struct asked *q)
 {
@@ -203,7 +277,8 @@ static void ask_one_question(const struct tilefile *tf, const struct all_points 
         groups = last >= q->begin ? (uint32_t)((last - q->begin) / every) + 1u : 1u;
     }
     const uint64_t meant = known ? add_up(q, all, groups) : 0u;
-    for (int way = 0; way < 3; way++) {
+    const int names = q->of != NULL && q->of->category;
+    for (int way = 0; way < (all->who != NULL ? 4 : 3); way++) {
         struct measured got;
         uint64_t points = 0u, rows = 0u;
         gpt2_set_way_for_test(way);
@@ -212,12 +287,12 @@ static void ask_one_question(const struct tilefile *tf, const struct all_points 
             abort();
         if (st == AREA_OK && !is_tile && (got.groups != groups || (q->ask.every != 0u && got.begin != q->begin)))
             abort();
-        if (known && is_tile) { /* with `of` only the points that have a value there, whose sum begins with the lowest one */
+        if (known && is_tile) { /* with `of` only the points that have a value there, whose sum begins with the lowest one, or how many different names they have */
             uint64_t all_in = 0u;
             for (uint32_t g = 0u; g < groups; g++) {
                 const uint64_t want = q->of != NULL ? right.with[g] : right.points[g];
                 all_in += want;
-                if (pixels[g] != want || (q->of != NULL && got.sums.sum[g] != right.sum[g] - right.with[g]))
+                if (pixels[g] != want || (q->of != NULL && got.sums.sum[g] != right.sum[g] - (names ? 0u : right.with[g])))
                     abort();
             }
             if (points != all_in)
@@ -225,21 +300,34 @@ static void ask_one_question(const struct tilefile *tf, const struct all_points 
         } else if (known) {
             if (memcmp(got.sums.points, right.points, groups * sizeof right.points[0]) != 0)
                 abort();
-            if (q->of != NULL && (memcmp(got.sums.with, right.with, groups * sizeof right.with[0]) != 0 || memcmp(got.sums.sum, right.sum, groups * sizeof right.sum[0]) != 0 ||
-                                  memcmp(got.sums.least, right.least, groups * sizeof right.least[0]) != 0 || memcmp(got.sums.most, right.most, groups * sizeof right.most[0]) != 0))
+            if (q->of != NULL && (memcmp(got.sums.with, right.with, groups * sizeof right.with[0]) != 0 || memcmp(got.sums.sum, right.sum, groups * sizeof right.sum[0]) != 0))
+                abort();
+            if (q->of != NULL && !names &&
+                (memcmp(got.sums.least, right.least, groups * sizeof right.least[0]) != 0 || memcmp(got.sums.most, right.most, groups * sizeof right.most[0]) != 0))
                 abort();
         }
         if (st == AREA_OK || is_tile)
             measured_free(&got);
-        if (is_tile || q->by != NULL || q->ask.every != 0u || q->of != NULL)
+        if (is_tile)
             continue;
-        st = measure_points(tf, NULL, &q->ask, &points, why, sizeof why);
+        struct measure plain = q->ask; /* the same points as rows */
+        plain.of = plain.by = NULL;
+        plain.every = 0u;
+        st = measure_points(tf, NULL, &plain, &points, why, sizeof why);
         if (st == MEASURE_WRONG || (known && (st != AREA_OK || points != meant)))
             abort();
         struct rows_seen seen = {.q = q, .all = all};
         const struct measure_list list = {.times = 1, .values = 1, .limit = all->n + 1u, .row = see_row, .ctx = &seen};
-        st = measure_rows(tf, NULL, &q->ask, &list, &rows, why, sizeof why);
+        st = measure_rows(tf, NULL, &plain, &list, &rows, why, sizeof why);
         if (st == MEASURE_WRONG || (known && (st != AREA_OK || rows != meant)))
+            abort();
+        if (all->who == NULL)
+            continue;
+        struct tracks_seen came = {.q = q, .all = all, .every = ask_below(2u) != 0u ? 0u : 1u + ask_below(1u + ((uint64_t)(all->last - all->first) >> ask_below(8u))),
+                                   .begin = q->ask.has_time ? q->ask.t0 : 0};
+        const struct measure_list by_name = {.times = 1, .values = 1, .tracks = 1, .every = came.every, .limit = all->n + 1u, .row = see_in_track, .ctx = &came};
+        st = measure_rows(tf, NULL, &plain, &by_name, &rows, why, sizeof why);
+        if (st == MEASURE_WRONG || (known && (st != AREA_OK || next_in_track(&came) != UINT64_MAX || rows != came.rows)))
             abort();
     }
     gpt2_set_way_for_test(0);
@@ -252,6 +340,12 @@ static void ask_about_values(const struct tilefile *tf, const struct all_points 
     const struct columns *const cs = all->columns;
     const struct area_box world = {.x1 = UINT32_MAX, .y1 = UINT32_MAX};
     const struct wm_params *const p = wm_get_params(tilefile_wm(tf));
+    if (all->who != NULL && all->values != NULL) {
+        for (uint32_t i = 0u; i < all->n; i++)
+            tracked[i] = i;
+        track_of = all;
+        qsort(tracked, (size_t)all->n, sizeof *tracked, by_track);
+    }
     ask_state = seed;
     if (ask_below(2u) != 0u) { /* whole steps of the file: only such a window is read from the points by time */
         const int64_t step = p->t_step;
@@ -277,7 +371,7 @@ static void ask_about_values(const struct tilefile *tf, const struct all_points 
         q.text[size] = '\0';
         q.ask.where = q.conditions != 0u ? q.text : NULL;
         const struct column *const of = &cs->c[ask_below(cs->n)], *const by = &cs->c[ask_below(cs->n)];
-        if (!of->category && ask_below(4u) != 0u) {
+        if (ask_below(4u) != 0u) {
             q.of = of;
             q.ask.of = of->name;
         }

@@ -1,6 +1,6 @@
 """For step-45.sh: a web server that sends files (tests/wasm/range_server.py), the browser reader without a browser (tests/wasm/ask.mjs)
 that reads from it, gpstiles' own server to compare with, and random questions about the places and times that a dataset has."""
-import atexit, http.client, json, math, os, pathlib, random, re, struct, subprocess, threading, urllib.parse, zlib
+import atexit, collections, concurrent.futures, http.client, json, math, os, pathlib, random, re, struct, subprocess, threading, urllib.parse, zlib
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 WORLD = "-180,-85.05112877980659,180,85.05112877980659"
@@ -252,7 +252,8 @@ class Questions:
 
 
 class Values(Questions):
-    """Random questions about the points' values: sums and averages of all points, by name or by time; map tiles, counts and lists of the points that meet conditions."""
+    """Random questions about the points' values: sums, averages and how many different names there are, of all points, by name or by time; map tiles, counts and lists of the
+    points that meet conditions."""
 
     def __init__(self, native, name, seed, area=WORLD):
         super().__init__(native, name, seed, area)
@@ -278,7 +279,7 @@ class Values(Questions):
             ask["where"] = ";".join(f"{c}:{self.condition(c)}" for c in some)
         if self.first is not None and rng.random() < 0.6:
             ask["t0"], ask["t1"] = self.window()
-        number = rng.choice([*self.numbers, *self.numbers, None])
+        number = rng.choice([*self.numbers, *self.numbers, *self.names, None])  # or how many different names there are
         kind = rng.choice(["values"] * 5 + ["tile"] * 4 + ["count", "list"])
         if kind == "tile":
             z, x, y = self.tile()
@@ -296,6 +297,8 @@ class Values(Questions):
             how = rng.random()
             if how < 0.35 and self.names:
                 ask["by"] = rng.choice(list(self.names))
+                if rng.random() < 0.5:
+                    ask["limit"] = rng.choice([1, 10, 1000])
             elif how < 0.7 and self.first is not None:
                 ask["every"] = max(1, ((ask["t1"] - ask["t0"]) if "t0" in ask else self.last - self.first) // rng.randint(1, 300))
                 if rng.random() < 0.7:  # whole time steps: a file that doesn't know the seconds refuses others
@@ -303,6 +306,39 @@ class Values(Questions):
             if rng.random() < 0.3:
                 ask["format"] = "csv"
         return f"{api}/{kind}?{urllib.parse.urlencode(ask)}"
+
+
+def like_the_server(program, site, files, seed):
+    """600 random questions about the values of each of these files, {id: path in the folder `site`}, to the browser reader and to `program`. The answers must be the same, though
+    the web server gives a wrong one in ten times. How many there were, by kind."""
+    def ask(job):
+        name, seed, tight = job
+        here, web, c = Native(program, site / files[name]), Web(site), collections.Counter()
+        q, reader = Values(here, name, seed), Reader(**({"KEEP": 1, "MOST": 6, "STORE": 3} if tight else {}))
+        web.tell(faults=0.1, seed=seed)
+        for i in range(0, 200, 10):
+            if i % 40 == 0:
+                if i > 0:
+                    reader.close_dataset(name)
+                said = reader.open(web.url(files[name]))
+                assert not said["errors"], said
+            paths = [q.one() for _ in range(10)]
+            for path, got in zip(paths, reader.view(paths) if tight else [reader.get(p) for p in paths]):
+                want = here.get(path)
+                if got["status"] in (500, 502, 503, 504) and want[0] == 200:  # one part was refused three or five times in a row: the page says so, and it can be asked again
+                    c["refused at first"] += 1
+                    got = reader.get(path)
+                assert same(want, got), (name, path, want[0], want[2][:200], got["status"], got["body"][:200])
+                c["same"] += 1
+                c["values"] += want[0] == 200 and ("/values?" in path or "of=" in path or "where=" in path)
+                c["different"] += want[0] == 200 and any(f"of={k}" in path for k in q.names)
+        c["wrong answers of the server"] = sum(v for k, v in web.tell()["faults"].items() if k != "store")
+        for p in (reader, here, web):
+            p.close()
+        return c
+
+    with concurrent.futures.ThreadPoolExecutor(9) as pool:
+        return sum(pool.map(ask, ((name, seed + 7 * k, k % 2 == 1) for k in range(3) for name in files)), collections.Counter())
 
 
 class Zonal:

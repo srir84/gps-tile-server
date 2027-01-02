@@ -1,5 +1,5 @@
-"""Tests of points that have values: numbers and names beside their place and time (step 50). The right answers are worked out here from the
-rows that went into the files, in whole numbers and with Python's fractions."""
+"""Tests of points that have values: numbers and names beside their place and time (step 50), and of their tracks (step 51). The right answers
+are worked out here from the rows that went into the files, in whole numbers and with Python's fractions."""
 from __future__ import annotations
 
 import csv
@@ -129,12 +129,12 @@ def file(ships: Ships, tmp_path_factory: pytest.TempPathFactory) -> pathlib.Path
 
 
 def _same(got: gt.Measure, want: tuple) -> None:
-    numbers = [None if isinstance(v, float) and v != v else v for v in got[1:]]
-    assert numbers == list(want) and all(type(v) in (int, float, type(None)) for v in numbers), (got, want)
+    numbers = [None if isinstance(v, float) and v != v else v for v in got[1:7]]
+    assert got.different is None and numbers == list(want) and all(type(v) in (int, float, type(None)) for v in numbers), (got, want)
 
 
 def _group(m: gt.Measure, i: int) -> gt.Measure:
-    return gt.Measure(None, *(a[i].item() for a in m[1:]))
+    return gt.Measure(None, *(a[i].item() for a in m[1:7]))
 
 
 def test_answers_about_values(ships: Ships, file: pathlib.Path) -> None:
@@ -157,7 +157,7 @@ def test_answers_about_values(ships: Ships, file: pathlib.Path) -> None:
             for i, name in enumerate(there):
                 _same(_group(by, i), ships.told(m & (ships.kind == NAMES.index(name)), of))
             only = ds.measure(bbox, by="kind", **more)
-            assert (only.points == by.points).all() and only[2:] == (None,) * 5
+            assert (only.points == by.points).all() and only[2:] == (None,) * 6
             step = int(r.choice([3600, 5000, 86400]))
             along = ds.measure(bbox, of=of, every=step if turn % 3 else datetime.timedelta(seconds=step), **more)
             begin = more.get("t0", int(ships.t.min()) // step * step)
@@ -255,13 +255,14 @@ def _csv_file(folder: pathlib.Path, columns: dict[str, list], options: list[str]
     out.writerows(zip(*columns.values()))
     (folder / "rows.csv").write_text(text.getvalue(), encoding="utf-8")
     said = _cli("import", "--lon-col", "lon", "--lat-col", "lat", "--time-col", "t", *options, "-o", folder / "rows.pts", folder / "rows.csv")
-    _cli("build", "--seconds", "--by-time", "--time-step", 60, "-o", folder / "text.gpt2", folder / "rows.pts")
+    tracks = ["--tracks", "kind"] if "kind" in columns else []
+    _cli("build", "--seconds", "--by-time", *tracks, "--time-step", 60, "-o", folder / "text.gpt2", folder / "rows.pts")
     return folder / "text.gpt2", said
 
 
 def test_the_same_file_from_every_kind_of_column(ships: Ships, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """catches: a number that arrives a unit off because it was kept in 32 bits or as a decimal, a null that becomes a value, names that are mixed up from
-    one batch to the next or that only a dictionary knows, `values`, `by_time` or `seconds` lost on the way (step 50)"""
+    one batch to the next or that only a dictionary knows, `values`, `by_time`, `seconds` or `tracks` lost on the way (steps 50, 51)"""
     pa, pd, duckdb = (pytest.importorskip(m) for m in ("pyarrow", "pandas", "duckdb"))
     monkeypatch.setattr(_ingest, "_BATCH_ROWS", 2000)
     n = 9000
@@ -270,7 +271,7 @@ def test_the_same_file_from_every_kind_of_column(ships: Ships, tmp_path: pathlib
     fathoms = [None if none else v for none, v in zip(ships.no_depth[:n].tolist(), ships.fathoms[:n].tolist())]
     text, said = _csv_file(tmp_path, {"lon": [repr(v) for v in lon.tolist()], "lat": [repr(v) for v in lat.tolist()], "t": t.tolist(), "speed": exact, "kind": kinds,
                                       "depth": fathoms}, ["--value", "speed=speed:1:0..102.2", "--category", "kind=kind", "--value", "depth=depth:0:-500..500"])
-    options = {"seconds": True, "by_time": True, "time_step": 60}
+    options = {"seconds": True, "by_time": True, "tracks": "kind", "time_step": 60}
     speed, kind, depth = (gt.Number, {"decimals": 1, "low": 0, "high": Decimal("102.2")}), (gt.Category, {}), (gt.Number, {"low": -500, "high": 500})
 
     def spec(**source: object) -> dict:
@@ -449,6 +450,96 @@ def test_a_server_says_the_same(ships: Ships, file: pathlib.Path) -> None:
             srv.values(of="speed", snapshot="0" * len(version))
         with pytest.raises(ValueError, match="a whole number of seconds"):
             srv.values(every=1.9)
+        with pytest.raises(TypeError):
+            srv.values(by="kind", limit=1.9)
+
+
+def _order(ships: Ships) -> np.ndarray:
+    """The points as tracks: first those without a name, then name by name as their bytes come, and each one's by time and then by place."""
+    known = sorted((n for n in NAMES if n is not None), key=str.encode)
+    number = np.array([known.index(n) + 1 if n is not None else 0 for n in NAMES])[ships.kind]
+    place = np.zeros(N, dtype=np.uint64)
+    for bit in range(32):
+        place |= (ships.x.astype(np.uint64) >> np.uint64(bit) & np.uint64(1)) << np.uint64(2 * bit)
+        place |= (ships.y.astype(np.uint64) >> np.uint64(bit) & np.uint64(1)) << np.uint64(2 * bit + 1)
+    return np.lexsort((place, ships.t, number))
+
+
+def test_tracks(ships: Ships, tmp_path: pathlib.Path) -> None:
+    """catches: a ship's track that has another one's points, lacks some, or isn't in the order of time; the first point of an hour that isn't the first one;
+    or a number of rows that only the conditions tell, not the hours (step 51)"""
+    pa = pytest.importorskip("pyarrow")
+    r, order = np.random.default_rng(51), _order(ships)
+    with gt.open(ships.file(tmp_path / "tracks.gpt2", tracks="kind", time_step=60)) as ds:
+        assert ds.info().tracks == "kind" and ds.info().time_step == 1
+        assert ds.tracks().columns == ("lon", "lat", "time", "kind") and len(ds.tracks()) == N
+        names = ds.columns["kind"].names
+        for i in range(30):
+            ask, m = ships.question(r)
+            every = None if i % 3 == 0 else int(r.integers(1, 40_000)) if i % 3 == 1 else datetime.timedelta(hours=6)
+            seconds = int(every / datetime.timedelta(seconds=1)) if isinstance(every, datetime.timedelta) else every
+            some = order[m[order]]
+            if seconds is not None:  # the first one of each name in each span
+                span = (ships.t[some] - ask.get("t0", 0)) // seconds
+                some = some[[k == 0 or (ships.kind[some[k]], span[k]) != (ships.kind[some[k - 1]], span[k - 1]) for k in range(some.size)]]
+            rows = ds.tracks(every=every, columns=["x", "y", "time", "row", "kind", "speed", "depth"], **ask)
+            assert (every is None) == ("a point every" not in repr(rows))  # to be shown they aren't counted
+            got = rows.to_numpy(threads=[None, 1, 4][int(r.integers(3))])
+            assert len(rows) == some.size and got["row"].tolist() == list(range(some.size))
+            assert (got["time"].astype(np.int64) == ships.t[some]).all() and (got["x"] == ships.x[some]).all() and (got["y"] == ships.y[some]).all()
+            assert got["kind"].tolist() == [NAMES[k] for k in ships.kind[some]]
+            assert np.array_equal(got["speed"], np.where(ships.has_speed, ships.speed / 10, np.nan)[some], equal_nan=True)
+            assert np.array_equal(got["depth"], np.where(ships.has_depth, ships.depth, np.nan)[some], equal_nan=True)
+            table = pa.table(rows)  # as a stream, in batches
+            assert table["row"].to_pylist() == list(range(some.size)) and table["kind"].to_pylist() == got["kind"].tolist()
+            assert table.equals(rows.to_arrow())
+        # One ship's way, as many of its points as are wanted.
+        k = names.index("Tanker")
+        way = next(iter(ds.tracks(where={"kind": "Tanker"})))
+        mine = order[ships.kind[order] == NAMES.index("Tanker")]
+        assert k >= 0 and (way["time"].astype(np.int64) == ships.t[mine]).all() and set(way["kind"]) == {"Tanker"}
+
+
+def test_how_many_different_names(ships: Ships, tmp_path: pathlib.Path) -> None:
+    """catches: names that are counted once for each of their points or groups, points without one that count as one, or a server that says something else (step 51)"""
+    r = np.random.default_rng(52)
+    none = len(NAMES) - 1
+    for name, more in (("plain", {}), ("tracked", {"tracks": "kind"}), ("timed", {"by_time": True})):
+        with gt.open(ships.file(tmp_path / f"{name}.gpt2", seconds=True, time_step=60, **more)) as ds, ds.serve() as srv:
+            for _ in range(12):
+                ask, m = ships.question(r)
+                has = m & (ships.kind != none)
+                got = ds.measure(of="kind", **ask)
+                assert got == (None, m.sum(), has.sum(), None, None, None, None, np.unique(ships.kind[has]).size)
+                start = ask.get("t0", FIRST - FIRST % 86400)
+                days = ds.measure(of="kind", every=86400, **ask)
+                day = (ships.t - start) // 86400
+                assert days.different.tolist() == [np.unique(ships.kind[has & (day == d)]).size for d in range(days.group.size)]
+                assert days.with_value.sum() == has.sum() and days.sum is None and days.avg is None
+                z, i = 6, int(r.integers(N))
+                x, y = int(ships.x[i]) >> 26, int(ships.y[i]) >> 26
+                ask, m = ships.question(r, place=False)
+                cells = ds.tile(z, x, y, of="kind", **ask)
+                inside = m & (ships.x >> 26 == x) & (ships.y >> 26 == y) & (ships.kind != none)
+                cell = (ships.y[inside] >> 18 & 255) * 256 + (ships.x[inside] >> 18 & 255)
+                pairs = np.unique(cell * 100 + ships.kind[inside])
+                assert (cells.different.ravel() == np.bincount(pairs // 100, minlength=65536)).all() and cells.avg is None
+                assert (cells.with_value.ravel() == np.bincount(cell, minlength=65536)).all()
+                tile = srv.counts_tile(z, x, y, of="kind", **ask)
+                assert (tile.sums == cells.different).all() and (tile.grid == cells.with_value).all() and tile.base == 0
+            said = srv.values(of="kind")
+            assert (said["points"], said["with_value"], said["different"]) == (N, (ships.kind != none).sum(), none)
+            count = np.bincount(ships.kind, minlength=none + 1)
+            top = srv.values(by="kind", limit=3)  # the points without a name take nobody's place
+            assert (top["different"], top["groups_in_all"]) == (none, none + 1) and top["groups"][3]["name"] is None
+            assert [g["points"] for g in top["groups"]] == sorted(count[:none].tolist(), reverse=True)[:3] + [count[none]]
+            if name == "tracked":
+                rows = list(csv.reader(io.StringIO(srv.export_csv(by_track=True, every=datetime.timedelta(hours=1), include_time=True, include_values=True, where={"kind": "Tanker"}))))
+                mine = np.unique(ships.t[ships.kind == NAMES.index("Tanker")] // 3600)
+                assert len(rows) - 1 == mine.size and rows[0][:3] == ["lon", "lat", "time_utc"]
+                with pytest.raises(ValueError, match="a whole number of seconds"):
+                    srv.export_csv(by_track=True, every=0.5)
+                assert [int(datetime.datetime.fromisoformat(row[2].replace("Z", "+00:00")).timestamp()) // 3600 for row in rows[1:]] == mine.tolist()  # Python 3.10 can't read the Z
 
 
 def test_refusals_say_what_to_do(ships: Ships, file: pathlib.Path, tmp_path: pathlib.Path) -> None:
@@ -485,9 +576,13 @@ def test_refusals_say_what_to_do(ships: Ships, file: pathlib.Path, tmp_path: pat
             (ValueError, "'kind:Tanker;depth' can't be a column", lambda: ds.count(where={"kind:Tanker;depth": 5})),
             (ValueError, "nan isn't a number that a point can have", lambda: ds.count(where={"speed": float("nan")})),
             (ValueError, "has a zero character", lambda: ds.count(where={"kind": "Tanker\0Cargo"})),
-            (ValueError, "no column of numbers 'kind', only speed, depth", lambda: ds.measure(of="kind")),
+            (ValueError, "no column 'wind', only speed, kind, depth", lambda: ds.measure(of="wind")),
             (ValueError, "no column of names 'speed', only kind", lambda: ds.measure(by="speed")),
-            (ValueError, "no column of numbers 'speed', only no numbers at all", lambda: plain.tile(0, 0, 0, of="speed")),
+            (ValueError, "no column 'speed', only their places and times", lambda: plain.tile(0, 0, 0, of="speed")),
+            (gt.GpstilesError, "the points have no tracks: gpstiles build makes them with --tracks CATEGORY", lambda: ds.tracks().to_numpy()),
+            (ValueError, "tracks: 'b' is no Category in values, only a",
+             lambda: gt.from_numpy(lon, lat, t, out=out, tracks="b", values={"a": gt.Category(list("vwxyz")), "b": gt.Number(lon)})),
+            (ValueError, "a whole number of seconds", lambda: ds.tracks(every=0)),
             (ValueError, "by or every, not both", lambda: ds.measure(by="kind", every=60)),
             (ValueError, "a whole number of seconds", lambda: ds.measure(every=0.5)),
             (ValueError, "a whole number of seconds", lambda: ds.measure(every=2 ** 64 + 3600)),

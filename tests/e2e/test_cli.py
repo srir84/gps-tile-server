@@ -74,7 +74,7 @@ def test_help_and_usage_errors_say_what_the_help_file_says():
     texts = dict(part.split("\n", 1) for part in ("\n" + text).split("\n@ ")[1:])
     texts = {name: body.rstrip("\n") + "\n" for name, body in texts.items()}
     commands = [name for name in texts if name not in ("help", "version")]
-    assert len(commands) == 13 and all(f"\n  {name} " in texts["help"] for name in commands), commands
+    assert len(commands) == 14 and all(f"\n  {name} " in texts["help"] for name in commands), commands
     assert run("help").stdout == run("--help").stdout == run("help", "help").stdout == run("help", "nonsense").stdout == texts["help"]
     for name in commands + ["version"]:
         assert run("help", name).stdout == run(name, "--help").stdout == texts[name], name
@@ -97,7 +97,7 @@ def test_a_usage_line_names_every_option():
     usage = {name: text.split("\n")[0] for name, text in texts.items() if name != "help"}
     _, add, drop, gc = re.split(r"\b(?:add|drop|gc) (?=MANIFEST)", usage.pop("manifest"))
     usage |= {"manifest add": add, "manifest drop": drop, "manifest gc": gc, "version": usage["version"].removesuffix(" | --version")}
-    assert len(usage) == 16, sorted(usage)
+    assert len(usage) == 17, sorted(usage)
 
     def takes(asked):
         command, name = asked

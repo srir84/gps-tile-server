@@ -63,9 +63,9 @@ git show "${step12}:src/render.c" > "$cross_dir/src/render.c" || fail "can't rea
 env -u MAKEFLAGS -u MFLAGS make -C "$cross_dir" -s all B="$cross_dir/build" > /dev/null 2>&1 || fail "step 13 cross-build against step 12 render.c failed"
 ok "working tree links cleanly against step 12's src/render.c"
 
-# 3. tools/embed.sh without python3, and an empty file.
-touch "$tmp_dir/empty.css"
-PYTHON=/nonexistent-py sh tools/embed.sh src/help.txt www/index.html www/app.css www/app.js "$tmp_dir/empty.css" > "$tmp_dir/www_uncomp.c" || fail "embed.sh without python3 failed"
+# 3. tools/embed.sh without python3, and an empty file. What comes after www is its name in the program, where there is room for 23 characters (src/www.h).
+mkdir "$tmp_dir/www" && cp www/index.html www/app.css www/app.js "$tmp_dir/www/" && touch "$tmp_dir/www/empty.css"
+(cd "$tmp_dir" && PYTHON=/nonexistent-py sh "$ROOT/tools/embed.sh" "$ROOT/src/help.txt" www/index.html www/app.css www/app.js www/empty.css) > "$tmp_dir/www_uncomp.c" || fail "embed.sh without python3 failed"
 cc -std=c11 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror -Isrc -c "$tmp_dir/www_uncomp.c" -o "$tmp_dir/www_uncomp.o" || fail "embed.sh's output without python3 failed C11 compile"
 ok "tools/embed.sh without python3 (and with an empty file) compiles cleanly under C11 -Werror"
 

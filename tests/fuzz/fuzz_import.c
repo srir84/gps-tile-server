@@ -37,7 +37,7 @@ static void fuzz_values(const uint8_t *data, size_t size)
     const uint8_t how = data[0];
     const int raw = (how & 1u) != 0u;
     const size_t list = raw && size > 2u ? 2u + data[1] % (size - 1u) : 1u, slen = size - list; /* the names, then the records */
-    unsigned char out_buf[4096];
+    unsigned char out_buf[3u * 4096u + 1u]; /* a row of 8 bytes gives 24 */
     struct import_values v = {.columns = {.n = 2u,
                                           .c = {{.name = "speed", .decimals = how >> 1 & 7u, .lowest = how & 16u ? -1000 : 0, .most = how & 32u ? 1u << 20 : 1023u},
                                                 {.name = "type", .category = 1, .lowest = 1, .most = 1u + (how >> 6)}}},
@@ -46,7 +46,7 @@ static void fuzz_values(const uint8_t *data, size_t size)
     struct import_diag diag = {0};
     char why[200] = "";
     const uint32_t bits = columns_lay_out(&v.columns);
-    if (slen == 0u || slen > sizeof out_buf)
+    if (slen == 0u || slen > 4096u)
         return;
     unsigned char *const sb = malloc(slen);
     if (sb == NULL)

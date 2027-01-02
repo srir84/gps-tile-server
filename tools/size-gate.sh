@@ -96,7 +96,7 @@ max_delta = int(sys.argv[5]) if sys.argv[5] != "" else None
 min_arm64_gap = int(sys.argv[6]) if sys.argv[6] != "" else None
 label = sys.argv[7] or cand_in.name
 summary_path = pathlib.Path(sys.argv[8]) if sys.argv[8] else None
-ROOM_PLAN = {"macOS": 3072, "AArch64": 3072, "X86-64": 3072}
+ROOM_PLAN = {"macOS": 0, "AArch64": 0, "X86-64": 0}
 min_gap = sys.argv[9] or None  # a number of bytes, or "plan"
 
 
@@ -159,12 +159,17 @@ def inspect_elf(bin_path: pathlib.Path, size_bytes: int, ceiling: int):
         return info
     page = info["min_align"] = min(seg["align"] for seg in loads)
     spare = []
+    # tools/release.sh pads in memory: in the file each part starts right after the one before it, wherever that is in a page. In an
+    # ordinary file the code begins and ends on a page. So if it doesn't, no part is padded up to one, also if it starts there by chance.
+    packed_code = any(
+        ("E" in cur["flg"]) != ("E" in nxt["flg"]) and "W" not in nxt["flg"] and nxt["off"] % page != 0
+        for cur, nxt in zip(loads, loads[1:])
+    )
     for cur, nxt in zip(loads, loads[1:]):
         gap = nxt["off"] - (cur["off"] + cur["filesz"])
-        # tools/release.sh pads in memory: in the file each part starts right after the one before it, wherever that is in a page.
-        # An ordinary file does so by chance at most with its read-only-after-start data, which then isn't padded in memory.
-        in_memory = gap < 128 and nxt["off"] % page != 0 and (relro is None or relro[0] != nxt["off"] or relro[4] > relro[3])
-        if not in_memory:
+        # An ordinary file leaves no gap by chance at most before its read-only-after-start data, which then isn't padded in memory.
+        by_chance = nxt["off"] % page == 0 or (relro is not None and relro[0] == nxt["off"] and relro[4] <= relro[3])
+        if gap >= 128 or (by_chance and not packed_code):
             spare.append(gap % page)
     info["packed"] = not spare
     # Whatever grows can also move each later section to its next aligned address.

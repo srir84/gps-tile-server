@@ -229,7 +229,7 @@ def test_the_library_is_a_guest():
     starting threads, installing handlers, printing or ending the program"""
     header = re.sub(r"/\*.*?\*/", "", (ROOT / "include" / "gpstiles.h").read_text(encoding="utf-8"), flags=re.S)
     want = set(re.findall(r"GPSTILES_API[^;(]*?\b(gpstiles_\w+)\(", header))
-    assert len(want) == 22, want
+    assert len(want) == 23, want
     folder = gpslib.PATH.parent
     mac = sys.platform == "darwin"
     listing = {"shared": ["nm", "-gU", gpslib.PATH] if mac else ["nm", "-D", "--defined-only", gpslib.PATH],

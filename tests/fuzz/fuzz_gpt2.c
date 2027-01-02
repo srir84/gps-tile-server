@@ -4,7 +4,7 @@
  * cross-oracle (DESIGN §12.9, TESTING §9).
  * catches: .gpt2 parser crashes/UB/OOB, verify-vs-open divergence, transposed tile pixels, shifted
  * histogram bins, wrong counts of a window that begins and ends within time steps, a point with another time than its own, corrupt
- * superblocks, WM chunks or seconds escaping full scans, and wrong answers about the points' values (ask_values.h). */
+ * superblocks, WM chunks or seconds escaping full scans, and wrong answers about the points' values and tracks (ask_values.h). */
 #define _POSIX_C_SOURCE 200809L
 
 #include "fuzz_targets.h"
@@ -25,16 +25,17 @@
 #include "rows_in_box.h"
 #include "threadctx.h"
 #include "tilefile.h"
+#include "tracks.h"
 #include "verify.h"
 #include "wm.h"
 
 #define FUZZ_GPT2_CTRL_LEN 16u
-#define FUZZ_GPT2_ORACLE_MAX_N 16384u
+#define FUZZ_GPT2_ORACLE_MAX_N ASK_POINTS
 
 static uint64_t g_tile_counts[GPT2_TILE_PIXELS];
 static uint64_t g_tile_counts_t[GPT2_TILE_PIXELS];
 
-static uint64_t g_gpt2_verified_hits, g_gpt2_by_time_hits, g_gpt2_seconds_hits, g_gpt2_values_hits;
+static uint64_t g_gpt2_verified_hits, g_gpt2_by_time_hits, g_gpt2_seconds_hits, g_gpt2_values_hits, g_gpt2_tracks_hits;
 
 uint64_t fuzz_gpt2_verified_hits(void)
 {
@@ -54,6 +55,11 @@ uint64_t fuzz_gpt2_seconds_hits(void)
 uint64_t fuzz_gpt2_values_hits(void)
 {
     return g_gpt2_values_hits;
+}
+
+uint64_t fuzz_gpt2_tracks_hits(void)
+{
+    return g_gpt2_tracks_hits;
 }
 
 static void fuzz_abort(void)
@@ -149,27 +155,66 @@ static uint8_t *section_record(uint8_t *buf, const char *name)
     return NULL;
 }
 
-/* The points' values: each block's CRC-32 in the entry of its page. The pages' and the list's own make the section's, and that one goes into each of them. With `sums` an
- * entry also gets what its block's numbers lead to, if they are packed as they must be: then the file has other values, and without the points by time it is right again.
- * by_place, by_time: blocks; those by time have in_block[] points. */
-static void repair_values(uint8_t *buf, size_t size, uint8_t *rec, uint64_t by_place, uint64_t by_time, const uint16_t *in_block, int sums)
+/* The section with the points' values, or that with their tracks. */
+struct lanes {
+    uint8_t *rec;    /* in the file's header */
+    uint32_t head;   /* bytes in front of the pages, */
+    uint64_t others; /* of which so many, the first ones, tell of no blocks */
+    uint32_t columns, names[COLUMNS_ROOM]; /* how many names each one has; 0: it is no category */
+};
+
+/* The list of columns says it. Returns 0 if there is none, or it can't be read. */
+static int lanes_of_values(uint8_t *buf, size_t size, struct lanes *l)
+{
+    *l = (struct lanes){.rec = section_record(buf, GPT2_VALUES)};
+    const uint64_t off = l->rec != NULL ? le64(l->rec + 8) : 0u, len = l->rec != NULL ? le64(l->rec + 16) : 0u;
+    if (!range_ok(size, off, len) || len <= COLUMNS_HEAD)
+        return 0;
+    l->columns = le32(buf + off + 4);
+    l->head = le32(buf + off + 8);
+    if (l->columns == 0u || l->columns > COLUMNS_MOST || l->head < COLUMNS_HEAD + l->columns * COLUMNS_RECORD || l->head > len)
+        return 0;
+    for (uint32_t c = 0u; c < l->columns; c++) {
+        const uint8_t *const column = buf + off + COLUMNS_HEAD + c * COLUMNS_RECORD;
+        l->names[c] = column[52] == 2u ? le32(column + 44) : 0u;
+    }
+    return 1;
+}
+
+static int lanes_of_tracks(uint8_t *buf, size_t size, const struct lanes *values, struct lanes *l)
+{
+    *l = (struct lanes){.rec = section_record(buf, GPT2_TRACKS), .head = TRACKS_HEAD, .columns = TRACK_VALUES};
+    const uint64_t off = l->rec != NULL ? le64(l->rec + 8) : 0u, len = l->rec != NULL ? le64(l->rec + 16) : 0u;
+    if (!range_ok(size, off, len) || len < TRACKS_HEAD || le32(buf + off + 4) >= values->columns)
+        return 0;
+    const uint32_t who = le32(buf + off + 4);
+    l->others = tracks_pages(values->names[who]);
+    for (uint32_t c = 0u; c < values->columns; c++)
+        if (c != who)
+            l->names[l->columns++] = values->names[c];
+    return 1;
+}
+
+/* Each block's CRC-32 in the entry of its page. The pages' and the head's own make the section's, and that one goes into each of them. With `sums` an entry also gets what its
+ * block's numbers lead to, if they are packed as they must be: then the file has other values, and if it has its points only by place it is right again.
+ * blocks, by_time: how many the section has in its first order and by time; those by time have in_block[] points. */
+static void repair_lanes(uint8_t *buf, size_t size, const struct lanes *l, uint64_t in_first, uint64_t by_time, const uint16_t *in_block, int sums)
 {
     static uint32_t v[VALUES_BLOCK];
     static uint8_t block[VALUES_BLOCK_BYTES + 8u], again[VALUES_BLOCK_BYTES + 8u];
+    uint8_t *const rec = l->rec;
     const uint64_t off = le64(rec + 8), len = le64(rec + 16), n = le64(buf + 24);
-    if (!range_ok(size, off, len) || len <= COLUMNS_HEAD || by_place > size || by_time > size)
+    if (in_first > size || by_time > size)
         return;
-    const uint32_t columns = le32(buf + off + 4), list = le32(buf + off + 8);
-    if (columns == 0u || columns > COLUMNS_MOST || list < COLUMNS_HEAD + columns * COLUMNS_RECORD || list > len)
-        return;
-    const uint64_t first_pages = values_pages(by_place, columns), pages = first_pages + values_pages(by_time, columns);
+    const uint32_t columns = l->columns, list = l->head;
+    const uint64_t first_pages = l->others + values_pages(in_first, columns), pages = first_pages + values_pages(by_time, columns);
     if (pages > (len - list) / VALUES_PAGE)
         return;
     uint8_t *const page = buf + off + list;
-    for (uint64_t j = 0u; j < pages; j++) {
+    for (uint64_t j = l->others; j < pages; j++) {
         uint64_t at = le64(page + j * VALUES_PAGE);
         const int timed = j >= first_pages;
-        const uint64_t blocks = (j - (timed ? first_pages : 0u)) / columns * VALUES_PAGE_BLOCKS;
+        const uint64_t in_order = j - (timed ? first_pages : l->others), blocks = in_order / columns * VALUES_PAGE_BLOCKS;
         for (uint32_t i = 0u; i < VALUES_PAGE_BLOCKS; i++) {
             uint8_t *const entry = page + j * VALUES_PAGE + 8u + i * VALUES_ENTRY;
             const uint32_t head = le32(entry), bytes = head & 0xFFFFu;
@@ -183,7 +228,7 @@ static void repair_values(uint8_t *buf, size_t size, uint8_t *rec, uint64_t by_p
                 memcpy(block, buf + at, bytes);
                 if (values_block_ok(block, &e, in)) {
                     values_unpack(block, &e, in, v);
-                    values_pack(v, in, buf[off + COLUMNS_HEAD + j % columns * COLUMNS_RECORD + 52u] == 2u, again, &want);
+                    values_pack(v, in, l->names[in_order % columns] != 0u, again, &want);
                     if (want.size == bytes && memcmp(again, block, bytes) == 0) {
                         put32(entry, bytes | want.none << 16);
                         put32(entry + 8, want.least);
@@ -386,10 +431,14 @@ static int repair_gpt2_crcs(uint8_t *buf, size_t size, int fix_wm_struct, int sk
         }
     }
 
-    /* 6. The points' values. */
-    rec = section_record(buf, GPT2_VALUES);
-    if (rec != NULL && skip_section != 9)
-        repair_values(buf, size, rec, B, by_time, in_block, fix_wm_struct && by_time <= sizeof in_block / sizeof *in_block);
+    /* 6. The points' values, and their tracks. */
+    struct lanes values, tracks;
+    if (lanes_of_values(buf, size, &values)) {
+        if (skip_section != 9)
+            repair_lanes(buf, size, &values, B, by_time, in_block, fix_wm_struct && by_time <= sizeof in_block / sizeof *in_block);
+        if (skip_section != 10 && lanes_of_tracks(buf, size, &values, &tracks))
+            repair_lanes(buf, size, &tracks, B, 0u, in_block, fix_wm_struct);
+    }
 
     /* 7. Header CRC-32 LAST. */
     if (skip_section != 6) {
@@ -434,7 +483,7 @@ size_t LLVMFuzzerCustomMutator(uint8_t *Data, size_t Size, size_t MaxSize, unsig
             else
                 Data[pos] = 0xFFu;
         }
-        int skip = (roll >= 60u) ? (int)(1u + (prng_next(&rng) % 9u)) : 0;
+        int skip = (roll >= 60u) ? (int)(1u + (prng_next(&rng) % 10u)) : 0;
         int fix_wm = (prng_next(&rng) & 1u) != 0u;
         (void)repair_gpt2_crcs(Data + base, plen, fix_wm, skip);
         return Size;
@@ -705,7 +754,8 @@ static void run_verified_cross_oracle(const struct tilefile *tf, const struct ve
             if (values_read(&each_value, UINT32_MAX, 0u, (size_t)n, all_values) != 0)
                 fuzz_abort();
             values_done(&each_value);
-            const struct all_points all = {.n = n, .codes = all_keys, .values = all_values, .times = all_times, .first = first_t, .last = last_t, .columns = &vs->columns};
+            struct all_points all = {.n = n, .codes = all_keys, .values = all_values, .times = all_times, .first = first_t, .last = last_t, .columns = &vs->columns};
+            g_gpt2_tracks_hits += gpt2_tracks(tf->v2, &all.who) != NULL;
             ask_about_values(tf, &all, &box, tile.zoom, tile.x, tile.y, t_lo, t_hi, seed_of(ctrl));
             g_gpt2_values_hits++;
             free(all_values);
@@ -886,6 +936,7 @@ int fuzz_gpt2_one(const uint8_t *data, size_t size)
                     if (gpt2_values(tf.v2) != NULL) {
                         struct all_points all = {.n = tf.header.count, .columns = &gpt2_values(tf.v2)->columns};
                         tilefile_time_limits(&tf, &all.first, &all.last);
+                        (void)gpt2_tracks(tf.v2, &all.who);
                         ask_about_values(&tf, &all, &box, z, tx, ty, tmin + (mid > tmin), mid, seed_of(ctrl));
                     }
                 }

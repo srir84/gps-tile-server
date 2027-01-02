@@ -20,6 +20,7 @@ uint64_t fuzz_gpt2_verified_hits(void);
 uint64_t fuzz_gpt2_by_time_hits(void); /* those with the points in the order of their times, too */
 uint64_t fuzz_gpt2_seconds_hits(void); /* those that know their points' seconds */
 uint64_t fuzz_gpt2_values_hits(void); /* those whose points have values */
+uint64_t fuzz_gpt2_tracks_hits(void); /* and tracks */
 uint64_t fuzz_gpt2_said(void); /* how often something was said about what is read next */
 uint64_t fuzz_wm_open_hits(void);
 uint64_t fuzz_http_ok_hits(void);

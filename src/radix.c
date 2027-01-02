@@ -256,10 +256,14 @@ SMALL void radix_sort_records(uint64_t *data, size_t n, unsigned words, unsigned
 {
     if (data == NULL || n <= 1u)
         return;
+#ifdef GPSTILES_LIB
+    threads = 1u; /* a library starts no threads in somebody else's program: so it doesn't even have the code for that */
+#else
     if (threads == 0)
         threads = radix_default_threads();
     if (threads > RADIX_MAX_THREADS)
         threads = RADIX_MAX_THREADS;
+#endif
     struct sort_pool pool = {.data = data, .words = words};
     const struct sort_task all = {0, n, 8u * words - 1u};
     struct level *const levels = n > INSERTION_LIMIT ? make_levels(words) : NULL;

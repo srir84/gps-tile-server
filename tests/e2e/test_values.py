@@ -154,10 +154,17 @@ def some_conditions(rng, ships):
     return ";".join(texts), lambda s: all(test(getattr(s, column)) for column, test in tests)
 
 
+def words_of(of):
+    return ["points", *([] if not of else ["with_value", "different"] if of == "kind" else ["with_value", "sum", "avg", "least", "most"])]
+
+
 def told(ships, of):
-    """[points, with_value, sum, avg, least, most], as the texts that stand in a CSV answer."""
+    """The numbers behind words_of(), as the texts that stand in a CSV answer."""
     said = [str(len(ships))]
-    if of:
+    if of == "kind":
+        names = [s.kind for s in ships if s.kind is not None]
+        said += [str(len(names)), str(len(set(names)))]
+    elif of:
         values, decimals = [v for v in (getattr(s, of) for s in ships) if v is not None], COLUMNS[of][0]
         total = sum(values, Decimal(0))
         said += [str(len(values)), f"{total:.{decimals}f}"]
@@ -186,19 +193,23 @@ def ask_values(server, name, ships, rng, i):
     place, inside = some_place(rng, ships)
     window = some_window(rng, ships)
     where, meets = some_conditions(rng, ships) if i % 3 else ("", lambda s: True)
-    of, by, every = rng.choice(("speed", "speed", "depth", "")), "", 0
+    of, by, every, limit = rng.choice(("speed", "speed", "depth", "kind", "")), "", 0, 0
     if i % 4 == 1:
-        by = "kind"
+        by, limit = "kind", rng.choice((0, 0, 1, rng.randint(2, len(NAMES) + 2)))
     if i % 4 == 2:
         every = rng.choice((1800, 3600, 7000, DAY, 7 * DAY))
     chosen = [s for s in inside if (window is None or window[0] <= s.time <= window[1]) and meets(s)]
     as_csv = i % 2 == 0
-    query = "&".join(filter(None, (place, window and "t0=%d&t1=%d" % window, where and "where=" + quote(where, safe=""), of and f"of={of}", by and f"by={by}", every and f"every={every}", as_csv and "format=csv")))
+    query = "&".join(filter(None, (place, window and "t0=%d&t1=%d" % window, where and "where=" + quote(where, safe=""), of and f"of={of}", by and f"by={by}", limit and f"limit={limit}", every and f"every={every}", as_csv and "format=csv")))
     what = (name, i, query)
     headers, body = server.get(f"/api/datasets/{name}/values?{query}")
     text = body.decode()
     groups = groups_of(chosen, by, every, window, ships)
-    words = ["points", "with_value", "sum", "avg", "least", "most"][:6 if of else 1]
+    in_all = {"different": sum(name is not None for name, _ in groups), "groups_in_all": len(groups)} if limit else {}
+    if limit:  # the names with the most points, or with `of` the most that have a value; if several have as many, in the names' order. The points without a name come last, in addition
+        most = lambda g: -sum(not of or getattr(s, of) is not None for s in g[1])  # noqa: E731
+        groups = sorted((g for g in groups if g[0] is not None), key=most)[:limit] + [g for g in groups if g[0] is None]
+    words = words_of(of)
     key = "name" if by else "start" if every else None
     if as_csv:
         want = [([key] if key else []) + words]
@@ -208,11 +219,11 @@ def ask_values(server, name, ships, rng, i):
     else:
         said = json.loads(text, parse_float=Decimal)
         rows = said.pop("groups") if key else [{w: said.pop(w) for w in words}]
-        assert said == {"id": name, **({"of": of} if of else {}), **({"by": by} if by else {}), **({"every": every} if every else {})}, (what, said)
+        assert said == {"id": name, **({"of": of} if of else {}), **({"by": by} if by else {}), **({"every": every} if every else {}), **in_all}, (what, said)
         want = [{**({key: g} if key else {}), **{w: Decimal(v) if v else None for w, v in zip(words, told(group, of))}} for g, group in groups]
         assert rows == want, (what, rows[:3], want[:3])
     spoken = [*(["--" + place.split("=")[0], place.split("=")[1]] if place else []), *(["--t0", window[0], "--t1", window[1]] if window else []), *(["--where", where] if where else []),
-              *(["--of", of] if of else []), *(["--by", by] if by else []), *(["--every", every] if every else []), *(["--csv"] if as_csv else [])]
+              *(["--of", of] if of else []), *(["--by", by] if by else []), *(["--limit", limit] if limit else []), *(["--every", every] if every else []), *(["--csv"] if as_csv else [])]
     return spoken, text, of or by or every or as_csv
 
 
@@ -225,7 +236,7 @@ def compare(server, name, ships, rng, asks):
         query = ("t0=%d&t1=%d&" % window if window else "") + "where=" + (quote, quote_plus)[i % 2](where, safe=":;,.")  # a space is %20 or +
         what = (name, i, query)
         if i % 3 == 2:
-            of = rng.choice(("speed", "depth", ""))
+            of = rng.choice(("speed", "depth", "kind", ""))
             zoom, (x, y, *_) = rng.randrange(6), rng.choice(ships)
             pixel, tile = 24 - zoom, f"/tiles/{name}/{zoom}/{x >> 32 - zoom}/{y >> 32 - zoom}"
 
@@ -251,7 +262,8 @@ def compare(server, name, ships, rng, asks):
             assert got["nz_morton"] == {cell: len(group) for cell, group in here.items()}, what
             if of:
                 sums = {cell: (n * got["base"] + got["sums_morton"][cell]) / Decimal(10 ** got["decimals"]) for cell, n in got["nz_morton"].items()}
-                assert sums == {cell: sum(getattr(s, of) for s in group) for cell, group in here.items()}, (what, of)
+                assert of != "kind" or (got["base"], got["decimals"]) == (0, 0), what
+                assert sums == {cell: len({s.kind for s in group}) if of == "kind" else sum(getattr(s, of) for s in group) for cell, group in here.items()}, (what, of)
             continue
         place, inside = some_place(rng, ships)
         place = place or "bbox=-180,-85,180,85"
@@ -499,7 +511,7 @@ def test_import_says_what_it_left_out():
             ((*places, "--value", "speed=SOG:1:5..1"), 2, "speed"),
             ((*places, "--value", "speed=SOG:1:0...5"), 2, "want a range LOW..HIGH"),
             ((*places, "--value", "speed"), 2, "speed"),
-            ((*places, "--category", "kind=type:65536"), 2, "kind"),
+            ((*places, "--category", "kind=type:1048576"), 2, "kind"),
             ((*places, "--value", "a=SOG", "--value", "b=SOG", "--value", "c=SOG"), 2, "take 96 bits, and there is room for 64"),
             ((*places, "--value", "speed=Speed"), 2, "not found in header"),
             (("--lon-col", "lon", "--lat-col", "lat", "--value", "speed=SOG"), 2, "time"),
@@ -601,7 +613,7 @@ def test_a_file_is_what_its_length_says():
 
 
 def test_failing_commands_leave_nothing_behind():
-    """catches: after a read, a write or an allocation that failed: success, half a file under its final name, the good one before it gone, a temporary file that stays, or a
+    """catches: after a read, a write or an allocation that failed: an answer that isn't the right one, half a file under its final name, the good one before it gone, a temporary file that stays, or a
     healthy file that is called corrupt"""
     rng, fleet = random.Random(56), Fleet(56, 3000)
     with tempfile.TemporaryDirectory() as td:
@@ -645,18 +657,20 @@ def test_failing_commands_leave_nothing_behind():
                 if name == "pread" and calls[name] <= 100:  # a question reads some pieces of the file only once
                     some = range(1, calls[name] + 1)
                 jobs += [(i, f"{name}:{n}:{action}", why, b"the good one before" if rng.random() < 0.5 else None) for n in sorted(some) if 0 < n <= calls[name]]
-        failed = collections.Counter()
+        failed, spared = collections.Counter(), collections.Counter()
         with ThreadPoolExecutor(8) as pool:
             for (i, fault, why, old), (code, said, words, made) in zip(jobs, pool.map(lambda job: ask(job[0], job[1], job[3]), jobs)):
                 about = (commands[i], fault, old, code, said[:300], words)
-                if code == 0:  # it could do without
-                    assert fault.startswith("alloc") and (said, made) == right[i] and words == "", about
+                if code == 0:  # it could do without: for instance without some of its looks at what each way to the answer would cost
+                    before = {} if old is None else {"out": old}
+                    assert (said, made) == (right[i][0], right[i][1] or before) and words == "" and (fault.startswith("alloc") or commands[i][0] == "count"), about
+                    spared[i] += fault.startswith("pread")
                     continue
                 failed[i, fault.partition(":")[0]] += 1
                 assert code == 1 and re.search(why, words) and words.count("\n") == 1 and not re.search("corrupt|broken|damaged|mismatch", words), about
                 assert made == ({} if old is None else {"out": old}), (about, {k: len(v) for k, v in made.items()})
         for i, command in enumerate(commands):
-            assert failed[i, "alloc"] and failed[i, "pread"] and (failed[i, "write"] and failed[i, "rename"] or "OUT" not in command), (command, failed)
+            assert failed[i, "alloc"] and failed[i, "pread"] > 3 * spared[i] and (failed[i, "write"] and failed[i, "rename"] or "OUT" not in command), (command, failed, spared)
 
 
 PAIRS, EAST, NORTH = 33500, 0x9A000001, 0x52000000
@@ -887,22 +901,21 @@ def test_wrong_questions_about_values():
         run("build", "--format", "v1", "-o", td / "old.gpt", td / "u.pts")
         with Served(td / "ships.gpt2", td / "plain.gpt2", td / "old.gpt") as server:
             for path, status, words in (
-                ("ships/values?of=kind", 400, "of: the points have no column of numbers 'kind'"),
-                ("ships/values?of=color", 400, "of: the points have no column of numbers 'color'"),
+                ("ships/values?of=color", 400, "of: the points have no column 'color'"),
                 ("ships/values?by=speed", 400, "by: the points have no column of names 'speed'"),
                 ("ships/values?by=kind&every=3600", 400, "ask for one of them"),
                 ("ships/values?by=color&every=3600&snapshot=0123456789abcdef", 400, "ask for one of them"),
                 ("ships/values?every=0", 400, "every must be a whole number of seconds"),
                 ("ships/values?every=1", 400, "more than 65536 spans of time"),
                 ("ships/values?every=68719476737", 400, "every: more than 68719476736 seconds"),
-                ("ships/values?of=Speed!", 400, "of: the points have no column of numbers 'Speed!'"),
+                ("ships/values?of=Speed!", 400, "of: the points have no column 'Speed!'"),
                 ("ships/values?of=" + "a" * 33, 400, "of and by must each be one column's name"),
                 ("ships/values?where=", 400, "where wants COLUMN:VALUE"),
                 ("ships/values?where=speed", 400, "where"),
                 ("ships/values?where=color:red", 400, "the points have no column 'color'"),
                 ("ships/values?where=kind:Submarine", 400, "no point has the name 'Submarine'"),
                 ("ships/values?where=kind:" + "%C3%A9" * 40, 400, f"no point has the name '{'é' * 30}'\n"),
-                ("ships/values?of=%0Aspeed%1B", 400, "no column of numbers '?speed?'"),
+                ("ships/values?of=%0Aspeed%1B", 400, "no column '?speed?'"),
                 ("ships/values?where=depth:9e9..5e9", 400, "'9e9..5e9' is no number"),
                 ("ships/values?where=speed:fast", 400, "'fast' is no number"),
                 ("ships/values?where=speed:5..1", 400, "'5..1' is no number"),
@@ -910,7 +923,8 @@ def test_wrong_questions_about_values():
                 ("ships/values?where=speed:1&where=speed:2", 400, "where is given more than once"),
                 ("ships/values?where=" + "a" * 1001, 400, "where is too long"),
                 ("ships/values?where=kind:%25zz", 400, "can't be a name"),
-                ("ships/values?limit=5", 400, "unknown parameter: values takes"),
+                ("ships/values?bins=64", 400, "unknown parameter: values takes bbox or poly, of, by, limit or every, "),
+                *((f"ships/values?{q}", 400, "limit must be a whole number from 1 to 65536: so many of the names of by=\n") for q in ("limit=5", "by=kind&limit=0", "by=kind&limit=65537", "by=kind&limit=5&limit=6", "every=3600&limit=5")),
                 ("ships/values?format=xml", 400, "format must be json or csv"),
                 ("ships/values?bbox=1,2,3", 400, ""),
                 ("ships/values?t0=5", 400, ""),
@@ -924,7 +938,7 @@ def test_wrong_questions_about_values():
             ):
                 body = server.get(f"/api/datasets/{path}", status)[1].decode()
                 assert words in body and body.startswith(f"{status} ") and body.endswith("\n"), (path, body)
-            for path, words in (("0/0/0.counts?of=kind", "no column of numbers"), ("0/0/0.png?of=speed", "unknown parameter"), ("0/0/0.png?where=kind:Submarine", "no point has the name")):
+            for path, words in (("0/0/0.counts?of=color", "of: the points have no column 'color'"), ("0/0/0.png?of=speed", "unknown parameter"), ("0/0/0.png?where=kind:Submarine", "no point has the name")):
                 assert words in server.get(f"/tiles/ships/{path}", 400)[1].decode(), path
             # A condition has 1,000 bytes at most, counted once its %XX are read. A plus stands for a space, as in every form on the web.
             long = "speed:" + "1..2," * 198 + "1..2"
@@ -969,7 +983,8 @@ def test_wrong_questions_about_values():
             r = run("count", strange, *options, ok=False)
             assert r.returncode == code and words in r.stderr and r.stderr.endswith("\n") and r.stderr[:-1].isprintable(), (options, r.returncode, r.stderr)
         for options, code, words in (
-            (("--of", "kind"), 2, "no column of numbers"),
+            (("--of", "color"), 2, "of: the points have no column 'color'"),
+            (("--of", "kind", "--limit", 5), 2, "--limit needs --by"),
             (("--by", "speed"), 2, "no column of names"),
             (("--where", "kind:Submarine"), 2, "no point has the name"),
             (("--by", "kind", "--every", 3600), 2, "one of them"),

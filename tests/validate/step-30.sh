@@ -248,7 +248,7 @@ def verify_granule_table(text, heading):
             assert row[idx] == f"{int(gp[cls]['selected']):,}", (ds_lbl, cls, row[idx], gp[cls])
 
 def verify_readme_summary_table(readme_txt):
-    _, rows = parse_table_after(readme_txt, "### Against PostGIS, and ClickHouse as step 30 had it")
+    _, rows = parse_table_after(readme_txt, "### Against PostGIS")
     assert len(rows) == 12, (len(rows), rows)
     cur_ds = None
     seen = {}
@@ -286,7 +286,7 @@ def verify_docs(readme_txt, bench_readme_txt):
     p_how = readme_txt.find("## How it works")
     assert 0 <= p_demo < p_bench and p_demo < p_how, (p_demo, p_bench, p_how)
     df_txt = (root / "Dockerfile").read_text(encoding="utf-8")
-    m_ver = re.search(r"^ARG GPSTILES_VERSION=([0-9]+\.[0-9]+\.[0-9]+)$", df_txt, re.M)
+    m_ver = re.search(r"^ARG GPSTILES_VERSION=([0-9]+\.[0-9]+\.[0-9]+)(?:-dev)?$", df_txt, re.M)
     assert m_ver, "Dockerfile missing ARG GPSTILES_VERSION=X.Y.Z"
     assert f"gpstiles-{m_ver.group(1)}-" in readme_txt[:p_bench], (
         f"README top must include prebuilt release archive quickstart for gpstiles-{m_ver.group(1)}-"

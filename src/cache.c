@@ -184,7 +184,7 @@ SELDOM struct blkcache *blkcache_new_bytes(size_t max_bytes)
     return c;
 }
 
-struct blkcache *blkcache_new(unsigned mib)
+SELDOM struct blkcache *blkcache_new(unsigned mib)
 {
     if (mib == 0u || mib > BLKCACHE_MAX_MIB)
         return NULL;

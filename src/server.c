@@ -1071,7 +1071,7 @@ static void export_csv(struct server_ctx *s, struct conn *c)
 {
     const struct route *const r = &c->route;
     struct view *const v = c->view;
-    const int strict = r->has_poly || r->where != NULL || r->include_values, any = client_has(c, NULL);
+    const int strict = r->has_poly || r->where != NULL || r->include_values || r->tracks, any = client_has(c, NULL);
     char why[ANSWER_WHY], more[320];
     c->keep_alive = 0;
     const int moved = source_moved_on(&v->src, r, why, sizeof why);

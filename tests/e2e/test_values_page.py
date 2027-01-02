@@ -440,7 +440,8 @@ def test_the_panel_chooses_what_is_shown():
                     assert title.startswith(f"{label}: "), title
                     look.says(title[len(label) + 2:], choice, pair, ("list", label))
                     assert number.endswith(js(f"fmtCompact({pair[0]})")) and (" · " in number) == bool(choice.of), (label, number)
-                assert not groups and counts == sorted(counts, reverse=True), (groups, counts)
+                names_only = [n for n, (item, *_) in zip(counts, rows) if item]  # those without a name come last
+                assert not groups and names_only == sorted(names_only, reverse=True) == counts[: len(names_only)], (groups, counts)
 
             def tick(label):
                 js(f"[...document.querySelectorAll('.names .hs-item')].find((row) => row.children[1].textContent === {json.dumps(label)}).firstChild.click(); 0")
@@ -1109,7 +1110,8 @@ def test_the_scale_of_many_pixels_and_large_numbers():
 
 
 def test_a_long_list_of_names():
-    """catches: a page that builds a row for each of thousands of names; a ticked name that isn't in the list because it has few points; a name that is taken for HTML; a list that doesn't say that there are more (step 50)"""
+    """catches: a page that builds a row for each of thousands of names; a ticked name that isn't in the list because it has few points; a name that is taken for HTML; a list that doesn't say that there are more (step 50);
+    more than a hundred ticked names of which some are said to have no points (step 51)"""
     if not browser.available():
         return "SKIPPED: no Google Chrome"
     with tempfile.TemporaryDirectory() as tmp:
@@ -1132,4 +1134,14 @@ def test_a_long_list_of_names():
             assert shown == [[name, str(310 - i), name in ("ship 3", "ship 250")] for i, name in enumerate(names) if i < 100 or name == "ship 250"] + [["far away", "0", True]], shown[:5]
             assert chrome.js("document.querySelector('.names .hs-list .note').textContent") == "and 199 more names"
             assert chrome.js("$('in-view').textContent") == str(310 - 4 + 310 - 251)
+            # More ticked names than the list has rows for the others: each still has its number (step 51).
+            ticked = names[150:252]
+            chrome.open("about:blank")
+            chrome.open(f"http://127.0.0.1:{server.port}/#fleet/{ZOOM}/{lat:.6f}/{lon:.6f}?where=name:{','.join(ticked)}")
+            chrome.wait(SETTLED)
+            chrome.js("document.querySelector('.names').open = true; 0")
+            chrome.wait("document.querySelectorAll('.names .hs-item').length > 0 && !document.querySelector('.names .old')")
+            shown = chrome.js("[...document.querySelectorAll('.names .hs-item')].map((row) => [row.children[1].textContent, row.children[2].textContent, row.firstChild.checked])")
+            assert shown == [[name, str(310 - i), name in ticked] for i, name in enumerate(names) if i < 100 or name in ticked], shown[95:]
+            assert chrome.js("document.querySelector('.names .hs-list .note').textContent") == "and 98 more names"
             assert not painting.problems(chrome), painting.problems(chrome)

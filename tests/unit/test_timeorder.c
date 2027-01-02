@@ -1,6 +1,7 @@
 /* test_timeorder.c: a .gpt2 that has its points once more, in the order of their times (src/gpt2.c), against counts made here
  * from the points themselves. */
 #define _POSIX_C_SOURCE 200809L /* fseeko, ftello, mkstemp with -std=c11 */
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -381,11 +382,17 @@ static void short_windows_are_read_by_time(void)
         static uint64_t px[PIXELS];
         struct tilefile_explain ex;
         const struct area_box town = {.x0 = x0, .y0 = y0, .x1 = x0 | 0x3FFFFFu, .y1 = y0 | 0x3FFFFFu};
+        uint64_t want = 0u; /* about 20 in the tile, and one or two in the box, or none */
+        for (size_t i = 0u; i < s.n; i++) {
+            uint32_t x, y;
+            geo_split(s.p[i].code, &x, &y);
+            want += s.p[i].ts >= 500 * 3600 + 1700 && s.p[i].ts <= 501 * 3600 + 1900 && (tile || (x >= town.x0 && x <= town.x1 && y >= town.y0 && y <= town.y1));
+        }
         tilefile_explain_reset();
         CHECK(tile ? tilefile_tile_counts_time(&tf, 8u, x0 >> 24, y0 >> 24, 500 * 3600 + 1700, 501 * 3600 + 1900, px, &n) == 0
                    : area_count_checked_time(&tf, &town, 500 * 3600 + 1700, 501 * 3600 + 1900, &n, NULL) == AREA_OK);
         tilefile_explain_get(&ex);
-        CHECK(n > 0u && ex.by_time == 1u);
+        CHECK(n == want && (!tile || n > 0u) && ex.by_time == 1u);
     }
     c = gpt2_cursor_new(tf.v2);
     for (int past = 0; past < 2; past++) {
@@ -423,7 +430,10 @@ static void a_window_from_before_the_first_point(void)
     CHECK(faster(&tf, 0u, BEFORE, &q) == 1 && faster(&tf, BEFORE, BEFORE, &q) == 1 && faster(&tf, 0u, BEFORE + MINUTES - 2u, &q) == 0);
     CHECK(faster(&tf, 0u, BEFORE - 2u, &q) == 0); /* the empty ones only: no minute lies outside of the file */
     /* What it takes to find each minute's points by place is estimated without the empty ones, too: about the same with the first minute as without. */
-    const struct wm_time_filter ten = {.active = 1, .hi = BEFORE + 9u}, nine = {.active = 1, .lo = BEFORE + 1u, .hi = BEFORE + 9u};
+    struct wm_time_filter ten, nine;
+    CHECK(wm_make_filter(wm_get_params(tilefile_wm(&tf)), 0, (BEFORE + 9) * 60 + 59, &ten) == 0 && ten.active && ten.lo == 0u && ten.hi == BEFORE + 9u);
+    CHECK(wm_make_filter(wm_get_params(tilefile_wm(&tf)), (BEFORE + 1) * 60, (BEFORE + 9) * 60 + 59, &nine) == 0 && nine.active && nine.lo == BEFORE + 1u && nine.hi == BEFORE + 9u);
+    CHECK(fabs(ten.share * (double)MINUTES - 10.0) < 0.001 && fabs(nine.share * (double)MINUTES - 9.0) < 0.001);
     const uint64_t with = wm_walk_ns(tilefile_wm(&tf), &ten, 0, 60u, 2000u, 5u, MOST, 0), without = wm_walk_ns(tilefile_wm(&tf), &nine, 0, 60u, 2000u, 5u, MOST, 0);
     CHECK(without < with + with / 4u && with < without + without / 4u);
     struct gpt2_cursor *c = gpt2_cursor_new(tf.v2);
@@ -468,6 +478,100 @@ static void a_long_window_is_not_judged_by_one_time_of_day(void)
     CHECK(faster(&tf, 1u, 384u, &q) == 0 && faster(&tf, 1u, 16u, &q) == 1 && faster(&tf, 17u, 17u, &q) == 1);
     tilefile_close(&tf);
     free(bytes);
+}
+
+static int by_time_and_place(const void *a, const void *b)
+{
+    const struct pt_rec *const x = a, *const y = b;
+    return x->ts != y->ts ? (x->ts < y->ts ? -1 : 1) : x->code != y->code ? (x->code < y->code ? -1 : 1) : 0;
+}
+
+static int by_place(const void *a, const void *b)
+{
+    const struct pt_rec *const x = a, *const y = b;
+    return x->code != y->code ? (x->code < y->code ? -1 : 1) : 0;
+}
+
+/* What a window takes is judged from 16 of its steps: those of 8 blocks, and 8 that are chosen by the clock. If all of them were chosen by the clock, one wrong date would be enough to see only
+ * empty ones; and if by points, those of the rush hours, while each of the others takes nearly as long. (With 1,000 seeds 0.87 to 1.023 times what all steps take one by one; if the steps are chosen
+ * by their points and weighed by their blocks, 1.05 to 1.10 times in the third kind.) */
+static void a_window_costs_what_its_steps_cost(void)
+{
+    enum { STEPS = 2000, LATE = 40 };
+    static struct set s;
+    uint64_t empty = 0u;
+    for (unsigned kind = 0u; kind < 3u; kind++) { /* one point long before all others; points at any time; and half of them in two hours of each day */
+        s = (struct set){.n = MOST, .step = 3600u, .buckets = STEPS, .first = 0};
+        for (size_t i = 0u; i < s.n; i++) {
+            const uint64_t any = check_rand() % STEPS, k = i < 2u ? i * (STEPS - 1u) : kind == 0u ? STEPS - LATE + any % LATE : kind == 2u && i % 2u != 0u ? any / 24u * 24u + 8u + any % 2u : any;
+            s.p[i] = (struct pt_rec){check_rand(), (int64_t)(k < STEPS ? k : STEPS - 1u) * 3600};
+        }
+        size_t size;
+        struct tilefile tf;
+        unsigned char *bytes = make(&s, 1, 65536u, &size, &tf);
+        CHECK(bytes != NULL);
+        const struct gpt2_box most = {geo_code(1000u, 0u), geo_code(UINT32_MAX - 1000u, 0u), geo_code(0u, 1000u), geo_code(0u, UINT32_MAX - 1000u)};
+        const struct gpt2_where where = {.box = &most};
+        struct wm_time_filter in = {.active = 1, .lo = 0u, .hi = STEPS - 1u};
+        uint64_t points, find, sum = 0u, steps = 0u;
+        const uint64_t whole = gpt2_time_order_cost(tf.v2, &in, &where, &points, &find);
+        for (uint32_t k = 0u; k < STEPS; k++) {
+            in.lo = in.hi = k;
+            const uint64_t its = gpt2_time_order_cost(tf.v2, &in, &where, &points, &find);
+            empty = kind == 0u && k == 1u ? its : empty;
+            sum += its;
+        }
+        CHECK(empty > 0u && whole > STEPS * empty && sum > STEPS * empty);
+        const double of_all = (double)(whole - STEPS * empty) / (double)(sum - STEPS * empty);
+        CHECK(of_all > 0.85 && of_all < 1.035);
+
+        /* The groups of 64 in which 16 points lie that are spread evenly over all of them, and how many steps have nearly all points. */
+        struct wm_interval group[GPT2_CHOSEN];
+        struct gpt2_cursor *const c = gpt2_cursor_new(tf.v2);
+        CHECK(c != NULL);
+        qsort(s.p, s.n, sizeof *s.p, by_time_and_place);
+        for (unsigned part = 0u; part < 2u; part++) { /* of the whole time, and of its last step */
+            in.lo = part == 0u ? 0u : STEPS - 1u;
+            in.hi = STEPS - 1u;
+            size_t from = 0u;
+            while (bucket_of(&s, from) < in.lo)
+                from++;
+            CHECK_EQ_U64(s.n - from, gpt2_chosen_points(tf.v2, &in, group, &steps));
+            CHECK(part == 1u ? steps == 1u : kind == 0u ? steps > LATE / 2u && steps <= LATE + LATE / 8u : steps > STEPS / 5u * 4u && steps < STEPS / 8u * 9u);
+            unsigned quarters[4] = {0u};
+            for (unsigned i = 0u; i < GPT2_CHOSEN; i++) {
+                uint64_t codes[64], block = 0u;
+                size_t first = 0u, next = 0u; /* the step's points; each step with points has a block of its own */
+                for (uint32_t k = 0u; k < STEPS; k++) {
+                    for (first = next; next < s.n && bucket_of(&s, next) == k;)
+                        next++;
+                    if (next > first && block++ == group[i].a / FOR64_SUPER)
+                        break;
+                }
+                const size_t at = first + (size_t)(group[i].a % FOR64_SUPER), n = (size_t)(group[i].b - group[i].a);
+                CHECK(group[i].a % 64u == 0u && n > 0u && at + n <= next && (n == 64u || at + n == next) && at >= from);
+                CHECK(gpt2_read_codes(c, 1, group[i].a, codes) == 0);
+                for (size_t k = 0u; k < n; k++)
+                    CHECK(codes[k] == s.p[at + k].code);
+                quarters[(at - from) * 4u / (s.n - from)]++;
+            }
+            CHECK(s.n - from < 256u || (quarters[0] > 1u && quarters[1] > 1u && quarters[2] > 1u && quarters[3] > 1u));
+        }
+        in.lo = 100u;
+        in.hi = 200u;
+        CHECK(kind != 0u || gpt2_chosen_points(tf.v2, &in, group, &steps) == 0u);
+
+        uint64_t codes[64]; /* by place */
+        qsort(s.p, s.n, sizeof *s.p, by_place);
+        for (size_t from = 0u; from < s.n; from += 64u) {
+            CHECK(gpt2_read_codes(c, 0, from, codes) == 0);
+            for (size_t k = 0u; k < 64u && from + k < s.n; k++)
+                CHECK(codes[k] == s.p[from + k].code);
+        }
+        gpt2_cursor_free(c);
+        tilefile_close(&tf);
+        free(bytes);
+    }
 }
 
 /* A golden file whose minutes 6 and 7 have each other's point in the order of times, under right checksums. `verify` refuses it. A
@@ -588,6 +692,9 @@ const struct check_case timeorder_cases[] = {
     {"a_long_window_is_not_judged_by_one_time_of_day",
      "weeks read hour by hour because the hours that the estimate looks at are all at night (step 47)",
      a_long_window_is_not_judged_by_one_time_of_day},
+    {"a_window_costs_what_its_steps_cost",
+     "a window of a month that seems to be empty because one point of the file has a date of 1980, or 16 looks that all go to the same few points (step 51)",
+     a_window_costs_what_its_steps_cost},
     {"damage_is_noticed",
      "a wrong number, or no complaint from gpstiles verify, when a bit has changed in the points in the order of their times, in their directory or between the parts of the file (step 47)",
      damage_is_noticed},

@@ -271,6 +271,7 @@ function settle() {
     if (String(measured) !== before) repaint(); else updateLegend();
   }
   listNames();
+  loadTracks();
 }
 // Up to and from how many points the color is the darkest and the brightest. For a pixel 1, and the most there are at this zoom. With
 // "Scale", and to compare, the share of that for the length of the window. The slider under the legend lowers the upper one.
@@ -562,6 +563,7 @@ function showVersion(fresh) {
   } else if (curWin || state.contrast) {
     curHash = { hasWindow: !!curWin, t0: curWin ? curWin.t0 : 0, t1: curWin ? curWin.t1 : 0, contrast: state.contrast };
   }
+  const who = [...followed.keys()];
   invalidateScrub();
   state.current = fresh;
   state.values = choiceFor(fresh, state.values);
@@ -570,6 +572,8 @@ function showVersion(fresh) {
   titleButtons();
   updateStorageMeta(fresh);
   initTime(fresh, curHash);
+  follow([]);
+  follow(who);
   const wanted = wantedZones();
   if (wanted.name) void findZones(fresh, wanted);
   updateView(true);
@@ -934,6 +938,7 @@ async function findZones(ds, wanted) {
 async function openZones(ds, wanted) {
   const ask = ++zonesAsked, set = zoneSets.find(({ name }) => name === wanted.name), signal = AbortSignal.timeout(patience);
   zonesComing = wanted;
+  if (wanted.name) forgetPick(); // a click means a zone now
   syncValues();
   $("zones").value = set ? set.name : "";
   let next = null;
@@ -1063,6 +1068,8 @@ const RANGE = /^(?:any|none|-?\d+(?:\.\d+)?|(-?\d+(?:\.\d+)?)?\.\.(-?\d+(?:\.\d+
 let builtFor = "";
 function buildValues(ds) { // anew only for other columns: an open list, or a field one is writing into, stays when the data grow
   const columns = ds.columns || [], numbers = columns.filter(isNumber), are = JSON.stringify(columns, ["name", "decimals", "from", "to"]);
+  Object.assign($("who"), { hidden: !ds.tracks, column: columns.find((c) => c.name === ds.tracks) });
+  $("who-what").textContent = `${ds.tracks}, different ones in view`;
   if (are === builtFor) { syncValues(); return; }
   builtFor = are;
   $("values-section").hidden = !columns.length;
@@ -1093,9 +1100,10 @@ function syncValues() { // the controls show the choice
   const { of, sum, only, on } = state.values, off = !!wantedZones().name;
   $("values-of").value = of ? of.name + (sum ? " sum" : "") : "";
   $("values-clear").hidden = !on;
-  $("values-set").disabled = off;
+  $("values-set").disabled = $("who-only").disabled = off; // also while the zones are on their way
   $("values-section").title = off ? "Zones count all points: choose no zones first" : "";
   document.body.classList.toggle("values-on", on);
+  syncWho();
   $("zones").disabled = on;
   $("zones-row").title = on ? "Zones count all points: clear the choice of values first" : "";
   for (const el of $("values-only").children) {
@@ -1128,45 +1136,275 @@ $("values-of").addEventListener("input", () => {
   choose({ ...state.values, of, sum });
 });
 $("values-clear").addEventListener("click", () => choose({}));
-// The names of the columns whose lists are open, those with the most points on the screen first. The other columns' conditions count, but not the
-// list's own: so it says what each name would bring.
+// The names of the columns whose lists are open, and of those who left tracks: the ones with the most points on the screen first. The other columns' conditions count,
+// but not the list's own: so it says what each name would bring.
 const NAMES_MOST = 100;
+function chosenIn(el) { // the names that are ticked there
+  const { only } = state.values, { name } = el.column;
+  if (el.id === "who") return [...followed].filter(([, one]) => one.all).map(([item]) => item); // those that the server knows
+  return Object.hasOwn(only, name) ? only[name].split(",") : [];
+}
 function listNames() {
-  const ds = state.current;
-  for (const el of $("values-only").querySelectorAll("details[open]")) {
+  const ds = state.current, areas = viewBoxes(), limit = areas.length > 1 ? 65536 : NAMES_MOST; // across the 180° line only whole lists can be added up
+  for (const el of document.querySelectorAll("#values-only details[open], #who:not([hidden])")) {
     const { name } = el.column, only = { ...state.values.only }, list = el.querySelector(".hs-list");
     delete only[name];
     const by = choiceFor(ds, { ...state.values, only });
-    const paths = viewBoxes().map((area) => pathOf(ds, area, "values", `&by=${name}${timeQuery("&")}${by.query}`)), question = `${ds.v} ${by.sum} ${paths}`;
-    if (el.question === question) continue;
+    const pathsFor = ({ query }, most = limit) => areas.map((area) => pathOf(ds, area, "values", `&by=${name}&limit=${most}${timeQuery("&")}${query}`));
+    const paths = pathsFor(by), question = `${ds.v} ${by.sum} ${paths}`;
+    if (el.question === question && (el.stop.busy || chosenIn(el).every((item) => el.names.has(item)))) continue;
     if (el.stop) el.stop.abort();
-    const stop = (el.stop = new AbortController());
-    el.question = question;
-    list.classList.add("old");
-    Promise.all(paths.map((path) => askFor(ds, path, stop.signal))).then((answers) => {
-      const names = new Map();
+    const stop = (el.stop = Object.assign(new AbortController(), { busy: true })), names = (el.names = new Map());
+    const ask = async (these) => {
+      const answers = await Promise.all(these.map((path) => askFor(ds, path, stop.signal)));
       for (const group of answers.flatMap(({ answer }) => answer.groups)) {
         const item = itemOf(group.name), one = names.get(item) || { count: 0, sum: 0, by };
         names.set(item, addTo(one, said(group, by)));
       }
-      const chosen = Object.hasOwn(state.values.only, name) ? state.values.only[name].split(",") : [];
-      for (const item of chosen) if (!names.has(item)) names.set(item, { count: 0, sum: 0, by });
-      const rows = [...names].sort(([, a], [, b]) => b.count - a.count), shown = rows.filter(([item], i) => i < NAMES_MOST || chosen.includes(item));
+      return answers.map(({ answer }) => answer);
+    };
+    el.question = question;
+    list.classList.add("old");
+    ask(paths).then(async (answers) => {
+      if (stop.signal.aborted) return;
+      const cut = answers.some(({ groups, groups_in_all: all }) => groups.length < all), different = answers.length === 1 ? answers[0].different : names.size - names.has("");
+      if (cut && answers.length > 1) throw { why: "Too many names on both sides of the 180° line." };
+      const all = cut ? answers[0].groups_in_all : names.size, first = (item) => el.id === "who" && followed.has(item);
+      let chosen, missing, none = 0;
+      while ((chosen = chosenIn(el)) && (missing = chosen.filter((item) => !names.has(item))).length) { // again, for one that was chosen while these were asked for
+        if (cut) await ask(pathsFor(choiceFor(ds, { ...state.values, only: { ...only, [name]: missing.join(",") } }), Math.max(limit, missing.length)));
+        for (const item of missing) if (!names.has(item)) none++, names.set(item, { count: 0, sum: 0, by });
+      }
+      const rows = [...names].sort(([i, a], [k, b]) => first(k) - first(i) || !i - !k || b.count - a.count); // the points without a name come last
+      const shown = rows.filter(([item], i) => i < NAMES_MOST || !item || chosen.includes(item));
       list.replaceChildren(...shown.map(([item, one]) => {
-        const label = nameOf(item) || `no ${name}`, check = make("input", { type: "checkbox", value: item, checked: chosen.includes(item) });
+        const label = nameOf(item) || `no ${name}`, check = make("input", { type: "checkbox", value: item, checked: chosen.includes(item), disabled: !item && el.id === "who" });
         const number = `${by.of ? `${amount(one)} · ` : ""}${fmtCompact(one.count)}`;
         return make("label", { className: "hs-item", title: `${label}: ${inWords(one)}` }, check, make("span", { className: "hs-name" }, label), make("span", { className: "hs-val" }, number));
       }));
-      if (rows.length > shown.length) list.append(make("div", { className: "note" }, `and ${format(rows.length - shown.length)} more names`));
+      if (all + none > shown.length) list.append(make("div", { className: "note" }, `and ${format(all + none - shown.length)} more names`));
+      if (el.id === "who") {
+        $("who-count").textContent = format(different);
+        syncWho();
+      }
       list.classList.remove("old");
-    }, (error) => {
-      if (error.name === "AbortError") return;
-      el.question = "";
+      stop.busy = false;
+    }).catch((error) => {
+      if (stop.signal.aborted) return;
+      if (error.status !== 422) el.question = ""; // to be asked again
+      if (error.status === 409) return; // which happens in a moment
+      if (el.id === "who") $("who-count").textContent = "–";
       list.replaceChildren(make("div", { className: "note" }, error.why ? reasonOf(error.why) : "No answer from the server."));
       list.classList.remove("old");
     });
   }
 }
+
+// ---- Points with tracks belong to someone: ds.tracks is the column with the names, such as those of ships. The panel's section WHO WAS HERE lists the ones with the most
+// points in the view. Whom one ticks there, or clicks on the map, is followed: the track in the time that the map shows is drawn, with a dot where it ends. In the
+// page's address: &track=NAME,NAME, written as in where= ----
+const TRACK_COLORS = ["#22d3ee", "#ffffff", "#22c55e", "#3b82f6"]; // to be told apart by color-blind eyes, too, and from the points' colors
+const TRACK_ROWS = 50000; // a longer one is thinned out: then it has the first point of each so many seconds
+const SILENT = 3600; // after so many seconds without a point the line is dashed
+const followed = new Map(); // name -> {color, line, silent, dot, all, here, from, to}. all and here: the track of all times and that of the time that is shown, {t0, t1, every, points, places}
+let tracksCtrl = null, notDrawn = ""; // why a track isn't there
+map.createPane("tracks");
+const onTracks = { pane: "tracks", renderer: L.canvas({ pane: "tracks" }), interactive: false };
+function follow(items, why = "") { // these, and nobody else
+  const names = items.map((item) => itemOf(nameOf(item))).filter(Boolean); // as in where=: an address may write them otherwise
+  items = state.current.tracks ? [...new Set(names.reverse())].slice(0, TRACK_COLORS.length).reverse() : []; // each once
+  for (const [item, one] of followed) {
+    if (items.includes(item)) continue;
+    for (const layer of [one.line, one.silent, one.dot]) layer.remove();
+    followed.delete(item);
+  }
+  for (const item of items) {
+    if (followed.has(item)) continue;
+    const taken = [...followed.values()].map((one) => one.color), color = TRACK_COLORS.find((c) => !taken.includes(c)), style = { ...onTracks, color, weight: 2.5 };
+    const dot = L.circleMarker([0, 0], { ...style, radius: 5, color: "#0e1117", fillColor: color, fillOpacity: 1 });
+    dot.bindTooltip(document.createTextNode(nameOf(item)), { permanent: true, direction: "right", offset: [6, 0], className: "track-name" });
+    followed.set(item, { color, line: L.polyline([], style).addTo(map), silent: L.polyline([], { ...style, weight: 1.5, dashArray: "2 6" }).addTo(map), dot });
+  }
+  loadTracks();
+  notDrawn = why;
+  syncWho();
+}
+const tracksOf = (ds, items) => `/api/datasets/${ds.id}/export.csv?order=track${choiceFor(ds, { only: { [ds.tracks]: items.join(",") } }).query}&include_time=1&include_values=1&limit=1000000`;
+const ROW = /(-?[\d.]+),(-?[\d.]+),([^,\n]*)((?:,(?:"(?:[^"]|"")*"|[^",\n]*))*)\n/g; // lon,lat,time and the values
+async function fetchTrack(ds, item, { t0, t1 }, signal) {
+  const every = Math.ceil((t1 - t0 + 1) / TRACK_ROWS), places = [];
+  const { answer, points } = await askFor(ds, `${tracksOf(ds, [item])}&t0=${t0}&t1=${t1}&every=${every}`, signal, "text");
+  let last = null, read = answer.indexOf("\n") + 1;
+  for (const [row, lng, lat, time, values] of answer.slice(read).matchAll(ROW)) {
+    read += row.length;
+    const place = Object.assign(L.latLng(+lat, +lng), { t: Date.parse(time) / 1000, values });
+    if (last) place.lng += 360 * Math.round((last.lng - place.lng) / 360); // over the 180° line and on
+    places.push((last = place));
+  }
+  if (read !== answer.length) throw { why: "The track can't be read." };
+  return { t0, t1, every, points, places };
+}
+// The tracks that aren't here yet: first those of all times, for the player and the sliders. If that is thinned out, once the time stands still that of this time, too.
+function loadTracks() {
+  drawTracks();
+  const ds = state.current, here = timeFilter(), question = [ds.id, ds.v, ...followed.keys(), here && here.t0, here && here.t1].join();
+  if (tracksCtrl && tracksCtrl.question === question) return; // they are here, or on their track, or that is too much work
+  if (tracksCtrl) tracksCtrl.abort();
+  notDrawn = "";
+  if (picked) picked.why = "";
+  tracksCtrl = Object.assign(new AbortController(), { question });
+  syncWho();
+  if (!followed.size) return;
+  const { signal } = tracksCtrl, { min, step, maxBucket } = state.time, all = { t0: min, t1: min + (maxBucket + 1) * step - 1 };
+  const load = async (which, item, win) => {
+    const one = followed.get(item);
+    if (one[which] && one[which].t0 === win.t0 && one[which].t1 === win.t1) return;
+    const track = await fetchTrack(ds, item, win, signal);
+    if (signal.aborted) return;
+    one[which] = track;
+    drawTracks();
+  };
+  (async () => { // one after the other: the server gives out only a few exports at once
+    for (const item of [...followed.keys()]) await load("all", item, all);
+    listNames();
+    if (here) for (const [item, one] of [...followed]) if (one.all.places.length < one.all.points) await load("here", item, here);
+  })().catch((error) => {
+    if (signal.aborted) return;
+    if (error.status !== 422) tracksCtrl.question = ""; // to be asked again
+    if (error.status === 409) return; // which happens in a moment
+    const why = error.why ? reasonOf(error.why) : "No answer from the server.";
+    const unknown = error.status === 400 && [...followed].find(([, one]) => !one.all); // such as a ship that isn't in this file
+    if (unknown) {
+      follow([...followed.keys()].filter((item) => item !== unknown[0]), why);
+      return writeAddress();
+    }
+    notDrawn = why;
+    syncWho();
+  });
+}
+function firstFrom(places, t) { // the number of places before this time
+  let a = 0, b = places.length;
+  while (a < b) { const m = (a + b) >> 1; if (places[m].t < t) a = m + 1; else b = m; }
+  return a;
+}
+function drawTracks() { // the part that lies in the time that the map shows
+  const win = state.committedWin;
+  for (const one of followed.values()) {
+    const track = win && one.here && one.here.t0 === win.t0 && one.here.t1 === win.t1 ? one.here : one.all, { places } = track || { places: [] };
+    one.track = track;
+    one.from = win ? firstFrom(places, win.t0) : 0;
+    one.to = win ? firstFrom(places, win.t1 + 1) : places.length;
+  }
+  const silence = Math.max(SILENT, 3 * tellTracks());
+  for (const one of followed.values()) {
+    const places = one.track ? one.track.places : [], last = one.to > one.from && places[one.to - 1], turn = last ? turnTo(middleOf(one)) : 0, line = [], silent = [];
+    if (turn) for (const place of places) place.lng += turn; // to the copy of the world that is in the middle of the screen
+    for (let i = one.from; i < one.to; i++) {
+      const quiet = i > one.from && places[i].t - places[i - 1].t > silence;
+      if (i === one.from || quiet) line.push([]);
+      if (quiet) silent.push([places[i - 1], places[i]]);
+      line[line.length - 1].push(places[i]);
+    }
+    one.line.setLatLngs(line);
+    one.silent.setLatLngs(silent);
+    if (last) one.dot.setLatLng(last).addTo(map); else one.dot.remove();
+  }
+}
+function middleOf({ track, from, to }) { // the longitude halfway between the ends of what is drawn
+  let low = Infinity, high = -Infinity;
+  for (let i = from; i < to; i++) { const { lng } = track.places[i]; low = Math.min(low, lng); high = Math.max(high, lng); }
+  return (low + high) / 2;
+}
+function trackAt(point) { // what is said of the place next to the mouse, "" if none is near: the name, the time and the values there
+  const [low, high] = [[-8, 8], [8, -8]].map((by) => map.containerPointToLatLng(point.add(by))), { columns, tracks } = state.current;
+  let text = "", nearest = 8;
+  for (const [item, { track, from, to }] of followed) {
+    for (let i = from; i < to; i++) {
+      const place = track.places[i];
+      if (place.lat < low.lat || place.lat > high.lat || place.lng < low.lng || place.lng > high.lng) continue;
+      const far = map.latLngToContainerPoint(place).distanceTo(point);
+      if (far > nearest) continue;
+      nearest = far;
+      const values = Array.from(place.values.matchAll(/,(?:"((?:[^"]|"")*)"|([^,]*))/g), ([, quoted, plain]) => (quoted === undefined ? plain : quoted.replace(/""/g, '"')));
+      text = [`${nameOf(item)} · ${formatUtc(place.t)}`, ...columns.map((c, k) => c.name !== tracks && values[k] && `${c.name} ${values[k]}`).filter(Boolean)].join("\n");
+    }
+  }
+  return text;
+}
+let picked = null; // the last click on the map: when it was, whom one followed before it, and its question
+async function followAt(point, { shiftKey: more, detail, timeStamp: at }) { // who has the most points next to this place; with Shift who isn't followed yet, besides the others
+  if (picked) picked.abort();
+  if (detail > 1) { // a double click zooms, and nothing else
+    if (picked && at - picked.at < 1000) follow(picked.before);
+    picked = null;
+    return writeAddress();
+  }
+  const ds = state.current, by = choiceFor(ds, state.values), points = new Map(); // under an average those that have the number count, as on the map
+  const { x, y } = map.getPixelOrigin().add(map.containerPointToLayerPoint(point)).floor(), areas = boxesAt(x - 4, y - 4, x + 4, y + 4);
+  const limit = areas.length > 1 ? 65536 : more ? TRACK_COLORS.length + 1 : 1; // see listNames()
+  const pick = (picked = Object.assign(new AbortController(), { at, before: [...followed.keys()] }));
+  try {
+    const answers = await Promise.all(areas.map((area) => askFor(ds, pathOf(ds, area, "values", `&by=${ds.tracks}&limit=${limit}${timeQuery("&")}${by.query}`), pick.signal)));
+    if (pick.signal.aborted) return;
+    for (const group of answers.flatMap(({ answer }) => answer.groups)) {
+      const { count } = said(group, by), item = itemOf(group.name);
+      if (item && count) points.set(item, (points.get(item) || 0) + count);
+    }
+    const there = [...points.keys()].sort((a, b) => points.get(b) - points.get(a)), item = (more && there.find((one) => !followed.has(one))) || there[0];
+    if (!item) return;
+    follow(followed.has(item) ? [...followed.keys()].filter((one) => one !== item) : more ? [...followed.keys(), item] : [item]);
+    writeAddress();
+  } catch (error) {
+    if (pick.signal.aborted || !error.why || error.status === 409) return;
+    pick.why = reasonOf(error.why);
+    tellTracks();
+  }
+}
+function forgetPick() { // what a click on the map still asks for comes too late
+  if (picked) picked.abort();
+  picked = null;
+}
+function tick(items) { // in the list
+  forgetPick();
+  follow(items);
+  writeAddress();
+}
+function syncWho() {
+  const items = [...followed.keys()];
+  for (const input of $("who").querySelectorAll("input")) {
+    const one = followed.get(input.value);
+    input.checked = !!one;
+    input.style.accentColor = one ? one.color : "";
+  }
+  $("who-actions").hidden = !items.length;
+  if (items.length) $("who-csv").href = tracksOf(state.current, items) + timeQuery("&");
+  tellTracks();
+}
+function tellTracks() { // what is said of the lines. Returns the seconds of which those that are thinned out have one point, or 1
+  let every = 1, drawn = 0, points = 0;
+  for (const { track, from, to } of followed.values()) {
+    if (!track) continue;
+    const thin = track.places.length < track.points;
+    if (thin) every = Math.max(every, track.every);
+    drawn += thin ? track.places.length : to - from;
+    points += thin ? track.points : to - from;
+  }
+  const thinned = drawn < points ? ` Drawn: ${format(drawn)} of ${format(points)} points, at most one in ${formatStep(every)}.` : "";
+  $("who-note").textContent = notDrawn || (picked && picked.why) || (followed.size ? `Dashed: more than ${formatStep(Math.max(SILENT, 3 * every))} without a point.${thinned}`
+    : `Tick a name${wantedZones().name ? "" : ", or click the map,"} to see the track.`); // while there are zones, a click means one of them
+  return every;
+}
+$("who").addEventListener("change", ({ target: { value, checked } }) => tick([...followed.keys()].filter((item) => item !== value).concat(checked ? value : [])));
+$("who-clear").addEventListener("click", () => tick([]));
+$("who-fit").addEventListener("click", () => {
+  const shown = [...followed.values()].filter(({ from, to }) => to > from), { x, y } = map.getSize(), middles = shown.map(middleOf);
+  if (!shown.length) return;
+  const turn = (i) => 360 * Math.round((middles[0] - middles[i]) / 360); // next to each other, also across the 180° line
+  const all = L.latLngBounds(shown.flatMap(({ track, from, to }, i) => track.places.slice(from, to).map(({ lat, lng }) => [lat, lng + turn(i)])));
+  map._onZoomTransitionEnd(); // see goTo()
+  map.fitBounds(all, { animate: false, maxZoom: 16, paddingTopLeft: [20, y / 10], paddingBottomRight: [x > 700 ? 300 : 20, y / 5] }); // beside the panels
+});
+$("who-only").addEventListener("click", () => chooseOnly(state.current.tracks, [...followed.keys()]));
 
 function updateLatency(ms, label = "Last tile", src = "") {
   const el = $("latency"), lbl = $("latency-label"), srcEl = $("latency-src");
@@ -1230,6 +1468,7 @@ function buildAddress() {
   }
   if (zones) q.push(`zones=${zones.name}${heatOn() ? "&heat=1" : ""}${zones.perKm2 ? "&km2=1" : ""}`);
   if (state.values.on) q.push(state.values.query.slice(1) + (state.values.sum ? "&sum=1" : ""));
+  if (followed.size) q.push(`track=${encodeURIComponent([...followed.keys()].join(",")).replace(/%2C/g, ",")}`);
   if (paint.palette !== "heat") q.push(`palette=${paint.palette}`);
   if (paint.top < 1) q.push(`top=${Math.round(paint.top * 100)}`);
   if (paint.least > 1) q.push(`least=${paint.least}`);
@@ -1344,14 +1583,16 @@ function pixelsOnScreen() { // whole ones: after a drag the map may lie between 
   return L.bounds(min, min.add(map.getSize()));
 }
 function viewBoxes() {
-  const z = map.getZoom(), size = 2 ** (24 - z), across = 256 * 2 ** z, b = pixelsOnScreen();
-  const top = Math.max(b.min.y, 0), bottom = Math.min(b.max.y, across) - 1;
+  const { min, max } = pixelsOnScreen();
+  return boxesAt(min.x, min.y, max.x - 1, max.y - 1);
+}
+function boxesAt(x0, y0, x1, y1) { // these pixels of the map: none if they are above or below it, two boxes across the 180° line
+  const z = map.getZoom(), size = 2 ** (24 - z), across = 256 * 2 ** z, top = Math.max(y0, 0), bottom = Math.min(y1, across - 1), last = (pixel) => (pixel + 1) * size - 1;
   if (top > bottom) return [];
-  const y0 = top * size, y1 = (bottom + 1) * size - 1, width = b.max.x - b.min.x;
-  if (width >= across) return [unitBox(0, y0, WORLD - 1, y1)];
-  const left = ((b.min.x % across) + across) % across, right = left + width - 1;
-  if (right < across) return [unitBox(left * size, y0, (right + 1) * size - 1, y1)];
-  return [unitBox(left * size, y0, WORLD - 1, y1), unitBox(0, y0, (right - across + 1) * size - 1, y1)];
+  if (x1 - x0 + 1 >= across) return [unitBox(0, top * size, WORLD - 1, last(bottom))];
+  const left = ((x0 % across) + across) % across, right = left + x1 - x0;
+  if (right < across) return [unitBox(left * size, top * size, last(right), last(bottom))];
+  return [unitBox(left * size, top * size, WORLD - 1, last(bottom)), unitBox(0, top * size, last(right - across), last(bottom))];
 }
 function boxesOf(bounds) {
   if (bounds.zone) return [bounds.zone.area];
@@ -1499,6 +1740,7 @@ function commitWindow(win, contrastOn, cmp, values) {
   state.committedContrast = contrastOn;
   state.committedCompare = cmp;
   if (playing) syncTimeUI();
+  drawTracks();
 }
 async function runScrubFrame() {
   clearTimeout(scrub.timer);
@@ -2607,11 +2849,11 @@ $("jump-form").addEventListener("submit", (e) => {
 });
 
 // ---- Count helpers, View count, Hover & Floating Cursor Tooltip ----
-async function askFor(ds, path, signal) { // {answer, st} about the version that the page shows; otherwise {status, why} is thrown
+async function askFor(ds, path, signal, as = "json") { // {answer, st} about the version that the page shows; otherwise {status, why} is thrown
   const r = await fetch(path + pinned(ds), { signal });
   if (r.status === 409) recount(ds);
   if (!r.ok) throw { status: r.status, why: (await r.text()).trim() };
-  return { answer: await r.json(), st: parseServerTiming(r.headers.get("Server-Timing")) };
+  return { answer: await r[as](), points: Number(r.headers.get("X-Total-Points")), st: parseServerTiming(r.headers.get("Server-Timing")) };
 }
 // What /values says, or one of its groups; undefined: it has no points.
 function said(group = { points: 0, with_value: 0, sum: 0 }, by) {
@@ -2717,11 +2959,8 @@ function askView() {
 
 let hoverTimer = null, hoverAsked = 0, hoverCtrl = null, mouseAt = null, mouseClient = null;
 function pixelBox(layerPoint) {
-  const z = map.getZoom(), size = 2 ** (24 - z), across = 256 * 2 ** z;
-  const p = map.getPixelOrigin().add(layerPoint).floor();
-  if (p.y < 0 || p.y >= across) return null;
-  const x0 = (((p.x % across) + across) % across) * size, y0 = p.y * size;
-  return unitBox(x0, y0, x0 + size - 1, y0 + size - 1);
+  const { x, y } = map.getPixelOrigin().add(layerPoint).floor();
+  return boxesAt(x, y, x, y)[0];
 }
 function hideMapTip() { $("map-tip").hidden = true; }
 function positionMapTip(clientX, clientY) {
@@ -2753,11 +2992,11 @@ function numbersUnder(point, of = "counts") {
 }
 function showHover([now, before], ms) {
   const some = now.count || (before && before.count), txt = some || !now.by.of ? inWords(now, before) : "–";
-  const zone = zones && mouseAt && zones.at(mouseAt), named = zone && !state.behind && zoneText(zone);
+  const zone = zones && mouseAt && zones.at(mouseAt), named = zone && !state.behind && zoneText(zone), track = mouseAt && trackAt(mouseAt);
   $("hover").textContent = txt;
   $("hover-ms").textContent = ms;
-  if ((!some && !zone) || !mouseClient || drawing) { hideMapTip(); return; }
-  $("map-tip").textContent = !zone ? txt : zonesFilled() ? named || `${zone.name}: ${txt}` : `${txt}\n${named || zone.name}`;
+  if ((!some && !zone && !track) || !mouseClient || drawing) { hideMapTip(); return; }
+  $("map-tip").textContent = (track ? `${track}\n` : "") + (!zone ? txt : zonesFilled() ? named || `${zone.name}: ${txt}` : `${txt}\n${named || zone.name}`);
   $("map-tip").hidden = false;
   positionMapTip(mouseClient.x, mouseClient.y);
 }
@@ -2802,6 +3041,8 @@ map.on("movestart move", () => { // only "move" if the window gets another size
   moving = true;
   invalidateScrub();
   forgetHover();
+  if (picked) picked.why = ""; // that was about another view
+  tellTracks();
 });
 let sizeSeen = map.getSize(), resized = 0;
 map.on("moveend", () => {
@@ -3570,6 +3811,7 @@ map.on("click", (e) => {
   if (!$("show-borders").checked) {
     const zone = zones && zones.at(e.containerPoint);
     if (zone) selectZone(zone, e.latlng.lng); else if (boxBounds && boxBounds.zone) clearBox(true);
+    if (!wantedZones().name && state.current.tracks) void followAt(e.containerPoint, e.originalEvent);
     return;
   }
   const z = map.getZoom(), n = 2 ** z;
@@ -3593,8 +3835,9 @@ function updateStorageMeta(d) {
 }
 
 // Show a dataset: restore optional hash time/diff/contrast/box BEFORE emitting URL/counts so first fetches match.
-function show(dataset, view, hashTime = null, hashBox = null, wanted = wantedZones(), values = state.values) { // hashBox: [w, s, e, n], or a polygon's "lon,lat,..."
+function show(dataset, view, hashTime = null, hashBox = null, wanted = wantedZones(), values = state.values, who = [...followed.keys()]) { // hashBox: [w, s, e, n], or a polygon's "lon,lat,..."
   invalidateScrub();
+  forgetPick();
   if (wanted.name || wantedZones().name) $("show-heat").checked = !wanted.name || !!wanted.heat;
   void findZones(dataset, { ...wanted, areaA: null });
   cancelBench();
@@ -3613,6 +3856,8 @@ function show(dataset, view, hashTime = null, hashBox = null, wanted = wantedZon
   $("bench-out").hidden = true;
   $("bench-btn").textContent = dataset.format === 2 ? "Prove it (warm + 304)" : "Prove it (v1 reload)";
   initTime(dataset, hashTime);
+  follow([]);
+  follow(who);
   commitWindow(timeFilter(), state.contrast, state.compare && { ...state.compare }, state.values);
   setBehind("");
   clearBox(false);
@@ -3700,7 +3945,7 @@ function parseHash() {
     }
   }
   const yes = (name) => p.get(name) === "1";
-  return { id, view, hashTime, hashBox, query: p, values: { of: p.get("of"), sum: yes("sum"), only: readWhere(p.get("where")) },
+  return { id, view, hashTime, hashBox, query: p, values: { of: p.get("of"), sum: yes("sum"), only: readWhere(p.get("where")) }, who: (p.get("track") || "").split(",").filter(Boolean),
     zones: { name: p.get("zones"), zone: p.get("zone"), heat: yes("heat"), perKm2: yes("km2") } };
 }
 
@@ -3758,7 +4003,7 @@ window.addEventListener("hashchange", () => {
   const wanted = parseHash(), dataset = state.datasets.find((d) => d.id === wanted.id);
   setPaint(wanted.query);
   repaint();
-  if (dataset) show(dataset, wanted.view, wanted.hashTime, wanted.hashBox, wanted.zones, wanted.values);
+  if (dataset) show(dataset, wanted.view, wanted.hashTime, wanted.hashBox, wanted.zones, wanted.values, wanted.who);
 });
 
 function titleButtons() {
@@ -3786,7 +4031,7 @@ function start(datasets) {
   if (!first) { showError("No datasets loaded."); return; }
   const same = first.id === wanted.id;
   setPaint(wanted.query);
-  show(first, same ? wanted.view : null, same ? wanted.hashTime : null, same ? wanted.hashBox : null, same ? wanted.zones : {}, same ? wanted.values : {});
+  show(first, same ? wanted.view : null, same ? wanted.hashTime : null, same ? wanted.hashBox : null, same ? wanted.zones : {}, same ? wanted.values : {}, same ? wanted.who : []);
   refreshEngine();
 }
 if (!window.DecompressionStream) showError("This browser is too old for this map. Chrome 103, Firefox 113 and Safari 16.4 can show it.");

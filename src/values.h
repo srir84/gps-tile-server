@@ -1,5 +1,6 @@
 /* values.h: the values of points in an open .gpt2 (docs/FORMAT.md, 4.10): how a block of numbers is packed, and what questions ask of them.
- * A column's numbers lie in blocks beside the points' own ones, once by place and, in a file with the points by time, once in that order. */
+ * A column's numbers lie in blocks beside the points' own ones, once by place and, in a file with the points by time, once in that order. The points' tracks (tracks.h) are a second
+ * set of such blocks, with columns of their own. */
 #ifndef VALUES_H
 #define VALUES_H
 
@@ -47,9 +48,10 @@ void values_unpack(const unsigned char *bytes, const struct values_entry *e, siz
 struct values {
     struct columns columns;
     uint32_t crc;         /* the section's; all others go on with it */
-    uint64_t pages;       /* where the first page begins, */
+    uint64_t own;         /* so many pages about something else lie before the first page, */
+    uint64_t pages;       /* which begins here, */
     uint64_t data, end;   /* and where the blocks begin and end */
-    uint64_t blocks[2];   /* of the points by place, and by time */
+    uint64_t blocks[2];   /* of the points by place (or of the tracks), and by time */
 };
 /* So many pages the blocks of one order have: a page is about one column. */
 static inline uint64_t values_pages(uint64_t blocks, uint32_t columns)
@@ -66,15 +68,23 @@ struct values_sums {
     uint32_t *least, *most; /* must begin with UINT32_MAX and 0 (or NULL) */
 };
 
+enum { BY_PLACE, BY_TIME, BY_TRACK };
+
 /* One question to one file, which must have values. All but `state` is for the caller to fill in; only one of the functions below may then be called with it. */
 struct values_ask {
     struct gpt2_cursor *c;
-    unsigned order;                 /* 0: positions by place, 1: by time */
+    unsigned order;                 /* what positions are: BY_PLACE ...; BY_TRACK all columns below are those of gpt2_tracks() */
     const struct conditions *where; /* or NULL */
-    const struct column *of;        /* the numbers to add up (no category), or NULL */
+    const struct column *of;        /* the numbers to add up, or NULL */
     const struct column *by;        /* a point's group is the run's plus its number in this column, or NULL */
     struct values_sums sums;        /* of values_add() */
     uint64_t *left;                 /* so many numbers may be looked at; or NULL: as many as it takes */
+    /* Which names there are, instead of a sum: `of` is a category, and `seen` isn't NULL but has room for each of its names and 0, with zeros at first. pair() then hears of each
+     * group and each name in it, now and then more than once; if it returns something else than 0, values_add() returns -1. The names that tracks are put in order by stand in no
+     * column: all points of a call have the name number `name`, `of` is NULL, and `seen` has room for each group. */
+    uint32_t *seen, name;
+    int (*pair)(void *ctx, uint64_t group, uint32_t name);
+    void *ctx;
     struct values_state *state;     /* NULL at first; values_done() */
 };
 
@@ -87,7 +97,7 @@ int values_next(struct values_ask *q, uint64_t from, uint64_t to, uint64_t *a, u
 /* pass[i] becomes 1 if the conditions let the point at position from + i through, else 0. */
 int values_pass(struct values_ask *q, uint64_t from, size_t n, unsigned char *pass);
 /* The values of the points at positions from..from + n - 1, all columns of a point in one number as in struct column. columns: bit i for columns.c[i]; the
- * others become 0. Asks for no conditions. */
+ * others become 0; those that are asked for must stand in the same word. Asks for no conditions. */
 int values_read(struct values_ask *q, uint32_t columns, uint64_t from, size_t n, uint64_t *out);
 void values_done(struct values_ask *q);
 

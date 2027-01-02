@@ -17,49 +17,10 @@ source "$(dirname "$0")/lib.sh"
 cd "$ROOT" || exit 1
 work=$(mktemp -d "${TMPDIR:-/tmp}/gpstiles-step50.XXXXXX") || exit 1
 trap 'kill $(jobs -p) 2> /dev/null; rm -rf "$work"' EXIT
-python=$ROOT/data/tools/venv/bin/python
-"$python" -I -c 'import duckdb, numpy, pyarrow' 2> /dev/null || python=
-make --no-print-directory -s build/gpstiles lib duckdb PYTHON="${python:-none}" > "$work/log" 2>&1 || make --no-print-directory -s build/gpstiles lib || fail "make failed: $(tail -3 "$work/log")"
-gps=$ROOT/build/gpstiles
+values_tools
 
 # ---- Files without values ----
-if [ -f data/build/tdrive-timed.pts ]; then
-    for kind in "58a09fd20516154757a8ef0053ea9510a4e03a56d68cbf3590e8c803b8fc3f54" "77cdd32126048b08a482593f4e613ff59a8af0587ee6a1f6b49590718bf87932 --by-time" \
-        "6325f324214b284652b07fb7f91cd68ca335990ffc1abab8fb493f093bb49491 --seconds" "40ce039dda7a3bb32d8df890c3093a41cc5b9a391a73f88b75cf858ad3914421 --seconds --by-time"; do
-        # shellcheck disable=SC2086 # several words
-        set -- $kind
-        want=$1
-        shift
-        "$gps" build "$@" -o "$work/plain.gpt2" data/build/tdrive-timed.pts > /dev/null || fail "build $* failed"
-        [ "$(shasum -a 256 "$work/plain.gpt2" | cut -d' ' -f1)" = "$want" ] || fail "a file without values isn't the one from before ($*)"
-    done
-    rm -f "$work/plain.gpt2"
-    ok "10,064,891 points without values: the four files that can be made of them are byte for byte those of the step before"
-else
-    echo "  SKIPPED (no data/build/tdrive-timed.pts): files without values are as before"
-fi
-
-# compare KIND QUESTIONS FILE...: what values_duckdb.py finds, one process for each file. The first one has DuckDB read the raw files ($raw).
-compare() {
-    local kind=$1 questions=$2 file pids=() bad=0
-    shift 2
-    if [ ! -f "$work/$kind.duckdb" ]; then
-        # shellcheck disable=SC2086 # the names have no spaces
-        "$python" -B tests/validate/values_duckdb.py "$gps" "$work" "$kind" "$1" 0 $raw || fail "DuckDB and the raw files of $kind"
-    fi
-    for file in "$@"; do
-        "$python" -B tests/validate/values_duckdb.py "$gps" "$work" "$kind" "$file" "$questions" > "$work/said.$(basename "$file")" 2>&1 &
-        pids+=($!)
-    done
-    for file in "${pids[@]}"; do wait "$file" || bad=1; done
-    for file in "$@"; do sed 's/^ */  ok  /' "$work/said.$(basename "$file")"; done
-    [ $bad = 0 ] || fail "gpstiles and DuckDB differ about $kind"
-}
-
-if [ -n "$python" ]; then
-    export GPSTILES_BIN=$gps GPSTILES_EXTENSION=$ROOT/build/duckdb/gpstiles.duckdb_extension GPSTILES_LIB
-    GPSTILES_LIB=$(ls "$ROOT"/build/lib/libgpstiles.1.dylib "$ROOT"/build/lib/libgpstiles.so.1 2> /dev/null)
-fi
+plain_files "without values"
 
 # ---- The earthquakes ----
 if [ -z "$python" ] || [ ! -f data/raw/usgs/MANIFEST.txt ]; then
@@ -139,49 +100,8 @@ fi
 
 # ---- Five months of ships ----
 if [ "${STEP50_LARGE:-0}" = 1 ] && [ -n "$python" ] && [ "$(ls data/raw/ais/AIS_2023_*.zip 2> /dev/null | wc -l)" -eq 151 ]; then
-    mkdir "$work/all" "$work/weeks" && rm -f "$work"/ships*.gpt2 "$work/ships.pts"
-    cat > "$work/import.sh" << 'END'
-set -o pipefail
-unzip -p "$3" | "$1" import --lon-col LON --lat-col LAT --time-col BaseDateTime --value speed=SOG:1:0..102.2 --value length=Length:0:1..500 --category type=VesselType --category status=Status \
-    -o "$2/$(basename "$3" .zip).pts" /dev/stdin > "$2/$(basename "$3" .zip).txt"
-END
-    began=$SECONDS
-    ls data/raw/ais/AIS_2023_*.zip | xargs -P 8 -n 1 bash "$work/import.sh" "$gps" "$work/all" || fail "importing the ships"
-    imported=$((SECONDS - began))
-    # What import said about the days, added up as if it had read them all at once (but for the numbers of names)
-    "$python" -I -B - "$work/all" > "$work/ships.txt" << 'PY' || fail "import's counts"
-import collections, pathlib, re, sys
-rows, lacking = collections.Counter(), collections.defaultdict(collections.Counter)
-for f in pathlib.Path(sys.argv[1]).glob("*.txt"):
-    for line in f.read_text().splitlines():
-        found = {k: v for k, v in re.findall(r"(\w+)=(\w+)", line)}
-        name = found.pop("column", None)
-        (lacking[name] if name else rows).update({k: int(v) for k, v in found.items()})
-print("files=151", " ".join(f"{k}={v}" for k, v in rows.items()), "")
-for name, c in lacking.items():
-    print(f"column={name} " + " ".join(f"{k}={v}" for k, v in c.items() if k != "names"))
-PY
-    began=$SECONDS
-    "$gps" build --mem 4G --time-step 300 --by-time -o "$work/ships.gpt2" "$work"/all/*.pts > /dev/null || fail "building the ships"
-    built=$((SECONDS - began))
-    for week in $(seq 0 21); do # 22 weeks from 2023-01-01 on
-        days=$(python3 -c 'import datetime, sys; print(*((datetime.date(2023, 1, 1) + datetime.timedelta(7 * int(sys.argv[2]) + d)).strftime(sys.argv[1] + "/AIS_%Y_%m_%d.pts") for d in range(7) if 7 * int(sys.argv[2]) + d < 151))' "$work/all" "$week")
-        # shellcheck disable=SC2086
-        "$gps" build --mem 4G --grid 1672531200:300 --seconds -o "$work/weeks/week$week.gpt2" $days > /dev/null || fail "building week $week"
-    done
-    "$gps" manifest add "$work/weeks/weeks.gpsm" "$work"/weeks/week*.gpt2 > /dev/null && "$gps" merge --rollup "$work/weeks/weeks.gpsm" > /dev/null || fail "putting the weeks together"
-    rm -rf "$work/all"
-    ok "$(sed -n 's/^.*imported=\([0-9]*\).*/\1/p' "$work/ships.txt") ship positions: imported in $imported s, built in $built s, $("$gps" info "$work/ships.gpt2" | sed -n 's/^values_bytes=//p') bytes for the values in both orders"
-    raw=$(ls data/raw/ais/AIS_2023_*.zip)
-    began=$SECONDS
-    "$gps" verify "$work/ships.gpt2" > "$work/verify.ships" 2>&1 &
-    one=$!
-    "$gps" verify "$work/weeks/weeks.gpsm" > "$work/verify.weeks" 2>&1 &
-    other=$!
-    compare ships 300 "$work/ships.gpt2" "$work/weeks/weeks.gpsm"
-    wait $one || fail "verify: $(tail -1 "$work/verify.ships")"
-    wait $other || fail "verify: $(tail -1 "$work/verify.weeks")"
-    ok "gpstiles verify finds each block of both as it should be, beside these questions ($((SECONDS - began)) s for all)"
+    rm -f "$work"/ships*.gpt2 "$work/ships.pts"
+    five_months ships 300 "--by-time" "--seconds" "${columns[@]}"
 fi
 
 # ---- The browser reader ----
@@ -237,34 +157,7 @@ run(BIN, "manifest", "add", folder / "parts.gpsm", *(folder / f"part{k}.gpt2" fo
 run(sys.executable, "-I", "-B", root / "tools/site.py", SITE, *(folder / f for f in ("day.gpt2", "both.gpt2", "parts.gpsm")), "--gpstiles", BIN)
 
 
-def ask(job):
-    name, seed, tight = job
-    here, web, c = online.Native(BIN, SITE / DATA[name]), online.Web(SITE), collections.Counter()
-    q, reader = online.Values(here, name, seed), online.Reader(**({"KEEP": 1, "MOST": 6, "STORE": 3} if tight else {}))
-    web.tell(faults=0.1, seed=seed)
-    for i in range(0, 200, 10):
-        if i % 40 == 0:
-            if i > 0:
-                reader.close_dataset(name)
-            said = reader.open(web.url(DATA[name]))
-            assert not said["errors"], said
-        paths = [q.one() for _ in range(10)]
-        for path, got in zip(paths, reader.view(paths) if tight else [reader.get(p) for p in paths]):
-            want = here.get(path)
-            if got["status"] in (500, 502, 503, 504) and want[0] == 200:  # one part was refused three or five times in a row: the page says so, and it can be asked again
-                c["refused at first"] += 1
-                got = reader.get(path)
-            assert online.same(want, got), (name, path, want[0], want[2][:200], got["status"], got["body"][:200])
-            c["same"] += 1
-            c["values"] += want[0] == 200 and ("/values?" in path or "of=" in path or "where=" in path)
-    c["wrong answers of the server"] = sum(v for k, v in web.tell()["faults"].items() if k != "store")
-    for p in (reader, here, web):
-        p.close()
-    return c
-
-
-with concurrent.futures.ThreadPoolExecutor(9) as pool:
-    total = sum(pool.map(ask, ((name, 500 + 7 * k, k % 2 == 1) for k in range(3) for name in DATA)), collections.Counter())
+total = online.like_the_server(BIN, SITE, DATA, 500)
 assert total["same"] == 1800 and total["values"] > 1500 and total["wrong answers of the server"] > 100 and total["refused at first"] <= 36, total
 print(f"  ok  the browser reader: {total['same']:,} answers about {len(some):,} ships' values are the server's, from one file, one that is also by time and knows the seconds, "
       f"and {len(quarters)} parts of the day; {total['wrong answers of the server']} answers of the web server were wrong, {total['refused at first']} questions had to be asked twice")

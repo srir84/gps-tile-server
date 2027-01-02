@@ -348,8 +348,10 @@ static void deliver(void)
         memcpy(f->got + from, f->data + from, (size_t)(to - from));
         mark(f, from, to, HERE);
         delivered += to - from;
-        if (damage && below(want_count < 4u ? 4u : want_count) == 0u)
-            f->got[from + below(to - from)] ^= (unsigned char)(1u << below(8u));
+        if (damage && below(want_count < 4u ? 4u : want_count) == 0u) {
+            const unsigned char bit = (unsigned char)(1u << below(8u)); /* one draw after the other: C doesn't say which operand comes first */
+            f->got[from + below(to - from)] ^= bit;
+        }
     }
 }
 
@@ -379,7 +381,7 @@ struct data {
     int places, has_time, exact; /* exact: it knows the points' seconds */
     char v[17]; /* its version */
     struct asked_column columns[8];
-    int column_count;
+    int column_count, tracks; /* tracks: those of its points, which the reader leaves out on a server */
     int64_t t_min, t_max, t_step, grid; /* grid: where its first time step begins */
     struct zones zones[MAX_SETS];
     int sets;
@@ -728,9 +730,10 @@ static void random_box(const struct data *d, double lon, double lat, char *out, 
         snprintf(out, cap, "-180,-85.05112877980659,180,85.05112877980659");
     else if (below(16u) == 0u)
         snprintf(out, cap, "%.9f,%.9f,%.9f,%.9f", d->box[0], d->box[1], d->box[2], d->box[3]);
-    else
-        snprintf(out, cap, "%.6f,%.6f,%.6f,%.6f", fmax(-180.0, lon - w * unit()), fmax(-85.05, lat - h * unit()),
-                 fmin(180.0, lon + w * unit()), fmin(85.05, lat + h * unit()));
+    else {
+        const double west = w * unit(), south = h * unit(), east = w * unit(), north = h * unit(); /* nor which argument: so all compilers ask about the same boxes */
+        snprintf(out, cap, "%.6f,%.6f,%.6f,%.6f", fmax(-180.0, lon - west), fmax(-85.05, lat - south), fmin(180.0, lon + east), fmin(85.05, lat + north));
+    }
 }
 
 /* A text as part of a parameter's value. */
@@ -793,8 +796,10 @@ static void random_values(const struct data *d, struct question *q)
 {
     for (int tries = 0; tries < 3 && q->of[0] == '\0'; tries++) {
         const struct asked_column *c = &d->columns[below((uint64_t)d->column_count)];
-        snprintf(c->is_names ? q->by : q->of, sizeof q->of, "%s", c->name);
+        snprintf(c->is_names && below(2u) == 0u ? q->by : q->of, sizeof q->of, "%s", c->name); /* of a column of names: how many different ones */
     }
+    if (q->by[0] != '\0' && below(3u) == 0u)
+        q->limit = 1u + (uint32_t)below(9u);
     if (q->by[0] == '\0' && below(2u) == 0u) /* up to more spans of time than there may be */
         q->every = 1u + (uint64_t)((double)(d->t_max - d->t_min + 1) * pow(10.0, -5.5 * unit()));
     q->format = below(3u) == 0u ? "csv" : NULL;
@@ -826,7 +831,7 @@ static void random_question(const struct data *d, struct question *q)
         q->max = q->png && below(3u) == 0u ? 1u + (uint32_t)below(1000u) : 0u;
         if (!q->png && d->column_count > 0 && below(3u) == 0u)
             for (int i = 0; i < d->column_count; i++)
-                if (!d->columns[i].is_names && q->of[0] == '\0')
+                if ((!d->columns[i].is_names || below(3u) == 0u) && q->of[0] == '\0')
                     snprintf(q->of, sizeof q->of, "%s", d->columns[i].name);
     }
     if (d->column_count > 0 && below(q->kind == VALUES ? 2u : 5u) == 0u && (q->kind == TILE || q->kind == COUNT || q->kind == EXPORT || q->kind == VALUES))
@@ -841,7 +846,8 @@ static void random_question(const struct data *d, struct question *q)
     random_box(d, lon, lat, q->shape, sizeof q->shape);
     q->bins = q->kind == HISTOGRAM ? BINS[below(3u)] : 0u;
     q->k = q->kind == HOTSPOTS ? 1u + (uint32_t)below(8u) : 0u;
-    q->limit = q->kind == EXPORT ? 1u + (uint32_t)below(below(4u) == 0u ? 20000u : 200u) : 0u;
+    if (q->kind == EXPORT)
+        q->limit = 1u + (uint32_t)below(below(4u) == 0u ? 20000u : 200u);
     q->include_time = q->kind == EXPORT && d->has_time && below(2u) == 0u;
     q->include_values = q->kind == EXPORT && d->column_count > 0 && below(2u) == 0u;
     if (q->poly) { /* a star, whose rays never cross */
@@ -907,6 +913,20 @@ struct answer {
     char head[640], error[330]; /* the lines about it, or what was wrong */
 };
 
+/* The reader leaves out the tracks of a file on a server: that is the only thing in which the two describe themselves differently. Returns 1 if there were any. */
+static int tracks_left_out; /* by the dataset that is asked: then its descriptions have different ETags, too */
+
+static int leave_out_tracks(char *text)
+{
+    static const char KEY[] = ",\"tracks\":\"";
+    char *const at = strstr(text, KEY);
+    if (at == NULL)
+        return 0;
+    const char *const end = strchr(at + sizeof KEY - 1u, '"') + 1;
+    memmove(at, end, strlen(end) + 1u);
+    return 1;
+}
+
 static void take_answer(struct answer *a, const struct question *q, int status)
 {
     const int is_error = status != 200 && status != 304;
@@ -914,6 +934,13 @@ static void take_answer(struct answer *a, const struct question *q, int status)
     a->len = gpsw_out_len();
     a->bytes = answer_text();
     snprintf(a->head, sizeof a->head, "%s", gpsw_head());
+    if (tracks_left_out && (q->kind == DESCRIPTION || q->kind == TILEJSON)) {
+        char *const tag = strstr(a->head, "ETag: ");
+        if (tag != NULL)
+            memmove(tag, tag + strcspn(tag, "\n") + 1u, strlen(tag + strcspn(tag, "\n") + 1u) + 1u);
+        if (a->len != 0u && leave_out_tracks(a->bytes))
+            a->len = (uint32_t)strlen(a->bytes);
+    }
     snprintf(a->error, sizeof a->error, "%s", is_error ? gpsw_last_error() : "");
     if ((a->len != 0u) != (status == 200 && strcmp(q->method, "HEAD") != 0) || (a->head[0] == '\0') != is_error || (is_error && ((status < 400 && status != ASK_ZONES_FIRST) || a->error[0] == '\0')))
         die("%s %s: %d with %" PRIu32 " bytes, '%s', '%s'", q->method, q->target, status, a->len, a->head, a->error);

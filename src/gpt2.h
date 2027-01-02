@@ -25,6 +25,7 @@
 #define GPT2_TIME_ORDER "TORD"          /* the section with the points once more, in the order of their times (requires bit 0) */
 #define GPT2_SECONDS "SECS"             /* the section with the points' seconds; bit 4 without it: a time step is one second */
 #define GPT2_VALUES "VALS"              /* the section with the points' values (requires bit 0) */
+#define GPT2_TRACKS "TRAK"              /* the section with the points once more, name by name of one category (requires bit 4 and the values) */
 #define GPT2_DEFAULT_PYR_THRESH 131072u /* 32 * 4096 points */
 #define GPT2_MIN_PYR_THRESH 4096u       /* >= 4096 rejects empty-sibling pidx entries against first_keys[] */
 #define GPT2_MAX_PYR_THRESH 131072u     /* caps sparse tile scans to at most 33 superblocks */
@@ -106,6 +107,9 @@ enum build_status gpt2_writer_set_time_order(struct gpt2_writer *w);
 enum build_status gpt2_writer_set_seconds(struct gpt2_writer *w);
 /* Before the first point: all points have values in these columns, which must stay. Returns BUILD_OK, BUILD_NO_MEMORY or BUILD_TEMP_ERROR. */
 enum build_status gpt2_writer_set_values(struct gpt2_writer *w, const struct columns *cs);
+/* And then: the points once more, in the order of the names in column `who`, a category, and of their times (tracks.h), sorted in so many bytes of memory. It needs their seconds,
+ * and the times of the first and the last point must be exact. Returns BUILD_OK, BUILD_SPAN_TOO_LONG, BUILD_NO_MEMORY or BUILD_TEMP_ERROR. */
+enum build_status gpt2_writer_set_tracks(struct gpt2_writer *w, uint32_t who, uint64_t bytes);
 
 /* Pushes one sorted Z-order code (must be nondecreasing). Buffers 4,096 codes per FOR-64 superblock. With times: those of one place in
  * their order. */
@@ -175,6 +179,9 @@ const struct gpt2_error *gpt2_cursor_error(const struct gpt2_cursor *c);
 /* Reads keys[i] (i < count) into *code_out, checking superblock CRC-32 and canonical encoding. */
 int gpt2_read_code(struct gpt2_cursor *c, uint64_t i, uint64_t *code_out);
 
+/* Those of up to 64 points that follow each other, by place or in the order of time; `from` is the first one's position there, a multiple of 64 that there is. Returns 0 or -1. */
+int gpt2_read_codes(struct gpt2_cursor *c, int by_time, uint64_t from, uint64_t codes[64]);
+
 /* First index in [lo, hi) with key >= value into *out_idx. If `comparisons` != NULL, adds the
  * number of superblock directory + key comparisons performed. Returns 0 or -1 on I/O/CRC error. */
 int gpt2_lower_bound(struct gpt2_cursor *c, uint64_t lo, uint64_t hi, uint64_t value,
@@ -241,6 +248,14 @@ int gpt2_absent(const struct gpt2_cursor *c, const struct gpt2_piece *p);
 const struct gpt2_file *gpt2_cursor_file(const struct gpt2_cursor *c);
 /* The points' values (values.h), or NULL: the file has none. */
 const struct values *gpt2_values(const struct gpt2_file *g);
+/* The points once more, name by name of one category and for each name in the order of time (tracks.h), or NULL. They are read like values, but have columns of their own. *who (or
+ * NULL): the category, one of gpt2_values()' columns. */
+const struct values *gpt2_tracks(const struct gpt2_file *g, const struct column **who);
+/* 1 if the cache has room for all of a section: then it is soon there. */
+int gpt2_kept(const struct gpt2_file *g, const char *name);
+/* Where in that order the points of the names 510 k to 510 k + 510 begin (0 is no name), and behind the last name how many points there are. Returns 0, or -1 and the cursor's
+ * error. */
+int gpt2_track_begins(struct gpt2_cursor *c, uint32_t k, uint64_t begin[511]);
 /* How many points block b has, by place (order 0) or in the order of times (1). */
 uint32_t gpt2_block_points(const struct gpt2_file *g, unsigned order, uint64_t b);
 /* Notes an error, unless there is one already. Returns -1. */
@@ -290,9 +305,16 @@ struct gpt2_where {
     uint32_t x, y;
 };
 
+#define PLACE_NS_BLOCK 8000u /* by place: each block that the box's edge cuts, with the questions to the time index that come of it */
+
 /* What it takes to find the points of a window there in the order of times, in nanoseconds, as far as the directory tells; UINT64_MAX: this file doesn't have them in
  * that order, or the window cuts a time step. *points: so many of any time lie there at most. *find: what it takes to find a box's points by place. Reads nothing. */
 uint64_t gpt2_time_order_cost(const struct gpt2_file *g, const struct wm_time_filter *in, const struct gpt2_where *where, uint64_t *points, uint64_t *find);
+
+/* 16 points of the window that are spread evenly over all of them: where the groups of up to 64 in which they lie are in the order of times. *steps: about so many steps hold nearly all of
+ * the window's points. Returns how many points the window's steps have; 0: none, and no groups; UINT64_MAX: this file doesn't have them in that order. Reads nothing. */
+#define GPT2_CHOSEN 16u
+uint64_t gpt2_chosen_points(const struct gpt2_file *g, const struct wm_time_filter *in, struct wm_interval group[GPT2_CHOSEN], uint64_t *steps);
 
 /* Finds them. fn(ctx, run, n, ns) gets up to GPT2_RUNS of them at a time, as in values.h (order 1): a run's prefix is its bucket, or in a tile the pixel. It may change
  * them; `ns` is what it took to find them, about, and n can be 0. Returns 0 or -1 (see gpt2_cursor_error, but not if it was fn that returned something else than 0). */

@@ -31,6 +31,7 @@
 #include "tempfile.h"
 #include "threadctx.h"
 #include "tilefile.h"
+#include "tracks.h"
 #include "values.h"
 #include "verify.h"
 #include "version.h"
@@ -826,6 +827,8 @@ static int build_failed(enum build_status status, int error, const char *file, c
         return file_error(out_name, "the values of so many points could add up to more than 64 bits hold: give the columns a smaller range (import --value NAME=C:DECIMALS:LOW..HIGH)");
     case BUILD_VALUES_NEED_FILE:
         return file_error(in_name, "points with values must come from a file, not from a pipe");
+    case BUILD_SPAN_TOO_LONG:
+        return say(2, "--tracks: there are more than %u seconds between the first and the last point", TRACKS_LONGEST);
     case BUILD_NO_MEMORY:
     case BUILD_OK:
         break;
@@ -835,7 +838,7 @@ static int build_failed(enum build_status status, int error, const char *file, c
 
 static int no_times(void)
 {
-    return say(2, "--time-step / --grid / --by-time / --seconds requires timed .pts input from import --time-col");
+    return say(2, "--time-step / --grid / --by-time / --seconds / --tracks requires timed .pts input from import --time-col");
 }
 
 /* What the inputs say about the values of their points: either all of them have the same columns, or none has any. */
@@ -911,7 +914,7 @@ static int join_value_inputs(struct value_inputs *v, char **files, int count)
  * from the start. Sets *input_bytes to payload bytes (excluding 36-byte timed headers), or
  * UINT64_MAX if one input is a pipe. */
 static int check_build_files(char **files, int count, const char *out_path, enum build_format format,
-                             int needs_times, uint64_t mem, uint64_t *input_bytes, struct value_inputs *values)
+                             int needs_times, int tracks, uint64_t mem, uint64_t *input_bytes, struct value_inputs *values)
 {
     struct stat st;
     *input_bytes = UINT64_MAX;
@@ -994,10 +997,10 @@ static int check_build_files(char **files, int count, const char *out_path, enum
         total = values->points * PTS_RECORD;
     }
     uint64_t rec_size = values->files != 0 ? PTS_RECORD : seen_timed ? IMPORT_TIMED_RECORD_SIZE : sizeof(uint64_t);
-    uint64_t chunk = (mem / rec_size) * rec_size; /* bytes sorted per run */
+    uint64_t chunk = (mem >> tracks) / rec_size * rec_size; /* bytes sorted per run. Tracks are sorted in three quarters of the memory, or a little less */
     if (chunk == 0 || (total + chunk - 1) / chunk > BUILD_MAX_RUNS) {
         const uint64_t each = (total / rec_size + BUILD_MAX_RUNS - 1) / BUILD_MAX_RUNS; /* so many records at least have to be sorted at once */
-        uint64_t least = (each * rec_size + MIB - 1) / MIB;
+        uint64_t least = ((each * rec_size << tracks) + MIB - 1) / MIB;
         return say(2, "--mem is too small for %" PRIu64 " bytes of input (more than 256 sorted runs); use --mem %" PRIu64 "M or more", total, least);
     }
     if (sized)
@@ -1021,7 +1024,8 @@ static int cmd_build(struct options *o)
 {
     const uint64_t mem = o->number[OPT_MEM];
     const char *tmp_folder = o->text[OPT_TMP], *const out_path = o->text[OPT_OUT], *const wanted = o->text[OPT_FORMAT];
-    const int has_grid = HAS(o, GRID), by_time = HAS(o, BY_TIME), seconds = HAS(o, SECONDS);
+    const char *const tracks = o->text[OPT_TRACKS];
+    const int has_grid = HAS(o, GRID), by_time = HAS(o, BY_TIME), seconds = HAS(o, SECONDS) || tracks != NULL;
     enum build_format format = wanted != NULL && strcmp(wanted, "v2") == 0 ? BUILD_FORMAT_V2 : BUILD_FORMAT_V1;
     char **const files = o->args;
     const int file_count = o->n;
@@ -1037,7 +1041,7 @@ static int cmd_build(struct options *o)
         return build_failed(BUILD_STEP_TOO_LONG, 0, NULL, NULL, NULL, 0);
     if (has_grid || by_time || seconds) {
         if (wanted != NULL && format != BUILD_FORMAT_V2)
-            return say(2, "%s requires v2 .gpt2 format", has_grid ? "--grid" : by_time ? "--by-time" : "--seconds");
+            return say(2, "%s requires v2 .gpt2 format", has_grid ? "--grid" : by_time ? "--by-time" : tracks != NULL ? "--tracks" : "--seconds");
         format = BUILD_FORMAT_V2;
     } else if (wanted == NULL && ends_with(out_path, ".gpt2")) {
         format = BUILD_FORMAT_V2;
@@ -1065,7 +1069,11 @@ static int cmd_build(struct options *o)
             goto done;
         }
     }
-    status = check_build_files(files, file_count, out_path, format, needs_times, mem, &input_bytes, &values);
+    status = check_build_files(files, file_count, out_path, format, needs_times, tracks != NULL, mem, &input_bytes, &values);
+    const struct column *const who = status == 0 && tracks != NULL ? columns_named(&values.all, tracks, strlen(tracks)) : NULL;
+    char shown[COLUMN_SHOWN];
+    if (status == 0 && tracks != NULL && (who == NULL || !who->category))
+        status = say(2, "--tracks: the points have no column of names '%s'", column_shown(tracks, strlen(tracks), shown));
     if (status != 0)
         goto done;
     status = 1;
@@ -1103,6 +1111,7 @@ static int cmd_build(struct options *o)
         .want_slot = o->whole[OPT_SLOT],
         .by_time = by_time,
         .seconds = seconds,
+        .tracks = who != NULL ? (uint32_t)(who - values.all.c) + 1u : 0u,
     };
     if (values.files != 0) {
         const enum build_status result = build_set_values(b, &values.all, values.first, values.last, &fopts);
@@ -1294,6 +1303,12 @@ static int cmd_info(struct options *o)
         printf("seconds_bytes=%" PRIu64 "\n", t.seconds_bytes);
     if (columns != NULL)
         print_columns(columns, values);
+    uint64_t tracks;
+    const struct column *const who = measure_tracks(&d.tf, m, &tracks);
+    if (who != NULL)
+        printf("tracks_by=%s\n", who->name);
+    if (tracks != 0u)
+        printf("tracks_bytes=%" PRIu64 "\n", tracks);
     uint32_t covered = 0u;
     const struct manifest_seg *const rollup = m != NULL ? manifest_rollup(m, &covered) : NULL;
     if (rollup != NULL)
@@ -1410,6 +1425,8 @@ static int cmd_verify(struct options *o)
                 fputs(" seconds=yes", stdout);
             if (r.columns != 0u)
                 printf(" values=%" PRIu32, r.columns);
+            if (r.has_tracks)
+                fputs(" tracks=yes", stdout);
             printf(" fp=%016" PRIx64 "%016" PRIx64 " checksums=verified\n", r.fp1, r.fp2);
         } else {
             printf("ok format=2 points=%" PRIu64 " bytes=%" PRIu64 " superblocks=%" PRIu64 " pyramid_tiles=%" PRIu64
@@ -1450,31 +1467,43 @@ static void print_explain(const struct tilefile_explain *ex)
            ex->chunk_reads, ex->cache_hits, ex->bytes_crc, ex->ranks, ex->intervals, ex->edges, ex->wm_extracts);
     if (ex->by_time != 0u)
         printf(" by_time=%" PRIu64, ex->by_time);
+    if (ex->by_track != 0u)
+        printf(" by_track=%" PRIu64, ex->by_track);
     puts("");
+}
+
+/* Which points a question means, from the options --bbox or --poly, --t0 and --t1, --where. Returns 0, or the exit code after saying what is wrong with them. */
+static int read_points(const struct options *o, struct area_box *box, struct area_polygon *poly, struct measure *ask)
+{
+    const char *const bbox = o->text[OPT_BBOX], *const ring = o->text[OPT_POLY], *why = NULL;
+    *box = route_world;
+    *ask = (struct measure){.box = ring == NULL ? box : NULL, .poly = ring != NULL ? poly : NULL, .has_time = o->has_time, .t0 = o->whole[OPT_T0], .t1 = o->whole[OPT_T1], .where = o->text[OPT_WHERE],
+                            .of = o->text[OPT_OF], .by = o->text[OPT_BY], .largest = (uint32_t)o->number[OPT_LIMIT], .every = o->number[OPT_EVERY], .most = UINT64_MAX};
+    if (bbox != NULL && ring != NULL)
+        return say(2, "cannot combine --bbox with --poly");
+    if (bbox != NULL && area_parse_bbox(bbox, box, &why) != 0)
+        return bad_argument("--bbox", bbox, why);
+    const enum area_status read = ring != NULL ? area_parse_poly_msg(ring, poly, &why) : AREA_OK;
+    return read == AREA_OK ? 0 : read == AREA_LIMIT ? file_error(o->args[0], why) : bad_argument("--poly", ring, why);
 }
 
 /* gpstiles count: how many points are in a tile, a box, a polygon or everywhere; or what their values say (measure.h). */
 static int cmd_count(struct options *o)
 {
     static const uint64_t answers = OPT(OF) | OPT(BY) | OPT(EVERY) | OPT(CSV);
-    const char *const path = o->args[0], *const bbox = o->text[OPT_BBOX], *const ring = o->text[OPT_POLY], *why = NULL;
-    struct area_box box = {.x1 = UINT32_MAX, .y1 = UINT32_MAX};
+    const char *const path = o->args[0];
+    struct area_box box;
     struct area_polygon poly;
-    struct measure ask = {.box = ring == NULL ? &box : NULL, .poly = ring != NULL ? &poly : NULL, .has_time = o->has_time, .t0 = o->whole[OPT_T0], .t1 = o->whole[OPT_T1], .where = o->text[OPT_WHERE],
-                          .of = o->text[OPT_OF], .by = o->text[OPT_BY], .every = o->number[OPT_EVERY], .most = UINT64_MAX};
-    if (bbox != NULL && ring != NULL)
-        return say(2, "cannot combine --bbox with --poly");
-    if (o->n > 1 && (bbox != NULL || ring != NULL))
-        return bad_argument("argument", o->args[1], bbox != NULL ? "cannot combine --bbox with Z X Y" : "cannot combine --poly with Z X Y");
-    if (o->n != 4 && (o->n != 1 || (bbox == NULL && ring == NULL && (o->given & (answers | OPT(WHERE))) == 0u)))
+    struct measure ask;
+    if (o->n > 1 && (HAS(o, BBOX) || HAS(o, POLY)))
+        return bad_argument("argument", o->args[1], HAS(o, BBOX) ? "cannot combine --bbox with Z X Y" : "cannot combine --poly with Z X Y");
+    if (o->n != 4 && (o->n != 1 || (o->given & (answers | OPT(WHERE) | OPT(BBOX) | OPT(POLY))) == 0u))
         return missing("arguments");
-    if (bbox != NULL && area_parse_bbox(bbox, &box, &why) != 0)
-        return bad_argument("--bbox", bbox, why);
-    if (ring != NULL) {
-        const enum area_status read = area_parse_poly_msg(ring, &poly, &why);
-        if (read != AREA_OK)
-            return read == AREA_LIMIT ? file_error(path, why) : bad_argument("--poly", ring, why);
-    }
+    if (HAS(o, LIMIT) && !HAS(o, BY))
+        return say(2, "--limit needs --by");
+    int status = read_points(o, &box, &poly, &ask);
+    if (status != 0)
+        return status;
     if (o->n == 4) {
         if (parse_tile(o->args + 1, &ask) != 0)
             return 2;
@@ -1486,8 +1515,8 @@ static int cmd_count(struct options *o)
     struct text out = {0};
     char reason[256], id[SERVER_MAX_ID + 1u];
     uint64_t points = 0u;
-    int status = open_data(&d, o, is_gpsm_path(path)), rc = AREA_OK;
-    if (status != 0)
+    int rc = AREA_OK;
+    if ((status = open_data(&d, o, is_gpsm_path(path))) != 0)
         return status;
     name_in_answer(strrchr(path, '/') != NULL ? strrchr(path, '/') + 1 : path, id);
     for (uint64_t rep = 0u; rc == AREA_OK && rep < o->number[OPT_REPEAT]; rep++) {
@@ -1508,6 +1537,55 @@ static int cmd_count(struct options *o)
         print_explain(&ex);
     free(out.data);
     return status;
+}
+
+struct csv_out {
+    struct csv_form form;
+    size_t used;
+    char data[65536];
+};
+
+static int print_row(const struct area_row *row, void *ctx)
+{
+    struct csv_out *const out = ctx;
+    size_t n;
+    while ((n = csv_line(&out->form, row, out->data + out->used, sizeof out->data - out->used)) == 0u) {
+        const size_t used = out->used;
+        out->used = 0u;
+        if (sys_fwrite(out->data, 1u, used, stdout) != used)
+            return 1; /* the end of main() says why */
+    }
+    out->used += n;
+    return 0;
+}
+
+/* gpstiles export FILE [--by-track [--every SEC]] [--bbox ... | --poly ...] [--t0 SEC --t1 SEC] [--where TEXT] [--limit N]: the points themselves as rows. */
+static int cmd_export(struct options *o)
+{
+    const char *const path = o->args[0];
+    struct area_box box;
+    struct area_polygon poly;
+    struct measure ask;
+    struct data d;
+    struct shown_times t;
+    char why[256];
+    uint64_t rows;
+    int rc = AREA_NO_MEMORY, status = HAS(o, EVERY) && !HAS(o, BY_TRACK) ? say(2, "--every needs --by-track") : read_points(o, &box, &poly, &ask);
+    if (status != 0 || (status = open_data(&d, o, is_gpsm_path(path))) != 0)
+        return status;
+    struct csv_out *const out = sys_calloc(1u, sizeof *out);
+    if (out != NULL) {
+        out->form = (struct csv_form){.box = &box, .times = manifest_shown_times(d.m, &d.tf, &t) == 0, .values = measure_columns(&d.tf, d.m)};
+        const struct measure_list list = {.times = out->form.times, .values = out->form.values != NULL, .tracks = HAS(o, BY_TRACK), .every = ask.every,
+                                          .limit = HAS(o, LIMIT) ? o->number[OPT_LIMIT] : UINT64_MAX, .row = print_row, .ctx = out};
+        (void)print_row(NULL, out);
+        rc = measure_rows(&d.tf, d.m, &ask, &list, &rows, why, sizeof why);
+        if (rc == AREA_OK)
+            (void)sys_fwrite(out->data, 1u, out->used, stdout);
+        free(out);
+    }
+    close_data(&d);
+    return rc != AREA_OK ? no_answer(path, rc, why) : 0;
 }
 
 /* Reads all of a zones file. NULL after printing why not. */
@@ -1821,15 +1899,16 @@ static int cmd_manifest(struct options *o)
 static int cmd_merge(struct options *o)
 {
     const struct manifest_merge_opts opts = {.mem_bytes = o->number[OPT_MEM], .mem_given = HAS(o, MEM), .tmp_dir = o->text[OPT_TMP], .has_grid = HAS(o, GRID),
-                                             .grid_anchor = o->whole[OPT_GRID], .grid_step = (uint32_t)o->number[OPT_GRID], .by_time = HAS(o, BY_TIME)};
+                                             .grid_anchor = o->whole[OPT_GRID], .grid_step = (uint32_t)o->number[OPT_GRID], .by_time = HAS(o, BY_TIME),
+                                             .tracks = o->text[OPT_TRACKS]};
     const char *const first = o->args[0], *const out_path = o->text[OPT_OUT];
     const int one = o->n == 1 && is_gpsm_path(first);
     struct manifest_commit_info info;
     char err[192] = "";
     temp_handle_signals();
     if (HAS(o, ROLLUP)) {
-        if (!one || (o->given & (OPT(COMPACT) | OPT(GRID) | OPT(BY_TIME) | OPT(OUT))) != 0u)
-            return bad_argument("--rollup", first, "want one MANIFEST.gpsm, and no --compact, --grid, --by-time or -o");
+        if (!one || (o->given & (OPT(COMPACT) | OPT(GRID) | OPT(BY_TIME) | OPT(TRACKS) | OPT(OUT))) != 0u)
+            return bad_argument("--rollup", first, "want one MANIFEST.gpsm, and no --compact, --grid, --by-time, --tracks or -o");
         const int failed = manifest_cmd_rollup(first, &opts, &info, err, sizeof err) != 0;
         info.rollup_removed = 0;
         return told_commit(first, failed, err, &info);
@@ -2315,15 +2394,16 @@ static const struct {
     {"where", 2, 2, OPT(ZOOM), OPT(ZOOM), cmd_where},
     {"import", 1, FILES_BEHIND, OPT(LON_COL) | OPT(LAT_COL) | OPT(TIME_COL) | OPT(POLYLINE) | OPT(GPX) | OPT(RAW) | OPT(VALUE) | OPT(CATEGORY) | OPT(NAMES) | OPT(DELIM) | OPT(SKIP) | OPT(STRICT) | OPT(OUT),
      OPT(OUT), cmd_import},
-    {"build", 1, FILES_BEHIND, OPT(MEM) | OPT(TMP) | OPT(FORMAT) | OPT(TIME_STEP) | OPT(GRID) | OPT(SLOT) | OPT(BY_TIME) | OPT(SECONDS) | OPT(OUT), OPT(OUT), cmd_build},
+    {"build", 1, FILES_BEHIND, OPT(MEM) | OPT(TMP) | OPT(FORMAT) | OPT(TIME_STEP) | OPT(GRID) | OPT(SLOT) | OPT(BY_TIME) | OPT(SECONDS) | OPT(TRACKS) | OPT(OUT), OPT(OUT), cmd_build},
     {"manifest add", 2, FILES_BEHIND, 0, 0, cmd_manifest_add},
     {"manifest drop", 1, 1, OPT(BEFORE) | OPT(SLOT) | OPT(FILE), 0, cmd_manifest_drop},
     {"manifest gc", 1, 1, OPT(DRY_RUN), 0, cmd_manifest_gc},
     {"manifest", 0, FILES_BEHIND, 0, 0, cmd_manifest},
-    {"merge", 1, FILES_BEHIND, OPT(MEM) | OPT(TMP) | OPT(COMPACT) | OPT(ROLLUP) | OPT(GRID) | OPT(BY_TIME) | OPT(OUT), 0, cmd_merge},
+    {"merge", 1, FILES_BEHIND, OPT(MEM) | OPT(TMP) | OPT(COMPACT) | OPT(ROLLUP) | OPT(GRID) | OPT(BY_TIME) | OPT(TRACKS) | OPT(OUT), 0, cmd_merge},
     {"info", 1, 1, 0, 0, cmd_info},
     {"verify", 1, 1, 0, 0, cmd_verify},
-    {"count", 1, 4, WINDOW | OPT(BBOX) | OPT(POLY) | OPT(WHERE) | OPT(OF) | OPT(BY) | OPT(EVERY) | OPT(CSV) | CACHED, 0, cmd_count},
+    {"count", 1, 4, WINDOW | OPT(BBOX) | OPT(POLY) | OPT(WHERE) | OPT(OF) | OPT(BY) | OPT(LIMIT) | OPT(EVERY) | OPT(CSV) | CACHED, 0, cmd_count},
+    {"export", 1, 1, WINDOW | OPT(BBOX) | OPT(POLY) | OPT(WHERE) | OPT(BY_TRACK) | OPT(EVERY) | OPT(LIMIT) | OPT(CACHE_MIB), 0, cmd_export},
     {"zones", 2, 2, WINDOW | OPT(MEM) | OPT(EVERY) | OPT(ZONE) | OPT(CSV), 0, cmd_zones},
     {"render", 4, 4, WINDOW | CACHED | OPT(OUT), OPT(OUT), cmd_render},
     {"bench", 1, 1, WINDOW | OPT(CACHE_MIB), 0, cmd_bench},

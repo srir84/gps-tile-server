@@ -298,6 +298,10 @@ static void add_times_and_columns(struct text *t, const struct source *src)
         text_add(t, "}");
     }
     measure_columns_json(measure_columns(src->file, src->man), t);
+    uint64_t bytes;
+    const struct column *const who = measure_tracks(src->file, src->man, &bytes);
+    if (who != NULL)
+        text_add(t, ",\"tracks\":\"%s\"", who->name);
 }
 
 static const struct build_header *header_of(const struct source *src)
@@ -329,7 +333,7 @@ void source_describe(const struct source *src, struct text *t)
     }
     text_add(t, ",\"format\":2,\"v\":\"%s\"", src->v);
     add_times_and_columns(t, src);
-    uint64_t superblocks = 0u, tiles = 0u, by_time = 0u;
+    uint64_t superblocks = 0u, tiles = 0u, by_time = 0u, tracks;
     for (uint32_t i = 0u; i < (man != NULL ? man->seg_count : 1u); i++) {
         superblocks += tilefile_superblocks(file_of(src, i));
         tiles += tilefile_pyramid_tiles(file_of(src, i));
@@ -345,6 +349,9 @@ void source_describe(const struct source *src, struct text *t)
     }
     if (by_time != 0u)
         text_add(t, ",\"by_time_bytes\":%" PRIu64, by_time);
+    (void)measure_tracks(src->file, man, &tracks);
+    if (tracks != 0u)
+        text_add(t, ",\"tracks_bytes\":%" PRIu64, tracks);
     text_add(t, "}}");
 }
 
@@ -408,7 +415,7 @@ int answer_status(int rc, const char **why)
 static int area_question(const struct route *r, struct area_polygon *poly, struct measure *ask, char why[ANSWER_WHY])
 {
     *ask = (struct measure){.box = r->has_poly ? NULL : &r->box, .poly = r->has_poly ? poly : NULL, .has_time = r->has_time, .t0 = r->t0, .t1 = r->t1, .where = r->where,
-                            .of = r->of[0] != '\0' ? r->of : NULL, .by = r->by[0] != '\0' ? r->by : NULL, .every = r->every};
+                            .of = r->of[0] != '\0' ? r->of : NULL, .by = r->by[0] != '\0' ? r->by : NULL};
     const char *reason = NULL;
     const int rc = r->has_poly ? (int)area_parse_poly_msg(r->poly_text, poly, &reason) : AREA_OK;
     snprintf(why, ANSWER_WHY, "%s", reason != NULL ? reason : "invalid polygon");
@@ -442,6 +449,8 @@ static int measure_values(const struct source *src, const struct route *r, struc
     struct area_polygon poly;
     struct measure ask;
     int rc = area_question(r, &poly, &ask, a->why);
+    ask.every = r->every;
+    ask.largest = (uint32_t)r->limit;
     if (rc == AREA_OK)
         rc = measure_answer(src->file, src->man, src->id, &ask, r->format == ZONAL_CSV, &a->body, a->why, ANSWER_WHY);
     a->fixed = r->has_snapshot; /* of this version */
@@ -544,7 +553,7 @@ static int draw_tile(const struct source *src, const struct route *r, struct ans
         if (r->tile_fmt == 1u) {
             struct countswire_sums sums = {numbers.sums.sum, 0, 0u};
             if (numbers.of != NULL) {
-                sums.base = numbers.of->lowest;
+                sums.base = measure_base(numbers.of);
                 sums.decimals = numbers.of->decimals;
             }
             rc = counts_wire_encode_sums(counts, numbers.of != NULL ? &sums : NULL, r->zoom, r->x, r->y, r->has_time, r->t0, r->t1, &body, &size);
@@ -646,13 +655,28 @@ static int check_polygon(const struct source *src, const struct route *r, const 
     return AREA_LIMIT;
 }
 
+static int miscounted(uint64_t rows)
+{
+    tilefile_record_error("area", "other points than counted", rows, 1, 0);
+    return AREA_DATA_ERROR;
+}
+
 int answer_rows_begin(const struct source *src, const struct route *r, struct answer_rows *x, char why[ANSWER_WHY])
 {
-    *x = (struct answer_rows){.form = {.box = r->has_poly ? &route_world : &r->box, .times = r->include_time, .values = r->include_values ? measure_columns(src->file, src->man) : NULL}};
+    *x = (struct answer_rows){.form = {.box = r->has_poly ? &route_world : &r->box, .times = r->include_time, .values = r->include_values ? measure_columns(src->file, src->man) : NULL},
+                              .tracks = r->tracks, .every = r->every};
     int rc = area_question(r, &x->poly, &x->ask, why);
     if (rc == AREA_OK && r->include_values && x->form.values == NULL) {
         rc = MEASURE_WRONG;
         snprintf(why, ANSWER_WHY, "%s", MEASURE_NO_VALUES);
+    } else if (rc == AREA_OK && r->tracks) { /* gone through once before the answer's head: it tells how many rows there are, and what is too much is refused */
+        const struct measure_list none = {.tracks = 1, .every = r->every, .limit = r->limit};
+        rc = measure_rows(src->file, src->man, &x->ask, &none, &x->rows, why, ANSWER_WHY);
+        if (rc == AREA_OK)
+            rc = measure_points(src->file, src->man, &x->ask, &x->total, why, ANSWER_WHY);
+        x->ask.most = UINT64_MAX; /* it isn't too much: the second time nobody asks */
+        const uint64_t most = x->total < r->limit ? x->total : r->limit;
+        return rc == AREA_OK && (r->every == 0u ? x->rows != most : x->rows > most) ? miscounted(x->rows) : rc; /* the tracks have other points than there are by place */
     } else if (rc == AREA_OK && r->has_poly && r->where == NULL && !r->include_values) {
         const struct area_poly_request rows = {.has_time = r->has_time, .export_rows = 1, .include_time = r->include_time, .t0 = r->t0, .t1 = r->t1,
                                                .limit = r->limit > UINT32_MAX ? UINT32_MAX : (uint32_t)r->limit};
@@ -692,7 +716,7 @@ static int give(const struct area_row *row, void *ctx)
 int answer_rows_give(const struct source *src, const struct answer_rows *x, int (*row)(const struct area_row *row, void *ctx), void *ctx)
 {
     struct giving to = {row, ctx, 0};
-    const struct measure_list list = {.times = x->form.times, .values = x->form.values != NULL, .limit = x->rows, .row = give, .ctx = &to};
+    const struct measure_list list = {.times = x->form.times, .values = x->form.values != NULL, .tracks = x->tracks, .every = x->every, .limit = x->rows, .row = give, .ctx = &to};
     char why[ANSWER_WHY];
     uint64_t given = 0u;
     if (give(NULL, &to) != 0)
@@ -705,8 +729,7 @@ int answer_rows_give(const struct source *src, const struct answer_rows *x, int 
     const int rc = measure_rows(src->file, src->man, &x->ask, &list, &given, why, sizeof why);
     if (rc != AREA_OK || to.over || given == x->rows)
         return rc;
-    tilefile_record_error("area", "fewer points than counted", given, 1, 0);
-    return AREA_DATA_ERROR;
+    return miscounted(given);
 }
 
 void answer_rows_end(struct answer_rows *x)

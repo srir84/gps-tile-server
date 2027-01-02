@@ -1,4 +1,4 @@
-/* area.c: box counts and box points, declared in area.h (DESIGN §5.6). */
+/* area.c: the points in a box or a polygon, declared in area.h (DESIGN §5.6). */
 #include "area.h"
 
 #include <errno.h>
@@ -27,7 +27,7 @@
 _Static_assert(TIME_COUNT_INIT_CAP >= SCAN_LIMIT + 1u, "TIME_COUNT_INIT_CAP must hold SCAN_LIMIT + 1");
 _Static_assert(TIME_COUNT_BATCH_CAP >= SCAN_LIMIT + 1u, "TIME_COUNT_BATCH_CAP must hold SCAN_LIMIT + 1");
 
-int area_parse_bbox(const char *text, struct area_box *box, const char **why)
+SELDOM int area_parse_bbox(const char *text, struct area_box *box, const char **why)
 {
     double v[4];
     const char *p = text;
@@ -582,7 +582,7 @@ int area_count_checked_time(const struct tilefile *tf, const struct area_box *bo
     return AREA_OK;
 }
 
-int area_box_rows(const struct tilefile *tf, const struct area_box *box, size_t max, struct wm_interval **iv_out,
+SELDOM int area_box_rows(const struct tilefile *tf, const struct area_box *box, size_t max, struct wm_interval **iv_out,
                   size_t *n_out)
 {
     struct area_iv_pool pool = {.iv = NULL, .cap = 0u};
@@ -664,7 +664,7 @@ int area_hist_map(const struct tilefile *tf, const struct area_time_grid *f, uin
     return AREA_OK;
 }
 
-int area_histogram_add(const struct tilefile *tf, const struct area_box *box, const struct area_hist_map *map,
+SELDOM int area_histogram_add(const struct tilefile *tf, const struct area_box *box, const struct area_hist_map *map,
                        struct area_histogram *res, struct area_stats *stats)
 {
     if (stats != NULL)
@@ -961,7 +961,7 @@ static int hotspot_tf_box_cb(void *ctx, const struct area_box *box, int has_time
                     : area_count_checked(tf, box, count_out, NULL);
 }
 
-int area_hotspots_with_ops(uint64_t total_count, int has_time_index, const struct area_box *box, int has_time,
+SELDOM int area_hotspots_with_ops(uint64_t total_count, int has_time_index, const struct area_box *box, int has_time,
                            int64_t t0, int64_t t1, int has_diff, int64_t t0b, int64_t t1b, uint32_t max_k,
                            const struct area_hotspot_ops *ops, struct area_hotspots_result *out)
 {
@@ -1485,7 +1485,7 @@ static enum area_status bad_poly(const char **why_out, const char *why)
     return AREA_BAD_POLY;
 }
 
-enum area_status area_parse_poly_msg(const char *s, struct area_polygon *out, const char **why_out)
+SELDOM enum area_status area_parse_poly_msg(const char *s, struct area_polygon *out, const char **why_out)
 {
     if (out != NULL)
         memset(out, 0, sizeof *out);
@@ -1534,7 +1534,7 @@ enum area_status area_parse_poly_msg(const char *s, struct area_polygon *out, co
     return (n & 1u) != 0u ? AREA_BAD_POLY : area_make_poly(v, n / 2u, out, why_out);
 }
 
-enum area_status area_make_poly(const double *lonlat, uint32_t n, struct area_polygon *out, const char **why_out)
+SELDOM enum area_status area_make_poly(const double *lonlat, uint32_t n, struct area_polygon *out, const char **why_out)
 {
     if (out != NULL)
         memset(out, 0, sizeof *out);
@@ -1687,6 +1687,14 @@ enum gpt2_square area_shape_square(void *ctx, uint64_t low, uint64_t high)
     if (is < 0)
         s->too_much = 1;
     return is == POLY_CELL_INSIDE ? GPT2_INSIDE : is == POLY_CELL_PARTIAL ? GPT2_CUT : GPT2_OUTSIDE;
+}
+
+int area_shape_has(struct area_shape *s, uint32_t x, uint32_t y)
+{
+    const int is = poly_covers_budget(s->poly, (struct area_xy){x, y}, &s->geom_left);
+    if (is < 0)
+        s->too_much = 1;
+    return is > 0;
 }
 
 struct poly_walk {
@@ -1931,7 +1939,7 @@ static void poly_walk_node(struct poly_walk *w, unsigned level, uint32_t sx, uin
         (void)poly_append_interval(w, lc.run_start, lc.run_end);
 }
 
-enum area_status area_poly_walk_budget(const struct tilefile *tf, const struct area_polygon *poly,
+SELDOM enum area_status area_poly_walk_budget(const struct tilefile *tf, const struct area_polygon *poly,
                                        struct area_poly_limits *budget_io, struct wm_interval **iv_out,
                                        uint32_t *iv_len_out, const char **why_out)
 {
@@ -2037,7 +2045,7 @@ static enum area_status poly_ask_times(struct listing_file *f, const struct area
     return st;
 }
 
-enum area_status area_poly_query_files(const struct tilefile *const *tf, const struct area_hist_map *map, uint32_t n, const struct area_polygon *poly,
+SELDOM enum area_status area_poly_query_files(const struct tilefile *const *tf, const struct area_hist_map *map, uint32_t n, const struct area_polygon *poly,
                                        const struct area_poly_request *req, const struct area_poly_limits *limits, struct area_poly_result *out, const char **why_out)
 {
     struct listing_file f[AREA_FILES_MOST];
@@ -2112,7 +2120,7 @@ int area_poly_request_ok(const struct area_polygon *poly, const struct area_poly
            (req->bins == 0u || (histogram && !req->has_time && !req->export_rows && !req->include_time));
 }
 
-enum area_status area_poly_query_limits(const struct tilefile *tf, const struct area_polygon *poly, const struct area_poly_request *req, const struct area_poly_limits *limits,
+SELDOM enum area_status area_poly_query_limits(const struct tilefile *tf, const struct area_polygon *poly, const struct area_poly_request *req, const struct area_poly_limits *limits,
                                         struct area_poly_result *out, const char **why_out)
 {
     struct area_poly_limits lim;

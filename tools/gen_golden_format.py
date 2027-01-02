@@ -155,16 +155,39 @@ def points_values(columns, orders, start: int, head=lambda first: None, blocks=l
     pages, or bytes before the first block and behind the last one."""
     first = bytearray(columns_list(columns))
     head(first)
-    parts = [(order[at : at + 170], c) for order in orders for at in range(0, len(order), 170) for c in range(len(columns))]
-    at, payloads, data = start + len(first) + 4096 * len(parts) + len(gap), [], gap
+    return lanes(first, [], [c[1] == 2 for c in columns], orders, start, blocks, pages, number, crc_of_all, gap, behind)
+
+
+def points_tracks(columns, who: int, points, start: int, head=lambda first: None, begins=lambda begin: None, own=lambda payloads: None, rows=lambda its: None,
+                  blocks=lambda page, made: None, pages=lambda payloads: None, number=lambda k: k, crc_of_all=lambda crc: crc, gap=b"", behind=b""):
+    """FORMAT.md 4.11: the section TRAK that begins at `start`, and its CRC-32. `points`: each one's code, second counted from the file's first, and
+    numbers. The rest may spoil it: the head, where the names begin, the pages that say so, the points' numbers in their order, and as in points_values()."""
+    names, first = len(columns[who][5]), bytearray(struct.pack("<4xIQ", who, 0))
+    head(first)
+    in_order = sorted(points, key=lambda p: (p[2][who], p[1], p[0], p[2]))
+    begin = [sum(p[2][who] < n for p in in_order) for n in range(names + 1)]
+    begin += [len(in_order)] * (-(names + 1) % 510 + 1)
+    begins(begin)
+    first_pages = [bytearray(struct.pack("<511Q4x", *begin[at : at + 511])) for at in range(0, names + 1, 510)]
+    own(first_pages)
+    its = [[second + 1, *format_ref.split_xy(code), *numbers[:who], *numbers[who + 1 :]] for code, second, numbers in in_order]
+    rows(its)
+    categories = [False] * 3 + [c[1] == 2 for i, c in enumerate(columns) if i != who]
+    return lanes(first, first_pages, categories, [[its[at : at + 4096] for at in range(0, len(its), 4096)]], start, blocks, pages, number, crc_of_all, gap, behind)
+
+
+def lanes(first: bytearray, own: list, categories: list, orders, start: int, blocks, pages, number, crc_of_all, gap: bytes, behind: bytes):
+    """What VALS and TRAK have in common: a head, pages of their own, and then for each order pages and blocks of numbers."""
+    parts = [(order[at : at + 170], c) for order in orders for at in range(0, len(order), 170) for c in range(len(categories))]
+    at, payloads, data = start + len(first) + 4096 * (len(own) + len(parts)) + len(gap), [], gap
     for page, (some, c) in enumerate(parts):
-        made = [format_ref.pack_values([point[c] for point in block], columns[c][1] == 2) for block in some]
+        made = [format_ref.pack_values([point[c] for point in block], categories[c]) for block in some]
         blocks(page, made)
         payloads.append(bytearray((struct.pack("<Q", at) + b"".join(entry for entry, _ in made)).ljust(4092, b"\0")))
         data += b"".join(block for _, block in made)
         at += sum(len(block) for _, block in made)
     pages(payloads)
-    chunks = [bytes(first[4:]), *map(bytes, payloads)]
+    chunks = [bytes(first[4:]), *map(bytes, own), *map(bytes, payloads)]
     crc = crc_of_all(crc32(b"".join(struct.pack("<I", crc32(c)) for c in chunks)))
     stored = [struct.pack("<I", crc32(c + struct.pack("<II", crc, number(k)))) for k, c in enumerate(chunks)]
     return stored[0] + chunks[0] + b"".join(c + end for c, end in zip(chunks[1:], stored[1:])) + data + behind, crc
@@ -1346,7 +1369,7 @@ def main() -> int:
             ("sums_too_low", "sum of all points", put(16 + 32, "<q", -large - 1)),
             ("category_that_begins_with_2", "can't be what", put(80 + 32, "<q", 2)),
             ("category_with_decimals", "can't be what", put(80 + 53, "<B", 1)),
-            ("category_of_65536", "can't be what", put(80 + 40, "<I", 65536)),
+            ("category_of_1048576", "can't be what", put(80 + 40, "<I", 1048576)),
             ("more_names_than_room", "can't be what", put(80 + 40, "<I", 5)),
             ("record_reserved", "can't be what", put(80 - 1, "<B", 1)),
             ("names_longer_than_their_room", "too long, or empty", put(80 + 48, "<I", kind_names - 1)),
@@ -1402,6 +1425,13 @@ def main() -> int:
         ):
             values_bad(name, match, values_of(all_three, few, pages=spoil))
         values_bad("gap_before_the_blocks", "don't begin where", values_of(all_three, few, gap=b"\0"))
+        # Numbers up to 2^32 - 1, and among them, with everything else as it should be, one that is five larger: in 32 bits it would be 4.
+        widest = [("wide", 1, -2147483647, 2**32 - 1, 0, []), 32],
+        largest = [(*p[:3], (2**32 - 1 if i < 64 else 1,)) for i, p in enumerate(few)]
+        beyond = bytes([3]) + bytes(-(-len(few) // 64) - 1) + (2**32 - 2).to_bytes(4 * -(-len(few) // 64), "little") + b"".join((bit << 40).to_bytes(8, "little") for bit in (1, 0, 1))
+        sum_of_all = sum(p[3][0] for p in largest) + 5
+        values_bad("a_number_beyond_32_bits", "more than 32 bits", values_of(widest, largest, blocks=lambda page, made: made.__setitem__(
+            0, (struct.pack("<HHIIIQ", len(beyond), 0, crc32(beyond), 1, 2**32 - 1, sum_of_all), beyond))))
         values_bad("a_page_too_many", "don't begin where", values_of(all_three, few, gap=bytes(4096)))
         values_bad("a_byte_behind_the_blocks", "goes on behind the last block", values_of(all_three, few, behind=b"\0"))
 
@@ -1452,6 +1482,131 @@ def main() -> int:
         add("gpt2_values_page_begins_outside", "gpt2_values_page_begins_outside.gpt2", "gpt2", "err",
             with_sections(twin_bytes, by_minute, values_of(all_three, twin_points, by_time=twin_points, pages=begins_outside)), error_match="don't begin where")
         add("gpt2_values_without_times", "gpt2_values_without_times.gpt2", "gpt2", "err", with_sections(g2_65_bytes, values_of(all_three, few[:65])), error_match="without times")
+
+        # ---- 6f. The points name by name (Step 51) ----
+        def since_first(points):
+            """The points as points_tracks() takes them, from (code, step of 60 s, second in it, numbers)."""
+            return [(code, 60 * step + second, numbers) for code, step, second, numbers in points]
+
+        def tracks_of(columns, who, points, **wrong):
+            return b"TRAK", lambda start: points_tracks([c for c, _ in columns], who, since_first(points), start, **wrong)
+
+        def seconds_of(points):
+            return b"SECS", lambda start: points_seconds([p[1] for p in points], [p[2] for p in points], 60, max(1, max(p[1] for p in points).bit_length()))
+
+        def tracks_ok(name, data, want, columns, who, points, **more):
+            if data is not None and data != want:
+                raise SystemExit(f"{name}: gpstiles build --tracks and FORMAT.md 4.11 disagree")
+            numbers = sorted(p[3][who] for p in points)
+            add(f"gpt2_tracks_{name}", f"gpt2_tracks_{name}.gpt2", "gpt2", "ok", want, format="gpt2", count=len(points), tracks=columns[who][0][0],
+                begins_crc32=crc32(struct.pack(f"<{len(columns[who][0][5]) + 2}Q", *(sum(x < n for x in numbers) for n in range(len(columns[who][0][5]) + 2)))), **more)
+
+        # Some points have the same name and second, some of those the same place, too, and one pair everything but the speed.
+        rows = rows_with_values(300, 24, 5 * 3600)
+        rows += [(-74.0 + 0.01 * i, 40.7, epoch + 7201, speed_of, "Tanker", delta_of) for i, speed_of, delta_of in ((3, "1", "0"), (1, "9", "0"), (1, "2", "0"), (1, "2", "0.5"), (2, "", "0"))]
+        points = points_of(rows, all_three, seconds=True)
+        plain = rows_gpt2("values_no", rows, [])
+        want = with_flag(with_sections(plain, seconds_of(points), values_of(all_three, points), tracks_of(all_three, 1, points)), 16)
+        tracks_ok("ok", rows_gpt2("tracks", rows, three, "--tracks", "kind"), want, all_three, 1, points, sections=["SECS", "TRAK", "VALS"])
+        by_step = [[p[0] for p in points if p[1] == b] for b in range(max(p[1] for p in points) + 1)]
+        want = with_flag(with_sections(plain, tord(points=by_step), seconds_of(points), values_of(all_three, points, by_time=points), tracks_of(all_three, 1, points)), 16)
+        tracks_ok("and_by_time_ok", rows_gpt2("tracks", rows, three, "--tracks", "kind", "--by-time"), want, all_three, 1, points, sections=["SECS", "TORD", "TRAK", "VALS"], without_times=True)
+
+        # A first page that the names just fill, and one name more. Only a few of them have points, not the first and not the last.
+        for names in 509, 510:
+            texts = [f"{n:03}" for n in range(names)]
+            several = [(("name", 2, 1, 1023, 0, texts), 4)]
+            name_rows = [(*row[:3], "", rng.choice(("", "004", "300", "507")), "") for row in rows[:70]]
+            name_points = points_of(name_rows, several, seconds=True)
+            want = with_flag(with_sections(rows_gpt2("values_no", name_rows, []), seconds_of(name_points), values_of(several, name_points), tracks_of(several, 0, name_points)), 16)
+            tracks_ok(f"{names}_names_ok", None, want, several, 0, name_points, sections=["SECS", "TRAK", "VALS"])
+        two_pages, two_pages_bytes = (several, name_points), rows_gpt2("values_no", name_rows, [])
+
+        # A category without a name, and the longest time that tracks can have: in steps of 65,536 s
+        no_names = points_of([(*row[:4], "", row[5]) for row in rows[:70]], [no_kind, delta], seconds=True)
+        few_bytes = rows_gpt2("values_no", rows[:70], [])
+        tracks_ok("without_a_name_ok", None, with_flag(with_sections(few_bytes, seconds_of(no_names), values_of([no_kind, delta], no_names), tracks_of([no_kind, delta], 0, no_names)), 16),
+                  [no_kind, delta], 0, no_names, sections=["SECS", "TRAK", "VALS"])
+        for name, span in ("longest_ok", 2**32 - 2), ("too_long", 2**32 - 1):
+            ends = [(-74.0, 40.7, 0, "", "Cargo", ""), (-73.5, 40.7, span, "", "Tanker", "")]
+            only_kind = [(("kind", 2, 1, 255, 0, ["Cargo", "Tanker"]), 4)]
+            pts, out = rows_pts("tracks_ends", ends, "--category", "kind=kind"), tmp / "tracks_ends.gpt2"
+            subprocess.run([str(BIN), "build", "--time-step", "65536", "-o", str(out), str(rows_pts("tracks_no", ends))], check=True, stdout=subprocess.DEVNULL)
+            codes = format_ref.decode_pts(pts.read_bytes())["codes"]
+            both = [(codes[0], 0, 0, (1,)), (codes[1], 65535, span - 65535 * 65536, (2,))]
+            want = with_flag(with_sections(out.read_bytes(), (b"SECS", lambda start: points_seconds([0, 65535], [0, both[1][2]], 65536, 16)), values_of(only_kind, both),
+                                           (b"TRAK", lambda start: points_tracks([only_kind[0][0]], 0, [(codes[0], 0, (1,)), (codes[1], min(span, 2**32 - 2), (2,))], start))), 16)
+            made = subprocess.run([str(BIN), "build", "--time-step", "65536", "--tracks", "kind", "-o", str(out), str(pts)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            if name == "too_long":
+                assert made.returncode == 2 and "more than 4294967294 seconds" in made.stderr, made
+                add("gpt2_tracks_too_long", "gpt2_tracks_too_long.gpt2", "gpt2", "err", want, error_match="more than 2^32 - 2 seconds")
+            elif made.returncode != 0 or out.read_bytes() != want:
+                raise SystemExit("gpstiles build --tracks and FORMAT.md 4.11 disagree about the longest time")
+            else:
+                add("gpt2_tracks_longest_ok", "gpt2_tracks_longest_ok.gpt2", "gpt2", "ok", want, format="gpt2", count=2, tracks="kind", begins_crc32=crc32(struct.pack("<4Q", 0, 0, 1, 2)))
+
+        # ---- Wrong ones: 70 points and the five alike ----
+        rows = [*rows[:70], *rows[-5:], (-74.0, 40.7, epoch + 5 * 3600, "1", sorted_kinds[-1], "0")]
+        few, few_bytes = points_of(rows, all_three, seconds=True), rows_gpt2("values_no", rows, [])
+        in_order = sorted(since_first(few), key=lambda p: (p[2][1], p[1], p[0], p[2]))
+        begin = [sum(p[2][1] < n for p in in_order) for n in range(8)]
+        alike = next(i for i, p in enumerate(in_order) if p[1] == 7201)  # the five begin here, in the order of their places and values
+        assert [p[1] for p in in_order[alike : alike + 5]] == [7201] * 5 and in_order[alike][0] == in_order[alike + 1][0] == in_order[alike + 2][0] < in_order[alike + 3][0]
+
+        def tracks_bad(name, match, sections=None, flag=16, **wrong):
+            sections = sections or (seconds_of(few), values_of(all_three, few), tracks_of(all_three, 1, few, **wrong))
+            add(f"gpt2_tracks_{name}", f"gpt2_tracks_{name}.gpt2", "gpt2", "err", with_flag(with_sections(few_bytes, *sections), flag), error_match=match)
+
+        tracks_bad("without_values", "without the points' seconds or values", (seconds_of(few), tracks_of(all_three, 1, few)))
+        tracks_bad("without_seconds", "without the points' seconds or values", (values_of(all_three, few), tracks_of(all_three, 1, few)), flag=0)
+        tracks_bad("by_no_column", "names no category", head=put(4, "<I", 3))
+        tracks_bad("by_numbers", "names no category", head=put(4, "<I", 2))
+        tracks_bad("head_reserved", "names no category", head=put(15, "<B", 1))
+        tracks_bad("head_crc", "chunk 0 CRC-32", number=lambda k: k + (k == 0))
+        tracks_bad("begins_crc", "chunk 1 CRC-32", number=lambda k: k + (k == 1))
+        tracks_bad("page_crc", "chunk 4 CRC-32", number=lambda k: k + (k == 4))
+        tracks_bad("crc_of_all", "CRC-32 of all chunks", crc_of_all=lambda crc: crc ^ 1)
+        name, make = tracks_of(all_three, 1, few)
+        tracks_bad("no_room_for_the_pages", "no room for the pages", (seconds_of(few), values_of(all_three, few), (name, lambda start: (make(start)[0][: 16 + 6 * 4096 - 1], make(start)[1]))))
+        tracks_bad("only_a_head", "no room for the pages", (seconds_of(few), values_of(all_three, few), (name, lambda start: (make(start)[0][:16], make(start)[1]))))
+        tracks_bad("first_name_begins_late", "don't begin behind each other", begins=lambda begin: begin.__setitem__(0, 1))
+        tracks_bad("a_name_begins_too_early", "don't begin behind each other", begins=lambda begin: begin.__setitem__(3, begin[2] - 1))
+        tracks_bad("page_reserved", "don't begin behind each other", own=lambda payloads: put(4088, "<I", 1)(payloads[0]))
+        tracks_bad("last_name_ends_early", "doesn't end behind the last point", begins=lambda begin: [begin.__setitem__(n, len(few) - 1) for n in range(7, 511)])
+        tracks_bad("last_name_ends_late", "doesn't end behind the last point", begins=lambda begin: [begin.__setitem__(n, len(few) + 1) for n in range(7, 511)])
+        tracks_bad("behind_the_last_point", "doesn't end behind the last point", begins=lambda begin: [begin.__setitem__(n, len(few) + 1) for n in range(9, 511)])
+        tracks_bad("behind_the_last_name", "doesn't end behind the last point", begins=lambda begin: begin.__setitem__(slice(7, 9), [len(few) - 1] * 2))
+        # The last point as one of the 22nd name, of six: only that has a bit more, which belongs to the speed, and the speed has it already.
+        assert in_order[-1][2][:2] == (11, 6)
+        tracks_bad("last_name_goes_on_unseen", "doesn't end behind the last point", begins=lambda begin: begin.__setitem__(slice(7, 23), [len(few) - 1] * 16))
+        columns, named = two_pages
+        for name, match, spoil in (("second_page_begins_early", "don't begin behind each other", lambda payloads: put(0, "<Q", 69)(payloads[1])),
+                                   ("second_page_is_missing", "no room for the pages", lambda payloads: payloads.pop())):
+            add(f"gpt2_tracks_{name}", f"gpt2_tracks_{name}.gpt2", "gpt2", "err",
+                with_flag(with_sections(two_pages_bytes, seconds_of(named), values_of(columns, named), tracks_of(columns, 0, named, own=spoil)), 16), error_match=match)
+
+        def swap_points(i, k):
+            return lambda its: its.__setitem__(slice(None), [its[k if j == i else i if j == k else j] for j in range(len(its))])
+
+        def set_number(i, column, by):
+            return lambda its: its[i].__setitem__(column, its[i][column] + by)
+
+        assert in_order[begin[2]][1] < in_order[begin[2] + 1][1]  # two seconds of one name
+        tracks_bad("a_point_of_another_name", "out of order", begins=lambda begin: begin.__setitem__(3, begin[3] + 1))
+        tracks_bad("seconds_out_of_order", "out of order", rows=swap_points(begin[2], begin[2] + 1))
+        tracks_bad("places_out_of_order", "out of order", rows=swap_points(alike + 2, alike + 3))
+        tracks_bad("values_out_of_order", "out of order", rows=swap_points(alike, alike + 1))
+        tracks_bad("a_point_without_a_second", "has no second", rows=lambda its: its[begin[1]].__setitem__(0, 0))
+        # The page says that each point of the block has a second, but one has none.
+        tracks_bad("a_second_that_is_missing", "isn't what its numbers make", rows=lambda its: its[begin[1]].__setitem__(0, 0),
+                   blocks=lambda page, made: page == 0 and made.__setitem__(0, (made[0][0][:2] + bytes(2) + made[0][0][4:], made[0][1])))
+        tracks_bad("another_second", "these are other points", rows=set_number(begin[2] - 1, 0, 1) if in_order[begin[2] - 1][1] < 60 * 299 else set_number(begin[1], 0, 1))
+        tracks_bad("another_place", "these are other points", rows=set_number(begin[3], 1, 1))
+        tracks_bad("another_value", "these are other points", rows=set_number(begin[3], 4, 1))
+        tracks_bad("a_second_after_the_last_one", "a block that can't be", rows=lambda its: its[-1].__setitem__(0, 2 + max(p[1] for p in in_order)))
+        tracks_bad("gap_before_the_blocks", "don't begin where", gap=b"\0")
+        tracks_bad("a_byte_behind_the_blocks", "goes on behind the last block", behind=b"\0")
+        tracks_bad("another_none", "isn't what its numbers make", pages=lambda payloads: put(8 + 2, "<H", 1)(payloads[0]))
 
         # ---- .pts with values: a right one with other bytes, and the header's and the list's checksums made anew ----
         head_size, record, list_at = 60, 24, 60 + 24 * 300
@@ -2408,6 +2563,13 @@ def main() -> int:
         for name, data in files.items():
             for turn in range(2):
                 (ROOT / "tests/fuzz/corpus/gpt2" / f"seed_values_{name}_{turn}.bin").write_bytes(bytes([0, 5 + 4 * turn, turn]) + rng.randbytes(13) + data)
+        # And files with tracks.
+        files = {name: (OUT / f"gpt2_tracks_{name}_ok.gpt2").read_bytes() for name in ("and_by_time", "510_names", "without_a_name", "longest")}
+        files |= {"two_blocks": rows_gpt2("tracked", many, three, "--tracks", "kind"), "two_blocks_by_time": rows_gpt2("tracked_t", many[:4200], three[2:4], "--time-step", "1800", "--by-time", "--tracks", "kind")}
+        for name, data in files.items():
+            assert len(data) <= 131072, name  # as much as the target reads
+            for turn in range(2):
+                (ROOT / "tests/fuzz/corpus/gpt2" / f"seed_tracks_{name}_{turn}.bin").write_bytes(bytes([0, 3 + 5 * turn, turn]) + rng.randbytes(13) + data)
 
     (OUT / "manifest.json").write_text(json.dumps({"cases": cases}, indent=2) + "\n", encoding="utf-8")
     print(f"gen_golden_format: wrote {len(cases)} vectors to {OUT}")

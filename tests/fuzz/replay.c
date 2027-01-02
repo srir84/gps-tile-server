@@ -506,7 +506,7 @@ int main(int argc, char **argv)
     }
     printf("fuzz-replay %zu sidecars passed (%" PRIu64 " answers the same as the files' own)", total, fuzz_sidecar_answers());
 #else
-    if (fuzz_gpt2_verified_hits() < 3u || fuzz_gpt2_by_time_hits() < 3u || fuzz_gpt2_seconds_hits() < 3u || fuzz_gpt2_values_hits() < 3u || fuzz_gpt2_said() < 100u || fuzz_wm_open_hits() < 3u || fuzz_http_ok_hits() < 3u ||
+    if (fuzz_gpt2_verified_hits() < 3u || fuzz_gpt2_by_time_hits() < 3u || fuzz_gpt2_seconds_hits() < 3u || fuzz_gpt2_values_hits() < 3u || fuzz_gpt2_tracks_hits() < 3u || fuzz_gpt2_said() < 100u || fuzz_wm_open_hits() < 3u || fuzz_http_ok_hits() < 3u ||
         fuzz_counts_ok_hits() < 3u || fuzz_manifest_ok_hits() < 3u || fuzz_zones_counted_hits() < 3u || fuzz_zones_answer_hits() < 3u) {
         fprintf(stderr,
                 "fuzz-replay: vacuous corpus (gpt2_verified=%" PRIu64 " wm_open=%" PRIu64 " http_ok=%" PRIu64

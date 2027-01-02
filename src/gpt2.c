@@ -27,6 +27,7 @@
 #include "seconds.h"
 #include "sys.h"
 #include "threadctx.h"
+#include "tracks.h"
 #include "values.h"
 
 #define GPT2_CRC_CHUNK (16u * 1024u * 1024u)
@@ -512,6 +513,8 @@ static enum tilefile_status decode_gpt2_header(const unsigned char in[GPT2_HEADE
     }
 
     const struct gpt2_section *seconds = find_section(m, GPT2_SECONDS);
+    if (find_section(m, GPT2_TRACKS) != NULL && (find_section(m, GPT2_VALUES) == NULL || (flags & GPT2_FLAG_SECONDS) == 0u))
+        return TILEFILE_BAD_HEADER;
     if ((flags & GPT2_FLAG_WM_TIME) == 0u) {
         if (m->wm_off != 0u || m->wm_bytes != 0u || m->t_epoch_bits != 0u || m->t_step != 0u ||
             m->wm_crc32 != 0u || m->wm_bits != 0u || find_section(m, GPT2_TIME_ORDER) != NULL || seconds != NULL ||
@@ -617,6 +620,7 @@ struct gpt2_writer {
     struct spool buckets, in_bucket; /* the points' buckets, and their seconds within them */
     const struct columns *columns;   /* or NULL: the points have no values */
     struct spool values;
+    struct tracks *tracks; /* or NULL */
     int has_epoch_slot;
     int64_t grid_anchor;
     int64_t slot_index;
@@ -693,6 +697,19 @@ enum build_status gpt2_writer_set_values(struct gpt2_writer *w, const struct col
     return spool_open(&w->values, (cs->c[0].shift + cs->c[0].bits + 7u) / 8u, &w->wm_tmp);
 }
 
+SELDOM enum build_status gpt2_writer_set_tracks(struct gpt2_writer *w, uint32_t who, uint64_t bytes)
+{
+    const struct wm_params *const p = &w->wm_params;
+    const int64_t first = w->has_epoch_slot ? w->t_data_min : p->t_epoch;
+    if (!w->has_wm)
+        return BUILD_OK;
+    if ((uint64_t)p->t_max - (uint64_t)first > TRACKS_LONGEST)
+        return BUILD_SPAN_TOO_LONG;
+    errno = 0;
+    FILE *const runs = w->wm_tmp.open(w->wm_tmp.ctx);
+    return runs != NULL ? tracks_begin(&w->tracks, w->columns, who, w->total_points, first, p->t_max, bytes, runs) : BUILD_TEMP_ERROR;
+}
+
 static int dense_push(struct dense_list *list, uint64_t prefix, uint64_t first, uint64_t count)
 {
     if (list->len == list->cap) {
@@ -720,7 +737,7 @@ uint64_t gpt2_writer_meta_bytes(uint64_t total_points, uint64_t pyr_thresh)
     return dir + max_dense * sizeof(struct dense_rec) + 128u * 1024u;
 }
 
-uint64_t gpt2_writer_meta_bytes_timed(uint64_t total_points, uint64_t pyr_thresh, uint32_t wm_bits)
+SELDOM uint64_t gpt2_writer_meta_bytes_timed(uint64_t total_points, uint64_t pyr_thresh, uint32_t wm_bits)
 {
     return gpt2_writer_meta_bytes(total_points, pyr_thresh) + wm_meta_bytes(total_points, wm_bits) + GPT2_STAGE_SIZE;
 }
@@ -782,7 +799,7 @@ static void block_list_free(struct block_list *l)
 }
 
 /* Writes n sorted keys (1..FOR64_SUPER) as the list's next block. `buf`: room for FOR64_MAX_SUPER_BYTES. */
-static enum build_status write_block(struct gpt2_writer *w, struct block_list *l, const uint64_t *keys, size_t n, unsigned char *buf)
+static SMALL enum build_status write_block(struct gpt2_writer *w, struct block_list *l, const uint64_t *keys, size_t n, unsigned char *buf)
 {
     size_t clen = 0;
     if (l->written >= l->blocks || for64_encode_super(keys, n, buf, FOR64_MAX_SUPER_BYTES, &clen) != 0 ||
@@ -940,7 +957,7 @@ enum build_status gpt2_writer_push_values(struct gpt2_writer *w, uint64_t code, 
     if (spool_add(&w->buckets, bucket) != 0 || (w->in_bucket.file != NULL && spool_add(&w->in_bucket, after - bucket * step) != 0) ||
         (w->columns != NULL && spool_add(&w->values, values) != 0))
         return BUILD_TEMP_ERROR;
-    return BUILD_OK;
+    return w->tracks != NULL ? tracks_add(w->tracks, code, ts, values) : BUILD_OK;
 }
 
 /* Staging buffer writer that appends bytes to FILE* while tracking running CRC-32 and byte count. */
@@ -1414,6 +1431,19 @@ static SELDOM enum build_status write_seconds(struct gpt2_writer *w, struct gpt2
     return st;
 }
 
+/* Writes the points name by name. */
+static SELDOM enum build_status write_tracks(struct gpt2_writer *w, struct gpt2_section *out)
+{
+    if (pad_to_64(w) != 0)
+        return BUILD_WRITE_ERROR;
+    *out = (struct gpt2_section){{'T', 'R', 'A', 'K'}, 0u, w->out_pos, 0u};
+    const enum build_status st = tracks_write(w->tracks, w->out, w->out_pos, writer_room(w, 0u), &out->size, &out->crc32);
+    w->out_pos += out->size;
+    tracks_free(w->tracks); /* the time index needs its memory and its place on the disk */
+    w->tracks = NULL;
+    return st;
+}
+
 /* Readers rely on what a file says about its first and its last time: to the second if it knows the seconds, else to the step. */
 static SELDOM int times_are_others(const struct gpt2_writer *w)
 {
@@ -1428,6 +1458,9 @@ SELDOM enum build_status gpt2_writer_finish(struct gpt2_writer *w, const struct 
 {
     if (w == NULL || stats == NULL || w->pushed != w->total_points || stats->count != w->total_points)
         return BUILD_WRITE_ERROR;
+    const enum build_status sorted = w->tracks != NULL ? tracks_added(w->tracks) : BUILD_OK; /* the other sections need its memory */
+    if (sorted != BUILD_OK)
+        return sorted;
     if (w->has_wm && times_are_others(w))
         return BUILD_BAD_TIME;
 
@@ -1561,7 +1594,7 @@ SELDOM enum build_status gpt2_writer_finish(struct gpt2_writer *w, const struct 
     }
     w->out_pos += pidx_out.written;
 
-    struct gpt2_section sections[3] = {{{0}, 0u, 0u, 0u}, {{0}, 0u, 0u, 0u}, {{0}, 0u, 0u, 0u}};
+    struct gpt2_section sections[GPT2_SECTIONS] = {{{0}, 0u, 0u, 0u}};
     size_t section_n = 0u;
     if (w->has_wm && spool_flush(&w->buckets) != 0) {
         status = BUILD_TEMP_ERROR;
@@ -1579,6 +1612,11 @@ SELDOM enum build_status gpt2_writer_finish(struct gpt2_writer *w, const struct 
     }
     if (w->columns != NULL) {
         status = write_values(w, &memo, &sections[section_n++]);
+        if (status != BUILD_OK)
+            goto done;
+    }
+    if (w->tracks != NULL) {
+        status = write_tracks(w, &sections[section_n++]);
         if (status != BUILD_OK)
             goto done;
     }
@@ -1642,7 +1680,7 @@ SELDOM enum build_status gpt2_writer_finish(struct gpt2_writer *w, const struct 
         .grid_anchor = w->has_epoch_slot ? w->grid_anchor : 0,
         .slot_index = w->has_epoch_slot ? w->slot_index : 0,
         .t_data_min = w->has_epoch_slot ? w->t_data_min : 0,
-        .sections = {sections[0], sections[1], sections[2]},
+        .sections = {sections[0], sections[1], sections[2], sections[3]},
     };
     unsigned char hbuf[GPT2_HEADER_SIZE];
     encode_gpt2_header(stats, &meta, hbuf);
@@ -1670,6 +1708,7 @@ SELDOM void gpt2_writer_free(struct gpt2_writer *w)
     spool_close(&w->buckets);
     spool_close(&w->in_bucket);
     spool_close(&w->values);
+    tracks_free(w->tracks);
     for (unsigned z = 0; z <= GEO_MAX_ZOOM; z++)
         free(w->dense[z].items);
     free(w);
@@ -1718,6 +1757,8 @@ struct gpt2_file {
     struct gpt2_pentry *pidx;    /* [pidx_count], sorted ascending by tile_key */
     struct time_order times;
     struct values values;        /* no columns: the points have none */
+    struct values tracks;        /* the same, */
+    uint32_t track_names;        /* and which of the points' columns the names are in */
     _Atomic uint32_t *sb_verified;        /* 1 bit per superblock: verified keys[0] and cross-block order */
     _Atomic uint32_t *pidx_verified;      /* 1 bit per pidx entry: verified exact tile_points vs superblocks */
     _Atomic uint32_t *pidx_cuts_verified; /* 1 bit per pidx entry: verified exact per-pixel start/end keys */
@@ -2913,6 +2954,37 @@ static SELDOM enum tilefile_status load_values(struct gpt2_file *g, const struct
     return columns_sums_fit(&vs->columns, g->header.count) ? TILEFILE_OK : TILEFILE_CORRUPT;
 }
 
+/* The points name by name: whose names these are, and where the blocks lie. */
+static SELDOM enum tilefile_status load_tracks(struct gpt2_file *g, const struct gpt2_section *s)
+{
+    struct values *const vs = &g->tracks;
+    const struct columns *const cs = &g->values.columns;
+    const struct wm_params *const p = wm_get_params(g->wm);
+    const int64_t first = g->has_epoch_slot ? g->t_data_min : p->t_epoch;
+    struct gpt2_error err = {0};
+    unsigned char head[TRACKS_HEAD];
+    if (s->size < sizeof head)
+        return TILEFILE_CORRUPT;
+    if (gpt2_read_source(g, head, sizeof head, s->off, &err, 0, "the tracks can't be read") != 0)
+        return open_read_status(&err);
+    const uint32_t who = load_le32(head + 4);
+    if (wm_seconds_crc((uint32_t)crc32(0u, head + 4, sizeof head - 4u), s->crc32, 0u) != load_le32(head) || who >= cs->n || !cs->c[who].category || load_le64(head + 8) != 0u ||
+        (uint64_t)p->t_max - (uint64_t)first > TRACKS_LONGEST)
+        return TILEFILE_CORRUPT;
+    tracks_columns(cs, who, first, p->t_max, &vs->columns);
+    g->track_names = who;
+    vs->crc = s->crc32;
+    vs->own = tracks_pages(cs->c[who].names);
+    vs->blocks[0] = g->block_count;
+    vs->pages = s->off + sizeof head + vs->own * VALUES_PAGE;
+    vs->end = s->off + s->size;
+    const uint64_t pages = values_pages(vs->blocks[0], vs->columns.n);
+    if (vs->own + pages > (s->size - sizeof head) / VALUES_PAGE)
+        return TILEFILE_CORRUPT;
+    vs->data = vs->pages + pages * VALUES_PAGE;
+    return TILEFILE_OK;
+}
+
 static SELDOM enum tilefile_status gpt2_open_common(int fd, const unsigned char *buf, uint64_t file_size,
                                              struct gpt2_file **out, struct build_header *header_out)
 {
@@ -3073,6 +3145,9 @@ static SELDOM enum tilefile_status gpt2_open_common(int fd, const unsigned char 
     const struct gpt2_section *values = find_section(&meta, GPT2_VALUES);
     if (st == TILEFILE_OK && values != NULL)
         st = load_values(g, values);
+    const struct gpt2_section *tracks = find_section(&meta, GPT2_TRACKS);
+    if (st == TILEFILE_OK && tracks != NULL && !ON_SERVER(g))
+        st = load_tracks(g, tracks);
 
     if (st == TILEFILE_OK && g->block_count > 0u) {
         size_t words = (size_t)((g->block_count + 31u) / 32u);
@@ -3222,7 +3297,7 @@ void gpt2_purge_cache(const struct gpt2_file *g)
         blkcache_purge(g->cache, atomic_load_explicit(&g->dataset_id, memory_order_acquire));
 }
 
-int gpt2_verify_open_header(const struct gpt2_file *g)
+SELDOM int gpt2_verify_open_header(const struct gpt2_file *g)
 {
     if (g == NULL)
         return -1;
@@ -3637,6 +3712,12 @@ static uint64_t first_from(const uint64_t *keys, uint64_t a, uint64_t b, uint64_
     return a;
 }
 
+SELDOM int gpt2_read_codes(struct gpt2_cursor *c, int by_time, uint64_t from, uint64_t codes[FOR64_BLOCK])
+{
+    struct block k;
+    return get_block(c, from / FOR64_SUPER + (by_time ? c->g->block_count : 0u), &k) != 0 || block_keys(c, &k, from % FOR64_SUPER / FOR64_BLOCK, codes) == 0u ? -1 : 0;
+}
+
 SMALL int gpt2_read_code(struct gpt2_cursor *c, uint64_t i, uint64_t *code_out)
 {
     if (c == NULL || code_out == NULL || i >= c->g->header.count)
@@ -4021,9 +4102,8 @@ static SMALL int check_cuts(struct gpt2_cursor *c, const struct tile *t, const s
 #define TIMES_NS_LOOK 3u      /* to see in memory whether the box's edge cuts a block */
 #define TIMES_NS_BLOCK 700u   /* to get a block */
 #define TIMES_NS_64 110u      /* and to unpack 64 of its keys and compare them */
-#define TIMES_NS_READ 9600u   /* more exactly, on the way: to read a block, to check it, and to see of all its 64s whether the edge cuts them */
+#define TIMES_NS_READ 9600u   /* more exactly, on the way: to read a whole block, to check it, and to see of all its 64s whether the edge cuts them */
 #define TIMES_NS_TOLD 1000000u /* (after so many the one who asked hears of it) */
-#define PLACE_NS_BLOCK 8000u  /* by place: a block that the box's edge cuts, with the questions to the time index that come of it */
 #define PLACE_NS_TILE 100000u /* a tile in the pyramid */
 #define PLACE_NS_BYTE 15u     /* and a byte of its pixels, */
 #define PLACE_NS_CHUNK 300u   /* and a chunk of the time index: its points lie in so many, and no more are read than it has pixels */
@@ -4031,7 +4111,7 @@ static SMALL int check_cuts(struct gpt2_cursor *c, const struct tile *t, const s
 
 int gpt2_section_known(const unsigned char name[4])
 {
-    return memcmp(name, GPT2_TIME_ORDER, 4u) == 0 || memcmp(name, GPT2_SECONDS, 4u) == 0 || memcmp(name, GPT2_VALUES, 4u) == 0;
+    return memcmp(name, GPT2_TIME_ORDER, 4u) == 0 || memcmp(name, GPT2_SECONDS, 4u) == 0 || memcmp(name, GPT2_VALUES, 4u) == 0 || memcmp(name, GPT2_TRACKS, 4u) == 0;
 }
 
 /* The header's record of a section, or without a name of the first one that this program doesn't know. NULL: there is none. */
@@ -4068,6 +4148,49 @@ uint64_t gpt2_time_order_bytes(const struct gpt2_file *g)
 const struct values *gpt2_values(const struct gpt2_file *g)
 {
     return g->values.columns.n != 0u ? &g->values : NULL;
+}
+
+const struct values *gpt2_tracks(const struct gpt2_file *g, const struct column **who)
+{
+    if (g->tracks.columns.n == 0u)
+        return NULL;
+    if (who != NULL)
+        *who = &g->values.columns.c[g->track_names];
+    return &g->tracks;
+}
+
+int gpt2_kept(const struct gpt2_file *g, const char *name)
+{
+    return g->cache != NULL && blkcache_capacity_bytes(g->cache) > gpt2_section_bytes(g, name);
+}
+
+SELDOM int gpt2_track_begins(struct gpt2_cursor *c, uint32_t k, uint64_t begin[TRACKS_BEGINS + 1u])
+{
+    const struct values *const vs = &c->g->tracks;
+    const uint64_t points = c->g->header.count;
+    const uint32_t names = c->g->values.columns.c[c->g->track_names].names; /* the last one is on the last page */
+    const struct gpt2_piece piece = {BLKCACHE_VALUES_PAGE, k * UINT64_C(2) + 1u, vs->pages - (vs->own - k) * VALUES_PAGE, VALUES_PAGE};
+    int fresh = 0;
+    struct blkcache_entry *const e = gpt2_fetch(c, &piece, &fresh);
+    if (e == NULL)
+        return -1;
+    const unsigned char *const page = blkcache_data(e);
+    if (fresh && wm_seconds_crc((uint32_t)crc32(0u, page, VALUES_PAGE - 4u), vs->crc, k + 1u) != load_le32(page + VALUES_PAGE - 4u))
+        return gpt2_wrong(c, &piece, e, 1, "a page of the tracks: CRC-32 mismatch");
+    int good = load_le32(page + VALUES_PAGE - 8u) == 0u;
+    for (uint32_t i = 0u; i <= TRACKS_BEGINS; i++) {
+        begin[i] = load_le64(page + 8u * i);
+        good &= begin[i] >= (i != 0u ? begin[i - 1u] : 0u) && begin[i] <= points;
+    }
+    unsigned char before[8] = {0}; /* where the page before this one ends */
+    if (fresh && k != 0u && gpt2_read_source(c->g, before, sizeof before, piece.off - VALUES_PAGE + 8u * TRACKS_BEGINS, &c->err, k, "a page of the tracks can't be read") != 0) {
+        blkcache_release(e);
+        return -1;
+    }
+    if (!good || (fresh && begin[0] != load_le64(before)) || (k + 1u == vs->own && begin[names % TRACKS_BEGINS + 1u] != points))
+        return gpt2_wrong(c, &piece, e, 0, "the tracks' names can't begin so");
+    blkcache_release(fresh ? gpt2_keep(c, &piece, e) : e);
+    return 0;
 }
 
 uint32_t gpt2_block_points(const struct gpt2_file *g, unsigned order, uint64_t b)
@@ -4311,7 +4434,7 @@ static SMALL int times_walk(struct gpt2_cursor *c, struct times_query *q)
                 told = 1;
             }
             uint64_t first = for64_subblock_base(here.raw, 0u);
-            q->ns += TIMES_NS_READ;
+            q->ns += TIMES_NS_BLOCK + (TIMES_NS_READ - TIMES_NS_BLOCK) * (uint64_t)here.n / FOR64_SUPER;
             for (size_t i = 0u; i < here.n && first <= q->high; i += FOR64_BLOCK) {
                 const uint64_t next = i + FOR64_BLOCK < here.n ? for64_subblock_base(here.raw, i / FOR64_BLOCK + 1u) : last;
                 uint64_t keys[FOR64_BLOCK];
@@ -4332,27 +4455,41 @@ static SMALL int times_walk(struct gpt2_cursor *c, struct times_query *q)
     return q->fn != NULL ? times_flush(c, q, 0u, 0u) : 0;
 }
 
-/* What a walk takes, in nanoseconds, as far as the directory tells: judged from at most 16 of its buckets. share: of all points so many may lie in the box. */
+/* The i-th of 16 that are chosen from a..b-1: at distances that no day or week repeats, multiples of the golden ratio. */
+static uint64_t chosen(uint64_t a, uint64_t b, uint32_t i)
+{
+    return a + (uint64_t)(int64_t)((double)(int64_t)(b - a) * ((i + 1u) * UINT32_C(2654435769)) / 4294967296.0);
+}
+
+/* What a walk takes, in nanoseconds, as far as the directory tells: judged from at most 16 of its buckets. Half of them are those of 8 blocks: so the large ones are seen, and there may be
+ * many empty ones (one point with a wrong date is enough). The others are chosen by the clock: else nobody would see that there are many small ones beside the large ones.
+ * share: of all points so many may lie in the box. */
 static SMALL uint64_t times_cost(const struct gpt2_file *g, const struct times_query *q, double share)
 {
     const struct time_order *t = &g->times;
-    const uint32_t all = q->hi - q->lo + 1u, looks = all < 16u ? all : 16u;
-    uint64_t cost = 0u;
-    for (uint32_t i = 0u; i < looks; i++) {
-        /* All of them, or 16 at places that no day or week repeats: multiples of the golden ratio. */
-        const uint32_t k = q->lo + (all <= 16u ? i : (uint32_t)((uint64_t)(i * UINT32_C(2654435769)) * all >> 32));
+    const uint32_t all = q->hi - q->lo + 1u, looks = all < GPT2_CHOSEN ? all : GPT2_CHOSEN;
+    const uint64_t begin = t->blocks_at[q->lo], end = t->blocks_at[q->hi + 1u];
+    double cost = all * (double)TIMES_NS_BUCKET;
+    for (uint32_t i = 0u; i < looks && begin < end; i++) {
+        uint32_t k = q->lo + i;
         uint64_t a, b;
+        double many = 1.0; /* it stands for so many */
+        if (all > GPT2_CHOSEN) {
+            k = (uint32_t)(i % 2u != 0u ? q->lo + chosen(0u, all, i / 2u) : first_from(t->blocks_at, q->lo + 1u, q->hi + 1u, chosen(begin, end, i / 2u) + 1u) - 1u);
+            many = 2.0 / GPT2_CHOSEN / ((double)(int64_t)(t->blocks_at[k + 1u] - t->blocks_at[k]) / (double)(int64_t)(end - begin) + 1.0 / all);
+        }
         times_blocks(t, k, q->low, q->high, &a, &b);
         const uint64_t points = bucket_points(t, k);
         const uint64_t last = b < t->blocks_at[k + 1u] ? t->first_keys[b] : UINT64_MAX;
         const uint64_t blocks = q->box == NULL ? b - a : cut_blocks(q->box, t->first_keys, a, b, last, UINT64_MAX);
-        cost += TIMES_NS_BUCKET + (b - a) * TIMES_NS_LOOK + blocks * (TIMES_NS_BLOCK + (points < FOR64_SUPER ? points : FOR64_SUPER) * TIMES_NS_64 / 64u);
+        double its = (double)(int64_t)((b - a) * TIMES_NS_LOOK + blocks * (TIMES_NS_BLOCK + (points < FOR64_SUPER ? points : FOR64_SUPER) * TIMES_NS_64 / 64u));
         if (q->where != NULL) { /* a shape's edge goes through all groups of 64 points if they are few, and else through 4 times as many as lie side by side */
-            const double in = (double)points * share;
-            cost += (uint64_t)(2.0 * (double)(b - a) + (in < 1024.0 ? in : 32.0 * sqrt(in))) * q->where->ns;
+            const double in = (double)(int64_t)points * share;
+            its += (2.0 * (double)(int64_t)(b - a) + (in < 1024.0 ? in : 32.0 * sqrt(in))) * q->where->ns;
         }
+        cost += its * many;
     }
-    return cost * all / looks;
+    return (uint64_t)(int64_t)cost;
 }
 
 static SMALL struct times_query times_box(const struct gpt2_file *g, const struct wm_time_filter *in, const struct gpt2_box *box)
@@ -4374,7 +4511,7 @@ int gpt2_way_for_test(void)
     return way_for_test;
 }
 
-int gpt2_time_order_faster(const struct gpt2_file *g, const struct wm_time_filter *in, const struct gpt2_box *box)
+SELDOM int gpt2_time_order_faster(const struct gpt2_file *g, const struct wm_time_filter *in, const struct gpt2_box *box)
 {
     if (g->times.buckets == 0u || in->lo >= g->times.buckets || way_for_test != 0)
         return g->times.buckets != 0u && way_for_test == 2;
@@ -4431,6 +4568,29 @@ SMALL uint64_t gpt2_time_order_cost(const struct gpt2_file *g, const struct wm_t
     if (times_which(g, in, where, &q) != 0 || way_for_test == 1)
         return UINT64_MAX;
     return way_for_test == 2 ? 0u : times_cost(g, &q, (double)*points / (double)g->header.count);
+}
+
+SELDOM uint64_t gpt2_chosen_points(const struct gpt2_file *g, const struct wm_time_filter *in, struct wm_interval group[GPT2_CHOSEN], uint64_t *steps)
+{
+    const struct time_order *const t = &g->times;
+    const uint32_t hi = in->hi < t->buckets ? in->hi : t->buckets - 1u;
+    uint32_t first = UINT32_MAX, last = 0u;
+    if (t->buckets == 0u || in->lo > hi)
+        return UINT64_MAX;
+    const uint64_t before = in->lo > 0u ? t->ends[in->lo - 1u] : 0u, inside = t->ends[hi] - before;
+    for (uint32_t i = 0u; i < GPT2_CHOSEN && inside != 0u; i++) {
+        const uint64_t point = chosen(before, before + inside, i);
+        const uint32_t k = (uint32_t)first_from(t->ends, in->lo, hi, point + 1u);
+        const uint64_t begin = t->blocks_at[k] * FOR64_SUPER, end = begin + bucket_points(t, k);
+        group[i].a = begin + (point - (k > 0u ? t->ends[k - 1u] : 0u)) / 64u * 64u;
+        group[i].b = end - group[i].a < 64u ? end : group[i].a + 64u;
+        first = k < first ? k : first;
+        last = k > last ? k : last;
+    }
+    if (inside == 0u)
+        return 0u;
+    *steps = last - first + 1u + (last - first) / 8u; /* nine tenths of the points lie between the first and the last one */
+    return inside;
 }
 
 SMALL int gpt2_time_order_runs(struct gpt2_cursor *c, const struct wm_time_filter *in, const struct gpt2_where *where, struct wm_run room[GPT2_RUNS],
@@ -4589,7 +4749,6 @@ static SMALL struct pixels *pixels_of(struct gpt2_cursor *c, const struct tile *
     return px;
 }
 
-#ifndef GPSTILES_WASM
 SMALL int gpt2_tile_range(struct gpt2_cursor *c, unsigned zoom, uint32_t x, uint32_t y, uint64_t *from, uint64_t *to)
 {
     struct tile t;
@@ -4602,7 +4761,6 @@ SMALL int gpt2_tile_range(struct gpt2_cursor *c, unsigned zoom, uint32_t x, uint
     *to = r.to;
     return 0;
 }
-#endif
 
 SMALL int gpt2_tile_pixels(struct gpt2_cursor *c, unsigned zoom, uint32_t x, uint32_t y, int (*fn)(void *ctx, uint64_t a, uint64_t b, uint32_t pixel), void *ctx)
 {

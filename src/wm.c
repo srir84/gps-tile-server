@@ -239,12 +239,14 @@ SMALL int wm_make_filter(const struct wm_params *p, int64_t t0, int64_t t1, stru
         f.hi = (uint32_t)(end / p->t_step);
         f.end = p->seconds && past < p->t_step ? (uint32_t)past : 0u;
     }
+    const uint32_t from = f.lo > wm_first_bucket(p) ? f.lo : wm_first_bucket(p);
+    f.share = ((double)f.hi - from + 1.0) / ((double)p->max_bucket - wm_first_bucket(p) + 1.0);
     if (f.lo <= f.hi)
         *out = f;
     return 0;
 }
 
-static int wm_layout(uint64_t n, uint32_t wm_bits, uint64_t *lpl_out, uint64_t *cpl_out,
+static SELDOM int wm_layout(uint64_t n, uint32_t wm_bits, uint64_t *lpl_out, uint64_t *cpl_out,
                      uint64_t *crc_off_out, uint64_t *ones_off_out, uint64_t *total_bytes_out)
 {
     if (n == 0u || wm_bits == 0u || wm_bits > WM_MAX_BITS)
@@ -705,7 +707,7 @@ static uint64_t wm_os_page_size(void)
 /* Drops full interior OS pages of an admitted read from the Linux page cache (never rounds
  * outward, so uncached neighboring chunks on shared boundary pages are never evicted). Gated
  * on admission and large buffer-pool sizing so default 64 MiB L1 caches preserve Linux L2 hits. */
-static void wm_fadvise_dontneed(const struct wm_index *wm, uint64_t off, size_t len)
+static SELDOM void wm_fadvise_dontneed(const struct wm_index *wm, uint64_t off, size_t len)
 {
 #ifdef __linux__
     if (wm->cache == NULL || wm->fd < 0 || len == 0u)
@@ -1646,7 +1648,7 @@ static int wm_ensure_io(struct wm_cursor *c)
     return 0;
 }
 
-static struct wm_cursor *wm_cursor_alloc_internal(const struct wm_index *wm, int eager_io)
+static SELDOM struct wm_cursor *wm_cursor_alloc_internal(const struct wm_index *wm, int eager_io)
 {
     if (wm == NULL)
         return NULL;
@@ -1695,7 +1697,7 @@ void wm_cursor_free(struct wm_cursor *c)
     free(c);
 }
 
-struct wm_cursor *wm_cursor_acquire(const struct wm_index *wm)
+SMALL struct wm_cursor *wm_cursor_acquire(const struct wm_index *wm)
 {
     if (wm == NULL)
         return NULL;
@@ -3546,7 +3548,7 @@ static SMALL const struct wm_line *reader_chunk(struct chunk_reader *r, uint64_t
 
 /* ---- The points' seconds within their buckets ---- */
 
-uint32_t wm_seconds_crc(uint32_t payload, uint32_t section, uint64_t chunk)
+SMALL uint32_t wm_seconds_crc(uint32_t payload, uint32_t section, uint64_t chunk)
 {
     unsigned char of[8];
     store_le32(of, section);
@@ -3892,13 +3894,23 @@ static NOINLINE uint64_t span_shift(const struct wm_params *p, int64_t begin, ui
     return p->t_epoch >= begin ? ((uint64_t)p->t_epoch - (uint64_t)begin) % every : (every - ((uint64_t)begin - (uint64_t)p->t_epoch) % every) % every;
 }
 
-/* On its way down a point costs a little, and at each level a little more; a run of points too; and a chunk of the index the most, above all if it isn't in the cache. */
+/* On its way down a point costs a little, and at each level a little more; a run of points too; and a chunk of the index the most, above all if it isn't in the cache. Who only counts goes
+ * through all borders of spans at each level; and if several of them lie in the same step, each point there is compared with the middle one of them, then with the middle one of the half that is left, and so on. */
 #define POINT_NS 3u
 #define STEPS_NS 20u /* for 16 levels */
 #define SECOND_NS 3u
+#define BORDERS_NS 2u /* for 3 levels */
 #define RUN_NS 5u
 #define CHUNK_NS 1000u
 #define CHUNK_HIT_NS 250u
+
+SMALL uint32_t wm_second_ns(const struct wm_params *p, uint64_t every)
+{
+    uint32_t ns = p->seconds ? SECOND_NS : 0u;
+    for (uint64_t in_step = every != 0u ? p->t_step / every : 0u; p->seconds && in_step != 0u; in_step /= 2u)
+        ns += SECOND_NS;
+    return ns;
+}
 
 SMALL uint64_t wm_walk_ns(const struct wm_index *wm, const struct wm_time_filter *in, int64_t begin, uint64_t every, uint64_t points, uint64_t pieces, uint64_t extent, uint64_t walks)
 {
@@ -3906,6 +3918,7 @@ SMALL uint64_t wm_walk_ns(const struct wm_index *wm, const struct wm_time_filter
     const uint64_t all = p->max_bucket + UINT64_C(1), lo = in->lo, end = in->hi < p->max_bucket ? in->hi + UINT64_C(1) : all;
     const uint64_t shift = span_shift(p, begin, every), first = wm_first_bucket(p), from = lo > first ? lo : first; /* before it there is no span with points */
     const uint64_t borders = every == 0u ? 0u : ((shift + from * p->t_step) % every + (end - from) * p->t_step - 1u) / every; /* of spans within the window */
+    const double window = (double)(int64_t)(end - from), span = (double)(int64_t)(all - first); /* steps in which there can be points, in the window and at all */
     uint64_t steps = 0u, runs = 0u, chunks = 0u, go = 0u;
     if (walks > 1u) {
         points /= walks;
@@ -3918,17 +3931,18 @@ SMALL uint64_t wm_walk_ns(const struct wm_index *wm, const struct wm_time_filter
         uint64_t ways = every == 0u || (every % size == 0u && shift % size == 0u) ? 0u : borders;
         ways += ((lo & rest) != 0u || in->from != 0u ? 1u : 0u) + (((end & rest) != 0u && end < all) || in->end != 0u ? 1u : 0u);
         ways = ways < nodes ? ways : nodes;
-        const uint64_t part = ways << left < all ? ways << left : all; /* of the time: so many points go on */
+        const double part = (double)(int64_t)(ways << left); /* of the steps; and so many of the points, which may lie closer together in the window than elsewhere, or less close: */
+        const double goes = part <= window ? in->share * part / window : part < span ? in->share + (1.0 - in->share) * (part - window) / (span - window) : 1.0;
         const uint64_t parts = pieces * ways, chunk = left != 0u || wm->seconds_bits == 0u ? WM_CHUNK_BITS : seconds_per_chunk(wm->seconds_bits);
-        uint64_t most = ways + extent * part / all / chunk;
-        go = points * part / all;
+        uint64_t most = ways + (uint64_t)(int64_t)((double)(int64_t)extent * goes) / chunk;
+        go = (uint64_t)(int64_t)((double)(int64_t)points * goes);
         most = most < wm->n / chunk + 1u ? most : wm->n / chunk + 1u;
         steps += go;
         runs += parts < go ? parts : go;
         chunks += most < go ? most : go;
     }
     const int kept = wm->cache != NULL && blkcache_capacity_bytes(wm->cache) / 2u > wm->wm_bytes;
-    const uint64_t shared = (p->seconds ? go * SECOND_NS : 0u) + runs * RUN_NS + chunks * (kept ? CHUNK_HIT_NS : CHUNK_NS);
+    const uint64_t shared = runs * RUN_NS + chunks * (kept ? CHUNK_HIT_NS : CHUNK_NS) + (walks != 0u ? borders * p->wm_bits * BORDERS_NS / 3u : 0u) + go * wm_second_ns(p, walks != 0u ? every : 0u);
     return walks != 0u ? walks * (shared / 2u) : points * POINT_NS + steps * STEPS_NS / 16u + shared; /* (half: measured) */
 }
 

@@ -37,6 +37,7 @@
 #include "remote.h"
 #include "sys.h"
 #include "tempfile.h"
+#include "tracks.h"
 #include "values.h"
 #include "wm.h"
 #include "zones.h"
@@ -2831,6 +2832,19 @@ static size_t merge_batch(uint64_t mem, size_t sources, int values)
     return blocks < 1u ? 1u : blocks < WM_EXTRACT_MOST / FOR64_SUPER ? (size_t)blocks : WM_EXTRACT_MOST / FOR64_SUPER;
 }
 
+/* 1 + the place of the category by whose names a file has its points once more, or 0. */
+static uint32_t tracks_by(const struct tilefile *tf)
+{
+    const struct column *who = NULL;
+    return gpt2_tracks(tf->v2, &who) != NULL ? (uint32_t)(who - gpt2_values(tf->v2)->columns.c) + 1u : 0u;
+}
+
+static int has_tracks_by(const struct tilefile *tf, const char *name)
+{
+    const struct column *who = NULL;
+    return gpt2_tracks(tf->v2, &who) != NULL && strcmp(who->name, name) == 0;
+}
+
 static void merge_srcs_free(struct merge_src *srcs, size_t n)
 {
     for (size_t i = 0u; srcs != NULL && i < n; i++) {
@@ -2956,6 +2970,7 @@ static const char *merge_reason(enum build_status st)
            : st == BUILD_TOO_MANY_NAMES ? "the names of all categories together take more than 16 MiB"
            : st == BUILD_SUMS_TOO_LARGE ? "the values of so many points could add up to more than 64 bits hold"
            : st == BUILD_STEP_TOO_LONG  ? "to keep the points' seconds, a time step can have at most 65536 s"
+           : st == BUILD_SPAN_TOO_LONG  ? "there are too many seconds between the first and the last point for tracks"
                                         : strerror(errno != 0 ? errno : EIO);
 }
 
@@ -2997,6 +3012,7 @@ static NOINLINE int merge_gpt2_stream(const struct tilefile *const *tfs, size_t 
     uint32_t common_step = 0u, least_step = UINT32_MAX;
     int all_same_step = 1, all_same_phase = 1, all_epoch_slot = 1, all_same_anchor = 1, all_by_time = 1;
     int seconds = 0, all_exact = 1; /* some inputs know their points' seconds; all do, if only because a step is a second */
+    uint32_t tracks = 0u; /* 1 + the category's place, if all inputs have their points name by name of the same one */
 
     for (size_t i = 0u; i < n_in; i++) {
         if (tfs[i]->format != TILEFILE_FORMAT_V2) {
@@ -3035,6 +3051,7 @@ static NOINLINE int merge_gpt2_stream(const struct tilefile *const *tfs, size_t 
                 all_by_time = 0;
             seconds |= wp != NULL && wp->seconds;
             all_exact &= wp != NULL && (wp->seconds || stp == 1u);
+            tracks = !have_tb || tracks == tracks_by(tfs[i]) ? tracks_by(tfs[i]) : 0u;
             least_step = stp < least_step ? stp : least_step;
             if (!have_tb) {
                 t_min_q_all = tmin_q;
@@ -3074,14 +3091,28 @@ static NOINLINE int merge_gpt2_stream(const struct tilefile *const *tfs, size_t 
         man_set_err(err, err_cap, "some inputs know their points' seconds and others only time steps: build them all with --seconds, or none");
         return -1;
     }
-    if (seconds) { /* then nothing is rounded: it becomes the file that `build` makes from all the points */
-        t_min_q_all = raw_t_min_all;
-        t_max_q_all = raw_t_max_all;
-    }
     struct columns columns;
     struct columns_map *names = NULL;
     if (join_columns(tfs, kind != MERGE_ROLLUP ? n_in : 0u, "input", &columns, &names, err, err_cap) != 0)
         return -1;
+    if (kind != MERGE_ROLLUP && opts != NULL && opts->tracks != NULL) {
+        const struct column *const who = columns_named(&columns, opts->tracks, strlen(opts->tracks));
+        char shown[COLUMN_SHOWN];
+        if (who == NULL || !who->category || !all_exact) {
+            if (who == NULL || !who->category)
+                man_set_err(err, err_cap, "--tracks: the points have no column of names '%s'", column_shown(opts->tracks, strlen(opts->tracks), shown));
+            else
+                man_set_err(err, err_cap, "--tracks needs the points' seconds: build the files with --seconds");
+            drop_columns(&columns, names, n_in);
+            return -1;
+        }
+        tracks = (uint32_t)(who - columns.c) + 1u;
+        seconds = 1;
+    }
+    if (seconds) { /* then nothing is rounded: it becomes the file that `build` makes from all the points */
+        t_min_q_all = raw_t_min_all;
+        t_max_q_all = raw_t_max_all;
+    }
     const uint32_t new_step = force_slot ? slot_step : opts != NULL && opts->has_grid ? opts->grid_step : 0u;
     if (columns.n != 0u && !seconds && least_step < new_step) { /* points of several steps would become points of one, and those are in the order of their values */
         drop_columns(&columns, names, n_in);
@@ -3160,6 +3191,12 @@ static NOINLINE int merge_gpt2_stream(const struct tilefile *const *tfs, size_t 
     struct merge_tmp_ctx tctx = {.dfd = tmp_dfd};
     struct wm_tmp_factory tfac = {.open = merge_open_tmp, .ctx = &tctx};
     uint64_t mem_budget = (opts != NULL && opts->mem_bytes > 0u) ? opts->mem_bytes : (256u * 1024u * 1024u);
+    /* While the inputs are read, half of the memory sorts the points once more, by their names. */
+    const uint64_t sorted_in = tracks == 0u ? 0u : mem_budget / 2u > TRACKS_LEAST ? mem_budget / 2u : TRACKS_LEAST;
+    if (tracks != 0u && total_points / BUILD_MAX_RUNS >= sorted_in / (TRACK_WORDS * 8u)) {
+        man_set_err(err, err_cap, "--mem is too small for the tracks of %" PRIu64 " points: use --mem %" PRIu64 "M or more", total_points, (total_points / BUILD_MAX_RUNS * TRACK_WORDS * 8u >> 19) + 2u);
+        goto cleanup;
+    }
     errno = 0;
     enum build_status bst = gpt2_writer_start_timed(out_fp, total_points, 0u, wm_ptr, &tfac, mem_budget, &w);
     if (bst == BUILD_OK && write_slot)
@@ -3171,6 +3208,8 @@ static NOINLINE int merge_gpt2_stream(const struct tilefile *const *tfs, size_t 
         bst = gpt2_writer_set_seconds(w);
     if (bst == BUILD_OK && columns.n != 0u)
         bst = gpt2_writer_set_values(w, &columns);
+    if (bst == BUILD_OK && tracks != 0u)
+        bst = gpt2_writer_set_tracks(w, tracks - 1u, sorted_in);
 
     if (bst == BUILD_OK && (mapstats_count_start(&stats) != 0 || (srcs = sys_calloc(n_in, sizeof *srcs)) == NULL || (heap = sys_calloc(n_in, sizeof *heap)) == NULL))
         bst = BUILD_NO_MEMORY;
@@ -3199,7 +3238,7 @@ static NOINLINE int merge_gpt2_stream(const struct tilefile *const *tfs, size_t 
             }
         }
         srcs[i].total_blocks = gpt2_block_count(tfs[i]->v2);
-        srcs[i].batch = merge_batch(mem_budget, n_in, columns.n != 0u);
+        srcs[i].batch = merge_batch(tracks != 0u ? mem_budget / 2u : mem_budget, n_in, columns.n != 0u);
         if (srcs[i].batch > srcs[i].total_blocks)
             srcs[i].batch = srcs[i].total_blocks != 0u ? (size_t)srcs[i].total_blocks : 1u;
         srcs[i].keys = sys_malloc(srcs[i].batch * FOR64_SUPER * sizeof *srcs[i].keys);
@@ -3468,7 +3507,8 @@ int manifest_cmd_merge_compact(const char *in_manifest, const char *out_manifest
         uint32_t j = i + 1u;
         while (j < m->seg_count && m->segs[j].slot_index == m->segs[i].slot_index)
             j++;
-        const int lacks_order = opts != NULL && opts->by_time && i < m->seg_count && gpt2_time_order_bytes(m->segs[i].tf.v2) == 0u;
+        const int lacks_order = opts != NULL && i < m->seg_count &&
+                                ((opts->by_time && gpt2_time_order_bytes(m->segs[i].tf.v2) == 0u) || (opts->tracks != NULL && !has_tracks_by(&m->segs[i].tf, opts->tracks)));
         if (j - i == 1u && !lacks_order) { /* alone in its slot, or the rollup */
             const struct manifest_seg *s = &m->segs[i];
             char cname[MANIFEST_NAME_MAX];

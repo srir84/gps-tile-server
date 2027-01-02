@@ -1,0 +1,354 @@
+{
+ "program": "gpstiles 2.3.0-461-g5f73455-dirty",
+ "machine": "Darwin arm64",
+ "points": 1216355854,
+ "bytes": 29316904192,
+ "by_time": true,
+ "cache_mib": 64,
+ "classes": {
+  "one ship, five months, average speed": {
+   "questions": 100,
+   "p50_ms": 0.128,
+   "p95_ms": 0.165,
+   "max_ms": 0.186,
+   "refused": 0
+  },
+  "one ship, five months, points for each day": {
+   "questions": 100,
+   "p50_ms": 0.24,
+   "p95_ms": 0.905,
+   "max_ms": 194.023,
+   "refused": 0
+  },
+  "one ship, five months, its track, a point in 10 minutes": {
+   "questions": 100,
+   "p50_ms": 1.439,
+   "p95_ms": 17.161,
+   "max_ms": 18.1,
+   "refused": 0
+  },
+  "one ship, five months, its track, every point": {
+   "questions": 100,
+   "p50_ms": 4.484,
+   "p95_ms": 99.201,
+   "max_ms": 119.732,
+   "refused": 0
+  },
+  "region, from 12:03:17 to 12:04:43, points": {
+   "questions": 100,
+   "p50_ms": 0.109,
+   "p95_ms": 0.173,
+   "max_ms": 0.204,
+   "refused": 0
+  },
+  "region, one day, different ships": {
+   "questions": 100,
+   "p50_ms": 7.475,
+   "p95_ms": 13.329,
+   "max_ms": 15.548,
+   "refused": 0
+  },
+  "region, one day, different tankers": {
+   "questions": 100,
+   "p50_ms": 3.42,
+   "p95_ms": 14.137,
+   "max_ms": 20.728,
+   "refused": 0
+  },
+  "region, one day, different ships for each type": {
+   "questions": 100,
+   "p50_ms": 7.076,
+   "p95_ms": 11.957,
+   "max_ms": 13.511,
+   "refused": 0
+  },
+  "region, one day, different ships for each hour": {
+   "questions": 100,
+   "p50_ms": 6.711,
+   "p95_ms": 10.545,
+   "max_ms": 13.712,
+   "refused": 0
+  },
+  "region, one day, the 10 ships with the most points": {
+   "questions": 100,
+   "p50_ms": 7.208,
+   "p95_ms": 12.837,
+   "max_ms": 15.812,
+   "refused": 0
+  },
+  "region, one day, the 100 ships with the most points": {
+   "questions": 100,
+   "p50_ms": 7.306,
+   "p95_ms": 12.788,
+   "max_ms": 16.764,
+   "refused": 0
+  },
+  "region, five months, different ships": {
+   "questions": 100,
+   "p50_ms": 39.797,
+   "p95_ms": 68.791,
+   "max_ms": 114.006,
+   "refused": 0
+  },
+  "region, five months, different tankers": {
+   "questions": 100,
+   "p50_ms": 9.7,
+   "p95_ms": 30.864,
+   "max_ms": 33.862,
+   "refused": 0
+  },
+  "region, five months, different ships for each type": {
+   "questions": 100,
+   "p50_ms": 41.594,
+   "p95_ms": 75.107,
+   "max_ms": 99.146,
+   "refused": 0
+  },
+  "region, five months, different ships for each day": {
+   "questions": 100,
+   "p50_ms": 148.77,
+   "p95_ms": 316.542,
+   "max_ms": 350.317,
+   "refused": 0
+  },
+  "region, five months, the 10 ships with the most points": {
+   "questions": 100,
+   "p50_ms": 35.616,
+   "p95_ms": 67.686,
+   "max_ms": 92.054,
+   "refused": 0
+  },
+  "region, five months, the 100 ships with the most points": {
+   "questions": 100,
+   "p50_ms": 34.565,
+   "p95_ms": 68.85,
+   "max_ms": 93.531,
+   "refused": 0
+  },
+  "city, from 12:03:17 to 12:04:43, points": {
+   "questions": 100,
+   "p50_ms": 0.113,
+   "p95_ms": 0.138,
+   "max_ms": 0.15,
+   "refused": 0
+  },
+  "city, one day, different ships": {
+   "questions": 100,
+   "p50_ms": 1.976,
+   "p95_ms": 5.512,
+   "max_ms": 5.967,
+   "refused": 0
+  },
+  "city, one day, different tankers": {
+   "questions": 100,
+   "p50_ms": 1.519,
+   "p95_ms": 3.97,
+   "max_ms": 4.685,
+   "refused": 0
+  },
+  "city, one day, different ships for each type": {
+   "questions": 100,
+   "p50_ms": 2.148,
+   "p95_ms": 5.78,
+   "max_ms": 6.783,
+   "refused": 0
+  },
+  "city, one day, different ships for each hour": {
+   "questions": 100,
+   "p50_ms": 2.326,
+   "p95_ms": 5.754,
+   "max_ms": 6.56,
+   "refused": 0
+  },
+  "city, one day, the 10 ships with the most points": {
+   "questions": 100,
+   "p50_ms": 2.001,
+   "p95_ms": 5.133,
+   "max_ms": 5.667,
+   "refused": 0
+  },
+  "city, one day, the 100 ships with the most points": {
+   "questions": 100,
+   "p50_ms": 2.04,
+   "p95_ms": 5.302,
+   "max_ms": 6.077,
+   "refused": 0
+  },
+  "city, five months, different ships": {
+   "questions": 100,
+   "p50_ms": 13.139,
+   "p95_ms": 38.399,
+   "max_ms": 54.592,
+   "refused": 0
+  },
+  "city, five months, different tankers": {
+   "questions": 100,
+   "p50_ms": 1.727,
+   "p95_ms": 9.99,
+   "max_ms": 12.205,
+   "refused": 0
+  },
+  "city, five months, different ships for each type": {
+   "questions": 100,
+   "p50_ms": 11.1,
+   "p95_ms": 35.234,
+   "max_ms": 55.169,
+   "refused": 0
+  },
+  "city, five months, different ships for each day": {
+   "questions": 100,
+   "p50_ms": 55.406,
+   "p95_ms": 109.876,
+   "max_ms": 120.284,
+   "refused": 0
+  },
+  "city, five months, the 10 ships with the most points": {
+   "questions": 100,
+   "p50_ms": 13.227,
+   "p95_ms": 32.242,
+   "max_ms": 51.032,
+   "refused": 0
+  },
+  "city, five months, the 100 ships with the most points": {
+   "questions": 100,
+   "p50_ms": 13.274,
+   "p95_ms": 31.576,
+   "max_ms": 51.328,
+   "refused": 0
+  },
+  "quarter, from 12:03:17 to 12:04:43, points": {
+   "questions": 100,
+   "p50_ms": 0.113,
+   "p95_ms": 0.136,
+   "max_ms": 0.148,
+   "refused": 0
+  },
+  "quarter, one day, different ships": {
+   "questions": 100,
+   "p50_ms": 0.796,
+   "p95_ms": 1.859,
+   "max_ms": 2.588,
+   "refused": 0
+  },
+  "quarter, one day, different tankers": {
+   "questions": 100,
+   "p50_ms": 0.524,
+   "p95_ms": 1.703,
+   "max_ms": 2.062,
+   "refused": 0
+  },
+  "quarter, one day, different ships for each type": {
+   "questions": 100,
+   "p50_ms": 0.866,
+   "p95_ms": 1.989,
+   "max_ms": 2.931,
+   "refused": 0
+  },
+  "quarter, one day, different ships for each hour": {
+   "questions": 100,
+   "p50_ms": 0.818,
+   "p95_ms": 2.111,
+   "max_ms": 3.15,
+   "refused": 0
+  },
+  "quarter, one day, the 10 ships with the most points": {
+   "questions": 100,
+   "p50_ms": 0.861,
+   "p95_ms": 1.877,
+   "max_ms": 2.689,
+   "refused": 0
+  },
+  "quarter, one day, the 100 ships with the most points": {
+   "questions": 100,
+   "p50_ms": 0.906,
+   "p95_ms": 1.902,
+   "max_ms": 2.615,
+   "refused": 0
+  },
+  "quarter, five months, different ships": {
+   "questions": 100,
+   "p50_ms": 2.276,
+   "p95_ms": 13.788,
+   "max_ms": 35.431,
+   "refused": 0
+  },
+  "quarter, five months, different tankers": {
+   "questions": 100,
+   "p50_ms": 0.427,
+   "p95_ms": 2.588,
+   "max_ms": 5.778,
+   "refused": 0
+  },
+  "quarter, five months, different ships for each type": {
+   "questions": 100,
+   "p50_ms": 2.615,
+   "p95_ms": 9.868,
+   "max_ms": 19.087,
+   "refused": 0
+  },
+  "quarter, five months, different ships for each day": {
+   "questions": 100,
+   "p50_ms": 12.971,
+   "p95_ms": 72.532,
+   "max_ms": 91.379,
+   "refused": 0
+  },
+  "quarter, five months, the 10 ships with the most points": {
+   "questions": 100,
+   "p50_ms": 2.274,
+   "p95_ms": 12.359,
+   "max_ms": 34.972,
+   "refused": 0
+  },
+  "quarter, five months, the 100 ships with the most points": {
+   "questions": 100,
+   "p50_ms": 2.264,
+   "p95_ms": 12.52,
+   "max_ms": 35.284,
+   "refused": 0
+  },
+  "map tile, zoom 6, one day, ship": {
+   "questions": 100,
+   "p50_ms": 7.092,
+   "p95_ms": 14.312,
+   "max_ms": 14.788,
+   "refused": 0
+  },
+  "map tile, zoom 9, one day, ship": {
+   "questions": 100,
+   "p50_ms": 2.395,
+   "p95_ms": 11.913,
+   "max_ms": 12.799,
+   "refused": 0
+  },
+  "map tile, zoom 12, one day, ship": {
+   "questions": 100,
+   "p50_ms": 0.543,
+   "p95_ms": 2.195,
+   "max_ms": 3.27,
+   "refused": 0
+  },
+  "map tile, zoom 6, five months, ship": {
+   "questions": 100,
+   "p50_ms": 40.792,
+   "p95_ms": 149.775,
+   "max_ms": 151.114,
+   "refused": 0
+  },
+  "map tile, zoom 9, five months, ship": {
+   "questions": 100,
+   "p50_ms": 13.35,
+   "p95_ms": 46.622,
+   "max_ms": 56.503,
+   "refused": 0
+  },
+  "map tile, zoom 12, five months, ship": {
+   "questions": 100,
+   "p50_ms": 0.629,
+   "p95_ms": 7.825,
+   "max_ms": 27.892,
+   "refused": 0
+  }
+ },
+ "ships": 69045
+}

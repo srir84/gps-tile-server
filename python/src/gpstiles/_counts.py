@@ -58,12 +58,13 @@ class CountsTile:
     grid: np.ndarray  # shape (256, 256), dtype uint64, row-major [py, px]
     decimals: int = 0  # these three only of a tile that was asked for with of=COLUMN:
     base: int = 0  # the values of a pixel's points add up to (grid * base + sums) / 10**decimals
-    sums: np.ndarray | None = None  # like grid
+    sums: np.ndarray | None = None  # like grid. Of a column of names: how many different ones each pixel's points have
 
     def mean(self) -> np.ndarray:
-        """The average value of each pixel's points: the nearest float64; NaN where there are none."""
+        """The average value of each pixel's points, for a column of numbers: the nearest float64; NaN where there are none.
+        For a column of names it means nothing: there `sums` says how many different ones each pixel has."""
         if self.sums is None:
-            raise GpstilesError("this tile has no values: ask for a column of numbers with of=")
+            raise GpstilesError("this tile has no values: ask for a column with of=")
         far = self.max_cell * (abs(self.base) + COUNTS_MAX_VALUE) >= 1 << 63
         grid, sums = (a.astype(object if far else np.int64) for a in (self.grid, self.sums))
         return average(grid * self.base + sums, self.grid, self.decimals)

@@ -74,7 +74,7 @@ Picking up mid-step: trust the files and `git status`, not memory. Re-run `make 
 - GeoLife (step 10) is in `data/raw/geolife/`: the zip from download.microsoft.com and its `Geolife Trajectories 1.3/Data/` (18,670 `.plt` files, DESIGN §13).
 - The USGS earthquakes (step 11) are in `data/raw/usgs/`, fetched by `tools/fetch-usgs.py` (58 files, `MANIFEST.txt`).
 - The Porto taxis (step 12) are in `data/raw/porto/` (UCI's zip and `train.csv`, DESIGN §13).
-- The NYC taxis 2009–2010 (step 14) are in `data/raw/nyc-taxi/` (24 Parquet files). DuckDB, NumPy and PyArrow, for them, for releases and for the checks of steps 34, 35, 43, 44 and 48 to 50, are in `data/tools/venv/` (not part of the program or `make check`).
+- The NYC taxis 2009–2010 (step 14) are in `data/raw/nyc-taxi/` (24 Parquet files). DuckDB, NumPy and PyArrow, for them, for releases and for the checks of steps 34, 35, 43, 44 and 48 to 51, are in `data/tools/venv/` (not part of the program or `make check`).
 - NOAA's AIS ship positions, January–May 2023 (step 15), are in `data/raw/ais/` (151 zips from `tools/fetch-ais.sh`).
 - OpenStreetMap's GPS traces of 2013 (step 16) are in `data/raw/osm-gps/` (the `tar.xz`, its `.md5`, and `metadata.xml` taken out of it).
 - OpenSky's public aircraft positions of Monday 2022-06-27 (step 17) are in `data/raw/opensky/` (24 hourly tars from `tools/fetch-opensky.py`). OpenSky's full history (Trino) is only for institutions, so it isn't used.

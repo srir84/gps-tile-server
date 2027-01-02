@@ -3,12 +3,13 @@
 #define WWW_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 struct www_file {
-    const char *path; /* URL path: "/" for www/index.html, "/leaflet/leaflet.js", ... */
-    const char *type; /* Content-Type */
-    const char *etag; /* of its bytes */
-    size_t at, size;  /* where it lies among the unpacked bytes */
+    char path[24];     /* URL path: "/" for www/index.html, "/leaflet/leaflet.js", ... */
+    char type[32];     /* Content-Type */
+    char etag[24];     /* of its bytes */
+    uint32_t at, size; /* where it lies among the unpacked bytes */
 };
 
 extern const struct www_file www_files[];

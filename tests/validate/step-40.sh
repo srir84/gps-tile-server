@@ -109,8 +109,8 @@ check_packed() {
             done
         done
     done
-    # The gate can't tell a part that fills its last page exactly, one in 512 on x86-64, from one that is padded up to it.
-    [ $seen -ge $((n - 4)) ] || fail "the gate saw only $seen of $n programs without padding as such"
+    # The gate can't tell code that begins and ends on a page by chance from code that is padded up to one: one program in thousands.
+    [ $seen -ge $((n - 1)) ] || fail "the gate saw only $seen of $n programs without padding as such"
     ok "$(uname -sm): no padding in the file for $n sizes of code and data, each runs and is protected"
     check_gate
 }

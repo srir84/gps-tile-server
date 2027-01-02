@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <pthread.h>
 #include <sched.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -63,6 +64,15 @@ struct scan {
     _Atomic int ending;     /* one handle has begun to write `why` */
     _Atomic int ended;      /* 0, or the code in `why`, which every handle gives from now on */
     gpstiles_error why;
+    /* Of tracks there is one walk, and its handles take turns: */
+    pthread_mutex_t turn;
+    struct track_walk *walk; /* or NULL */
+    struct threadctx *ctx;   /* the walk's */
+    struct rows_where where;
+    struct measure ask;
+    struct measure_list list;
+    gpstiles_batch *batch;   /* of the one whose turn it is */
+    uint64_t given;          /* rows, so far */
 };
 
 /* What a handle knows about the times of the piece it is reading. */
@@ -160,7 +170,7 @@ static int measure_fail(gpstiles_error *err, int st, const struct measure *ask, 
     if (st == MEASURE_WRONG)
         return fail(err, GPSTILES_ERR_ARGUMENT, 0, "%s", why);
     if (st == AREA_LIMIT)
-        why = ask->where != NULL || ask->of != NULL || ask->by != NULL || ask->every != 0u
+        why = ask->poly == NULL || ask->where != NULL || ask->of != NULL || ask->by != NULL || ask->every != 0u
                   ? "the question needs more work than allowed: a higher effort allows more, and a smaller area needs less"
                   : NULL;
     return area_fail(err, (enum area_status)st, st == AREA_LIMIT || st == AREA_BAD_POLY ? why : NULL);
@@ -205,6 +215,14 @@ static int need_time(const gpstiles_dataset *ds, gpstiles_error *err)
 static const struct columns *columns_of(const gpstiles_dataset *ds)
 {
     return measure_columns(&ds->tf, ds->m);
+}
+
+/* 1 + the index of the column by whose names the points are kept as tracks; or 0. */
+static uint32_t tracks_of(const gpstiles_dataset *ds)
+{
+    uint64_t bytes;
+    const struct column *const who = measure_tracks(&ds->tf, ds->m, &bytes);
+    return who != NULL ? (uint32_t)(who - columns_of(ds)->c) + 1u : 0u;
 }
 
 static int need_values(const gpstiles_dataset *ds, gpstiles_error *err)
@@ -646,6 +664,7 @@ int gpstiles_get_info(gpstiles_dataset *ds, gpstiles_info *info, gpstiles_error 
     }
     const struct columns *const cs = columns_of(ds);
     out.columns = cs != NULL ? cs->n : 0u;
+    out.tracks = tracks_of(ds);
     memcpy(info, &out, size);
     return GPSTILES_OK;
 }
@@ -740,8 +759,10 @@ static gpstiles_sums tell(const struct measured *all, uint32_t group)
         const uint64_t below = (uint64_t)all->of->lowest - 1u, sum = below * s->with[group] + s->sum[group];
         out.with_value = s->with[group];
         memcpy(&out.sum, &sum, sizeof sum);
-        out.least = all->of->lowest + (int64_t)s->least[group] - 1;
-        out.most = all->of->lowest + (int64_t)s->most[group] - 1;
+        if (!all->of->category) { /* else the sum is how many different names there are; their numbers begin with 1 */
+            out.least = all->of->lowest + (int64_t)s->least[group] - 1;
+            out.most = all->of->lowest + (int64_t)s->most[group] - 1;
+        }
     }
     return out;
 }
@@ -769,6 +790,9 @@ int gpstiles_measure_points(gpstiles_dataset *ds, const gpstiles_where *where, g
     ask.every = q.every;
     struct measured all;
     char why[WHY] = "";
+    const struct column *const names = q.by != NULL ? columns_named(measure_columns(&ds->tf, ds->m), q.by, strlen(q.by)) : NULL;
+    if (names != NULL && names->category && names->names + 1u > q.capacity) /* before all the work */
+        return call_end(ds, &v, fail(err, GPSTILES_ERR_ARGUMENT, 0, "gpstiles_measure.capacity is %" PRIu32 ", but there are %" PRIu32 " groups", q.capacity, names->names + 1u));
     const int st = measure(&ds->tf, ds->m, &ask, &all, why, sizeof why);
     if (st != AREA_OK)
         return call_end(ds, &v, measure_fail(err, st, &ask, why));
@@ -874,8 +898,9 @@ static int count_tile(const gpstiles_dataset *ds, const struct measure *ask, uin
     if (st == AREA_OK) {
         memcpy(counts, c, 256u * 256u * sizeof *c);
         *total = n;
-        for (uint32_t i = 0u; sums != NULL && i < 256u * 256u; i++) { /* measure_tile() counts them from the lowest value on */
-            const uint64_t sum = (uint64_t)numbers.of->lowest * c[i] + numbers.sums.sum[i];
+        const uint64_t base = sums != NULL ? (uint64_t)measure_base(numbers.of) : 0u;
+        for (uint32_t i = 0u; sums != NULL && i < 256u * 256u; i++) {
+            const uint64_t sum = base * c[i] + numbers.sums.sum[i];
             memcpy(&sums[i], &sum, sizeof sum);
         }
         measured_free(&numbers);
@@ -947,6 +972,9 @@ static void scan_drop(struct scan *s)
 {
     if (atomic_fetch_sub(&s->users, 1u) == 1u) {
         rows_plan_free(&s->plan);
+        measure_tracks_end(s->walk);
+        threadctx_free(s->ctx);
+        pthread_mutex_destroy(&s->turn);
         dataset_drop(s->ds);
         free(s);
     }
@@ -966,47 +994,131 @@ static gpstiles_scan *new_handle(struct scan *s)
     return h;
 }
 
-int gpstiles_scan_open(gpstiles_dataset *ds, const gpstiles_where *where, gpstiles_scan **out, uint64_t *rows_at_most,
-                       gpstiles_error *err)
+/* Finds the scan's rows by their places. */
+static int find_places(struct scan *s, gpstiles_error *err)
+{
+    const char *why = NULL;
+    char text[WHY] = "";
+    struct visit v;
+    int rc = call_begin(s->ds, &v, err);
+    if (rc != GPSTILES_OK)
+        return rc;
+    enum area_status st = AREA_OK;
+    if (s->where.values != NULL && (rc = measure_check(&s->ds->tf, s->ds->m, &s->ask, text, sizeof text)) != AREA_OK)
+        rc = measure_fail(err, rc, &s->ask, text);
+    if (rc == GPSTILES_OK)
+        st = rows_find(&s->ds->tf, s->ds->m, &s->where, &s->plan.set, &why);
+    if (rc == GPSTILES_OK && st == AREA_OK)
+        st = rows_make_plan(&s->plan);
+    if (rc == GPSTILES_OK && st == AREA_OK)
+        st = rows_conditions(&s->plan, s->where.values);
+    atomic_store(&s->left, s->plan.rows);
+    return call_end(s->ds, &v, rc != GPSTILES_OK || st == AREA_OK ? rc : area_fail(err, st, why));
+}
+
+/* The next row of tracks to the batch of the handle whose turn it is. Returns 1 when that is full. */
+static int to_batch(const struct area_row *row, void *ctx)
+{
+    const struct scan *const s = ctx;
+    const struct columns *const cs = columns_of(s->ds);
+    gpstiles_batch *const b = s->batch;
+    const uint32_t i = b->rows++;
+    if (b->x != NULL)
+        b->x[i] = row->x;
+    if (b->y != NULL)
+        b->y[i] = row->y;
+    if (b->lon != NULL)
+        b->lon[i] = geo_lon(row->x + 0.5);
+    if (b->lat != NULL)
+        b->lat[i] = geo_lat(row->y + 0.5);
+    if (b->time != NULL)
+        b->time[i] = row->time;
+    if (b->row != NULL)
+        b->row[i] = b->first_row + i;
+    for (uint32_t k = 0u; b->values != NULL && k < cs->n; k++) {
+        if (b->values[k] != NULL)
+            b->values[k][i] = column_number(&cs->c[k], row->values);
+    }
+    return b->rows == b->capacity;
+}
+
+/* Begins a walk along the dataset's tracks. */
+static int find_tracks(struct scan *s, uint64_t every, gpstiles_error *err)
+{
+    char text[WHY] = "";
+    uint64_t rows = 0u;
+    struct visit v;
+    if (tracks_of(s->ds) == 0u)
+        return fail(err, GPSTILES_ERR_NO_TRACKS, 0, "the points have no tracks: gpstiles build makes them with --tracks CATEGORY");
+    struct threadctx *const t = threadctx_new();
+    int rc = enter(&v, t, err);
+    if (rc != GPSTILES_OK)
+        return rc;
+    s->ctx = t;
+    s->list = (struct measure_list){.values = 1, .tracks = 1, .every = every, .limit = UINT64_MAX, .row = to_batch, .ctx = s};
+    int st = AREA_LIMIT;
+    if (s->ask.poly == NULL)
+        st = measure_tracks_begin(&s->ds->tf, s->ds->m, &s->ask, &s->list, &s->walk, &rows, text, sizeof text);
+    if (st == AREA_LIMIT) { /* that is what it can take at most. What it takes shows when all is gone through once; after that it can't be refused any more */
+        uint64_t points;
+        s->list.values = 0;
+        s->list.row = NULL;
+        st = measure_rows(&s->ds->tf, s->ds->m, &s->ask, &s->list, &rows, text, sizeof text);
+        s->list.values = 1;
+        s->list.row = to_batch;
+        s->ask.most = UINT64_MAX;
+        if (st == AREA_OK)
+            st = measure_tracks_begin(&s->ds->tf, s->ds->m, &s->ask, &s->list, &s->walk, &points, text, sizeof text);
+    }
+    atomic_store(&s->left, rows);
+    if (st == AREA_LIMIT)
+        rc = area_fail(err, AREA_LIMIT, "the tracks need more work than allowed: a higher effort allows more, and fewer names need less");
+    else if (st != AREA_OK)
+        rc = measure_fail(err, st, &s->ask, text);
+    (void)leave(&v);
+    return rc;
+}
+
+static int open_scan(gpstiles_dataset *ds, const gpstiles_where *where, int tracks, uint64_t every, gpstiles_scan **out, uint64_t *rows_at_most, gpstiles_error *err)
 {
     if (out == NULL)
         return fail(err, GPSTILES_ERR_ARGUMENT, 0, "out is NULL");
     *out = NULL;
     if (ds == NULL)
         return fail(err, GPSTILES_ERR_ARGUMENT, 0, "no dataset");
-    struct rows_where w;
-    struct visit v;
-    int rc = take_where(ds, where, &w, err);
-    if (rc != GPSTILES_OK || (rc = call_begin(ds, &v, err)) != GPSTILES_OK)
-        return rc;
-    struct scan *s = sys_calloc(1, sizeof *s);
-    if (s == NULL)
-        return call_end(ds, &v, no_memory(err));
+    struct scan *const s = sys_calloc(1, sizeof *s);
+    if (s == NULL || pthread_mutex_init(&s->turn, NULL) != 0) {
+        free(s);
+        return no_memory(err);
+    }
     atomic_fetch_add(&ds->users, 1u);
     s->ds = ds;
     atomic_store(&s->users, 1u);
-    const char *why = NULL;
-    char text[WHY] = "";
-    const struct measure ask = ask_measure(&w);
-    enum area_status st = AREA_OK;
-    if (w.values != NULL && (rc = measure_check(&ds->tf, ds->m, &ask, text, sizeof text)) != AREA_OK)
-        rc = measure_fail(err, rc, &ask, text);
+    int rc = take_where(ds, where, &s->where, err);
+    s->ask = ask_measure(&s->where);
     if (rc == GPSTILES_OK)
-        st = rows_find(&ds->tf, ds->m, &w, &s->plan.set, &why);
-    if (rc == GPSTILES_OK && st == AREA_OK)
-        st = rows_make_plan(&s->plan);
-    if (rc == GPSTILES_OK && st == AREA_OK)
-        st = rows_conditions(&s->plan, w.values);
-    rc = call_end(ds, &v, rc != GPSTILES_OK || st == AREA_OK ? rc : area_fail(err, st, why));
-    gpstiles_scan *h = rc == GPSTILES_OK ? new_handle(s) : NULL;
+        rc = tracks ? find_tracks(s, every, err) : find_places(s, err);
+    s->ask.where = s->where.values = NULL; /* the caller's */
+    gpstiles_scan *const h = rc == GPSTILES_OK ? new_handle(s) : NULL;
     if (rc == GPSTILES_OK && h == NULL)
         rc = no_memory(err);
-    atomic_store(&s->left, s->plan.rows);
     if (rc == GPSTILES_OK && rows_at_most != NULL)
-        *rows_at_most = s->plan.rows;
+        *rows_at_most = atomic_load(&s->left);
     scan_drop(s);
     *out = h;
     return rc;
+}
+
+int gpstiles_scan_open(gpstiles_dataset *ds, const gpstiles_where *where, gpstiles_scan **out, uint64_t *rows_at_most,
+                       gpstiles_error *err)
+{
+    return open_scan(ds, where, 0, 0u, out, rows_at_most, err);
+}
+
+int gpstiles_scan_tracks(gpstiles_dataset *ds, const gpstiles_where *where, uint64_t every, gpstiles_scan **out, uint64_t *rows_at_most,
+                         gpstiles_error *err)
+{
+    return open_scan(ds, where, 1, every, out, rows_at_most, err);
 }
 
 int gpstiles_scan_fork(gpstiles_scan *scan, gpstiles_scan **out, gpstiles_error *err)
@@ -1154,6 +1266,28 @@ static int scan_fill(gpstiles_scan *h, gpstiles_batch *b, gpstiles_error *err)
     return GPSTILES_OK;
 }
 
+/* The next rows of tracks, for the handle whose turn it is. */
+static int tracks_fill(struct scan *s, gpstiles_batch *b, gpstiles_error *err)
+{
+    int over = 0;
+    s->batch = b;
+    b->first_row = s->given;
+    while (b->rows < b->capacity && !over) {
+        if (atomic_load(&s->ended) != 0)
+            return scan_end(s, NULL, err);
+        const enum area_status st = measure_tracks_next(s->walk, &over);
+        if (st != AREA_OK) {
+            gpstiles_error why;
+            (void)area_fail(&why, st, NULL);
+            return scan_end(s, &why, err);
+        }
+    }
+    s->given += b->rows;
+    const uint64_t left = atomic_load(&s->left); /* with "every" and in damaged files it can be anything */
+    atomic_store(&s->left, over || left < b->rows ? 0u : left - b->rows);
+    return b->rows > 0u ? GPSTILES_OK : GPSTILES_DONE;
+}
+
 int gpstiles_scan_next(gpstiles_scan *scan, gpstiles_batch *batch, gpstiles_error *err)
 {
     if (scan == NULL || batch == NULL)
@@ -1168,13 +1302,20 @@ int gpstiles_scan_next(gpstiles_scan *scan, gpstiles_batch *batch, gpstiles_erro
         return fail(err, GPSTILES_ERR_ARGUMENT, 0, "gpstiles_batch.capacity is 0");
     if (b.time != NULL && (rc = need_time(scan->all->ds, err)) != GPSTILES_OK)
         return rc;
-    struct visit v = {.own = scan->ctx};
-    if (threadctx_swap(scan->ctx, &v.before) != 0)
-        return lib_scan_no_memory(scan, err);
-    scan->ctx->last_error[0] = '\0';
+    struct scan *const s = scan->all;
+    struct visit v = {.own = s->walk != NULL ? s->ctx : scan->ctx};
     b.rows = 0u;
-    rc = scan_fill(scan, &b, err);
-    (void)leave(&v);
+    if (s->walk != NULL)
+        pthread_mutex_lock(&s->turn);
+    if (threadctx_swap(v.own, &v.before) != 0) {
+        rc = lib_scan_no_memory(scan, err);
+    } else {
+        v.own->last_error[0] = '\0';
+        rc = s->walk != NULL ? tracks_fill(s, &b, err) : scan_fill(scan, &b, err);
+        (void)leave(&v);
+    }
+    if (s->walk != NULL)
+        pthread_mutex_unlock(&s->turn);
     if (rc == GPSTILES_OK || rc == GPSTILES_DONE)
         batch->rows = b.rows;
     if (rc == GPSTILES_OK)

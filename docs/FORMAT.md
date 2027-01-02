@@ -346,7 +346,7 @@ The section holds, one right behind the other, the list of columns, pages, and b
 |---:|---:|---|---|---|
 | 0 | 32 | bytes | `name` | 1 to 32 of `a-z 0-9 _`, a letter first, then `0x00`. No two columns have the same, and none is called `lon`, `lat`, `time`, `time_utc`, `x`, `y`, `row` or `geometry`: a table of points has these already |
 | 32 | 8 | `i64` | `lowest` | Numbers: from `-2^62` to `2^62`. Category: `1` |
-| 40 | 4 | `u32` | `most` | Numbers: the largest `x`, `>= 1`. Category: how many names it may have, `1 .. 65535` |
+| 40 | 4 | `u32` | `most` | Numbers: the largest `x`, `>= 1`. Category: how many names it may have, `1 .. 1048575` |
 | 44 | 4 | `u32` | `names` | Category: how many it has, `0 .. most`. Numbers: `0` |
 | 48 | 4 | `u32` | `names_bytes` | The size of its names below |
 | 52 | 1 | `u8` | `kind` | `1` numbers, `2` category |
@@ -389,7 +389,7 @@ Page `floor(b / 170) * C + c` (counted from 0) is about block `b` by place of co
 
 **Checksums** are as in §4.9. The list is chunk `0`, without its first four bytes, and the first 4,092 bytes of page `j` are chunk `j + 1`. The section's `crc32` in the header is the CRC-32 of the list of all chunks' CRC-32s (`u32` each). The one that is stored with a chunk goes over the chunk, then over the section's `crc32` and the chunk's number. A page vouches for its blocks.
 
-**What a reader checks.** When it opens the file: the list, and that all pages have room in the section. When it uses a page: its CRC-32, that its reserved bytes are `0x00`, and that its first block begins in the section. When it uses an entry, also if it needs nothing but the entry: that it can be as it is, and that the block lies in the section. When it uses a block: its CRC-32 and its frames. For a block of `n` points, `v = n - none` of them with a value, an entry can be as it is if
+**What a reader checks.** When it opens the file: the list, and that all pages have room in the section. When it uses a page: its CRC-32, that its reserved bytes are `0x00`, and that its first block begins in the section. When it uses an entry, also if it needs nothing but the entry: that it can be as it is, and that the block lies in the section. When it uses a block: its CRC-32 and its frames; and of each number that goes into its answer, that the column can have it: that it isn't larger than the column's `most`, or in a category than its `names` (with `base` it can be more than 32 bits have room for). For a block of `n` points, `v = n - none` of them with a value, an entry can be as it is if
 
 - `none <= n`, `size <= 16704`, and `crc32` is `0` if `size` is;
 - with `v = 0`: `size`, `least`, `most` and `sum` are `0`;
@@ -397,9 +397,41 @@ Page `floor(b / 170) * C + c` (counted from 0) is about block `b` by place of co
 - numbers: `sum` is from `(v - 1) * least + most` to `(v - 1) * most + least`;
 - category: `sum` has the bits of `least` and of `most`, none that no number between them has, and at most `v` bits; and with `v = 1`, `least = most`.
 
-A block's frames can be as they are if their widths add up to its size, no base is above `most - least`, and no width is above `bit_width(most - least)`, or in a mixed frame `bit_width(most - least + 1)`.
+A block's frames can be as they are if their widths add up to its size, no base is above `most - least`, and no width is above `bit_width(most - least)`, or in a mixed frame `bit_width(most - least + 1)`. With `none = 0` no frame is mixed.
 
 The numbers in a block's bytes can still be others than its entry says. A reader MUST NOT answer with one that the column can't have: a number larger than the column's largest one, or than `names`, is damage. So is an answer about `v` points with a value whose least number comes out as `0`, or whose sum isn't from `(v - 1) * least + most` to `(v - 1) * most + least`, with the least and the largest number of the answer itself. `gpstiles verify` finds every such mistake: it makes each block anew from its numbers and compares it byte for byte with the one in the file, together with its entry, and it checks the order of points with the same code and time. With `TORD` it compares both orders, values included.
+
+### 4.11 Tracks (`TRAK`)
+
+A file has its points by place. With `TRAK` (§4.8) it has them once more, name by name of one category: a ship's number, a taxi's, an animal's. Each name's points are in the order of time, so what one ship did lies in one piece of the file, and a walk over all points meets each ship only once.
+
+A file with `TRAK` MUST know its points' seconds (`flags & 16`, §4.9) and have `VALS` (§4.10), and its last point is at most `2^32 - 2` seconds later than its first one. The points' order is: the number that stands for the name (`0`, no name, comes first), time, code, `values`.
+
+The section holds, one right behind the other:
+
+**1. A head** of 16 bytes: `crc32` (`u32`), the category's place in the list of columns (`u32`, counted from 0), and 8 bytes `0x00`.
+
+**2. Where each name begins.** There are `K = ceil((names + 1) / 510)` pages of 4,096 bytes for the numbers `0 .. names`:
+
+| Offset | Size | Type | Field | Rule |
+|---:|---:|---|---|---|
+| 0 | `511 × 8` | `u64` | `begin` | On page `k`: how many points come before the first one of the number `510 k`, of `510 k + 1`, up to `510 k + 510`. Behind `names` it is `N` everywhere. So the page of a name also says where the name ends |
+| 4088 | 4 | bytes | `reserved` | All `0x00` |
+| 4092 | 4 | `u32` | `crc32` | See *Checksums* |
+
+**3. Pages and blocks** as in §4.10, for one order with `ceil(N / 4096)` blocks: each has 4,096 points, the last one what is left. The columns are:
+
+| Column | A point's number in it | Largest |
+|---|---|---:|
+| second | Its time, counted in seconds from the file's first point, plus 1. Never `0` | the last point's |
+| x, y | The `x` and the `y` of its place (§1): the even and the odd bits of its code. `0` is a place here, too, and `none` says how many points have it | `2^32 - 1` |
+| all columns of `VALS` in their order, but not the names' own | As there | as there |
+
+**Checksums** are as in §4.10. The head without its first four bytes is chunk `0`, and the first 4,092 bytes of page `j` are chunk `j + 1`, with the `K` pages of part 2 first.
+
+**What a reader checks.** When it opens the file: the head, the time between the first and the last point, and that all pages have room in the section. When it uses a page of part 2: its CRC-32, that its reserved bytes are `0x00`, that its numbers don't descend, that the first one is `0` or, from page 1 on, the last one of the page before, that none is above `N`, and that the last name ends with `N`. For the other pages and the blocks §4.10 holds.
+
+**The points are those of §4.2 with the times of §4.9 and the values of §4.10.** A program that writes a new file from this one takes them from there. `gpstiles verify` also checks what a reader can't see: that the points are in their order, and that they are the same as by place. For the last it makes a 64-bit number of each point's code, second and `values`; those of all points must add up to the same in both orders.
 
 ---
 
@@ -440,11 +472,12 @@ Served by `GET/HEAD /tiles/{id}/{z}/{x}/{y}.counts[?t0=&t1=&where=&of=&v=]` with
 - Conformant readers MUST reject all violations listed above plus `N1–N11` golden vectors (`counts_n1..counts_n11`).
 
 ### 5.3 What the Points' Values Add Up To (`HAS_SUMS`)
-`?of=COLUMN` names one of the points' columns of numbers (§4.10). The tile then counts only points that have a number in it, and also says what these numbers add up to, pixel by pixel:
+`?of=COLUMN` names one of the points' columns (§4.10). With one of numbers the tile counts only points that have a number in it, and also says what these numbers add up to, pixel by pixel:
 
 - Each number is `(base + v) / 10^decimals`, with a whole `v` from 0 to 4,294,967,294.
 - Directly behind the tokens of the 65,536 cells stands one canonical unsigned LEB128 for each cell that isn't empty, in the same order: the sum of its points' `v`, at most `count * 4,294,967,294` and below `2^64`, so it has ten bytes at most. Here `0` is allowed. Nothing follows, and empty cells have none.
 - So the numbers in a cell add up to `(count * base + sum) / 10^decimals`; divided by `count`, that is their average.
+- `COLUMN` can also be a category. Then a cell's `count` is how many of its points have a name, and the sum how many different names these are, from 1 to `count`; `base` and `decimals` are `0`. The header doesn't say which kind of column it is: whoever has only the answer can check `sum <= count * 4294967294` as for numbers, and whoever has asked for a category also `1 <= sum <= count`. Such sums of several cells can't be added up: a ship that comes through two of them is in both.
 - `raw_len` and `raw_crc32` cover the tokens and the sums. The rule for `codec` stays.
 - Readers MUST reject one sum too few or too many, a sum that so many points can't have, `decimals > 9`, a `base` outside of its limits, and either of the two fields without the flag (`counts_n12..counts_n27`). A reader from before this flag refuses such a tile, as it refuses every flag that it doesn't know; it never takes a sum for a count.
 
@@ -652,7 +685,7 @@ What it can't see without reading much more. For all of this it trusts whoever m
 | For a `.gpsm`: whether the headers of its files are those in `ROOT` | A file that was replaced: its pieces don't fit the checksums |
 | Whether the indexes, the pyramid's counts, `t_data_min` and `max_bucket` are those of the points | An empty tile where there are points, or a wrong count |
 | Whether an entry of `VALS` says what is in its block (§4.10), where the entry alone gives the answer | A wrong number of points, sum or average |
-| `TORD` (§4.8), sections whose names it doesn't know, and the zeros before each section. It needs none of them | Nothing |
+| `TORD` (§4.8), `TRAK` (§4.11), sections whose names it doesn't know, and the zeros before each section. It uses none of them | Nothing |
 
 `gpstiles verify` finds the last ones, because it reads the whole file.
 

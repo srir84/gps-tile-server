@@ -169,7 +169,7 @@ def test_the_option_and_what_it_refuses():
         pts, untimed = pts_file(work, "timed", rows), pts_file(work, "untimed", rows, timed=False)
         told = refused(2, "build", "--by-time", "--format", "v1", "-o", work / "no.gpt", pts)
         assert "--by-time requires v2 .gpt2 format" in told, told
-        assert "--by-time / --seconds requires timed .pts input" in (told := run("build", "--by-time", "-o", work / "no.gpt2", untimed).stderr), told
+        assert "--by-time / --seconds / --tracks requires timed .pts input" in (told := run("build", "--by-time", "-o", work / "no.gpt2", untimed).stderr), told
         assert not list(work.glob("no.*")), list(work.iterdir())
 
         for name, options, pieces in (("twice", (), 1), ("little", ("--mem", "1M"), 2)):
@@ -226,7 +226,7 @@ def test_merge_adds_and_keeps_the_copy():
             assert answers[0] == answers[1]  # without a cache, too, the faster order is asked
             return answers[0]
 
-        assert refused(2, "merge", "--rollup", "--by-time", work / "all.gpsm").endswith("want one MANIFEST.gpsm, and no --compact, --grid, --by-time or -o)\n")
+        assert refused(2, "merge", "--rollup", "--by-time", work / "all.gpsm").endswith("want one MANIFEST.gpsm, and no --compact, --grid, --by-time, --tracks or -o)\n")
         done("merge", "--rollup", work / "all.gpsm")
         rollup, = work.glob("all.rollup.*.gpt2")
         assert section(rollup) is None

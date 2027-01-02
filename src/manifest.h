@@ -257,6 +257,7 @@ struct manifest_merge_opts {
     int64_t grid_anchor;
     uint32_t grid_step;
     int by_time; /* the result has its points in the order of their times, too; 0: only if all inputs do */
+    const char *tracks; /* and name by name of this category; NULL: only if all inputs do */
 };
 
 int manifest_cmd_merge_compact(const char *in_manifest, const char *out_manifest,

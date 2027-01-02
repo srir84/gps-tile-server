@@ -60,6 +60,7 @@ struct wm_time_filter {
     uint32_t hi;
     uint32_t from;
     uint32_t end;
+    double share; /* of the points that are asked about so many are in its buckets: as many as if all buckets had the same number, until somebody counts them */
 };
 
 /* 1 if a point in this bucket, at this second of it (0 if the file doesn't know it), is in the window. */
@@ -294,6 +295,8 @@ int wm_extract_spans(struct wm_cursor *c, const struct wm_interval *iv, size_t k
                      uint16_t *out, uint16_t *seconds);
 /* What that takes for so many points in so many pieces of a stretch of `extent` points, in nanoseconds. walks != 0: what it takes only to count each span's points, in so many. */
 uint64_t wm_walk_ns(const struct wm_index *wm, const struct wm_time_filter *in, int64_t begin, uint64_t every, uint64_t points, uint64_t pieces, uint64_t extent, uint64_t walks);
+/* And so much of it, twice, for each point whose second has to be read and compared with the borders of spans in its step: of these a wm_work_budget counts the points, too. */
+uint32_t wm_second_ns(const struct wm_params *p, uint64_t every);
 /* How often wm_order_many() walks through the index to say for m times how many points of k intervals are earlier: it takes few intervals at once, or many small ones. */
 uint64_t wm_walks(const struct wm_interval *iv, size_t k, size_t m);
 

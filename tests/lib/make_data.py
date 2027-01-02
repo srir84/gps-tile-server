@@ -110,6 +110,11 @@ def generate(folder, program):
     run("build", "--time-step", "60", "--seconds", "--by-time", "-o", "cargo.gpt2", *(name + ".pts" for name in parts))
     run("build", "--time-step", "600", "-o", "slow.gpt2", *(name + ".pts" for name in parts))
     run("build", "--time-step", "600", "--by-time", "-o", "slowly.gpt2", *(name + ".pts" for name in parts))
+    # And as tracks, kind by kind: in one file, and in three segments.
+    run("build", "--time-step", "60", "--tracks", "kind", "-o", "tracks.gpt2", *(name + ".pts" for name in parts))
+    for i, name in enumerate(parts):
+        run("build", "--grid", "0:1", "--tracks", "kind", *(["--by-time"] if i == 1 else []), "-o", f"track{i}.gpt2", name + ".pts")
+        run("manifest", "add", "tracks.gpsm", f"track{i}.gpt2")
     print(f"Generated {total} source points")
 
 

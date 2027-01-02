@@ -15,6 +15,7 @@
     X(SLOT, "--slot", SIGNED, 0, 0, 0, "want a whole signed slot index")                                                                     \
     X(EVERY, "--every", NUMBER, 1, 0, 0, "want a whole number of seconds")                                                                   \
     X(TIME_STEP, "--time-step", NUMBER, 1, UINT32_MAX, 0, "want a whole number of seconds from 1 to 4294967295")                             \
+    X(LIMIT, "--limit", NUMBER, 1, UINT32_MAX, 0, "want a whole number from 1 to 4294967295")                                                \
     X(GRID, "--grid", GRID, 1, UINT32_MAX, 0, "want ANCHOR:STEP where ANCHOR is signed Unix seconds and STEP >= 1")                          \
     X(MEM, "--mem", SIZE, 0, 0, 1u << 30, "want a size from 1M to 64G, like 512M or 1G")                                                     \
     X(TMP, "--tmp", NAME, 0, 0, 0, "want a folder")                                                                                          \
@@ -43,6 +44,7 @@
     X(OF, "--of", TEXT, 0, 0, 0, "")                                                                                                         \
     X(BY, "--by", TEXT, 0, 0, 0, "")                                                                                                         \
     X(ZONE, "--zone", TEXT, 0, 0, 0, "")                                                                                                     \
+    X(TRACKS, "--tracks", TEXT, 0, 0, 0, "")                                                                                                 \
     X(RAW, "--raw", TEXT, 0, 0, 0, "")                                                                                                       \
     X(DELIM, "--delim", TEXT, 0, 0, 0, "")                                                                                                   \
     X(FORMAT, "--format", TEXT, 0, 0, 0, "")                                                                                                 \
@@ -51,6 +53,7 @@
     X(BASEMAP, "--basemap", TEXT, 0, 0, 0, "")                                                                                               \
     X(CREDIT, "--basemap-credit", TEXT, 0, 0, 0, "")                                                                                         \
     X(BY_TIME, "--by-time", FLAG, 0, 0, 0, "")                                                                                               \
+    X(BY_TRACK, "--by-track", FLAG, 0, 0, 0, "")                                                                                             \
     X(SECONDS, "--seconds", FLAG, 0, 0, 0, "")                                                                                               \
     X(COMPACT, "--compact", FLAG, 0, 0, 0, "")                                                                                               \
     X(ROLLUP, "--rollup", FLAG, 0, 0, 0, "")                                                                                                 \

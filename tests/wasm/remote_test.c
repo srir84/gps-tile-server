@@ -188,10 +188,17 @@ static void must_describe_itself_alike(struct data *d)
     if (gpsw_info_json(d->there) != 0 || gpsw_remote_missing() != 0u)
         die("%s", gpsw_last_error());
     char *const other = answer_text();
+    const int tracks = leave_out_tracks(info);
     if (strcmp(info, other) != 0)
         die("the dataset describes itself differently:\n%s\n%s", info, other);
     free(info);
     free(other);
+    if (tracks) {
+        d->tracks = 1;
+        if (gpsw_ask(d->there, "GET", "/api/datasets/x/export.csv?order=track", "", "https", "maps.example") != 400 || gpsw_remote_missing() != 0u ||
+            strstr(gpsw_last_error(), "order: the points have no tracks") == NULL)
+            die("tracks of a file on a server: %s", gpsw_last_error());
+    }
     if (!ask_here(d, "/api/datasets/x/zonal"))
         die("%s", gpsw_last_error());
     char *const sets = answer_text();
@@ -261,6 +268,7 @@ int main(int argc, char **argv)
     for (; questions < n; questions++) {
         const int turn = count > 1 ? (int)below((uint64_t)count) : 0;
         struct data *const d = &data[turn];
+        tracks_left_out = d->tracks;
         struct question q = last[turn];
         struct answer want, got = {.bytes = NULL};
         do

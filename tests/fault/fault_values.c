@@ -1,5 +1,5 @@
-/* fault_values.c: points with values (step 50) while memory, a read, a write or a temporary file is refused, one after the other: their import, a build
- * and a merge of two files, questions, checks and manifests. Each run gives what is right, or an error that fits; and nothing is lost, open or left behind.
+/* fault_values.c: points with values (step 50), also name by name (step 51), while memory, a read, a write or a temporary file is refused, one after the other: their
+ * import, a build and a merge of two files, questions, checks and manifests. Each run gives what is right, or an error that fits; and nothing is lost, open or left behind.
  * catches: numbers added up from a block that was never read; a list of names that is used, freed twice or forgotten after its join failed; a full disk that
  * nobody hears of; a question that goes wrong because the one before it failed. */
 #undef free /* what this test takes for itself doesn't count as the program's */
@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <pthread.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -368,10 +369,10 @@ static int build_job(void *with)
     return st == BUILD_OK ? 1 : fits(st == BUILD_NO_MEMORY, st == BUILD_READ_ERROR || st == BUILD_TEMP_ERROR || st == BUILD_WRITE_ERROR || st == BUILD_BAD_INPUT, (int)st);
 }
 
-static void must_verify(const char *path)
+static void must_verify(const char *path, int tracks)
 {
     struct verify_result r = {.status = VERIFY_OK};
-    if (tilefile_verify_path(path, &r) != VERIFY_OK || r.columns != 2u) {
+    if (tilefile_verify_path(path, &r) != VERIFY_OK || r.columns != 2u || r.has_tracks != tracks) {
         fprintf(stderr, "%s: %s: %s\n", path, r.section, r.message);
         wrong("the file isn't right");
     }
@@ -492,11 +493,17 @@ static int ask_job(void *with)
     return code == GPT2_OK;
 }
 
+struct checking {
+    const char *path;
+    int tracks;
+};
+
 static int verify_job(void *with)
 {
+    const struct checking *const k = with;
     struct verify_result r = {.status = VERIFY_OK};
-    const enum verify_status st = tilefile_verify_path(with, &r);
-    if (st == VERIFY_OK && (r.count != ROWS || r.columns != 2u))
+    const enum verify_status st = tilefile_verify_path(k->path, &r);
+    if (st == VERIFY_OK && (r.count != ROWS || r.columns != 2u || r.has_tracks != k->tracks))
         wrong("it verified something else");
     return st == VERIFY_OK ? 1 : fits(st == VERIFY_NO_MEMORY, st == VERIFY_IO_ERROR || st == VERIFY_CORRUPT || st == VERIFY_NOT_REGULAR, (int)st);
 }
@@ -596,14 +603,22 @@ static int manage_job(void *with)
 
 /* ---- Questions as the server and the command line ask them */
 
+struct rows {
+    uint64_t n, sum;
+};
+
+enum { ASKED = 6 };
 struct asked {
-    uint64_t points, tiled, rows, sum;
-    char said[4][200000];
+    uint64_t points, tiled;
+    struct rows rows;
+    char said[ASKED][200000];
+    uint64_t tracked; /* the rows name by name, if the file has them so */
 };
 
 struct measuring {
     const char *path; /* a file, or a manifest */
     unsigned shares;  /* 1: no question is cut into shares; 0: nearly each one is, see SHARE_NS in the Makefile */
+    int way;          /* 3: whatever can be asked name by name is */
     struct asked want;
     int known;
 };
@@ -615,10 +630,28 @@ static uint64_t mix(uint64_t sum, uint64_t v)
 
 static int add_row(const struct area_row *row, void *ctx)
 {
-    struct asked *const a = ctx;
-    a->rows++;
-    a->sum = mix(mix(mix(mix(a->sum, row->x), row->y), (uint64_t)row->time), row->values);
+    struct rows *const all = ctx;
+    all->n++;
+    all->sum = mix(mix(mix(mix(all->sum, row->x), row->y), (uint64_t)row->time), row->values);
     return 0;
+}
+
+/* Only the first ones of each name in ten minutes; and before anybody gets a row, how many there will be. */
+static int ask_tracks(const struct tilefile *tf, const struct manifest *m, const struct measure *q, struct asked *a, char *why, size_t size)
+{
+    struct rows got = {0};
+    for (unsigned i = 0u; i < 3u; i++) {
+        const struct measure_list list = {.times = 1, .values = 1, .tracks = 1, .every = i == 0u ? 0u : 600u, .limit = 900u, .row = i == 1u ? NULL : add_row, .ctx = &got};
+        uint64_t n = 0u;
+        const uint64_t before = got.n;
+        const int rc = measure_rows(tf, m, q, &list, &n, why, size);
+        if (rc != AREA_OK)
+            return rc;
+        if (list.row != NULL && got.n - before != n)
+            wrong("other rows than it says");
+        a->tracked = mix(mix(a->tracked, n), got.sum);
+    }
+    return AREA_OK;
 }
 
 static int ask_measure(const struct tilefile *tf, const struct manifest *m, struct asked *a, char *why, size_t size)
@@ -630,16 +663,18 @@ static int ask_measure(const struct tilefile *tf, const struct manifest *m, stru
     const char *no = NULL;
     if (area_make_bbox(sides, &box, &no) != 0 || area_make_poly(corners, 4u, &poly, &no) != AREA_OK)
         wrong(no);
-    const struct measure ask[4] = {{.box = &box, .where = "speed:3..77.7;type:any", .of = "speed", .by = "type"},
-                                   {.poly = &poly, .has_time = 1, .t0 = START + 61, .t1 = START + 6000, .of = "speed", .every = 600u},
-                                   {.box = &box, .has_time = 1, .t0 = START + 60, .t1 = START + 6119, .where = "speed:..50", .of = "speed"},
-                                   {.poly = &poly, .every = 420u}},
+    const struct measure ask[ASKED] = {{.box = &box, .where = "speed:3..77.7;type:any", .of = "speed", .by = "type"},
+                                       {.poly = &poly, .has_time = 1, .t0 = START + 61, .t1 = START + 6000, .of = "speed", .every = 600u},
+                                       {.box = &box, .has_time = 1, .t0 = START + 60, .t1 = START + 6119, .where = "speed:..50", .of = "speed"},
+                                       {.poly = &poly, .every = 420u},
+                                       {.box = &box, .where = "speed:3..", .of = "type", .every = 1200u}, /* how many different ones */
+                                       {.poly = &poly, .where = "speed:3..", .of = "speed", .by = "type", .largest = 7u}},
                          tile = {.zoom = 5u, .x = 16u, .y = 10u, .where = "speed:3..77.7", .of = "speed"};
-    const struct measure_list list = {.times = 1, .values = 1, .limit = 900u, .row = add_row, .ctx = a};
+    const struct measure_list list = {.times = 1, .values = 1, .limit = 900u, .row = add_row, .ctx = &a->rows};
     struct measured numbers = {0};
     int rc = AREA_OK;
     memset(a, 0, sizeof *a);
-    for (unsigned i = 0u; rc == AREA_OK && i < 4u; i++) {
+    for (unsigned i = 0u; rc == AREA_OK && i < ASKED; i++) {
         struct text said = {0};
         rc = measure_answer(tf, m, "ships", &ask[i], i == 1u, &said, why, size);
         if (rc == AREA_OK && said.length >= sizeof a->said[i])
@@ -649,8 +684,12 @@ static int ask_measure(const struct tilefile *tf, const struct manifest *m, stru
         fi_free(said.data); /* the program has taken it */
     }
     for (unsigned i = 0u; rc == AREA_OK && i < 4u; i++) { /* without conditions, too */
-        uint64_t n = 0u;
+        uint64_t n = 0u, bytes = 0u;
         struct measure q = ask[i];
+        if (measure_tracks(tf, m, &bytes) != NULL)
+            rc = ask_tracks(tf, m, &q, a, why, size);
+        if (rc != AREA_OK)
+            break;
         q.of = q.by = NULL;
         q.every = 0u;
         rc = measure_points(tf, m, &q, &n, why, size);
@@ -662,7 +701,7 @@ static int ask_measure(const struct tilefile *tf, const struct manifest *m, stru
     if (rc == AREA_OK)
         rc = measure_tile(tf, m, &tile, counts, &a->tiled, &numbers, why, size);
     for (size_t i = 0u; rc == AREA_OK && i < 65536u; i++)
-        a->sum = mix(mix(a->sum, counts[i]), numbers.sums.sum[i]);
+        a->rows.sum = mix(mix(a->rows.sum, counts[i]), numbers.sums.sum[i]);
     measured_free(&numbers);
     return rc;
 }
@@ -676,6 +715,7 @@ static int measure_job(void *with)
     char why[256] = "";
     const int several = strstr(k->path, ".gpsm") != NULL;
     measure_set_shares_for_test(k->shares);
+    gpt2_set_way_for_test(k->way);
     if (several && manifest_open(k->path, NULL, &m, why, sizeof why) != 0)
         return says(why);
     const enum tilefile_status st = several ? TILEFILE_OK : tilefile_open(k->path, &tf);
@@ -687,8 +727,10 @@ static int measure_job(void *with)
         fi_disarm();
         if (ask_measure(several ? NULL : &tf, m, &got, why, sizeof why) != AREA_OK)
             wrong("a question goes wrong because the one before it did");
+    } else if (tilefile_last_error()[0] != '\0') { /* or the next one that fails would be told to have failed for that reason */
+        wrong("an answer leaves an error behind");
     }
-    if (!k->known && (got.rows < 1000u || got.tiled < 1000u || strstr(got.said[1], "2023-11-14T22:15:01Z,") == NULL || got.said[3][0] != '{'))
+    if (!k->known && (got.rows.n < 1000u || got.tiled < 1000u || strstr(got.said[1], "2023-11-14T22:15:01Z,") == NULL || got.said[3][0] != '{'))
         wrong("the questions are too few or too small");
     if (!k->known)
         k->want = got;
@@ -704,13 +746,15 @@ static int measure_job(void *with)
 /* ---- The library */
 
 struct told {
-    uint64_t names, points, tiled, tile, rows, read, streamed, arrow;
+    uint64_t names, points, tiled, tile, rows, read, streamed, arrow, tracked[2], in_order[2]; /* and rows of tracks, if there are any */
+    int64_t different;
     uint32_t groups[2];
     gpstiles_sums by[NAMES + 1], every[40];
 };
 
 struct library {
     const char *path;
+    int tracks;
     struct told want;
     int known;
 };
@@ -738,6 +782,26 @@ static int read_scan(gpstiles_dataset *ds, const gpstiles_where *where, struct t
     gpstiles_scan_close(s[0]);
     gpstiles_scan_close(s[1]);
     return rc;
+}
+
+/* The same points name by name, or the first one of each name in each span: they come in one order. */
+static int read_tracks(gpstiles_dataset *ds, const gpstiles_where *where, uint64_t every, uint64_t *rows, uint64_t *sum, gpstiles_error *e)
+{
+    enum { MOST = 700 };
+    static uint32_t x[MOST], type[MOST];
+    static int64_t when[MOST];
+    uint32_t *const values[2] = {NULL, type};
+    gpstiles_scan *s = NULL;
+    int rc = gpstiles_scan_tracks(ds, where, every, &s, NULL, e);
+    while (rc == 0) {
+        gpstiles_batch b = {.struct_size = sizeof b, .capacity = MOST, .x = x, .time = when, .values = values};
+        rc = gpstiles_scan_next(s, &b, e);
+        for (uint32_t k = 0u; rc == 0 && k < b.rows; k++)
+            *sum = mix(mix(mix(*sum, x[k]), (uint64_t)when[k]), type[k]);
+        *rows += rc == 0 ? b.rows : 0u;
+    }
+    gpstiles_scan_close(s);
+    return rc == GPSTILES_DONE ? 0 : rc;
 }
 
 /* The same points as an Arrow stream of everything that there is. Its errors are errnos: the code is guessed. */
@@ -813,6 +877,13 @@ static int ask_library(gpstiles_dataset *ds, struct told *a, gpstiles_error *e)
         rc = gpstiles_measure_points(ds, &when, &every, e);
     a->groups[0] = by.groups;
     a->groups[1] = every.groups;
+    gpstiles_sums types;
+    gpstiles_measure names = {.struct_size = sizeof names, .capacity = 1u, .of = "type", .sums = &types};
+    if (rc == 0)
+        rc = gpstiles_measure_points(ds, &where, &names, e);
+    a->different = rc == 0 ? types.sum : 0;
+    for (int i = 0; rc == 0 && info.tracks != 0u && i < 2; i++)
+        rc = read_tracks(ds, &where, i == 0 ? 0u : 3600u, &a->tracked[i], &a->in_order[i], e);
     if (rc == 0)
         rc = read_scan(ds, &where, a, e);
     return rc == 0 ? read_stream(ds, &where, a, e) : rc;
@@ -844,6 +915,8 @@ static int library_job(void *with)
         k->known = 1;
         if (got.points < 100u || got.rows != got.points || got.streamed != got.points || got.tiled < got.points || got.groups[0] != NAMES + 1u || got.groups[1] < 10u)
             wrong("the questions are too few or too small");
+        if (got.different < 20 || got.tracked[0] != (k->tracks ? got.points : 0u) || (k->tracks && (got.tracked[1] < (uint64_t)got.different || got.tracked[1] >= got.points)))
+            wrong("the tracks are others");
     }
     if (memcmp(&got, &k->want, sizeof got) != 0)
         wrong("another answer");
@@ -883,7 +956,7 @@ static void write_pairs(const char *path)
 }
 
 /* A question that is more work than usual is refused, unless whoever asks allows more: so many times as much. The limits are lower here (INTERVALS_MOST and MEASURE_MOST in the
- * Makefile): a box may cut the points into 12,000 pieces, and in the order of time a question may be about some 1,700 seconds. */
+ * Makefile): a box may cut the points into 12,000 pieces, and in the order of time a question may be about some 20,000 seconds. */
 static void too_much_work(const char *path)
 {
     static const struct {
@@ -900,18 +973,18 @@ static void too_much_work(const char *path)
                {0, 0, PAIRS - 1, 0u, UINT64_MAX, 1},
                {0, 0, PAIRS - 1, 0u, UINT64_MAX - 1u, 0},
                {0, 1, 1000, 0u, 0u, 1},
-               {0, 1, 3000, 0u, 0u, 0},
-               {0, 1, 3000, 1u, MEASURE_MOST, 0},
-               {0, 1, 3000, 2u, 0u, 1},
-               {0, 1, 4500, 2u, 0u, 0},
-               {0, 1, 4500, 3u, 0u, 1},
-               {0, 1, 3000, 0u, MEASURE_MOST * UINT64_C(2), 1},
+               {0, 1, 30000, 0u, 0u, 0},
+               {0, 1, 30000, 1u, MEASURE_MOST, 0},
+               {0, 1, 30000, 2u, 0u, 1},
+               {0, 1, 33000, 2u, MEASURE_MOST / 4u * 3u, 0},
+               {0, 1, 33000, 3u, MEASURE_MOST / 4u * 3u, 1},
+               {0, 1, 30000, 0u, MEASURE_MOST * UINT64_C(2), 1},
                {0, 1, PAIRS - 1, 0u, UINT64_MAX, 1},
                {1, 0, PAIRS - 1, 0u, UINT64_MAX, 0}, /* a polygon by place has limits of its own */
                {1, 0, PAIRS - 1, 2u, 0u, 0},
                {1, 0, PAIRS - 1, 3u, 0u, 1},
                {1, 1, 1000, 0u, 0u, 1},
-               {1, 1, 3000, 0u, 0u, 0},
+               {1, 1, 30000, 0u, 0u, 0},
                {1, 1, PAIRS - 1, 0u, UINT64_MAX, 1}};
     const struct area_box box = {.x0 = EAST - 500u, .x1 = EAST - 1u, .y1 = UINT32_MAX};
     const struct area_polygon poly = {.v = {{EAST - 500u, NORTH - 100u}, {EAST - 1u, NORTH - 100u}, {EAST - 1u, NORTH + PAIRS}, {EAST - 500u, NORTH + PAIRS}},
@@ -983,15 +1056,199 @@ static void too_much_work(const char *path)
     for (uint32_t effort = 0u; effort < 4u; effort++) {
         const gpstiles_where where = {.struct_size = sizeof where, .use = GPSTILES_WHERE_BBOX, .west = geo_lon(EAST - 500 + 0.5), .south = -85.0, .east = geo_lon(EAST - 1 + 0.5), .north = 85.0,
                                       .effort = effort};
-        gpstiles_measure m = {.struct_size = sizeof m, .capacity = 3u, .every = 20000u, .sums = sums};
+        gpstiles_measure m = {.struct_size = sizeof m, .capacity = 3u, .sums = sums};
+        if (effort < 3u && (gpstiles_measure_points(ds, &where, &m, &e) != GPSTILES_ERR_LIMIT ||
+                            strcmp(e.message, "the question needs more work than allowed: a higher effort allows more, and a smaller area needs less") != 0))
+            wrong("what is said about a box is about something else");
+        m.every = 20000u;
         const int rc = gpstiles_measure_points(ds, &where, &m, &e);
-        if (effort < 3u ? rc != GPSTILES_ERR_LIMIT || e.code != rc || strstr(e.message, "needs more work than allowed") == NULL
+        if (effort < 2u ? rc != GPSTILES_ERR_LIMIT || e.code != rc || strstr(e.message, "needs more work than allowed") == NULL
                         : rc != 0 || m.groups < 2u || sums[0].points + sums[1].points + (m.groups > 2u ? sums[2].points : 0u) != PAIRS)
             wrong(e.message[0] != '\0' ? e.message : "the library's answer is another one");
     }
     gpstiles_close(ds);
     if (unlink(path) != 0)
         wrong("the pairs are gone");
+}
+
+static FILE *no_file(void *ctx)
+{
+    (void)ctx;
+    return tmpfile();
+}
+
+/* `n` points, of each of the names one in each second. */
+static void names_in_seconds(const char *path, uint32_t n, uint32_t names, struct tilefile *tf)
+{
+    static const unsigned char *some[] = {(const unsigned char *)"\1a", (const unsigned char *)"\1b", (const unsigned char *)"\1c", (const unsigned char *)"\1d",
+                                          (const unsigned char *)"\1e", (const unsigned char *)"\1f", (const unsigned char *)"\1g", (const unsigned char *)"\1h"};
+    static const struct wm_tmp_factory tmp = {.open = no_file};
+    struct columns cs = {.n = 1u, .c = {{.name = "v", .category = 1, .lowest = 1, .most = names, .names = names, .name_at = some}}};
+    FILE *const f = fopen(path, "w+b");
+    struct wm_params p;
+    struct mapstats_count s;
+    struct build_header h = {0};
+    struct gpt2_writer *w = NULL;
+    now.what = "values_too_many_pairs";
+    if (f == NULL || wm_choose_params(START, START + (n - 1u) / names, 1u, &p, NULL) != 0 || mapstats_count_start(&s) != 0)
+        wrong("no file");
+    (void)columns_lay_out(&cs);
+    enum build_status st = gpt2_writer_start_timed(f, n, 0u, &p, &tmp, 0u, &w);
+    if (st == BUILD_OK)
+        st = gpt2_writer_set_values(w, &cs);
+    for (uint32_t i = 0u; st == BUILD_OK && i < n; i++) {
+        mapstats_count_point(&s, &h, i);
+        st = gpt2_writer_push_values(w, i, START + (int64_t)(i / names), i % names + 1u);
+    }
+    mapstats_count_end(&s, &h);
+    if (st == BUILD_OK)
+        st = gpt2_writer_finish(w, &h);
+    gpt2_writer_free(w);
+    if (fclose(f) != 0 || st != BUILD_OK || tilefile_open(path, tf) != TILEFILE_OK)
+        wrong("no file");
+}
+
+/* One name in each of 60,001 seconds is one pair more than allowed here (PAIRS_MOST in the Makefile): refused, unless whoever asks allows twice as many, or any number.
+ * And of eight times as many a refused question doesn't have all in memory: 7.5 MB in all instead of 13. */
+static void too_many_pairs(const char *path)
+{
+    const uint32_t n = PAIRS_MOST + 1u;
+    struct tilefile tf;
+    names_in_seconds(path, n, 1u, &tf);
+    const struct area_box all = {.x1 = UINT32_MAX, .y1 = UINT32_MAX};
+    for (uint32_t k = 0u; k < 8u; k++) {
+        const struct measure q = {.box = &all, .of = "v", .every = 1u, .has_time = 1, .t0 = START, .t1 = START + (int64_t)n - 1 - (k % 2u), .effort = k / 2u % 3u, .most = k / 2u == 3u ? UINT64_MAX : 0u};
+        const int enough = k % 2u != 0u || k / 2u > 1u;
+        struct measured got;
+        char why[256];
+        const int rc = measure(&tf, NULL, &q, &got, why, sizeof why);
+        if (rc != (enough ? AREA_OK : AREA_LIMIT) || (enough && (got.groups != n - k % 2u || got.sums.sum[got.groups - 1u] != 1u))) {
+            char text[400];
+            snprintf(text, sizeof text, "question %u: %d %s, %u groups", (unsigned)k, rc, rc == AREA_OK ? "" : why, rc == AREA_OK ? (unsigned)got.groups : 0u);
+            wrong(text);
+        }
+        if (rc == AREA_OK)
+            measured_free(&got);
+    }
+    tilefile_close(&tf);
+    names_in_seconds(path, 8u * PAIRS_MOST, 8u, &tf);
+    for (int whole = 0; whole < 2; whole++) { /* much work is allowed, but not so many pairs */
+        const struct measure q = {.box = &all, .of = "v", .every = 1u, .most = whole ? UINT64_MAX : UINT64_C(1) << 50};
+        struct measured got;
+        char why[256];
+        fi_reset_all();
+        fi_set_force_single_thread(1);
+        fi_watch_memory();
+        const int rc = measure(&tf, NULL, &q, &got, why, sizeof why);
+        if (rc == AREA_OK)
+            measured_free(&got);
+        const size_t held = fi_most_held();
+        fi_reset_all();
+        if (rc != (whole ? AREA_OK : AREA_LIMIT) || (!whole && held > UINT32_C(10) << 20)) {
+            char text[200];
+            snprintf(text, sizeof text, "many more pairs: %d, %zu bytes in memory", rc, held);
+            wrong(text);
+        }
+    }
+    tilefile_close(&tf);
+    if (unlink(path) != 0)
+        wrong("the file is gone");
+}
+
+/* The points of two ships, each a block of 64 frames. All frames of `a` but the last 28 have a speed that is asked for. In these, and in all of `b`, there are only 0 and 65534: so each
+ * has to be compared with all odd numbers in between, 2^21 numbers, and has none of them. */
+enum { FRAME = 64, BLOCK = 64 * FRAME, DEAR = 28, ODD = 65536 / 2 };
+
+static void write_ships(const char *path)
+{
+    static const struct import_options form = {.lon_col = 1u, .lat_col = 2u, .delim = ',', .time_col = 3u};
+    static const unsigned char room[PTS_HEAD];
+    const struct build_finish_opts opts = {.format = BUILD_FORMAT_V2, .pyr_thresh = GPT2_MIN_PYR_THRESH, .time_step = STEP, .seconds = 1, .tracks = 2u};
+    struct import_values v = {.columns = {.n = 2u, .c = {{.name = "speed", .most = 65535u}, {.name = "ship", .category = 1, .lowest = 1, .most = 1000u}}}, .col = {4u, 5u}};
+    struct import_counts counts = {0};
+    struct import_diag diag = {0};
+    struct columns its = {0}, all = {0};
+    const struct columns *const each = &its;
+    struct columns_map map = {{0}};
+    struct build_header h;
+    size_t used = 0u, other = 0u;
+    FILE *const text = own_file(), *const points = own_file(), *const runs = own_file(), *const out = fopen(path, "w+b");
+    int good = out != NULL && fwrite(room, 1u, sizeof room, points) == sizeof room;
+    for (int i = 0; good && i < 2 * BLOCK; i++)
+        good = fprintf(text, "%d.5,%d.5,%d,%d,%c\n", i % 50, i % 70, START + i, i / FRAME < BLOCK / FRAME - DEAR ? 1 : i % 2 * 65534, "ab"[i / BLOCK]) > 0;
+    rewind(text);
+    (void)columns_lay_out(&v.columns);
+    good = good && import_stream_values(text, points, &form, &v, &counts, &diag) == 0;
+    struct pts_head head = {.points = counts.imported, .first = v.first, .last = v.last};
+    import_values_end(&v);
+    good = good && pts_finish(points, &head, &v.columns) == 0 && fflush(points) == 0 && pts_read_columns(fileno(points), &head, &its) == 0 &&
+           columns_join(&each, 1u, &all, &map, &other) == 0;
+    import_values_free(&v);
+    struct build *const b = build_start(2u * BLOCK, runs);
+    good = good && b != NULL && build_set_values(b, &all, head.first, head.last, &opts) == BUILD_OK && fseeko(points, 0, SEEK_END) == 0;
+    const off_t size = ftello(points);
+    rewind(points);
+    good = good && build_add_values(b, points, (uint64_t)size, &its, &map) == BUILD_OK && build_finish_opts(b, out, &opts, &h, &used) == BUILD_OK && h.count == 2u * BLOCK;
+    build_free(b);
+    columns_free(&its);
+    columns_free(&all);
+    columns_map_free(&map);
+    (void)fclose(text);
+    (void)fclose(points);
+    (void)fclose(runs);
+    if (!good || fclose(out) != 0)
+        wrong("no ships");
+}
+
+/* A scan along the tracks that is too much work says so when it is opened. One that has begun gives all its rows. Here it may look at 2^27 numbers (MEASURE_MOST in the Makefile): these
+ * are 64 of the frames that have to be compared. */
+static void rows_to_the_last_one(const char *path)
+{
+    static char odd[8 * ODD], of_a[sizeof odd + 8u];
+    static const double around[] = {-10.0, -10.0, 60.0, -10.0, 60.0, 80.0, -10.0, 80.0};
+    static const struct {
+        int a, poly;
+        uint32_t effort;
+        int enough; /* 2: whatever its points may take, so nobody goes through them beforehand to see how many rows there are */
+    } ask[] = {{1, 0, 0u, 1}, {1, 0, 1u, 1}, {1, 1, 1u, 1}, {0, 0, 0u, 0}, {0, 0, 1u, 0}, {0, 1, 1u, 0}, {0, 0, 2u, 1}, {0, 1, 2u, 1}, {0, 0, 1000u, 2}};
+    now.what = "values_rows_to_the_last_one";
+    size_t at = (size_t)snprintf(odd, sizeof odd, "speed:");
+    for (int i = 1; i < 65534; i += 2)
+        at += (size_t)snprintf(odd + at, sizeof odd - at, "%d,", i);
+    odd[at - 1u] = '\0';
+    snprintf(of_a, sizeof of_a, "ship:a;%s", odd);
+    write_ships(path);
+    gpstiles_dataset *ds = NULL;
+    gpstiles_error e = {0};
+    if (gpstiles_open(path, NULL, &ds, &e) != 0)
+        wrong(e.message);
+    for (size_t i = 0u; i < sizeof ask / sizeof *ask; i++) {
+        const gpstiles_where where = {.struct_size = sizeof where, .use = GPSTILES_WHERE_VALUES | (ask[i].poly ? GPSTILES_WHERE_POLYGON : 0u), .effort = ask[i].effort, .values = ask[i].a ? of_a : odd,
+                                      .corners = around, .corner_count = 4u};
+        gpstiles_scan *s = NULL;
+        uint64_t most = 0u, rows = 0u;
+        char text[400];
+        int rc = gpstiles_scan_tracks(ds, &where, 0u, &s, &most, &e);
+        const int began = rc == 0;
+        while (rc == 0) {
+            int64_t when[700];
+            gpstiles_batch b = {.struct_size = sizeof b, .capacity = 700u, .time = when};
+            rc = gpstiles_scan_next(s, &b, &e);
+            for (uint32_t k = 0u; rc == 0 && k < b.rows; k++, rows++) {
+                if (when[k] != START + (int64_t)rows)
+                    wrong("another row");
+            }
+        }
+        gpstiles_scan_close(s);
+        if (began != (ask[i].enough != 0) || rc != (began ? GPSTILES_DONE : GPSTILES_ERR_LIMIT) || rows != (began ? (64u - DEAR) * FRAME : 0u) || (began && most != (ask[i].enough == 2 ? 2u * BLOCK : rows)) ||
+            (!began && strcmp(e.message, "the tracks need more work than allowed: a higher effort allows more, and fewer names need less") != 0)) {
+            snprintf(text, sizeof text, "scan %zu: %d %s, %" PRIu64 " of at most %" PRIu64 " rows", i, rc, rc == GPSTILES_DONE ? "" : e.message, rows, most);
+            wrong(text);
+        }
+    }
+    gpstiles_close(ds);
+    if (unlink(path) != 0)
+        wrong("the ships are gone");
 }
 
 /* If threads find that different shares of a question are damaged, the answer says what is wrong with the first one, whoever has found it and when. Here a share is four seconds,
@@ -1062,21 +1319,24 @@ static void keep(const char *path, const struct bytes *b)
 
 void sweep_values(void)
 {
-    char dir[] = "/tmp/gpstiles_fi_values_XXXXXX", name[8][64];
-    static const char *const NAME[8] = {"a.gpt2", "b.gpt2", "all.gpt2", "exact.gpt2", "merged.gpt2", "one", "two", "work"};
+    char dir[] = "/tmp/gpstiles_fi_values_XXXXXX", name[12][64];
+    static const char *const NAME[12] = {"a.gpt2", "b.gpt2", "all.gpt2", "exact.gpt2", "merged.gpt2", "one", "two", "work", "tracks.gpt2", "ta.gpt2", "tb.gpt2", "three"};
     static struct part part[PARTS];
     static struct asking ask_plain, ask_cached;
     const struct build_finish_opts plain = {.format = BUILD_FORMAT_V2, .pyr_thresh = GPT2_MIN_PYR_THRESH, .time_step = STEP},
                                    grid = {.format = BUILD_FORMAT_V2, .has_grid = 1, .grid_anchor = ANCHOR, .time_step = STEP, .by_time = 1};
-    struct build_finish_opts exact = grid;
+    struct build_finish_opts exact = grid, tracked = grid;
     exact.pyr_thresh = GPT2_MIN_PYR_THRESH;
-    exact.seconds = 1;
+    exact.seconds = tracked.seconds = 1;
+    tracked.tracks = 2u; /* by the second column, the names */
     now.what = "values_setup";
     if (mkdtemp(dir) == NULL)
         wrong("no folder");
-    for (size_t i = 0u; i < 8u; i++)
+    for (size_t i = 0u; i < 12u; i++)
         snprintf(name[i], sizeof name[i], "%s/%s", dir, NAME[i]);
     too_much_work(name[0]);
+    too_many_pairs(name[0]);
+    rows_to_the_last_one(name[0]);
     the_first_wrong_share(name[0]);
     for (uint32_t f = 0u; f < PARTS; f++) {
         write_text(&part[f], f);
@@ -1098,10 +1358,31 @@ void sweep_values(void)
         if (build_job(&of[i]) != 1)
             wrong("a build failed");
         keep(name[i - 2], &of[i].want);
-        must_verify(name[i - 2]);
+        must_verify(name[i - 2], 0);
     }
     keep(name[3], &of[1].want);
-    must_verify(name[3]);
+    must_verify(name[3], 0);
+
+    struct building by_name[4] = {{.part = part, .parts = PARTS, .opts = tracked, .chunk = 1100u},       /* sorted in runs, see TRACKS_LEAST in the Makefile */
+                                  {.part = part, .parts = 1u, .opts = tracked, .chunk = 900u},           {.part = part, .from = 1u, .parts = 1u, .opts = tracked, .chunk = 900u},
+                                  {.part = part, .from = 1u, .parts = 1u, .opts = tracked, .chunk = 900u}};
+    by_name[3].opts.tracks = 0u;
+    sweep("values_build_tracks", build_job, &by_name[0], STREAMS);
+    for (int i = 0; i < 4; i++) {
+        now.what = "values_setup";
+        if (build_job(&by_name[i]) != 1)
+            wrong("a build failed");
+        keep(name[i == 3 ? 4 : 8 + i], &by_name[i].want);
+        must_verify(name[i == 3 ? 4 : 8 + i], i < 3);
+    }
+    /* One input has tracks, the other gets them. */
+    struct merging merge_tracks = {.in = {name[9], name[4]}, .out = name[7], .dir = dir, .want = &by_name[0].want,
+                                   .opts = {.mem_bytes = 1u << 17, .has_grid = 1, .grid_anchor = ANCHOR, .grid_step = STEP, .tracks = "type"}};
+    sweep("values_merge_tracks", merge_job, &merge_tracks, STREAMS);
+    (void)unlink(name[4]);
+    (void)unlink(name[7]);
+    struct checking tracks_right = {.path = name[8], .tracks = 1}, right = {.path = name[3]};
+    sweep("values_verify_tracks", verify_job, &tracks_right, 0u);
 
     struct merging merge = {.in = {name[0], name[1]}, .out = name[4], .dir = dir, .want = &of[4].want,
                             .opts = {.mem_bytes = 1u << 20, .has_grid = 1, .grid_anchor = ANCHOR, .grid_step = STEP}};
@@ -1112,7 +1393,7 @@ void sweep_values(void)
     sweep("values_ask_cached", ask_job, &ask_cached, 0u);
     if (memcmp(&ask_plain.want, &ask_cached.want, sizeof ask_plain.want) != 0 || ask_plain.want.pass[0] == 0u || ask_plain.want.points[0][1] == 0u)
         wrong("the answers with a cache are others");
-    sweep("values_verify", verify_job, name[3], 0u);
+    sweep("values_verify", verify_job, &right, 0u);
 
     now.what = "values_setup";
     const char *const segment[PARTS] = {name[0], name[1]};
@@ -1146,8 +1427,35 @@ void sweep_values(void)
     sweep("values_measure_threads", measure_job, &alone, THREADS);
     together.shares = 3u; /* its files are too small for more than one of their own accord */
     sweep("values_measure_manifest_threads", measure_job, &together, FEW | THREADS);
+
+    /* The same questions, answered name by name; and the rows in that order */
+    static struct measuring tracks = {.shares = 1u, .way = 3}, both = {.shares = 1u, .way = 3};
+    char path3[96], err[256] = "";
+    const char *const by_names[PARTS] = {name[9], name[10]};
+    struct manifest_commit_info info;
+    now.what = "values_setup";
+    snprintf(path3, sizeof path3, "%s/m.gpsm", name[11]);
+    if (mkdir(name[11], 0700) != 0 || manifest_cmd_add(path3, by_names, PARTS, &info, err, sizeof err) != 0)
+        wrong(err);
+    tracks.path = name[8];
+    both.path = path3;
+    sweep("values_measure_tracks", measure_job, &tracks, 0u);
+    sweep("values_measure_tracks_manifest", measure_job, &both, FEW);
+    now.what = "values_measure_tracks";
+    if (tracks.want.tracked == 0u || memcmp(&tracks.want, &alone.want, offsetof(struct asked, tracked)) != 0 || memcmp(&tracks.want, &both.want, sizeof both.want) != 0)
+        wrong("other answers than by place");
+    tracks.shares = 0u;
+    both.shares = 3u;
+    sweep("values_measure_tracks_threads", measure_job, &tracks, THREADS);
+    sweep("values_measure_tracks_manifest_threads", measure_job, &both, FEW | THREADS);
+    gpt2_set_way_for_test(0);
     sweep("values_library", library_job, &one, 0u);
     sweep("values_library_manifest", library_job, &several, FEW);
+    static struct library with_tracks = {.tracks = 1}, tracks_in_two = {.tracks = 1};
+    with_tracks.path = name[8];
+    tracks_in_two.path = path3;
+    sweep("values_library_tracks", library_job, &with_tracks, FEW);
+    sweep("values_library_tracks_manifest", library_job, &tracks_in_two, FEW);
 
     job.op = ADD;
     job.base = name[5];
@@ -1155,6 +1463,7 @@ void sweep_values(void)
 
     for (int i = 5; i < 8; i++)
         fi_rm_tree_shallow(name[i]);
+    fi_rm_tree_shallow(name[11]);
     fi_rm_tree_shallow(dir);
     for (uint32_t f = 0u; f < PARTS; f++) {
         fclose(part[f].text);
@@ -1165,4 +1474,6 @@ void sweep_values(void)
     }
     for (int i = 0; i < 5; i++)
         free(of[i].want.data);
+    for (int i = 0; i < 4; i++)
+        free(by_name[i].want.data);
 }

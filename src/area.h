@@ -1,4 +1,4 @@
-/* area.h: exact point counts in a box, and the points themselves for export (DESIGN §5.6, §9.2 box rule).
+/* area.h: which points a box or a polygon holds, and what is counted from that: their number, histogram and densest places (DESIGN §5.6, §9.2 box rule). listing.h gives the points themselves.
  * The box is covered with Z-order squares: a square fully inside adds its slice length, a square on the
  * edge splits its parent slice into quarters that overlap the box (via bounded binary searches) until small,
  * then checks points one by one. */
@@ -184,6 +184,7 @@ struct area_shape {
     int too_much;       /* this is set, and nothing more lies in the polygon */
 };
 enum gpt2_square area_shape_square(void *ctx, uint64_t low, uint64_t high);
+int area_shape_has(struct area_shape *s, uint32_t x, uint32_t y); /* 1: this place lies in it */
 
 struct area_row {
     uint32_t x, y;

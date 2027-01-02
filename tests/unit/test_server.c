@@ -780,7 +780,7 @@ static void server_route_reads_questions_about_values(void)
     static const struct {
         const char *target, *message;
     } bad[] = {
-        {API "values?bins=64", "unknown parameter: values takes bbox or poly, of, by or every, where, t0, t1, format, snapshot"},
+        {API "values?bins=64", "unknown parameter: values takes bbox or poly, of, by, limit or every, where, t0, t1, format, snapshot"},
         {API "values?of=", "of and by must each be one column's name"},
         {API "values?by=", "of and by must each be one column's name"},
         {API "values?of=a&of=b", "of and by must each be one column's name"},
@@ -797,6 +797,8 @@ static void server_route_reads_questions_about_values(void)
         {API "count?bbox=0,0,1,1&where=a:1&where=a:1", "where is given more than once"},
         {API "count?bbox=0,0,1,1&where=%4", "where has a bad %-escape"},
         {API "count?bbox=0,0,1,1&of=a", "unknown parameter: count takes bbox or poly and optional t0, t1, where, snapshot"},
+        {API "count?bbox=0,0,1,1&wher=a:1", "unknown parameter: count takes bbox or poly and optional t0, t1, where, snapshot"}, /* nearly right, and the answer would be that for all points */
+        {API "count?bbox=0,0,1,1&wheres=a:1", "unknown parameter: count takes bbox or poly and optional t0, t1, where, snapshot"},
         {API "export.csv?bbox=0,0,1,1&include_values=2", "include_values must be 0 or 1"},
         {API "export.csv?bbox=0,0,1,1&include_values=1&include_values=1", "include_values is given more than once"},
         {API "export.csv?bbox=0,0,1,1&include_values=%1", "include_values has a bad %-escape"},

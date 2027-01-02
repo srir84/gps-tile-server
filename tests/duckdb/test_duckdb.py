@@ -1,4 +1,4 @@
-"""The DuckDB extension against the points themselves (step 44). After `make all duckdb`, with a Python that has duckdb and numpy:
+"""The DuckDB extension against the points themselves (steps 44, 50, 51). After `make all duckdb`, with a Python that has duckdb and numpy:
 python -B tests/duckdb/test_duckdb.py. A released one: GPSTILES_BIN=.../gpstiles GPSTILES_EXTENSION=.../gpstiles.duckdb_extension."""
 import collections
 import concurrent.futures
@@ -123,6 +123,10 @@ def generate():
     cli("manifest", "add", "fleet.gpsm", "half0.gpt2", "half1.gpt2")
     shutil.copy(work / "fleet.gpsm", work / "fleets.gpsm")
     cli("merge", "--rollup", "fleets.gpsm")
+    fleet("tracked", rows, speed, kind, depth, "--tracks", "kind", "--time-step", "60")
+    for i, part in enumerate((rows.t < 0, rows.t >= 0)):
+        fleet(f"track{i}", *(a[part] for a in (rows, speed, kind, depth)), "--grid", "0:1", "--tracks", "kind")
+    cli("manifest", "add", "tracked.gpsm", "track0.gpt2", "track1.gpt2")
     return rows, speed, kind, depth
 
 
@@ -189,7 +193,7 @@ def test_info():
         row, = meta.fetchall()
         m = dict(zip(names, row))
         assert names == ["points", "bytes", "west", "south", "east", "north", "time_min", "time_max", "time_step", "segments",
-                         "generation", "fingerprint"] and m["points"] == len(T)
+                         "generation", "fingerprint", "tracks"] and m["points"] == len(T) and m["tracks"] is None
         assert m["time_step"] == 1 and (m["time_min"], m["time_max"]) == (timestamp(T.min()), timestamp(T.max()))
         assert m["segments"] == (2 if i else 1) and m["generation"] == i
         assert re.fullmatch("[0-9a-f]{32}", m["fingerprint"])
@@ -484,6 +488,97 @@ def test_tiles_of_values():
                 assert query(f"from gpstiles_tile('{p}',{z},{x},{y}{given},of:='{of}')") == [(*r, float(Fraction(r[3]) / r[2])) for r in right]
 
 
+def test_tracks():
+    """catches: a ship's points in another order than that of time, threads that mix the rows, a first point of an hour that isn't the first
+    one, or a count(*) that tells the points and not the rows (step 51)."""
+    the_raw_points()
+    code = z_order(X, Y)
+    kinds = [None, *sorted(KINDS, key=str.encode)]
+    number = np.array([kinds.index(k) for k in [None, *KINDS]])[KIND]
+    order = np.lexsort((code, T, number))
+    con.execute("create or replace temp table ordered as select x, y, t, speed, kind, depth from raw where false")
+    for p in tracked:
+        assert one("select tracks from gpstiles_info(?)", p) == "kind"
+        for i, (given, where) in enumerate(some_questions(53, 60)):
+            every, meets = (0, 700, 3600)[i % 3], np.zeros(len(T), dtype=bool)
+            given += ",by_track:=true" + ("", ",every:=700", ",every:=interval '1 hour'")[i % 3]
+            meets[[r[0] for r in query(f"select i from (select row_number() over () - 1 as i, * from raw) where {where}")]] = True
+            some = order[meets[order]]
+            if every:
+                begin = -1000 if "epoch_ms(-1000000)" in given else -1500 if "t0" in given else 0
+                span = (T[some] - begin) // every
+                some = some[np.flatnonzero(np.concatenate(([True], (np.diff(span) != 0) | (np.diff(number[some]) != 0)))[: some.size])]
+            rows = query(f"select \"row\", x, y, epoch(time)::bigint, kind, speed::double, depth from gpstiles_scan('{p}'{given})")
+            assert [r[0] for r in rows] == list(range(some.size)), (given, len(rows), some.size)
+            assert [r[1:4] for r in rows] == list(zip(X[some].tolist(), Y[some].tolist(), T[some].tolist())), given
+            assert [r[4] for r in rows] == [kinds[k] for k in number[some]], given
+            assert [(r[5], r[6]) for r in rows] == [(None if s != s else s, None if d != d else int(d)) for s, d in zip(SPEED[some].tolist(), DEPTH[some].tolist())], given
+            assert one(f"select count(*) from gpstiles_scan('{p}'{given})") == some.size
+            assert one(f"select count(*) from (select 1 from gpstiles_scan('{p}'{given}))") == some.size
+        # The way of each ship as one list, without a sort in the question.
+        ways = query("select kind, list(epoch(time)::bigint) from gpstiles_scan(?, by_track := true, filter := 'kind:any') group by kind order by kind", p)
+        assert ways == [(k, T[order[number[order] == i]].tolist()) for i, k in enumerate(kinds) if i]
+    for given, message in (("by_track:=true", "the points have no tracks: gpstiles build makes them with --tracks CATEGORY"), ("every:=60", "every needs by_track := true"),
+                           ("every:=60,by_track:=false", "every needs by_track := true"), ("by_track:=true,every:=0", "every must be whole seconds")):
+        for p in fleets[:2]:
+            refuses(message, f"from gpstiles_scan(?,{given})", p)
+    refuses("no tracks", "from gpstiles_scan(?,by_track:=true)", plain)
+    refuses("no point has the name 'Nobody'", "from gpstiles_scan(?,by_track:=true,filter:='kind:Nobody')", tracked[0])
+    assert query("from gpstiles_scan(?,by_track:=NULL)", fleets[0]) == query("from gpstiles_scan(?)", fleets[0])
+    assert query("from gpstiles_scan(?,by_track:=true,filter:=NULL)", tracked[0]) == []
+    # A statement that runs again asks the file that is there now.
+    target = work / "ways.gpt2"
+    shutil.copy(tracked[0], target)
+    con.execute(f"prepare ways as select count(*), list(x) from gpstiles_scan('{target}', by_track := true, every := 86400)")
+    for name, there in (("tracked", T > -9999), ("track0", T < 0), ("tracked", T > -9999)):
+        shutil.copy(path(name + ".gpt2"), work / "next")
+        (work / "next").replace(target)
+        some = order[there[order]]
+        some = some[np.flatnonzero(np.concatenate(([True], (np.diff(T[some] // 86400) != 0) | (np.diff(number[some]) != 0))))]
+        for _ in range(2):
+            try:
+                assert one("execute ways") == (some.size, X[some].tolist()), name
+            except duckdb.Error as exc:  # the first half of the points has other names
+                assert name == "track0" and "prepare the statement again" in str(exc), (name, str(exc))
+    shutil.copy(fleets[0], work / "next")
+    (work / "next").replace(target)
+    refuses("the points have no tracks", "execute ways")
+    con.execute("deallocate ways")
+
+
+def test_different_names():
+    """catches: a name that counts once for each point or segment, points without a name that count as one, or numbers that are added up (step 51)."""
+    the_raw_points()
+    for p in (*fleets, *tracked):
+        for i, (given, where) in enumerate(some_questions(54, 40)):
+            given = f"'{p}'{given},of:='kind'"
+            assert query(f"from gpstiles_measure({given})") == query(f"select count(*), count(kind), count(distinct kind) from raw where {where}"), given
+            right = query(f"select kind, count(*), count(kind), count(distinct kind) from raw where {where} group by kind order by kind nulls last")
+            assert query(f"from gpstiles_measure({given},by:='kind')") == right, given
+            if "t0" not in given:
+                right = query(f"select make_timestamp((t - (t % 700 + 700) % 700) * 1000000) as start, count(*), count(kind), count(distinct kind) from raw where {where} "
+                              "group by start order by start")
+                assert [g for g in query(f"from gpstiles_measure({given},every:=700)") if g[1]] == right, given
+            if "bbox" not in given and "poly" not in given:
+                right = query(f"select (x >> 23) % 256 as col, (y >> 23) % 256 as line, count(kind), count(distinct kind) from raw where {where} and x < 2147483648 "
+                              "and y >= 2147483648 and kind is not null group by col, line order by line, col")
+                assert query("from gpstiles_tile(" + given.replace(f"'{p}'", f"'{p}',1,0,1") + ")") == right, given
+        assert [d[0] for d in con.execute(f"from gpstiles_measure('{p}',of:='kind',by:='kind')").description] == ["name", "points", "with_value", "different"]
+        assert [d[0] for d in con.execute(f"from gpstiles_tile('{p}',0,0,0,of:='kind')").description] == ["col", "row", "n", "different"]
+    # More names than there are spans of time in a question.
+    count = 70000
+    numbers = np.arange(count) + 1.0
+    np.rec.fromarrays([np.linspace(1, 9, count), np.linspace(1, 9, count), np.arange(count), numbers]).tofile(work / "points.raw")
+    (work / "names.txt").write_text("".join(f"{i:06}\n" for i in range(count)) + "\n")
+    cli("import", "--strict", "--raw", "32", "--category", "ship=4:100000", "--names", "names.txt", "-o", "points.pts", "points.raw")
+    cli("build", "--tmp", ".", "--tracks", "ship", "-o", "names.gpt2", "points.pts")
+    assert one("select points, with_value, different from gpstiles_measure(?, of:='ship')", path("names.gpt2")) == (count,) * 3
+    assert one("select count(*), min(points), max(points), min(name)::varchar, max(name)::varchar from gpstiles_measure(?, by:='ship')", path("names.gpt2")) == (
+        count, 1, 1, "000000", "069999")
+    assert query("select epoch(time)::bigint, ship::varchar from gpstiles_scan(?, by_track := true, filter := 'ship:069999,000007')", path("names.gpt2")) == [
+        (7, "000007"), (69999, "069999")]
+
+
 def test_values_that_are_far_away():
     """catches: a DECIMAL that is cut to 64 bits, sums or averages near the end of 64 bits, a list of more than 255 names, a
     column that has the names of another one, or one in which no point has a name."""
@@ -533,14 +628,14 @@ def test_questions_about_values_that_are_wrong():
                            ("filter:='speed:9..1'", "filter:"), ("filter:=''", "filter wants COLUMN:VALUE")):
         for sql in (f"gpstiles_scan(?,{given})", f"gpstiles_measure(?,{given},of:='speed')", f"gpstiles_tile(?,0,0,0,{given})"):
             refuses(message, "from " + sql, p)
-    for given, message in (("of:='kind'", "no column of numbers 'kind'"), ("of:='x'", "no column of numbers 'x'"), ("by:='speed'", "no column of names 'speed'"),
+    for given, message in (("of:='x'", "of: the points have no column 'x'"), ("by:='speed'", "no column of names 'speed'"),
                            ("by:='kind',every:=60", "one of them"), ("of:=NULL", "of and by must not be NULL"), ("by:=NULL", "of and by must not be NULL"),
                            *((f"every:={e}", "every must be whole seconds") for e in ("0", "-60", "NULL", "'1 hour'", "1.5", "interval 1 month", "interval '1 year'",
                                                                                      "interval '1.5 seconds'", "interval '-1 hour'", "interval '1 month 1 day'")),
                            ("every:=1,t0:=epoch_ms(-100000000000)", "65536"), ("every:=68719476737", "every: more than 68719476736 seconds"),
                            ("every:=3000000000,t0:=date '300000-01-01 (BC)'", "time exceeds the TIMESTAMP range")):
         refuses(message, f"from gpstiles_measure(?,{given})", p)
-    refuses("no column of numbers 'kind'", "from gpstiles_tile(?,0,0,0,of:='kind')", p)
+    refuses("of: the points have no column 'x'", "from gpstiles_tile(?,0,0,0,of:='x')", p)
     refuses("effort must be an integer from 0 to 1000", "from gpstiles_measure(?,effort:=-1)", p)
     refuses("effort must be an integer from 0 to 1000", "from gpstiles_tile(?,0,0,0,effort:=1001)", p)
     for sql in ("gpstiles_scan(?,filter:='kind:Tanker')", "gpstiles_measure(?,of:='speed')", "gpstiles_measure(?,by:='kind')", "gpstiles_tile(?,0,0,0,of:='speed')"):
@@ -555,6 +650,10 @@ def test_questions_about_values_that_are_wrong():
     for given in ("filter:=NULL", "bbox:=NULL", "t0:=NULL"):
         assert query(f"from gpstiles_measure(?,{given})", p) == query(f"from gpstiles_measure(?,{given},by:='kind',of:='speed')", p) == []
     assert query("from gpstiles_scan(?,filter:=NULL)", p) == query("from gpstiles_tile(?,0,0,0,filter:=NULL,of:='speed')", p) == []
+    # Nor is anything asked that would be refused if nothing were NULL.
+    refuses("65536 spans", "from gpstiles_measure(?,every:=1)", path("wide.gpsm"))
+    for given in ("filter:=NULL", "bbox:=NULL", "t1:=NULL"):
+        assert query(f"from gpstiles_measure(?,every:=1,{given})", path("wide.gpsm")) == []
 
 
 def test_prepared_statements_about_values():
@@ -982,6 +1081,7 @@ if __name__ == "__main__":
         T = rows.t
         files = [path(f) for f in ("one.gpt2", "many.gpsm", "rolled.gpsm")]
         fleets = [path(f) for f in ("fleet.gpt2", "fleet.gpsm", "fleets.gpsm")]
+        tracked = [path(f) for f in ("tracked.gpt2", "tracked.gpsm")]
         (left, bottom), (right, top) = units(*BOX[:2]), units(*BOX[2:])
         BOX_X, BOX_Y = (left, right), (top, bottom)
         file, plain, big = files[0], path("plain.gpt2"), path("big.gpt2")

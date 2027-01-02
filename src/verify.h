@@ -28,6 +28,7 @@ struct verify_result {
     uint32_t wm_bits;       /* v2 WM bit width (1..16) */
     uint64_t wm_chunks;     /* total WM 4 KiB chunks verified across all levels */
     uint64_t time_blocks;   /* superblocks with the points once more, in the order of their times; 0: the file has none */
+    int has_tracks;         /* and name by name of a category */
     int has_seconds;        /* 1: it knows the points' seconds, not only their time steps */
     uint32_t columns;       /* of values that the points have */
     int legacy_1pct;        /* 1 if v1 view_box matched Step 11 legacy 1% trim (not 5%) */

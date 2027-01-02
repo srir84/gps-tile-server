@@ -11,6 +11,8 @@
 #include "geo.h"
 #include "import.h"
 #include "pts.h"
+#include "sorter.h"
+#include "tracks.h"
 
 #define MAX_CODES 20002
 
@@ -385,6 +387,70 @@ static void what_an_input_begins_with(void)
     }
 }
 
+struct taking {
+    uint64_t taken, most, before[SORTER_WORDS];
+    int wrong;
+};
+
+static enum build_status take_some(void *ctx, const uint64_t *record)
+{
+    struct taking *const t = ctx;
+    if (t->taken == t->most)
+        return BUILD_WRITE_ERROR;
+    if (t->taken++ != 0u && memcmp(record, t->before, sizeof t->before) != 0 && record[0] <= t->before[0])
+        t->wrong = 1;
+    memcpy(t->before, record, sizeof t->before);
+    return BUILD_OK;
+}
+
+/* Two runs of 341 records each, in windows of 170: whoever takes them stops after so many, or the file is cut short. A sanitizer sees a look behind a window. */
+static void a_merge_ends_where_something_fails(void)
+{
+    enum { N = 682, RUN = 341 };
+    static struct sorter s;
+    FILE *const runs = tmpfile();
+    CHECK(runs != NULL && sorter_begin(&s, RUN * SORTER_WORDS * sizeof(uint64_t), runs) == 0);
+    sorter_set_words(&s, SORTER_WORDS);
+    CHECK(s.room == RUN);
+    for (uint64_t i = 0u; i < N; i++) {
+        const uint64_t record[SORTER_WORDS] = {(i * 389u + 7u) % N, i, ~i};
+        memcpy(s.chunk + s.filled * SORTER_WORDS, record, sizeof record);
+        if (++s.filled == s.room)
+            CHECK(sorter_flush(&s) == BUILD_OK);
+    }
+    CHECK(sorter_end(&s) == BUILD_OK && s.run_count == 2u);
+    for (uint64_t most = 0u; most <= N; most++) {
+        struct taking t = {.most = most};
+        CHECK(sorter_merge(&s, 1u, take_some, &t) == (most < N ? BUILD_WRITE_ERROR : BUILD_OK) && t.taken == most && t.wrong == 0);
+    }
+    for (long size = 0; size < N; size += 31) {
+        struct taking t = {.most = N};
+        CHECK(ftruncate(fileno(runs), (off_t)(size * (long)(SORTER_WORDS * sizeof(uint64_t)))) == 0 || size == 0);
+        CHECK(sorter_merge(&s, 1u, take_some, &t) == BUILD_TEMP_ERROR && t.wrong == 0);
+        CHECK(ftruncate(fileno(runs), 0) == 0);
+    }
+    sorter_free(&s);
+    fclose(runs);
+}
+
+/* A temporary file that has changed: a name that the points don't have must not be counted up to. */
+static void tracks_of_a_name_that_there_is_not(void)
+{
+    static const struct columns cs = {.n = 1u, .c = {{.name = "ship", .category = 1, .lowest = 1, .most = 1048575u, .bits = 20u, .names = 3u}}};
+    for (uint64_t name = 0u; name < 1048575u; name = name * 9u + 1u) {
+        struct tracks *t = NULL;
+        uint64_t size = 0u;
+        uint32_t crc = 0u;
+        FILE *const runs = tmpfile(), *const out = tmpfile();
+        CHECK(runs != NULL && out != NULL);
+        CHECK(tracks_begin(&t, &cs, 0u, 1u, 1000, 2000, 1u << 16, runs) == BUILD_OK);
+        CHECK(tracks_add(t, 5u, 1500, name) == BUILD_OK && tracks_added(t) == BUILD_OK);
+        CHECK(tracks_write(t, out, 0u, 1u << 20, &size, &crc) == (name <= 3u ? BUILD_OK : BUILD_TEMP_ERROR));
+        tracks_free(t);
+        fclose(out);
+    }
+}
+
 const struct check_case build_cases[] = {
     {"random_codes_sort_the_same_with_any_chunk_size",
      "the merge drops, repeats or misorders codes across runs, at run ends, or on equal codes; or the file depends on --mem",
@@ -410,5 +476,9 @@ const struct check_case build_cases[] = {
     {"what_an_input_begins_with",
      "points that are refused or read as something else because their first bytes look like the head of another file; a head that promises more points than there can be, taken for one that says nothing (step 50)",
      what_an_input_begins_with},
+    {"a_merge_ends_where_something_fails", "a full disk in the middle of a merge: the next record is compared although it lies behind the memory of its window (step 51)",
+     a_merge_ends_where_something_fails},
+    {"tracks_of_a_name_that_there_is_not", "a temporary file with another ship's number than there are ships: checksums written far behind their memory (step 51)",
+     tracks_of_a_name_that_there_is_not},
 };
 const size_t build_cases_count = sizeof build_cases / sizeof build_cases[0];

@@ -172,7 +172,8 @@ struct tilefile_explain {
     uint64_t intervals;   /* K: WM intervals evaluated */
     uint64_t edges;       /* boundary edge cells scanned during area walks */
     uint64_t wm_extracts; /* wm_extract() calls */
-    uint64_t by_time;     /* files that were asked by their points in the order of times (docs/FORMAT.md 4.8) */
+    uint64_t by_time;     /* files that were asked by their points in the order of times (docs/FORMAT.md 4.8), */
+    uint64_t by_track;    /* and name by name (4.11) */
 };
 
 void tilefile_explain_reset(void);
@@ -186,6 +187,7 @@ void tilefile_explain_inc_intervals(uint64_t n);
 void tilefile_explain_inc_edges(uint64_t n);
 void tilefile_explain_inc_wm_extracts(uint64_t n);
 void tilefile_explain_inc_by_time(void);
+void tilefile_explain_inc_by_track(void);
 
 /* Process-wide call-site counters for Prometheus /metrics (relaxed atomics, updated directly by
  * gpt2/wm read sites and render_png() on any thread — reactor or worker). */

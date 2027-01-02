@@ -98,6 +98,19 @@
     </fieldset>
   </section>
 
+  <section id="who" hidden>
+    <h2>WHO WAS HERE</h2>
+    <div class="row"><span id="who-what"></span> <b id="who-count"></b></div>
+    <div class="hs-list"></div>
+    <div id="who-actions" class="row" hidden>
+      <button id="who-fit" class="tool tool-sm" type="button" title="Shows these tracks as a whole">Zoom to them</button>
+      <button id="who-only" class="tool tool-sm no-zones" type="button" title="Then the map, its numbers and the timeline are about these alone">Only these</button>
+      <a id="who-csv" class="tool tool-sm" title="The points of these tracks in the time that is shown, one track after the other, at most 1,000,000 rows">CSV</a>
+      <button id="who-clear" class="tool tool-sm" type="button">Clear</button>
+    </div>
+    <div id="who-note" class="note" aria-live="polite"></div>
+  </section>
+
   <section id="hotspots-section">
     <div class="section-head">
       <h2 id="hotspots-title">WHERE TO LOOK</h2>
@@ -209,6 +222,7 @@
       <li><b>What changed:</b> click <b>Compare</b> on the timeline to render exact Blue (drop) / Red (surge) change maps.</li>
       <li><b>Bring out detail:</b> <b>Hide below</b> leaves out thin traffic, <b>Brightest from</b> lifts faint streets, both without a request.</li>
       <li><b>Count by district:</b> <code>gpstiles zones data.gpt2 districts.gpzone</code>, then choose it under <b>Zones</b>.</li>
+      <li><b>Follow someone:</b> where the points belong to ships or taxis, click the map or a name to see the track.</li>
       <li><b>Look at values:</b> for points with a speed or a type, <b>Values</b> shows averages and sums, or only the points you choose.</li>
       <li><b>Compare two places:</b> draw a box or a polygon, click <b>Pin Area A</b>, then draw Area B for side-by-side density.</li>
       <li><b>Shortcuts:</b> <code>Space</code> play/pause · <code>,</code> <code>.</code> step window · <code>Esc</code> cancel · click the RAM pill for Engine benchmarks.</li>

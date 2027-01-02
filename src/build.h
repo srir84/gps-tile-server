@@ -51,6 +51,7 @@ enum build_status {
     BUILD_BAD_VALUE,           /* a point's number stands for no value of its column */
     BUILD_TOO_MANY_NAMES,      /* the names of all categories take more than COLUMNS_LARGEST */
     BUILD_SUMS_TOO_LARGE,      /* so many points' values could add up to more than 64 bits hold */
+    BUILD_SPAN_TOO_LONG,       /* tracks: more than TRACKS_LONGEST seconds from the first point to the last */
     BUILD_VALUES_NEED_FILE     /* points with values given to build_add(): what they mean stands at the end of a file (build_add_values) */
 };
 
@@ -67,6 +68,7 @@ struct build_finish_opts {
     int64_t want_slot;             /* expected slot index K when has_slot == 1 */
     int by_time;                   /* 1: the points once more, in the order of their times (gpt2_writer_set_time_order) */
     int seconds;                   /* 1: their seconds, too (gpt2_writer_set_seconds) */
+    uint32_t tracks;               /* 1 + the place of a category: the points once more, name by name (gpt2_writer_set_tracks); 0: not */
 };
 
 struct build;

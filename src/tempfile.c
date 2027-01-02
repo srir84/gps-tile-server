@@ -11,13 +11,16 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "sys.h"
+
 /* The files made last, more than any command has at one time: a manifest's 65 files, and for 64 sets of zones a table of each. One that has been
  * renamed or removed since stays in the list: no other file gets such a name. */
 enum { TEMP_MAX = 4352 };
-static struct {
+struct temp {
     int dir_fd;
     char name[256];
-} temps[TEMP_MAX];
+};
+static _Atomic(struct temp *) temps; /* made with the first file, for most commands make none */
 static volatile sig_atomic_t temps_made;
 
 static const int fatal_signals[] = {SIGINT, SIGTERM, SIGHUP, SIGQUIT};
@@ -25,8 +28,9 @@ static const int fatal_signals[] = {SIGINT, SIGTERM, SIGHUP, SIGQUIT};
 static void on_fatal_signal(int sig)
 {
     const int kept = errno; /* the interrupted code may be about to read it */
+    const struct temp *const t = temps;
     for (int i = 0; i < temps_made && i < TEMP_MAX; i++)
-        unlinkat(temps[i].dir_fd, temps[i].name, 0); /* unlinkat, signal, raise and _exit are async-signal-safe (POSIX.1-2008) */
+        unlinkat(t[i].dir_fd, t[i].name, 0); /* unlinkat, signal, raise and _exit are async-signal-safe (POSIX.1-2008) */
     if (getpid() == 1)
         _exit(128 + sig);       /* Linux PID 1 ignores SIG_DFL; terminate cleanly on container stop */
     signal(sig, SIG_DFL);
@@ -70,6 +74,9 @@ int temp_create(int dir_fd, const char *name, char *random)
     clock_gettime(CLOCK_MONOTONIC, &since_boot);
     uint64_t rng = (uint64_t)now.tv_sec ^ ((uint64_t)now.tv_nsec << 17) ^ ((uint64_t)since_boot.tv_nsec << 31) ^
                    ((uint64_t)getpid() * UINT64_C(0x9E3779B97F4A7C15)) ^ (++counter * UINT64_C(0xBF58476D1CE4E5B9));
+    if (temps == NULL && (temps = sys_calloc(TEMP_MAX, sizeof *temps)) == NULL)
+        return -1;
+    struct temp *const t = temps;
     const int slot = temps_made;
     const size_t length = strlen(name);
     int fd = -1;
@@ -84,9 +91,9 @@ int temp_create(int dir_fd, const char *name, char *random)
         }
         /* In the list before it exists, so that no signal can come in between. A longer name is a path from --tmp, whose
          * file loses its name at once. */
-        if (length < sizeof temps[0].name) {
-            temps[slot % TEMP_MAX].dir_fd = dir_fd;
-            memcpy(temps[slot % TEMP_MAX].name, name, length + 1u);
+        if (length < sizeof t->name) {
+            t[slot % TEMP_MAX].dir_fd = dir_fd;
+            memcpy(t[slot % TEMP_MAX].name, name, length + 1u);
             temps_made = slot + 1;
         }
         fd = openat(dir_fd, name, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);

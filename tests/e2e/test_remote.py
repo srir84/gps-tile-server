@@ -72,7 +72,7 @@ def make_data(folder):
                           rng.randrange(-300, 40) if place else 0, f"berth {place}-{more.randrange(60):02}", sep=",", file=out)
             run(BIN, "import", "--lon-col", "lon", "--lat-col", "lat", "--time-col", "time", "--value", "speed=speed:1:0..40", "--category", "kind=kind",
                 "--value", "depth=depth", "--category", "berth=berth:1000", "-o", folder / "day.pts", folder / "day.csv")
-            run(BIN, "build", "--grid", f"{T0}:60", *(["--by-time"] if day % 2 else []), "-o", folder / f"cargo{day}.gpt2", folder / "day.pts")
+            run(BIN, "build", "--grid", f"{T0}:60", "--tracks", "kind", *(["--by-time"] if day % 2 else []), "-o", folder / f"cargo{day}.gpt2", folder / "day.pts")
     run(BIN, "manifest", "add", folder / "days.gpsm", *(folder / f"day{day}.gpt2" for day in range(4)))
     run(BIN, "manifest", "add", folder / "exact.gpsm", *(folder / f"exact{day}.gpt2" for day in range(2)))
     run(BIN, "manifest", "add", folder / "cargo.gpsm", *(folder / f"cargo{day}.gpt2" for day in range(2)))

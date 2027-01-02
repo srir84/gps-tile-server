@@ -168,7 +168,8 @@ static int query_value(const char *query, const char *name, char *out, size_t si
     return query_text(query, name, '+', out, size);
 }
 
-static int known_parameters(const char *query, const char *const *allowed)
+/* `allowed`: names, one after the other. Each ends with a \0, and the last one with two. (A list of pointers would need 32 bytes for each in the program.) */
+static int known_parameters(const char *query, const char *allowed)
 {
     if (query == NULL || *query == '\0')
         return 1;
@@ -179,8 +180,8 @@ static int known_parameters(const char *query, const char *const *allowed)
         if (seg_len == 0 || length == 0 || length >= seg_len || p[length] != '=')
             return 0;
         int known = 0;
-        for (const char *const *a = allowed; *a != NULL; a++)
-            known |= strlen(*a) == length && memcmp(*a, p, length) == 0;
+        for (const char *a = allowed; *a != '\0'; a += strlen(a) + 1u)
+            known |= strlen(a) == length && memcmp(a, p, length) == 0;
         if (!known)
             return 0;
         if (p[seg_len] == '\0')
@@ -388,8 +389,7 @@ static int parse_shape_param(const char *query, struct route *r, char *poly_text
 
 static struct route histogram_route(const struct dataset *d, const char *query, char *poly_text)
 {
-    static const char *const hist_names[] = {"bbox", "poly", "bins", "snapshot", NULL};
-    if (!known_parameters(query, hist_names))
+    if (!known_parameters(query, "bbox\0poly\0bins\0snapshot\0"))
         return error_route(ROUTE_BAD_REQUEST,
                            "unknown parameter: histogram takes bbox or poly, bins and optional snapshot");
     struct route r = {.kind = ROUTE_HISTOGRAM, .dataset = d};
@@ -421,8 +421,7 @@ static struct route histogram_route(const struct dataset *d, const char *query, 
 
 static struct route hotspots_route(const struct dataset *d, const char *query)
 {
-    static const char *const hs_names[] = {"bbox", "t0", "t1", "t0b", "t1b", "k", "v", NULL};
-    if (!known_parameters(query, hs_names))
+    if (!known_parameters(query, "bbox\0t0\0t1\0t0b\0t1b\0k\0v\0"))
         return error_route(ROUTE_BAD_REQUEST,
                            "unknown parameter: hotspots takes optional bbox, t0, t1, t0b, t1b, k, v");
     struct route r = {
@@ -475,14 +474,29 @@ static struct route hotspots_route(const struct dataset *d, const char *query)
     return r;
 }
 
+/* Returns 0 with r->every, or -1 with the reason. */
+static int parse_every(const char *query, struct route *r, const char **why)
+{
+    char text[24];
+    const int found = query_value(query, "every", text, sizeof text);
+    *why = "every must be a whole number of seconds";
+    return found < 0 || (found > 0 && parse_u64_pos(text, &r->every) != 0) ? -1 : 0;
+}
+
+/* 1 if the question names a box or a polygon. */
+static int has_shape(const char *query)
+{
+    int bare = 0;
+    return query_mentions_name(query, "bbox", &bare) + query_mentions_name(query, "poly", &bare) != 0;
+}
+
 static struct route zonal_route(const struct dataset *d, const char *query)
 {
-    static const char *const names[] = {"zones", "t0", "t1", "every", "zone", "format", "snapshot", "zv", NULL};
-    static const char *const formats[] = {[ZONAL_JSON] = "json", [ZONAL_CSV] = "csv", [ZONAL_SHAPES] = "gpzone"};
+    static const char formats[][7] = {[ZONAL_JSON] = "json", [ZONAL_CSV] = "csv", [ZONAL_SHAPES] = "gpzone"};
     struct route r = {.kind = ROUTE_ZONAL, .dataset = d};
     char text[24] = "json";
     const char *why = NULL;
-    if (!known_parameters(query, names))
+    if (!known_parameters(query, "zones\0t0\0t1\0every\0zone\0format\0snapshot\0zv\0"))
         return error_route(ROUTE_BAD_REQUEST, "unknown parameter: zonal takes zones, t0, t1, every, zone, format, snapshot, zv");
     const int found = query_value(query, "zones", r.zones, sizeof r.zones);
     if (found < 0 || (found == 0 ? *query != '\0' : !server_valid_id(r.zones)))
@@ -498,45 +512,43 @@ static struct route zonal_route(const struct dataset *d, const char *query)
             return error_route(ROUTE_BAD_REQUEST, "format must be json, csv or gpzone");
         r.format++;
     }
-    const int every = query_value(query, "every", text, sizeof text);
-    if (every < 0 || (every > 0 && parse_u64_pos(text, &r.every) != 0))
-        return error_route(ROUTE_BAD_REQUEST, "every must be a whole number of seconds");
-    if (parse_time_query(query, d, &r.has_time, &r.t0, &r.t1, &why) != 0 || parse_snapshot(query, &r, &why) != 0)
+    if (parse_every(query, &r, &why) != 0 || parse_time_query(query, d, &r.has_time, &r.t0, &r.t1, &why) != 0 || parse_snapshot(query, &r, &why) != 0)
         return error_route(ROUTE_BAD_REQUEST, why);
     return r;
 }
 
 static struct route values_route(const struct dataset *d, const char *query, char *texts)
 {
-    static const char *const names[] = {"bbox", "poly", "of", "by", "every", "where", "t0", "t1", "format", "snapshot", NULL};
     struct route r = {.kind = ROUTE_VALUES, .dataset = d, .box = route_world};
     char text[24] = "json";
     const char *why = NULL;
-    int bare = 0;
-    if (!known_parameters(query, names))
-        return error_route(ROUTE_BAD_REQUEST, "unknown parameter: values takes bbox or poly, of, by or every, where, t0, t1, format, snapshot");
+    uint32_t limit = 0u;
+    if (!known_parameters(query, "bbox\0poly\0of\0by\0limit\0every\0where\0t0\0t1\0format\0snapshot\0"))
+        return error_route(ROUTE_BAD_REQUEST, "unknown parameter: values takes bbox or poly, of, by, limit or every, where, t0, t1, format, snapshot");
     if (parse_values(query, &r, texts, &why) != 0)
         return error_route(ROUTE_BAD_REQUEST, why);
     if (query_value(query, "format", text, sizeof text) < 0 || (strcmp(text, "json") != 0 && strcmp(text, "csv") != 0))
         return error_route(ROUTE_BAD_REQUEST, "format must be json or csv");
     r.format = text[0] == 'c' ? ZONAL_CSV : ZONAL_JSON;
-    const int every = query_value(query, "every", text, sizeof text);
-    if (every < 0 || (every > 0 && parse_u64_pos(text, &r.every) != 0))
-        return error_route(ROUTE_BAD_REQUEST, "every must be a whole number of seconds");
-    if (every > 0 && !dataset_has_time(d))
+    if (parse_every(query, &r, &why) != 0)
+        return error_route(ROUTE_BAD_REQUEST, why);
+    if (r.every != 0u && !dataset_has_time(d))
         return error_route(ROUTE_BAD_REQUEST, "dataset has no time index");
-    if (every > 0 && r.by[0] != '\0')
+    if (r.every != 0u && r.by[0] != '\0')
         return error_route(ROUTE_BAD_REQUEST, MEASURE_ONE_KIND);
+    const int found = query_value(query, "limit", text, sizeof text);
+    if (found != 0 && (found < 0 || parse_number(text, text + strlen(text), &limit) != 0 || limit == 0u || limit > MEASURE_GROUPS || r.by[0] == '\0'))
+        return error_route(ROUTE_BAD_REQUEST, "limit must be a whole number from 1 to 65536: so many of the names of by=");
+    r.limit = limit;
     if (parse_time_query(query, d, &r.has_time, &r.t0, &r.t1, &why) != 0)
         return error_route(ROUTE_BAD_REQUEST, why);
-    const int everywhere = query_mentions_name(query, "bbox", &bare) + query_mentions_name(query, "poly", &bare) == 0;
-    if ((everywhere ? parse_snapshot(query, &r, &why) : parse_shape_param(query, &r, texts, &why)) != 0)
+    if ((!has_shape(query) ? parse_snapshot(query, &r, &why) : parse_shape_param(query, &r, texts, &why)) != 0)
         return (struct route){.kind = ROUTE_BAD_REQUEST, .dataset = d, .message = why};
     return r;
 }
 
 /* ?NAME=0 or 1. Returns 0 with the answer (or 0 if it isn't there), or -1 with the reason. */
-static int parse_flag(const char *query, const char *name, int *out, const char *const why[3], const char **why_out)
+static int parse_flag(const char *query, const char *name, int *out, const char why[3][40], const char **why_out)
 {
     char text[8];
     const int found = query_value(query, name, text, sizeof text);
@@ -549,13 +561,12 @@ static int parse_flag(const char *query, const char *name, int *out, const char 
 
 static struct route box_route(enum route_kind kind, const struct dataset *d, const char *query, char *poly_text)
 {
-    static const char *const count_names[] = {"bbox", "poly", "t0", "t1", "where", "snapshot", NULL};
-    static const char *const export_names[] = {"bbox", "poly", "limit", "t0", "t1", "where", "include_time", "include_values", "snapshot", NULL};
-    if (!known_parameters(query, kind == ROUTE_COUNT ? count_names : export_names))
+    if (!known_parameters(query, kind == ROUTE_COUNT ? "bbox\0poly\0t0\0t1\0where\0snapshot\0"
+                                                     : "bbox\0poly\0limit\0order\0every\0t0\0t1\0where\0include_time\0include_values\0snapshot\0"))
         return error_route(ROUTE_BAD_REQUEST,
                            kind == ROUTE_COUNT
                                ? "unknown parameter: count takes bbox or poly and optional t0, t1, where, snapshot"
-                               : "unknown parameter: export takes bbox or poly, optional limit, t0, t1, where, include_time, "
+                               : "unknown parameter: export takes bbox or poly, optional limit, order, every, t0, t1, where, include_time, "
                                  "include_values, snapshot");
     char text[128];
     const char *why = "bbox=west,south,east,north is required";
@@ -572,16 +583,24 @@ static struct route box_route(enum route_kind kind, const struct dataset *d, con
     if (parse_time_query(query, d, &r.has_time, &r.t0, &r.t1, &why) != 0)
         return error_route(ROUTE_BAD_REQUEST, why);
     if (kind == ROUTE_EXPORT) {
-        static const char *const times[] = {"include_time is given more than once", "include_time has a bad %-escape", "include_time must be 0 or 1"};
-        static const char *const values[] = {"include_values is given more than once", "include_values has a bad %-escape", "include_values must be 0 or 1"};
+        static const char times[][40] = {"include_time is given more than once", "include_time has a bad %-escape", "include_time must be 0 or 1"};
+        static const char values[][40] = {"include_values is given more than once", "include_values has a bad %-escape", "include_values must be 0 or 1"};
         if (parse_flag(query, "include_time", &r.include_time, times, &why) != 0 || parse_flag(query, "include_values", &r.include_values, values, &why) != 0)
             return error_route(ROUTE_BAD_REQUEST, why);
         if (r.include_time && !dataset_has_time(d))
             return error_route(ROUTE_BAD_REQUEST, "dataset has no time index");
+        const int order = query_value(query, "order", text, sizeof text);
+        r.tracks = order > 0 && strcmp(text, "track") == 0;
+        if (order != 0 && !r.tracks)
+            return error_route(ROUTE_BAD_REQUEST, "order must be track");
+        if (parse_every(query, &r, &why) != 0 || (r.every != 0u && !r.tracks))
+            return error_route(ROUTE_BAD_REQUEST, r.every != 0u ? "every needs order=track" : why);
     }
     if (parse_values(query, &r, poly_text, &why) != 0)
         return error_route(ROUTE_BAD_REQUEST, why);
-    if (parse_shape_param(query, &r, poly_text, &why) != 0)
+    if (r.tracks && !has_shape(query))
+        r.box = route_world;
+    if ((r.tracks && !has_shape(query) ? parse_snapshot(query, &r, &why) : parse_shape_param(query, &r, poly_text, &why)) != 0)
         return (struct route){.kind = ROUTE_BAD_REQUEST, .dataset = d, .message = why};
     return r;
 }
@@ -673,12 +692,10 @@ struct route server_route(const char *method, const char *target, const struct d
         if (zoom > GEO_MAX_ZOOM || x >> zoom != 0 || y >> zoom != 0)
             return error_route(ROUTE_NOT_FOUND, "no such tile");
         if (tile_fmt == 1u) {
-            static const char *const counts_names[] = {"t0", "t1", "where", "of", "v", NULL};
-            if (!known_parameters(query, counts_names))
+            if (!known_parameters(query, "t0\0t1\0where\0of\0v\0"))
                 return error_route(ROUTE_BAD_REQUEST, "counts tiles take optional t0, t1, where, of, v");
         } else {
-            static const char *const tile_names[] = {"t0", "t1", "t0b", "t1b", "max", "where", "v", NULL};
-            if (!known_parameters(query, tile_names))
+            if (!known_parameters(query, "t0\0t1\0t0b\0t1b\0max\0where\0v\0"))
                 return error_route(ROUTE_BAD_REQUEST, "unknown parameter: tile takes optional t0, t1, t0b, t1b, max, where, v");
         }
         struct route r = {.kind = ROUTE_TILE, .dataset = d, .zoom = zoom, .tile_fmt = tile_fmt, .x = x, .y = y};

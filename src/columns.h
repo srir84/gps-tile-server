@@ -8,8 +8,9 @@
 #include <stdint.h>
 
 #define COLUMNS_MOST 8u         /* columns of a file */
+#define COLUMNS_ROOM 11u        /* and with those that only its tracks have (tracks.h) */
 #define COLUMN_NAME 32u         /* bytes of a column's name */
-#define COLUMN_NAMES 65535u     /* names of a category, */
+#define COLUMN_NAMES 1048575u   /* names of a category, */
 #define COLUMN_NAMES_USUAL 255u /* if nobody says that there are more, */
 #define COLUMN_TEXT 200u        /* and the bytes of one */
 #define COLUMN_DECIMALS 9u
@@ -25,13 +26,14 @@ struct column {
     uint32_t most;     /* no number is larger */
     uint32_t bits;     /* that `most` takes */
     uint32_t shift;    /* where a point's number stands in the 64 bits of all its columns: the first column's in the highest that are used */
+    uint32_t word;     /* and in which 64 bits, for a record that has more of them */
     uint32_t names;
     const unsigned char **name_at; /* [names]: a LEB128 and the text */
 };
 
 struct columns {
     uint32_t n; /* 0: the points have no values */
-    struct column c[COLUMNS_MOST];
+    struct column c[COLUMNS_ROOM];
     unsigned char *bytes; /* what name_at points into, or NULL: it is somebody else's */
 };
 
@@ -92,7 +94,7 @@ int columns_alike(const struct columns *a, const struct columns *b);
 
 /* The numbers that a file's names have in the columns of several files together. */
 struct columns_map {
-    uint16_t *to[COLUMNS_MOST]; /* [names + 1] for a category, else NULL */
+    uint32_t *to[COLUMNS_MOST]; /* [names + 1] for a category, else NULL */
 };
 /* Joins the columns of n files, which must stay: the names point into them. `all` gets every name once, in the order of their bytes; map[i] is for each[i] and to
  * be freed with columns_map_free(). Returns 0; -1: each[*wrong] isn't like the first one; -2: no memory; -3: column *wrong has more names than it may have. */
@@ -122,7 +124,7 @@ struct conditions {
     struct {
         const struct column *column;
         uint32_t ranges, first; /* range[first..first + ranges): in order, and with a gap between two */
-    } at[COLUMNS_MOST];
+    } at[COLUMNS_ROOM];
     struct number_range *range; /* conditions_free() */
 };
 

@@ -350,3 +350,111 @@ gbif_gpt() {
     GBIF_COUNTS=$(sed -n 1p "$counts")
     GBIF_BUILD=$(sed -n 2p "$counts")
 }
+
+# ---- For steps 50 and 51, which compare points that have values with DuckDB. Their folder is $work ----
+# VALIDATE_JOBS=6 is for a machine on which somebody works: the imports, DuckDB and the questions then have about so many processors, and DuckDB 3 GB of memory for each. `gpstiles build`
+# doesn't go by it: it sorts with up to 8 threads and takes up to 8 GB. A whole number from 1 on. Without it all take what there is.
+
+# Builds the program, the library and the extension, and says where they are. Sets gps, and python: "" without DuckDB, NumPy and PyArrow in data/tools/venv.
+values_tools() {
+    case ${VALIDATE_JOBS:-1} in 0* | *[!0-9]*) fail "VALIDATE_JOBS is a whole number from 1 on" ;; esac
+    gps=$ROOT/build/gpstiles
+    python=$ROOT/data/tools/venv/bin/python
+    "$python" -I -c 'import duckdb, numpy, pyarrow' 2> /dev/null || python=
+    make --no-print-directory -s build/gpstiles lib duckdb PYTHON="${python:-none}" > "$work/log" 2>&1 || make --no-print-directory -s build/gpstiles lib || fail "make failed: $(tail -3 "$work/log")"
+    export GPSTILES_BIN=$gps GPSTILES_EXTENSION=$ROOT/build/duckdb/gpstiles.duckdb_extension GPSTILES_LIB
+    GPSTILES_LIB=$(ls "$ROOT"/build/lib/libgpstiles.1.dylib "$ROOT"/build/lib/libgpstiles.so.1 2> /dev/null)
+}
+
+# plain_files "WITHOUT WHAT": T-Drive's four files have to be the ones that step 49's program wrote.
+plain_files() {
+    local without=$1 kind want
+    if [ ! -f data/build/tdrive-timed.pts ]; then
+        echo "  SKIPPED (no data/build/tdrive-timed.pts): files $without are as before"
+        return
+    fi
+    for kind in "58a09fd20516154757a8ef0053ea9510a4e03a56d68cbf3590e8c803b8fc3f54" "77cdd32126048b08a482593f4e613ff59a8af0587ee6a1f6b49590718bf87932 --by-time" \
+        "6325f324214b284652b07fb7f91cd68ca335990ffc1abab8fb493f093bb49491 --seconds" "40ce039dda7a3bb32d8df890c3093a41cc5b9a391a73f88b75cf858ad3914421 --seconds --by-time"; do
+        # shellcheck disable=SC2086 # several words
+        set -- $kind
+        want=$1
+        shift
+        "$gps" build "$@" -o "$work/plain.gpt2" data/build/tdrive-timed.pts > /dev/null || fail "build $* failed"
+        [ "$(shasum -a 256 "$work/plain.gpt2" | cut -d' ' -f1)" = "$want" ] || fail "a file $without isn't the one from before ($*)"
+    done
+    rm -f "$work/plain.gpt2"
+    ok "10,064,891 points: the four files $without that can be made of them are byte for byte those of step 49"
+}
+
+# compare KIND QUESTIONS FILE...: what values_duckdb.py finds, one process for each file. The first call has DuckDB read the raw files ($raw).
+compare() {
+    local kind=$1 questions=$2 file pids=() bad=0
+    shift 2
+    if [ ! -f "$work/$kind.duckdb" ]; then
+        # shellcheck disable=SC2086 # the names have no spaces
+        "$python" -B tests/validate/values_duckdb.py "$gps" "$work" "$kind" "$1" 0 $raw || fail "DuckDB and the raw files of $kind"
+    fi
+    for file in "$@"; do
+        "$python" -B tests/validate/values_duckdb.py "$gps" "$work" "$kind" "$file" "$questions" > "$work/said.$(basename "$file")" 2>&1 &
+        pids+=($!)
+        [ -z "${VALIDATE_JOBS:-}" ] || wait $! || bad=1
+    done
+    for file in "${pids[@]}"; do wait "$file" || bad=1; done
+    for file in "$@"; do sed 's/^ */  ok  /' "$work/said.$(basename "$file")"; done
+    [ $bad = 0 ] || fail "gpstiles and DuckDB differ about $kind"
+}
+
+# planned FILE...: the questions about a fleet that the plan for step 51 set itself, for one file after the other, and with nothing beside them that takes time
+planned() {
+    local file
+    for file in "$@"; do
+        "$python" -B tests/validate/values_duckdb.py "$gps" "$work" fleet "$file" plan > "$work/said.plan" 2>&1 || fail "$(tail -1 "$work/said.plan")"
+        sed 's/^ */  ok  /' "$work/said.plan"
+    done
+}
+
+# five_months KIND QUESTIONS "BUILD'S OPTIONS" "THOSE FOR A WEEK" IMPORT'S OPTIONS...: all 151 days of ships as one file, $work/KIND.gpt2, and as 22 weeks in a manifest,
+# $work/weeks/weeks.gpsm; both verified, and compared with DuckDB.
+five_months() {
+    local kind=$1 questions=$2 all=$3 weekly=$4 began=$SECONDS imported built week days one other raw # the script's own $raw stays as it is
+    shift 4
+    mkdir "$work/all" "$work/weeks" || exit 1
+    raw=$(ls data/raw/ais/AIS_2023_*.zip)
+    # shellcheck disable=SC2016 # for the shells that xargs starts
+    for days in $raw; do printf '%s\0' "$days"; done | xargs -0 -n 1 -P "$(((${VALIDATE_JOBS:-16} + 1) / 2))" bash -c 'set -o pipefail; day=${*: -1}; out=$1/$(basename "$day" .zip)
+        unzip -p "$day" | "$0" import "${@:2:$#-2}" -o "$out.pts" /dev/stdin > "$out.txt"' "$gps" "$work/all" "$@" || fail "importing the ships"
+    imported=$((SECONDS - began))
+    # What import said about the days, added up as if it had read them all at once (but for the numbers of names)
+    awk 'BEGIN { print "files=151" }
+         { row = $1 ~ /^column=/ ? $1 " " : ""; if (!(row in what)) rows[++n] = row
+           for (i = row == "" ? 1 : 2; i <= NF; i++) { split($i, kv, "="); if (kv[1] == "names") continue
+               if (!((row, kv[1]) in sum)) what[row] = what[row] kv[1] " "
+               sum[row, kv[1]] += kv[2] } }
+         END { for (j = 1; j <= n; j++) { m = split(what[rows[j]], key, " "); line = rows[j]
+               for (i = 1; i <= m; i++) line = line key[i] "=" sprintf("%.0f", sum[rows[j], key[i]]) (i < m ? " " : ""); print line } }' "$work"/all/*.txt > "$work/$kind.txt"
+    began=$SECONDS
+    # shellcheck disable=SC2086 # several options
+    "$gps" build --mem 8G --time-step 300 $all -o "$work/$kind.gpt2" "$work"/all/*.pts > /dev/null || fail "building the ships"
+    built=$((SECONDS - began))
+    for week in $(seq 0 21); do # from 2023-01-01 on
+        days=$(python3 -c 'import datetime, sys; print(*((datetime.date(2023, 1, 1) + datetime.timedelta(7 * int(sys.argv[2]) + d)).strftime(sys.argv[1] + "/AIS_%Y_%m_%d.pts") for d in range(7) if 7 * int(sys.argv[2]) + d < 151))' "$work/all" "$week")
+        # shellcheck disable=SC2086
+        "$gps" build --mem 4G --grid 1672531200:300 $weekly -o "$work/weeks/week$week.gpt2" $days > /dev/null || fail "building week $week"
+    done
+    "$gps" manifest add "$work/weeks/weeks.gpsm" "$work"/weeks/week*.gpt2 > /dev/null && "$gps" merge --rollup "$work/weeks/weeks.gpsm" > /dev/null || fail "putting the weeks together"
+    rm -rf "$work/all" "$work"/weeks/week[0-9]*.gpt2 # the manifest has its own copies
+    ok "$(sed -n 's/^.*imported=\([0-9]*\).*/\1/p' "$work/$kind.txt") ship positions: imported in $imported s, built in $built s (${all:-by place}), $(wc -c < "$work/$kind.gpt2" | tr -d ' ') bytes:" \
+        "$("$gps" info "$work/$kind.gpt2" | sed -nE 's/^(values|tracks)_bytes=/\1 /p' | paste -sd, -)"
+    began=$SECONDS
+    "$gps" verify "$work/$kind.gpt2" > "$work/verify.one" 2>&1 &
+    one=$!
+    [ -z "${VALIDATE_JOBS:-}" ] || wait $one || fail "verify: $(tail -1 "$work/verify.one")"
+    "$gps" verify "$work/weeks/weeks.gpsm" > "$work/verify.weeks" 2>&1 &
+    other=$!
+    [ -z "${VALIDATE_JOBS:-}" ] || wait $other || fail "verify: $(tail -1 "$work/verify.weeks")"
+    compare "$kind" "$questions" "$work/$kind.gpt2" "$work/weeks/weeks.gpsm"
+    wait $one || fail "verify: $(tail -1 "$work/verify.one")"
+    wait $other || fail "verify: $(tail -1 "$work/verify.weeks")"
+    ok "gpstiles verify finds each block of both as it should be, beside these questions ($((SECONDS - began)) s for all)"
+    [ "$kind" != fleet ] || GPSTILES_TIMES=0 planned "$work/$kind.gpt2" "$work/weeks/weeks.gpsm" # so many points can take longer than those of a day: that is only told
+}

@@ -39,6 +39,7 @@
 #include "rows_in_box.h"
 #include "sweeps.h"
 #include "sys.h"
+#include "tempfile.h"
 #include "threadctx.h"
 #include "tilefile.h"
 #include "unpack.h"
@@ -3721,6 +3722,25 @@ static void sweep_page(void)
     free(whole);
 }
 
+/* The list of temporary files is made together with the first one, and stays. Without memory for it there is no file, and the next one is made as if nothing had happened. */
+static void test_first_temporary_file(void)
+{
+    char dir[] = "/tmp/gpstiles_fi_temp_XXXXXX", name[] = "one.tmp-XXXXXX";
+    const int at = mkdtemp(dir) != NULL ? open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;
+    fi_reset_all();
+    fi_arm(FI_ALLOC, 1u, 0, FI_ACT_ENOMEM);
+    errno = 0;
+    const int none = temp_create(at, name, name + 8), why = errno;
+    const uint64_t failed = fi_injected(FI_ALLOC);
+    fi_disarm();
+    fi_assert_no_tmp(dir, "first temporary file", 1u);
+    if (at < 0 || none != -1 || why != ENOMEM || failed != 1u)
+        failf("first temporary file", 1u, 0, "made without memory for the list of them");
+    const int fd = temp_create(at, name, name + 8);
+    if (fd < 0 || close(fd) != 0 || unlinkat(at, name, 0) != 0 || close(at) != 0 || rmdir(dir) != 0)
+        failf("first temporary file", 0u, 0, "not made once there is memory");
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--leak-canary") == 0) {
@@ -3731,6 +3751,7 @@ int main(int argc, char **argv)
         }
         return 0; /* LSan detect_leaks=1 MUST fail this canary! */
     }
+    test_first_temporary_file(); /* before anything else makes one */
 
     size_t v2_len = 0u, v1_len = 0u, pts_t_len = 0u, pts_u_len = 0u;
     unsigned char *pts_timed = NULL, *pts_untimed = NULL;

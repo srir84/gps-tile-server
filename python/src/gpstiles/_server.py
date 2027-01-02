@@ -10,6 +10,7 @@ import html
 import http.client
 import json
 import math
+import operator
 import os
 import pathlib
 import select
@@ -407,6 +408,7 @@ class Server:
         poly: _Polygon | None = None,
         of: str | None = None,
         by: str | None = None,
+        limit: int | None = None,
         every: int | datetime.timedelta | None = None,
         where: Where | None = None,
         t0: int | None = None,
@@ -415,7 +417,9 @@ class Server:
         dataset_id: str | None = None,
     ) -> dict[str, Any]:
         """What Dataset.measure() tells, as the server's JSON (`/values`): "points", "with_value", "sum", "avg", "least" and "most",
-        or "groups" of them with a "name" or a "start"."""
+        or for a column of names "different"; or "groups" of them with a "name" or a "start". `limit`: with `by`, only so many
+        names, those with the most points first (with `of`, the most that have a value), and last of all the points without a name.
+        "different" then tells how many names there are, and "groups_in_all" counts the points without a name, too, if there are any."""
         params = _more_params(t0, t1, where, of)
         if bbox is not None or poly is not None:
             params |= _area_params(bbox, poly, None)
@@ -423,6 +427,8 @@ class Server:
             params["snapshot"] = snapshot
         if by is not None:
             params["by"] = by
+        if limit is not None:
+            params["limit"] = str(operator.index(limit))
         if every is not None:
             params["every"] = str(_lib.whole_seconds(every))
         ds_id = self._resolve_id(dataset_id)
@@ -441,7 +447,8 @@ class Server:
         v: str | None = None,
         dataset_id: str | None = None,
     ) -> CountsTile:
-        """The points in each of a map tile's cells. With `of`, a column of numbers: those that have one, and what they add up to."""
+        """The points in each of a map tile's cells. With `of`, a column: those that have a value in it, and what these numbers add
+        up to, or how many different names they are."""
         ds_id = self._resolve_id(dataset_id)
         params = _more_params(t0, t1, where, of)
         if v is not None:
@@ -465,14 +472,25 @@ class Server:
         where: Where | None = None,
         include_time: bool = False,
         include_values: bool = False,
+        by_track: bool = False,
+        every: int | datetime.timedelta | None = None,
         dataset_id: str | None = None,
     ) -> str:
         """Export points as CSV in bbox or poly. Supply poly as lon, lat pairs or flat coordinates.
         Pass dataset()["v"] as snapshot to raise SnapshotChanged if the version changes.
+        `by_track`: name by name, as Dataset.tracks() gives them with `every`; then they may also come from everywhere.
         """
-        params = _area_params(bbox, poly, snapshot) | _more_params(t0, t1, where)
+        params = _more_params(t0, t1, where)
+        if bbox is not None or poly is not None or not by_track:
+            params |= _area_params(bbox, poly, None)
+        if snapshot is not None:
+            params["snapshot"] = snapshot
+        if by_track:
+            params["order"] = "track"
+        if every is not None:
+            params["every"] = str(_lib.whole_seconds(every))
         ds_id = self._resolve_id(dataset_id)
-        params["limit"] = str(int(limit))
+        params["limit"] = str(operator.index(limit))
         if include_time:
             params["include_time"] = "1"
         if include_values:
@@ -495,8 +513,8 @@ class Histogram(NamedTuple):
 class Dataset:
     """A `.gpt2` or `.gpsm` file (`.gpt`, version 1: only serve(), show() and verify()).
 
-    count(), measure(), histogram(), quantiles(), tile() and rows() are answered in this process, exactly, by any number of
-    threads at once. They see the file as it was at the first question; after a fork(), a child process gets SnapshotChanged if
+    count(), measure(), histogram(), quantiles(), tile(), rows() and tracks() are answered in this process, exactly, by any
+    number of threads at once. They see the file as it was at the first question; after a fork(), a child process gets SnapshotChanged if
     those data aren't there any more. A place is `bbox` (west, south, east, north) or `poly` (3 to 64 corners as lon, lat pairs, closed or
     not), and without one it is everywhere. `t0` and `t1`, both included, are Unix seconds, datetime or datetime64 objects;
     without a zone they are in UTC, and a datetime64 that is only a day is that day's first second, also as `t1`.
@@ -505,8 +523,8 @@ class Dataset:
     each of these columns that is a name, a number, a range (low, high) in which None is an open end, None for the points that have no
     value, or a list of these. Or a text, as on the command line and in a map's address: "type:Tanker,Cargo;speed:0.5..".
 
-    A polygon or a question about values that needs too much work raises LimitError: `effort`, up to 1000, allows so many times
-    more.
+    A polygon, a question about values, or tracks that need too much work raise LimitError: `effort`, up to 1000, allows so many
+    times more.
     """
 
     def __init__(
@@ -565,9 +583,10 @@ class Dataset:
         where: Where | None = None,
         effort: int = 1,
     ) -> _lib.Measure:
-        """The number of points, and the sum, average, least and most of the column of numbers `of`: over all points of the
-        question, or in groups. `by`: a column of names, for each name that some of these points have. `every`: so many seconds or a
-        timedelta; the first group begins at `t0`, or without it at a multiple of `every` since 1970, so that days begin at midnight in UTC."""
+        """The number of points, and the sum, average, least and most of the column of numbers `of`, or exactly how many `different`
+        names they have in the category `of`: over all points of the question, or in groups. `by`: a column of names, for each name that
+        some of these points have. `every`: so many seconds or a timedelta; the first group begins at `t0`, or without it at a multiple
+        of `every` since 1970, so that days begin at midnight in UTC."""
         return _lib.measure(self._reader, _lib.make_where(bbox, poly, t0, t1, effort, where), of, by, every)
 
     def histogram(
@@ -618,8 +637,8 @@ class Dataset:
         of: str | None = None,
         effort: int = 1,
     ) -> Any:
-        """The points in each of the 256 x 256 cells of a map tile: a uint64 array [row from the north, column]. With `of`, a column
-        of numbers: a gpstiles.Cells, whose `avg` is what the numbers in each cell are on average."""
+        """The points in each of the 256 x 256 cells of a map tile: a uint64 array [row from the north, column]. With `of`, a column:
+        a gpstiles.Cells, whose `avg` is what the numbers in each cell are on average, and `different` how many names they are."""
         w = _lib.make_where(None, None, t0, t1, effort, where)
         return _lib.tile(self._reader, w, z, x, y)[0] if of is None else _lib.tile_sums(self._reader, w, z, x, y, of)
 
@@ -638,6 +657,24 @@ class Dataset:
         "x", "y" (32-bit positions on the map), "row" (the point's number), "geometry" (GeoArrow points) and those of the points'
         values; by default lon, lat and time."""
         return _lib.Rows(self._reader, _lib.make_where(bbox, poly, t0, t1, effort, where), columns)
+
+    def tracks(
+        self,
+        bbox: Sequence[float] | None = None,
+        *,
+        poly: _Polygon | None = None,
+        t0: _lib.Time | None = None,
+        t1: _lib.Time | None = None,
+        every: int | datetime.timedelta | None = None,
+        columns: Sequence[str] | None = None,
+        where: Where | None = None,
+        effort: int = 1,
+    ) -> _lib.Rows:
+        """The same points, name by name of the category that `info().tracks` names, and each one's in the order of time: where a ship
+        was, then the next one. `every`: only the first point of each in so many seconds or a timedelta. `columns` as for rows(); by
+        default lon, lat, time and that category; "row" is a point's number in this order. The file must have been made with
+        `tracks=`. Quick for a few names, `where={"ship": "367488370"}`, however many points there are."""
+        return _lib.Rows(self._reader, _lib.make_where(bbox, poly, t0, t1, effort, where), columns, _lib.whole_seconds(every) if every is not None else 0)
 
     def verify(self) -> str:
         """Run `gpstiles verify` on the file and return its summary line, or raise GpstilesError. If other data have taken its

@@ -29,6 +29,7 @@
 #include "import.h"
 #include "sys.h"
 #include "tilefile.h"
+#include "tracks.h"
 #include "values.h"
 #include "wm.h"
 
@@ -548,7 +549,8 @@ struct vr_v2_meta {
     uint64_t order_off, order_size;    /* the points in the order of their times; size 0: there are none */
     uint64_t seconds_off, seconds_size; /* their seconds; size 0: none, or all are 0 */
     uint64_t values_off, values_size; /* and their values */
-    uint32_t order_crc32, seconds_crc32, values_crc32;
+    uint64_t tracks_off, tracks_size; /* and all of that name by name of a category */
+    uint32_t order_crc32, seconds_crc32, values_crc32, tracks_crc32;
 };
 
 static int vr_is_v2_placeholder(const unsigned char h[GPT2_HEADER_SIZE])
@@ -766,6 +768,11 @@ static int vr_parse_v2_header(const unsigned char in[GPT2_HEADER_SIZE], uint64_t
             m->values_off = off;
             m->values_size = size;
         }
+        if (memcmp(rec, GPT2_TRACKS, 4u) == 0) {
+            m->tracks_crc32 = load_le32(rec + 4);
+            m->tracks_off = off;
+            m->tracks_size = size;
+        }
         at = off + size;
     }
 
@@ -789,6 +796,10 @@ static int vr_parse_v2_header(const unsigned char in[GPT2_HEADER_SIZE], uint64_t
         if ((flags & GPT2_FLAG_SECONDS) == 0u ? m->seconds_size != 0u
                                               : m->t_step > WM_SECONDS_MOST_STEP || m->seconds_size != wm_seconds_bytes(h->count, m->t_step)) {
             vr_set_err(r, VERIFY_CORRUPT, "header", 0, "the seconds' flag, the time step and the size of the section SECS don't fit together");
+            return -1;
+        }
+        if (m->tracks_size != 0u && (m->values_size == 0u || (flags & GPT2_FLAG_SECONDS) == 0u)) {
+            vr_set_err(r, VERIFY_CORRUPT, "header", 0, "a section TRAK without the points' values or seconds");
             return -1;
         }
         uint64_t want_wm_off = (at + 63u) & ~UINT64_C(63);
@@ -1432,65 +1443,87 @@ done:
     return rc;
 }
 
-/* ---- The points' values: read once from the first block by place to the last one by time */
+/* ---- The points' values: read once from the first block by place to the last one by time. And the tracks, which are written in the same way */
 
 struct vr_values {
     const struct vr_src *src;
+    const char *what; /* "values" or "tracks" */
     struct columns columns;
+    uint32_t words;           /* of a point: 1, or for tracks TRACK_WORDS */
     uint64_t page;            /* the next page, */
     uint64_t data, end, stop; /* where the first block begins, where the next page's first one must, and the end of the section */
     uint64_t chunks;          /* so far: the list of columns, and pages */
     uint32_t crc32, all;      /* the section's, and that of the chunks' so far */
     uint32_t held;            /* so many blocks of the pages in memory were read */
-    uint64_t at[COLUMNS_MOST]; /* the next one of each column */
+    uint64_t at[COLUMNS_ROOM]; /* the next one of each column */
     uint32_t *v;              /* one allocation: a block's numbers, */
     unsigned char *pages, *bytes, *again; /* a page for each column, a block as it is, and as it must be */
 };
 
 static const char VALUES[] = "values";
 
-static int vr_values_wrong(struct verify_result *r, const char *why)
+static int vr_values_wrong(const struct vr_values *v, struct verify_result *r, const char *why)
 {
-    vr_set_err(r, VERIFY_CORRUPT, VALUES, 0, "%s", why);
+    vr_set_err(r, VERIFY_CORRUPT, v->what, 0, "%s", why);
     return -1;
+}
+
+static int vr_values_memory(struct vr_values *v, struct verify_result *r)
+{
+    v->v = sys_malloc(VALUES_BLOCK * sizeof *v->v + COLUMNS_ROOM * VALUES_PAGE + 2u * (VALUES_BLOCK_BYTES + 8u));
+    if (v->v == NULL) {
+        vr_set_err(r, VERIFY_NO_MEMORY, v->what, ENOMEM, "out of memory");
+        return -1;
+    }
+    v->pages = (unsigned char *)(v->v + VALUES_BLOCK);
+    v->bytes = v->pages + COLUMNS_ROOM * VALUES_PAGE;
+    v->again = v->bytes + VALUES_BLOCK_BYTES + 8u;
+    return 0;
+}
+
+/* v->page is the first page, and it says where the first block begins: at the end there must have been just as many pages. */
+static int vr_values_begin(struct vr_values *v, struct verify_result *r)
+{
+    unsigned char first[8];
+    if (vr_read_exact(v->src, first, sizeof first, v->page, r, v->what) != 0)
+        return -1;
+    v->data = v->end = load_le64(first);
+    return v->data > v->page && v->data <= v->stop && (v->data - v->page) % VALUES_PAGE == 0u ? 0 : vr_values_wrong(v, r, "the first block has a wrong place");
 }
 
 static int vr_values_open(struct vr_values *v, const struct vr_src *src, const struct vr_v2_meta *m, uint64_t n, struct verify_result *r)
 {
     unsigned char head[COLUMNS_HEAD] = {0};
     v->src = src;
+    v->what = VALUES;
+    v->words = 1u;
     v->crc32 = m->values_crc32;
     v->stop = m->values_off + m->values_size;
     if (m->values_size > sizeof head && vr_read_exact(src, head, sizeof head, m->values_off, r, VALUES) != 0)
         return -1;
     const size_t size = columns_size(head);
     if (size == 0u || size >= m->values_size)
-        return vr_values_wrong(r, "that can't be a list of columns");
-    v->v = sys_malloc(VALUES_BLOCK * sizeof *v->v + COLUMNS_MOST * VALUES_PAGE + 2u * (VALUES_BLOCK_BYTES + 8u));
+        return vr_values_wrong(v, r, "that can't be a list of columns");
+    if (vr_values_memory(v, r) != 0)
+        return -1;
     v->columns.bytes = sys_malloc(size);
-    if (v->v == NULL || v->columns.bytes == NULL)
+    if (v->columns.bytes == NULL)
         goto no_memory;
-    v->pages = (unsigned char *)(v->v + VALUES_BLOCK);
-    v->bytes = v->pages + COLUMNS_MOST * VALUES_PAGE;
-    v->again = v->bytes + VALUES_BLOCK_BYTES + 8u;
     unsigned char *const list = v->columns.bytes;
     if (vr_read_exact(src, list, size, m->values_off, r, VALUES) != 0)
         return -1;
     if (!vr_chunk(&v->all, v->crc32, v->chunks++, list + 4, size - 4u, load_le32(list)))
-        return vr_values_wrong(r, "the list of columns: CRC-32 mismatch");
+        return vr_values_wrong(v, r, "the list of columns: CRC-32 mismatch");
     const int rc = columns_decode(list, size, 1, &v->columns);
     v->columns.bytes = list;
     if (rc == -2)
         goto no_memory;
     if (rc != 0 || v->columns.n == 0u)
-        return vr_values_wrong(r, "that isn't a list of columns");
+        return vr_values_wrong(v, r, "that isn't a list of columns");
     if (!columns_sums_fit(&v->columns, n))
-        return vr_values_wrong(r, "a column's values could add up to more than 64 bits hold");
+        return vr_values_wrong(v, r, "a column's values could add up to more than 64 bits hold");
     v->page = m->values_off + size;
-    if (vr_read_exact(src, head, 8u, v->page, r, VALUES) != 0)
-        return -1;
-    v->data = v->end = load_le64(head); /* what the first page says: at the end there must have been just as many */
-    return v->data > v->page && v->data <= v->stop && (v->data - v->page) % VALUES_PAGE == 0u ? 0 : vr_values_wrong(r, "the first block has a wrong place");
+    return vr_values_begin(v, r);
 no_memory:
     vr_set_err(r, VERIFY_NO_MEMORY, VALUES, ENOMEM, "out of memory");
     return -1;
@@ -1507,8 +1540,8 @@ static int vr_values_pages(struct vr_values *v, uint64_t left, struct verify_res
 {
     const size_t size = v->columns.n * (size_t)VALUES_PAGE, used = left < VALUES_PAGE_BLOCKS ? (size_t)left : VALUES_PAGE_BLOCKS;
     if (size > v->data - v->page)
-        return vr_values_wrong(r, "there are fewer pages than the blocks need");
-    if (vr_read_exact(v->src, v->pages, size, v->page, r, VALUES) != 0)
+        return vr_values_wrong(v, r, "there are fewer pages than the blocks need");
+    if (vr_read_exact(v->src, v->pages, size, v->page, r, v->what) != 0)
         return -1;
     v->page += size;
     for (const unsigned char *p = v->pages; p < v->pages + size; p += VALUES_PAGE) {
@@ -1516,7 +1549,7 @@ static int vr_values_pages(struct vr_values *v, uint64_t left, struct verify_res
         for (size_t i = 8u + used * VALUES_ENTRY; i < VALUES_PAGE - 4u; i++)
             rest |= p[i];
         if (!vr_chunk(&v->all, v->crc32, v->chunks, p, VALUES_PAGE - 4u, load_le32(p + VALUES_PAGE - 4)) || load_le64(p) != v->end || rest != 0u) {
-            vr_set_err(r, VERIFY_CORRUPT, VALUES, 0, "page %" PRIu64 ": wrong CRC-32, wrong place of its first block, or more blocks than there are", v->chunks);
+            vr_set_err(r, VERIFY_CORRUPT, v->what, 0, "page %" PRIu64 ": wrong CRC-32, wrong place of its first block, or more blocks than there are", v->chunks);
             return -1;
         }
         v->chunks++;
@@ -1527,12 +1560,12 @@ static int vr_values_pages(struct vr_values *v, uint64_t left, struct verify_res
     return 0;
 }
 
-/* The next block, of n points: every byte must be as values_pack() makes it. out: each point's values in one number. */
+/* The next block, of n points: every byte must be as values_pack() makes it. out: each point's values in v->words numbers. */
 static int vr_values_block(struct vr_values *v, uint64_t left, size_t n, uint64_t *out, struct verify_result *r)
 {
     if (v->held == 0u && vr_values_pages(v, left, r) != 0)
         return -1;
-    memset(out, 0, n * sizeof *out);
+    memset(out, 0, n * v->words * sizeof *out);
     for (uint32_t c = 0u; c < v->columns.n; c++) {
         const struct column *const column = &v->columns.c[c];
         const unsigned char *const rec = v->pages + c * VALUES_PAGE + 8u + v->held * VALUES_ENTRY;
@@ -1541,7 +1574,7 @@ static int vr_values_block(struct vr_values *v, uint64_t left, size_t n, uint64_
         struct values_entry want = {0};
         int good = e.size <= VALUES_BLOCK_BYTES && e.least <= e.most;
         if (good && e.size != 0u) {
-            if (vr_read_exact(v->src, v->bytes, e.size, v->at[c], r, VALUES) != 0)
+            if (vr_read_exact(v->src, v->bytes, e.size, v->at[c], r, v->what) != 0)
                 return -1;
             memset(v->bytes + e.size, 0, 8u);
             good = vr_crc32(0u, v->bytes, e.size) == e.crc && values_block_ok(v->bytes, &e, n);
@@ -1550,14 +1583,14 @@ static int vr_values_block(struct vr_values *v, uint64_t left, size_t n, uint64_
             values_unpack(v->bytes, &e, n, v->v);
             for (size_t i = 0u; i < n; i++) {
                 good &= v->v[i] <= most;
-                out[i] |= (uint64_t)v->v[i] << column->shift;
+                out[i * v->words + column->word] |= (uint64_t)v->v[i] << column->shift;
             }
             values_pack(v->v, n, column->category, v->again, &want);
             good = good && want.size == e.size && want.none == e.none && want.crc == e.crc && want.least == e.least && want.most == e.most &&
                    want.sum == e.sum && memcmp(v->bytes, v->again, e.size) == 0;
         }
         if (!good) {
-            vr_set_err(r, VERIFY_CORRUPT, VALUES, 0, "column %s, block at offset %" PRIu64 ": wrong CRC-32, encoding, number, or summary", column->name, v->at[c]);
+            vr_set_err(r, VERIFY_CORRUPT, v->what, 0, "column %s, block at offset %" PRIu64 ": wrong CRC-32, encoding, number, or summary", column->name, v->at[c]);
             return -1;
         }
         v->at[c] += e.size;
@@ -1570,7 +1603,7 @@ static int vr_values_end(const struct vr_values *v, struct verify_result *r)
 {
     return v->page == v->data && v->end == v->stop && v->all == v->crc32
                ? 0
-               : vr_values_wrong(r, "the section has more pages or bytes than its blocks need, or its CRC-32 isn't that of its pages");
+               : vr_values_wrong(v, r, "the section has more pages or bytes than its blocks need, or its CRC-32 isn't that of its pages");
 }
 
 static int vr_wm_buckets(struct wm_cursor *wc, uint64_t a, uint64_t b, uint16_t *out, uint16_t *seconds, struct verify_result *r)
@@ -1699,10 +1732,92 @@ done:
     return rc;
 }
 
+/* A point as a number: added up, those of all points by place are those of all by track. Different points give the same sum by accident once in 2^64 times. */
+static uint64_t vr_point(uint64_t code, uint64_t second, uint64_t values)
+{
+    return vr_chain(vr_chain(vr_chain(0u, code), second), values);
+}
+
+/* The tracks: every page and block, that the names begin where the first pages say, that each name's points are in order, and that all of them together are the points by place (`sum`). */
+static int vr_verify_tracks(const struct vr_src *src, const struct build_header *hdr, const struct vr_v2_meta *m, const struct columns *cs, int64_t first, int64_t last,
+                            uint64_t sum, struct verify_result *r)
+{
+    struct vr_values v = {.src = src, .what = "tracks", .words = TRACK_WORDS, .crc32 = m->tracks_crc32, .stop = m->tracks_off + m->tracks_size, .page = m->tracks_off + TRACKS_HEAD};
+    unsigned char head[TRACKS_HEAD] = {0}, *begins = NULL;
+    uint64_t *its = sys_malloc(VALUES_BLOCK * TRACK_WORDS * sizeof *its), before[TRACK_WORDS + 1u] = {0};
+    int rc = -1;
+    if (m->tracks_size >= sizeof head && vr_read_exact(src, head, sizeof head, m->tracks_off, r, v.what) != 0)
+        goto done;
+    const uint32_t who = load_le32(head + 4);
+    if (!vr_chunk(&v.all, v.crc32, v.chunks++, head + 4, sizeof head - 4u, load_le32(head)) || who >= cs->n || !cs->c[who].category || load_le64(head + 8) != 0u ||
+        (uint64_t)last - (uint64_t)first > TRACKS_LONGEST) {
+        (void)vr_values_wrong(&v, r, "the head has a wrong CRC-32, or names no category, or the times are too far apart");
+        goto done;
+    }
+    tracks_columns(cs, who, first, last, &v.columns);
+    const uint64_t names = cs->c[who].names, size = tracks_pages((uint32_t)names) * VALUES_PAGE;
+    if (m->tracks_size < sizeof head + size) {
+        (void)vr_values_wrong(&v, r, "there are fewer pages than the names need");
+        goto done;
+    }
+    begins = sys_malloc((size_t)size);
+    if (its == NULL || begins == NULL) {
+        vr_set_err(r, VERIFY_NO_MEMORY, v.what, ENOMEM, "out of memory");
+        goto done;
+    }
+    if (vr_values_memory(&v, r) != 0 || vr_read_exact(src, begins, (size_t)size, v.page, r, v.what) != 0)
+        goto done;
+    v.page += size;
+    uint64_t next = 0u;
+    int good = 1;
+    for (const unsigned char *p = begins; p < begins + size; p += VALUES_PAGE) {
+        good &= vr_chunk(&v.all, v.crc32, v.chunks++, p, VALUES_PAGE - 4u, load_le32(p + VALUES_PAGE - 4u)) && load_le64(p) == next && load_le32(p + VALUES_PAGE - 8u) == 0u;
+        for (uint32_t i = 1u; i <= TRACKS_BEGINS; i++) {
+            good &= load_le64(p + 8u * i) >= next;
+            next = load_le64(p + 8u * i);
+        }
+    }
+    if (!good || next != hdr->count || load_le64(begins + names / TRACKS_BEGINS * VALUES_PAGE + (names % TRACKS_BEGINS + 1u) * 8u) != next) {
+        (void)vr_values_wrong(&v, r, "the pages that say where each name begins: wrong CRC-32, or the names can't begin so");
+        goto done;
+    }
+    if (vr_values_begin(&v, r) != 0)
+        goto done;
+    uint64_t name = 0u;
+    for (uint64_t at = 0u; at < hdr->count;) {
+        const size_t n = hdr->count - at < VALUES_BLOCK ? (size_t)(hdr->count - at) : VALUES_BLOCK;
+        if (vr_values_block(&v, (hdr->count - at + VALUES_BLOCK - 1u) / VALUES_BLOCK, n, its, r) != 0)
+            goto done;
+        for (const uint64_t *p = its; p < its + n * TRACK_WORDS; p += TRACK_WORDS, at++) {
+            while (load_le64(begins + name / TRACKS_BEGINS * VALUES_PAGE + (name % TRACKS_BEGINS + 1u) * 8u) <= at)
+                name++; /* the last one ends behind the last point */
+            const uint64_t now[TRACK_WORDS + 1u] = {name, p[0], geo_code((uint32_t)(p[1] >> 32), (uint32_t)p[1]), p[2] | name << cs->c[who].shift};
+            unsigned k = 0u;
+            while (k < TRACK_WORDS && now[k] == before[k])
+                k++;
+            if (now[k] < before[k] || p[0] == 0u) {
+                vr_set_err(r, VERIFY_CORRUPT, v.what, 0, "point %" PRIu64 " isn't in the order of names, seconds, places and values, or has no second", at);
+                goto done;
+            }
+            memcpy(before, now, sizeof before);
+            sum -= vr_point(now[2], now[1], now[3]);
+        }
+    }
+    rc = vr_values_end(&v, r);
+    if (rc == 0 && sum != 0u)
+        rc = vr_values_wrong(&v, r, "these are other points than by place");
+    r->has_tracks = 1;
+done:
+    free(begins);
+    free(its);
+    free(v.v);
+    return rc;
+}
+
 /* The points of one code must be in time order, to the second if the file knows it, and points of one time in the order of their values. Reads the codes of many blocks, then the times of the repeated ones: in
  * the lower levels of the time index they are far apart, and in a larger batch more of them are close together. Half of
  * this batch would take 1.9 times as long for New York's taxis. A file with its points in the order of their times, too: reads all
- * times, and checks that part. Reads and checks the values. */
+ * times, and checks that part. Reads and checks the values. A file with tracks: reads all times, too, and checks them. */
 static int vr_verify_equal_code_buckets(const struct vr_src *src, const struct build_header *hdr,
                                         const struct vr_v2_meta *m, unsigned char *stage, struct verify_result *r)
 {
@@ -1728,12 +1843,15 @@ static int vr_verify_equal_code_buckets(const struct vr_src *src, const struct b
     uint16_t *bkts = sys_malloc((m->seconds_size != 0u ? 2u : 1u) * most * sizeof *bkts);
     uint16_t *seconds = bkts != NULL && m->seconds_size != 0u ? bkts + most : NULL;
     const uint32_t buckets = m->order_size != 0u ? wm_get_params(wm)->max_bucket + 1u : 0u;
+    const int tracks = m->tracks_size != 0u, all_times = buckets != 0u || tracks;
+    const int64_t first = (m->flags & GPT2_FLAG_EPOCH_SLOT) != 0u ? m->t_data_min : m->t_epoch; /* of all times, exactly, if the file knows the seconds */
+    uint64_t sum = 0u; /* of all points: see vr_point */
     uint64_t *seen = buckets != 0u ? sys_malloc(buckets * sizeof *seen) : NULL; /* see vr_verify_time_order */
-    uint64_t *all = buckets != 0u ? sys_malloc((BATCH * FOR64_SUPER + 1u) * sizeof *all) : NULL;
+    uint64_t *all = all_times ? sys_malloc((BATCH * FOR64_SUPER + 1u) * sizeof *all) : NULL;
     uint64_t *its = m->values_size != 0u ? sys_malloc((BATCH * FOR64_SUPER + 1u) * sizeof *its) : NULL; /* each point's values */
     struct vr_values values = {.v = NULL};
     int rc = -1;
-    if (wc == NULL || sb_buf == NULL || keys == NULL || same == NULL || bkts == NULL || (buckets != 0u && (seen == NULL || all == NULL)) ||
+    if (wc == NULL || sb_buf == NULL || keys == NULL || same == NULL || bkts == NULL || (buckets != 0u && seen == NULL) || (all_times && all == NULL) ||
         (m->values_size != 0u && its == NULL)) {
         vr_set_err(r, VERIFY_NO_MEMORY, "wm_chunk", ENOMEM, "out of memory");
         goto done;
@@ -1770,7 +1888,7 @@ static int vr_verify_equal_code_buckets(const struct vr_src *src, const struct b
         prev_off = next_off;
         if (its != NULL && vr_values_block(&values, m->block_count - b, bn, its + n, r) != 0)
             goto done;
-        if (buckets != 0u)
+        if (all_times)
             memcpy(all + n, keys, bn * sizeof *keys);
         for (size_t k = 0u; k < bn; k++) {
             same[n++] = keys[k] == key;
@@ -1780,11 +1898,11 @@ static int vr_verify_equal_code_buckets(const struct vr_src *src, const struct b
             continue;
 
         size_t from = 1u, to = n; /* the first and the last repeated code */
-        while (buckets == 0u && from < to && !same[from])
+        while (!all_times && from < to && !same[from])
             from++;
-        while (buckets == 0u && from < to && !same[to - 1u])
+        while (!all_times && from < to && !same[to - 1u])
             to--;
-        if ((from < to || buckets != 0u) && vr_wm_buckets(wc, pos + from - 1u, pos + to, bkts + from - 1u, seconds != NULL ? seconds + from - 1u : NULL, r) != 0)
+        if ((from < to || all_times) && vr_wm_buckets(wc, pos + from - 1u, pos + to, bkts + from - 1u, seconds != NULL ? seconds + from - 1u : NULL, r) != 0)
             goto done;
         for (size_t k = pos == 0u ? 0u : 1u; buckets != 0u && k < n; k++) {
             if (bkts[k] >= buckets) {
@@ -1795,6 +1913,8 @@ static int vr_verify_equal_code_buckets(const struct vr_src *src, const struct b
             if (its != NULL)
                 seen[bkts[k]] = vr_chain(seen[bkts[k]], its[k]);
         }
+        for (size_t k = pos == 0u ? 0u : 1u; tracks && k < n; k++)
+            sum += vr_point(all[k], (uint64_t)m->t_epoch + (uint64_t)bkts[k] * m->t_step + (seconds != NULL ? seconds[k] : 0u) - (uint64_t)first + 1u, its[k]);
         for (size_t k = from; k < to; k++) {
             if (same[k] & (bkts[k] == bkts[k - 1u]) && seconds != NULL && seconds[k] < seconds[k - 1u]) {
                 vr_set_err(r, VERIFY_CORRUPT, "seconds", 0, "of two points with the same place, the later one comes first, at index %" PRIu64, pos + k);
@@ -1820,6 +1940,8 @@ static int vr_verify_equal_code_buckets(const struct vr_src *src, const struct b
     rc = buckets != 0u ? vr_verify_time_order(src, hdr, m, buckets, seen, its != NULL ? &values : NULL, r) : 0;
     rc = rc == 0 && its != NULL ? vr_values_end(&values, r) : rc;
     r->columns = values.columns.n;
+    if (rc == 0 && tracks)
+        rc = vr_verify_tracks(src, hdr, m, &values.columns, first, wm_get_params(wm)->t_max, sum, r);
 done:
     vr_values_close(&values);
     free(its);

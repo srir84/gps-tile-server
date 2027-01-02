@@ -10,19 +10,22 @@ commands:
   where LON LAT --zoom Z   print the map tile zoom/x/y for a place
   import (--lon-col C --lat-col C | --polyline C | --gpx | --raw SIZE) [--time-col C] [--value V]... [--category V]... [--names FILE] [--delim D] [--skip N] [--strict] -o OUT.pts FILE...
                            read CSV/TSV rows (column number or header name), polylines, GPX, or raw LE f64/i64 into .pts
-  build [--mem SIZE] [--tmp DIR] [--format v1|v2] [--time-step S | --grid A:S [--slot K]] [--by-time] [--seconds] -o OUT.gpt|.gpt2 IN.pts...
+  build [--mem SIZE] [--tmp DIR] [--format v1|v2] [--time-step S | --grid A:S [--slot K]] [--by-time] [--seconds] [--tracks CATEGORY]
+        -o OUT.gpt|.gpt2 IN.pts...
                            sort the points into a .gpt (v1) or compressed .gpt2 (v2) file
   manifest (add|drop|gc) MANIFEST.gpsm ...
                            manage an opt-in disjoint time-epoch segment manifest (.gpsm)
-  merge [--mem SIZE] [--tmp DIR] [--compact] [--grid A:S] [--by-time] [-o OUT.gpt2|.gpsm] INPUT...
+  merge [--mem SIZE] [--tmp DIR] [--compact] [--grid A:S] [--by-time] [--tracks CATEGORY] [-o OUT.gpt2|.gpsm] INPUT...
                            merge .gpt2/.gpsm inputs into one .gpt2 or compact a .gpsm manifest by slot
   info FILE.gpt|.gpt2|.gpsm
                            print point count, file size, bounds, start view and densest pixel per zoom
   verify FILE.gpt|.gpt2|.gpsm|.gpzt
                            verify every checksum, block, pyramid tile, time index, and manifest
   count FILE.gpt|.gpt2|.gpsm (Z X Y | --bbox W,S,E,N | --poly LON,LAT,...) [--t0 SEC --t1 SEC] [--where TEXT] [--of COLUMN]
-        [--by CATEGORY | --every SEC] [--csv]
+        [--by CATEGORY [--limit N] | --every SEC] [--csv]
                            print the number of points in a tile, bounding box or polygon, or what their values add up to
+  export FILE.gpt|.gpt2|.gpsm [--by-track [--every SEC]] [--bbox W,S,E,N | --poly LON,LAT,...] [--t0 SEC --t1 SEC] [--where TEXT] [--limit N]
+                           print the points themselves as CSV rows, by place or track by track
   zones FILE.gpt2|.gpsm (ZONES.gpzone [--mem SIZE] | ZONES [--t0 SEC --t1 SEC] [--every SEC] [--zone ID] [--csv])
                            count the points in areas into a table beside the data, or ask that table
   render FILE.gpt|.gpt2|.gpsm Z X Y [--t0 SEC --t1 SEC] [--cache-mib 64] [--repeat 1] [--explain] -o OUT.png
@@ -76,7 +79,7 @@ Options:
   --strict         fail (exit 1) without replacing -o if any malformed row or unreadable value is encountered
   -o OUT.pts       output .pts file (written atomically)
 @ build
-usage: gpstiles build [--mem SIZE] [--tmp DIR] [--format v1|v2] [--time-step S | --grid A:S [--slot K]] [--by-time] [--seconds] -o OUT.gpt|.gpt2 IN.pts...
+usage: gpstiles build [--mem SIZE] [--tmp DIR] [--format v1|v2] [--time-step S | --grid A:S [--slot K]] [--by-time] [--seconds] [--tracks CATEGORY] -o OUT.gpt|.gpt2 IN.pts...
 
 Sort .pts records into a v1 .gpt or compressed v2 .gpt2 dataset file.
 Options:
@@ -92,6 +95,9 @@ Options:
   --seconds        keep each point's second, not only its time step: windows may begin and end at any
                    second, and exports tell the exact times. Takes as many bits a point as the step needs
                    (300 s: 9 bits). A step can have at most 65536 s
+  --tracks CATEGORY  write the points once more, name by name of this category (the ships' numbers),
+                   each one's in the order of their times: that tells at once where one of them was,
+                   and much faster how many different ones a large area had. Keeps the seconds, too
   -o OUT           output .gpt or .gpt2 file (written atomically)
 @ manifest
 usage: gpstiles manifest (add MANIFEST.gpsm SEG.gpt2... | drop MANIFEST.gpsm (--before SEC | --slot K | --file NAME) | gc MANIFEST.gpsm [--dry-run])
@@ -104,7 +110,7 @@ Subcommands:
                                              rollup by its file name; a rollup with dropped points goes too
   gc MANIFEST.gpsm [--dry-run]               remove unreferenced segment and rollup files, and tables of zones
 @ merge
-usage: gpstiles merge [--mem SIZE] [--tmp DIR] [--compact | --rollup] [--grid A:S] [--by-time] [-o OUT.gpt2|.gpsm] INPUT...
+usage: gpstiles merge [--mem SIZE] [--tmp DIR] [--compact | --rollup] [--grid A:S] [--by-time] [--tracks CATEGORY] [-o OUT.gpt2|.gpsm] INPUT...
 
 Merge .gpt2/.gpsm datasets into one .gpt2 or compact a .gpsm manifest's same-slot segments.
 Options:
@@ -119,6 +125,8 @@ Options:
                    this, only if all inputs have them). Also for a single input
                    Points keep their seconds (build --seconds) if all inputs have them; some with
                    them and some without are refused
+  --tracks CATEGORY  write them name by name of this category, too, as build --tracks does (without
+                   this, only if all inputs have them so). The inputs must have their points' seconds
   -o OUT           output .gpt2 (or .gpsm with --compact)
 @ info
 usage: gpstiles info FILE.gpt|.gpt2|.gpsm
@@ -130,17 +138,29 @@ usage: gpstiles verify FILE.gpt|.gpt2|.gpsm|.gpzt
 Stream-verify sort order, header stats, CRC-32 checksums, pyramid tiles, wavelet time index, and manifests.
 For a table of zones (.gpzt) all its points are counted again and compared.
 @ count
-usage: gpstiles count FILE.gpt|.gpt2|.gpsm (Z X Y | --bbox W,S,E,N | --poly LON,LAT,...) [--t0 SEC --t1 SEC] [--where TEXT] [--of COLUMN] [--by CATEGORY | --every SEC] [--csv] [--cache-mib 64] [--repeat 1] [--explain]
+usage: gpstiles count FILE.gpt|.gpt2|.gpsm (Z X Y | --bbox W,S,E,N | --poly LON,LAT,...) [--t0 SEC --t1 SEC] [--where TEXT] [--of COLUMN] [--by CATEGORY [--limit N] | --every SEC] [--csv] [--cache-mib 64] [--repeat 1] [--explain]
 
 Count points in a tile, bounding box or polygon (edges included), optionally only those from --t0 to --t1,
-both included. A point's time is its second in data built with --seconds, else the beginning of its time step.
+both included. A point's time is its second in data built with --seconds or --tracks, else the beginning of
+its time step.
 With one of these options, which need no place then (all points):
   --where TEXT     only points with these values: 'type:Tanker,Cargo;speed:0.5..12', for each column a name, a
                    number or LOW..HIGH, or several of them. 'speed:any' is any number, and 'speed:' none
-  --of COLUMN      what this column's numbers add up to: their sum, average, least and most, as JSON
+  --of COLUMN      what this column's numbers add up to: their sum, average, least and most, as JSON; for names how
+                   many different ones there are
   --by CATEGORY    an answer for each name in this column
+  --limit N        only for the N names with the most points (with --of: that have a value there), the largest
+                   first, and for those without a name
   --every SEC      an answer for each SEC seconds, from --t0 on, or else from midnight (UTC), a full hour, ...
   --csv            rows instead of JSON
+@ export
+usage: gpstiles export FILE.gpt|.gpt2|.gpsm [--by-track [--every SEC]] [--bbox W,S,E,N | --poly LON,LAT,...] [--t0 SEC --t1 SEC] [--where TEXT] [--limit N] [--cache-mib 64]
+
+Print the points themselves as CSV rows: lon,lat, their time and all their values, in the order of their places.
+Which points: --bbox, --poly, --t0 and --t1, --where as for count. Without them all points.
+  --by-track       name by name instead, each name's points in the order of their times (data built with --tracks)
+  --every SEC      of each name only the first point in each SEC seconds, which begin as for count
+  --limit N        at most N rows
 @ zones
 usage: gpstiles zones FILE.gpt2|.gpsm (ZONES.gpzone [--mem SIZE] | ZONES [--t0 SEC --t1 SEC] [--every SEC] [--zone ID] [--csv])
 
@@ -149,8 +169,8 @@ FILE.ZONES.gpzt beside the data. With ZONES alone: ask that table, which takes m
 python3 -m gpstiles.zones AREAS.geojson ZONES.gpzone makes the file of the areas.
 Options:
   --mem SIZE       the most memory for counting, 1M..64G (default 1024M)
-  --t0, --t1 SEC   only points of these times, both included (Unix sec). For data built with --seconds
-                   they must be the first and the last second of time steps
+  --t0, --t1 SEC   only points of these times, both included (Unix sec). For data built with --seconds or
+                   --tracks they must be the first and the last second of time steps
   --every SEC      a number for each SEC seconds, a multiple of the data's time step (default: one for all)
   --zone ID        only this zone
   --csv            rows of zone,name,start,points instead of JSON

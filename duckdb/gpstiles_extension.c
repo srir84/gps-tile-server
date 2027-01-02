@@ -735,8 +735,9 @@ struct answers {
     struct columns columns;
     uint64_t rows;
     uint64_t *cells; /* of a tile, */
-    int64_t *adds;   /* and what the values in each of them add up to */
+    int64_t *adds;   /* and what the values in each of them add up to, or how many different names they are */
     gpstiles_measure measure;
+    char tracks[40]; /* for gpstiles_info(): the column that they go by, or nothing */
 };
 
 /* A table function's question, and what it found when the statement was bound. This
@@ -749,6 +750,7 @@ struct binding {
     char *path;
     char *filter, *of, *by; /* or NULL */
     uint64_t every;
+    bool tracks; /* the rows of a scan come name by name, and with `every` only the first ones */
     gpstiles_where where;
     double xy[2 * MAX_RING];
     uint32_t zxy[3];
@@ -785,13 +787,21 @@ static uint32_t column_of(const struct columns *all, const char *name)
     return i;
 }
 
+/* Is `of` a column of names? Then it is told how many different ones there are. */
+static bool of_names(const struct binding *b, const struct answers *a)
+{
+    return b->of && a->columns.of[column_of(&a->columns, b->of)].kind == GPSTILES_NAMES;
+}
+
 /* Every group is a row, but a name only if points have it. The points without a name are the last row, as sums[names]. */
 static const char *measure(const struct binding *b, struct answers *a, gpstiles_error *err)
 {
-    enum { GROUPS = 65536 };
+    uint32_t groups = 65536, names = b->by ? a->columns.of[column_of(&a->columns, b->by)].names : 0;
+    if (names >= groups)
+        groups = names + 1;
     gpstiles_measure *m = &a->measure;
-    *m = (gpstiles_measure){.struct_size = sizeof *m, .capacity = GROUPS, .of = b->of, .by = b->by, .every = b->every,
-                            .sums = malloc((GROUPS + 1) * sizeof *m->sums)};
+    *m = (gpstiles_measure){.struct_size = sizeof *m, .capacity = groups, .of = b->of, .by = b->by, .every = b->every,
+                            .sums = malloc(((size_t)groups + 1) * sizeof *m->sums)};
     if (!m->sums)
         return "out of memory";
     if (gpstiles_measure_points(a->file->ds, &b->where, m, err) < 0)
@@ -814,6 +824,12 @@ static const char *ask(const struct binding *b, struct answers *a, gpstiles_erro
 {
     a->number = a->file->number;
     a->meta = a->file->meta;
+    struct binding none;
+    if (b->nothing && a->meta.has_time) { /* without what is NULL it could be about all points, and too much work */
+        none = *b;
+        window(&none.where, 1, 0);
+        b = &none;
+    }
     const char *error = b->kind == INFO ? NULL : read_columns(a->file->ds, &a->columns, err);
     if (error)
         return error;
@@ -834,12 +850,21 @@ static const char *ask(const struct binding *b, struct answers *a, gpstiles_erro
         if (gpstiles_get_info(a->file->ds, &a->meta, err) < 0)
             return err->message;
         a->rows = 1;
+        gpstiles_column by = {.struct_size = sizeof by};
+        if (a->meta.tracks && gpstiles_get_column(a->file->ds, a->meta.tracks - 1, &by, err) < 0)
+            return err->message;
+        memcpy(a->tracks, by.name, sizeof a->tracks);
         error = micros(&a->meta.time_min, 1);
         return error ? error : micros(&a->meta.time_max, 1);
     } else if (b->kind == MEASURE) {
         error = measure(b, a, err);
         if (error)
             return error;
+    } else if (b->tracks) {
+        gpstiles_scan *scan; /* tells what is wrong, and about how many rows there are */
+        if (gpstiles_scan_tracks(a->file->ds, &b->where, b->every, &scan, &a->rows, err) < 0)
+            return err->message;
+        gpstiles_scan_close(scan);
     } else if (gpstiles_count(a->file->ds, &b->where, &a->rows, err) < 0) {
         return err->message;
     }
@@ -1016,7 +1041,19 @@ static const char *bind_every(duckdb_bind_info info, struct binding *b)
     }
     duckdb_destroy_value(&v);
     b->every = t > 0 ? (uint64_t)t : 0;
-    return t > 0 ? NULL : "every must be whole seconds, more than none and not in months: INTERVAL 1 HOUR, or 3600";
+    return t > 0 ? NULL : "every must be whole seconds, more than none and not in months: INTERVAL 1 HOUR, or the integer 3600";
+}
+
+/* The rows of a scan as tracks. */
+static const char *bind_tracks(duckdb_bind_info info, struct binding *b)
+{
+    duckdb_value v = duckdb_bind_get_named_parameter(info, "by_track");
+    if (v) {
+        b->tracks = !duckdb_is_null_value(v) && duckdb_get_bool(v);
+        duckdb_destroy_value(&v);
+    }
+    const char *error = bind_every(info, b);
+    return error || b->tracks || !b->every ? error : "every needs by_track := true";
 }
 
 /* The names of columns, in a function that adds up. */
@@ -1047,6 +1084,8 @@ static const char *bind_question(duckdb_bind_info info, struct binding *b, gpsti
         error = bind_where(info, b);
     if (!error && (b->kind == TILE || b->kind == MEASURE))
         error = bind_columns(info, b);
+    if (!error && b->kind == SCAN)
+        error = bind_tracks(info, b);
     for (idx_t j = 0; j < 3 && b->kind == TILE && !error; j++) {
         v = duckdb_bind_get_parameter(info, j + 1);
         int64_t n = duckdb_is_null_value(v) ? -1 : duckdb_get_int64(v);
@@ -1078,7 +1117,7 @@ static const struct field info_fields[] = {
     {"east", DUCKDB_TYPE_DOUBLE}, {"north", DUCKDB_TYPE_DOUBLE},
     {"time_min", DUCKDB_TYPE_TIMESTAMP}, {"time_max", DUCKDB_TYPE_TIMESTAMP},
     {"time_step", DUCKDB_TYPE_UINTEGER}, {"segments", DUCKDB_TYPE_UINTEGER},
-    {"generation", DUCKDB_TYPE_UBIGINT}, {"fingerprint", DUCKDB_TYPE_VARCHAR}, {NULL, 0}
+    {"generation", DUCKDB_TYPE_UBIGINT}, {"fingerprint", DUCKDB_TYPE_VARCHAR}, {"tracks", DUCKDB_TYPE_VARCHAR}, {NULL, 0}
 };
 static const struct field tile_fields[] = {
     {"col", DUCKDB_TYPE_USMALLINT}, {"row", DUCKDB_TYPE_USMALLINT}, {"n", DUCKDB_TYPE_UBIGINT}, {NULL, 0}
@@ -1111,6 +1150,8 @@ static bool value_columns(duckdb_bind_info info, const struct binding *b)
         if (b->of)
             ok = ok && result_column(info, "with_value", duckdb_create_logical_type(DUCKDB_TYPE_UBIGINT));
     }
+    if (of_names(b, &b->bound))
+        return ok && result_column(info, "different", duckdb_create_logical_type(DUCKDB_TYPE_UBIGINT));
     if (b->of) {
         uint32_t of = column_of(all, b->of);
         ok = ok && result_column(info, "sum", column_type(all, of, true)) &&
@@ -1198,7 +1239,10 @@ static const char *start(duckdb_init_info info, const struct binding *b, struct 
         e->column[col] = j + 1;
         projected = true;
     }
-    if (projected) {
+    if (b->tracks) { /* in one thread, so that their order stays. Only the tracks tell how many rows `every` leaves */
+        if (gpstiles_scan_tracks(e->later.file->ds, &b->where, b->every, &e->root, NULL, err) < 0)
+            return err->message;
+    } else if (projected) {
         if (gpstiles_scan_open(e->later.file->ds, &b->where, &e->root, NULL, err) < 0)
             return err->message;
         duckdb_init_set_max_threads(info, 1 + (rows - 1) / 65536);
@@ -1318,9 +1362,10 @@ static void measure_rows(duckdb_function_info info, duckdb_data_chunk chunk)
     const gpstiles_measure *m = &e->found->measure;
     const struct columns *all = &e->found->columns;
     const uint32_t decimals = b->of ? all->of[column_of(all, b->of)].decimals : 0;
-    struct output out[7]; /* name or start; points, with_value, sum, avg, least, most */
+    const bool names = of_names(b, e->found);
+    struct output out[7]; /* name or start; points, with_value, then sum, avg, least, most, or different */
     const idx_t capacity = duckdb_vector_size(), grouped = b->by || b->every ? 0 : 1;
-    for (idx_t j = grouped; j < (b->of ? 7 : 2); j++)
+    for (idx_t j = grouped; j < (names ? 4 : b->of ? 7 : 2); j++)
         out[j] = output(chunk, j - grouped);
     idx_t n = 0;
     for (; e->found->rows && e->at < m->groups && n < capacity; e->at++) {
@@ -1332,8 +1377,11 @@ static void measure_rows(duckdb_function_info info, duckdb_data_chunk chunk)
         else if (!grouped)
             put(&out[0], n, b->by ? (int64_t)e->at : (int64_t)((uint64_t)m->begin + e->at * b->every * (uint64_t)SECOND)); /* that far can the last span be from the first one */
         put(&out[1], n, (int64_t)s->points);
-        if (b->of) {
+        if (b->of)
             put(&out[2], n, (int64_t)s->with_value);
+        if (names) {
+            put(&out[3], n, s->sum);
+        } else if (b->of) {
             put_sums(&out[3], &out[4], n, s->sum, s->with_value, decimals);
             if (s->with_value) {
                 put(&out[5], n, s->least);
@@ -1355,8 +1403,9 @@ static void tile_rows(duckdb_function_info info, duckdb_data_chunk chunk)
     const uint64_t *cells = e->found->cells;
     const struct columns *all = &e->found->columns;
     const uint32_t decimals = b->of ? all->of[column_of(all, b->of)].decimals : 0;
-    struct output out[5]; /* col, row, n; sum, avg */
-    for (idx_t j = 0; j < (b->of ? 5 : 3); j++)
+    const bool names = of_names(b, e->found);
+    struct output out[5]; /* col, row, n; sum, avg, or different */
+    for (idx_t j = 0; j < (names ? 4 : b->of ? 5 : 3); j++)
         out[j] = output(chunk, j);
     idx_t n = 0, capacity = duckdb_vector_size();
     while (e->found->rows && e->at < 65536 && n < capacity) {
@@ -1365,7 +1414,9 @@ static void tile_rows(duckdb_function_info info, duckdb_data_chunk chunk)
             put(&out[0], n, (int64_t)(cell % 256));
             put(&out[1], n, (int64_t)(cell / 256));
             put(&out[2], n, (int64_t)cells[cell]);
-            if (b->of)
+            if (names)
+                put(&out[3], n, e->found->adds[cell]);
+            else if (b->of)
                 put_sums(&out[3], &out[4], n, e->found->adds[cell], cells[cell], decimals);
             n++;
         }
@@ -1400,6 +1451,10 @@ static void info_row(duckdb_function_info info, duckdb_data_chunk out)
     PUT(10, uint64_t, generation, true);
 #undef PUT
     duckdb_vector_assign_string_element(COLUMN(out, 11), 0, m->fingerprint);
+    if (e->found->tracks[0])
+        duckdb_vector_assign_string_element(COLUMN(out, 12), 0, e->found->tracks);
+    else
+        set_null(COLUMN(out, 12), 0);
     duckdb_data_chunk_set_size(out, 1);
 }
 
@@ -1523,11 +1578,12 @@ static bool register_table(duckdb_connection conn, const char *name, enum table_
             parameter(f, place_names[p], place_type(p));
     if (kind == TILE || kind == MEASURE)
         parameter(f, "of", sql_type(DUCKDB_TYPE_VARCHAR, 0));
-    if (kind == MEASURE) {
+    if (kind == MEASURE)
         parameter(f, "by", sql_type(DUCKDB_TYPE_VARCHAR, 0));
+    if (kind == SCAN || kind == MEASURE)
         parameter(f, "every", sql_type(DUCKDB_TYPE_ANY, 0));
-    }
     if (kind == SCAN) {
+        parameter(f, "by_track", sql_type(DUCKDB_TYPE_BOOLEAN, 0));
         duckdb_table_function_set_local_init(f, local_init);
         duckdb_table_function_supports_projection_pushdown(f, true);
     }

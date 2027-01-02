@@ -4,8 +4,9 @@
 # Usage:
 #   bash tools/fuzz.sh build [extra_cflags...]
 #   bash tools/fuzz.sh smoke [seconds_per_target]
-#   bash tools/fuzz.sh soak [target_cpu_hours]      # default 24.0 real measured CPU-hours (>= 86,400 CPU-s)
-#   bash tools/fuzz.sh soak-wall <wall_seconds>     # short fixed-wall dry-run check
+#   bash tools/fuzz.sh soak [target_cpu_hours] [at_once]  # default 24.0 real measured CPU-hours (>= 86,400 CPU-s); at_once:
+#                                                   # no more than so many of the 15 workers at a time, to leave processors for others
+#   bash tools/fuzz.sh soak-wall <wall_seconds> [at_once]  # short fixed-wall dry-run check
 #   bash tools/fuzz.sh merge <work_corpus_dir> <dest_corpus_dir>
 #   bash tools/fuzz.sh evidence                     # the hash that a soak's evidence is bound to
 set -euo pipefail
@@ -153,6 +154,8 @@ run_smoke() {
 run_soak_impl() {
     local mode="$1"      # "cpu_hours" or "wall_sec"
     local val="$2"
+    local at_once="${3:-15}"
+    case "$at_once" in *[!0-9]* | 0*) echo "fuzz.sh: at_once is a whole number from 1 on, not '$at_once'" >&2; exit 2 ;; esac
     build_targets_into "$OUT_DIR" "${ALL_TARGETS[*]}"
     build_targets_into "${OUT_DIR}_small" "gpt2" "-DGPT2_SINGLE_PASS_MAX_BYTES=256 -DWM_SINGLE_PASS_MAX_META=256 -DGPT2_STAGE_SIZE=256 -DWM_OPEN_STAGE_SIZE=256 -DWM_TELL_MOST=2"
 
@@ -172,13 +175,13 @@ run_soak_impl() {
     mkdir -p "$work" "$logs"
     cp -R tests/fuzz/corpus/* "$work/"
 
-    # Launch 15 independent libFuzzer workers (up to 1 per core: ~98% CPU efficiency on Apple Silicon with 14 or more)
-    # and run rounds until measured process CPU-time (ru_utime + ru_stime via os.wait4) meets target!
-    python3 -I -B - "$OUT_DIR" "${OUT_DIR}_small" "$work" "$logs" "$mode" "$val" "$rhash" "$ehash" "$git_head" <<'PY'
+    # Launch 15 independent libFuzzer workers (up to 1 per core: ~98% CPU efficiency on Apple Silicon with 14 or more), or no
+    # more than at_once at a time, and run rounds until measured process CPU-time (ru_utime + ru_stime via os.wait4) meets target!
+    python3 -I -B - "$OUT_DIR" "${OUT_DIR}_small" "$work" "$logs" "$mode" "$val" "$rhash" "$ehash" "$git_head" "$at_once" <<'PY'
 import glob, json, math, os, re, signal, subprocess, sys, time, zlib
 
-out_dir, small_dir, work_dir, log_dir, mode, val_s, rhash, ehash, git_head = sys.argv[1:10]
-val = float(val_s)
+out_dir, small_dir, work_dir, log_dir, mode, val_s, rhash, ehash, git_head, at_once = sys.argv[1:11]
+val, at_once = float(val_s), int(at_once)
 
 plan = [
     ("gpt2",       out_dir,   2, 65536),
@@ -193,6 +196,7 @@ plan = [
     ("sidecar",    out_dir,   2, 65536),
 ]
 total_workers = sum(w for _, _, w, _ in plan)
+at_once = min(at_once, total_workers)
 
 env = os.environ.copy()
 lsan = "0" if sys.platform == "darwin" else "1"
@@ -228,9 +232,9 @@ def finding(prefix, fbin, rc):
 
 t_start = time.monotonic()
 round_idx = 0
+worker_sec = 0.0  # how long the workers of the completed rounds ran, added up
 
 while True:
-    round_idx += 1
     if mode == "wall_sec":
         wall_secs = max(1, int(round(val)))
     else:
@@ -238,18 +242,27 @@ while True:
         rem_cpu = target_cpu_sec - done_cpu
         if rem_cpu <= 0.0:
             break
-        # Estimate realistic CPU-sec/wall-sec rate from completed rounds (or 0.90 * total_workers initially).
-        elapsed = max(1.0, time.monotonic() - t_start)
-        est_rate = (done_cpu / elapsed) if done_cpu > 30.0 else (0.92 * total_workers)
-        wall_secs = max(15, int(math.ceil((rem_cpu / max(1.0, est_rate)) * 1.04)))
-        if round_idx == 1 and wall_secs > 10800:
+        # Estimate how much of a processor a worker gets from completed rounds (or 0.92 initially).
+        share = (done_cpu / max(1.0, worker_sec)) if done_cpu > 30.0 else 0.92
+        wall_secs = max(15, int(math.ceil((rem_cpu / max(1.0, share * total_workers)) * 1.04)))
+        if round_idx == 0 and wall_secs > 10800:
             wall_secs = 10800
+    round_idx += 1
 
-    procs = {}
-    for label, bdir, n_workers, max_len in plan:
-        target = "gpt2" if label == "gpt2_small" else label
-        fbin = os.path.join(bdir, f"fuzz_{target}")
-        for wi in range(n_workers):
+    print(
+        f"fuzz soak round {round_idx}: {total_workers} workers, {at_once} at a time, for {wall_secs}s wall each "
+        f"(mode={mode} val={val_s}, src={rhash[:12]})",
+        flush=True,
+    )
+
+    procs, remaining = {}, set()
+    waiting = [(label, bdir, wi, max_len) for label, bdir, n_workers, max_len in plan for wi in range(n_workers)]
+    stopped = False
+    while waiting or remaining:
+        while waiting and len(remaining) < at_once:
+            label, bdir, wi, max_len = waiting.pop(0)
+            target = "gpt2" if label == "gpt2_small" else label
+            fbin = os.path.join(bdir, f"fuzz_{target}")
             wdir = os.path.join(work_dir, f"{label}_w{wi}")
             os.makedirs(wdir, exist_ok=True)
             seed_dir = os.path.join(work_dir, target)
@@ -268,22 +281,14 @@ while True:
                 "-print_final_stats=1",
             ]
             p = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, env=env)
-            procs[p.pid] = (p, lf, label, wi, log_path, art_pfx, fbin)
-
-    print(
-        f"fuzz soak round {round_idx}: {len(procs)} workers for {wall_secs}s wall "
-        f"(mode={mode} val={val_s}, src={rhash[:12]})",
-        flush=True,
-    )
-
-    remaining = set(procs.keys())
-    stopped = False
-    while remaining:
+            procs[p.pid] = (p, lf, label, wi, log_path, art_pfx, fbin, time.monotonic())
+            remaining.add(p.pid)
         pid, status, rusage = os.wait4(-1, 0)
         if pid not in procs:
             continue
         remaining.discard(pid)
-        p, lf, label, wi, log_path, art_pfx, fbin = procs[pid]
+        p, lf, label, wi, log_path, art_pfx, fbin, began = procs[pid]
+        worker_sec += time.monotonic() - began
         lf.close()
         rc = p.returncode = os.waitstatus_to_exitcode(status)
         cpu_s = rusage.ru_utime + rusage.ru_stime
@@ -307,6 +312,7 @@ while True:
             for opid in remaining if not stopped else ():
                 os.kill(opid, signal.SIGTERM)  # Popen.terminate() could collect one that has ended, and wait4() would miss it
             stopped = True
+            waiting.clear()
         else:
             print(f"DONE worker {label}_w{wi}_r{round_idx} cpu={cpu_s:.1f}s execs={execs:,} cov={cov} ft={ft}", flush=True)
 
@@ -322,6 +328,7 @@ summary = {
     "git_head": git_head,
     "mode": mode,
     "rounds": round_idx,
+    "at_once": at_once,
     "wall_sec": round(wall_elapsed, 2),
     "total_cpu_sec": round(total_cpu_sec, 2),
     "total_cpu_hours": round(total_cpu_sec / 3600.0, 3),
@@ -473,10 +480,10 @@ case "$cmd" in
         run_smoke "${1:-10}"
         ;;
     soak)
-        run_soak_impl "cpu_hours" "${1:-24.0}"
+        run_soak_impl "cpu_hours" "${1:-24.0}" "${2:-15}"
         ;;
     soak-wall)
-        run_soak_impl "wall_sec" "${1:-10}"
+        run_soak_impl "wall_sec" "${1:-10}" "${2:-15}"
         ;;
     evidence)
         compute_evidence_sha256

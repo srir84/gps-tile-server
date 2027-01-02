@@ -307,7 +307,7 @@ static int begin(struct lister *l, struct source *s)
     return 0;
 }
 
-enum area_status list_points(const struct listing *q, uint64_t *rows)
+SELDOM enum area_status list_points(const struct listing *q, uint64_t *rows)
 {
     const uint32_t piece = q->n == 1u ? PIECE : PIECE_MANY;
     *rows = 0u;

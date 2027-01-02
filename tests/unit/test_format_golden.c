@@ -15,8 +15,10 @@
 #include "gpt2.h"
 #include "import.h"
 #include "manifest.h"
+#include "measure.h"
 #include "pts.h"
 #include "tilefile.h"
+#include "tracks.h"
 #include "values.h"
 #include "verify.h"
 #include "wm.h"
@@ -172,7 +174,7 @@ static void golden_values_match_format_spec(void)
 {
     /* Wrong files that a reader doesn't know as such, because all that it uses can be so. In every other one it finds the mistake. */
     static const char *const for_verify[] = {"crc_of_all", "page_with_a_block_more", "another_none", "another_sum", "another_most", "gap_before_the_blocks", "a_page_too_many",
-                                             "a_byte_behind_the_blocks", "bases_padding", "bits_behind_the_last_point", "mixed_without_one", "out_of_order", "others_by_time"};
+                                             "a_byte_behind_the_blocks", "bases_padding", "bits_behind_the_last_point", "out_of_order", "others_by_time"};
     /* What the reference reader says of a file that must not even be opened. Everything else is found when its bytes are used, or by verify alone. */
     static const char *const at_once[] = {"head of the list", "wrong name", "can't be what", "too long, or empty", "don't fill their room", "behind the last name", "out of order",
                                           "isn't UTF-8", "control character", "more than 64 bits", "sum of all points", "chunk 0 CRC-32", "no room for the pages", "without times"};
@@ -244,6 +246,15 @@ static void golden_values_match_format_spec(void)
             if (reads != (k < sizeof for_verify / sizeof *for_verify))
                 fprintf(stderr, "%s: %s\n", file, reads ? "read" : "not read");
             CHECK(reads == (k < sizeof for_verify / sizeof *for_verify));
+            if (strncmp(name, "a_number_beyond", 15u) == 0) { /* nor does it say what the numbers add up to: of all points, by name of a minute, and in tiles of a few points each */
+                struct measured all;
+                char why[256] = "";
+                for (uint64_t every = 60u; every <= 3600u; every *= 60u) {
+                    const struct area_box box = {.x1 = UINT32_MAX, .y1 = UINT32_MAX};
+                    const struct measure ask = {.box = &box, .of = "wide", .every = every};
+                    CHECK(measure(&tf, NULL, &ask, &all, why, sizeof why) == AREA_DATA_ERROR);
+                }
+            }
         }
         right += ok != 0;
         wrong += !ok;
@@ -254,10 +265,113 @@ static void golden_values_match_format_spec(void)
     }
     free(list);
     CHECK_EQ_U64(7u, right);
-    CHECK_EQ_U64(68u, wrong);
+    CHECK_EQ_U64(69u, wrong);
     CHECK_EQ_U64(38u, closed);
     CHECK_EQ_U64(2u, pts);
     CHECK_EQ_U64(12u, wrong_pts);
+}
+
+/* Where each name's points begin among the tracks, and where the last name's end: their CRC-32, each as 8 bytes. Returns 0, or -1. */
+static int crc_of_begins(const struct tilefile *tf, char name[COLUMN_NAME + 1u], uint32_t *crc)
+{
+    uint64_t begin[TRACKS_BEGINS + 1u];
+    const struct column *who = NULL;
+    struct gpt2_cursor *const c = gpt2_cursor_new(tf->v2);
+    int rc = c != NULL && gpt2_tracks(tf->v2, &who) != NULL ? 0 : -1;
+    *crc = 0u;
+    if (rc == 0)
+        snprintf(name, COLUMN_NAME + 1u, "%s", who->name);
+    for (uint32_t n = 0u; rc == 0 && n <= who->names + 1u; n++) {
+        const uint32_t k = n <= who->names ? n / TRACKS_BEGINS : who->names / TRACKS_BEGINS, i = n - k * TRACKS_BEGINS;
+        unsigned char eight[8];
+        rc = gpt2_track_begins(c, k, begin);
+        for (unsigned b = 0u; b < 8u; b++)
+            eight[b] = (unsigned char)(begin[i] >> 8u * b);
+        *crc = (uint32_t)crc32(*crc, eight, 8u);
+    }
+    gpt2_cursor_free(c);
+    return rc;
+}
+
+static int count_row(const struct area_row *row, void *ctx)
+{
+    *(uint64_t *)ctx += row != NULL;
+    return 0;
+}
+
+/* Whether all that the tracks say can be read: where each name's points begin, and every point with its values, name by name. 1: and these are as many as there are; -1: others. */
+static int tracks_read(const struct tilefile *tf)
+{
+    char name[COLUMN_NAME + 1u], why[256];
+    uint32_t crc = 0u;
+    uint64_t seen = 0u, given = 0u;
+    const struct measure all = {.zoom = 0u};
+    const struct measure_list list = {.times = 1, .values = 1, .tracks = 1, .limit = UINT64_MAX, .row = count_row, .ctx = &seen};
+    if (crc_of_begins(tf, name, &crc) != 0 || measure_rows(tf, NULL, &all, &list, &given, why, sizeof why) != AREA_OK)
+        return 0;
+    return given == tf->header.count && seen >= given ? 1 : -1;
+}
+
+static void golden_tracks_match_format_spec(void)
+{
+    /* Wrong files that a reader doesn't know as such; in every other one it finds the mistake. */
+    static const char *const for_verify[] = {"crc_of_all", "a_point_of_another_name", "seconds_out_of_order", "places_out_of_order", "values_out_of_order",
+                                             "another_second", "another_place", "another_value", "gap_before_the_blocks", "a_byte_behind_the_blocks"};
+    /* What the reference reader says of a file that must not even be opened. */
+    static const char *const at_once[] = {"without the points' seconds or values", "names no category", "chunk 0 CRC-32", "no room for the pages", "more than 2^32 - 2 seconds"};
+    char *const list = read_list(), file[160], reason[160], expect[160], by[160], name[COLUMN_NAME + 1u];
+    unsigned right = 0u, wrong = 0u, closed = 0u;
+    CHECK(list != NULL);
+    for (const char *at = list; (at = strstr(at, "\"name\": \"")) != NULL; at++) {
+        if (strncmp(text_of(at, "file", file), "gpt2_tracks_", 12u) != 0)
+            continue;
+        size_t len = 0u;
+        unsigned char *const buf = read_golden(file, &len);
+        CHECK(buf != NULL);
+        const int ok = strcmp(text_of(at, "expect", expect), "ok") == 0;
+        text_of(at, "error_match", reason);
+        struct verify_result r;
+        struct tilefile tf;
+        const enum verify_status st = tilefile_verify_buf(buf, len, &r);
+        const enum tilefile_status opened = tilefile_check(buf, len, &tf);
+        int early = 0;
+        for (size_t i = 0u; i < sizeof at_once / sizeof *at_once; i++)
+            early |= strstr(reason, at_once[i]) != NULL;
+        if (st != (ok ? VERIFY_OK : VERIFY_CORRUPT) || (opened == TILEFILE_OK) != !early)
+            fprintf(stderr, "%s: verify %d (%s: %s), opened %d\n", file, (int)st, r.section, r.message, (int)opened);
+        CHECK(st == (ok ? VERIFY_OK : VERIFY_CORRUPT));
+        CHECK((opened == TILEFILE_OK) == !early && opened != TILEFILE_NO_MEMORY && opened != TILEFILE_OPEN_ERROR);
+        if (ok) {
+            uint32_t crc = 0u;
+            CHECK(r.has_tracks && r.has_seconds && crc_of_begins(&tf, name, &crc) == 0);
+            CHECK(strcmp(name, text_of(at, "tracks", by)) == 0);
+            CHECK_EQ_U64(number_of(file, "begins_crc32"), crc);
+        } else {
+            if (strcmp(r.section, strstr(reason, "without the points'") != NULL ? "header" : "tracks") != 0)
+                fprintf(stderr, "%s: %s: %s\n", file, r.section, r.message);
+            CHECK(strcmp(r.section, strstr(reason, "without the points'") != NULL ? "header" : "tracks") == 0);
+        }
+        if (opened == TILEFILE_OK) {
+            const char *const which = file + strlen("gpt2_tracks_");
+            size_t k = 0u;
+            while (k < sizeof for_verify / sizeof *for_verify && (strncmp(which, for_verify[k], strlen(for_verify[k])) != 0 || which[strlen(for_verify[k])] != '.'))
+                k++;
+            const int all = tracks_read(&tf), reads = all != 0, can = ok || k < sizeof for_verify / sizeof *for_verify;
+            if (reads != can || (ok && all != 1))
+                fprintf(stderr, "%s: %s\n", file, all < 0 ? "other points" : reads ? "read" : "not read");
+            CHECK(reads == can && (!ok || all == 1));
+        }
+        right += ok != 0;
+        wrong += !ok;
+        closed += early != 0;
+        if (opened == TILEFILE_OK)
+            tilefile_close(&tf);
+        free(buf);
+    }
+    free(list);
+    CHECK_EQ_U64(6u, right);
+    CHECK_EQ_U64(35u, wrong);
+    CHECK_EQ_U64(10u, closed);
 }
 
 static void golden_pts_vectors_match_format_spec(void)
@@ -523,8 +637,8 @@ static void golden_gpt2_vectors_match_format_spec(void)
         {"gpt2_segment_3.gpt2", 1, 5u, 0u, 1, NULL},
         {"gpt2_rollup_of_1_and_3.gpt2", 1, 15u, 0u, 0, NULL},
     };
-    /* Total vectors across all 6 suites (12 + 6 + 102 + 40 + 56, and 89 with values = 305) MUST match manifest.json exactly. */
-    CHECK_EQ_U64(305u, (uint64_t)count_manifest_cases());
+    /* Total vectors across all 6 suites (12 + 6 + 102 + 40 + 56, and 131 with values and tracks = 347) MUST match manifest.json exactly. */
+    CHECK_EQ_U64(347u, (uint64_t)count_manifest_cases());
 
     for (size_t i = 0u; i < sizeof cases / sizeof cases[0]; i++) {
         size_t len = 0u;
@@ -1030,6 +1144,9 @@ const struct check_case format_golden_cases[] = {
     {"golden_values_match_format_spec",
      "a .gpt2 or .pts with values that breaks one rule of docs/FORMAT.md 2.3 or 4.10 and is used all the same, or other values than those that the generator wrote (step 50)",
      golden_values_match_format_spec},
+    {"golden_tracks_match_format_spec",
+     "a .gpt2 with tracks that breaks one rule of docs/FORMAT.md 4.11 and that verify, or the program that opens it, takes for right (step 51)",
+     golden_tracks_match_format_spec},
     {"golden_counts_vectors_match_format_spec",
      "C GPSCNT1 .counts encoder/decoder disagreeing with docs/FORMAT.md golden vectors C1-C6 or accepting N1-N11 corruptions (step 33)",
      golden_counts_vectors_match_format_spec},

@@ -44,8 +44,8 @@
  * south; both are at most 2^32 - 1. The map ends at the latitudes +-GPSTILES_MAX_LAT, which belong to its first and last row of
  * units: a box or polygon beyond them, also one to the pole, is refused. Longitude 180 is the last unit for a box or a polygon;
  * a point there is stored as -180, the first.
- * Times are Unix seconds (UTC). A file made with --seconds keeps them as they are; any other one has them rounded down to its
- * time step. "time" below always means the stored time. Every one of them is time_min + k * time_step (gpstiles_info).
+ * Times are Unix seconds (UTC). A file made with --seconds or --tracks keeps them as they are; any other one has them rounded
+ * down to its time step. "time" below always means the stored time. Every one of them is time_min + k * time_step (gpstiles_info).
  * For 64-bit POSIX systems. */
 #ifndef GPSTILES_H
 #define GPSTILES_H
@@ -77,13 +77,14 @@ enum {
     GPSTILES_ERR_UNSUPPORTED = -4, /* the file has, or the call asks for, something that this library doesn't know */
     GPSTILES_ERR_MEMORY = -5,
     /* The exact answer needs more work than allowed. A higher gpstiles_where.effort allows more for a polygon, for
-     * gpstiles_measure_points() and gpstiles_tile_sums(), and for gpstiles_count() and gpstiles_tile_counts() with
-     * GPSTILES_WHERE_VALUES. Histograms, quantiles and scans refuse a box only if its edges cut the points into more than
-     * 4,194,304 runs. No effort helps there: ask for its parts. */
+     * gpstiles_measure_points(), gpstiles_tile_sums() and gpstiles_scan_tracks(), and for gpstiles_count() and
+     * gpstiles_tile_counts() with GPSTILES_WHERE_VALUES. Histograms, quantiles and gpstiles_scan_open() refuse a box only if its
+     * edges cut the points into more than 4,194,304 runs. No effort helps there: ask for its parts. */
     GPSTILES_ERR_LIMIT = -6,
     GPSTILES_ERR_NO_TIME = -7,     /* a question about time, and the points have none */
     GPSTILES_ERR_CANCELLED = -8,   /* gpstiles_scan_cancel() */
-    GPSTILES_ERR_NO_VALUES = -9    /* a question about values, and the points have none */
+    GPSTILES_ERR_NO_VALUES = -9,   /* a question about values, and the points have none */
+    GPSTILES_ERR_NO_TRACKS = -10   /* gpstiles_scan_tracks, and the dataset has none */
 };
 
 typedef struct gpstiles_error {
@@ -143,7 +144,7 @@ typedef struct gpstiles_info {
      * do without: set struct_size to offsetof(gpstiles_info, fingerprint). */
     char fingerprint[40];
     uint32_t columns;      /* of values: gpstiles_get_column() */
-    uint32_t reserved;
+    uint32_t tracks;       /* gpstiles_scan_tracks() goes by the names of the column with the index tracks - 1; 0: there are none */
 } gpstiles_info;
 
 GPSTILES_API int gpstiles_get_info(gpstiles_dataset *ds, gpstiles_info *info, gpstiles_error *err);
@@ -196,7 +197,8 @@ typedef struct gpstiles_where {
     double west, south, east, north;
     const double *corners; /* lon, lat, lon, lat, ... */
     uint32_t corner_count;
-    /* For a polygon, and for questions about values. 0 or 1: the limits of `gpstiles serve`. n up to 1,000: n times as much work */
+    /* For a polygon, for questions about values, and for tracks. 0 or 1: the limits of `gpstiles serve`. n up to 1,000: n times
+     * as much work */
     uint32_t effort;
     int64_t t0, t1;
     const char *values;
@@ -222,22 +224,25 @@ GPSTILES_API int gpstiles_time_quantiles(gpstiles_dataset *ds, const gpstiles_wh
 GPSTILES_API int gpstiles_tile_counts(gpstiles_dataset *ds, uint32_t zoom, uint32_t x, uint32_t y, const gpstiles_where *where,
                                       uint64_t *counts, uint64_t *total, gpstiles_error *err);
 
-/* The same for a column of numbers, `of`: counts[i] = the points in a cell that have a number in it, *total = all of these, and
- * sums[i] = what the numbers add up to, in units of the last decimal. So a cell's average is sums[i] / counts[i]. */
+/* The same for a column, `of`: counts[i] = the points in a cell that have a value in it, *total = all of these, and sums[i] =
+ * what the numbers add up to, in units of the last decimal. So a cell's average is sums[i] / counts[i]. For a column of names,
+ * sums[i] is how many different ones the cell's points have: different ships, not positions. */
 GPSTILES_API int gpstiles_tile_sums(gpstiles_dataset *ds, uint32_t zoom, uint32_t x, uint32_t y, const gpstiles_where *where,
                                     const char *of, uint64_t *counts, int64_t *sums, uint64_t *total, gpstiles_error *err);
 
 /* What is told of a group of points. Sums are exact: no dataset can have one that is too large for its type. */
 typedef struct gpstiles_sums {
     uint64_t points;     /* in the group */
-    uint64_t with_value; /* so many of them have a number in the column; 0 without `of` */
-    int64_t sum, least, most; /* of these numbers, in units of the last decimal; without any, 0 */
+    uint64_t with_value; /* so many of them have a value in the column; 0 without `of` */
+    /* Of these values, in units of the last decimal; without any, 0. For a column of names, sum is how many different ones there
+     * are, exactly, and least and most are 0. Such sums can't be added up: two groups may have the same names. */
+    int64_t sum, least, most;
 } gpstiles_sums;
 
 typedef struct gpstiles_measure {
     uint32_t struct_size;
-    uint32_t capacity;   /* groups that sums[] has room for; too few are refused, 65,536 are always enough */
-    const char *of;      /* a column of numbers; or NULL: the points are only counted */
+    uint32_t capacity;   /* groups that sums[] has room for; too few are refused. For `by` it takes the column's names + 1, else 65,536 are enough */
+    const char *of;      /* a column; or NULL: the points are only counted */
     /* All points of `where` are one group. Or with one of these two: */
     const char *by;      /* a column of names: sums[k] is about the points with name k, and sums[0] about those without one */
     /* A group for each span of so many seconds (2^36 at most), one right after the other from `begin` on; 65,536 spans at most */
@@ -251,7 +256,8 @@ typedef struct gpstiles_measure {
     int64_t begin;
 } gpstiles_measure;
 
-/* Counts the points of `where` and adds up what one of their values is: ships by type, their average speed in each hour. */
+/* Counts the points of `where` and adds up what one of their values is, or tells how many different names they have: ships by
+ * type, their average speed in each hour, how many different ones came each day. */
 GPSTILES_API int gpstiles_measure_points(gpstiles_dataset *ds, const gpstiles_where *where, gpstiles_measure *measure,
                                          gpstiles_error *err);
 
@@ -264,11 +270,13 @@ typedef struct gpstiles_batch {
     double *lon, *lat;     /* the middle of the point's world unit */
     uint32_t *x, *y;       /* the world unit itself */
     int64_t *time;
-    uint64_t *row;         /* the point's number in the dataset, 0 to points - 1: the same in every scan of a dataset */
+    uint64_t *row;         /* the point's number in the dataset, 0 to points - 1: the same in every scan of a dataset. Not in one
+                            * of gpstiles_scan_tracks(): there it is the row's place in this scan, from 0 on */
     uint32_t rows;         /* out: rows written */
     uint32_t reserved;
     uint64_t first_row;    /* out: the first one's number. A handle's numbers grow from row to row, and no other batch has any
-                            * between those of this one: sorted by first_row, all batches are in the dataset's order */
+                            * between those of this one: sorted by first_row, all batches are in the dataset's order, or those of
+                            * gpstiles_scan_tracks() in that of the tracks */
     /* NULL, or an array for each of the dataset's columns of values, which is NULL if you don't need it. 0: the point has no value
      * there. k > 0: it has name k, or the number lowest + (k - 1), see gpstiles_column */
     uint32_t *const *values;
@@ -280,6 +288,18 @@ typedef struct gpstiles_batch {
  * the edges of the place cut out. */
 GPSTILES_API int gpstiles_scan_open(gpstiles_dataset *ds, const gpstiles_where *where, gpstiles_scan **out,
                                     uint64_t *rows_at_most, gpstiles_error *err);
+/* The same points as tracks: name by name of one category, a ship's whole way, then the next ship's. The names come in their
+ * order, after the points without one, and each name's points in the order of their times. With every > 0 it is only the first
+ * point of a name in each span of so many seconds (any number), and these begin as those of gpstiles_measure do. A row's number is
+ * its place in this order, from 0 on. It is quick for a few names (values = "ship:367488370"), however many points there are.
+ * But looking for a place, a time, other values or the first points of all names is work that has the limits of a question about
+ * values. If it could be too much, this call goes through it once without giving rows, and if it is, says GPSTILES_ERR_LIMIT:
+ * `effort` allows more. A scan that has started gives every row.
+ * *rows_at_most (if not NULL): no more rows than this will come. With a polygon, or if you ask for nothing but names, it is
+ * exactly so many. Otherwise it can be as many as these names have points in all.
+ * The handles of such a scan take turns, so that several threads aren't faster than one. */
+GPSTILES_API int gpstiles_scan_tracks(gpstiles_dataset *ds, const gpstiles_where *where, uint64_t every, gpstiles_scan **out,
+                                      uint64_t *rows_at_most, gpstiles_error *err);
 /* Another handle of the same scan, for another thread: together they give every row exactly once. Any thread may call it, also
  * while the handle is in use. */
 GPSTILES_API int gpstiles_scan_fork(gpstiles_scan *scan, gpstiles_scan **out, gpstiles_error *err);
@@ -292,7 +312,7 @@ GPSTILES_API int gpstiles_scan_next(gpstiles_scan *scan, gpstiles_batch *batch, 
  * while the handle is in use, but not a signal handler: that only sets a flag of yours. Nothing else can be cancelled. */
 GPSTILES_API void gpstiles_scan_cancel(gpstiles_scan *scan);
 /* Closes one handle. Before its first rows or after GPSTILES_DONE, that is all. In between, it may have taken rows that no
- * other handle can give: then the scan is cancelled. NULL does nothing. */
+ * other handle can give: then the scan is cancelled. A handle of tracks takes none ahead, and the others go on. NULL does nothing. */
 GPSTILES_API void gpstiles_scan_close(gpstiles_scan *scan);
 
 /* ---- Rows for Apache Arrow ---- */
@@ -316,8 +336,8 @@ struct ArrowArrayStream; /* as in https://arrow.apache.org/docs/format/CStreamIn
 
 /* Makes a scan handle a stream of record batches, for everything that reads Arrow's C interface: pyarrow, Polars, DuckDB, R and
  * others. From then on the handle is the stream's: don't use or close it, out->release() does that, and like
- * gpstiles_scan_close() it cancels the scan for the other handles if it comes in the middle. To cancel the scan yourself, fork
- * another handle first. If this call fails, the handle is still yours, and out->release is NULL.
+ * gpstiles_scan_close() it cancels the scan for the other handles if it comes in the middle (not one of tracks). To cancel the
+ * scan yourself, fork another handle first. If this call fails, the handle is still yours, and out->release is NULL.
  * rows_per_batch is up to 16,777,216, or 0 for 65,536. All batches but a stream's last one have so many rows, and a batch has
  * memory for as many while it is filled, or for all that are left. Handles of one scan can be streams at the same time, in
  * several threads: together they give every row once, and each one's numbers (row) grow. The answer is complete when all of them

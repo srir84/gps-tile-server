@@ -1007,7 +1007,7 @@ async function openRemoteOnce(url, id, sidecar) {
     if (head.length < REMOTE_HEAD) throw new RemoteError(500, "is too short to be a .gpt2 or .gpsm file", "changed", data);
     if (!several && !data.size) data.size = Number(new DataView(head.buffer).getBigUint64(328, true)); // the server hasn't told it
     const numbers = new Int32Array((several ? filesOf(data, head) : [data]).map(numberOf)), sideNumber = root && sidecar !== "start" ? numberOf(side) : -1;
-    // With a sidecar this needs nothing more. Without its pages the reader goes through all of the files' indexes.
+    // With a sidecar this needs nothing more, but for points with values the list of their columns. Without its pages the reader goes through all of the files' indexes.
     const question = () => withCString(id, (idPtr) => withBytes(root || new Uint8Array(0), (p) => withBytes(head, (q) => withBytes(new Uint8Array(numbers.buffer), (n) =>
       mod._gpsw_open_remote(p, root ? root.length : 0, sideNumber, q, head.length, n, numbers.length, BigInt(data.size), idPtr)))));
     dsPtr = await askRemote(() => {

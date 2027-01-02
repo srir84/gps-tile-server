@@ -541,7 +541,7 @@ enum area_status rows_values(struct rows_reader *r, const struct rows_plan *p, s
 void rows_numbers(const struct rows_file *f, uint32_t column, const uint64_t *value, uint32_t n, uint32_t *out)
 {
     const struct column *const c = &gpt2_values(f->tf->v2)->columns.c[column];
-    const uint16_t *const to = f->map != NULL ? f->map->to[column] : NULL;
+    const uint32_t *const to = f->map != NULL ? f->map->to[column] : NULL;
     for (uint32_t i = 0u; i < n; i++)
         out[i] = to != NULL ? to[column_number(c, value[i])] : column_number(c, value[i]);
 }

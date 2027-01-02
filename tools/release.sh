@@ -154,26 +154,40 @@ if [ "$version" != test ]; then
         die "can't export $commit"
 fi
 
+# A stripped C11 program has no use for the tables that C++ unwinds its stack with, nor for the one that tells debuggers where functions begin.
+no_tables="-fno-asynchronous-unwind-tables -fno-unwind-tables"
+printf 'int main(void) { return 0; }\n' > "$work/probe.c"
 if [ "$os_tag" = macos ]; then
-    mode_flags="-O2 -mmacosx-version-min=$MIN_MACOS"
-    gc_ldflags="-Wl,-dead_strip"
+    mode_flags="-O2 -mmacosx-version-min=$MIN_MACOS $no_tables"
+    gc_ldflags="-Wl,-dead_strip -Wl,-no_function_starts"
     build_cc=cc
+    # When clang goes over the whole program once more, it has forgotten which loops aren't to be vectorized (Makefile, TIGHT), and it copies functions into
+    # others a second time. GitHub's version of it (17) makes the program 7 KB larger and 6% slower by that, this Mac's (21) 6 KB larger and no faster.
+    for option in -inline-threshold=0 -vectorize-loops=false -vectorize-slp=false; do
+        if "$build_cc" $mode_flags -flto "-Wl,-mllvm,$option" -o "$work/probe" "$work/probe.c" 2> /dev/null; then
+            gc_ldflags="$gc_ldflags -Wl,-mllvm,$option"
+        fi
+    done
 else
-    # Hardened Linux release flags: PIE + full RELRO, no unused C++ unwind tables in stripped C11 binary.
-    mode_flags="-O2 -fPIE -fno-asynchronous-unwind-tables -fno-unwind-tables"
+    # Hardened Linux release flags: PIE + full RELRO.
+    mode_flags="-O2 -fPIE $no_tables"
     gc_ldflags="-Wl,--gc-sections -pie -Wl,-z,relro,-z,now"
     build_cc="${RELEASE_CC:-cc}"
     case "$build_cc" in
         cc|gcc|clang) ;;
         *) die "RELEASE_CC must be cc, gcc, or clang (got '$build_cc')" ;;
     esac
+    # The addresses of libc's functions are all looked up at the start (-z now). So on x86-64, GCC's code can call them without the detour over a table of
+    # jumps: 2.6 KB less. Clang's gets larger by that, and so does any for arm64.
+    if [ "$arch_tag" = x86_64 ] && ! "$build_cc" --version | grep -q clang; then
+        mode_flags="$mode_flags -fno-plt"
+    fi
     # Code, constants and the data made read-only at start (RELRO) each need pages of their own. GNU ld gets there by padding
     # the FILE, up to 4 KiB of nothing each time on x86-64 and 64 KiB on arm64. Its own link script with a few edits moves
     # them apart in memory only (what LLVM's lld does): same protection on every page size, no wasted bytes.
     # ld lays the file out twice, so every edit must give the same address the second time. And where alignment leaves a gap
     # between the sections of RELRO, ld would take its beginning for later than it is and leave the protection out: the first
     # of these sections (.init_array) is aligned to 128, more than all the gaps behind it together.
-    printf 'int main(void) { return 0; }\n' > "$work/probe.c"
     "$build_cc" $mode_flags $gc_ldflags -Wl,-z,separate-code -Wl,--verbose -o "$work/probe" "$work/probe.c" 2> /dev/null |
         awk '/^=====/ { n++; next } n == 1' > "$work/default.ld"
     page='CONSTANT (MAXPAGESIZE)'
@@ -192,6 +206,13 @@ else
     else # a linker with another script keeps its own layout
         rm "$work/packed.ld"
         [ "$arch_tag" = x86_64 ] || gc_ldflags="$gc_ldflags -Wl,-z,noseparate-code"
+    fi
+    # Early Cortex-A53 processors (the Raspberry Pi 3 has them) can work out a wrong address after one sequence of instructions. GNU ld can change such
+    # a place in two ways. The usual one adds a jump, and these come in blocks of 4 KB. The other one adds nothing, but reaches no further than 1 MB: if
+    # that is too little for a place, ld stops with an error.
+    a53=-Wl,--fix-cortex-a53-843419=adr
+    if [ "$arch_tag" = arm64 ] && "$build_cc" $mode_flags $gc_ldflags $a53 -o "$work/probe" "$work/probe.c" 2> /dev/null; then
+        gc_ldflags="$gc_ldflags $a53"
     fi
 fi
 
@@ -292,6 +313,12 @@ mkdir -p "$stage" || exit 1
 cp "$unstripped" "$stage/gpstiles" || exit 1
 if [ "$os_tag" = macos ]; then
     strip -x "$stage/gpstiles" || die "strip failed"
+    if [ "$arch_tag" = arm64 ]; then
+        # The signature that the linker gives a program has a checksum for each 4 KiB. These processors load 16 KiB at a time, so one for each of
+        # those is enough, as in Apple's own programs. It is 3 KB smaller.
+        codesign --force --sign - --identifier gpstiles --pagesize 16384 "$stage/gpstiles" 2> "$work/codesign.log" ||
+            die "codesign failed: $(cat "$work/codesign.log")"
+    fi
 else
     strip --strip-all "$stage/gpstiles" || die "strip failed"
 fi
@@ -411,6 +438,21 @@ run_clean demo --count 1000 --no-serve -o "$smoke/demo_smoke.gpt2" > "$smoke/dem
     die "the packaged gpstiles demo --no-serve failed"
 grep -q "points=1000 " "$smoke/demo.out" || die "demo said: $(cat "$smoke/demo.out")"
 run_clean verify "$smoke/demo_smoke.gpt2" > /dev/null || die "packaged demo .gpt2 failed verify"
+
+# Ships with a speed: values, names and tracks.
+printf 'ship,lon,lat,time,speed\nEver Given,1.5,2,1700000060,12.5\n"Anna, II",3,4,1700000000,7\nEver Given,1,2,1700000003,\nAnna II,3,4,1700000001,9\n' > "$smoke/ships.csv"
+run_clean import --lon-col lon --lat-col lat --time-col time --value speed=speed:1 --category ship=ship -o "$smoke/ships.pts" "$smoke/ships.csv" > /dev/null &&
+    run_clean build --tracks ship -o "$smoke/ships.gpt2" "$smoke/ships.pts" > /dev/null || die "the packaged gpstiles can't build ships with values"
+run_clean verify "$smoke/ships.gpt2" | grep -q " values=2 tracks=yes " || die "smoke: unexpected verify of ships"
+ships=$(run_clean export --by-track "$smoke/ships.gpt2" | cut -d, -f3-)
+[ "$ships" = 'time_utc,speed,ship
+2023-11-14T22:13:21Z,9.0,Anna II
+2023-11-14T22:13:20Z,7.0,"Anna, II"
+2023-11-14T22:13:23Z,,Ever Given
+2023-11-14T22:14:20Z,12.5,Ever Given' ] || die "smoke: the tracks are $ships"
+ships=$(run_clean count --of speed --by ship --where 'speed:8..' "$smoke/ships.gpt2")
+[ "$ships" = '{"id":"ships","of":"speed","by":"ship","groups":[{"name":"Anna II","points":1,"with_value":1,"sum":9.0,"avg":9.0000000,"least":9.0,"most":9.0},{"name":"Ever Given","points":1,"with_value":1,"sum":12.5,"avg":12.5000000,"least":12.5,"most":12.5}]}' ] ||
+    die "smoke: the values are $ships"
 
 v1_ver=$(run_clean verify "$smoke/ten.gpt") || die "smoke: gpstiles verify failed on v1 .gpt"
 echo "$v1_ver" | grep -q "ok format=1 points=10 .*checksums=none" || die "smoke: unexpected v1 verify: $v1_ver"

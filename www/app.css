@@ -148,7 +148,15 @@
   .names[open] summary::before { content: "▾"; }
   .names summary b { flex: 1; font-weight: 600; text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .names .hs-list { height: auto; max-height: 152px; margin: 3px 0; }
-  .names .hs-item input { margin: 0; accent-color: var(--accent); }
+  .hs-item input { margin: 0; accent-color: var(--accent); }
+  #who input:disabled { visibility: hidden; }
+
+  /* The tracks of those one follows: bright lines with a dark edge, so that they stand out from any colors of the points */
+  #who-actions { margin-top: 5px; white-space: nowrap; }
+  #who-actions[hidden] { display: none; }
+  .leaflet-tracks-pane { z-index: 450; pointer-events: none; filter: drop-shadow(0 0 1px #0e1117) drop-shadow(0 0 1px #0e1117); }
+  .track-name { padding: 1px 5px; background: rgba(14, 17, 23, 0.82); border: 0; border-radius: 4px; color: var(--text); font: 600 10.5px var(--mono); box-shadow: none; }
+  .track-name::before { display: none; }
 
   /* Layer chip bar & opacity */
   .chip-row { display: flex; gap: 4px; flex-wrap: nowrap; }
@@ -246,6 +254,7 @@
   #error { display: none; top: 50%; left: 50%; transform: translate(-50%, -50%); padding: 16px 20px; }
   .heat-tile canvas { display: block; }
   .behind .heat-layer, .behind .leaflet-zones-pane { filter: grayscale(1) opacity(0.5); }
+  .behind .leaflet-tracks-pane { opacity: 0.4; }
   .leaflet-zones-pane { z-index: 350; pointer-events: none; }
   body:not(.zones-on) .only-zones, .zones-on .no-zones { display: none; }
   #map .heat-tile { visibility: inherit; }

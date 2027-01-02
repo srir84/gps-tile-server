@@ -56,6 +56,7 @@ void tilefile_explain_add(const struct tilefile_explain *delta)
     t->explain.edges += delta->edges;
     t->explain.wm_extracts += delta->wm_extracts;
     t->explain.by_time += delta->by_time;
+    t->explain.by_track += delta->by_track;
 }
 
 /* Adds to one of this thread's counters (nothing to add to when the thread has no context). */
@@ -120,6 +121,11 @@ void tilefile_explain_inc_wm_extracts(uint64_t n)
 void tilefile_explain_inc_by_time(void)
 {
     COUNT_EXPLAIN(by_time, 1u);
+}
+
+void tilefile_explain_inc_by_track(void)
+{
+    COUNT_EXPLAIN(by_track, 1u);
 }
 
 struct tilefile_counts_tls {

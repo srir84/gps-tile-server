@@ -531,21 +531,22 @@ int text_utc(int64_t ts, char *out, size_t cap)
 
 const char *zonal_reason(enum zonal_status status, int *http)
 {
-    static const struct {
-        int http;
-        const char *text;
-    } why[] = {[ZONAL_OK] = {200, ""},
-               [ZONAL_NO_ZONE] = {404, "there is no zone with this id"},
-               [ZONAL_NO_TIME] = {400, "the points have no times"},
-               [ZONAL_BAD_EVERY] = {400, "every must be a multiple of the data's time step"},
-               [ZONAL_CUTS_STEP] = {422, "zones are counted by the data's time steps: begin with the first second of one, and end with the last"},
-               [ZONAL_TOO_MANY] = {422, "more than 262144 numbers: ask for less time, a longer every, or one zone"},
-               [ZONAL_CORRUPT] = {500, "the zones' table is damaged: gpstiles zones makes it again"},
-               [ZONAL_IO_ERROR] = {500, "the zones' table can't be read"},
-               [ZONAL_NO_MEMORY] = {500, "out of memory"}};
+    static const short codes[] = {[ZONAL_OK] = 200,        [ZONAL_NO_ZONE] = 404,  [ZONAL_NO_TIME] = 400, [ZONAL_BAD_EVERY] = 400, [ZONAL_CUTS_STEP] = 422,
+                                  [ZONAL_TOO_MANY] = 422, [ZONAL_CORRUPT] = 500, [ZONAL_IO_ERROR] = 500, [ZONAL_NO_MEMORY] = 500};
     if (http != NULL)
-        *http = why[status].http;
-    return why[status].text;
+        *http = codes[status];
+    switch (status) {
+    case ZONAL_OK: break;
+    case ZONAL_NO_ZONE: return "there is no zone with this id";
+    case ZONAL_NO_TIME: return "the points have no times";
+    case ZONAL_BAD_EVERY: return "every must be a multiple of the data's time step";
+    case ZONAL_CUTS_STEP: return "zones are counted by the data's time steps: begin with the first second of one, and end with the last";
+    case ZONAL_TOO_MANY: return "more than 262144 numbers: ask for less time, a longer every, or one zone";
+    case ZONAL_CORRUPT: return "the zones' table is damaged: gpstiles zones makes it again";
+    case ZONAL_IO_ERROR: return "the zones' table can't be read";
+    case ZONAL_NO_MEMORY: return "out of memory";
+    }
+    return "";
 }
 
 enum zonal_status ztable_zones(const struct ztable *t, struct text *out)

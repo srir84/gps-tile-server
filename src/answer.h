@@ -105,6 +105,8 @@ struct answer_rows {
     struct area_polygon poly;
     struct area_poly_result found; /* a polygon's rows, unless they are listed one by one */
     struct csv_form form;
+    int tracks;           /* name by name, */
+    uint64_t every;       /* and one in so many seconds */
     uint64_t total, rows; /* the points that are meant, and how many of them are given away */
 };
 

@@ -32,7 +32,7 @@ class Number:
 @dataclass(frozen=True, eq=False)
 class Category:
     """One of a few names for each point, such as a ship's type: texts, whole numbers or booleans. More than `most` different ones
-    are an error; `most` can be up to 65,535.
+    are an error; `most` can be up to 1,048,575.
 
     `source`: the name of the column that has them, or for from_numpy() an array. None, NaN, nulls and empty texts are none."""
 

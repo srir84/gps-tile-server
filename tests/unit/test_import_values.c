@@ -177,7 +177,7 @@ static void lists_that_cannot_be(void)
     cs.c[1] = cs.c[0];
     for (size_t i = 0u; i < COLUMN_NAMES; i++)
         names[i] = long_name;
-    CHECK(columns_lay_out(&cs) == 32u && columns_encode(&cs, &size) == NULL && size > COLUMNS_LARGEST);
+    CHECK(columns_lay_out(&cs) == 40u && columns_encode(&cs, &size) == NULL && size > COLUMNS_LARGEST);
     const uint64_t blocks[2] = {1u, 0u};
     struct lanes *l = NULL;
     FILE *const out = tmpfile();

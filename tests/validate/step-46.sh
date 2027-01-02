@@ -106,7 +106,7 @@ NUMBERS = r"""(async () => {
     const sum = sumOnScreen(), server = (await countBoxes(viewBoxes())).count;
     for (let i = 0; i < 40; i++) {
         const p = L.point(Math.floor(Math.random() * rect.width), Math.floor(Math.random() * rect.height)), here = numbersUnder(p);
-        const box = pixelBox(map.containerPointToLayerPoint(p)), want = box && [(await countBoxes([box])).count];
+        const box = pixelBox(map.containerPointToLayerPoint(p)) || null, want = box && [(await countBoxes([box])).count]; // above and below the map there is none
         if (box && wa) want.push((await countBoxes([box], `&t0=${wa.t0}&t1=${wa.t1}`)).count);
         if (JSON.stringify(here) !== JSON.stringify(want)) wrong.push([p, here, want]);
     }

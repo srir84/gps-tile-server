@@ -430,7 +430,7 @@ int columns_alike(const struct columns *a, const struct columns *b)
 
 struct joined {
     const unsigned char *name;
-    uint16_t *number; /* where its number in all files together is wanted */
+    uint32_t *number; /* where its number in all files together is wanted */
 };
 
 static int by_name(const void *a, const void *b)
@@ -472,7 +472,7 @@ int columns_join(const struct columns *const *each, size_t n, struct columns *al
         rc = j == NULL ? -2 : 0;
         for (size_t f = 0u; rc == 0 && f < n; f++) {
             const struct column *const its = &each[f]->c[i];
-            uint16_t *const to = map[f].to[i] = sys_malloc((its->names + 1u) * sizeof *to);
+            uint32_t *const to = map[f].to[i] = sys_malloc((its->names + 1u) * sizeof *to);
             if (to == NULL) {
                 rc = -2;
                 break;
@@ -496,7 +496,7 @@ int columns_join(const struct columns *const *each, size_t n, struct columns *al
         for (k = 0u; rc == 0 && k < names; k++) {
             if (k == 0u || compare_names(j[k - 1u].name, j[k].name) != 0)
                 c->name_at[c->names++] = j[k].name;
-            *j[k].number = (uint16_t)c->names;
+            *j[k].number = c->names;
         }
         free(j);
     }

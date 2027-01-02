@@ -15,6 +15,7 @@
 struct lanes {
     FILE *out;
     const struct columns *cs;
+    uint32_t words;           /* of a record: one point's numbers */
     uint64_t at, pages_at;    /* where the section begins, and its first page */
     uint64_t end;             /* of the blocks so far */
     uint64_t left[2], sum[2]; /* blocks that are still to come, and what the points' numbers so far add up to: by place, and by time */
@@ -22,8 +23,8 @@ struct lanes {
     uint32_t in_page; /* blocks that the pages have so far */
     uint64_t chunks;  /* written so far: the list of columns, and pages */
     uint32_t *crcs;   /* [all chunks] */
-    unsigned char *pages, *bytes[COLUMNS_MOST]; /* each column's, and its blocks */
-    size_t used[COLUMNS_MOST];
+    unsigned char *pages, *bytes[COLUMNS_ROOM]; /* each column's, and its blocks */
+    size_t used[COLUMNS_ROOM];
     uint32_t v[VALUES_BLOCK];
 };
 
@@ -68,20 +69,26 @@ enum build_status lanes_begin(FILE *out, uint64_t at, const struct columns *cs, 
 {
     size_t list = 0u;
     unsigned char *const bytes = columns_encode(cs, &list);
+    const enum build_status st = bytes == NULL ? (list > COLUMNS_LARGEST ? BUILD_TOO_MANY_NAMES : BUILD_NO_MEMORY) : lanes_begin_behind(out, at, bytes, list, 0u, cs, 1u, blocks, lanes);
+    free(bytes);
+    return st;
+}
+
+enum build_status lanes_begin_behind(FILE *out, uint64_t at, const unsigned char *bytes, size_t list, uint64_t own, const struct columns *cs, unsigned words, const uint64_t blocks[2],
+                                     struct lanes **lanes)
+{
     struct lanes *const l = sys_calloc(1u, sizeof *l);
-    const uint64_t chunks = chunks_for(cs, blocks);
-    enum build_status st = BUILD_NO_MEMORY;
+    const uint64_t chunks = own + chunks_for(cs, blocks);
     *lanes = l;
     if (l != NULL && chunks <= SIZE_MAX / sizeof *l->crcs) {
         l->crcs = sys_malloc((size_t)chunks * sizeof *l->crcs);
         l->pages = sys_calloc(1u, buffers(cs));
     }
-    if (l == NULL || bytes == NULL || l->crcs == NULL || l->pages == NULL) {
-        st = list > COLUMNS_LARGEST ? BUILD_TOO_MANY_NAMES : BUILD_NO_MEMORY;
-        goto done;
-    }
+    if (l == NULL || l->crcs == NULL || l->pages == NULL)
+        return BUILD_NO_MEMORY;
     l->out = out;
     l->cs = cs;
+    l->words = words;
     l->at = at;
     l->pages_at = at + list;
     l->end = l->pages_at + (chunks - 1u) * VALUES_PAGE;
@@ -91,12 +98,19 @@ enum build_status lanes_begin(FILE *out, uint64_t at, const struct columns *cs, 
     l->bytes[0] = l->pages + cs->n * VALUES_PAGE;
     for (uint32_t c = 1u; c < cs->n; c++)
         l->bytes[c] = l->bytes[c - 1u] + room_for(&cs->c[c - 1u]);
-    l->crcs[l->chunks++] = (uint32_t)crc32(0u, bytes + 4, (uInt)(list - 4u));
+    l->crcs[0] = (uint32_t)crc32(0u, bytes + 4, (uInt)(list - 4u));
+    l->chunks = 1u + own;
     /* The pages are written into the gap behind the list. */
-    st = sys_fwrite(bytes, 1u, list, out) == list && sys_fseeko(out, (off_t)l->end, SEEK_SET) == 0 ? BUILD_OK : BUILD_WRITE_ERROR;
-done:
-    free(bytes);
-    return st;
+    return sys_fwrite(bytes, 1u, list, out) == list && sys_fseeko(out, (off_t)l->end, SEEK_SET) == 0 ? BUILD_OK : BUILD_WRITE_ERROR;
+}
+
+enum build_status lanes_page(struct lanes *l, uint64_t k, const unsigned char page[VALUES_PAGE])
+{
+    l->crcs[1u + k] = (uint32_t)crc32(0u, page, VALUES_PAGE - 4u);
+    return sys_fseeko(l->out, (off_t)(l->pages_at + k * VALUES_PAGE), SEEK_SET) == 0 && sys_fwrite(page, 1u, VALUES_PAGE, l->out) == VALUES_PAGE &&
+                   sys_fseeko(l->out, (off_t)l->end, SEEK_SET) == 0
+               ? BUILD_OK
+               : BUILD_WRITE_ERROR;
 }
 
 /* Writes the blocks that wait, and the pages that say where they are. */
@@ -126,14 +140,14 @@ enum build_status lanes_block(struct lanes *l, const uint64_t *values, size_t n)
     const unsigned order = l->left[0] == 0u;
     if (l->left[order] == 0u || n == 0u || n > VALUES_BLOCK)
         return BUILD_WRITE_ERROR;
-    for (size_t i = 0u; i < n; i++)
+    for (size_t i = 0u; i < n * l->words; i++)
         l->sum[order] += values[i];
     for (uint32_t c = 0u; c < l->cs->n; c++) {
         const struct column *const column = &l->cs->c[c];
         unsigned char *const r = l->pages + c * VALUES_PAGE + 8u + l->in_page * VALUES_ENTRY;
         struct values_entry e;
         for (size_t i = 0u; i < n; i++) {
-            l->v[i] = column_number(column, values[i]);
+            l->v[i] = column_number(column, values[i * l->words + column->word]);
             if (l->v[i] > column_most(column))
                 return BUILD_BAD_VALUE;
         }

@@ -42,8 +42,9 @@ enum route_kind {
     ROUTE_HISTOGRAM, /* GET /api/datasets/{id}/histogram?(bbox=w,s,e,n|poly=lon0,lat0,...)&bins=64|128|256 */
     ROUTE_HOTSPOTS,  /* GET /api/datasets/{id}/hotspots[?bbox=w,s,e,n][&t0=&t1=][&t0b=&t1b=][&k=1..8][&v=] */
     ROUTE_ZONAL,     /* GET /api/datasets/{id}/zonal[?zones=SET[&t0=&t1=][&every=SECONDS][&zone=ID][&format=json|csv|gpzone][&zv=]] */
-    ROUTE_VALUES,    /* GET /api/datasets/{id}/values?[bbox=|poly=][&of=COLUMN][&by=CATEGORY|&every=SECONDS][&where=][&t0=&t1=][&format=json|csv] */
-    ROUTE_EXPORT,    /* GET /api/datasets/{id}/export.csv?(bbox=...|poly=...)[&limit=N][&t0=&t1=][&where=][&include_time=1][&include_values=1] */
+    ROUTE_VALUES,    /* GET /api/datasets/{id}/values?[bbox=|poly=][&of=COLUMN][&by=CATEGORY[&limit=N]|&every=SECONDS][&where=][&t0=&t1=][&format=json|csv] */
+    ROUTE_EXPORT,    /* GET /api/datasets/{id}/export.csv?(bbox=...|poly=...)[&limit=N][&t0=&t1=][&where=][&include_time=1][&include_values=1], or for tracks
+                      * ...?order=track[&every=SECONDS][&bbox=|poly=]... */
     ROUTE_METRICS,   /* GET /metrics (Prometheus text exposition, reactor-inline) */
     ROUTE_HEALTHZ,   /* GET /healthz (JSON readiness/health probe, reactor-inline) */
     ROUTE_NOT_FOUND,
@@ -60,7 +61,8 @@ struct route {
     const char *message;         /* why, for the error kinds */
     const struct www_file *file; /* ROUTE_FILE */
     struct area_box box;         /* ROUTE_COUNT, ROUTE_HISTOGRAM, ROUTE_HOTSPOTS, ROUTE_EXPORT */
-    uint64_t limit;              /* ROUTE_EXPORT: at most this many rows */
+    uint64_t limit;              /* ROUTE_EXPORT: at most this many rows; ROUTE_VALUES: names, or 0 */
+    int tracks;                  /* ROUTE_EXPORT: 1 for order=track */
     uint32_t hist_bins;          /* ROUTE_HISTOGRAM: requested bins (64, 128, or 256) */
     uint32_t hotspot_k;          /* ROUTE_HOTSPOTS: requested top-K (1..8, default 5) */
     int has_time;                /* 1 when ?t0=...&t1=... is set on TILE, COUNT, HOTSPOTS, or EXPORT */
@@ -78,10 +80,10 @@ struct route {
     char zones[SERVER_MAX_ID + 1]; /* ROUTE_ZONAL: the name of a set of zones, or "" to list them */
     char zone[ZONES_MOST_ID + 1];  /* only this one, or "" */
     char zv[SERVER_VTAG_LEN + 1];  /* the version that the zones must have, or "" */
-    uint64_t every;                /* seconds, or 0; ROUTE_ZONAL and ROUTE_VALUES */
+    uint64_t every;                /* seconds, or 0; ROUTE_ZONAL, ROUTE_VALUES and ROUTE_EXPORT */
     enum { ZONAL_JSON, ZONAL_CSV, ZONAL_SHAPES } format;
     const char *where;         /* decoded ?where=, in the caller's buffer, or NULL. Which columns and names there are, workers know */
-    char of[COLUMN_NAME + 1u]; /* a column of numbers, or "" */
+    char of[COLUMN_NAME + 1u]; /* a column, or "" */
     char by[COLUMN_NAME + 1u]; /* a category, or "" */
     int include_values;        /* ROUTE_EXPORT */
 };

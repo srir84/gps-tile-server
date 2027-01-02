@@ -291,7 +291,7 @@ async function main() {
       try {
         const vrc = mod._gpsw_verify_handle(handle, BigInt(size));
         if (c.expect === "ok") {
-          if ((c.sections || []).every((name) => ["TORD", "SECS", "VALS"].includes(name))) {
+          if ((c.sections || []).every((name) => ["TORD", "SECS", "VALS", "TRAK"].includes(name))) {
             assert.equal(vrc, 0, `golden ${c.name} failed verify: ${lastErr()}`);
             const info = JSON.parse(takeOut().toString("utf8"));
             assert.equal(info.points, c.count, `golden ${c.name} count`);
@@ -310,6 +310,7 @@ async function main() {
           // Some of these must not even be opened (as in tests/unit/test_format_golden.c); the rest is found when its bytes are used, or by verify alone.
           const openErr = c.error_match || "", atOnce = c.name.startsWith("gpt2_values_")
             ? /head of the list|wrong name|can't be what|too long, or empty|don't fill their room|behind the last name|out of order$|isn't UTF-8|control character|more than 64 bits|sum of all points|chunk 0 CRC-32|no room for the pages|without times/.test(openErr) && !openErr.startsWith("points 0")
+            : c.name.startsWith("gpt2_tracks_") ? /more than 2\^32|without the points' seconds|names no category|chunk 0 CRC-32|no room for the pages/.test(openErr)
             : /magic|version|flag|reserved|later bucket|the one for buckets|outside the epoch slot|grid_anchor|header CRC|directory CRC|pyramid index|alignment padding|wm_bits|max_pixel|gap or overlap/i.test(openErr);
           if (atOnce) {
             const badDs = withCString("bad", (idp) => mod._gpsw_open(handle, BigInt(size), idp, 0));
@@ -404,7 +405,7 @@ async function main() {
       if (opened !== 0) closeFsHandle(table.handle);
     }
   }
-  assert.equal(goldenGpt, 183, "expected 183 gpt/gpt2 golden vectors");
+  assert.equal(goldenGpt, 225, "expected 225 gpt/gpt2 golden vectors");
   assert.equal(goldenSidecars, 113, "expected 113 sidecar golden vectors");
   assert.equal(goldenTables, 95, "expected 95 golden tables of zones");
   assert.equal(goldenCounts, 40, "expected 40 counts golden vectors");
@@ -463,6 +464,7 @@ async function main() {
     execFileSync(BIN, ["import", "--lon-col", "lon", "--lat-col", "lat", "--time-col", "time", "--value", "speed=speed:1:0..60", "--category", "kind=kind",
       "-o", path.join(tmp, "cargo.pts"), path.join(tmp, "cargo.csv")]);
     execFileSync(BIN, ["build", "--time-step", String(tStep), "-o", fGpt2Cargo, path.join(tmp, "cargo.pts")]);
+    execFileSync(BIN, ["build", "--time-step", String(tStep), "--tracks", "kind", "-o", path.join(tmp, "voyages.gpt2"), path.join(tmp, "cargo.pts")]);
 
     // 8,000 untimed points for v1 .gpt & untimed v2 .gpt2
     const N_PLAIN = 8000;
@@ -523,6 +525,7 @@ async function main() {
       { id: "dense-both", path: fGpt2Both, timed: true, tMin: tBase, tStep, tBuckets: 100, bounds: [-74.05, 40.68, -73.90, 40.82] },
       { id: "dense-exact", path: fGpt2Exact, timed: true, bounds: [-74.05, 40.68, -73.90, 40.82] },
       { id: "cargo", path: fGpt2Cargo, timed: true, bounds: [-74.05, 40.68, -73.90, 40.82] },
+      { id: "voyages", path: path.join(tmp, "voyages.gpt2"), timed: true, bounds: [-74.05, 40.68, -73.90, 40.82] },
       { id: "multi-seg", path: fManGpsm, timed: true, isManifest: true, manDir, files: 2, bounds: [-74.05, 40.68, -73.90, 40.82] },
       { id: "multi-rolled", path: fRolledGpsm, timed: true, isManifest: true, manDir: rolledDir, files: 3, bounds: [-74.05, 40.68, -73.90, 40.82] },
     ];
@@ -748,22 +751,26 @@ async function main() {
         note("export", d, useTime);
       }
 
-      // 2h. 300 questions about values: of all points, by name or by time; counts, rows, pictures and sums of a tile's pixels, with and without conditions
-      const cargo = opened.get("cargo"), escape = (name) => encodeURIComponent(name.replace(/[%,;]/g, (c) => `%${c.charCodeAt(0).toString(16)}`));
+      // 2h. 300 questions about values: of all points, by name or by time; counts, rows, pictures and sums of a tile's pixels, with and without conditions; how many different names
+      // there are, those with the most points, and the tracks of a file that has them
+      const escape = (name) => encodeURIComponent(name.replace(/[%,;]/g, (c) => `%${c.charCodeAt(0).toString(16)}`));
       for (let i = 0; i < 300; i++) {
+        const cargo = opened.get(oneIn(2) ? "voyages" : "cargo"), api = `/api/datasets/${cargo.id}`, tracks = cargo.id === "voyages" && oneIn(2);
         const low = rng.int(0, 30), named = kinds.filter(() => oneIn(2)), query = (...parts) => `?${parts.filter(Boolean).join("&")}`;
         const speed = ["speed:any", "speed:", `speed:${low}..${low + rng.int(0, 15)}`, `speed:${low}.5,40..`][rng.int(0, 3)], kind = `kind:${named.map(escape).join()}`;
-        const where = oneIn(4) ? "" : `where=${[speed, kind, `${speed};${kind}`][rng.int(0, 2)]}`, of = oneIn(2) ? "of=speed" : "";
-        const [t0, t1] = randWindow(cargo), time = oneIn(2) ? `t0=${t0}&t1=${t1}` : "", box = `bbox=${randBox(cargo)}`, split = ["by=kind", `every=${oneIn(2) ? tStep * rng.int(1, 30) : rng.int(50, 5000)}`, ""][rng.int(0, 2)];
+        const where = oneIn(4) ? "" : `where=${[speed, kind, `${speed};${kind}`][rng.int(0, 2)]}`, of = ["of=speed", "of=kind", ""][rng.int(0, 2)];
+        const [t0, t1] = randWindow(cargo), time = oneIn(2) ? `t0=${t0}&t1=${t1}` : "", box = `bbox=${randBox(cargo)}`, split = [oneIn(2) ? "by=kind" : `by=kind&limit=${rng.int(1, 7)}`, `every=${oneIn(2) ? tStep * rng.int(1, 30) : rng.int(50, 5000)}`, ""][rng.int(0, 2)];
         const { z, x, y } = tileForLonLat(rng.float(cargo.bounds[0], cargo.bounds[2]), rng.float(cargo.bounds[1], cargo.bounds[3]), rng.int(8, 16));
-        await compare(cargo, [`/api/datasets/cargo/values${query(oneIn(4) ? "" : box, time, where, of, split, oneIn(3) && "format=csv")}`, `/api/datasets/cargo/count${query(box, time, where)}`,
-          `/api/datasets/cargo/export.csv${query(box, time, where, "include_values=1", oneIn(2) && "include_time=1", `limit=${rng.int(1, 500)}`)}`,
-          `/tiles/cargo/${z}/${x}/${y}.counts${query(time, where, of)}`, `/tiles/cargo/${z}/${x}/${y}.png${query(time, where)}`][i % 5]);
+        const order = tracks && `order=track${oneIn(2) ? `&every=${rng.int(1, 5000)}` : ""}`;
+        await compare(cargo, [`${api}/values${query(oneIn(4) ? "" : box, time, where, of, split, oneIn(3) && "format=csv")}`, `${api}/count${query(box, time, where)}`,
+          `${api}/export.csv${query(tracks && oneIn(3) ? "" : box, time, where, order, "include_values=1", oneIn(2) && "include_time=1", `limit=${rng.int(1, 500)}`)}`,
+          `/tiles/${cargo.id}/${z}/${x}/${y}.counts${query(time, where, of)}`, `/tiles/${cargo.id}/${z}/${x}/${y}.png${query(time, where)}`][i % 5]);
+        checked.tracks = (checked.tracks || 0) + (tracks && i % 5 === 2);
         checked.values = (checked.values || 0) + 1;
       }
 
-      const totalQueries = Object.values(checked).reduce((a, b) => a + b, 0);
-      assert.equal(totalQueries, 2400);
+      const totalQueries = Object.values(checked).reduce((a, b) => a + b, 0) - checked.tracks;
+      assert.ok(totalQueries === 2400 && checked.tracks > 5, JSON.stringify(checked));
       for (const d of dsList) {
         for (const kind of ["counts", "png", "count", "hotspots", "export"]) {
           for (const useTime of d.timed ? [true, false, ...(["png", "hotspots"].includes(kind) ? ["two"] : [])] : [false]) {
@@ -836,6 +843,19 @@ async function main() {
     assert.deepEqual(told(askWasm(dsSb, "/tiles/sbflip/0/0/0.png")), [500, "corrupt dataset", 0]);
     mod._gpsw_close(dsSb);
     closeFsHandle(fhSb.handle);
+
+    // An export is made in the browser's memory: more than 128 MiB of rows are refused, whatever limit= says, and the next answer is whole.
+    const longName = '"'.repeat(200), wide = path.join(tmp, "wide.csv"), wideFile = path.join(tmp, "wide.gpt2");
+    fs.writeFileSync(wide, "lon,lat,time,name\n" + `7.5,47.5,1700000000,"${longName.repeat(2)}"\n`.repeat(330000)); // a quotation mark is written twice
+    execFileSync(BIN, ["import", "--lon-col", "lon", "--lat-col", "lat", "--time-col", "time", "--category", "name=name", "-o", path.join(tmp, "wide.pts"), wide]);
+    execFileSync(BIN, ["build", "--time-step", "60", "-o", wideFile, path.join(tmp, "wide.pts")]);
+    const fhWide = openFsHandle(wideFile), dsWide = withCString("wide", (idp) => mod._gpsw_open(fhWide.handle, BigInt(fhWide.size), idp, 0));
+    const wideExport = (limit) => askWasm(dsWide, `/api/datasets/wide/export.csv?bbox=7,47,8,48&include_values=1&limit=${limit}`);
+    assert.deepEqual(told(wideExport(1000000)), [422, "the export takes more memory than a browser has for it: pass a smaller limit", 0]);
+    const wideRows = wideExport(2);
+    assert.deepEqual([wideRows.status, Buffer.from(wideRows.body).toString().split("\n").map((row) => row.length)], [200, [12, 427, 427, 0]]); // 11 + 12 digits and points, 2 commas, and 402 of the name
+    mod._gpsw_close(dsWide);
+    closeFsHandle(fhWide.handle);
     console.log(`  ok  100/100 single-bit flips rejected identically by native & WASM verify + runtime corrupt latch proven`);
 
     // ---- 4. Simulated NotReadableError (-EIO) fail-closed mutation latch ----
@@ -1046,7 +1066,7 @@ async function main() {
       const routes = [
         ["count", "", "count takes bbox or poly and optional t0, t1, where, snapshot"],
         ["histogram", "&bins=64", "histogram takes bbox or poly, bins and optional snapshot"],
-        ["export.csv", "&limit=5", "export takes bbox or poly, optional limit, t0, t1, where, include_time, include_values, snapshot"],
+        ["export.csv", "&limit=5", "export takes bbox or poly, optional limit, order, every, t0, t1, where, include_time, include_values, snapshot"],
       ];
       try {
         const mock = (p) => new MockFile(path.basename(p), fs.readFileSync(p));
@@ -1208,7 +1228,7 @@ async function main() {
           const list = JSON.parse(dec.decode((await compareZonal(d.id, "", 200)).body));
           assert.deepEqual(list.zones.map((z) => [z.name, z.count]), [["a-0_z", 2], ["areas", 13]]);
           const { min, max, step, grid } = d.timed ? JSON.parse(dec.decode(httpCall({ pathname: "/api/datasets" }).body)).datasets.find((x) => x.id === d.id).time : {};
-          assert.equal(grid !== undefined, d.id === "dense-exact"); // then a part of a step can't be counted: that is refused (422)
+          assert.equal(grid !== undefined, ["dense-exact", "voyages"].includes(d.id)); // then a part of a step can't be counted: that is refused (422)
           const answers = { 200: 0, 422: 0 };
           for (let i = 0; i < 60 || (i < 600 && grid !== undefined && answers[422] < 5); i++) { // which are refused is drawn by lot
             let query = `?zones=${rng.int(0, 3) ? "areas" : "a-0_z"}`;
@@ -1306,10 +1326,11 @@ async function main() {
           ["/api/datasets/my-drop/", ["count", "count?bbox=-1,-1,1,1%00x", "count?bbox=-1,-1,1,1&bbox=-1,-1,1,1", "histogram?bbox=-1,-1,1,1", "histogram?bbox=-1,-1,1,1&bins=99", "histogram?bbox=-1,-1,1,1&bins=64&t0=1&t1=2", "hotspots?bbox=",
             "hotspots?k=9", "hotspots?k=0", "hotspots?snapshot=1", "export.csv", "export.csv?bbox=-1,-1,1,1&limit=0", "export.csv?bbox=-1,-1,1,1&include_time=2", "export.csv?bbox=-1,-1,1,1&include_values=1", "values?of=speed", "values?by=kind", "count?bbox=-1,-1,1,1&where=speed:1"]],
           ["/api/datasets/untimed/", ["export.csv?bbox=-1,-1,1,1&include_time=1", "values?every=300", "histogram?bbox=0,0,1,1&bins=64"]],
-          ["/api/datasets/cargo/", ["values?of=kind", "values?by=speed", "values?of=none", "values?of=UP", "values?of=", "values?by=kind&every=300", "values?every=0", "values?every=x", "values?format=xml", "values?bbox=0,0,1", "values?t0=1",
+          ["/api/datasets/cargo/", ["values?limit=1", "values?by=kind&limit=0", "values?by=kind&limit=65537", "values?every=300&limit=5", "export.csv?order=track", "export.csv?order=place&bbox=0,0,1,1",
+            "export.csv?bbox=0,0,1,1&every=60", "export.csv?bbox=0,0,1,1&order=track&every=0", "values?by=speed", "values?of=none", "values?of=UP", "values?of=", "values?by=kind&every=300", "values?every=0", "values?every=x", "values?format=xml", "values?bbox=0,0,1", "values?t0=1",
             "values?snapshot=old", "values?other=1", "values?of=speed&of=speed", "values?where=", "values?where=speed", "values?where=speed:x", "values?where=speed:5..1", "values?where=kind:Nobody", "values?where=kind:Cargo;kind:Tanker", "values?where=size:1", "values?where=%",
             `values?where=${"a".repeat(1001)}`, "values?where=speed:1&where=speed:2", "count?bbox=0,0,1,1&where=kind:Nobody", "export.csv?bbox=0,0,1,1&include_values=2", "export.csv?bbox=0,0,1,1&include_values=%", "histogram?bbox=0,0,1,1&bins=64&where=speed:1", "zonal?zones=other"]],
-          ["/tiles/cargo/", ["0/0/0.png?where=speed", "0/0/0.png?of=speed", "0/0/0.counts?of=kind", "0/0/0.counts?where=kind:Nobody"]]].flatMap(([begin, those]) => those.map((rest) => begin + rest));
+          ["/tiles/cargo/", ["0/0/0.png?where=speed", "0/0/0.png?of=speed", "0/0/0.counts?of=cargo", "0/0/0.counts?where=kind:Nobody"]]].flatMap(([begin, those]) => those.map((rest) => begin + rest));
         for (const target of wrong) for (const method of ["GET", "HEAD"]) {
           const [pathname, search = ""] = target.split(/(?=\?)/), nat = await httpGet(strict.port, target, method), got = httpCall({ method, pathname, search });
           const text = (body) => Buffer.from(body).toString().replace(/version is now [0-9a-f]{32}/, "version is now V");

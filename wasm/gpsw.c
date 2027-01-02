@@ -775,8 +775,8 @@ static int ask_rows(struct gpsw_ds *ds, const struct route *r, int only_head, in
         rc = answer_rows_give(&ds->src, &rows, add_row, &out);
     int status = answer_status(rc, &why);
     if (status == 200 && out.text.failed) {
-        status = 500;
-        why = "export exceeded memory limit";
+        status = 422;
+        why = "the export takes more memory than a browser has for it: pass a smaller limit";
     }
     if (status != 200) {
         free(out.text.data);

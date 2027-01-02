@@ -49,16 +49,21 @@ ALL_CFLAGS  = $(WARN) $(MODE_FLAGS) -fvisibility=hidden -ffunction-sections -fda
 # Clang's -O2 copies loops and functions so often that the kernels get a third larger. On macOS that gains nothing (18 kinds of query
 # take the same processor time with -Os, `verify` 3% more), on Linux only in wm: so it builds the other kernels, except for64 and values,
 # with -Os. In these three it neither unrolls nor vectorizes loops: that makes them up to a third larger and no faster (step 50).
-SMALLEST_OBJ = $(patsubst %,$(B)/obj/src/%.o,main cli server route answer demo unpack manifest mapstats parallel tempfile tilefile build verify zones ztable seconds columns lanes pts names)
+SMALLEST_OBJ = $(patsubst %,$(B)/obj/src/%.o,main cli server route answer demo manifest mapstats parallel tempfile tilefile build verify zones ztable seconds columns lanes pts names sorter tracks)
 CLANG       := $(findstring clang,$(shell $(CC) --version 2>/dev/null))
-KERNELS     := gpt2 radix render cache geo threadctx $(if $(findstring Darwin,$(UNAME_S)),wm)
-COLD_OBJ     = $(patsubst %,$(B)/obj/src/%.o,import area ahead countswire measure listing csv $(if $(CLANG),$(KERNELS)))
+KERNELS     := gpt2 radix render cache geo threadctx unpack $(if $(findstring Darwin,$(UNAME_S))$(filter 1,$(RELEASE)),wm)
+COLD_OBJ     = $(patsubst %,$(B)/obj/src/%.o,import area ahead countswire measure listing csv $(if $(CLANG),$(KERNELS)) $(if $(TINY),for64 values))
 OZ          := $(shell $(CC) -Oz -E -x c /dev/null > /dev/null 2>&1 && echo -Oz || echo -Os)
 TIGHT       := $(if $(CLANG),-fno-unroll-loops -fno-vectorize -fno-slp-vectorize)
-# A release's program (make RELEASE=1, as tools/release.sh does) is 4 to 21 KB smaller: GCC and Apple's clang go over the whole of it once more when they
-# link it. Clang on Linux would make it larger so. Not the library: its .a is for any compiler.
-WHOLE       := $(if $(filter 1,$(RELEASE)),$(if $(CLANG),$(if $(findstring Darwin,$(UNAME_S)),-flto),-flto -flto-partition=one))
-COLD_CFLAGS     = $(if $(findstring -fsanitize,$(MODE_FLAGS)),$(ALL_CFLAGS),$(ALL_CFLAGS) -Os)
+# A release's program (make RELEASE=1, as tools/release.sh does) is 6 to 16 KB smaller: GCC and Apple's clang go over the whole of it once more when they
+# link it. Clang on Linux would make it larger so. There it copies fewer functions into others, and every file is built with -Oz; nobody downloads that
+# one (step 51). Not the library: its .a is for any compiler.
+TINY :=
+ifeq ($(RELEASE),1)
+TINY := $(if $(CLANG),$(if $(findstring Darwin,$(UNAME_S)),,1))
+WHOLE := $(if $(CLANG),$(if $(TINY),-DGPSTILES_SMALLEST -mllvm -inline-threshold=0 -Wno-unused-command-line-argument,-flto),-flto -flto-partition=one)
+endif
+COLD_CFLAGS     = $(if $(findstring -fsanitize,$(MODE_FLAGS)),$(ALL_CFLAGS),$(ALL_CFLAGS) $(if $(TINY),$(OZ),-Os))
 SMALLEST_CFLAGS = $(if $(findstring -fsanitize,$(MODE_FLAGS)),$(ALL_CFLAGS),$(ALL_CFLAGS) $(OZ))
 
 SRC      := $(filter-out src/lib.c src/arrow.c,$(wildcard src/*.c))
@@ -67,7 +72,7 @@ UNIT_SRC := $(wildcard tests/unit/*.c) tests/check.c
 FUZZ_SRC := tests/fuzz/fuzz_for64.c tests/fuzz/fuzz_gpt2.c tests/fuzz/fuzz_wm.c tests/fuzz/fuzz_http.c tests/fuzz/fuzz_import.c tests/fuzz/fuzz_counts.c tests/fuzz/fuzz_manifest.c tests/fuzz/fuzz_zones.c
 
 # The browser reader's sources (make wasm), and the program that tries them on this machine (tests/e2e/test_remote.py).
-WASM_SRC := src/gpt2.c src/wm.c src/for64.c src/geo.c src/area.c src/render.c src/countswire.c src/tilefile.c src/threadctx.c src/cache.c src/import.c src/verify.c src/manifest.c src/mapstats.c src/ztable.c src/seconds.c src/columns.c src/lanes.c src/names.c src/values.c src/measure.c src/listing.c src/csv.c src/route.c src/answer.c wasm/io_wasm.c wasm/remote.c wasm/pixels.c wasm/gpsw.c
+WASM_SRC := src/gpt2.c src/wm.c src/for64.c src/geo.c src/area.c src/render.c src/countswire.c src/tilefile.c src/threadctx.c src/cache.c src/import.c src/verify.c src/manifest.c src/mapstats.c src/ztable.c src/seconds.c src/columns.c src/lanes.c src/names.c src/values.c src/tracks.c src/sorter.c src/radix.c src/measure.c src/listing.c src/csv.c src/route.c src/answer.c wasm/io_wasm.c wasm/remote.c wasm/pixels.c wasm/gpsw.c
 WASM_OBJ  = $(patsubst %.c,$(B)/obj/wasm/%.o,$(WASM_SRC))
 
 # The map page, Leaflet and the command line's help, packed into the program (src/www.h, tools/embed.sh).
@@ -87,13 +92,13 @@ LIB_UNLOAD_BIN  := $(B)/tests/unload
 REMOTE_TEST_BIN := $(B)/tests/remote
 SIDECAR_REPLAY_BIN := $(B)/tests/sidecar_replay
 # Test-only fault-injection flags (linked only into build/*/tests/{fault_unit,gpstiles-fi}).
-FAULT_CFLAGS     = $(ALL_CFLAGS) -DGPSTILES_FAULT_INJECT -DZONES_MOST_PIECES=64u -DZONES_LEAST_POINTS=40000u -DSECONDS_AT_ONCE=256u -DSHARE_NS=2000u -DTIMES_AT_ONCE=2048u -DLONGEST_RUN=100u -DWM_STAGE_SIZE=4096u -DINTERVALS_MOST=12000u -DMEASURE_MOST=134217728u -Itests/fault -Dfree=fi_free
+FAULT_CFLAGS     = $(ALL_CFLAGS) -DGPSTILES_FAULT_INJECT -DZONES_MOST_PIECES=64u -DZONES_LEAST_POINTS=40000u -DSECONDS_AT_ONCE=256u -DSHARE_NS=2000u -DTIMES_AT_ONCE=2048u -DLONGEST_RUN=100u -DWM_STAGE_SIZE=4096u -DINTERVALS_MOST=12000u -DMEASURE_MOST=134217728u -DTRACKS_LEAST=65536u -DPAIRS_MOST=60000u -DPAIRS_AT_ONCE=1024u -DPIECES_AT_ONCE=500u -Itests/fault -Dfree=fi_free
 
 objects = $(patsubst %.c,$(B)/obj/%.o,$(1))
 
 # libgpstiles, include/gpstiles.h (make lib): the same sources once more, position-independent and without threads of their
 # own. Everything but gpstiles_*() stays hidden: in the .a too, which is one object that has been linked already.
-SO_SRC    := $(patsubst %,src/%.c,ahead area arrow build cache columns for64 geo gpt2 import lanes lib listing manifest mapstats measure names parallel pts radix rows seconds tempfile threadctx tilefile values verify wm zones ztable)
+SO_SRC    := $(patsubst %,src/%.c,ahead area arrow build cache columns for64 geo gpt2 import lanes lib listing manifest mapstats measure names parallel pts radix rows seconds sorter tempfile threadctx tilefile tracks values verify wm zones ztable)
 SO_OBJ    := $(patsubst %.c,$(B)/obj/so/%.o,$(SO_SRC))
 SO_CFLAGS  = $(ALL_CFLAGS) -fPIC -DGPSTILES_LIB '-DGPSTILES_API=__attribute__((visibility("default")))'
 ifeq ($(UNAME_S),Darwin)

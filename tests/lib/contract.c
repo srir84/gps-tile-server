@@ -42,6 +42,7 @@
 #define CORRUPT GPSTILES_ERR_CORRUPT
 #define NO_TIME GPSTILES_ERR_NO_TIME
 #define NO_VALUES GPSTILES_ERR_NO_VALUES
+#define NO_TRACKS GPSTILES_ERR_NO_TRACKS
 #define CANCEL GPSTILES_ERR_CANCELLED
 #define DONE GPSTILES_DONE
 typedef gpstiles_dataset Dataset;
@@ -1716,6 +1717,7 @@ typedef struct {
     Ship *s;
     size_t n;
     uint32_t step, segments, kinds;
+    bool tracks;
     int64_t first, last;
     char kind[MOST_KINDS][KIND_TEXT]; // in the order of their bytes, as a condition has them
 } Ships;
@@ -1762,6 +1764,27 @@ static int compare_ship(const void *a, const void *b)
     for (unsigned i = 0; !c && i < VALUES; i++)
         c = compare_time(&s->v[i], &t->v[i]);
     return c;
+}
+
+// First those without a kind, then kind by kind, and each one's points by time, and at one time by place.
+static int compare_track(const void *a, const void *b)
+{
+    const Ship *s = a, *t = b;
+    int64_t of_s = s->v[KIND] == NOTHING ? 0 : s->v[KIND], of_t = t->v[KIND] == NOTHING ? 0 : t->v[KIND];
+    if (of_s != of_t || s->p.t != t->p.t)
+        return of_s != of_t ? (of_s > of_t) - (of_s < of_t) : (s->p.t > t->p.t) - (s->p.t < t->p.t);
+    for (unsigned bit = 32; bit--;) { // a place's number has the bits of x and y in turns, and y's comes first
+        if ((s->p.y ^ t->p.y) >> bit & 1)
+            return s->p.y >> bit & 1 ? 1 : -1;
+        if ((s->p.x ^ t->p.x) >> bit & 1)
+            return s->p.x >> bit & 1 ? 1 : -1;
+    }
+    for (unsigned i = 0; i < VALUES; i++) { // and at last their values, the first column first; none comes before all others
+        int64_t x = s->v[i], y = t->v[i];
+        if (x != y)
+            return x == NOTHING ? -1 : y == NOTHING ? 1 : x < y ? -1 : 1;
+    }
+    return 0;
 }
 
 static Ships *read_ships(uint32_t step, uint32_t segments, int64_t origin)
@@ -1889,8 +1912,9 @@ static void ship_tile(Dataset *ds, const Where *w, const Ship *r, size_t n, unsi
 {
     uint64_t *want = allocate(CELLS, sizeof *want), *with = allocate(CELLS, sizeof *with), *got = allocate(CELLS, sizeof *got);
     int64_t *sum = allocate(CELLS, sizeof *sum), *sums = allocate(CELLS, sizeof *sums);
+    uint32_t *kinds = allocate(CELLS, sizeof *kinds);
     uint64_t all = 0, all_with = 0, total = 0;
-    unsigned of = below(2) ? SPEED : DEPTH;
+    unsigned of = below(VALUES);
     for (size_t i = 0; i < n; i++) {
         uint32_t a = r[i].p.x >> (24 - z), b = r[i].p.y >> (24 - z);
         if (a / 256 != x || b / 256 != y)
@@ -1901,7 +1925,8 @@ static void ship_tile(Dataset *ds, const Where *w, const Ship *r, size_t n, unsi
         if (r[i].v[of] != NOTHING) {
             with[cell]++;
             all_with++;
-            sum[cell] += r[i].v[of];
+            sum[cell] += of == KIND ? !(kinds[cell] >> (r[i].v[KIND] - 1) & 1) : r[i].v[of];
+            kinds[cell] |= 1u << (r[i].v[KIND] == NOTHING ? 0 : r[i].v[KIND] - 1);
         }
     }
     if (OK(gpstiles_tile_counts(ds, z, x, y, w, got, &total, &error)))
@@ -1913,13 +1938,13 @@ static void ship_tile(Dataset *ds, const Where *w, const Ship *r, size_t n, unsi
     free(got);
     free(sum);
     free(sums);
+    free(kinds);
 }
 
 // What is told of all ships, of each kind, or of each span of time.
 static void ship_groups(Dataset *ds, const Ships *f, const Where *w, const Ship *r, size_t n, unsigned how)
 {
-    static const int columns_of_numbers[] = {-1, SPEED, DEPTH};
-    int of = columns_of_numbers[below(3)];
+    int of = (int)below(VALUES + 1) - 1;
     gpstiles_measure m = INIT(gpstiles_measure);
     m.of = of < 0 ? NULL : value_names[of];
     m.by = how == 1 ? "kind" : NULL;
@@ -1933,11 +1958,20 @@ static void ship_groups(Dataset *ds, const Ships *f, const Where *w, const Ship 
         groups = end < begin ? 1 : (uint32_t)((end - begin) / (int64_t)m.every) + 1;
     }
     gpstiles_sums *want = allocate(groups, sizeof *want), *got = allocate(groups + 1, sizeof *got);
+    uint32_t *kinds = allocate(groups, sizeof *kinds);
     for (size_t i = 0; i < n; i++) {
-        gpstiles_sums *s = &want[how == 1 ? (r[i].v[KIND] == NOTHING ? 0 : r[i].v[KIND]) : m.every ? (r[i].p.t - begin) / (int64_t)m.every : 0];
+        int64_t group = how == 1 ? (r[i].v[KIND] == NOTHING ? 0 : r[i].v[KIND]) : m.every ? (r[i].p.t - begin) / (int64_t)m.every : 0;
+        gpstiles_sums *s = &want[group];
         s->points++;
         if (of < 0 || r[i].v[of] == NOTHING)
             continue;
+        if (of == KIND) { // how many different ones
+            uint32_t bit = 1u << (r[i].v[KIND] - 1);
+            s->with_value++;
+            s->sum += !(kinds[group] & bit);
+            kinds[group] |= bit;
+            continue;
+        }
         s->least = !s->with_value || r[i].v[of] < s->least ? r[i].v[of] : s->least;
         s->most = !s->with_value || r[i].v[of] > s->most ? r[i].v[of] : s->most;
         s->with_value++;
@@ -1957,6 +1991,7 @@ static void ship_groups(Dataset *ds, const Ships *f, const Where *w, const Ship 
     }
     free(want);
     free(got);
+    free(kinds);
 }
 
 // All rows from two handles that take turns, with some of the columns.
@@ -2030,6 +2065,149 @@ static void ship_rows(Dataset *ds, const Where *w, const Ship *r, size_t n, size
     free(seen);
 }
 
+// The tracks from two handles that take turns: all points, or the first one of each kind in each span.
+static void ship_tracks(Dataset *ds, const Where *w, const Ship *r, size_t n)
+{
+    enum { MOST = 3000 };
+    const uint64_t every = below(2) ? 0 : 1 + below(below(2) ? 100000 : 900);
+    const int64_t begin = w->use & TIME && w->t0 != INT64_MIN ? w->t0 : 0;
+    Ship *want = allocate(n, sizeof(Ship)), *got = allocate(n, sizeof(Ship));
+    Columns c = columns(MOST);
+    uint32_t *numbers[VALUES];
+    for (unsigned k = 0; k < VALUES; k++)
+        numbers[k] = allocate(MOST, sizeof *numbers[k]);
+    memcpy(want, r, n * sizeof *want);
+    qsort(want, n, sizeof *want, compare_track);
+    Scan *s[2] = {NULL, NULL};
+    uint64_t most = 0;
+    size_t m = 0, i = 0;
+    bool right = OK(gpstiles_scan_tracks(ds, w, every, &s[0], &most, &error));
+    CHECK(right == (s[0] != NULL) && (!right || (w->use || every ? most >= n * !every : most == n)));
+    if (right)
+        s[1] = another(s[0]);
+    for (unsigned ends = 0; right && ends < 2;) {
+        Batch b = INIT(Batch);
+        b.capacity = below(3) ? 1 + below(100) : 1 + below(MOST);
+        b.lon = c.lon;
+        b.lat = c.lat;
+        b.x = c.x;
+        b.y = c.y;
+        b.time = c.t;
+        b.row = c.row;
+        b.values = numbers;
+        memset(&error, 0, sizeof error);
+        int rc = gpstiles_scan_next(s[ends ? 1 : below(2)], &b, &error);
+        if (rc == DONE) { // then the other one has no more either
+            ends += ends || CHECK(gpstiles_scan_next(s[0], &b, &error) == DONE) ? 1 : 2;
+            continue;
+        }
+        right = status(rc, 0, __LINE__, "gpstiles_scan_next") && CHECK(!ends && b.rows && b.rows <= b.capacity && m + b.rows <= n && b.first_row == m);
+        for (uint32_t j = 0; right && j < b.rows; j++, m++) {
+            got[m].p = (Point){c.x[j], c.y[j], c.t[j]};
+            for (unsigned k = 0; k < VALUES; k++)
+                got[m].v[k] = !numbers[k][j] ? NOTHING : value_lowest[k] + numbers[k][j] - 1;
+            right = CHECK(c.row[j] == m && world_x(c.lon[j]) == c.x[j] && world_y(c.lat[j]) == c.y[j]);
+        }
+    }
+    CHECK(!right || ((w->use & POLY ? most == m : most >= m) && m <= n && (every || m == n))); // for a polygon the rows are counted first
+    for (size_t k = 0; right && k < m; k++) {
+        right = CHECK(i < n && !memcmp(&want[i], &got[k], sizeof *got));
+        for (size_t first = i++; right && every && i < n && want[i].v[KIND] == want[first].v[KIND] &&
+                                 (want[i].p.t - begin) / (int64_t)every == (want[first].p.t - begin) / (int64_t)every;)
+            i++;
+    }
+    CHECK(!right || i == n);
+    gpstiles_scan_close(s[0]);
+    gpstiles_scan_close(s[1]);
+    for (unsigned k = 0; k < VALUES; k++)
+        free(numbers[k]);
+    free_columns(c);
+    free(want);
+    free(got);
+}
+
+typedef struct {
+    Scan *s;
+    atomic_uint *seen;
+    size_t n, stop; // after so many batches it closes its handle
+} Taker;
+
+static void *take_tracks(void *arg)
+{
+    Taker *a = arg;
+    uint64_t row[64];
+    for (size_t i = 0; i < a->stop; i++) {
+        Batch b = INIT(Batch);
+        b.capacity = 1 + (unsigned)(i % 64);
+        b.row = row;
+        gpstiles_error e;
+        int rc = gpstiles_scan_next(a->s, &b, &e);
+        if (rc == DONE)
+            break;
+        if (!CHECK(rc == GPSTILES_OK && b.rows && b.first_row + b.rows <= a->n))
+            break;
+        for (uint32_t k = 0; k < b.rows; k++)
+            CHECK(row[k] == b.first_row + k && !atomic_fetch_add(&a->seen[row[k]], 1));
+    }
+    gpstiles_scan_close(a->s);
+    return NULL;
+}
+
+// Four threads take the rows of one scan, and two of them leave before its end: no row is lost. Cancelled, it ends for all.
+static void turns(Dataset *ds, const Ships *f)
+{
+    atomic_uint *seen = allocate(f->n, sizeof *seen);
+    pthread_t thread[4];
+    Taker a[4];
+    uint64_t most = 0;
+    Info info = INIT(Info);
+    OK(gpstiles_get_info(ds, &info, &error));
+    Scan *s = NULL;
+    if (!f->tracks) {
+        s = MARK;
+        EXPECT(NO_TRACKS, gpstiles_scan_tracks(ds, NULL, 0, &s, &most, &error));
+        CHECK(!s && !most && info.tracks == 0);
+        free(seen);
+        return;
+    }
+    CHECK(info.tracks == KIND + 1);
+    if (OK(gpstiles_scan_tracks(ds, NULL, 0, &s, &most, &error))) {
+        CHECK(most == f->n);
+        for (unsigned k = 0; k < 4; k++)
+            a[k] = (Taker){another(s), seen, f->n, k < 2 ? 3 : SIZE_MAX};
+        gpstiles_scan_close(s);
+        for (unsigned k = 0; k < 4; k++)
+            if (pthread_create(&thread[k], NULL, take_tracks, &a[k]))
+                exit(2);
+        for (unsigned k = 0; k < 4; k++)
+            CHECK(!pthread_join(thread[k], NULL));
+        size_t once = 0;
+        for (size_t i = 0; i < f->n; i++)
+            once += seen[i] == 1;
+        CHECK(once == f->n);
+    }
+    if (OK(gpstiles_scan_tracks(ds, NULL, 3600, &s, NULL, &error))) {
+        Scan *t = another(s);
+        Batch b = INIT(Batch);
+        b.capacity = 1;
+        OK(gpstiles_scan_next(s, &b, &error));
+        gpstiles_scan_cancel(t);
+        EXPECT(CANCEL, gpstiles_scan_next(s, &b, &error));
+        EXPECT(CANCEL, gpstiles_scan_next(t, &b, &error));
+        gpstiles_scan_close(s);
+        gpstiles_scan_close(t);
+    }
+    EXPECT(ARG, gpstiles_scan_tracks(NULL, NULL, 0, &s, &most, &error));
+    EXPECT(ARG, gpstiles_scan_tracks(ds, NULL, 0, NULL, &most, &error));
+    Where w = INIT(Where);
+    w.use = GPSTILES_WHERE_VALUES;
+    w.values = "kind:Nobody";
+    s = MARK;
+    EXPECT(ARG, gpstiles_scan_tracks(ds, &w, 0, &s, &most, &error));
+    CHECK(!s);
+    free(seen);
+}
+
 static void ship_questions(Dataset *ds, const Ships *f, unsigned rounds)
 {
     static const double square[] = {-50, -40, 45, -52, 58, 40, -20, 55};
@@ -2073,6 +2251,8 @@ static void ship_questions(Dataset *ds, const Ships *f, unsigned rounds)
         }
         ship_groups(ds, f, &w, r, n, below(4));
         ship_rows(ds, &w, r, n, f->n);
+        if (f->tracks)
+            ship_tracks(ds, &w, r, n);
     }
     free(text);
     free(r);
@@ -2137,7 +2317,7 @@ static void wrong_ship_questions(Dataset *ds, Dataset *plain)
         uint64_t every;
         uint32_t reserved, capacity;
         int code;
-    } wrong[] = {{"wind", NULL, 0, 0, 1, ARG}, {"kind", NULL, 0, 0, 1, ARG}, {NULL, "speed", 0, 0, 99, ARG}, {NULL, "wind", 0, 0, 99, ARG}, {"speed", "kind", 60, 0, CELLS, ARG},
+    } wrong[] = {{"wind", NULL, 0, 0, 1, ARG}, {NULL, "speed", 0, 0, 99, ARG}, {NULL, "wind", 0, 0, 99, ARG}, {"speed", "kind", 60, 0, CELLS, ARG},
                  {"speed", NULL, 1, 0, CELLS, ARG}, {"speed", NULL, 0, 1, 1, UNSUP}, {"speed", NULL, 0, 0, 0, ARG}, {NULL, NULL, (UINT64_C(1) << 36) + 1, 0, CELLS, ARG}};
     for (size_t i = 0; i < LEN(wrong); i++) {
         trial = i;
@@ -2157,7 +2337,7 @@ static void wrong_ship_questions(Dataset *ds, Dataset *plain)
     EXPECT(ARG, gpstiles_measure_points(ds, NULL, NULL, &error));
     m.sums = sums;
     EXPECT(ARG, gpstiles_measure_points(NULL, NULL, &m, &error));
-    static const char *const no_sums[] = {NULL, "kind", "wind", ""};
+    static const char *const no_sums[] = {NULL, "wind", ""};
     for (size_t i = 0; i < LEN(no_sums); i++)
         EXPECT(ARG, gpstiles_tile_sums(ds, 0, 0, 0, NULL, no_sums[i], counts, added, &n, &error));
     EXPECT(ARG, gpstiles_tile_sums(ds, 0, 0, 0, NULL, "speed", counts, NULL, &n, &error));
@@ -2194,7 +2374,8 @@ static void wrong_ship_questions(Dataset *ds, Dataset *plain)
     EXPECT(ARG, gpstiles_get_column(plain, 0, &c, &error));
     Info info = INIT(Info);
     OK(gpstiles_get_info(plain, &info, &error));
-    CHECK(info.columns == 0);
+    CHECK(info.columns == 0 && info.tracks == 0);
+    EXPECT(NO_TRACKS, gpstiles_scan_tracks(plain, NULL, 0, &s, &n, &error));
     s = start_scan(plain, NULL, 100); // it has no columns, so nothing is read from the list of arrays
     Batch b = INIT(Batch);
     b.capacity = 100;
@@ -2327,17 +2508,21 @@ static void ships(void)
         const char *file;
         uint32_t step, segments;
         int64_t origin;
-    } files[] = {{"cargo.gpt2", 1, 1, 0}, {"slow.gpt2", 600, 1, 0}, {"slowly.gpt2", 600, 1, 0}, {"ships.gpsm", 1, 3, 0}, {"slow.gpsm", 512, 3, -512}};
+        bool tracks;
+    } files[] = {{"cargo.gpt2", 1, 1, 0, false}, {"slow.gpt2", 600, 1, 0, false},     {"slowly.gpt2", 600, 1, 0, false}, {"ships.gpsm", 1, 3, 0, false},
+                 {"slow.gpsm", 512, 3, -512, false}, {"tracks.gpt2", 1, 1, 0, true}, {"tracks.gpsm", 1, 3, 0, true}};
     Dataset *plain = open_file("tiny.gpt2", NULL);
     for (size_t i = 0; i < LEN(files); i++) {
         context = files[i].file;
         Ships *f = read_ships(files[i].step, files[i].segments, files[i].origin);
+        f->tracks = files[i].tracks;
         Dataset *ds = open_file(files[i].file, NULL);
         OK(gpstiles_verify(ds, &error));
         ship_columns(ds, f);
         ship_questions(ds, f, 150);
         wrong_ship_questions(ds, plain);
         first_structs(ds, f);
+        turns(ds, f);
         // Four threads with the same dataset, one of them with little stack, and one with a dataset of its own.
         pthread_t thread[5];
         Asker ask[5];

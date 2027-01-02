@@ -3428,7 +3428,7 @@ static void wm_extract_spans_reads_little_and_says_how_much(void)
     CHECK(c != NULL);
     for (size_t i = 0u; i < ASKED; i++) /* lone points, far from each other */
         iv[i] = (struct wm_interval){i * 2000u, i * 2000u + 1u};
-    const struct wm_time_filter all = {.lo = 0u, .hi = UINT32_MAX}, some = {.active = 1, .lo = 10000u, .hi = 10999u};
+    const struct wm_time_filter all = {.lo = 0u, .hi = UINT32_MAX, .share = 1.0}, some = {.active = 1, .lo = 10000u, .hi = 10999u, .share = 1000.0 / 65536.0};
     static const struct {
         uint64_t every; /* seconds */
         int64_t begin;
@@ -3468,6 +3468,9 @@ static void wm_extract_spans_reads_little_and_says_how_much(void)
     const uint64_t twice = wm_walk_ns(wm, &all, 0, 1u, 2u * ASKED, 2u * ASKED, N, 0), close = wm_walk_ns(wm, &all, 0, 1u, ASKED, 1u, ASKED, 0);
     CHECK(kept < read / 2u && twice > kept * 6u / 5u && close < kept);
     CHECK(wm_walk_ns(wm, &all, 0, 1u, 0u, 0u, 0u, 0) == 0u);
+    /* Who only counts goes through all 65,536 borders at each of 16 levels, whoever asks: some 3 borders in 2 ns, and half of that. */
+    const uint64_t borders = wm_walk_ns(wm, &all, 0, 60u, 1u, 1u, 1u, 1u), few = wm_walk_ns(wm, &all, 0, 60u << 13, 1u, 1u, 1u, 1u);
+    CHECK(borders > 65536u * 16u / 3u && borders < 65536u * 16u / 2u && few < 20000u);
     wm_set_cache(wm, NULL, 0u);
     blkcache_free(cache);
     wm_cursor_free(c);
